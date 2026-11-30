@@ -103,6 +103,11 @@ abstract interface class SshEngineSession {
   Future<void> close();
 }
 
+/// 可选能力：通过当前 SSH 连接读取交互 shell 的远程目录。
+abstract interface class TerminalDirectorySource {
+  Future<String?> readTerminalDirectory();
+}
+
 /// 可安全续传的 SFTP 引擎；续传前必须校验目标文件已有内容。
 abstract interface class ResumableSftpSession {
   Stream<SftpTransferProgress> downloadResuming(

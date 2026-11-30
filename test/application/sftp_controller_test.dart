@@ -105,6 +105,37 @@ void main() {
     expect(controller.loading.value, isFalse);
   });
 
+  test('终端目录读取延迟时，手动导航优先且未知目录保留当前路径', () async {
+    await controller.initialize();
+    final delayed = Completer<String?>();
+    final follow = controller.followTerminalDirectory(delayed.future);
+    await controller.navigate('/manual');
+    delayed.complete('/terminal');
+    await follow;
+    await controller.followTerminalDirectory(Future.value());
+    expect(engine.requests, ['/home/test', '/manual']);
+    expect(controller.cwd.value, '/manual');
+    expect(controller.loading.value, isFalse);
+  });
+
+  test('已断开的文件面板重连后使用等待中的终端目录', () async {
+    final replacement = _Session();
+    controller.onClose();
+    controller = SftpController(
+      engine: engine,
+      reconnect: () async => replacement,
+    );
+    await controller.initialize();
+    engine.error = const SshEngineException('Channel send error');
+    await controller.followTerminalDirectory(Future.value('/terminal'));
+    expect(controller.needsReconnect.value, isTrue);
+    expect(controller.cwd.value, '/home/test');
+
+    await controller.refreshDirectory();
+    expect(replacement.requests, ['/terminal']);
+    expect(controller.cwd.value, '/terminal');
+  });
+
   test('目录加载失败保留当前路径和内容，可刷新恢复', () async {
     engine.result = [_file('original')];
     await controller.initialize();

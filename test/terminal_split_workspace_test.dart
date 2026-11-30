@@ -25,6 +25,7 @@ import 'package:pagashell/domain/ssh/server_status.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
+import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
 import 'package:pagashell/presentation/shell/command_palette.dart';
 import 'package:pagashell/presentation/terminal/docker_manager_panel.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
@@ -58,7 +59,13 @@ class _Session extends FakeSftpSession
         DockerManagerSource,
         DockerLogsSource,
         DockerContainerActions,
-        DockerImageActions {
+        DockerImageActions,
+        TerminalDirectorySource {
+  Future<String?>? terminalDirectory;
+
+  @override
+  Future<String?> readTerminalDirectory() async => await terminalDirectory;
+
   int portReads = 0;
   Object? portsFailure;
   bool portsLimited = false;
@@ -2276,13 +2283,15 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('终端工具栏打开独立 SFTP 页签，重复点击复用页签并保留分屏', (tester) async {
+  testWidgets('终端工具栏新建和复用 SFTP 页签时跟随选中的分屏目录', (tester) async {
     final (controller, engine, _) = await _mount(tester);
     final first = await controller.open(_host, _credentials);
     await tester.pumpAndSettle();
     await tester.tap(_button('split-vertical'));
     await tester.pumpAndSettle();
     final split = controller.activeSessionId.value!;
+    engine.sessions[0].terminalDirectory = Future.value('/home/test');
+    engine.sessions[1].terminalDirectory = Future.value('/home/test/logs');
     expect(
       tester.widget<AppIconButton>(_button('open-sftp')).tooltip,
       '文件传输'.tr,
@@ -2297,15 +2306,59 @@ void main() {
     expect(engine.sessions.map((session) => session.shellStarts), [1, 1, 0]);
     expect(find.text('本地文件'), findsOneWidget);
     expect(find.text('远程文件'), findsOneWidget);
-    controller.activateTab(first);
+    final remote = find.byWidgetPredicate(
+      (widget) =>
+          widget is FileBrowserPane && widget.side == FileBrowserSide.remote,
+    );
+    expect(tester.widget<FileBrowserPane>(remote).cwd, '/home/test/logs');
+    expect(find.text('app.log'), findsOneWidget);
+
+    controller.activate(first);
     await tester.pumpAndSettle();
-    expect(controller.activeSessionId.value, split);
+    expect(controller.activeSessionId.value, first);
     await tester.tap(_button('open-sftp'));
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, transfer);
+    expect(tester.widget<FileBrowserPane>(remote).cwd, '/home/test');
+    expect(find.text('readme.txt'), findsOneWidget);
     expect(controller.tabs, hasLength(2));
     expect(engine.sessions, hasLength(3));
+    expect(
+      engine.sessions.take(2).expand((session) => session.written),
+      isEmpty,
+    );
     expect(tester.takeException(), isNull);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('传输标签连接中再次打开，使用最新的终端目录', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    final terminal = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final oldDirectory = Completer<String?>();
+    engine.sessions.single.terminalDirectory = oldDirectory.future;
+    final connecting = engine.nextConnection = Completer<void>();
+
+    await tester.tap(_button('open-sftp'));
+    await tester.pump();
+    final transfer = controller.activeSessionId.value!;
+    expect(controller.activeSession!.phase, SessionPhase.connecting);
+
+    engine.sessions.single.terminalDirectory = Future.value('/home/test/logs');
+    controller.activate(terminal);
+    await tester.pump();
+    await tester.tap(_button('open-sftp'));
+    connecting.complete();
+    await tester.pumpAndSettle();
+    oldDirectory.complete('/home/test');
+    await tester.pumpAndSettle();
+
+    expect(controller.activeSessionId.value, transfer);
+    expect(controller.sessions, hasLength(2));
+    expect(engine.sessions, hasLength(2));
+    expect(find.text('app.log'), findsOneWidget);
+    expect(find.text('readme.txt'), findsNothing);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   });

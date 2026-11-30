@@ -47,6 +47,7 @@ import 'rdp_connection_error.dart';
 import 'rust_transfer_stream.dart';
 import 'server_profile_parser.dart';
 import 'server_status_parser.dart';
+import 'terminal_directory_query.dart';
 
 page.PageGateway _pageSettings(SshGateway gateway) => page.PageGateway(
   serverHost: gateway.host.hostname,
@@ -1143,6 +1144,7 @@ class _RustEngineSession
         DockerComposeActions,
         DockerTerminalSource,
         PortForwardSession,
+        TerminalDirectorySource,
         TerminalScreenSource {
   _RustEngineSession(this._sessionId);
 
@@ -1566,6 +1568,10 @@ class _RustEngineSession
       startedAt: process.startedAt,
     );
   });
+
+  @override
+  Future<String?> readTerminalDirectory() async =>
+      _closed ? null : queryTerminalDirectory(this);
 
   @override
   Stream<TerminalFrame> startTerminalShell({

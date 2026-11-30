@@ -6,7 +6,11 @@ import '../../domain/ssh/ssh_engine.dart';
 
 /// 每个文件传输标签独立的远程浏览状态；连接归会话所有。
 class SftpController extends GetxController {
-  SftpController({required this.engine, this.reconnect});
+  SftpController({
+    required this.engine,
+    this.reconnect,
+    this._terminalDirectory,
+  });
 
   SshEngineSession engine;
   final Future<SshEngineSession> Function()? reconnect;
@@ -18,6 +22,7 @@ class SftpController extends GetxController {
   final reconnecting = false.obs;
   int _request = 0;
   bool _disposed = false;
+  Future<String?>? _terminalDirectory;
 
   /// 确认或批量操作期间检查是否发生过目录导航或连接更替。
   int get navigationRevision => _request;
@@ -25,11 +30,12 @@ class SftpController extends GetxController {
   @override
   void onInit() {
     super.onInit();
-    unawaited(initialize());
+    unawaited(_loadCurrentDirectory());
   }
 
   Future<void> initialize() async {
     final request = ++_request;
+    loading.value = true;
     String home;
     try {
       home = await engine.canonicalize('.');
@@ -51,11 +57,55 @@ class SftpController extends GetxController {
   static String join(String directory, String name) =>
       directory == '/' ? '/$name' : '$directory/$name';
 
+  Future<void> followTerminalDirectory(Future<String?> directory) async {
+    if (_disposed) return;
+    _terminalDirectory = directory;
+    if (!needsReconnect.value && !reconnecting.value) {
+      await _loadCurrentDirectory(keepCurrent: true);
+    }
+  }
+
+  Future<void> _loadCurrentDirectory({bool keepCurrent = false}) async {
+    final directory = _terminalDirectory;
+    if (directory != null) {
+      final request = ++_request;
+      loading.value = true;
+      final path = await directory;
+      if (_disposed ||
+          request != _request ||
+          !identical(directory, _terminalDirectory)) {
+        return;
+      }
+      if (path != null) {
+        final navigation = _load(path);
+        final revision = _request;
+        await navigation;
+        // 如果连接刚中断，下一次重连仍尝试本次请求的目录。
+        if (revision == _request &&
+            !needsReconnect.value &&
+            identical(directory, _terminalDirectory)) {
+          _terminalDirectory = null;
+        }
+        return;
+      }
+      _terminalDirectory = null;
+      if (keepCurrent && cwd.value.isNotEmpty) {
+        loading.value = false;
+        return;
+      }
+    }
+    await (cwd.value.isEmpty ? initialize() : _load(cwd.value));
+  }
+
   /// 只有用户主动刷新才尝试重连；传输完成后的后台刷新不发起连接。
   Future<void> refreshDirectory({bool reconnectIfNeeded = true}) async {
-    if (_disposed || reconnecting.value) return;
+    if (_disposed ||
+        reconnecting.value ||
+        (!reconnectIfNeeded && _terminalDirectory != null && loading.value)) {
+      return;
+    }
     if (!needsReconnect.value) {
-      await (cwd.value.isEmpty ? initialize() : _load(cwd.value));
+      await _loadCurrentDirectory();
     }
     if (!_disposed && needsReconnect.value && reconnectIfNeeded) {
       await _reconnect();
@@ -68,6 +118,7 @@ class SftpController extends GetxController {
     engine = replacement;
     needsReconnect.value = false;
     error.value = null;
+    loading.value = false;
   }
 
   Future<void> _reconnect() async {
@@ -81,23 +132,22 @@ class SftpController extends GetxController {
       final replacement = await connect();
       if (_disposed) return;
       replaceEngine(replacement);
-      await (cwd.value.isEmpty ? initialize() : _load(cwd.value));
     } on Object catch (e) {
       if (_disposed) return;
       needsReconnect.value = true;
       _recordError(e, '重新连接失败，请刷新重试');
+      loading.value = false;
     } finally {
-      if (!_disposed) {
-        reconnecting.value = false;
-        loading.value = false;
-      }
+      if (!_disposed) reconnecting.value = false;
     }
+    if (!_disposed && !needsReconnect.value) await _loadCurrentDirectory();
   }
 
   Future<void> enter(String name) => navigate(pathOf(name));
 
   Future<void> navigate(String path) async {
     if (needsReconnect.value || reconnecting.value) return;
+    _terminalDirectory = null;
     await _load(path);
   }
 

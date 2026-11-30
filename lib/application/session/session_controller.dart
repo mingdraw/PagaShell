@@ -343,12 +343,14 @@ class SessionController extends GetxController {
         _canReuseTerminalConnection(id);
   }
 
-  /// 聚焦同主机已有传输标签，或复用终端的实际登录信息建立独立 SFTP 连接。
+  /// 打开或聚焦同主机的文件传输标签，并尝试定位本终端的目录。
   Future<String?> openFileTransfer(String id) async {
     if (!canOpenFileTransfer(id)) return null;
     final source = _find(id)!;
+    final directory = _readTerminalDirectory(source);
     final existing = findByHost(source.host.id, kind: SessionKind.fileTransfer);
     if (existing != null) {
+      _update(existing.id, (s) => s.copyWith(fileTransferDirectory: directory));
       activate(existing.id);
       return existing.id;
     }
@@ -359,7 +361,29 @@ class SessionController extends GetxController {
       kind: SessionKind.fileTransfer,
       gateway: runtime.gateway,
       temporary: runtime.temporary,
+      fileTransferDirectory: directory,
     );
+  }
+
+  Future<String?> _readTerminalDirectory(Session source) async {
+    final engine = source.engineSession;
+    if (source.phase != SessionPhase.ready ||
+        engine is! TerminalDirectorySource) {
+      return null;
+    }
+    try {
+      final path = await (engine as TerminalDirectorySource)
+          .readTerminalDirectory();
+      final current = _find(source.id);
+      return !_disposed &&
+              current?.phase == SessionPhase.ready &&
+              identical(current?.engineSession, engine)
+          ? path
+          : null;
+    } on Object {
+      // 目录读取失败时仍能打开文件传输。
+      return null;
+    }
   }
 
   final Map<String, _SessionRuntime> _runtimes = {};
@@ -578,6 +602,7 @@ class SessionController extends GetxController {
     DockerTerminalTarget? dockerTarget,
     bool temporary = false,
     bool requireTrustedHostKey = false,
+    Future<String?>? fileTransferDirectory,
   }) async {
     if (kind == SessionKind.portForward || kind == SessionKind.dynamicProxy) {
       throw ArgumentError('请通过端口转发页签手动启动');
@@ -602,6 +627,7 @@ class SessionController extends GetxController {
       kind: kind,
       loginUsername: credentials.username ?? host.username,
       dockerTarget: dockerTarget,
+      fileTransferDirectory: fileTransferDirectory,
     );
     final targetTab = tabForSession(splitFrom);
     if (targetTab != null) {
@@ -1116,6 +1142,7 @@ class SessionController extends GetxController {
             ? s.loginUsername
             : credentials.username ?? host.username,
         dockerTarget: s.dockerTarget,
+        fileTransferDirectory: s.fileTransferDirectory,
       ),
     );
     if (session.phase == SessionPhase.closed ||
@@ -1245,6 +1272,7 @@ class SessionController extends GetxController {
         phase: SessionPhase.reconnecting,
         loginUsername: s.loginUsername,
         dockerTarget: s.dockerTarget,
+        fileTransferDirectory: s.fileTransferDirectory,
       ),
     );
     try {

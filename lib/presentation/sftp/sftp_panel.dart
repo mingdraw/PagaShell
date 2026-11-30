@@ -98,6 +98,7 @@ class _SftpPanelState extends State<SftpPanel> {
   late SftpController _browser;
   late LocalFileController _local;
   late String _tag;
+  Future<String?>? _appliedTerminalDirectory;
   final List<Worker> _transferWorkers = [];
   final Set<String> _preparingTargets = {};
   final _filePane = shadcn.AbsoluteResizablePaneController(0);
@@ -123,12 +124,14 @@ class _SftpPanelState extends State<SftpPanel> {
 
   void _bindBrowser() {
     _tag = 'sftp-${widget.session.id}-${identityHashCode(this)}';
+    _appliedTerminalDirectory = _readyTerminalDirectory;
     _browser = Get.put(
       SftpController(
         engine: _engine,
         reconnect: widget.onReconnect == null
             ? null
             : () => widget.onReconnect!(),
+        terminalDirectory: _appliedTerminalDirectory,
       ),
       tag: _tag,
     );
@@ -145,6 +148,11 @@ class _SftpPanelState extends State<SftpPanel> {
     });
   }
 
+  Future<String?>? get _readyTerminalDirectory =>
+      widget.session.phase == SessionPhase.ready
+      ? widget.session.fileTransferDirectory
+      : null;
+
   @override
   void didUpdateWidget(SftpPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -158,8 +166,15 @@ class _SftpPanelState extends State<SftpPanel> {
         oldWidget.localFiles != widget.localFiles) {
       _releaseBrowser();
       _bindBrowser();
-    } else if (!identical(_browser.engine, _engine)) {
-      _browser.replaceEngine(_engine);
+      return;
+    }
+    final engineChanged = !identical(_browser.engine, _engine);
+    if (engineChanged) _browser.replaceEngine(_engine);
+    final directory = _readyTerminalDirectory;
+    if (directory != null && !identical(directory, _appliedTerminalDirectory)) {
+      _appliedTerminalDirectory = directory;
+      unawaited(_browser.followTerminalDirectory(directory));
+    } else if (engineChanged) {
       unawaited(_browser.refreshDirectory(reconnectIfNeeded: false));
     }
   }

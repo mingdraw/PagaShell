@@ -72,6 +72,7 @@ class Session {
     this.desktopSession,
     this.passwordRequest,
     this.dockerTarget,
+    this.fileTransferDirectory,
   });
 
   final String id;
@@ -117,6 +118,9 @@ class Session {
   /// Flutter 终端视图/输入接口；真实 SSH 使用 Rust 内核的显示适配器。
   final Terminal? terminal;
 
+  /// 从终端打开文件传输时的目录请求；新的一次点击会替换前一次请求。
+  final Future<String?>? fileTransferDirectory;
+
   Session copyWith({
     Host? host,
     String? loginUsername,
@@ -133,6 +137,7 @@ class Session {
     HostKeyReview? hostKeyFailure,
     RdpEngineSession? desktopSession,
     RdpPasswordRequest? passwordRequest,
+    Future<String?>? fileTransferDirectory,
   }) {
     final nextPhase = phase ?? this.phase;
     return Session(
@@ -162,6 +167,8 @@ class Session {
         _ => null,
       },
       dockerTarget: dockerTarget,
+      fileTransferDirectory:
+          fileTransferDirectory ?? this.fileTransferDirectory,
     );
   }
 
@@ -178,7 +185,8 @@ class Session {
       other.dockerTarget == dockerTarget &&
       other.hostKeyReview == hostKeyReview &&
       other.hostKeyFailure == hostKeyFailure &&
-      other.passwordRequest == passwordRequest;
+      other.passwordRequest == passwordRequest &&
+      identical(other.fileTransferDirectory, fileTransferDirectory);
 
   @override
   int get hashCode => Object.hash(
@@ -192,6 +200,7 @@ class Session {
     hostKeyReview,
     hostKeyFailure,
     passwordRequest,
+    identityHashCode(fileTransferDirectory),
     dockerTarget,
   );
 }
