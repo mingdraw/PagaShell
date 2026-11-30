@@ -12,6 +12,7 @@ class FakeClipboardSession extends FakeRdpSession
   final clipboardChanges = <ClipboardContent>[];
   final clipboardActive = <bool>[];
   final operations = <String>[];
+  final clipboardRequests = <int>[];
   Future<void> Function(ClipboardContent)? onClipboardUpdate;
   Future<void> Function(bool)? onClipboardActive;
   int cancelledTransfers = 0;
@@ -41,6 +42,14 @@ class FakeClipboardSession extends FakeRdpSession
   }
 
   @override
+  Future<void> requestClipboard(int offerId) async {
+    clipboardRequests.add(offerId);
+  }
+
+  @override
+  Future<void> prepareClipboardPaste() async {}
+
+  @override
   Future<void> cancelClipboardTransfer() async => cancelledTransfers++;
   @override
   Future<void> close() async {
@@ -49,7 +58,7 @@ class FakeClipboardSession extends FakeRdpSession
   }
 }
 
-class FakeLocalClipboard implements LocalClipboard {
+class FakeLocalClipboard implements DeferredLocalClipboard {
   ClipboardSnapshot current = const ClipboardSnapshot(
     '0',
     ClipboardContent(text: 'initial'),
@@ -57,10 +66,32 @@ class FakeLocalClipboard implements LocalClipboard {
   int revision = 0;
   int reads = 0;
   final writes = <ClipboardContent>[];
+  ClipboardOffer? pendingOffer;
   void Function()? beforeWrite;
   Future<ClipboardSnapshot> Function()? onRead;
   void copy(ClipboardContent content) {
+    pendingOffer = null;
     current = ClipboardSnapshot((++revision).toString(), content);
+  }
+
+  @override
+  Future<ClipboardSnapshot?> offer(
+    ClipboardOffer copy, {
+    required String expectedChangeId,
+  }) async {
+    beforeWrite?.call();
+    if (current.changeId != expectedChangeId) return null;
+    pendingOffer = copy;
+    return current = ClipboardSnapshot(
+      (++revision).toString(),
+      const ClipboardContent(),
+      isRemoteOffer: true,
+    );
+  }
+
+  @override
+  void revoke(ClipboardOffer copy) {
+    if (identical(pendingOffer, copy)) pendingOffer = null;
   }
 
   @override

@@ -976,6 +976,7 @@ class _RustDesktopSession
         sequence = event.sequence;
         yield RdpClipboardEvent(
           kind: RdpClipboardEventKind.values[event.kind],
+          offerId: event.offerId,
           content: ClipboardContent(text: event.text, files: event.files),
           transferred: event.transferred.toInt(),
           total: event.total.toInt(),
@@ -1026,8 +1027,30 @@ class _RustDesktopSession
   }
 
   @override
+  Future<void> requestClipboard(int offerId) async {
+    if (_closed) return;
+    try {
+      if (isVnc) {
+        await vnc.vncClipboardRequest(sessionId: id, offerId: offerId);
+      } else {
+        await desktop.desktopClipboardRequest(sessionId: id, offerId: offerId);
+      }
+    } on AnyhowException catch (error) {
+      throw SshEngineException(error.message.split('\n').first);
+    }
+  }
+
+  @override
+  Future<void> prepareClipboardPaste() async {
+    if (!_closed && isVnc) await vnc.vncClipboardPreparePaste(sessionId: id);
+  }
+
+  @override
   Future<void> cancelClipboardTransfer() async {
-    if (!_closed && !isVnc) {
+    if (_closed) return;
+    if (isVnc) {
+      await vnc.vncClipboardCancel(sessionId: id);
+    } else {
       await desktop.desktopClipboardCancel(sessionId: id);
     }
   }

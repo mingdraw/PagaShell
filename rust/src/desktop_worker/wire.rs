@@ -120,6 +120,10 @@ pub(super) enum Request {
     ClipboardEvent {
         after: u32,
     },
+    ClipboardReadOffer {
+        offer_id: u32,
+    },
+    ClipboardPreparePaste,
     ClipboardCancel,
     Probe,
     Close,

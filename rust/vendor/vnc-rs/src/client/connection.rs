@@ -144,6 +144,7 @@ fn build_input_message(
             }
             ClientMsg::ClientCutText(text)
         }
+        X11Event::Clipboard(message) => ClientMsg::Clipboard(message),
     };
     Ok(msg)
 }
@@ -780,6 +781,10 @@ where
                         VncEncoding::LastRectPseudo => {
                             break;
                         }
+                        VncEncoding::ExtendedClipboardPseudo => {
+                            // Negotiation is confirmed by CutText, never a rectangle.
+                            return Err(VncError::InvalidImageData);
+                        }
                     }
                 }
                 for update in updates.into_updates() {
@@ -801,6 +806,10 @@ where
             ServerMsg::ServerCutText(text) => {
                 output_func(VncEvent::Text(text)).await?;
             }
+            ServerMsg::Clipboard(Some(message)) => {
+                output_func(VncEvent::Clipboard(message)).await?;
+            }
+            ServerMsg::Clipboard(None) => {}
         }
     }
 }

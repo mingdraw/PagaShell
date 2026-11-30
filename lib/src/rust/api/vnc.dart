@@ -129,6 +129,22 @@ Future<DesktopClipboardEvent?> vncClipboardEvent({
   afterSequence: afterSequence,
 );
 
+Future<void> vncClipboardRequest({
+  required int sessionId,
+  required int offerId,
+}) => RustLib.instance.api.crateApiVncVncClipboardRequest(
+  sessionId: sessionId,
+  offerId: offerId,
+);
+
+Future<void> vncClipboardPreparePaste({required int sessionId}) => RustLib
+    .instance
+    .api
+    .crateApiVncVncClipboardPreparePaste(sessionId: sessionId);
+
+Future<void> vncClipboardCancel({required int sessionId}) =>
+    RustLib.instance.api.crateApiVncVncClipboardCancel(sessionId: sessionId);
+
 Future<void> vncDisconnect({required int sessionId}) =>
     RustLib.instance.api.crateApiVncVncDisconnect(sessionId: sessionId);
 

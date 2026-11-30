@@ -16,11 +16,9 @@ import '../../domain/rdp/rdp_network_stats.dart';
 import '../../domain/rdp/rdp_resolution.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vnc/vnc_engine.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
-import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
@@ -100,13 +98,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   int _resizeSerial = 0;
   Timer? _resizeDebounce;
   Timer? _resizeConfirmation;
-  bool _typingText = false;
   bool _useLocalIme = false;
   late final RdpLocalTextInput _localTextInput;
   late final RdpWindowsKeyboard _windowsKeyboard;
   Offset? _imeAnchor;
   int _openMenus = 0;
-  static const _maxTypedText = 2048;
+  static const _imeTextChunk = 2048;
 
   bool get _appResumed => _lifecycle == AppLifecycleState.resumed;
   bool get _isVnc => widget.session is VncEngineSession;
@@ -247,7 +244,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         : '远程桌面已断开，请重新连接';
     setState(() {
       _failed = true;
-      _typingText = false;
       _resizeBusy = false;
     });
     _inputs.cancel();
@@ -405,7 +401,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     if (_failed || !widget.active || !_appResumed || !_focus.hasFocus) return;
     final session = widget.session;
     for (var offset = 0; offset < text.length;) {
-      var end = math.min(offset + _maxTypedText, text.length);
+      var end = math.min(offset + _imeTextChunk, text.length);
       if (end < text.length && (text.codeUnitAt(end - 1) & 0xfc00) == 0xd800) {
         end--;
       }
@@ -966,71 +962,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _focus.requestFocus();
   }
 
-  Future<void> _typeClipboard() async {
-    if (_typingText || _failed || !widget.active) return;
-    final session = widget.session;
-    bool current() =>
-        mounted &&
-        widget.active &&
-        _appResumed &&
-        !_failed &&
-        identical(widget.session, session);
-    setState(() => _typingText = true);
-    var queued = false;
-    try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if (!current()) return;
-      final text = (data?.text ?? '')
-          .replaceAll('\r\n', '\n')
-          .replaceAll('\r', '\n');
-      if (text.isEmpty) {
-        AppNotice.error('剪贴板没有可键入的文本');
-        return;
-      }
-      if (text.length > _maxTypedText) {
-        AppNotice.error(
-          '剪贴板文本太长，最多可键入 @count 个字符'.trParams({'count': '$_maxTypedText'}),
-        );
-        return;
-      }
-      if (text.contains('\n') || text.contains('\t')) {
-        final accepted = await AppNavigation.dialog<bool>(
-          AppDialog(
-            title: Text('键入剪贴板文本'.tr),
-            content: Text('文本包含换行或制表符，可能触发远程窗口的提交或焦点切换。'.tr),
-            actions: [
-              shadcn.OutlineButton(
-                onPressed: () => AppNavigation.closeDialog(result: false),
-                child: Text('取消'.tr),
-              ),
-              shadcn.PrimaryButton(
-                onPressed: () => AppNavigation.closeDialog(result: true),
-                child: Text('继续键入'.tr),
-              ),
-            ],
-          ),
-        );
-        if (accepted != true || !current()) return;
-      }
-      _release();
-      queued = true;
-      _send(() async {
-        try {
-          if (current()) await session.text(text);
-        } on Object {
-          if (current()) AppNotice.error('无法键入剪贴板文本');
-        } finally {
-          if (mounted) setState(() => _typingText = false);
-        }
-      });
-    } on Object {
-      if (current()) AppNotice.error('无法读取剪贴板文本');
-    } finally {
-      if (mounted && !queued) setState(() => _typingText = false);
-      if (current()) _focus.requestFocus();
-    }
-  }
-
   void _menuVisibilityChanged(bool open) {
     if (!mounted) return;
     setState(() => _openMenus = math.max(0, _openMenus + (open ? 1 : -1)));
@@ -1135,15 +1066,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             const AppIcon(AppIcons.chevronDown, size: 14),
           ],
         ),
-      ),
-      AppIconButton(
-        key: const ValueKey('rdp-type-clipboard'),
-        semanticLabel: '键入剪贴板文本'.tr,
-        tooltip: '键入剪贴板文本'.tr,
-        icon: const AppIcon(AppIcons.fileImport, size: 16),
-        onPressed: _typingText || !widget.active
-            ? null
-            : () => unawaited(_typeClipboard()),
       ),
       shadcn.OutlineButton(
         onPressed: _secureAttention,
@@ -1381,7 +1303,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
               alignment: Alignment.topCenter,
               child: RdpFullscreenToolbar(
                 controls: _toolbarControls(),
-                holdOpen: _openMenus > 0 || _typingText,
+                holdOpen: _openMenus > 0,
                 notice: _resolutionFallbackNotice,
                 onRefocus: _focus.requestFocus,
               ),

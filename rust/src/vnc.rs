@@ -6,8 +6,8 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use ::vnc::{
-    DesktopStatus, PixelFormat, Rect, ResizeError, VncClient, VncConnector, VncEncoding, VncError,
-    VncEvent, X11Event,
+    DesktopStatus, ExtendedClipboard, PixelFormat, Rect, ResizeError, VncClient, VncConnector,
+    VncEncoding, VncError, VncEvent, X11Event,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -108,6 +108,28 @@ struct VncClipboardState {
     active: bool,
     sequence: u32,
     last_text: Option<String>,
+    local_text: Option<String>,
+    capabilities: u32,
+    remote_offer: Option<u32>,
+    requested_offer: Option<u32>,
+    queued_offer: Option<u32>,
+}
+
+impl VncClipboardState {
+    fn supports(&self, flags: u32) -> bool {
+        self.capabilities & flags == flags
+    }
+
+    fn can_notify(&self) -> bool {
+        self.supports(
+            ExtendedClipboard::TEXT | ExtendedClipboard::NOTIFY | ExtendedClipboard::PROVIDE,
+        )
+    }
+
+    fn clear_remote(&mut self) -> bool {
+        self.queued_offer = None;
+        self.remote_offer.take().is_some()
+    }
 }
 
 impl VncClipboard {
@@ -124,6 +146,8 @@ impl VncClipboard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active = active;
+        state.clear_remote();
+        state.local_text = None;
         if active {
             state.sequence = state.sequence.wrapping_add(1).max(1);
             let sequence = state.sequence;
@@ -135,16 +159,138 @@ impl VncClipboard {
         }
     }
 
-    fn prepare_local_send(&self, text: &str) -> bool {
+    fn announce_local(&self, text: Option<String>) -> Option<ExtendedClipboard> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.active {
-            return false;
+            return None;
         }
-        state.last_text = Some(text.to_string());
-        true
+        state.clear_remote();
+        state.local_text = text;
+        state
+            .can_notify()
+            .then(|| ExtendedClipboard::Notify(state.local_text.is_some()))
+    }
+
+    fn legacy_paste(&self) -> Option<String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.active || state.can_notify() {
+            return None;
+        }
+        let text = state.local_text.clone()?;
+        state.last_text = Some(text.clone());
+        Some(text)
+    }
+
+    fn request(&self, offer_id: u32) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.active || state.remote_offer != Some(offer_id) {
+            bail!("远端剪贴板已变更，请重新复制");
+        }
+        if let Some(pending) = state.requested_offer {
+            if pending != offer_id {
+                // Provide carries no ID. Wait for the old reply before
+                // asking for a newer copy.
+                state.queued_offer = Some(offer_id);
+            }
+            return Ok(false);
+        }
+        state.requested_offer = Some(offer_id);
+        Ok(true)
+    }
+
+    fn cancel(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.clear_remote();
+    }
+
+    fn extended(&self, message: ExtendedClipboard) -> [Option<ExtendedClipboard>; 2] {
+        use ExtendedClipboard as Clip;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reply = match message {
+            Clip::Capabilities(flags) => {
+                state.capabilities = flags;
+                return [
+                    Some(Clip::Capabilities(
+                        Clip::TEXT | Clip::REQUEST | Clip::PEEK | Clip::NOTIFY | Clip::PROVIDE,
+                    )),
+                    (state.active && state.local_text.is_some() && state.can_notify())
+                        .then_some(Clip::Notify(true)),
+                ];
+            }
+            Clip::RequestText if state.can_notify() => Some(Clip::Provide(if state.active {
+                state.local_text.clone()
+            } else {
+                None
+            })),
+            Clip::Peek if state.can_notify() => {
+                Some(Clip::Notify(state.active && state.local_text.is_some()))
+            }
+            Clip::Notify(has_text) if state.active => {
+                let had_offer = state.clear_remote();
+                if has_text && state.supports(Clip::TEXT | Clip::REQUEST) {
+                    state.sequence = state.sequence.wrapping_add(1).max(1);
+                    let offer_id = state.sequence;
+                    state.remote_offer = Some(offer_id);
+                    state.local_text = None;
+                    self.events.send_replace(DesktopClipboardEvent {
+                        sequence: offer_id,
+                        kind: 5,
+                        offer_id,
+                        ..Default::default()
+                    });
+                } else if had_offer {
+                    state.sequence = state.sequence.wrapping_add(1).max(1);
+                    self.events.send_replace(DesktopClipboardEvent {
+                        sequence: state.sequence,
+                        kind: 7,
+                        ..Default::default()
+                    });
+                }
+                None
+            }
+            Clip::Provide(text) => {
+                // There are no IDs in this protocol. Never assign an old reply to a new copy.
+                if let Some(offer_id) = state.requested_offer.take() {
+                    if state.active && state.remote_offer == Some(offer_id) {
+                        state.sequence = state.sequence.wrapping_add(1).max(1);
+                        self.events.send_replace(DesktopClipboardEvent {
+                            sequence: state.sequence,
+                            offer_id,
+                            kind: if text.is_some() { 1 } else { 4 },
+                            error: text
+                                .is_none()
+                                .then(|| "无法读取远端剪贴板，请重新复制".into()),
+                            text,
+                            ..Default::default()
+                        });
+                    }
+                }
+                let queued = state.queued_offer.take();
+                if state.active && queued.is_some() && queued == state.remote_offer {
+                    state.requested_offer = queued;
+                    Some(Clip::RequestText)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        [reply, None]
     }
 
     fn receive_remote(&self, text: String) {
@@ -156,6 +302,8 @@ impl VncClipboard {
             return;
         }
         state.last_text = Some(text.clone());
+        state.local_text = None;
+        state.clear_remote();
         state.sequence = state.sequence.wrapping_add(1).max(1);
         let sequence = state.sequence;
         self.events.send_replace(DesktopClipboardEvent {
@@ -634,6 +782,7 @@ async fn connect_inner(
                 .add_encoding(VncEncoding::DesktopSizePseudo)
                 .add_encoding(VncEncoding::ExtendedDesktopSizePseudo)
                 .add_encoding(VncEncoding::LastRectPseudo)
+                .add_encoding(VncEncoding::ExtendedClipboardPseudo)
                 .build()
                 .map_err(|e| connect_error(e, used_ard_username))?;
             let client = state
@@ -801,12 +950,12 @@ async fn run(
                             drained_update = true;
                             accept_event(
                                 &mut image,
-                                &session.clipboard,
+                                &session,
                                 &mut update_in_flight,
                                 &mut frame_dirty_since,
                                 &mut need_full_refresh,
                                 next,
-                            )?;
+                            ).await?;
                         }
                         if !update_in_flight && !drained_update {
                             tokio::select! {
@@ -894,12 +1043,12 @@ async fn run(
                 event = client.recv_event() => {
                     let mut completed = accept_event(
                         &mut image,
-                        &session.clipboard,
+                        &session,
                         &mut update_in_flight,
                         &mut frame_dirty_since,
                         &mut need_full_refresh,
                         event?,
-                    )?;
+                    ).await?;
                     for _ in 0..256 {
                         if completed && pending.is_some() {
                             break;
@@ -909,12 +1058,12 @@ async fn run(
                         };
                         completed |= accept_event(
                             &mut image,
-                            &session.clipboard,
+                            &session,
                             &mut update_in_flight,
                             &mut frame_dirty_since,
                             &mut need_full_refresh,
                             next,
-                        )?;
+                        ).await?;
                     }
                 }
                 request = frames.recv() => pending = request,
@@ -945,12 +1094,12 @@ async fn run(
                             };
                             if accept_event(
                                 &mut image,
-                                &session.clipboard,
+                                &session,
                                 &mut update_in_flight,
                                 &mut frame_dirty_since,
                                 &mut need_full_refresh,
                                 next,
-                            )? {
+                            ).await? {
                                 break;
                             }
                         }
@@ -1056,9 +1205,9 @@ impl HeldInputs {
     }
 }
 
-fn accept_event(
+async fn accept_event(
     image: &mut Framebuffer,
-    clipboard: &VncClipboard,
+    session: &Session,
     update_in_flight: &mut bool,
     frame_dirty_since: &mut Option<Instant>,
     need_full_refresh: &mut bool,
@@ -1070,7 +1219,13 @@ fn accept_event(
             return Ok(true);
         }
         VncEvent::Text(text) => {
-            clipboard.receive_remote(text);
+            session.clipboard.receive_remote(text);
+            return Ok(false);
+        }
+        VncEvent::Clipboard(message) => {
+            for reply in session.clipboard.extended(message).into_iter().flatten() {
+                let _ = send(&session.client, X11Event::Clipboard(reply)).await;
+            }
             return Ok(false);
         }
         VncEvent::SetResolution(size) => {
@@ -1160,17 +1315,42 @@ pub(crate) async fn clipboard_active(id: u32, active: bool) -> Result<()> {
 
 pub(crate) async fn clipboard_update(id: u32, text: Option<String>) -> Result<()> {
     let session = get(id).await?;
-    let Some(text) = text else {
-        return Ok(());
-    };
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.len() > MAX_CLIPBOARD_TEXT {
+    let text = text.map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
+    if text
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_CLIPBOARD_TEXT)
+    {
         bail!("剪贴板文本超出 VNC 大小限制");
     }
-    if !session.clipboard.prepare_local_send(&normalized) {
-        return Ok(());
+    if let Some(notification) = session.clipboard.announce_local(text) {
+        send(&session.client, X11Event::Clipboard(notification)).await?;
     }
-    send(&session.client, X11Event::CopyText(normalized)).await
+    Ok(())
+}
+
+pub(crate) async fn clipboard_prepare_paste(id: u32) -> Result<()> {
+    let session = get(id).await?;
+    if let Some(text) = session.clipboard.legacy_paste() {
+        send(&session.client, X11Event::CopyText(text)).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn clipboard_request(id: u32, offer_id: u32) -> Result<()> {
+    let session = get(id).await?;
+    if session.clipboard.request(offer_id)? {
+        send(
+            &session.client,
+            X11Event::Clipboard(ExtendedClipboard::RequestText),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn clipboard_cancel(id: u32) -> Result<()> {
+    get(id).await?.clipboard.cancel();
+    Ok(())
 }
 
 pub(crate) async fn clipboard_event(id: u32, after: u32) -> Result<Option<DesktopClipboardEvent>> {

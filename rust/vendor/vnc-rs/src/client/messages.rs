@@ -1,4 +1,4 @@
-use crate::{PixelFormat, Rect, VncEncoding, VncError};
+use crate::{ExtendedClipboard, PixelFormat, Rect, VncEncoding, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug)]
@@ -9,6 +9,7 @@ pub(super) enum ClientMsg {
     KeyEvent(u32, bool),
     PointerEvent(u16, u16, u8),
     ClientCutText(String),
+    Clipboard(ExtendedClipboard),
     #[cfg(not(target_arch = "wasm32"))]
     SetDesktopSize(crate::DesktopLayout),
 }
@@ -74,6 +75,7 @@ impl ClientMsg {
                 payload.extend_from_slice(s.as_bytes());
                 Ok(())
             }
+            ClientMsg::Clipboard(message) => message.encode(payload),
         }
     }
 
@@ -95,6 +97,7 @@ pub(super) enum ServerMsg {
     SetColorMapEntries,
     Bell,
     ServerCutText(String),
+    Clipboard(Option<ExtendedClipboard>),
 }
 
 impl ServerMsg {
@@ -161,9 +164,16 @@ impl ServerMsg {
                 // +--------------+--------------+--------------+
                 let mut padding = [0; 3];
                 reader.read_exact(&mut padding).await?;
-                Ok(Self::ServerCutText(
-                    crate::limits::string(reader, crate::limits::MAX_TEXT).await?,
-                ))
+                let length = reader.read_i32().await?;
+                if length < 0 {
+                    return Ok(Self::Clipboard(ExtendedClipboard::read(reader, length.unsigned_abs() as usize).await?));
+                }
+                if length as usize > crate::limits::MAX_TEXT {
+                    return Err(VncError::InvalidImageData);
+                }
+                let mut text = vec![0; length as usize];
+                reader.read_exact(&mut text).await?;
+                Ok(Self::ServerCutText(String::from_utf8_lossy(&text).into_owned()))
             }
             _ => Err(VncError::WrongServerMessage),
         }

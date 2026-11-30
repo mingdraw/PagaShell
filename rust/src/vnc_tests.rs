@@ -823,10 +823,12 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
             .unwrap();
 
         // Expect SetDesktopSize (msg 251, 24 bytes for 1 screen) + 1px refresh (10 bytes),
-        // and ClientCutText (msg 6) in either order after resize.
+        // and a legacy ClientCutText only once paste is prepared.
         let mut saw_resize = false;
         let mut saw_cut_text = false;
-        while !saw_resize || !saw_cut_text {
+        let mut saw_copy_marker = false;
+        let mut saw_paste_key = false;
+        while !saw_resize || !saw_paste_key {
             let kind = stream.read_u8().await.unwrap();
             match kind {
                 3 => {
@@ -869,6 +871,7 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
                     saw_resize = true;
                 }
                 6 => {
+                    assert!(saw_copy_marker, "copy must not send ClientCutText");
                     let mut pad = [0u8; 3];
                     stream.read_exact(&mut pad).await.unwrap();
                     let len = stream.read_u32().await.unwrap() as usize;
@@ -887,6 +890,21 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
                     stream.write_u32(remote.len() as u32).await.unwrap();
                     stream.write_all(remote).await.unwrap();
                     saw_cut_text = true;
+                }
+                4 => {
+                    let mut body = [0; 7];
+                    stream.read_exact(&mut body).await.unwrap();
+                    match u32::from_be_bytes(body[3..].try_into().unwrap()) {
+                        97 => {
+                            assert!(!saw_cut_text);
+                            saw_copy_marker = true;
+                        }
+                        118 => {
+                            assert!(saw_cut_text, "text must arrive before paste key");
+                            saw_paste_key = true;
+                        }
+                        key => panic!("unexpected key {key}"),
+                    }
                 }
                 other => panic!("unexpected client msg {other}"),
             }
@@ -922,6 +940,13 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
     clipboard_update(id, Some("你好\r\nworld".into()))
         .await
         .unwrap();
+    input(id, 0, u32::from(b'a'), 1, 0, 0, String::new())
+        .await
+        .unwrap();
+    clipboard_prepare_paste(id).await.unwrap();
+    input(id, 0, u32::from(b'v'), 1, 0, 0, String::new())
+        .await
+        .unwrap();
     let remote = tokio::time::timeout(Duration::from_secs(2), async {
         let mut after = ready.sequence;
         loop {
@@ -939,4 +964,158 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
 
     disconnect(id).await;
     worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn vnc_extended_clipboard_only_sends_and_reads_text_on_request() {
+    use ExtendedClipboard as Clip;
+    const CAPS: u32 = 1 << 24;
+    const FEATURES: u32 = Clip::TEXT | Clip::REQUEST | Clip::PEEK | Clip::NOTIFY | Clip::PROVIDE;
+
+    async fn send_extension(stream: &mut TcpStream, flags: u32, body: &[u8]) {
+        let mut message = vec![3, 0, 0, 0];
+        message.extend_from_slice(&(-(4 + body.len() as i32)).to_be_bytes());
+        message.extend_from_slice(&flags.to_be_bytes());
+        message.extend_from_slice(body);
+        stream.write_all(&message).await.unwrap();
+    }
+
+    async fn read_message(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        loop {
+            match stream.read_u8().await.unwrap() {
+                3 => {
+                    let mut refresh = [0; 9];
+                    stream.read_exact(&mut refresh).await.unwrap();
+                }
+                4 => {
+                    let mut key = vec![0; 7];
+                    stream.read_exact(&mut key).await.unwrap();
+                    return (4, key);
+                }
+                6 => {
+                    let mut pad = [0; 3];
+                    stream.read_exact(&mut pad).await.unwrap();
+                    let len = stream.read_i32().await.unwrap();
+                    assert!(
+                        (-1024..=-4).contains(&len),
+                        "expected bounded Extended Clipboard"
+                    );
+                    let mut body = vec![0; (-len) as usize];
+                    stream.read_exact(&mut body).await.unwrap();
+                    return (6, body);
+                }
+                kind => panic!("unexpected client message {kind}"),
+            }
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (negotiated, ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        initialize(&mut stream, 8, false).await;
+        send_extension(&mut stream, CAPS | FEATURES, &[0; 4]).await;
+        let (kind, caps) = read_message(&mut stream).await;
+        assert_eq!(kind, 6);
+        assert_eq!(caps[..4], (CAPS | FEATURES).to_be_bytes());
+        assert_eq!(caps[4..], [0; 4], "no unsolicited text size");
+        negotiated.send(()).unwrap();
+
+        let (kind, notify) = read_message(&mut stream).await;
+        assert_eq!(
+            (kind, notify),
+            (6, (Clip::NOTIFY | Clip::TEXT).to_be_bytes().into())
+        );
+        let (kind, _) = read_message(&mut stream).await;
+        assert_eq!(
+            kind, 4,
+            "no PROVIDE before the peer requests the local copy"
+        );
+        send_extension(&mut stream, Clip::REQUEST | Clip::TEXT, &[]).await;
+        let (kind, provided) = read_message(&mut stream).await;
+        assert_eq!(kind, 6);
+        assert_eq!(provided[..4], (Clip::PROVIDE | Clip::TEXT).to_be_bytes());
+        assert!(provided.len() > 4);
+
+        send_extension(&mut stream, Clip::NOTIFY | Clip::TEXT, &[]).await;
+        let (kind, _) = read_message(&mut stream).await;
+        assert_eq!(kind, 4, "no REQUEST when the peer only announces a copy");
+        let (kind, requested) = read_message(&mut stream).await;
+        assert_eq!(
+            (kind, requested),
+            (6, (Clip::REQUEST | Clip::TEXT).to_be_bytes().into())
+        );
+        send_extension(&mut stream, Clip::PROVIDE | Clip::TEXT, &provided[4..]).await;
+        let mut sink = [0; 32];
+        while stream.read(&mut sink).await.unwrap_or(0) > 0 {}
+    });
+
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        ready.await.unwrap();
+        clipboard_active(id, true).await.unwrap();
+        let started = clipboard_event(id, 0).await.unwrap().unwrap();
+        clipboard_update(id, Some("中文 😀\nsecond line".into()))
+            .await
+            .unwrap();
+        clipboard_prepare_paste(id).await.unwrap(); // No legacy push on the negotiated extension.
+        input(id, 0, u32::from(b'v'), 1, 0, 0, String::new())
+            .await
+            .unwrap();
+        let offer = clipboard_event(id, started.sequence)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer.kind, 5);
+        assert!(offer.text.is_none());
+        input(id, 0, u32::from(b'a'), 1, 0, 0, String::new())
+            .await
+            .unwrap();
+        clipboard_request(id, offer.offer_id).await.unwrap();
+        let result = clipboard_event(id, offer.sequence).await.unwrap().unwrap();
+        assert_eq!(result.offer_id, offer.offer_id);
+        assert_eq!(result.text.as_deref(), Some("中文 😀\nsecond line"));
+    })
+    .await
+    .unwrap();
+    disconnect(id).await;
+    server.await.unwrap();
+}
+
+#[test]
+fn vnc_delayed_reply_cannot_satisfy_a_new_clipboard_offer() {
+    use ExtendedClipboard as Clip;
+
+    let clipboard = VncClipboard::new();
+    clipboard.set_active(true);
+    clipboard.extended(Clip::Capabilities(
+        Clip::TEXT | Clip::REQUEST | Clip::PROVIDE,
+    ));
+    clipboard.extended(Clip::Notify(true));
+    let first = clipboard.events.borrow().offer_id;
+    assert!(clipboard.request(first).unwrap());
+
+    clipboard.extended(Clip::Notify(true));
+    let second = clipboard.events.borrow().offer_id;
+    assert_ne!(first, second);
+    assert!(!clipboard.request(second).unwrap()); // Queued behind the ID-less reply.
+    let [request, _] = clipboard.extended(Clip::Provide(Some("old".into())));
+    assert!(matches!(request, Some(Clip::RequestText)));
+    assert_eq!(clipboard.events.borrow().kind, 5);
+
+    clipboard.extended(Clip::Provide(Some("new".into())));
+    let received = clipboard.events.borrow();
+    assert_eq!(received.kind, 1);
+    assert_eq!(received.offer_id, second);
+    assert_eq!(received.text.as_deref(), Some("new"));
 }

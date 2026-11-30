@@ -1031,6 +1031,10 @@ pub(crate) async fn clipboard_cancel(id: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn clipboard_request(id: u32, offer_id: u32) -> Result<()> {
+    session(id).await?.clipboard.request(offer_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     result: connector::ConnectionResult,
@@ -1526,6 +1530,8 @@ async fn run_stage(
                     match command {
                         Some(ClipboardCommand::Protocol(message)) => clipboard.process(&mut stage, message),
                         Some(ClipboardCommand::Publish(local)) => clipboard.publish(&mut stage, local),
+                        Some(ClipboardCommand::DescribeFiles(offer_id)) => clipboard.describe_files(&mut stage, offer_id),
+                        Some(ClipboardCommand::Request(offer_id)) => clipboard.request_paste(&mut stage, offer_id),
                         Some(ClipboardCommand::Barrier(reply)) => { let _ = reply.send(()); continue; }
                         None => break,
                     }

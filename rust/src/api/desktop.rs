@@ -24,9 +24,14 @@ pub struct DesktopHandshake {
 #[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
 pub struct DesktopClipboardEvent {
     pub sequence: u32,
-    /// 0: ready, 1: Unicode text, 2: cached files, 3: receiving, 4: error.
+    /// 0: ready, 1: text, 2: cached files, 3: receiving, 4: error,
+    /// 5: text offer, 6: file offer, 7: offer cleared.
     pub kind: u8,
+    /// Nonzero for an offer and the information returned for that offer.
+    #[cfg_attr(any(windows, test), serde(default))]
+    pub offer_id: u32,
     pub text: Option<String>,
+    /// File names on an offer (kind 6), local cache paths on completion (kind 2).
     pub files: Vec<String>,
     pub transferred: u64,
     pub total: u64,
@@ -57,6 +62,11 @@ pub async fn desktop_clipboard_event(
 ) -> Result<Option<DesktopClipboardEvent>> {
     route_worker!(session_id, clipboard_event(after_sequence));
     crate::desktop::clipboard_event(session_id, after_sequence).await
+}
+
+pub async fn desktop_clipboard_request(session_id: u32, offer_id: u32) -> Result<()> {
+    route_worker!(session_id, clipboard_request(offer_id));
+    crate::desktop::clipboard_request(session_id, offer_id).await
 }
 
 pub async fn desktop_clipboard_cancel(session_id: u32) -> Result<()> {

@@ -208,6 +208,7 @@
 //! dual licensed as above, without any additional terms or conditions.
 
 pub mod client;
+mod clipboard;
 mod codec;
 pub mod config;
 mod desktop;
@@ -217,6 +218,7 @@ pub use desktop::*;
 
 pub use client::VncClient;
 pub use client::VncConnector;
+pub use clipboard::ExtendedClipboard;
 pub use config::*;
 pub use error::*;
 pub use event::*;

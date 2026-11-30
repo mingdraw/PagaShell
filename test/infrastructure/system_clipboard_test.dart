@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/rdp/rdp_clipboard.dart';
@@ -8,7 +10,10 @@ void main() {
   const channel = MethodChannel('pagashell/clipboard');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    channel.setMethodCallHandler(null);
+  });
 
   test('文件和 Unicode 保留，未变更复用快照，条件写入拒绝不覆盖缓存', () async {
     final calls = <MethodCall>[];
@@ -66,5 +71,53 @@ void main() {
     );
     expect(result!.content.text, isNull);
     expect((await clipboard.read()).content.files, ['/tmp/file']);
+  });
+
+  test('系统先收到格式声明，只有请求内容时才读取对应远端项', () async {
+    String? id;
+    final clipboard = SystemClipboard();
+    var reads = 0;
+    final copy = ClipboardOffer(
+      fileCount: 2,
+      read: () async {
+        reads++;
+        return const ClipboardContent(files: ['/tmp/file', '/tmp/目录']);
+      },
+    );
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'offer') {
+        final args = call.arguments! as Map<Object?, Object?>;
+        expect(args['expectedChangeId'], 'local-1');
+        expect(args['fileCount'], 2);
+        expect(args, isNot(contains('text')));
+        id = args['id']! as String;
+        return 'remote:$id';
+      }
+      return null;
+    });
+
+    final snapshot = await clipboard.offer(copy, expectedChangeId: 'local-1');
+    expect(snapshot?.isRemoteOffer, isTrue);
+    expect((await clipboard.read()).content.files, isEmpty);
+    expect(reads, 0);
+
+    Future<Object?> nativePaste() async {
+      const codec = StandardMethodCodec();
+      final reply = Completer<ByteData?>();
+      await messenger.handlePlatformMessage(
+        channel.name,
+        codec.encodeMethodCall(MethodCall('materialize', id)),
+        reply.complete,
+      );
+      return codec.decodeEnvelope((await reply.future)!);
+    }
+
+    expect(await nativePaste(), {
+      'text': null,
+      'files': ['/tmp/file', '/tmp/目录'],
+    });
+    clipboard.revoke(copy);
+    expect(await nativePaste(), isNull);
+    expect(reads, 1);
   });
 }

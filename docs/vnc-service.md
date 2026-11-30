@@ -13,11 +13,13 @@
 
 显示默认按窗口缩放并保留宽高比（支持最高 5K/6K Retina 及 2400 万像素画面）。在网络延迟较高、丢包或带宽受限时，自适应画质可自动降低刷新节奏并动态切换至 16-bit RGB565 以维持操作流畅，也可在顶部工具栏或展开后的全屏固定栏手动切换「自动 / 高画质 / 均衡 / 流畅」。VNC 不提供 SFTP 或 SSH 端口转发入口。
 
+支持 [Extended Clipboard](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#extended-clipboard-pseudo-encoding) 的服务端在复制时只通告有新文本，读取时才传输文本。对仅支持旧版剪贴板的服务端，请在远程画面内使用粘贴快捷键发送本机文本；对端仍可能在复制时主动推送文本。VNC 剪贴板只支持文字。
+
 ## 支持范围
 
 - 支持 [RFB 3.3 / 3.7 / 3.8](https://www.rfc-editor.org/rfc/rfc6143) 与 macOS 屏幕共享（`RFB 3.889`）。
 - 支持 **Apple Remote Desktop（ARD，安全类型 30）** Diffie-Hellman + AES-128 账号密码认证、标准 VNC 密码认证（安全类型 2）和无认证模式（安全类型 1）。
-- 支持 RFB `ExtendedDesktopSize (-308)` 动态分辨率协商、`ServerCutText` / `ClientCutText` 双向文本剪贴板同步（含 UTF-8 / Latin-1 兼容与回环抑制）、实时网络信号/延迟监测与自适应画质（动态 `SetPixelFormat` RGB565 + 帧率节奏调节）。
+- 支持 RFB `ExtendedDesktopSize (-308)` 动态分辨率协商、Extended Clipboard 和旧版 `ServerCutText` / `ClientCutText` 双向文本剪贴板（含 UTF-8 / Latin-1 兼容与回环抑制）、实时网络信号/延迟监测与自适应画质（动态 `SetPixelFormat` RGB565 + 帧率节奏调节）。
 - 标准 VNC 与 ARD 会话画面及输入本身不经 TLS 加密；公网或跨网段访问建议搭配 SSH 网关（核验主机密钥）或[Page 网关](page-gateway.md)（支持 TLS）。
 - 暂不支持 VNC TLS / VeNCrypt、Tight/JPEG 或文件剪贴板/文件传输。请确认服务端启用了兼容的 RFB 或 macOS 屏幕共享方式。
 

@@ -171,6 +171,30 @@ pub async fn vnc_clipboard_event(
     crate::vnc::clipboard_event(session_id, after_sequence).await
 }
 
+pub async fn vnc_clipboard_request(session_id: u32, offer_id: u32) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.clipboard_request(offer_id).await;
+    }
+    crate::vnc::clipboard_request(session_id, offer_id).await
+}
+
+pub async fn vnc_clipboard_prepare_paste(session_id: u32) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.clipboard_prepare_paste().await;
+    }
+    crate::vnc::clipboard_prepare_paste(session_id).await
+}
+
+pub async fn vnc_clipboard_cancel(session_id: u32) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.clipboard_cancel().await;
+    }
+    crate::vnc::clipboard_cancel(session_id).await
+}
+
 pub async fn vnc_disconnect(session_id: u32) -> Result<()> {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     crate::desktop_texture::pagashell_rdp_texture_detach(session_id);

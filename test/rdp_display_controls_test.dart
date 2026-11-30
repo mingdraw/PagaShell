@@ -577,41 +577,6 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('剪贴板文本可键入，换行文本在明确确认后才发送', (tester) async {
-    final session = await _panel(tester);
-    await _choose(tester, '1280 × 800');
-    var clipboardText = '中文字串';
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-      return call.method == 'Clipboard.getData'
-          ? {'text': clipboardText}
-          : null;
-    });
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
-    );
-    final button = find.byKey(const ValueKey('rdp-type-clipboard'));
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    expect(session.texts, ['中文字串']);
-
-    clipboardText = 'first\r\nsecond\tthird';
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    expect(session.texts, hasLength(1));
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
-    expect(session.texts, hasLength(1));
-
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('继续键入'));
-    await tester.pumpAndSettle();
-    expect(session.texts, ['中文字串', 'first\nsecond\tthird']);
-    await tester.pumpWidget(const SizedBox.shrink());
-    await session.close();
-  });
-
   testWidgets('全屏快捷键释放远端修饰键并截获 Enter，Esc 仍发送到远端', (tester) async {
     var toggles = 0;
     final session = await _panel(tester, onToggleFullscreen: () => toggles++);

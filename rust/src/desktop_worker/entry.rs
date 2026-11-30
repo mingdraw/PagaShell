@@ -437,10 +437,21 @@ async fn invoke(
                 vnc::clipboard_event(session_id, after).await?,
             ));
         }
+        (SessionKind::Rdp(session_id), Request::ClipboardReadOffer { offer_id }) => {
+            desktop::clipboard_request(session_id, offer_id).await?;
+        }
+        (SessionKind::Vnc(session_id), Request::ClipboardReadOffer { offer_id }) => {
+            vnc::clipboard_request(session_id, offer_id).await?;
+        }
+        (SessionKind::Vnc(session_id), Request::ClipboardPreparePaste) => {
+            vnc::clipboard_prepare_paste(session_id).await?;
+        }
         (SessionKind::Rdp(session_id), Request::ClipboardCancel) => {
             desktop::clipboard_cancel(session_id).await?;
         }
-        (SessionKind::Vnc(_), Request::ClipboardCancel) => {}
+        (SessionKind::Vnc(session_id), Request::ClipboardCancel) => {
+            vnc::clipboard_cancel(session_id).await?;
+        }
         (SessionKind::Rdp(session_id), Request::Probe) => desktop::probe(session_id).await?,
         (SessionKind::Vnc(session_id), Request::Probe) => vnc::probe(session_id).await?,
         _ => bail!("桌面会话进程状态无效"),

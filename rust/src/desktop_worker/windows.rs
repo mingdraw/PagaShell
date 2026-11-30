@@ -567,6 +567,14 @@ impl Worker {
         self.done(Request::ClipboardCancel).await
     }
 
+    pub(crate) async fn clipboard_request(&self, offer_id: u32) -> Result<()> {
+        self.done(Request::ClipboardReadOffer { offer_id }).await
+    }
+
+    pub(crate) async fn clipboard_prepare_paste(&self) -> Result<()> {
+        self.done(Request::ClipboardPreparePaste).await
+    }
+
     pub(crate) async fn close(&self) {
         if !self.closing.swap(true, Ordering::AcqRel) {
             let _ = self.client.call(Request::Close, CLOSE_GRACE).await;

@@ -5,11 +5,116 @@ import Darwin
 import Security
 import SystemConfiguration
 
+private final class MacClipboardOffer: NSObject, NSPasteboardItemDataProvider {
+  static let marker = NSPasteboard.PasteboardType("com.pagashell.remote-clipboard")
+
+  let id: String
+  let type: NSPasteboard.PasteboardType
+  private let fileCount: Int
+  private var fileIndices: [ObjectIdentifier: Int] = [:]
+  private weak var channel: FlutterMethodChannel?
+  private var valid = true
+  private var requested = false
+  private var finished = false
+  private var serving = false
+  private var data: [String: Any]?
+  private var retryBoard: NSPasteboard?
+
+  init(id: String, fileCount: Int, channel: FlutterMethodChannel) {
+    self.id = id
+    self.fileCount = fileCount
+    self.type = fileCount == 0 ? .string : .fileURL
+    self.channel = channel
+  }
+
+  func makeItems() -> [NSPasteboardItem] {
+    (0..<max(1, fileCount)).map { index in
+      let item = NSPasteboardItem()
+      if index == 0 {
+        item.setString(id, forType: Self.marker)
+      }
+      if fileCount > 0 {
+        fileIndices[ObjectIdentifier(item)] = index
+      }
+      item.setDataProvider(self, forTypes: [type])
+      return item
+    }
+  }
+
+  func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+    valid = false
+    retryBoard = nil
+  }
+
+  private func value(at index: Int, in data: [String: Any]) -> String? {
+    if type == .string {
+      return data["text"] as? String
+    }
+    guard let paths = data["files"] as? [String], paths.count == fileCount,
+          (paths[index] as NSString).isAbsolutePath else { return nil }
+    return URL(fileURLWithPath: paths[index]).absoluteString
+  }
+
+  private func materialized(_ reply: Any?) {
+    data = reply as? [String: Any]
+    finished = true
+    guard let board = retryBoard, let data else { return }
+    retryBoard = nil
+    // AppKit doesn't call a provider again after it returned without data.
+    // Replace an offer which was already read, if the user has not copied
+    // anything else while the transfer finished in the background.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.valid, board.string(forType: Self.marker) == self.id else { return }
+      let values = (0..<max(1, self.fileCount)).compactMap { self.value(at: $0, in: data) }
+      guard values.count == max(1, self.fileCount) else { return }
+      let items = values.enumerated().map { index, value in
+        let item = NSPasteboardItem()
+        if index == 0 { item.setString(self.id, forType: Self.marker) }
+        item.setString(value, forType: self.type)
+        return item
+      }
+      board.clearContents()
+      _ = board.writeObjects(items)
+    }
+  }
+
+  func pasteboard(
+    _ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+    provideDataForType type: NSPasteboard.PasteboardType
+  ) {
+    // The offer is owned by the platform thread. Keep its run loop servicing
+    // Flutter replies while the system pasteboard waits for this format.
+    guard valid, !serving, type == self.type, let channel else { return }
+    if retryBoard != nil && !finished { return }
+    serving = true
+    defer { serving = false }
+    if !requested {
+      requested = true
+      channel.invokeMethod("materialize", arguments: id) { [weak self] reply in
+        self?.materialized(reply)
+      }
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 4
+    while valid, !finished, ProcessInfo.processInfo.systemUptime < deadline {
+      _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+    }
+    guard valid else { return }
+    if !finished {
+      retryBoard = pasteboard
+    } else if let data,
+              let index = (type == .string ? 0 : fileIndices[ObjectIdentifier(item)]),
+              let value = value(at: index, in: data) {
+      item.setString(value, forType: type)
+    }
+  }
+}
+
 class MainFlutterWindow: NSWindow {
   private var customTitleBarHeight: CGFloat?
   private var windowChannel: FlutterMethodChannel?
   private var filesChannel: FlutterMethodChannel?
   private var clipboardChannel: FlutterMethodChannel?
+  private var clipboardOffer: MacClipboardOffer?
   private var systemProxyChannel: FlutterMethodChannel?
   private var trayChannel: FlutterMethodChannel?
   private var rdpTextures: MacRdpTextureRegistry?
@@ -43,13 +148,20 @@ class MainFlutterWindow: NSWindow {
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
     clipboardChannel = clipboard
-    clipboard.setMethodCallHandler { call, result in
+    clipboard.setMethodCallHandler { [weak self, weak clipboard] call, result in
+      guard let self, let clipboard else { result(nil); return }
       let pasteboard = NSPasteboard.general
       let args = call.arguments as? [String: Any] ?? [:]
+      let deferredId = pasteboard.string(forType: MacClipboardOffer.marker)
+      let change = deferredId.map { "remote:\($0)" } ?? String(pasteboard.changeCount)
       if call.method == "read" {
-        let change = String(pasteboard.changeCount)
         if args["afterChangeId"] as? String == change {
           result(nil)
+          return
+        }
+        // Polling our own lazy offer must never fetch it or echo it to a peer.
+        if deferredId != nil {
+          result(["changeId": change, "text": NSNull(), "files": [String](), "remoteOffer": true])
           return
         }
         let urls = pasteboard.readObjects(
@@ -69,8 +181,26 @@ class MainFlutterWindow: NSWindow {
         result(["changeId": change, "text": text as Any? ?? NSNull(), "files": paths])
         return
       }
+      if call.method == "offer" {
+        guard args["expectedChangeId"] as? String == change else { result(nil); return }
+        guard let id = args["id"] as? String, let fileCount = args["fileCount"] as? Int,
+              (0...4096).contains(fileCount) else {
+          result(FlutterError(code: "clipboard_invalid", message: "Invalid clipboard offer", details: nil))
+          return
+        }
+        let offer = MacClipboardOffer(id: id, fileCount: fileCount, channel: clipboard)
+        let items = offer.makeItems()
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects(items) else {
+          result(FlutterError(code: "clipboard_write", message: "Clipboard write failed", details: nil))
+          return
+        }
+        self.clipboardOffer = offer
+        result("remote:\(id)")
+        return
+      }
       if call.method == "write" {
-        guard args["expectedChangeId"] as? String == String(pasteboard.changeCount) else {
+        guard args["expectedChangeId"] as? String == change else {
           result(nil)
           return
         }
@@ -82,6 +212,7 @@ class MainFlutterWindow: NSWindow {
           return
         }
         pasteboard.clearContents()
+        self.clipboardOffer = nil
         var ok = true
         if !paths.isEmpty {
           ok = pasteboard.writeObjects(paths.map { NSURL(fileURLWithPath: $0) })

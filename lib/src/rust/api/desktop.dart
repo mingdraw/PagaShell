@@ -39,6 +39,14 @@ Future<DesktopClipboardEvent?> desktopClipboardEvent({
   afterSequence: afterSequence,
 );
 
+Future<void> desktopClipboardRequest({
+  required int sessionId,
+  required int offerId,
+}) => RustLib.instance.api.crateApiDesktopDesktopClipboardRequest(
+  sessionId: sessionId,
+  offerId: offerId,
+);
+
 Future<void> desktopClipboardCancel({required int sessionId}) => RustLib
     .instance
     .api
@@ -192,9 +200,15 @@ Future<void> desktopDisconnect({required int sessionId}) =>
 class DesktopClipboardEvent {
   final int sequence;
 
-  /// 0: ready, 1: Unicode text, 2: cached files, 3: receiving, 4: error.
+  /// 0: ready, 1: text, 2: cached files, 3: receiving, 4: error,
+  /// 5: text offer, 6: file offer, 7: offer cleared.
   final int kind;
+
+  /// Nonzero for an offer and the information returned for that offer.
+  final int offerId;
   final String? text;
+
+  /// File names on an offer (kind 6), local cache paths on completion (kind 2).
   final List<String> files;
   final BigInt transferred;
   final BigInt total;
@@ -203,6 +217,7 @@ class DesktopClipboardEvent {
   const DesktopClipboardEvent({
     required this.sequence,
     required this.kind,
+    required this.offerId,
     this.text,
     required this.files,
     required this.transferred,
@@ -217,6 +232,7 @@ class DesktopClipboardEvent {
   int get hashCode =>
       sequence.hashCode ^
       kind.hashCode ^
+      offerId.hashCode ^
       text.hashCode ^
       files.hashCode ^
       transferred.hashCode ^
@@ -230,6 +246,7 @@ class DesktopClipboardEvent {
           runtimeType == other.runtimeType &&
           sequence == other.sequence &&
           kind == other.kind &&
+          offerId == other.offerId &&
           text == other.text &&
           files == other.files &&
           transferred == other.transferred &&

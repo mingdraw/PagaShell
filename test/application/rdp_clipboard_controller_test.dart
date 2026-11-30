@@ -159,6 +159,136 @@ void main() {
     controller.dispose();
     await tester.pump();
   });
+  for (final files in [false, true]) {
+    testWidgets('远端${files ? '文件' : '文字'}复制只登记，系统读取时才请求内容', (tester) async {
+      initialize();
+      controller.setActive(true);
+      await tester.pump();
+      const id = 17;
+      session.clipboardOutput.add(
+        RdpClipboardEvent(
+          kind: files
+              ? RdpClipboardEventKind.fileOffer
+              : RdpClipboardEventKind.textOffer,
+          offerId: id,
+          content: files
+              ? const ClipboardContent(files: ['中文.txt', '文件夹'])
+              : const ClipboardContent(),
+        ),
+      );
+      await tester.pump();
+      final copy = local.pendingOffer!;
+      expect(copy.fileCount, files ? 2 : 0);
+      expect(local.writes, isEmpty);
+      expect(session.clipboardRequests, isEmpty);
+
+      controller.setForeground(false); // Paste into a different application.
+      final first = copy.read();
+      final second = copy.read();
+      expect(session.clipboardRequests, [id]);
+      final payload = files
+          ? const ClipboardContent(
+              files: ['/tmp/cache/中文.txt', '/tmp/cache/文件夹'],
+            )
+          : const ClipboardContent(text: '远端文字 😀');
+      session.clipboardOutput.add(
+        RdpClipboardEvent(
+          kind: files
+              ? RdpClipboardEventKind.files
+              : RdpClipboardEventKind.text,
+          offerId: id,
+          content: payload,
+        ),
+      );
+      expect(await first, same(payload));
+      expect(await second, same(payload));
+      expect(session.clipboardChanges, hasLength(1));
+      expect(errors, isEmpty);
+      controller.dispose();
+      await tester.pump();
+    });
+  }
+
+  testWidgets('新远端复制可以替换仍在登记的旧项，旧回包无法满足粘贴', (tester) async {
+    final clipboard = _ObservableClipboard();
+    initialize(clipboard);
+    addTearDown(clipboard.events.close);
+    controller.setActive(true);
+    await tester.pump();
+    final firstRegistration = Completer<void>();
+    clipboard.writeReply = firstRegistration.future;
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.textOffer,
+        offerId: 1,
+      ),
+    );
+    await tester.pump();
+    final first = clipboard.pendingOffer!;
+    final stale = first.read();
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.textOffer,
+        offerId: 2,
+      ),
+    );
+    firstRegistration.complete();
+    await tester.pump();
+    expect(await stale, isNull);
+    final current = clipboard.pendingOffer!;
+    expect(current, isNot(same(first)));
+    final paste = current.read();
+    expect(session.clipboardRequests, [1, 2]);
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.text,
+        offerId: 1,
+        content: ClipboardContent(text: 'stale'),
+      ),
+    );
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.text,
+        offerId: 2,
+        content: ClipboardContent(text: 'current'),
+      ),
+    );
+    expect((await paste)?.text, 'current');
+    expect(session.clipboardChanges, hasLength(1));
+    controller.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('撤销剪贴板项后释放等待，剩余系统占位不会回传', (tester) async {
+    initialize();
+    controller.setActive(true);
+    await tester.pump();
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.textOffer,
+        offerId: 12,
+      ),
+    );
+    await tester.pump();
+    final copy = local.pendingOffer!;
+    final paste = copy.read();
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(kind: RdpClipboardEventKind.offerCleared),
+    );
+    expect(await paste, isNull);
+    expect(local.pendingOffer, isNull);
+    controller.setActive(false);
+    await tester.pump();
+    controller.setActive(true);
+    await tester.pump();
+    expect(await copy.read(), isNull);
+    expect(session.clipboardRequests, [12]);
+    expect(session.clipboardChanges, hasLength(1));
+    expect(errors, isEmpty);
+    controller.dispose();
+    await tester.pump();
+  });
+
   testWidgets('后台页签停止读写，恢复时只发布当前本机内容', (tester) async {
     initialize();
     controller.setActive(true);
@@ -393,6 +523,19 @@ class _ObservableClipboard extends FakeLocalClipboard
   void copy(ClipboardContent content) {
     super.copy(content);
     events.add(null);
+  }
+
+  @override
+  Future<ClipboardSnapshot?> offer(
+    ClipboardOffer copy, {
+    required String expectedChangeId,
+  }) async {
+    final snapshot = await super.offer(
+      copy,
+      expectedChangeId: expectedChangeId,
+    );
+    await writeReply;
+    return snapshot;
   }
 
   @override

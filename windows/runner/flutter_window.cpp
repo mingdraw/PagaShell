@@ -14,9 +14,21 @@
 #include <vector>
 #include <shlobj.h>
 #include <flutter/event_stream_handler_functions.h>
+#include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
+
+struct RemoteClipboardOffer {
+  std::string id;
+  std::string change;
+  UINT format;
+  bool requested = false;
+  bool finished = false;
+  bool rendering = false;
+  bool valid = true;
+  std::optional<flutter::EncodableMap> data;
+};
 
 namespace {
 using Value = flutter::EncodableValue;
@@ -54,10 +66,10 @@ const Value* Argument(const Map& args, const char* name) {
   return found == args.end() ? nullptr : &found->second;
 }
 
-bool SameChange(const Map& args, const char* key) {
+bool SameChange(const Map& args, const char* key, const std::string& change) {
   const auto* value = Argument(args, key);
   const auto* text = value ? std::get_if<std::string>(value) : nullptr;
-  return text && *text == std::to_string(GetClipboardSequenceNumber());
+  return text && *text == change;
 }
 
 bool PutClipboard(UINT format, const void* bytes, size_t size) {
@@ -71,11 +83,97 @@ bool PutClipboard(UINT format, const void* bytes, size_t size) {
   return true;
 }
 
-void ClipboardCall(HWND window, const flutter::MethodCall<Value>& call,
+std::optional<std::vector<uint8_t>> ClipboardDropData(const List& files) {
+  if (files.empty() || files.size() > 4096) return std::nullopt;
+  std::vector<wchar_t> paths;
+  for (const auto& file : files) {
+    const auto* value = std::get_if<std::string>(&file);
+    const auto path = value ? Wide(*value) : std::wstring();
+    if (path.empty() || path.size() > 32767 || path.find(L'\0') != std::wstring::npos ||
+        paths.size() + path.size() > kMaxText) return std::nullopt;
+    paths.insert(paths.end(), path.begin(), path.end());
+    paths.push_back(L'\0');
+  }
+  paths.push_back(L'\0');
+  std::vector<uint8_t> bytes(sizeof(DROPFILES) + paths.size() * sizeof(wchar_t), 0);
+  DROPFILES drop{};
+  drop.pFiles = sizeof(DROPFILES);
+  drop.fWide = TRUE;
+  std::memcpy(bytes.data(), &drop, sizeof(drop));
+  std::memcpy(bytes.data() + sizeof(drop), paths.data(), paths.size() * sizeof(wchar_t));
+  return bytes;
+}
+
+void RenderClipboardOffer(HWND window, UINT format,
+                          std::shared_ptr<RemoteClipboardOffer> copy,
+                          flutter::MethodChannel<Value>* channel) {
+  if (!copy || !channel || !copy->valid || copy->rendering || copy->format != format) return;
+  copy->rendering = true;
+  struct Rendering { bool& flag; ~Rendering() { flag = false; } } rendering{copy->rendering};
+  if (!copy->requested) {
+    copy->requested = true;
+    const std::weak_ptr<RemoteClipboardOffer> weak = copy;
+    const auto done = [weak](const Value* result) {
+      if (auto pending = weak.lock()) {
+        if (const auto* map = result ? std::get_if<Map>(result) : nullptr) pending->data = *map;
+        pending->finished = true;
+      }
+    };
+    channel->InvokeMethod("materialize", std::make_unique<Value>(copy->id),
+        std::make_unique<flutter::MethodResultFunctions<Value>>(
+            done, [done](const std::string&, const std::string&, const Value*) { done(nullptr); },
+            [done] { done(nullptr); }));
+  }
+  // WM_RENDERFORMAT is synchronous to the paste target. Keep servicing Flutter
+  // and window work with a bounded wait; an ongoing file transfer can finish
+  // in the background for the next paste if the target's wait is too short.
+  const ULONGLONG deadline = GetTickCount64() + 4000;
+  while (copy->valid && !copy->finished) {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) break;
+    MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
+                               QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    MSG pending{};
+    if (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+      if (pending.message == WM_QUIT) {
+        PostQuitMessage(static_cast<int>(pending.wParam));
+        return;
+      }
+      TranslateMessage(&pending);
+      DispatchMessageW(&pending);
+    }
+  }
+  if (!copy->valid || !copy->data || GetClipboardOwner() != window) return;
+  // The target already holds the clipboard open during WM_RENDERFORMAT.
+  if (format == CF_HDROP) {
+    const auto* files = Argument(*copy->data, "files");
+    if (const auto* paths = files ? std::get_if<List>(files) : nullptr) {
+      if (auto bytes = ClipboardDropData(*paths)) PutClipboard(format, bytes->data(), bytes->size());
+    }
+  } else {
+    const auto* value = Argument(*copy->data, "text");
+    if (const auto* text = value ? std::get_if<std::string>(value) : nullptr) {
+      auto wide = Wide(*text);
+      wide.push_back(L'\0');
+      PutClipboard(format, wide.data(), wide.size() * sizeof(wchar_t));
+    }
+  }
+}
+
+void ClipboardCall(HWND window, std::shared_ptr<RemoteClipboardOffer>& remote,
+                   const flutter::MethodCall<Value>& call,
                    std::unique_ptr<Result> result) {
   const auto* args = call.arguments() ? std::get_if<Map>(call.arguments()) : nullptr;
-  if (!args || (call.method_name() != "read" && call.method_name() != "write")) {
+  if (!args || (call.method_name() != "read" && call.method_name() != "write" &&
+                call.method_name() != "offer")) {
     result->NotImplemented();
+    return;
+  }
+  if (call.method_name() == "read" && remote && GetClipboardOwner() == window) {
+    if (SameChange(*args, "afterChangeId", remote->change)) result->Success();
+    else result->Success(Value(Map{{Value("changeId"), Value(remote->change)},
+        {Value("text"), Value()}, {Value("files"), Value(List{})},
+        {Value("remoteOffer"), Value(true)}}));
     return;
   }
   if (!OpenClipboard(window)) {
@@ -83,9 +181,10 @@ void ClipboardCall(HWND window, const flutter::MethodCall<Value>& call,
     return;
   }
   struct Close { ~Close() { CloseClipboard(); } } close;
+  const auto change = remote && GetClipboardOwner() == window
+      ? remote->change : std::to_string(GetClipboardSequenceNumber());
   if (call.method_name() == "read") {
-    if (SameChange(*args, "afterChangeId")) { result->Success(); return; }
-    const auto change = std::to_string(GetClipboardSequenceNumber());
+    if (SameChange(*args, "afterChangeId", change)) { result->Success(); return; }
     List files;
     Value text;
     if (auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
@@ -117,7 +216,35 @@ void ClipboardCall(HWND window, const flutter::MethodCall<Value>& call,
         {Value("text"), text}, {Value("files"), Value(files)}}));
     return;
   }
-  if (!SameChange(*args, "expectedChangeId")) { result->Success(); return; }
+  if (!SameChange(*args, "expectedChangeId", change)) { result->Success(); return; }
+  if (call.method_name() == "offer") {
+    const auto* id_value = Argument(*args, "id");
+    const auto* file_value = Argument(*args, "files");
+    const auto* id = id_value ? std::get_if<std::string>(id_value) : nullptr;
+    const auto* files = file_value ? std::get_if<bool>(file_value) : nullptr;
+    if (!id || !files) { result->Error("clipboard_invalid", "Invalid clipboard offer"); return; }
+    if (!EmptyClipboard()) { result->Error("clipboard_write", "Clipboard write failed"); return; }
+    auto offer = std::make_shared<RemoteClipboardOffer>();
+    offer->id = *id;
+    offer->format = *files ? CF_HDROP : CF_UNICODETEXT;
+    // Suppress clipboard history/cloud sync from consuming the offer on copy.
+    const DWORD marker = 0;
+    PutClipboard(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
+                 &marker, sizeof(marker));
+    SetClipboardData(offer->format, nullptr);
+    if (!IsClipboardFormatAvailable(offer->format)) {
+      result->Error("clipboard_write", "Clipboard offer failed");
+      return;
+    }
+    if (*files) {
+      const DWORD effect = DROPEFFECT_COPY;
+      PutClipboard(RegisterClipboardFormatW(L"Preferred DropEffect"), &effect, sizeof(effect));
+    }
+    offer->change = "remote:" + offer->id;
+    remote = offer;
+    result->Success(Value(offer->change));
+    return;
+  }
   const auto* file_value = Argument(*args, "files");
   const auto* files = file_value ? std::get_if<List>(file_value) : nullptr;
   const auto* text_value = Argument(*args, "text");
@@ -126,30 +253,13 @@ void ClipboardCall(HWND window, const flutter::MethodCall<Value>& call,
     result->Error("clipboard_limit", "Clipboard content too large");
     return;
   }
-  std::vector<wchar_t> paths;
-  if (files) {
-    for (const auto& file : *files) {
-      const auto* value = std::get_if<std::string>(&file);
-      const auto path = value ? Wide(*value) : std::wstring();
-      if (path.empty() || path.size() > 32767) {
-        result->Error("clipboard_invalid", "Invalid clipboard file");
-        return;
-      }
-      paths.insert(paths.end(), path.begin(), path.end());
-      paths.push_back(L'\0');
-    }
-  }
+  const bool has_files = files && !files->empty();
+  auto drop_data = has_files ? ClipboardDropData(*files) : std::nullopt;
+  if (has_files && !drop_data) { result->Error("clipboard_invalid", "Invalid clipboard file"); return; }
   if (!EmptyClipboard()) { result->Error("clipboard_write", "Clipboard write failed"); return; }
   bool ok = true;
-  if (!paths.empty()) {
-    paths.push_back(L'\0');
-    std::vector<uint8_t> bytes(sizeof(DROPFILES) + paths.size() * sizeof(wchar_t), 0);
-    DROPFILES drop{};
-    drop.pFiles = sizeof(DROPFILES);
-    drop.fWide = TRUE;
-    std::memcpy(bytes.data(), &drop, sizeof(drop));
-    std::memcpy(bytes.data() + sizeof(drop), paths.data(), paths.size() * sizeof(wchar_t));
-    ok = PutClipboard(CF_HDROP, bytes.data(), bytes.size());
+  if (drop_data) {
+    ok = PutClipboard(CF_HDROP, drop_data->data(), drop_data->size());
     const DWORD effect = DROPEFFECT_COPY;
     if (ok) PutClipboard(RegisterClipboardFormatW(L"Preferred DropEffect"), &effect, sizeof(effect));
   } else if (text) {
@@ -251,7 +361,7 @@ bool FlutterWindow::OnCreate() {
       &flutter::StandardMethodCodec::GetInstance());
   clipboard_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
-        ClipboardCall(GetHandle(), call, std::move(result));
+        ClipboardCall(GetHandle(), clipboard_offer_, call, std::move(result));
       });
   rdp_keyboard_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
       flutter_controller_->engine()->messenger(), "pagashell/rdpKeyboard",
@@ -348,6 +458,8 @@ void FlutterWindow::OnDestroy() {
   window_channel_.reset();
   system_proxy_channel_.reset();
   system_proxy_.reset();
+  if (clipboard_offer_) clipboard_offer_->valid = false;
+  clipboard_offer_.reset();
   clipboard_channel_.reset();
   rdp_keyboard_channel_.reset();
   if (flutter_controller_) {
@@ -380,7 +492,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   if (message == WM_CLIPBOARDUPDATE) {
-    if (clipboard_sink_) clipboard_sink_->Success();
+    if (clipboard_sink_ && (!clipboard_offer_ || GetClipboardOwner() != hwnd)) clipboard_sink_->Success();
+    return 0;
+  }
+  if (message == WM_RENDERFORMAT) {
+    RenderClipboardOffer(hwnd, static_cast<UINT>(wparam), clipboard_offer_, clipboard_channel_.get());
+    return 0;
+  }
+  if (message == WM_DESTROYCLIPBOARD) {
+    if (clipboard_offer_) clipboard_offer_->valid = false;
+    clipboard_offer_.reset();
+    return 0;
+  }
+  if (message == WM_RENDERALLFORMATS) {
+    // Closing a window must not fetch remote clipboard data.
     return 0;
   }
   if (message == kDestroyWindowMessage) {

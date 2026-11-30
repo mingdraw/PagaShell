@@ -17,6 +17,7 @@ pub enum VncEncoding {
     DesktopSizePseudo = -223,
     LastRectPseudo = -224,
     ExtendedDesktopSizePseudo = -308,
+    ExtendedClipboardPseudo = 0xc0a1_e5ce_u32 as i32,
 }
 
 impl From<u32> for VncEncoding {
@@ -37,6 +38,7 @@ impl VncEncoding {
             -223 => Ok(Self::DesktopSizePseudo),
             -224 => Ok(Self::LastRectPseudo),
             -308 => Ok(Self::ExtendedDesktopSizePseudo),
+            value if value == Self::ExtendedClipboardPseudo as i32 => Ok(Self::ExtendedClipboardPseudo),
             _ => Err(VncError::InvalidImageData),
         }
     }
