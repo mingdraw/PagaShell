@@ -487,7 +487,7 @@ impl Framebuffer {
         self.width = width;
         self.height = height;
         let mut pixels = vec![0; count * 4];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         self.pixels = pixels;
@@ -515,9 +515,13 @@ impl Framebuffer {
             WirePixelFormat::TrueColor32(PixelOrder::RGBA) => {
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<4>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
                         dst[0] = src[0];
                         dst[1] = src[1];
                         dst[2] = src[2];
@@ -528,9 +532,13 @@ impl Framebuffer {
             WirePixelFormat::TrueColor32(PixelOrder::BGRA) => {
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<4>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
                         dst[0] = src[2];
                         dst[1] = src[1];
                         dst[2] = src[0];
@@ -541,9 +549,13 @@ impl Framebuffer {
             WirePixelFormat::TrueColor32(PixelOrder::XRGB_BE) => {
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<4>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
                         dst[0] = src[1];
                         dst[1] = src[2];
                         dst[2] = src[3];
@@ -554,9 +566,13 @@ impl Framebuffer {
             WirePixelFormat::TrueColor32(order) => {
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<4>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
                         dst[0] = src[order.r];
                         dst[1] = src[order.g];
                         dst[2] = src[order.b];
@@ -567,10 +583,14 @@ impl Framebuffer {
             WirePixelFormat::Rgb565Le => {
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(2)) {
-                        let v = u16::from_le_bytes([src[0], src[1]]);
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<2>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                        let v = u16::from_le_bytes(*src);
                         let r5 = ((v >> 11) & 0x1f) as u8;
                         let g6 = ((v >> 5) & 0x3f) as u8;
                         let b5 = (v & 0x1f) as u8;
@@ -593,13 +613,17 @@ impl Framebuffer {
                 let (rm, gm, bm) = (u32::from(r_max), u32::from(g_max), u32::from(b_max));
                 for row in 0..usize::from(r.height) {
                     let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = &mut self.pixels[offset..offset + dst_stride];
-                    let src_row = &pixels[row * src_stride..(row + 1) * src_stride];
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(2)) {
+                    let dst_row = self.pixels[offset..offset + dst_stride]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
+                        .as_chunks::<2>()
+                        .0;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
                         let v = if big_endian {
-                            u16::from_be_bytes([src[0], src[1]])
+                            u16::from_be_bytes(*src)
                         } else {
-                            u16::from_le_bytes([src[0], src[1]])
+                            u16::from_le_bytes(*src)
                         };
                         let r = ((u32::from(v) >> r_shift) & rm) * 255 + rm / 2;
                         let g = ((u32::from(v) >> g_shift) & gm) * 255 + gm / 2;
@@ -659,7 +683,7 @@ impl Framebuffer {
                 }
                 if let WirePixelFormat::TrueColor32(order) = self.pixel_format {
                     if !order.is_rgba() {
-                        for px in rgba.chunks_exact_mut(4) {
+                        for px in rgba.as_chunks_mut::<4>().0 {
                             let converted = [px[order.r], px[order.g], px[order.b], px[order.a]];
                             px.copy_from_slice(&converted);
                         }

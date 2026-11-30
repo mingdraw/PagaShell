@@ -390,8 +390,8 @@ async fn perform_ard_server_exchange(stream: &mut TcpStream) -> (String, String)
     let cipher = Aes128::new(&Array::from(aes_key));
 
     let mut plain = ciphertext;
-    for chunk in plain.chunks_exact_mut(16) {
-        let mut block = Array::from(<[u8; 16]>::try_from(&chunk[..]).unwrap());
+    for chunk in plain.as_chunks_mut::<16>().0 {
+        let mut block = Array::from(*chunk);
         cipher.decrypt_block(&mut block);
         chunk.copy_from_slice(&block);
     }
