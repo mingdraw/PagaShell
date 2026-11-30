@@ -54,7 +54,11 @@ pub(crate) fn config() -> connector::Config {
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         bitmap: None,
-        client_build: 0,
+        // Advertise a modern Windows 10 build (matching FreeRDP's default).
+        // xrdp v0.9 checks `client_info->build <= 419` in `libxrdp_reset` and
+        // `server_reset`, silently skipping DeactivateAll/DemandActive resizes
+        // when `client_build` is 0.
+        client_build: 18363,
         client_name: "PagaShell".into(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
         platform: if cfg!(target_os = "windows") {
@@ -358,6 +362,8 @@ mod tests {
             .expect("Order capability set");
         assert!(order.get_support_flag(OrderSupportIndex::MemBlt));
         assert!(order.get_support_flag(OrderSupportIndex::ScrBlt));
+        assert!(order.get_support_flag(OrderSupportIndex::LineTo));
+        assert!(order.get_support_flag(OrderSupportIndex::Polyline));
         assert!(order.get_support_flag(OrderSupportIndex::Fast));
         assert!(order.get_support_flag(OrderSupportIndex::FastGlyph));
         assert!(order.get_support_flag(OrderSupportIndex::Index));
@@ -376,5 +382,13 @@ mod tests {
             c,
             CapabilitySet::OffscreenBitmapCache(oc) if !oc.is_supported
         )));
+    }
+
+    #[test]
+    fn client_config_advertises_modern_build_for_dynamic_resize() {
+        // xrdp v0.9 skips DeactivateAll/DemandActive resizes when clientBuild <= 419.
+        let cfg = config();
+        assert_eq!(cfg.client_build, 18363);
+        assert!(cfg.client_build > 419);
     }
 }

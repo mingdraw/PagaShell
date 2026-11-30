@@ -16,7 +16,7 @@ use ironrdp_pdu::pointer::PointerUpdateData;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::client_info::CompressionType;
-use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
@@ -524,6 +524,33 @@ impl ActiveStage {
         self.gdi_processor.reset();
 
         true
+    }
+
+    /// Advances the shared bulk decompressor across Fast-Path updates arriving during a
+    /// Deactivation-Reactivation Sequence so subsequent compressed PDUs stay synchronized.
+    ///
+    /// When `retain_for_replay` is `true` (after `ServerDemandActive`), returns uncompressed
+    /// Fast-Path frames ready to replay after [`Self::reactivate`], preserving server-populated
+    /// glyph/bitmap caches (such as xrdp v0.9's eager post-resize redraw).
+    pub fn prepare_fast_path_during_reactivation(
+        &mut self,
+        frame: &[u8],
+        retain_for_replay: bool,
+    ) -> SessionResult<Vec<Vec<u8>>> {
+        fast_path::Processor::prepare_for_reactivation(frame, &mut self.bulk_decompressor, retain_for_replay)
+    }
+
+    /// Decompresses a slow-path `ShareDataPdu` body with the session's shared bulk decompressor.
+    ///
+    /// Servers such as xrdp keep bulk compression enabled during a Deactivation-Reactivation
+    /// Sequence and compress `Synchronize`, `Control`, and `FontMap` PDUs.
+    pub fn decompress_share_data(
+        &mut self,
+        data: Vec<u8>,
+        compression_flags: CompressionFlags,
+        compression_type: CompressionType,
+    ) -> SessionResult<Vec<u8>> {
+        x224::Processor::decompress_share_data(data, compression_flags, compression_type, &mut self.bulk_decompressor)
     }
 
     /// Encodes client-side graceful shutdown request. Note that upon sending this request,
@@ -1171,11 +1198,7 @@ fn process_slow_path_graphics(
                 validate_windowing_orders_support(&orders, window_support_level.unwrap())?;
                 return Ok((Vec::new(), Some(orders.orders)));
             }
-            let regions = gdi_processor.process_slow_path_orders(
-                image,
-                fast_path_processor.palette(),
-                src.remaining(),
-            );
+            let regions = gdi_processor.process_slow_path_orders(image, fast_path_processor.palette(), src.remaining());
             let updates = regions.into_iter().map(UpdateKind::Region).collect();
             Ok((updates, None))
         }
@@ -1580,10 +1603,11 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        let mut gdi_processor = crate::gdi::GdiOrderProcessor::new();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
 
         let (palette_updates, windowing_orders) =
-            process_slow_path_graphics(&mut processor, &mut image, None, &palette_data)
+            process_slow_path_graphics(&mut processor, &mut gdi_processor, &mut image, None, &palette_data)
                 .expect("slow-path palette update should succeed");
         assert!(palette_updates.is_empty());
         assert!(windowing_orders.is_none());
@@ -1644,15 +1668,22 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        let mut gdi_processor = crate::gdi::GdiOrderProcessor::new();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
         let update = slow_path_orders_update(&window_order(0x2100_0000));
 
-        let (_, orders) = process_slow_path_graphics(&mut processor, &mut image, None, &update).unwrap();
+        let (_, orders) =
+            process_slow_path_graphics(&mut processor, &mut gdi_processor, &mut image, None, &update).unwrap();
         assert!(orders.is_none());
 
-        let (_, orders) =
-            process_slow_path_graphics(&mut processor, &mut image, Some(WindowSupportLevel::Supported), &update)
-                .unwrap();
+        let (_, orders) = process_slow_path_graphics(
+            &mut processor,
+            &mut gdi_processor,
+            &mut image,
+            Some(WindowSupportLevel::Supported),
+            &update,
+        )
+        .unwrap();
         assert_eq!(orders, Some(vec![deleted_window_order()]));
     }
 
@@ -1696,12 +1727,14 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        let mut gdi_processor = crate::gdi::GdiOrderProcessor::new();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
 
         let fast_path_orders =
             process_fast_path_windowing_orders(Some(WindowSupportLevel::Supported), &fast_path_update).unwrap();
         let (_, slow_path_orders) = process_slow_path_graphics(
             &mut processor,
+            &mut gdi_processor,
             &mut image,
             Some(WindowSupportLevel::Supported),
             &slow_path_update,
@@ -1724,15 +1757,23 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        let mut gdi_processor = crate::gdi::GdiOrderProcessor::new();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
 
         assert!(
-            process_slow_path_graphics(&mut processor, &mut image, Some(WindowSupportLevel::Supported), &update)
-                .is_err()
+            process_slow_path_graphics(
+                &mut processor,
+                &mut gdi_processor,
+                &mut image,
+                Some(WindowSupportLevel::Supported),
+                &update
+            )
+            .is_err()
         );
         assert!(
             process_slow_path_graphics(
                 &mut processor,
+                &mut gdi_processor,
                 &mut image,
                 Some(WindowSupportLevel::SupportedEx),
                 &update
@@ -1970,5 +2011,98 @@ mod tests {
                 .iter()
                 .all(|message| !message.encode_unframed_pdu().unwrap().is_empty())
         );
+    }
+
+    #[test]
+    fn reactivation_helpers_keep_shared_mppc_history_in_sync() {
+        use ironrdp_bulk::flags;
+        use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1005,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0x10001,
+            compression_type: Some(CompressionType::K64),
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+
+        let mut server_compressor = BulkCompressor::new(BulkCompressionType::Rdp5);
+
+        // 1. Server sends a compressed Fast-Path update during reactivation that populates
+        //    the shared MPPC history dictionary.
+        let fp_payload = b"XRDP_REACTIVATION_HISTORY_PATTERN_0123456789_XRDP_REACTIVATION_HISTORY_PATTERN_0123456789";
+        let (fp_compressed_len, fp_flags) = server_compressor.compress(fp_payload).unwrap();
+        assert_ne!(fp_flags & flags::PACKET_COMPRESSED, 0);
+        let fp_compressed = server_compressor.compressed_data(fp_compressed_len).to_vec();
+        let fp_comp_flags =
+            CompressionFlags::from_bits_retain(u8::try_from(fp_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
+        let update_pdu = FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Orders,
+            compression_flags: Some(fp_comp_flags),
+            compression_type: Some(CompressionType::K64),
+            data: &fp_compressed,
+        };
+        let update_bytes = encode_vec(&update_pdu).unwrap();
+        let header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), update_bytes.len());
+        let mut fp_frame = encode_vec(&header).unwrap();
+        fp_frame.extend_from_slice(&update_bytes);
+
+        assert!(
+            stage
+                .prepare_fast_path_during_reactivation(&fp_frame, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Server then sends a compressed slow-path PDU referencing the history populated above.
+        //    (Keep payload >= 64 bytes so ironrdp-bulk compresses it against prior history.)
+        let slow_payload =
+            b"XRDP_REACTIVATION_HISTORY_PATTERN_0123456789_SECOND_PACKET_0123456789_XRDP_REACTIVATION_HISTORY_PATTERN";
+        let (slow_compressed_len, slow_flags) = server_compressor.compress(slow_payload).unwrap();
+        assert_ne!(slow_flags & flags::PACKET_COMPRESSED, 0);
+        let slow_compressed = server_compressor.compressed_data(slow_compressed_len).to_vec();
+        let slow_comp_flags =
+            CompressionFlags::from_bits_retain(u8::try_from(slow_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
+
+        let decompressed = stage
+            .decompress_share_data(slow_compressed, slow_comp_flags, CompressionType::K64)
+            .unwrap();
+        assert_eq!(decompressed.as_slice(), slow_payload.as_slice());
+
+        // 3. After DemandActive (`retain_for_replay = true`), a compressed Fast-Path update is
+        //    decompressed once and returned with cleared compression flags so it can be replayed
+        //    after reactivation without double-decompressing or breaking fragment metadata.
+        let (replay_len, replay_flags) = server_compressor.compress(slow_payload).unwrap();
+        assert_ne!(replay_flags & flags::PACKET_COMPRESSED, 0);
+        let replay_compressed = server_compressor.compressed_data(replay_len).to_vec();
+        let replay_comp_flags =
+            CompressionFlags::from_bits_retain(u8::try_from(replay_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
+        let replay_pdu = FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Orders,
+            compression_flags: Some(replay_comp_flags),
+            compression_type: Some(CompressionType::K64),
+            data: &replay_compressed,
+        };
+        let replay_body = encode_vec(&replay_pdu).unwrap();
+        let replay_header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), replay_body.len());
+        let mut replay_frame = encode_vec(&replay_header).unwrap();
+        replay_frame.extend_from_slice(&replay_body);
+
+        let replayed = stage
+            .prepare_fast_path_during_reactivation(&replay_frame, true)
+            .unwrap();
+        assert_eq!(replayed.len(), 1);
+        let mut cursor = ReadCursor::new(&replayed[0]);
+        let _ = ironrdp_core::decode_cursor::<FastPathHeader>(&mut cursor).unwrap();
+        let decoded_pdu = ironrdp_core::decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor).unwrap();
+        assert_eq!(decoded_pdu.compression_flags, Some(CompressionFlags::empty()));
+        assert_eq!(decoded_pdu.compression_type, Some(CompressionType::K64));
+        assert_eq!(decoded_pdu.data, slow_payload.as_slice());
     }
 }

@@ -1572,16 +1572,29 @@ async fn run_stage(
                             .context("RDP 帧确认发送失败")?;
                     }
                     let mut activation = activation_factory.create();
+                    let io_channel_id = activation.io_channel_id();
                     let mut buf = WriteBuf::new();
                     tokio::time::timeout(TIMEOUT, async {
                         // Keep input out of the reactivation exchange.
                         let mut writer = writer.lock().await;
                         loop {
-                            let written = reader.activation_step(&mut activation, &mut buf).await?;
+                            use connector::connection_activation::ConnectionActivationState;
+                            let after_demand_active = matches!(
+                                activation.connection_activation_state(),
+                                ConnectionActivationState::ConnectionFinalization { .. }
+                            );
+                            let written = reader
+                                .activation_step(
+                                    &mut activation,
+                                    &mut stage,
+                                    io_channel_id,
+                                    after_demand_active,
+                                    &mut buf,
+                                )
+                                .await?;
                             if written.size().is_some() {
                                 writer.write_all(buf.filled()).await?;
                             }
-                            use connector::connection_activation::ConnectionActivationState;
                             if let ConnectionActivationState::Finalized {
                                 desktop_size,
                                 share_id,
@@ -1602,6 +1615,22 @@ async fn run_stage(
                                     static_channel_chunk_size,
                                 ) {
                                     bail!("RDP 通道重新激活失败");
+                                }
+                                // Servers such as xrdp v0.9 invalidate and draw right after
+                                // sending DemandActive before FontMap completes; ask for a
+                                // clean repaint once the resized framebuffer is active.
+                                // Avoid SuppressOutput here because xrdp blocks DisplayControl
+                                // resizes while client-requested output suppression is active.
+                                for frame in stage
+                                    .request_full_redraw(
+                                        image.width(),
+                                        image.height(),
+                                        refresh_rect_support,
+                                        false,
+                                    )
+                                    .context("RDP 重新激活后无法请求重绘")?
+                                {
+                                    writer.write_all(&frame).await?;
                                 }
                                 encoder.invalidate(image.width(), image.height());
                                 pending_gpu_frame = None;
@@ -3087,5 +3116,313 @@ mod tests {
         assert!(!post_reset
             .iter()
             .any(|o| matches!(o, ActiveStageOutput::GraphicsUpdate(_))));
+    }
+
+    #[test]
+    fn xrdp_bounded_rects_lineto_polyline_patblt_and_glyph_deltas_render_accurately() {
+        use ironrdp::pdu::Action;
+        use ironrdp::session::image::DecodedImage;
+        use ironrdp::svc::StaticChannelSet;
+
+        fn wrap_fastpath_orders(number_orders: u16, body: &[u8]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(2 + body.len());
+            payload.extend_from_slice(&number_orders.to_le_bytes());
+            payload.extend_from_slice(body);
+            let mut update = Vec::with_capacity(3 + payload.len());
+            update.push(0x00);
+            update.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            update.extend_from_slice(&payload);
+            let total = 3 + update.len();
+            let mut pdu = Vec::with_capacity(total);
+            pdu.push(0x00);
+            pdu.push(((total >> 8) as u8) | 0x80);
+            pdu.push((total & 0xFF) as u8);
+            pdu.extend_from_slice(&update);
+            pdu
+        }
+
+        fn push_secondary(buf: &mut Vec<u8>, extra_flags: u16, order_type: u8, body: &[u8]) {
+            buf.push(0x03);
+            let order_length = (body.len() as i16) - 7;
+            buf.extend_from_slice(&order_length.to_le_bytes());
+            buf.extend_from_slice(&extra_flags.to_le_bytes());
+            buf.push(order_type);
+            buf.extend_from_slice(body);
+        }
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut image = DecodedImage::new_opaque_rgba(64, 64);
+        let pixel = |img: &DecodedImage, x: usize, y: usize| -> [u8; 4] {
+            let off = (y * usize::from(img.width()) + x) * 4;
+            img.data()[off..off + 4].try_into().unwrap()
+        };
+
+        // 1) Bounded OpaqueRect with wide aspect (left=20 > top=4, right=50 > bottom=12):
+        //    Previously swapped top/right caused left(20) > right(4) and dropped the entire fill.
+        //    Followed in the same PDU by LineTo (0x09), Polyline (0x16), and a trailing OpaqueRect
+        //    to confirm LineTo/Polyline do NOT abort subsequent orders.
+        // Order 1: OpaqueRect (0x0A) with TS_BOUNDS (0x04), bounds flags = 0x0F (left, top, right, bottom)
+        let mut batch = vec![0x01 | 0x04 | 0x08, 0x0A, 0x7F, 0x0F];
+        batch.extend_from_slice(&20i16.to_le_bytes()); // left = 20
+        batch.extend_from_slice(&4i16.to_le_bytes()); // top = 4
+        batch.extend_from_slice(&50i16.to_le_bytes()); // right = 50 (inclusive)
+        batch.extend_from_slice(&12i16.to_le_bytes()); // bottom = 12 (inclusive)
+        batch.extend_from_slice(&0i16.to_le_bytes()); // x = 0
+        batch.extend_from_slice(&0i16.to_le_bytes()); // y = 0
+        batch.extend_from_slice(&64i16.to_le_bytes()); // w = 64
+        batch.extend_from_slice(&64i16.to_le_bytes()); // h = 64
+        batch.extend_from_slice(&[0, 146, 173]); // xrdp teal
+
+        // Order 2: LineTo (0x09) drawing horizontal line from (2, 20) to (8, 20) in white (R2_COPYPEN = 0x0D)
+        batch.push(0x01 | 0x08);
+        batch.push(0x09);
+        batch.extend_from_slice(&0x03FFu16.to_le_bytes());
+        batch.extend_from_slice(&1u16.to_le_bytes()); // back_mode = TRANSPARENT
+        batch.extend_from_slice(&2i16.to_le_bytes()); // start_x
+        batch.extend_from_slice(&20i16.to_le_bytes()); // start_y
+        batch.extend_from_slice(&8i16.to_le_bytes()); // end_x (exclusive)
+        batch.extend_from_slice(&20i16.to_le_bytes()); // end_y
+        batch.extend_from_slice(&[0, 0, 0]); // back_color
+        batch.push(0x0D); // R2_COPYPEN
+        batch.push(0); // pen_style = PS_SOLID
+        batch.push(1); // pen_width = 1
+        batch.extend_from_slice(&[255, 255, 255]); // pen_color
+
+        // Order 3: Polyline (0x16) from (2, 24) by (+4, 0) then (0, +3) in RGB(10, 200, 30)
+        batch.push(0x01 | 0x08);
+        batch.push(0x16);
+        batch.push(0x7F);
+        batch.extend_from_slice(&2i16.to_le_bytes()); // x_start
+        batch.extend_from_slice(&24i16.to_le_bytes()); // y_start
+        batch.push(0x0D); // R2_COPYPEN
+        batch.extend_from_slice(&0u16.to_le_bytes()); // brush_cache_entry
+        batch.extend_from_slice(&[10, 200, 30]); // pen_color
+        batch.push(2); // num_delta_entries = 2
+                       // zero bits byte: pt0=(dx!=0, dy==0 => 0b01), pt1=(dx==0, dy!=0 => 0b10) => 0b01_10_00_00 = 0x60
+        let poly_deltas = [0x60u8, 4, 3];
+        batch.push(poly_deltas.len() as u8);
+        batch.extend_from_slice(&poly_deltas);
+
+        // Order 4: Trailing OpaqueRect (0x0A) at (55, 55, 2, 2) proving stream did not abort.
+        batch.push(0x01 | 0x08);
+        batch.push(0x0A);
+        batch.push(0x7F);
+        batch.extend_from_slice(&55i16.to_le_bytes());
+        batch.extend_from_slice(&55i16.to_le_bytes());
+        batch.extend_from_slice(&2i16.to_le_bytes());
+        batch.extend_from_slice(&2i16.to_le_bytes());
+        batch.extend_from_slice(&[220, 40, 50]);
+
+        stage
+            .process(
+                &mut image,
+                Action::FastPath,
+                &wrap_fastpath_orders(4, &batch),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pixel(&image, 19, 6), [0, 0, 0, 255]);
+        assert_eq!(pixel(&image, 20, 4), [0, 146, 173, 255]);
+        assert_eq!(pixel(&image, 50, 12), [0, 146, 173, 255]);
+        assert_eq!(pixel(&image, 51, 12), [0, 0, 0, 255]);
+        assert_eq!(pixel(&image, 2, 20), [255, 255, 255, 255]);
+        assert_eq!(pixel(&image, 7, 20), [255, 255, 255, 255]);
+        assert_eq!(pixel(&image, 8, 20), [0, 0, 0, 255]); // LineTo excludes endpoint
+        assert_eq!(pixel(&image, 2, 24), [10, 200, 30, 255]);
+        assert_eq!(pixel(&image, 6, 24), [10, 200, 30, 255]);
+        assert_eq!(pixel(&image, 6, 26), [10, 200, 30, 255]);
+        assert_eq!(pixel(&image, 55, 55), [220, 40, 50, 255]);
+
+        // 2) xrdp CacheGlyph (Rev1, orderType=0x03) + GlyphIndex (0x1B) with pre-draw deltas:
+        //    xrdp encodes "OK" as [glyph_O, 0, glyph_K, 7]. Delta MUST be applied BEFORE drawing
+        //    so 'O' lands at x=10 and 'K' lands at x=17 (never overlapped at x=10).
+        //    Also set TS_DELTA_COORDINATES (0x10) to prove GlyphIndex still reads 2-byte i16 coords.
+        let mut text_orders = Vec::new();
+        // Glyph 1 ('O' proxy): 2x2 solid 0xC0, 0xC0 (4-byte padded)
+        let mut g1 = vec![0u8, 1]; // cache_id=0, count=1
+        g1.extend_from_slice(&1u16.to_le_bytes()); // cache_index=1
+        g1.extend_from_slice(&0i16.to_le_bytes()); // x=0
+        g1.extend_from_slice(&0i16.to_le_bytes()); // y=0
+        g1.extend_from_slice(&2u16.to_le_bytes()); // cx=2
+        g1.extend_from_slice(&2u16.to_le_bytes()); // cy=2
+        g1.extend_from_slice(&[0xC0, 0xC0, 0, 0]);
+        push_secondary(&mut text_orders, 8, 0x03, &g1);
+
+        // Glyph 2 ('K' proxy): 2x2 diagonal 0x80, 0x40 via CacheGlyph Rev2 over orderType=0x03 (extraFlags bits 4..7 = 0x2)
+        let g2 = [
+            2u8, // cache_index = 2
+            0, 0, // x=0, y=0
+            2, 2, // cx=2, cy=2
+            0x80, 0x40, 0, 0, // 4-byte aligned
+        ];
+        push_secondary(&mut text_orders, (0x2 << 4) | (1 << 8), 0x03, &g2);
+
+        // GlyphIndex (0x1B) with TS_DELTA_COORDINATES set, ulCharInc=0, flAccel=0x03, fOpRedundant=0, opRect=(0,0,0,0)
+        text_orders.push(0x01 | 0x08 | 0x10);
+        text_orders.push(0x1B);
+        // field flags (3 bytes): cacheId|flAccel|ulCharInc|fOpRedundant|backColor|foreColor|bk(4)|op(4)|x|y|data
+        let ff: u32 = 0x0000_3FFF | 0x0008_0000 | 0x0010_0000 | 0x0020_0000;
+        text_orders.extend_from_slice(&ff.to_le_bytes()[..3]);
+        text_orders.push(0); // cache_id
+        text_orders.push(0x03); // fl_accel = SO_FLAG_DEFAULT_PLACEMENT | SO_HORIZONTAL
+        text_orders.push(0); // ul_char_inc = 0 (deltas present)
+        text_orders.push(0); // f_op_redundant = 0
+        text_orders.extend_from_slice(&[240, 240, 0]); // backColor = glyph foreground
+        text_orders.extend_from_slice(&[99, 99, 99]); // foreColor = op background (unused since opRect empty)
+        for v in [9i16, 29, 25, 35, 0, 0, 0, 0, 10, 30] {
+            text_orders.extend_from_slice(&v.to_le_bytes());
+        }
+        let xrdp_stream = [1u8, 0, 2, 7];
+        text_orders.push(xrdp_stream.len() as u8);
+        text_orders.extend_from_slice(&xrdp_stream);
+
+        stage
+            .process(
+                &mut image,
+                Action::FastPath,
+                &wrap_fastpath_orders(3, &text_orders),
+                None,
+            )
+            .unwrap();
+        // Glyph 1 at (10, 30) 2x2 solid
+        assert_eq!(pixel(&image, 10, 30), [240, 240, 0, 255]);
+        assert_eq!(pixel(&image, 11, 30), [240, 240, 0, 255]);
+        // Glyph 2 at (17, 30) 2x2 diagonal (NOT overlapped at 10!)
+        assert_eq!(pixel(&image, 17, 30), [240, 240, 0, 255]);
+        assert_eq!(pixel(&image, 18, 30), [0, 0, 0, 255]);
+        assert_eq!(pixel(&image, 18, 31), [240, 240, 0, 255]);
+
+        // 3) SO_CHAR_INC_EQUAL_BM_BASE (flAccel = 0x20): advances by glyph.cx without delta bytes,
+        //    and MultiOpaqueRect (0x12) with 2-byte field flags + absolute/inherited w/h.
+        let mut more = vec![0x01 | 0x08, 0x13]; // FastIndex with -32768 x/y sentinels
+        more.extend_from_slice(&0x7FFFu16.to_le_bytes());
+        more.push(0); // cache_id
+        more.extend_from_slice(&0x2000u16.to_le_bytes()); // ulCharInc=0, flAccel=0x20 (SO_CHAR_INC_EQUAL_BM_BASE)
+        more.extend_from_slice(&[0, 255, 255]); // glyph color
+        more.extend_from_slice(&[0, 0, 0]);
+        more.extend_from_slice(&10i16.to_le_bytes()); // bk_left
+        more.extend_from_slice(&40i16.to_le_bytes()); // bk_top
+        more.extend_from_slice(&20i16.to_le_bytes()); // bk_right
+        more.extend_from_slice(&44i16.to_le_bytes()); // bk_bottom
+        more.extend_from_slice(&0i16.to_le_bytes()); // op_left
+        more.extend_from_slice(&0i16.to_le_bytes()); // op_top
+        more.extend_from_slice(&0i16.to_le_bytes()); // op_right
+        more.extend_from_slice(&0i16.to_le_bytes()); // op_bottom
+        more.extend_from_slice(&i16::MIN.to_le_bytes()); // x = -32768 -> bk_left (10)
+        more.extend_from_slice(&i16::MIN.to_le_bytes()); // y = -32768 -> bk_top (40)
+        let bm_stream = [1u8, 2]; // glyph 1 (cx=2) at x=10, then glyph 2 at x=12
+        more.push(bm_stream.len() as u8);
+        more.extend_from_slice(&bm_stream);
+
+        // MultiOpaqueRect (0x12): 2-byte field flags (0x01F0 = color + numRects + codedDeltas)
+        // Rect 0: (30, 40, w=3, h=2); Rect 1: dx=+5, dy=0 (zero), inherit w=3 (zero), h=4 (absolute, NOT 2+4!)
+        more.push(0x01 | 0x08);
+        more.push(0x12);
+        more.extend_from_slice(&0x01F0u16.to_le_bytes());
+        more.extend_from_slice(&[180, 120, 60]);
+        more.push(2); // delta_entries = 2
+                      // zeroBits[0]: rect0 nibble = 0x0 (all present), rect1 nibble = 0x6 (dy=0, w=inherit) => 0x06
+        let mor_data = [0x06u8, 30, 40, 3, 2, 5, 4];
+        more.extend_from_slice(&(mor_data.len() as u16).to_le_bytes());
+        more.extend_from_slice(&mor_data);
+
+        // PatBlt (0x01) with BS_PATTERN (0x03) 8x8 checkerboard at (40, 40, 4, 2)
+        more.push(0x01 | 0x08);
+        more.push(0x01);
+        more.extend_from_slice(&0x0FFFu16.to_le_bytes());
+        more.extend_from_slice(&40i16.to_le_bytes());
+        more.extend_from_slice(&40i16.to_le_bytes());
+        more.extend_from_slice(&4i16.to_le_bytes());
+        more.extend_from_slice(&2i16.to_le_bytes());
+        more.push(0xF0); // PATCOPY
+        more.extend_from_slice(&[10, 20, 30]); // back_color (bit 0)
+        more.extend_from_slice(&[200, 210, 220]); // fore_color (bit 1)
+        more.push(0); // org_x
+        more.push(0); // org_y
+        more.push(0x03); // BS_PATTERN
+        more.push(0xAA); // row 0 = 1010_1010
+        more.extend_from_slice(&[0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55]); // rows 7..1
+
+        stage
+            .process(
+                &mut image,
+                Action::FastPath,
+                &wrap_fastpath_orders(3, &more),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pixel(&image, 10, 40), [0, 255, 255, 255]); // glyph 1 at (10, 40)
+        assert_eq!(pixel(&image, 12, 40), [0, 255, 255, 255]); // glyph 2 at (12, 40)
+        assert_eq!(pixel(&image, 13, 41), [0, 255, 255, 255]); // glyph 2 (1,1)
+                                                               // MultiOpaqueRect rect 0 (30..33, 40..42) and rect 1 (35..38, 40..44, h=4 not 6!)
+        assert_eq!(pixel(&image, 30, 40), [180, 120, 60, 255]);
+        assert_eq!(pixel(&image, 35, 43), [180, 120, 60, 255]);
+        assert_eq!(pixel(&image, 35, 44), [0, 0, 0, 255]);
+        // PatBlt checkerboard at (40, 40): row 0 = 0xAA (col 0 bit 1 = fore, col 1 bit 0 = back), row 1 = 0x55 (swapped)
+        assert_eq!(pixel(&image, 40, 40), [200, 210, 220, 255]);
+        assert_eq!(pixel(&image, 41, 40), [10, 20, 30, 255]);
+        assert_eq!(pixel(&image, 40, 41), [10, 20, 30, 255]);
+        assert_eq!(pixel(&image, 41, 41), [200, 210, 220, 255]);
+    }
+
+    #[test]
+    fn post_reactivation_redraw_uses_refresh_rectangle_with_new_share_id() {
+        use ironrdp::pdu::geometry::InclusiveRectangle;
+        use ironrdp::pdu::mcs::McsMessage;
+        use ironrdp::pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
+        use ironrdp::svc::StaticChannelSet;
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1005,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0x10001,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+
+        assert!(stage.reactivate(1003, 1005, 0x10002, false, false, 1600));
+        let frames = stage.request_full_redraw(1920, 1080, true, false).unwrap();
+        assert_eq!(frames.len(), 1);
+        let McsMessage::SendDataRequest(sdr) =
+            decode::<X224<McsMessage<'_>>>(&frames[0]).unwrap().0
+        else {
+            panic!("expected SendDataRequest");
+        };
+        assert_eq!(sdr.channel_id, 1003);
+        let header: ShareControlHeader = decode(&sdr.user_data).unwrap();
+        assert_eq!(header.share_id, 0x10002);
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("expected ShareDataHeader");
+        };
+        let ShareDataPdu::RefreshRectangle(refresh) = data.share_data_pdu else {
+            panic!("expected RefreshRectangle, not SuppressOutput");
+        };
+        assert_eq!(
+            refresh.areas_to_refresh,
+            vec![InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 1919,
+                bottom: 1079,
+            }]
+        );
+        assert!(stage
+            .request_full_redraw(1920, 1080, false, false)
+            .unwrap()
+            .is_empty());
     }
 }

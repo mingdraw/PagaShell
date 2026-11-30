@@ -45,10 +45,16 @@ future IronRDP rebases:
    - Classic MS-RDPEGDI drawing order decoder & renderer (`gdi.rs`) with
      memory-bounded `BitmapCache` / `BitmapCacheRev2` (32 MiB), `GlyphCache` +
      fragment cache (8 MiB), `OffscreenBitmapCache` (16 MiB), and primary /
-     secondary / alternate-secondary orders (`DstBlt`, `PatBlt`, `ScrBlt`,
+     secondary / alternate-secondary orders (`DstBlt`, `PatBlt` with solid /
+     hatched / 8×8 monochrome brushes, `ScrBlt`, `LineTo`, `Polyline`,
      `OpaqueRect`, `MultiOpaqueRect`, `MemBlt`, `FastIndex`, `FastGlyph`,
      `GlyphIndex`, `SwitchSurface`, `CreateOffscreenBitmap`, `FrameMarker`),
      reset cleanly on session reactivation.
+   - Exposes `ActiveStage::prepare_fast_path_during_reactivation` and
+     `ActiveStage::decompress_share_data` so bulk decompression history stays
+     synchronized, compressed reactivation/finalization PDUs (such as xrdp's)
+     decode cleanly, and post-`DemandActive` cache-populating orders (e.g.
+     `CacheGlyph` / `CacheBitmap`) replay after reactivation.
 5. `0005-ironrdp-connector-gdi-cache-capabilities.patch`
    - Adds opt-in `Config::enable_gdi_caches` (default `false`) to advertise
      classic MS-RDPEGDI `Order`, `BitmapCacheRev2`, `GlyphCache` (`Full`), and

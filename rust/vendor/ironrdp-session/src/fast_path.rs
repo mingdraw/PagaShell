@@ -198,6 +198,104 @@ impl Processor {
         Ok(processor_updates)
     }
 
+    /// Advances `bulk_decompressor` across any compressed updates in `input` without decoding or
+    /// rendering graphics, keeping shared compression history synchronized during a
+    /// Deactivation-Reactivation Sequence.
+    ///
+    /// When `retain_for_replay` is `true` (after `ServerDemandActive`), each update is re-encoded
+    /// as an already-decompressed Fast-Path packet so secondary cache orders (e.g. `CacheGlyph`,
+    /// `CacheBitmap`) and post-resize drawings sent eagerly by servers such as xrdp v0.9 can be
+    /// replayed once `ActiveStage::reactivate` completes.
+    pub(crate) fn prepare_for_reactivation(
+        input: &[u8],
+        bulk_decompressor: &mut Option<BulkCompressor>,
+        retain_for_replay: bool,
+    ) -> SessionResult<Vec<Vec<u8>>> {
+        // Keep each re-encoded Fast-Path packet safely under the 14-bit PER length limit (16383).
+        const MAX_REPLAY_CHUNK: usize = 16000;
+
+        let mut input = ReadCursor::new(input);
+        let header = decode_cursor::<FastPathHeader>(&mut input).map_err(SessionError::decode)?;
+        trace!(
+            fast_path_header = ?header,
+            retain_for_replay,
+            "Handling Fast-Path packet during reactivation"
+        );
+
+        let mut replayed = Vec::new();
+        while !input.is_empty() {
+            let raw_update_code = input.remaining().first().map(|header| header & 0x0F);
+            let update_pdu = match decode_cursor::<FastPathUpdatePdu<'_>>(&mut input) {
+                Ok(update_pdu) => update_pdu,
+                Err(error)
+                    if raw_update_code.is_some_and(is_visual_update_code)
+                        && matches!(error.kind(), DecodeErrorKind::NotEnoughBytes { .. }) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(SessionError::decode(error)),
+            };
+            let attributes = FragmentAttributes::from(&update_pdu);
+            let decompressed_data;
+            let payload = if attributes.compression_flags.is_some_and(|flags| !flags.is_empty()) {
+                decompressed_data = Self::decompress_fragment_data(update_pdu.data, attributes, bulk_decompressor)?;
+                decompressed_data.as_slice()
+            } else {
+                update_pdu.data
+            };
+
+            if !retain_for_replay {
+                continue;
+            }
+
+            // Preserve whether the header carried a compression byte so fragmented sequences
+            // spanning across FontMap still pass `CompleteData::append_data` metadata validation,
+            // while clearing all compression flags so the payload is never decompressed twice.
+            let (compression_flags, compression_type) = if update_pdu.compression_flags.is_some() {
+                (Some(CompressionFlags::empty()), update_pdu.compression_type)
+            } else {
+                (None, None)
+            };
+
+            let chunks: Vec<&[u8]> = if payload.is_empty() {
+                vec![payload]
+            } else {
+                payload.chunks(MAX_REPLAY_CHUNK).collect()
+            };
+            let chunk_count = chunks.len();
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                let fragmentation = if chunk_count == 1 {
+                    update_pdu.fragmentation
+                } else {
+                    match (update_pdu.fragmentation, index == 0, index + 1 == chunk_count) {
+                        (Fragmentation::Single, true, _) => Fragmentation::First,
+                        (Fragmentation::Single, false, true) => Fragmentation::Last,
+                        (Fragmentation::Single, false, false) => Fragmentation::Next,
+                        (Fragmentation::First, true, _) => Fragmentation::First,
+                        (Fragmentation::First, false, _) => Fragmentation::Next,
+                        (Fragmentation::Next, _, _) => Fragmentation::Next,
+                        (Fragmentation::Last, _, true) => Fragmentation::Last,
+                        (Fragmentation::Last, _, false) => Fragmentation::Next,
+                    }
+                };
+                let pdu = FastPathUpdatePdu {
+                    fragmentation,
+                    update_code: update_pdu.update_code,
+                    compression_flags,
+                    compression_type,
+                    data: chunk,
+                };
+                let body = ironrdp_core::encode_vec(&pdu).map_err(SessionError::encode)?;
+                let fp_header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), body.len());
+                let mut frame = ironrdp_core::encode_vec(&fp_header).map_err(SessionError::encode)?;
+                frame.extend_from_slice(&body);
+                replayed.push(frame);
+            }
+        }
+
+        Ok(replayed)
+    }
+
     /// Process a single FastPath update from the cursor, advancing past it.
     fn process_single_update(
         &mut self,

@@ -507,7 +507,7 @@ impl Processor {
         }
     }
 
-    fn decompress_share_data(
+    pub(crate) fn decompress_share_data(
         data: Vec<u8>,
         compression_flags: CompressionFlags,
         compression_type: CompressionType,

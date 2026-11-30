@@ -90,6 +90,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   RdpResolution? _resolution;
   RdpResolution? _viewport;
   RdpResolution? _awaitingResolution;
+  RdpResolution? _deferredAutoResolution;
   bool _resizeBusy = false;
   bool _fullscreenShortcutHeld = false;
   int _resizeSerial = 0;
@@ -191,7 +192,11 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       if (resizeConfirmed) {
         _resizeConfirmation?.cancel();
         _awaitingResolution = null;
+        _deferredAutoResolution = null;
         _resizeBusy = false;
+      }
+      if (layoutChanged) {
+        _deferredAutoResolution = null;
       }
       if (layoutChanged && _awaitingResolution == null && _resolution != null) {
         _resolution = actual;
@@ -757,6 +762,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     if (!widget.dynamicResolution ||
         _resolution != null ||
         _viewport == null ||
+        _viewport == _deferredAutoResolution ||
         _viewport!.matchesAligned(
           RdpResolution(_surface.width, _surface.height),
         ) ||
@@ -785,6 +791,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             orElse: () => actual,
           );
     _resizeDebounce?.cancel();
+    _deferredAutoResolution = null;
     setState(() => _resolution = resolution);
     final target = resolution ?? _viewport;
     if (target != null) unawaited(_resize(target, userInitiated: true));
@@ -823,7 +830,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           if (mounted &&
               serial == _resizeSerial &&
               _awaitingResolution != null) {
-            _resizeFailed('远端未确认分辨率调整，已保留当前画面');
+            if (!userInitiated) _deferredAutoResolution = target;
+            _resizeFailed(
+              '远端未确认分辨率调整，已保留当前画面',
+              notify: userInitiated,
+              keepAutoMode: !userInitiated,
+            );
           }
         });
       }
@@ -840,13 +852,19 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     }
   }
 
-  void _resizeFailed(String message, {bool notify = true}) {
+  void _resizeFailed(
+    String message, {
+    bool notify = true,
+    bool keepAutoMode = false,
+  }) {
     _resizeConfirmation?.cancel();
     _resizeDebounce?.cancel();
     setState(() {
       _resizeBusy = false;
       _awaitingResolution = null;
-      _resolution = RdpResolution(_surface.width, _surface.height);
+      if (!keepAutoMode) {
+        _resolution = RdpResolution(_surface.width, _surface.height);
+      }
     });
     if (notify && widget.active) AppNotice.error(message);
   }
@@ -1111,6 +1129,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                       constraints.maxHeight,
                     );
                     if (_viewport != viewport) {
+                      _deferredAutoResolution = null;
                       _viewport = viewport;
                       _scheduleAutomaticResize();
                     }

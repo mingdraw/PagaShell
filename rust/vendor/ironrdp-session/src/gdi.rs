@@ -29,12 +29,18 @@ const TS_ZERO_FIELD_BYTE_BIT1: u8 = 0x80;
 const ORDER_DSTBLT: u8 = 0x00;
 const ORDER_PATBLT: u8 = 0x01;
 const ORDER_SCRBLT: u8 = 0x02;
+const ORDER_LINE_TO: u8 = 0x09;
 const ORDER_OPAQUERECT: u8 = 0x0A;
 const ORDER_MEMBLT: u8 = 0x0D;
 const ORDER_MULTIOPAQUERECT: u8 = 0x12;
 const ORDER_FAST_INDEX: u8 = 0x13;
+const ORDER_POLYLINE: u8 = 0x16;
 const ORDER_FAST_GLYPH: u8 = 0x18;
 const ORDER_GLYPH_INDEX: u8 = 0x1B;
+
+// Glyph accelerator flags ([MS-RDPEGDI] 2.2.2.2.1.1.2.13)
+const SO_VERTICAL: u8 = 0x04;
+const SO_CHAR_INC_EQUAL_BM_BASE: u8 = 0x20;
 
 // Secondary drawing order types
 const SEC_CACHE_BITMAP_UNCOMPRESSED: u8 = 0x00;
@@ -130,6 +136,31 @@ struct ScrBltState {
     rop: u8,
     src_x: i16,
     src_y: i16,
+}
+
+#[derive(Default)]
+struct LineToState {
+    back_mode: u16,
+    start_x: i16,
+    start_y: i16,
+    end_x: i16,
+    end_y: i16,
+    back_color: [u8; 3],
+    rop2: u8,
+    pen_style: u8,
+    pen_width: u8,
+    pen_color: [u8; 3],
+}
+
+#[derive(Default)]
+struct PolylineState {
+    x_start: i16,
+    y_start: i16,
+    rop2: u8,
+    brush_cache_entry: u16,
+    pen_color: [u8; 3],
+    num_delta_entries: u8,
+    coded_deltas: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -237,6 +268,8 @@ pub(crate) struct GdiOrderProcessor {
     dstblt: DstBltState,
     patblt: PatBltState,
     scrblt: ScrBltState,
+    line_to: LineToState,
+    polyline: PolylineState,
     opaque_rect: OpaqueRectState,
     multi_opaque_rect: MultiOpaqueRectState,
     memblt: MemBltState,
@@ -275,6 +308,8 @@ impl GdiOrderProcessor {
             dstblt: DstBltState::default(),
             patblt: PatBltState::default(),
             scrblt: ScrBltState::default(),
+            line_to: LineToState::default(),
+            polyline: PolylineState::default(),
             opaque_rect: OpaqueRectState::default(),
             multi_opaque_rect: MultiOpaqueRectState::default(),
             memblt: MemBltState::default(),
@@ -480,11 +515,7 @@ impl GdiOrderProcessor {
 
         match order_type {
             SEC_CACHE_BITMAP_UNCOMPRESSED | SEC_CACHE_BITMAP_COMPRESSED => {
-                self.handle_cache_bitmap_rev1(
-                    &mut cursor,
-                    palette,
-                    order_type == SEC_CACHE_BITMAP_COMPRESSED,
-                );
+                self.handle_cache_bitmap_rev1(&mut cursor, palette, order_type == SEC_CACHE_BITMAP_COMPRESSED);
             }
             SEC_CACHE_BITMAP_UNCOMPRESSED_REV2 | SEC_CACHE_BITMAP_COMPRESSED_REV2 => {
                 self.handle_cache_bitmap_rev2(
@@ -498,7 +529,13 @@ impl GdiOrderProcessor {
                 self.handle_cache_color_table(&mut cursor);
             }
             SEC_CACHE_GLYPH => {
-                self.handle_cache_glyph_rev1(&mut cursor);
+                // MS-RDPEGDI 2.2.2.2.1.2.6: Cache Glyph Rev2 shares orderType 0x03 with
+                // GLYPH_ORDER_REV2 (0x02) encoded in bits 4..7 of extraFlags (used by xrdp/Windows).
+                if ((extra_flags >> 4) & 0x0F) == 0x02 {
+                    self.handle_cache_glyph_rev2(extra_flags, &mut cursor);
+                } else {
+                    self.handle_cache_glyph_rev1(&mut cursor);
+                }
             }
             SEC_CACHE_GLYPH_V2 => {
                 self.handle_cache_glyph_rev2(extra_flags, &mut cursor);
@@ -775,10 +812,13 @@ impl GdiOrderProcessor {
             let cy = src.read_u16();
             let raw_bytes = usize::from(cx).div_ceil(8).saturating_mul(usize::from(cy));
             let padded = (raw_bytes + 3) & !3;
-            if padded > src.len() {
+            let bytes = if padded <= src.len() {
+                src.read_slice(padded)
+            } else if raw_bytes <= src.len() {
+                src.read_slice(raw_bytes)
+            } else {
                 return;
-            }
-            let bytes = src.read_slice(padded);
+            };
             self.store_glyph(
                 cache_id,
                 cache_index,
@@ -801,7 +841,7 @@ impl GdiOrderProcessor {
                 return;
             }
             let cache_index = u16::from(src.read_u8());
-            let Some(glyph) = read_glyph_data_rev2(src) else {
+            let Some(glyph) = read_glyph_data_rev2(src, true) else {
                 return;
             };
             self.store_glyph(cache_id, cache_index, glyph);
@@ -889,16 +929,52 @@ impl GdiOrderProcessor {
                 if !decode_patblt(src, field_flags, delta, &mut self.patblt) {
                     return false;
                 }
-                let (x, y, w, h, rop, color) = (
+                let (
+                    x,
+                    y,
+                    w,
+                    h,
+                    rop,
+                    fore_color,
+                    back_color,
+                    brush_org_x,
+                    brush_org_y,
+                    brush_style,
+                    brush_hatch,
+                    brush_extra,
+                ) = (
                     self.patblt.left,
                     self.patblt.top,
                     self.patblt.width,
                     self.patblt.height,
                     self.patblt.rop,
                     self.patblt.fore_color,
+                    self.patblt.back_color,
+                    self.patblt.brush_org_x,
+                    self.patblt.brush_org_y,
+                    self.patblt.brush_style,
+                    self.patblt.brush_hatch,
+                    self.patblt.brush_extra,
                 );
                 self.with_target(image, damage, |pixels, tw, th| {
-                    draw_solid_rop(pixels, tw, th, x, y, w, h, color, rop, clip)
+                    draw_patblt(
+                        pixels,
+                        tw,
+                        th,
+                        x,
+                        y,
+                        w,
+                        h,
+                        fore_color,
+                        back_color,
+                        rop,
+                        brush_org_x,
+                        brush_org_y,
+                        brush_style,
+                        brush_hatch,
+                        brush_extra,
+                        clip,
+                    )
                 });
             }
             ORDER_SCRBLT => {
@@ -916,6 +992,50 @@ impl GdiOrderProcessor {
                 );
                 self.with_target(image, damage, |pixels, tw, th| {
                     draw_scrblt(pixels, tw, th, dx, dy, w, h, sx, sy, rop, clip)
+                });
+            }
+            ORDER_LINE_TO => {
+                if !decode_line_to(src, field_flags, delta, &mut self.line_to) {
+                    return false;
+                }
+                let (x1, y1, x2, y2, rop2, color) = (
+                    self.line_to.start_x,
+                    self.line_to.start_y,
+                    self.line_to.end_x,
+                    self.line_to.end_y,
+                    self.line_to.rop2,
+                    self.line_to.pen_color,
+                );
+                self.with_target(image, damage, |pixels, tw, th| {
+                    draw_line_rop2(pixels, tw, th, x1, y1, x2, y2, color, rop2, clip)
+                });
+            }
+            ORDER_POLYLINE => {
+                if !decode_polyline(src, field_flags, delta, &mut self.polyline) {
+                    return false;
+                }
+                let (mut x, mut y, rop2, color) = (
+                    self.polyline.x_start,
+                    self.polyline.y_start,
+                    self.polyline.rop2,
+                    self.polyline.pen_color,
+                );
+                let deltas = decode_delta_points(self.polyline.num_delta_entries, &self.polyline.coded_deltas);
+                self.with_target(image, damage, |pixels, tw, th| {
+                    let mut union: Option<InclusiveRectangle> = None;
+                    for (dx, dy) in deltas {
+                        let nx = x.wrapping_add(dx);
+                        let ny = y.wrapping_add(dy);
+                        if let Some(d) = draw_line_rop2(pixels, tw, th, x, y, nx, ny, color, rop2, clip) {
+                            union = Some(match union {
+                                Some(u) => u.union(&d),
+                                None => d,
+                            });
+                        }
+                        x = nx;
+                        y = ny;
+                    }
+                    union
                 });
             }
             ORDER_OPAQUERECT => {
@@ -1001,13 +1121,16 @@ impl GdiOrderProcessor {
                     self.fast_index.bk_right,
                     self.fast_index.bk_bottom,
                 );
-                let op = (
-                    self.fast_index.op_left,
-                    self.fast_index.op_top,
-                    self.fast_index.op_right,
-                    self.fast_index.op_bottom,
+                let (op, origin) = resolve_fast_text_coords(
+                    bk,
+                    (
+                        self.fast_index.op_left,
+                        self.fast_index.op_top,
+                        self.fast_index.op_right,
+                        self.fast_index.op_bottom,
+                    ),
+                    (self.fast_index.x, self.fast_index.y),
                 );
-                let origin = (self.fast_index.x, self.fast_index.y);
                 let data = self.fast_index.data.clone();
                 self.render_glyph_stream(
                     image,
@@ -1015,9 +1138,9 @@ impl GdiOrderProcessor {
                     cache_id,
                     fl_accel,
                     ul_char_inc,
+                    false,
                     fore_color,
                     back_color,
-                    bk,
                     op,
                     origin,
                     &data,
@@ -1029,7 +1152,6 @@ impl GdiOrderProcessor {
                     return false;
                 }
                 let cache_id = self.fast_glyph.cache_id;
-                let fl_accel = (self.fast_glyph.f_drawing >> 8) as u8;
                 let back_color = self.fast_glyph.back_color;
                 let fore_color = self.fast_glyph.fore_color;
                 let bk = (
@@ -1038,54 +1160,45 @@ impl GdiOrderProcessor {
                     self.fast_glyph.bk_right,
                     self.fast_glyph.bk_bottom,
                 );
-                let op = (
-                    self.fast_glyph.op_left,
-                    self.fast_glyph.op_top,
-                    self.fast_glyph.op_right,
-                    self.fast_glyph.op_bottom,
+                let (op, origin) = resolve_fast_text_coords(
+                    bk,
+                    (
+                        self.fast_glyph.op_left,
+                        self.fast_glyph.op_top,
+                        self.fast_glyph.op_right,
+                        self.fast_glyph.op_bottom,
+                    ),
+                    (self.fast_glyph.x, self.fast_glyph.y),
                 );
-                let origin = (self.fast_glyph.x, self.fast_glyph.y);
                 let data = self.fast_glyph.data.clone();
                 if !data.is_empty() {
                     let glyph_idx = u16::from(data[0]);
                     if data.len() > 1 {
                         let mut gcur = ReadCursor::new(&data[1..]);
-                        if let Some(glyph) = read_glyph_data_rev2(&mut gcur) {
+                        if let Some(glyph) = read_glyph_data_rev2(&mut gcur, false) {
                             self.store_glyph(cache_id, glyph_idx, glyph);
                         }
                     }
-                    let single = [data[0], 0u8];
-                    self.render_glyph_stream(
-                        image,
-                        damage,
-                        cache_id,
-                        fl_accel,
-                        0,
-                        fore_color,
-                        back_color,
-                        bk,
-                        op,
-                        origin,
-                        &single[..1],
-                        clip,
-                    );
+                    let resolved: Vec<(CachedGlyph, i32, i32)> = self
+                        .glyph_cache
+                        .get(&(cache_id, glyph_idx))
+                        .cloned()
+                        .map(|g| (g, i32::from(origin.0), i32::from(origin.1)))
+                        .into_iter()
+                        .collect();
+                    self.paint_resolved_glyphs(image, damage, false, fore_color, back_color, op, &resolved, clip);
                 }
             }
             ORDER_GLYPH_INDEX => {
-                if !decode_glyph_index(src, field_flags, delta, &mut self.glyph_index) {
+                if !decode_glyph_index(src, field_flags, &mut self.glyph_index) {
                     return false;
                 }
                 let cache_id = self.glyph_index.cache_id;
                 let fl_accel = self.glyph_index.fl_accel;
                 let ul_char_inc = self.glyph_index.ul_char_inc;
+                let f_op_redundant = self.glyph_index.f_op_redundant != 0;
                 let back_color = self.glyph_index.back_color;
                 let fore_color = self.glyph_index.fore_color;
-                let bk = (
-                    self.glyph_index.bk_left,
-                    self.glyph_index.bk_top,
-                    self.glyph_index.bk_right,
-                    self.glyph_index.bk_bottom,
-                );
                 let op = (
                     self.glyph_index.op_left,
                     self.glyph_index.op_top,
@@ -1100,9 +1213,9 @@ impl GdiOrderProcessor {
                     cache_id,
                     fl_accel,
                     ul_char_inc,
+                    f_op_redundant,
                     fore_color,
                     back_color,
-                    bk,
                     op,
                     origin,
                     &data,
@@ -1123,74 +1236,67 @@ impl GdiOrderProcessor {
         cache_id: u8,
         fl_accel: u8,
         ul_char_inc: u8,
+        f_op_redundant: bool,
         fore_color: [u8; 3],
         back_color: [u8; 3],
-        bk: (i16, i16, i16, i16),
         op: (i16, i16, i16, i16),
         origin: (i16, i16),
         data: &[u8],
         clip: Option<ClipBounds>,
     ) {
-        // Resolve fragments first and expand glyph draw commands: (glyph_index, x, y).
+        // Resolve fragments and compute exact per-glyph positions per MS-RDPEGDI 2.2.2.2.1.1.2.13:
+        // - When ulCharInc == 0 and SO_CHAR_INC_EQUAL_BM_BASE is clear, each glyph byte is followed
+        //   by a delta offset that is applied BEFORE drawing that glyph (matching xrdp & FreeRDP).
+        // - When SO_CHAR_INC_EQUAL_BM_BASE is set, no delta bytes appear and pen advances by glyph cx/cy.
+        // - When ulCharInc != 0, no delta bytes appear and pen advances by ulCharInc after each glyph.
         let (mut pen_x, mut pen_y) = (i32::from(origin.0), i32::from(origin.1));
-        if pen_x == 0 && pen_y == 0 {
-            pen_x = i32::from(bk.0);
-            pen_y = i32::from(bk.1);
-        }
-        let vertical = (fl_accel & 0x04) != 0;
-        let mut draws: Vec<(u16, i32, i32)> = Vec::new();
+        let vertical = (fl_accel & SO_VERTICAL) != 0;
+        let bm_base_inc = (fl_accel & SO_CHAR_INC_EQUAL_BM_BASE) != 0;
+        let has_deltas = ul_char_inc == 0 && !bm_base_inc;
+        let mut resolved: Vec<(CachedGlyph, i32, i32)> = Vec::new();
         let mut idx = 0usize;
         while idx < data.len() {
             let op_byte = data[idx];
             idx += 1;
             match op_byte {
                 0xFE => {
-                    // Use glyph fragment from frag_cache
+                    // Use glyph fragment from frag_cache (FreeRDP update_process_glyph_fragments).
                     if idx >= data.len() {
                         break;
                     }
                     let frag_idx = data[idx];
                     idx += 1;
-                    let delta = if ul_char_inc == 0 {
-                        let Some(d) = read_glyph_delta(data, &mut idx) else {
-                            break;
-                        };
-                        d
-                    } else {
-                        0
-                    };
-                    if vertical {
-                        pen_y += delta;
-                    } else {
-                        pen_x += delta;
-                    }
                     if let Some(frag) = self.frag_cache.get(&frag_idx).cloned() {
-                        expand_glyph_entries(&frag, ul_char_inc, vertical, &mut pen_x, &mut pen_y, &mut draws);
+                        expand_glyph_entries(
+                            &self.glyph_cache,
+                            cache_id,
+                            &frag,
+                            ul_char_inc,
+                            vertical,
+                            bm_base_inc,
+                            has_deltas,
+                            &mut pen_x,
+                            &mut pen_y,
+                            &mut resolved,
+                        );
                     }
                 }
                 0xFF => {
-                    // Store preceding bytes as fragment in frag_cache
+                    // Store preceding bytes as fragment in frag_cache.
                     if idx + 1 >= data.len() {
                         break;
                     }
                     let frag_idx = data[idx];
                     let frag_len = usize::from(data[idx + 1]);
                     idx += 2;
-                    let start = idx.saturating_sub(frag_len + 3);
                     let end = idx.saturating_sub(3);
-                    if start <= end && end <= data.len() && frag_len <= 256 {
+                    if frag_len <= end && frag_len <= 256 {
+                        let start = end - frag_len;
                         self.frag_cache.insert(frag_idx, data[start..end].to_vec());
                     }
                 }
                 glyph_idx => {
-                    draws.push((u16::from(glyph_idx), pen_x, pen_y));
-                    if ul_char_inc != 0 {
-                        if vertical {
-                            pen_y += i32::from(ul_char_inc);
-                        } else {
-                            pen_x += i32::from(ul_char_inc);
-                        }
-                    } else if idx < data.len() {
+                    if has_deltas {
                         if let Some(d) = read_glyph_delta(data, &mut idx) {
                             if vertical {
                                 pen_y += d;
@@ -1199,25 +1305,54 @@ impl GdiOrderProcessor {
                             }
                         }
                     }
+                    let glyph = self.glyph_cache.get(&(cache_id, u16::from(glyph_idx))).cloned();
+                    if let Some(ref g) = glyph {
+                        resolved.push((g.clone(), pen_x, pen_y));
+                    }
+                    if bm_base_inc {
+                        if let Some(g) = glyph {
+                            if vertical {
+                                pen_y += i32::from(g.cy);
+                            } else {
+                                pen_x += i32::from(g.cx);
+                            }
+                        }
+                    } else if ul_char_inc != 0 {
+                        if vertical {
+                            pen_y += i32::from(ul_char_inc);
+                        } else {
+                            pen_x += i32::from(ul_char_inc);
+                        }
+                    }
                 }
             }
         }
 
-        // Snapshot glyphs needed so we can mutably borrow target surface.
-        let resolved: Vec<(CachedGlyph, i32, i32)> = draws
-            .into_iter()
-            .filter_map(|(gi, gx, gy)| {
-                self.glyph_cache
-                    .get(&(cache_id, gi))
-                    .cloned()
-                    .map(|g| (g, gx, gy))
-            })
-            .collect();
+        self.paint_resolved_glyphs(
+            image,
+            damage,
+            f_op_redundant,
+            fore_color,
+            back_color,
+            op,
+            &resolved,
+            clip,
+        );
+    }
 
-        // MS-RDPEGDI 2.2.2.2.1.1.2.13: if opRight > opLeft and opBottom > opTop, fill opRect with backColor.
-        // Note: on the wire, backColor in GlyphIndex/FastIndex/FastGlyph is the FOREGROUND glyph color
-        // and foreColor is the BACKGROUND fill color (famous MS-RDPEGDI inverted naming!).
-        // Specifically per MS-RDPEGDI 2.2.2.2.1.1.2.13:
+    #[expect(clippy::too_many_arguments)]
+    fn paint_resolved_glyphs(
+        &mut self,
+        image: &mut DecodedImage,
+        damage: &mut Vec<InclusiveRectangle>,
+        f_op_redundant: bool,
+        fore_color: [u8; 3],
+        back_color: [u8; 3],
+        op: (i16, i16, i16, i16),
+        resolved: &[(CachedGlyph, i32, i32)],
+        clip: Option<ClipBounds>,
+    ) {
+        // MS-RDPEGDI 2.2.2.2.1.1.2.13:
         //   backColor = text (glyph foreground) color
         //   foreColor = opaque rectangle (background) color
         let glyph_color = back_color;
@@ -1225,22 +1360,15 @@ impl GdiOrderProcessor {
 
         self.with_target(image, damage, |pixels, tw, th| {
             let mut union: Option<InclusiveRectangle> = None;
-            let op_rect = if op.2 > op.0 && op.3 > op.1 {
-                Some(op)
-            } else if op.2 == 0 && op.0 == 0 && op.3 == 0 && op.1 == 0 {
-                None
-            } else {
-                None
-            };
-            if let Some((ol, ot, or_, ob)) = op_rect {
+            if !f_op_redundant && op.2 > op.0 && op.3 > op.1 {
                 if let Some(d) = draw_solid_rop(
                     pixels,
                     tw,
                     th,
-                    ol,
-                    ot,
-                    or_.saturating_sub(ol),
-                    ob.saturating_sub(ot),
+                    op.0,
+                    op.1,
+                    op.2.saturating_sub(op.0),
+                    op.3.saturating_sub(op.1),
                     bg_color,
                     0xF0,
                     clip,
@@ -1248,7 +1376,7 @@ impl GdiOrderProcessor {
                     union = Some(d);
                 }
             }
-            for (glyph, gx, gy) in &resolved {
+            for (glyph, gx, gy) in resolved {
                 if let Some(d) = draw_mono_glyph(pixels, tw, th, glyph, *gx, *gy, glyph_color, clip) {
                     union = Some(match union {
                         Some(u) => u.union(&d),
@@ -1282,11 +1410,45 @@ impl GdiOrderProcessor {
 
 fn field_flag_bytes(order_type: u8) -> Option<usize> {
     match order_type {
-        ORDER_DSTBLT | ORDER_SCRBLT | ORDER_OPAQUERECT | ORDER_MULTIOPAQUERECT => Some(1),
-        ORDER_PATBLT | ORDER_MEMBLT | ORDER_FAST_INDEX | ORDER_FAST_GLYPH => Some(2),
+        ORDER_DSTBLT | ORDER_SCRBLT | ORDER_OPAQUERECT | ORDER_POLYLINE => Some(1),
+        ORDER_PATBLT | ORDER_LINE_TO | ORDER_MEMBLT | ORDER_MULTIOPAQUERECT | ORDER_FAST_INDEX | ORDER_FAST_GLYPH => {
+            Some(2)
+        }
         ORDER_GLYPH_INDEX => Some(3),
         _ => None,
     }
+}
+
+fn resolve_fast_text_coords(
+    bk: (i16, i16, i16, i16),
+    op: (i16, i16, i16, i16),
+    origin: (i16, i16),
+) -> ((i16, i16, i16, i16), (i16, i16)) {
+    let (mut op_left, mut op_top, mut op_right, mut op_bottom) = op;
+    if op_bottom == i16::MIN {
+        let flags = (op_top & 0x0F) as u8;
+        if (flags & 0x01) != 0 {
+            op_bottom = bk.3;
+        }
+        if (flags & 0x02) != 0 {
+            op_right = bk.2;
+        }
+        if (flags & 0x04) != 0 {
+            op_top = bk.1;
+        }
+        if (flags & 0x08) != 0 {
+            op_left = bk.0;
+        }
+    }
+    if op_left == 0 {
+        op_left = bk.0;
+    }
+    if op_right == 0 {
+        op_right = bk.2;
+    }
+    let x = if origin.0 == i16::MIN { bk.0 } else { origin.0 };
+    let y = if origin.1 == i16::MIN { bk.1 } else { origin.1 };
+    ((op_left, op_top, op_right, op_bottom), (x, y))
 }
 
 fn read_coord(src: &mut ReadCursor<'_>, delta: bool, current: &mut i16) -> bool {
@@ -1304,6 +1466,14 @@ fn read_coord(src: &mut ReadCursor<'_>, delta: bool, current: &mut i16) -> bool 
     true
 }
 
+fn read_i16_field(src: &mut ReadCursor<'_>, current: &mut i16) -> bool {
+    if src.len() < 2 {
+        return false;
+    }
+    *current = src.read_i16();
+    true
+}
+
 fn read_color3(src: &mut ReadCursor<'_>) -> Option<[u8; 3]> {
     if src.len() < 3 {
         return None;
@@ -1316,10 +1486,11 @@ fn read_bounds(src: &mut ReadCursor<'_>, bounds: &mut ClipBounds) -> bool {
         return false;
     }
     let flags = src.read_u8();
+    // MS-RDPEGDI 2.2.2.2.1.1.2: 0x01/0x10 = left, 0x02/0x20 = top, 0x04/0x40 = right, 0x08/0x80 = bottom.
     let fields: [(&mut i16, u8, u8); 4] = [
         (&mut bounds.left, 0x01, 0x10),
-        (&mut bounds.right, 0x02, 0x20),
-        (&mut bounds.top, 0x04, 0x40),
+        (&mut bounds.top, 0x02, 0x20),
+        (&mut bounds.right, 0x04, 0x40),
         (&mut bounds.bottom, 0x08, 0x80),
     ];
     for (field, abs_bit, delta_bit) in fields {
@@ -1388,23 +1559,43 @@ fn read_4byte_unsigned(src: &mut ReadCursor<'_>) -> Option<u32> {
     Some(val)
 }
 
-fn read_glyph_data_rev2(src: &mut ReadCursor<'_>) -> Option<CachedGlyph> {
+fn read_glyph_data_rev2(src: &mut ReadCursor<'_>, align_to_4: bool) -> Option<CachedGlyph> {
     let x = read_2byte_signed(src)?;
     let y = read_2byte_signed(src)?;
     let cx = read_2byte_unsigned(src)?;
     let cy = read_2byte_unsigned(src)?;
-    let bytes = usize::from(cx).div_ceil(8).saturating_mul(usize::from(cy));
-    if bytes > src.len() || bytes > 65536 {
+    let raw_bytes = usize::from(cx).div_ceil(8).saturating_mul(usize::from(cy));
+    if raw_bytes > 65536 {
         return None;
     }
-    let data = src.read_slice(bytes).to_vec();
-    Some(CachedGlyph { x, y, cx, cy, data })
+    let read_len = if align_to_4 {
+        let padded = (raw_bytes + 3) & !3;
+        if padded <= src.len() {
+            padded
+        } else if raw_bytes <= src.len() {
+            raw_bytes
+        } else {
+            return None;
+        }
+    } else if raw_bytes <= src.len() {
+        raw_bytes
+    } else {
+        return None;
+    };
+    let slice = src.read_slice(read_len);
+    Some(CachedGlyph {
+        x,
+        y,
+        cx,
+        cy,
+        data: slice[..raw_bytes].to_vec(),
+    })
 }
 
 fn read_glyph_delta(data: &[u8], idx: &mut usize) -> Option<i32> {
     let b = *data.get(*idx)?;
     *idx += 1;
-    if b == 0x80 {
+    if (b & 0x80) != 0 {
         let lo = *data.get(*idx)?;
         let hi = *data.get(*idx + 1)?;
         *idx += 2;
@@ -1414,32 +1605,49 @@ fn read_glyph_delta(data: &[u8], idx: &mut usize) -> Option<i32> {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn expand_glyph_entries(
+    glyph_cache: &BTreeMap<(u8, u16), CachedGlyph>,
+    cache_id: u8,
     frag: &[u8],
     ul_char_inc: u8,
     vertical: bool,
+    bm_base_inc: bool,
+    has_deltas: bool,
     pen_x: &mut i32,
     pen_y: &mut i32,
-    draws: &mut Vec<(u16, i32, i32)>,
+    resolved: &mut Vec<(CachedGlyph, i32, i32)>,
 ) {
     let mut i = 0usize;
     while i < frag.len() {
         let gi = frag[i];
         i += 1;
-        draws.push((u16::from(gi), *pen_x, *pen_y));
-        if ul_char_inc != 0 {
-            if vertical {
-                *pen_y += i32::from(ul_char_inc);
-            } else {
-                *pen_x += i32::from(ul_char_inc);
-            }
-        } else if i < frag.len() {
+        if has_deltas {
             if let Some(d) = read_glyph_delta(frag, &mut i) {
                 if vertical {
                     *pen_y += d;
                 } else {
                     *pen_x += d;
                 }
+            }
+        }
+        let glyph = glyph_cache.get(&(cache_id, u16::from(gi))).cloned();
+        if let Some(ref g) = glyph {
+            resolved.push((g.clone(), *pen_x, *pen_y));
+        }
+        if bm_base_inc {
+            if let Some(g) = glyph {
+                if vertical {
+                    *pen_y += i32::from(g.cy);
+                } else {
+                    *pen_x += i32::from(g.cx);
+                }
+            }
+        } else if ul_char_inc != 0 {
+            if vertical {
+                *pen_y += i32::from(ul_char_inc);
+            } else {
+                *pen_x += i32::from(ul_char_inc);
             }
         }
     }
@@ -1467,11 +1675,7 @@ fn read_delta_coord(src: &mut ReadCursor<'_>, zero: bool) -> Option<i16> {
         };
         Some(signed)
     } else {
-        let signed = if (b0 & 0x40) != 0 {
-            (b0 | 0x80) as i8
-        } else {
-            b0 as i8
-        };
+        let signed = if (b0 & 0x40) != 0 { (b0 | 0x80) as i8 } else { b0 as i8 };
         Some(i16::from(signed))
     }
 }
@@ -1498,19 +1702,48 @@ fn decode_delta_rects(count: u8, bytes: &[u8]) -> Vec<(i16, i16, i16, i16)> {
         let Some(dy) = read_delta_coord(&mut src, (nibble & 0x04) != 0) else {
             break;
         };
-        let Some(dw) = read_delta_coord(&mut src, (nibble & 0x02) != 0) else {
-            break;
-        };
-        let Some(dh) = read_delta_coord(&mut src, (nibble & 0x01) != 0) else {
-            break;
-        };
         x = x.wrapping_add(dx);
         y = y.wrapping_add(dy);
-        w = w.wrapping_add(dw);
-        h = h.wrapping_add(dh);
+        // MS-RDPEGDI 2.2.2.2.1.1.1.1 / FreeRDP update_read_delta_rects:
+        // width and height are absolute when present and inherit the previous value when zero-flagged.
+        if (nibble & 0x02) == 0 {
+            let Some(nw) = read_delta_coord(&mut src, false) else {
+                break;
+            };
+            w = nw;
+        }
+        if (nibble & 0x01) == 0 {
+            let Some(nh) = read_delta_coord(&mut src, false) else {
+                break;
+            };
+            h = nh;
+        }
         rects.push((x, y, w, h));
     }
     rects
+}
+
+fn decode_delta_points(count: u8, bytes: &[u8]) -> Vec<(i16, i16)> {
+    let count = usize::from(count);
+    let zero_bytes_len = count.div_ceil(4);
+    if count == 0 || bytes.len() < zero_bytes_len {
+        return Vec::new();
+    }
+    let zero_bits = &bytes[..zero_bytes_len];
+    let mut src = ReadCursor::new(&bytes[zero_bytes_len..]);
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let shift = 6 - (i % 4) * 2;
+        let pair = (zero_bits[i / 4] >> shift) & 0x03;
+        let Some(dx) = read_delta_coord(&mut src, (pair & 0x02) != 0) else {
+            break;
+        };
+        let Some(dy) = read_delta_coord(&mut src, (pair & 0x01) != 0) else {
+            break;
+        };
+        points.push((dx, dy));
+    }
+    points
 }
 
 // ============================================================================
@@ -1627,6 +1860,96 @@ fn decode_scrblt(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut ScrBltSt
     true
 }
 
+fn decode_line_to(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut LineToState) -> bool {
+    if (f & 0x0001) != 0 {
+        if src.len() < 2 {
+            return false;
+        }
+        s.back_mode = src.read_u16();
+    }
+    if (f & 0x0002) != 0 && !read_coord(src, delta, &mut s.start_x) {
+        return false;
+    }
+    if (f & 0x0004) != 0 && !read_coord(src, delta, &mut s.start_y) {
+        return false;
+    }
+    if (f & 0x0008) != 0 && !read_coord(src, delta, &mut s.end_x) {
+        return false;
+    }
+    if (f & 0x0010) != 0 && !read_coord(src, delta, &mut s.end_y) {
+        return false;
+    }
+    if (f & 0x0020) != 0 {
+        let Some(c) = read_color3(src) else { return false };
+        s.back_color = c;
+    }
+    if (f & 0x0040) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        s.rop2 = src.read_u8();
+    }
+    if (f & 0x0080) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        s.pen_style = src.read_u8();
+    }
+    if (f & 0x0100) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        s.pen_width = src.read_u8();
+    }
+    if (f & 0x0200) != 0 {
+        let Some(c) = read_color3(src) else { return false };
+        s.pen_color = c;
+    }
+    true
+}
+
+fn decode_polyline(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut PolylineState) -> bool {
+    if (f & 0x01) != 0 && !read_coord(src, delta, &mut s.x_start) {
+        return false;
+    }
+    if (f & 0x02) != 0 && !read_coord(src, delta, &mut s.y_start) {
+        return false;
+    }
+    if (f & 0x04) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        s.rop2 = src.read_u8();
+    }
+    if (f & 0x08) != 0 {
+        if src.len() < 2 {
+            return false;
+        }
+        s.brush_cache_entry = src.read_u16();
+    }
+    if (f & 0x10) != 0 {
+        let Some(c) = read_color3(src) else { return false };
+        s.pen_color = c;
+    }
+    if (f & 0x20) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        s.num_delta_entries = src.read_u8();
+    }
+    if (f & 0x40) != 0 {
+        if src.is_empty() {
+            return false;
+        }
+        let data_len = usize::from(src.read_u8());
+        if data_len > src.len() {
+            return false;
+        }
+        s.coded_deltas = src.read_slice(data_len).to_vec();
+    }
+    true
+}
+
 fn decode_opaque_rect(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut OpaqueRectState) -> bool {
     if (f & 0x01) != 0 && !read_coord(src, delta, &mut s.left) {
         return false;
@@ -1692,11 +2015,16 @@ fn decode_multi_opaque_rect(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &m
         }
         s.color[2] = src.read_u8();
     }
-    if (f & 0x80) != 0 {
-        if src.len() < 3 {
+    if (f & 0x0080) != 0 {
+        if src.is_empty() {
             return false;
         }
         s.delta_entries = src.read_u8();
+    }
+    if (f & 0x0100) != 0 {
+        if src.len() < 2 {
+            return false;
+        }
         let data_len = usize::from(src.read_u16());
         if data_len > src.len() {
             return false;
@@ -1874,7 +2202,9 @@ fn decode_fast_glyph(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut Fast
     true
 }
 
-fn decode_glyph_index(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut GlyphIndexState) -> bool {
+fn decode_glyph_index(src: &mut ReadCursor<'_>, f: u32, s: &mut GlyphIndexState) -> bool {
+    // MS-RDPEGDI 2.2.2.2.1.1.2.13: GlyphIndex coordinates are always 2-byte signed integers,
+    // never 1-byte delta-encoded even when TS_DELTA_COORDINATES is set in controlFlags.
     if (f & 0x00_0001) != 0 {
         if src.is_empty() {
             return false;
@@ -1907,28 +2237,28 @@ fn decode_glyph_index(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut Gly
         let Some(c) = read_color3(src) else { return false };
         s.fore_color = c;
     }
-    if (f & 0x00_0040) != 0 && !read_coord(src, delta, &mut s.bk_left) {
+    if (f & 0x00_0040) != 0 && !read_i16_field(src, &mut s.bk_left) {
         return false;
     }
-    if (f & 0x00_0080) != 0 && !read_coord(src, delta, &mut s.bk_top) {
+    if (f & 0x00_0080) != 0 && !read_i16_field(src, &mut s.bk_top) {
         return false;
     }
-    if (f & 0x00_0100) != 0 && !read_coord(src, delta, &mut s.bk_right) {
+    if (f & 0x00_0100) != 0 && !read_i16_field(src, &mut s.bk_right) {
         return false;
     }
-    if (f & 0x00_0200) != 0 && !read_coord(src, delta, &mut s.bk_bottom) {
+    if (f & 0x00_0200) != 0 && !read_i16_field(src, &mut s.bk_bottom) {
         return false;
     }
-    if (f & 0x00_0400) != 0 && !read_coord(src, delta, &mut s.op_left) {
+    if (f & 0x00_0400) != 0 && !read_i16_field(src, &mut s.op_left) {
         return false;
     }
-    if (f & 0x00_0800) != 0 && !read_coord(src, delta, &mut s.op_top) {
+    if (f & 0x00_0800) != 0 && !read_i16_field(src, &mut s.op_top) {
         return false;
     }
-    if (f & 0x00_1000) != 0 && !read_coord(src, delta, &mut s.op_right) {
+    if (f & 0x00_1000) != 0 && !read_i16_field(src, &mut s.op_right) {
         return false;
     }
-    if (f & 0x00_2000) != 0 && !read_coord(src, delta, &mut s.op_bottom) {
+    if (f & 0x00_2000) != 0 && !read_i16_field(src, &mut s.op_bottom) {
         return false;
     }
     if (f & 0x00_4000) != 0 {
@@ -1961,10 +2291,10 @@ fn decode_glyph_index(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut Gly
         }
         s.brush_extra.copy_from_slice(src.read_slice(7));
     }
-    if (f & 0x08_0000) != 0 && !read_coord(src, delta, &mut s.x) {
+    if (f & 0x08_0000) != 0 && !read_i16_field(src, &mut s.x) {
         return false;
     }
-    if (f & 0x10_0000) != 0 && !read_coord(src, delta, &mut s.y) {
+    if (f & 0x10_0000) != 0 && !read_i16_field(src, &mut s.y) {
         return false;
     }
     if (f & 0x20_0000) != 0 {
@@ -1987,18 +2317,18 @@ fn decode_glyph_index(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut Gly
 #[inline]
 fn rop3_byte(rop: u8, dst: u8, src: u8, pat: u8) -> u8 {
     match rop {
-        0x00 => 0x00,            // BLACKNESS
-        0xFF => 0xFF,            // WHITENESS
-        0xCC => src,             // SRCCOPY
-        0xF0 => pat,             // PATCOPY
-        0x55 => !dst,            // DSTINVERT
-        0xAA => dst,             // NOP
-        0x33 => !src,            // NOTSRCCOPY
-        0x0F => !pat,            // NOTPATCOPY
-        0x66 => src ^ dst,       // SRCINVERT
-        0x5A => pat ^ dst,       // PATINVERT
-        0x88 => src & dst,       // SRCAND
-        0xEE => src | dst,       // SRCPAINT
+        0x00 => 0x00,      // BLACKNESS
+        0xFF => 0xFF,      // WHITENESS
+        0xCC => src,       // SRCCOPY
+        0xF0 => pat,       // PATCOPY
+        0x55 => !dst,      // DSTINVERT
+        0xAA => dst,       // NOP
+        0x33 => !src,      // NOTSRCCOPY
+        0x0F => !pat,      // NOTPATCOPY
+        0x66 => src ^ dst, // SRCINVERT
+        0x5A => pat ^ dst, // PATINVERT
+        0x88 => src & dst, // SRCAND
+        0xEE => src | dst, // SRCPAINT
         _ => {
             // Exact bitwise truth-table evaluation for all 256 GDI ROP3 codes.
             let mut out = 0u8;
@@ -2032,6 +2362,197 @@ fn rop3_byte(rop: u8, dst: u8, src: u8, pat: u8) -> u8 {
             out
         }
     }
+}
+
+#[inline]
+fn rop2_byte(rop2: u8, dst: u8, pen: u8) -> u8 {
+    match rop2 {
+        0x01 => 0x00,         // R2_BLACK
+        0x02 => !(dst | pen), // R2_NOTMERGEPEN
+        0x03 => dst & !pen,   // R2_MASKNOTPEN
+        0x04 => !pen,         // R2_NOTCOPYPEN
+        0x05 => pen & !dst,   // R2_MASKPENNOT
+        0x06 => !dst,         // R2_NOT
+        0x07 => dst ^ pen,    // R2_XORPEN
+        0x08 => !(dst & pen), // R2_NOTMASKPEN
+        0x09 => dst & pen,    // R2_MASKPEN
+        0x0A => !(dst ^ pen), // R2_NOTXORPEN
+        0x0B => dst,          // R2_NOP
+        0x0C => dst | !pen,   // R2_MERGENOTPEN
+        0x0D => pen,          // R2_COPYPEN
+        0x0E => pen | !dst,   // R2_MERGEPENNOT
+        0x0F => dst | pen,    // R2_MERGEPEN
+        0x10 => 0xFF,         // R2_WHITE
+        _ => pen,
+    }
+}
+
+const HATCH_PATTERNS: [[u8; 8]; 6] = [
+    [0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00], // HS_HORIZONTAL
+    [0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08], // HS_VERTICAL
+    [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01], // HS_FDIAGONAL
+    [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80], // HS_BDIAGONAL
+    [0x08, 0x08, 0x08, 0xFF, 0x08, 0x08, 0x08, 0x08], // HS_CROSS
+    [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81], // HS_DIAGCROSS
+];
+
+#[expect(clippy::too_many_arguments)]
+fn draw_patblt(
+    pixels: &mut [u8],
+    tw: u16,
+    th: u16,
+    x: i16,
+    y: i16,
+    w: i16,
+    h: i16,
+    fore_color: [u8; 3],
+    back_color: [u8; 3],
+    rop: u8,
+    brush_org_x: i8,
+    brush_org_y: i8,
+    brush_style: u8,
+    brush_hatch: u8,
+    brush_extra: [u8; 7],
+    clip: Option<ClipBounds>,
+) -> Option<InclusiveRectangle> {
+    let pattern = match brush_style {
+        0x02 => HATCH_PATTERNS.get(usize::from(brush_hatch)).copied(),
+        0x03 => Some([
+            brush_hatch,
+            brush_extra[6],
+            brush_extra[5],
+            brush_extra[4],
+            brush_extra[3],
+            brush_extra[2],
+            brush_extra[1],
+            brush_extra[0],
+        ]),
+        _ => None,
+    };
+    let Some(rows) = pattern else {
+        return draw_solid_rop(pixels, tw, th, x, y, w, h, fore_color, rop, clip);
+    };
+    let (left, top, right, bottom) = clip_rect(x, y, w, h, tw, th, clip)?;
+    let stride = usize::from(tw) * 4;
+    let ox = i32::from(brush_org_x);
+    let oy = i32::from(brush_org_y);
+    for row in top..bottom {
+        let base = row * stride;
+        let py = (row as i32 - oy).rem_euclid(8) as usize;
+        let bits = rows[py];
+        for col in left..right {
+            let px = (col as i32 - ox).rem_euclid(8) as usize;
+            let pat = if (bits & (0x80 >> px)) != 0 {
+                fore_color
+            } else {
+                back_color
+            };
+            let off = base + col * 4;
+            if rop == 0xF0 {
+                pixels[off] = pat[0];
+                pixels[off + 1] = pat[1];
+                pixels[off + 2] = pat[2];
+                pixels[off + 3] = 255;
+            } else {
+                pixels[off] = rop3_byte(rop, pixels[off], 0, pat[0]);
+                pixels[off + 1] = rop3_byte(rop, pixels[off + 1], 0, pat[1]);
+                pixels[off + 2] = rop3_byte(rop, pixels[off + 2], 0, pat[2]);
+                pixels[off + 3] = 255;
+            }
+        }
+    }
+    Some(InclusiveRectangle {
+        left: left as u16,
+        top: top as u16,
+        right: (right - 1) as u16,
+        bottom: (bottom - 1) as u16,
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn draw_line_rop2(
+    pixels: &mut [u8],
+    tw: u16,
+    th: u16,
+    x1: i16,
+    y1: i16,
+    x2: i16,
+    y2: i16,
+    pen: [u8; 3],
+    rop2: u8,
+    clip: Option<ClipBounds>,
+) -> Option<InclusiveRectangle> {
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let (mut c_left, mut c_top, mut c_right, mut c_bottom) = (0i32, 0i32, i32::from(tw) - 1, i32::from(th) - 1);
+    if let Some(b) = clip {
+        c_left = c_left.max(i32::from(b.left));
+        c_top = c_top.max(i32::from(b.top));
+        c_right = c_right.min(i32::from(b.right));
+        c_bottom = c_bottom.min(i32::from(b.bottom));
+    }
+    if c_left > c_right || c_top > c_bottom {
+        return None;
+    }
+    let mut x = i32::from(x1);
+    let mut y = i32::from(y1);
+    let end_x = i32::from(x2);
+    let end_y = i32::from(y2);
+    let dx = (end_x - x).abs();
+    let dy = (end_y - y).abs();
+    let sx = if x < end_x { 1 } else { -1 };
+    let sy = if y < end_y { 1 } else { -1 };
+    let mut err = dx - dy;
+    let stride = usize::from(tw) * 4;
+    let mut min_x = u16::MAX;
+    let mut min_y = u16::MAX;
+    let mut max_x = 0u16;
+    let mut max_y = 0u16;
+    let mut painted = false;
+    // Cap iterations to guard against extreme out-of-range coordinates.
+    let max_steps = (dx + dy).min(i32::from(MAX_SURFACE_DIM) * 4);
+    for _ in 0..max_steps {
+        if x == end_x && y == end_y {
+            break;
+        }
+        if x >= c_left && x <= c_right && y >= c_top && y <= c_bottom {
+            let ux = x as u16;
+            let uy = y as u16;
+            let off = usize::from(uy) * stride + usize::from(ux) * 4;
+            if rop2 == 0x0D {
+                pixels[off] = pen[0];
+                pixels[off + 1] = pen[1];
+                pixels[off + 2] = pen[2];
+                pixels[off + 3] = 255;
+            } else {
+                pixels[off] = rop2_byte(rop2, pixels[off], pen[0]);
+                pixels[off + 1] = rop2_byte(rop2, pixels[off + 1], pen[1]);
+                pixels[off + 2] = rop2_byte(rop2, pixels[off + 2], pen[2]);
+                pixels[off + 3] = 255;
+            }
+            min_x = min_x.min(ux);
+            min_y = min_y.min(uy);
+            max_x = max_x.max(ux);
+            max_y = max_y.max(uy);
+            painted = true;
+        }
+        let e2 = 2 * err;
+        if e2 > -dy {
+            err -= dy;
+            x += sx;
+        }
+        if e2 < dx {
+            err += dx;
+            y += sy;
+        }
+    }
+    painted.then_some(InclusiveRectangle {
+        left: min_x,
+        top: min_y,
+        right: max_x,
+        bottom: max_y,
+    })
 }
 
 fn clip_rect(

@@ -279,6 +279,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('自动适配超时时静默保持自适应模式并在窗口变化后恢复适配', (tester) async {
+    final errors = <String>[];
+    final session = await _panel(tester, errors: errors);
+    session.onResize = (_, _) async => true;
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(session.resizes, hasLength(1));
+    // Simulate a server (e.g. xrdp v0.10 login screen) deferring automatic resize.
+    await tester.pump(const Duration(seconds: 9));
+    await tester.pump();
+    expect(find.text('远端未确认分辨率调整，已保留当前画面'), findsNothing);
+    expect(
+      tester.widget<AppMenuButton<String>>(find.byKey(_menuKey)).selectedValue,
+      'auto',
+    );
+    expect(find.byType(shadcn.CircularProgressIndicator), findsNothing);
+    // Must not spin-loop retrying the same viewport size.
+    await tester.pump(const Duration(seconds: 2));
+    expect(session.resizes, hasLength(1));
+    // Once the window size changes later, auto-adaptation resumes normally.
+    tester.view.physicalSize = const Size(1200, 800);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(session.resizes, hasLength(2));
+    final requested = session.resizes.last;
+    expect(requested.$1, 1200);
+    await _frame(tester, session, requested.$1, requested.$2);
+    expect(
+      find.text('RDP · ${requested.$1} × ${requested.$2}'),
+      findsOneWidget,
+    );
+    expect(errors, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('全屏工具栏自动收起，可用顶边唤出并固定', (tester) async {
     final native = FakeAppWindow();
     final sessions = await _shell(

@@ -615,8 +615,10 @@ fn create_client_confirm_active(
             OrderSupportIndex::PatBlt,
             OrderSupportIndex::ScrBlt,
             OrderSupportIndex::MemBlt,
+            OrderSupportIndex::LineTo,
             OrderSupportIndex::MultiOpaqueRect,
             OrderSupportIndex::Fast,
+            OrderSupportIndex::Polyline,
             OrderSupportIndex::FastGlyph,
             OrderSupportIndex::Index,
         ] {

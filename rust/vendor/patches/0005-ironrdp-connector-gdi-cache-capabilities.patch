@@ -41,6 +41,7 @@
              rdp_version: gcc::RdpVersion::V5_PLUS,
          };
  
+
 --- a/crates/ironrdp-connector/src/connection_activation.rs
 +++ b/crates/ironrdp-connector/src/connection_activation.rs
 @@ -564,11 +564,12 @@
@@ -61,7 +62,7 @@
      };
  
      let remote_app_rail_capability = remote_app_rail_capability(
-@@ -598,6 +599,107 @@
+@@ -598,6 +599,109 @@
      let bitmap_codecs = config.bitmap.as_ref().map(|bitmap| bitmap.codecs.clone());
      let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
  
@@ -81,8 +82,10 @@
 +            OrderSupportIndex::PatBlt,
 +            OrderSupportIndex::ScrBlt,
 +            OrderSupportIndex::MemBlt,
++            OrderSupportIndex::LineTo,
 +            OrderSupportIndex::MultiOpaqueRect,
 +            OrderSupportIndex::Fast,
++            OrderSupportIndex::Polyline,
 +            OrderSupportIndex::FastGlyph,
 +            OrderSupportIndex::Index,
 +        ] {
@@ -169,7 +172,7 @@
      server_capability_sets.extend_from_slice(&[
          CapabilitySet::General(General {
              major_platform_type: config.platform,
-@@ -612,18 +714,8 @@
+@@ -612,18 +716,8 @@
              desktop_resize_flag: true,
              drawing_flags,
          }),
@@ -190,7 +193,7 @@
          CapabilitySet::Input(Input {
              input_flags: InputFlags::all(),
              keyboard_layout: config.keyboard_layout,
-@@ -640,22 +732,8 @@
+@@ -640,22 +734,8 @@
          CapabilitySet::Brush(Brush {
              support_level: SupportLevel::Default,
          }),
@@ -215,7 +218,7 @@
          CapabilitySet::VirtualChannel(VirtualChannel {
              flags: VirtualChannelFlags::NO_COMPRESSION,
              chunk_size: Some(0), // ignored
-@@ -1002,6 +1080,7 @@
+@@ -1002,6 +1082,7 @@
              pointer_software_rendering: false,
              multitransport_flags: None,
              support_dyn_vc_gfx_protocol: false,
@@ -223,6 +226,7 @@
              rdp_version: gcc::RdpVersion::V5_PLUS,
              performance_flags: Default::default(),
              timezone_info: Default::default(),
+
 --- a/crates/ironrdp-connector/src/lib.rs
 +++ b/crates/ironrdp-connector/src/lib.rs
 @@ -394,6 +394,11 @@
