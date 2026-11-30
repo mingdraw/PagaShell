@@ -40,6 +40,14 @@ void main() {
     fingerprint: 'cert1',
     protocol: ServerIdentityProtocol.rdp,
   );
+  const untrustedRdpCertificate = SshHostKey(
+    hostname: 'windows.test',
+    port: 3389,
+    keyType: 'X.509 SHA-256',
+    fingerprint: 'cert1',
+    protocol: ServerIdentityProtocol.rdp,
+    certificateError: 'unknownIssuer',
+  );
 
   Future<void> waitForReview(SessionController controller) async {
     for (var i = 0; i < 100; i++) {
@@ -144,6 +152,51 @@ void main() {
     controller.confirmHostKey(controller.sessions.single.id, trust: false);
     await opening;
     expect(engine.authentications, 1);
+    await controller.closeAll();
+  });
+
+  test('RDP 图形错误不自动重连，手动重试仍需确认不受信任的证书', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final known = DriftKnownHostRepository(db);
+    final engine = FakeRdpEngine(identity: untrustedRdpCertificate);
+    final controller = SessionController(
+      engine: _NoSsh(),
+      rdpEngine: engine,
+      knownHosts: known,
+    );
+    final opening = controller.open(host, credentials);
+    await waitForReview(controller);
+    final id = controller.sessions.single.id;
+    controller.confirmHostKey(id, trust: true);
+    await opening;
+    final original = engine.created.single;
+    const message = 'RDP 服务器结束了会话：Graphics subsystem failed (0x0000112F)';
+    await controller.desktopFailed(id, message, source: original);
+    expect(controller.sessions.single.phase, SessionPhase.failed);
+    expect(controller.sessions.single.error, message);
+    expect(original.closes, 1);
+    expect(engine.gateways, hasLength(1));
+    expect(engine.authentications, 1);
+
+    final retry = controller.retry(id);
+    await waitForReview(controller);
+    expect(engine.authentications, 1);
+    controller.confirmHostKey(id, trust: true);
+    await retry;
+    expect(controller.sessions.single.phase, SessionPhase.ready);
+    expect(engine.authentications, 2);
+    await controller.desktopFailed(id, message, source: original);
+    expect(controller.sessions.single.phase, SessionPhase.ready);
+    expect(engine.created.last.closes, 0);
+    expect(
+      await known.find(
+        host.hostname,
+        host.port,
+        protocol: ServerIdentityProtocol.rdp,
+      ),
+      isNull,
+    );
     await controller.closeAll();
   });
 

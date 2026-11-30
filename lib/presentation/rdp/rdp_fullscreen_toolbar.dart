@@ -12,12 +12,14 @@ class RdpFullscreenToolbar extends StatefulWidget {
     required this.controls,
     required this.holdOpen,
     required this.onRefocus,
+    this.notice,
     super.key,
   });
 
   final List<Widget> controls;
   final bool holdOpen;
   final VoidCallback onRefocus;
+  final String? notice;
 
   @override
   State<RdpFullscreenToolbar> createState() => _RdpFullscreenToolbarState();
@@ -38,16 +40,18 @@ class _RdpFullscreenToolbarState extends State<RdpFullscreenToolbar> {
   @override
   void didUpdateWidget(RdpFullscreenToolbar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.holdOpen != oldWidget.holdOpen) {
-      if (widget.holdOpen) _visible = true;
-      _scheduleHide();
+    final newNotice =
+        widget.notice != null && widget.notice != oldWidget.notice;
+    if (newNotice || widget.holdOpen != oldWidget.holdOpen) {
+      if (newNotice || widget.holdOpen) _visible = true;
+      _scheduleHide(delay: Duration(seconds: newNotice ? 5 : 2));
     }
   }
 
-  void _scheduleHide() {
+  void _scheduleHide({Duration delay = const Duration(seconds: 2)}) {
     _hideTimer?.cancel();
     if (!_visible || _hovered || _pinned || widget.holdOpen) return;
-    _hideTimer = Timer(const Duration(seconds: 2), () {
+    _hideTimer = Timer(delay, () {
       if (mounted) setState(() => _visible = false);
     });
   }

@@ -1,0 +1,60 @@
+--- a/crates/ironrdp-egfx/src/client.rs
++++ b/crates/ironrdp-egfx/src/client.rs
+@@ -514,6 +514,7 @@ pub struct GraphicsPipelineClient {
+     rfx_tiles: RfxTileDecoder,
+     /// Lifetime decode failures, used to throttle diagnostics.
+     dropped_updates: u64,
++    observed_codec_ids: u16,
+
+     decompressor: zgfx::Decompressor,
+     decompressed_buffer: Vec<u8>,
+@@ -566,6 +567,7 @@ impl GraphicsPipelineClient {
+             rfx_decoder: RfxMessageDecoder::new(),
+             rfx_tiles: RfxTileDecoder::new(),
+             dropped_updates: 0,
++            observed_codec_ids: 0,
+             decompressor: zgfx::Decompressor::new(),
+             decompressed_buffer: Vec::new(),
+             state: ClientState::WaitingForConfirm,
+@@ -837,6 +839,7 @@ impl GraphicsPipelineClient {
+         self.end_h264_streams();
+         self.current_frame_id = None;
+         self.frame_acks.clear();
++        self.observed_codec_ids = 0;
+         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
+         self.total_frames_decoded = 0;
+     }
+@@ -865,6 +868,12 @@ impl GraphicsPipelineClient {
+         self.dropped_updates
+     }
+
++    /// Bitset of wire codec IDs received since the latest graphics reset.
++    #[must_use]
++    pub fn observed_codec_ids(&self) -> u16 {
++        self.observed_codec_ids
++    }
++
+     /// Take the output-buffer regions that changed in completed frames.
+     ///
+     /// The client-side compositor applies every surface command (`WireToSurface1`
+@@ -987,10 +996,12 @@ impl GraphicsPipelineClient {
+                 Ok(vec![])
+             }
+             GfxPdu::WireToSurface1(wire) => {
++                self.observed_codec_ids |= 1 << u16::from(wire.codec_id);
+                 self.handle_wire_to_surface1(wire)?;
+                 Ok(vec![])
+             }
+             GfxPdu::WireToSurface2(pdu) => {
++                self.observed_codec_ids |= 1 << u16::from(pdu.codec_id);
+                 trace!("WireToSurface2 (progressive codec)");
+                 self.handler.on_wire_to_surface2(&pdu);
+                 self.handle_wire_to_surface2(pdu)?;
+@@ -1232,6 +1243,7 @@ impl GraphicsPipelineClient {
+         // per spec, capabilities are negotiated via CapabilitiesConfirm before
+         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
+         self.current_frame_id = None;
++        self.observed_codec_ids = 0;
+
+         // Reset decoder state for new stream
+         self.end_h264_streams();

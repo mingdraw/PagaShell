@@ -301,6 +301,6 @@ void main() {
             .data
             .values
             .first;
-    expect(userVersion, 14);
+    expect(userVersion, recovered.schemaVersion);
   });
 }

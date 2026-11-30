@@ -232,6 +232,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rdp_preferences_are_carried_in_the_worker_authentication_request() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        write(
+            &mut writer,
+            Packet {
+                id: 1,
+                body: Request::Authenticate {
+                    fingerprint: "fixture".into(),
+                    username: "test".into(),
+                    password: "test".into(),
+                    domain: String::new(),
+                    preferences: crate::rdp::ClientPreferences {
+                        keyboard_layout: Some(0x0804),
+                        performance_mode: true,
+                    },
+                    gpu_adapter_luid: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read::<Request>(&mut reader).await.unwrap().body,
+            Request::Authenticate { preferences, .. }
+                if preferences.keyboard_layout == Some(0x0804) && preferences.performance_mode
+        ));
+    }
+
+    #[tokio::test]
     async fn gateway_rdp_and_vnc_requests_round_trip_over_pipe() {
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         let gateway = crate::api::page::PageGateway {

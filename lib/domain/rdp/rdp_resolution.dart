@@ -6,6 +6,8 @@ class RdpResolution {
   final int width;
   final int height;
 
+  static const minimumDimension = 200;
+
   static const presets = [
     RdpResolution(1024, 768),
     RdpResolution(1280, 720),
@@ -21,12 +23,12 @@ class RdpResolution {
 
   /// Logical window pixels keep automatic mode readable on high DPI monitors.
   factory RdpResolution.fromViewport(double width, double height) {
-    var w = width.floor().clamp(200, 8192);
-    var h = height.floor().clamp(200, 8192);
+    var w = width.floor().clamp(minimumDimension, 8192);
+    var h = height.floor().clamp(minimumDimension, 8192);
     if (w * h > 16777216) {
       final ratio = math.sqrt(16777216 / (w * h));
-      w = (w * ratio).floor().clamp(200, 8192);
-      h = (h * ratio).floor().clamp(200, 8192);
+      w = (w * ratio).floor().clamp(minimumDimension, 8192);
+      h = (h * ratio).floor().clamp(minimumDimension, 8192);
     }
     return RdpResolution(w - w % 2, h - h % 2);
   }

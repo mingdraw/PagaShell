@@ -621,6 +621,11 @@ class AppTranslations extends Translations {
     '无法退出全屏，请重试': 'Could not exit full screen. Try again.',
     '远端不支持动态分辨率，已保留当前画面': 'The remote computer does not support dynamic resolution. The current desktop is kept.',
     '远端未确认分辨率调整，已保留当前画面': 'The remote computer did not confirm the resolution change. The current desktop is kept.',
+    '分辨率不满足自适应要求，正在切回默认分辨率…': 'The desktop could not fit the window. Switching to the default resolution…',
+    '分辨率不满足自适应要求，已使用默认分辨率（@size）': 'The desktop could not fit the window. Using the default resolution (@size).',
+    '远端未切换到默认分辨率，已保留当前分辨率（@size）':
+        'The remote desktop kept its current resolution (@size).',
+    '固定分辨率': 'Fixed resolution',
     '无法调整远程桌面分辨率，请重试':
         'Could not change the remote desktop resolution. Try again.',
     '无效的 RDP 分辨率': 'Invalid RDP resolution',

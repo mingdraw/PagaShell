@@ -6,18 +6,21 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_resolution.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/ssh/rdp_connection_error.dart';
 import 'package:pagashell/presentation/components/app_menu.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/navigation/app_navigation.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
+import 'package:pagashell/presentation/shell/connect_flow.dart';
 import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
@@ -28,8 +31,17 @@ import 'support/shadcn_test_app.dart';
 
 const _imageKey = ValueKey('rdp-desktop-image');
 const _menuKey = ValueKey('rdp-resolution-menu');
+const _fallbackKey = ValueKey('rdp-resolution-fallback');
 const _enterKey = ValueKey('rdp-enter-fullscreen');
 const _exitKey = ValueKey('rdp-exit-fullscreen');
+const _defaultNotice = '分辨率不满足自适应要求，已使用默认分辨率（1280 × 800）';
+const _graphicsMessage =
+    'RDP 服务器结束了会话：[RDP specific code]: Graphics subsystem failed (0x0000112F)';
+final _graphicsWithoutResize = rdpSessionError('RDP 会话运行失败：$_graphicsMessage');
+final _graphicsAfterResize = rdpSessionError(
+  'RDP 会话运行失败：RDP 调整分辨率后远端图形异常 (0x0000112F): '
+  '$_graphicsMessage',
+);
 
 Future<void> _frame(
   WidgetTester tester,
@@ -82,9 +94,11 @@ Future<void> _choose(WidgetTester tester, String label) async {
 Future<FakeRdpSession> _panel(
   WidgetTester tester, {
   List<String>? errors,
+  Size windowSize = const Size(1100, 800),
+  bool fullscreen = false,
   VoidCallback? onToggleFullscreen,
 }) async {
-  tester.view.physicalSize = const Size(1100, 800);
+  tester.view.physicalSize = windowSize;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -94,6 +108,7 @@ Future<FakeRdpSession> _panel(
       home: RdpDesktopPanel(
         session: session,
         active: true,
+        fullscreen: fullscreen,
         onError: (error) => errors?.add(error),
         onToggleFullscreen: onToggleFullscreen,
       ),
@@ -108,6 +123,7 @@ Future<SessionController> _shell(
   WidgetTester tester,
   TargetPlatform platform, {
   FakeAppWindow? appWindow,
+  FakeRdpEngine? rdpEngine,
 }) async {
   tester.view.physicalSize = const Size(1280, 800);
   tester.view.devicePixelRatio = 1;
@@ -115,7 +131,7 @@ Future<SessionController> _shell(
   addTearDown(tester.view.resetDevicePixelRatio);
   await tester.pumpWidget(
     PagaShellApp(
-      binding: InMemoryBinding(appWindow: appWindow),
+      binding: InMemoryBinding(appWindow: appWindow, rdpEngine: rdpEngine),
       platform: platform,
     ),
   );
@@ -161,15 +177,16 @@ void main() {
     Get.locale = null;
   });
 
-  test('自适应尺寸满足协议范围、偶数宽高和客户端像素上限', () {
+  test('自适应尺寸满足协议范围和客户端像素上限', () {
     expect(
       RdpResolution.fromViewport(1367.8, 767.9),
       const RdpResolution(1366, 766),
     );
+    expect(RdpResolution.fromViewport(934, 674), const RdpResolution(934, 674));
     expect(RdpResolution.fromViewport(100, 100), const RdpResolution(200, 200));
     final large = RdpResolution.fromViewport(16000, 12000);
-    expect(large.width.isEven, isTrue);
-    expect(large.height.isEven, isTrue);
+    expect(large.width % 2, 0);
+    expect(large.height % 2, 0);
     expect(large.width * large.height, lessThanOrEqualTo(16777216));
     expect(large.width, inInclusiveRange(200, 8192));
     expect(large.height, inInclusiveRange(200, 8192));
@@ -279,41 +296,244 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('自动适配超时时静默保持自适应模式并在窗口变化后恢复适配', (tester) async {
-    final errors = <String>[];
-    final session = await _panel(tester, errors: errors);
-    session.onResize = (_, _) async => true;
+  for (final sent in [false, true]) {
+    testWidgets('自动适配${sent ? '未确认' : '不支持'}时提示保留默认分辨率', (tester) async {
+      final errors = <String>[];
+      final session = await _panel(tester, errors: errors);
+      session.onResize = (_, _) async => sent;
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(session.resizes, hasLength(1));
+      if (sent) await tester.pump(const Duration(seconds: 9));
+      await tester.pump();
+      expect(find.text('固定分辨率'), findsOneWidget);
+      expect(find.text(_defaultNotice), findsOneWidget);
+      expect(
+        tester
+            .widget<AppMenuButton<String>>(find.byKey(_menuKey))
+            .selectedValue,
+        '1280x800',
+      );
+      expect(find.byType(shadcn.CircularProgressIndicator), findsNothing);
+      expect(find.byKey(const ValueKey('app-notice-close')), findsNothing);
+      tester.view.physicalSize = const Size(1200, 800);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(session.resizes, hasLength(1));
+      expect(session.closes, 0);
+
+      session.onResize = (_, _) async => true;
+      await _choose(tester, '自适应窗口');
+      expect(find.byKey(_fallbackKey), findsNothing);
+      expect(session.resizes, hasLength(2));
+      final (width, height) = session.resizes.last;
+      expect(width, 1200);
+      await _frame(tester, session, width, height);
+      expect(find.text('RDP · $width × $height'), findsOneWidget);
+      expect(errors, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await session.close();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('窗口太小时保留连接的默认分辨率，不发送布局请求', (tester) async {
+    final session = await _panel(tester, windowSize: const Size(1100, 190));
     await tester.pump(const Duration(milliseconds: 350));
-    expect(session.resizes, hasLength(1));
-    // Simulate a server (e.g. xrdp v0.10 login screen) deferring automatic resize.
-    await tester.pump(const Duration(seconds: 9));
     await tester.pump();
-    expect(find.text('远端未确认分辨率调整，已保留当前画面'), findsNothing);
-    expect(
-      tester.widget<AppMenuButton<String>>(find.byKey(_menuKey)).selectedValue,
-      'auto',
-    );
-    expect(find.byType(shadcn.CircularProgressIndicator), findsNothing);
-    // Must not spin-loop retrying the same viewport size.
-    await tester.pump(const Duration(seconds: 2));
-    expect(session.resizes, hasLength(1));
-    // Once the window size changes later, auto-adaptation resumes normally.
-    tester.view.physicalSize = const Size(1200, 800);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
-    expect(session.resizes, hasLength(2));
-    final requested = session.resizes.last;
-    expect(requested.$1, 1200);
-    await _frame(tester, session, requested.$1, requested.$2);
-    expect(
-      find.text('RDP · ${requested.$1} × ${requested.$2}'),
-      findsOneWidget,
-    );
-    expect(errors, isEmpty);
+    expect(find.text(_defaultNotice), findsOneWidget);
+    expect(find.byKey(_imageKey), findsOneWidget);
+    expect(session.resizes, isEmpty);
+    expect(session.closes, 0);
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('编辑 RDP 服务无需选择图形模式，连接后仍可自适应', (tester) async {
+    final engine = FakeRdpEngine();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      rdpEngine: engine,
+    );
+    final hosts = Get.find<HostController>();
+    const host = Host(
+      id: 'rdp-service',
+      name: 'Windows',
+      hostname: 'windows.test',
+      port: 3389,
+      serviceType: ServiceType.rdp,
+    );
+    await hosts.save(host);
+    await hosts.savePassword(host.id, 'test');
+    await tester.pumpAndSettle();
+    unawaited(showHostEditDialog(tester.element(find.text('服务')), host: host));
+    await tester.pumpAndSettle();
+    expect(find.text('RDP 图形模式', skipOffstage: false), findsNothing);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    final saved = (await hosts.findSaved(host.id))!;
+    await connectToHost(tester.element(find.text('服务')), saved);
+    await tester.pump();
+    final desktop = engine.created.single;
+    await _frame(tester, desktop, 1280, 800);
+    expect(find.text('自适应窗口'), findsOneWidget);
+    tester.view.physicalSize = const Size(1100, 760);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    final (width, height) = desktop.resizes.single;
+    await _frame(tester, desktop, width, height);
+    await tester.pump(const Duration(seconds: 9));
+    expect(find.text('RDP · $width × $height'), findsOneWidget);
+    expect(desktop.resizes, [(width, height)]);
+    expect(desktop.closes, 0);
+    expect(engine.authentications, 1);
+    expect(sessions.sessions.single.phase, SessionPhase.ready);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('全屏工具栏收起后也会显示默认分辨率提示', (tester) async {
+    final session = await _panel(tester, fullscreen: true);
+    final reveal = find.byKey(const ValueKey('rdp-fullscreen-reveal'));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(session.resizes, hasLength(1));
+    await tester.pump(const Duration(seconds: 3));
+    expect(reveal, findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
+    expect(reveal, findsNothing);
+    expect(find.text(_defaultNotice), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    expect(reveal, findsOneWidget);
+    expect(session.closes, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final restores in [true, false]) {
+    testWidgets('超出远端尺寸限制后${restores ? '在同一会话恢复默认尺寸' : '显示远端保留的实际尺寸'}', (
+      tester,
+    ) async {
+      final errors = <String>[];
+      final session = await _panel(tester, errors: errors);
+      await tester.pump(const Duration(milliseconds: 350));
+      final (previousWidth, previousHeight) = session.resizes.single;
+      await _frame(tester, session, previousWidth, previousHeight);
+      session.onResize = (width, _) async {
+        if (width == 1280) return restores;
+        throw rdpSessionError('远端不支持所选分辨率，请选择较小的尺寸');
+      };
+      tester.view.physicalSize = const Size(1400, 850);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump();
+      expect(session.resizes, hasLength(3));
+      expect(session.resizes[1].$1, 1400);
+      expect(session.resizes.last, (1280, 800));
+      expect(find.text(_defaultNotice), findsNothing);
+
+      if (restores) {
+        expect(find.text('分辨率不满足自适应要求，正在切回默认分辨率…'), findsOneWidget);
+        await _frame(tester, session, 1280, 800);
+        expect(find.text(_defaultNotice), findsOneWidget);
+      } else {
+        expect(
+          find.text('远端未切换到默认分辨率，已保留当前分辨率（$previousWidth × $previousHeight）'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('RDP · $previousWidth × $previousHeight'),
+          findsOneWidget,
+        );
+      }
+      tester.view.physicalSize = const Size(1500, 850);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      expect(session.resizes, hasLength(3));
+      expect(errors, isEmpty);
+      expect(session.closes, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await session.close();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('自适应确认超时后收到迟到的尺寸帧，只在原会话恢复一次默认尺寸', (tester) async {
+    final session = await _panel(tester);
+    await tester.pump(const Duration(milliseconds: 350));
+    final (width, height) = session.resizes.single;
+    await tester.pump(const Duration(seconds: 9));
+    expect(find.text(_defaultNotice), findsOneWidget);
+    expect(session.resizes, [(width, height)]);
+
+    await _frame(tester, session, width, height);
+    expect(session.resizes, [(width, height), (1280, 800)]);
+    expect(find.text(_defaultNotice), findsNothing);
+    await _frame(tester, session, 1280, 800);
+    expect(find.text(_defaultNotice), findsOneWidget);
+    expect(session.closes, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final (description, requestResize, confirmResize, failure) in [
+    ('尚未请求调整时遇到图形错误', false, false, _graphicsWithoutResize),
+    ('自适应已显示新画面后遇到图形错误', true, true, _graphicsAfterResize),
+    ('自适应等待确认时网络断线', true, false, const SshEngineException('RDP 数据接收失败')),
+  ]) {
+    testWidgets('$description，报告断线且不重连', (tester) async {
+      final rdpEngine = FakeRdpEngine();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        rdpEngine: rdpEngine,
+      );
+      const host = Host(
+        id: 'compatibility-test',
+        name: 'Windows',
+        hostname: 'compatibility.test',
+        username: 'user',
+        serviceType: ServiceType.rdp,
+        port: 3389,
+      );
+      final sessionId = await sessions.open(
+        host,
+        const SshCredentials.password('test', username: 'user'),
+      );
+      await tester.pump();
+      final original = rdpEngine.created.single;
+      await _frame(tester, original, 1280, 800);
+      if (requestResize) {
+        await tester.pump(const Duration(milliseconds: 350));
+        final (width, height) = original.resizes.single;
+        if (confirmResize) await _frame(tester, original, width, height);
+      } else {
+        expect(original.resizes, isEmpty);
+      }
+
+      original.output.addError(failure);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 9));
+      expect(original.closes, 1);
+      expect(rdpEngine.authentications, 1);
+      expect(sessions.sessions.single.id, sessionId);
+      expect(sessions.sessions.single.phase, SessionPhase.failed);
+      expect(sessions.sessions.single.error, failure.message);
+      expect(find.byKey(_fallbackKey), findsNothing);
+      if (failure is RdpGraphicsException) {
+        expect(find.textContaining('0x0000112F'), findsOneWidget);
+      }
+      await sessions.close(sessionId);
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('全屏工具栏自动收起，可用顶边唤出并固定', (tester) async {
     final native = FakeAppWindow();

@@ -37,4 +37,54 @@ void main() {
       expect(error.message, message);
     });
   }
+
+  test('保留 RDP 服务端明确返回的图形错误码', () {
+    final cause = StateError('native failure');
+    for (final code in ['0x0000112E', '0x0000112F']) {
+      for (final context in ['', 'RDP 调整分辨率后远端图形异常 ($code): ']) {
+        final message =
+            'RDP 会话运行失败：${context}RDP 服务器结束了会话：'
+            '[RDP specific code]: Graphics subsystem failed ($code)';
+        final error = rdpSessionError('$message\nbacktrace', cause: cause);
+        expect(error, isA<RdpGraphicsException>());
+        expect(error, isNot(isA<RdpResolutionChangeException>()));
+        expect(error.message, message);
+        expect(error.cause, same(cause));
+      }
+    }
+    for (final message in [
+      'RDP 会话运行失败：RDP 服务器结束了会话：graphics subsystem failed (0x0000112F)',
+      'RDP 会话运行失败：RDP 服务器结束了会话：[RDP specific code]: other error (0x0000112C)',
+      'RDP 会话运行失败：RDP 服务器结束了会话：[Protocol independent error] logged off',
+      'RDP 数据接收失败',
+    ]) {
+      final error = rdpSessionError(message);
+      expect(error, isNot(isA<RdpGraphicsException>()));
+      expect(error.message, message);
+    }
+  });
+
+  test('仅将尺寸限制和调整超时归为可在当前会话处理的分辨率错误', () {
+    final cause = StateError('native failure');
+    for (final message in ['远端不支持所选分辨率，请选择较小的尺寸', 'RDP 分辨率调整超时，请重试']) {
+      final error = rdpSessionError('$message\nbacktrace', cause: cause);
+      expect(error, isA<RdpResolutionChangeException>());
+      expect(error.message, message);
+      expect(error.cause, same(cause));
+    }
+    expect(
+      rdpSessionError('RDP 分辨率请求发送失败'),
+      isNot(isA<RdpResolutionChangeException>()),
+    );
+  });
+
+  test('切换数秒后的图形断开保留可复制的协议诊断', () {
+    const message =
+        'RDP 会话运行失败：RDP 服务器结束了会话：[RDP specific code]: Graphics subsystem failed (0x0000112F) '
+        '[RDP-GFX mode=Avc420; caps=0x00080105; codecs=AVC420; size=1366x768; '
+        'layout=1366x768@5000ms; reset=4750ms; redraw=none; client-reset=none; drops=1; udp=false]';
+    final error = rdpSessionError('$message\nbacktrace');
+    expect(error, isA<RdpGraphicsException>());
+    expect(error.message, message);
+  });
 }

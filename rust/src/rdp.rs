@@ -4,8 +4,36 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{bail, Result};
 use ironrdp::connector::{self, Credentials};
 use ironrdp::pdu;
+use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, RdpSpecificCode};
 use ironrdp::session::image::DecodedImage;
 use tokio_rustls::rustls;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServerDisconnect(pub ErrorInfo);
+
+impl ServerDisconnect {
+    pub fn graphics_error_code(self) -> Option<u32> {
+        match self.0 {
+            ErrorInfo::RdpSpecificCode(
+                code @ (RdpSpecificCode::GraphicsSubsystemResetFailed
+                | RdpSpecificCode::GraphicsSubsystemFailed),
+            ) => Some(code as u32),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ServerDisconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RDP 服务器结束了会话：{}", self.0.description())?;
+        if let Some(code) = self.graphics_error_code() {
+            write!(f, " (0x{code:08X})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ServerDisconnect {}
 
 pub(crate) fn validate_desktop_size(width: u16, height: u16) -> Result<()> {
     if width == 0 || height == 0 || u32::from(width) * u32::from(height) > 16_777_216 {

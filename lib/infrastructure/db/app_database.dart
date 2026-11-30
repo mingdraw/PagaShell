@@ -122,7 +122,7 @@ class AppDatabase extends _$AppDatabase {
     : super(_open(directory: () async => directory, tempDirectory: directory));
 
   @override
-  int get schemaVersion => 14;
+  int get schemaVersion => 17;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -225,6 +225,16 @@ class AppDatabase extends _$AppDatabase {
       if (from < 12) {
         // 转发改为归属网关；用户确认清除旧的服务映射，不推断新的目标地址。
         await customStatement("UPDATE hosts SET forward_ports_json = '[]'");
+      }
+      if (from < 17) {
+        for (final column in [
+          'rdp_graphics_mode',
+          'rdp_bitmap_compatibility',
+        ]) {
+          if (await _hasColumn(hosts.actualTableName, column)) {
+            await m.dropColumn(hosts, column);
+          }
+        }
       }
     },
   );

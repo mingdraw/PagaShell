@@ -16,3 +16,20 @@ SshEngineException rdpConnectionError(String nativeMessage, {Object? cause}) {
   }
   return SshEngineException(message, cause);
 }
+
+final _rdpGraphicsFailure = RegExp(
+  r'^RDP 会话运行失败：(?:RDP 调整分辨率后远端图形异常 \(0x0000112[EF]\): )?'
+  r'RDP 服务器结束了会话：\[RDP specific code\]: .+ \(0x0000112[EF]\)'
+  r'(?: \[RDP-GFX [^\]\r\n]+\])?$',
+);
+
+SshEngineException rdpSessionError(String nativeMessage, {Object? cause}) {
+  final message = nativeMessage.split('\n').first;
+  if (_rdpGraphicsFailure.hasMatch(message)) {
+    return RdpGraphicsException(message, cause: cause);
+  }
+  if (message == '远端不支持所选分辨率，请选择较小的尺寸' || message == 'RDP 分辨率调整超时，请重试') {
+    return RdpResolutionChangeException(message, cause: cause);
+  }
+  return SshEngineException(message, cause);
+}

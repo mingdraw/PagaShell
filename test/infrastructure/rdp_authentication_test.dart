@@ -8,6 +8,7 @@ import 'package:pagashell/src/rust/frb_generated.dart';
 class _RdpApi extends RustLibApi {
   String? username;
   String? domain;
+  bool? performanceMode;
   int authentications = 0;
   int disconnects = 0;
 
@@ -31,6 +32,7 @@ class _RdpApi extends RustLibApi {
     authentications++;
     this.username = username;
     this.domain = domain;
+    this.performanceMode = performanceMode;
   }
 
   @override
@@ -95,7 +97,21 @@ void main() {
     }
   });
 
-  test('证书未确认时不发送凭证和域', () async {
+  test('性能设置在证书确认后随 RDP 认证请求传递', () async {
+    final session = await RustRdpEngine(performanceMode: () async => true)
+        .connectDesktop(
+          host,
+          const SshCredentials.password('test-password'),
+          verifyHostKey: (_) async {
+            expect(api.authentications, 0);
+            return true;
+          },
+        );
+    expect(api.performanceMode, isTrue);
+    await session.close();
+  });
+
+  test('拒绝证书时不发送 RDP 凭证和域', () async {
     await expectLater(
       const RustRdpEngine().connectDesktop(
         host,

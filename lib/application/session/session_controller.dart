@@ -1506,17 +1506,24 @@ class SessionController extends GetxController {
         final desktop = await engine.connectDesktop(
           host,
           credentials,
-          verifyHostKey: (key) => _verifyHostKey(id, key),
+          verifyHostKey: (key) => _verifyHostKey(
+            id,
+            key,
+            connectionCancelled: () => cancellation.isCompleted,
+          ),
           cancelled: cancellation.future,
           gateway: _runtimes[id]?.gateway,
         );
-        if (_disposed || _find(id) == null) {
+        if (_disposed || _find(id) == null || cancellation.isCompleted) {
           await desktop.close();
           return null;
         }
         _update(
           id,
-          (s) => s.copyWith(phase: SessionPhase.ready, desktopSession: desktop),
+          (s) => s.copyWith(
+            phase: SessionPhase.ready,
+            desktopSession: desktop,
+          ),
         );
         return null;
       }
@@ -1766,14 +1773,19 @@ class SessionController extends GetxController {
     }
     if (!accepted) return false;
     if (key.isRdp && (review.hasChanged || key.certificateError != null)) {
-      // Explicit exception applies only to this TLS connection, never silently
-      // replacing the saved certificate or suppressing future PKI warnings.
+      // This exception only applies to the current TLS connection.
       _update(id, (s) => s.copyWith(phase: SessionPhase.authenticating));
       return true;
     }
     // 原子保存：并发首次连接不能覆盖另一条已确认的指纹。
     if (!await repository.trustIfAbsent(key)) {
-      if (key.isRdp) return _verifyHostKey(id, key);
+      if (key.isRdp) {
+        return _verifyHostKey(
+          id,
+          key,
+          connectionCancelled: connectionCancelled,
+        );
+      }
       throw HostKeyChangedException(
         HostKeyReview(
           presented: key,
@@ -1861,11 +1873,16 @@ class SessionController extends GetxController {
     );
   }
 
-  Future<void> desktopFailed(String id, String message) async {
+  Future<void> desktopFailed(
+    String id,
+    String message, {
+    RdpEngineSession? source,
+  }) async {
     final session = _find(id);
     if (session == null ||
         session.kind != SessionKind.remoteDesktop ||
-        session.phase != SessionPhase.ready) {
+        session.phase != SessionPhase.ready ||
+        (source != null && !identical(session.desktopSession, source))) {
       return;
     }
     _update(

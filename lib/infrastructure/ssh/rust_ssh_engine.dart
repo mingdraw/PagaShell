@@ -637,7 +637,7 @@ class _RustRdpDesktopSession extends _RustDesktopSession
         ],
       );
     } on AnyhowException catch (error) {
-      throw SshEngineException(error.message.split('\n').first, error);
+      throw _runtimeError(error);
     }
   }
 }
@@ -821,6 +821,10 @@ class _RustDesktopSession
     await detachTextureForSession(id);
   }
 
+  SshEngineException _runtimeError(AnyhowException error) => isVnc
+      ? SshEngineException(error.message.split('\n').first, error)
+      : rdpSessionError(error.message, cause: error);
+
   @override
   Stream<RdpFrame> get frames {
     var sequence = 0;
@@ -888,9 +892,7 @@ class _RustDesktopSession
       } on Object catch (error, stack) {
         if (!_closed && controller.hasListener) {
           controller.addError(
-            error is AnyhowException
-                ? SshEngineException(error.message.split('\n').first, error)
-                : error,
+            error is AnyhowException ? _runtimeError(error) : error,
             stack,
           );
         }
@@ -929,7 +931,7 @@ class _RustDesktopSession
         text: text,
       );
     } on AnyhowException catch (e) {
-      throw SshEngineException(e.message.split('\n').first, e);
+      throw _runtimeError(e);
     }
   }
 
@@ -953,7 +955,7 @@ class _RustDesktopSession
         height: height,
       );
     } on AnyhowException catch (e) {
-      throw SshEngineException(e.message.split('\n').first, e);
+      throw _runtimeError(e);
     }
   }
 

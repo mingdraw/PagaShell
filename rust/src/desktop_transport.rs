@@ -11,12 +11,17 @@ use ironrdp::pdu::rdp::headers::{
     decode_share_control, CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader,
     ShareDataPdu, ShareDataPduType, StreamPriority,
 };
+use ironrdp::pdu::rdp::server_error_info::{
+    ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu,
+};
 use ironrdp::pdu::x224::X224;
 use ironrdp::pdu::Action;
 use ironrdp::session::ActiveStage;
 use ironrdp_tokio::TokioFramed;
 use tokio::io::AsyncRead;
 use tokio::sync::mpsc;
+
+use crate::rdp::ServerDisconnect;
 
 const MAX_DEFERRED_REACTIVATION_PACKETS: usize = 4096;
 const MAX_DEFERRED_REACTIVATION_BYTES: usize = 32 * 1024 * 1024;
@@ -49,6 +54,18 @@ fn should_defer_share_data(pdu_type: ShareDataPduType) -> bool {
         pdu_type,
         ShareDataPduType::SaveSessionInfo | ShareDataPduType::ShutdownDenied
     )
+}
+
+fn check_reactivation_disconnect(pdu: &ShareDataPdu) -> Result<bool> {
+    match pdu {
+        ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+            ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
+        )) => Ok(false),
+        ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(info)) => {
+            Err(ServerDisconnect(*info).into())
+        }
+        _ => Ok(true),
+    }
 }
 
 fn encode_uncompressed_share_data(
@@ -193,6 +210,9 @@ fn prepare_reactivation_x224(
                     }));
                 }
                 let decoded = ShareDataPdu::decode_with_type(&decompressed, pdu_type)?;
+                if !check_reactivation_disconnect(&decoded)? {
+                    return Ok(ReactivationAction::Discard);
+                }
                 let rebuilt = encode_uncompressed_share_data(
                     initiator_id,
                     channel_id,
@@ -212,6 +232,9 @@ fn prepare_reactivation_x224(
                 }
             }
             pdu => {
+                if !check_reactivation_disconnect(&pdu)? {
+                    return Ok(ReactivationAction::Discard);
+                }
                 let pdu_type = pdu.share_header_type();
                 if should_always_discard_share_data(pdu_type) {
                     Ok(ReactivationAction::Discard)
@@ -551,6 +574,69 @@ mod tests {
                 .unwrap(),
             ReactivationAction::Defer(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn graphics_disconnect_code_is_preserved_before_and_during_reactivation() {
+        use ironrdp::pdu::rdp::server_error_info::RdpSpecificCode;
+        use ironrdp::session::{ActiveStageOutput, GracefulDisconnectReason};
+
+        let io_channel = 1003;
+        let user_channel = 1005;
+        let share_id = 0x10001;
+        let failure = ErrorInfo::RdpSpecificCode(RdpSpecificCode::GraphicsSubsystemFailed);
+        let error_packet = |info| {
+            encode_share_data_pdu(
+                io_channel,
+                share_id,
+                ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(info)),
+            )
+        };
+        let graphics_error = error_packet(failure);
+        let mut stage = test_stage();
+        let mut image = crate::rdp::new_image(ironrdp::connector::DesktopSize {
+            width: 200,
+            height: 200,
+        })
+        .unwrap();
+        let outputs = stage
+            .process(&mut image, Action::X224, &graphics_error, None)
+            .unwrap();
+        assert!(matches!(
+            outputs.as_slice(),
+            [ActiveStageOutput::Terminate(GracefulDisconnectReason::ServerError(info))]
+                if *info == failure
+        ));
+
+        let (tx, rx) = mpsc::channel(2);
+        for bytes in [
+            error_packet(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::None,
+            )),
+            graphics_error,
+        ] {
+            tx.send(Ok(x224_packet(bytes))).await.unwrap();
+        }
+        drop(tx);
+        let mut reader = PacketReader {
+            rx,
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
+        };
+        let mut activation =
+            ConnectionActivationSequence::new(crate::rdp::config(), io_channel, user_channel);
+        let error = reader
+            .activation_step(
+                &mut activation,
+                &mut test_stage(),
+                io_channel,
+                false,
+                &mut WriteBuf::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<ServerDisconnect>().unwrap().0, failure);
+        assert!(error.to_string().ends_with("(0x0000112F)"));
     }
 
     #[tokio::test]

@@ -88,9 +88,13 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
   bool _framesPaused = false;
   RdpResolution? _resolution;
+  RdpResolution? _initialResolution;
   RdpResolution? _viewport;
+  bool _viewportTooSmall = false;
   RdpResolution? _awaitingResolution;
   RdpResolution? _deferredAutoResolution;
+  bool _resolutionFallback = false;
+  bool _mayRestoreDefault = false;
   bool _resizeBusy = false;
   bool _fullscreenShortcutHeld = false;
   int _resizeSerial = 0;
@@ -105,6 +109,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   static const _maxTypedText = 2048;
 
   bool get _appResumed => _lifecycle == AppLifecycleState.resumed;
+  bool get _isVnc => widget.session is VncEngineSession;
+  RdpResolution get _currentResolution =>
+      RdpResolution(_surface.width, _surface.height);
   bool get _clipboardAvailable =>
       _lifecycle != AppLifecycleState.paused &&
       _lifecycle != AppLifecycleState.detached;
@@ -184,7 +191,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       final previousNativeCursor = _nativeCursor;
       final layoutChanged =
           previousWidth != _surface.width || previousHeight != _surface.height;
-      final actual = RdpResolution(_surface.width, _surface.height);
+      final actual = _currentResolution;
+      if (_surface.hasImage) _initialResolution ??= actual;
       final awaiting = _awaitingResolution;
       final resizeConfirmed =
           awaiting == actual ||
@@ -221,7 +229,10 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           });
         }
       }
-      if (layoutChanged || resizeConfirmed) _scheduleAutomaticResize();
+      if (layoutChanged || resizeConfirmed) {
+        _restoreDefaultIfNeeded();
+        _scheduleAutomaticResize();
+      }
     } on Object {
       cursorImage?.dispose();
       nativeCursor?.release();
@@ -231,9 +242,13 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   void _fail(Object error) {
     if (!mounted || _failed) return;
+    final message = error is SshEngineException
+        ? error.message
+        : '远程桌面已断开，请重新连接';
     setState(() {
       _failed = true;
       _typingText = false;
+      _resizeBusy = false;
     });
     _inputs.cancel();
     _localTextInput.close();
@@ -241,9 +256,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _resizeDebounce?.cancel();
     _resizeConfirmation?.cancel();
     _clipboard?.setActive(false);
-    widget.onError(
-      error is SshEngineException ? error.message : '远程桌面已断开，请重新连接',
-    );
+    widget.onError(message);
   }
 
   void _send(Future<void> Function() action) {
@@ -465,6 +478,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _syncClipboard();
     if (widget.active && !oldWidget.active) {
       _focus.requestFocus();
+      _restoreDefaultIfNeeded();
       _scheduleAutomaticResize();
     }
     if (!widget.active && oldWidget.active) {
@@ -763,9 +777,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         _resolution != null ||
         _viewport == null ||
         _viewport == _deferredAutoResolution ||
-        _viewport!.matchesAligned(
-          RdpResolution(_surface.width, _surface.height),
-        ) ||
+        (!_viewportTooSmall && _viewport!.matchesAligned(_currentResolution)) ||
         _resizeBusy ||
         !widget.active ||
         _failed ||
@@ -777,13 +789,13 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           widget.active &&
           _resolution == null &&
           _viewport != null) {
-        unawaited(_resize(_viewport!));
+        _applyAutomaticResolution();
       }
     });
   }
 
   void _selectResolution(String value) {
-    final actual = RdpResolution(_surface.width, _surface.height);
+    final actual = _currentResolution;
     final resolution = value == 'auto'
         ? null
         : RdpResolution.presets.firstWhere(
@@ -792,25 +804,74 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           );
     _resizeDebounce?.cancel();
     _deferredAutoResolution = null;
-    setState(() => _resolution = resolution);
-    final target = resolution ?? _viewport;
-    if (target != null) unawaited(_resize(target, userInitiated: true));
+    setState(() {
+      _resolution = resolution;
+      _resolutionFallback = false;
+      _mayRestoreDefault = false;
+    });
+    if (resolution == null) {
+      _applyAutomaticResolution(userInitiated: true);
+    } else {
+      unawaited(_resize(resolution, userInitiated: true));
+    }
     _focus.requestFocus();
+  }
+
+  void _applyAutomaticResolution({bool userInitiated = false}) {
+    final target = _viewport;
+    if (target == null) return;
+    if (_viewportTooSmall) {
+      _useDefaultResolution();
+    } else {
+      unawaited(_resize(target, userInitiated: userInitiated));
+    }
+  }
+
+  void _useDefaultResolution({bool mayRestore = true}) {
+    _resizeConfirmation?.cancel();
+    _resizeDebounce?.cancel();
+    setState(() {
+      _resolution = _currentResolution;
+      _resolutionFallback = true;
+      _mayRestoreDefault = mayRestore;
+      _awaitingResolution = null;
+      _resizeBusy = false;
+    });
+    _restoreDefaultIfNeeded();
+  }
+
+  void _restoreDefaultIfNeeded() {
+    final initial = _initialResolution;
+    if (!_mayRestoreDefault ||
+        initial == null ||
+        !widget.dynamicResolution ||
+        !widget.active ||
+        _failed ||
+        _resizeBusy ||
+        initial.matchesAligned(_currentResolution)) {
+      return;
+    }
+    // A late resize confirmation can arrive after the timeout. Request the
+    // original size once when needed, on the same session.
+    _mayRestoreDefault = false;
+    unawaited(_resize(initial));
   }
 
   Future<void> _resize(
     RdpResolution target, {
     bool userInitiated = false,
   }) async {
-    if (_resizeBusy ||
+    if (!widget.dynamicResolution ||
+        _resizeBusy ||
         !widget.active ||
         _failed ||
         !_surface.hasImage ||
-        target == RdpResolution(_surface.width, _surface.height)) {
+        target == _currentResolution) {
       return;
     }
     _release();
     final serial = ++_resizeSerial;
+    final automaticRdpResize = !_isVnc && _resolution == null;
     setState(() {
       _resizeBusy = true;
       _awaitingResolution = target;
@@ -824,30 +885,44 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         return;
       }
       if (!sent) {
-        _resizeFailed('远端不支持动态分辨率，已保留当前画面', notify: userInitiated);
+        if (automaticRdpResize) {
+          _useDefaultResolution(mayRestore: false);
+        } else {
+          _resizeFailed('远端不支持动态分辨率，已保留当前画面', notify: userInitiated);
+        }
       } else {
         _resizeConfirmation = Timer(const Duration(seconds: 8), () {
           if (mounted &&
               serial == _resizeSerial &&
               _awaitingResolution != null) {
-            if (!userInitiated) _deferredAutoResolution = target;
+            if (automaticRdpResize) {
+              _useDefaultResolution();
+              return;
+            }
+            final defer = !userInitiated && _isVnc;
+            if (defer) _deferredAutoResolution = target;
             _resizeFailed(
               '远端未确认分辨率调整，已保留当前画面',
               notify: userInitiated,
-              keepAutoMode: !userInitiated,
+              keepAutoMode: defer,
             );
           }
         });
       }
     } on Object catch (error) {
-      if (!mounted ||
-          _failed ||
-          serial != _resizeSerial ||
-          _awaitingResolution == null) {
+      if (!mounted || _failed || serial != _resizeSerial) return;
+      if (error is RdpGraphicsException) {
+        _fail(error);
+        return;
+      }
+      if (_awaitingResolution == null) return;
+      if (automaticRdpResize && error is RdpResolutionChangeException) {
+        _useDefaultResolution();
         return;
       }
       _resizeFailed(
         error is SshEngineException ? error.message : '无法调整远程桌面分辨率，请重试',
+        notify: !_resolutionFallback,
       );
     }
   }
@@ -863,7 +938,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _resizeBusy = false;
       _awaitingResolution = null;
       if (!keepAutoMode) {
-        _resolution = RdpResolution(_surface.width, _surface.height);
+        _resolution = _currentResolution;
       }
     });
     if (notify && widget.active) AppNotice.error(message);
@@ -982,7 +1057,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   List<Widget> _toolbarControls() {
     final image = _surface;
-    final actual = RdpResolution(image.width, image.height);
+    final actual = _currentResolution;
+    final fallbackNotice = _resolutionFallbackNotice;
     return [
       Text(
         !image.hasImage
@@ -1028,7 +1104,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                 const AppIcon(AppIcons.monitor, size: 16),
               if (!widget.fullscreen) ...[
                 const SizedBox(width: 6),
-                Text(_resolution == null ? '自适应窗口'.tr : '分辨率'.tr),
+                Text(
+                  (_resolution == null
+                          ? '自适应窗口'
+                          : widget.session is VncEngineSession
+                          ? '分辨率'
+                          : '固定分辨率')
+                      .tr,
+                ),
               ],
               const SizedBox(width: 4),
               const AppIcon(AppIcons.chevronDown, size: 14),
@@ -1085,7 +1168,29 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           icon: const AppIcon(AppIcons.maximize, size: 16),
           onPressed: widget.fullscreenBusy ? null : widget.onToggleFullscreen,
         ),
+      if (fallbackNotice != null)
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            fallbackNotice,
+            key: const ValueKey('rdp-resolution-fallback'),
+            style: TextStyle(
+              fontSize: 12,
+              color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+            ),
+          ),
+        ),
     ];
+  }
+
+  String? get _resolutionFallbackNotice {
+    if (!_resolutionFallback) return null;
+    if (_resizeBusy) return '分辨率不满足自适应要求，正在切回默认分辨率…'.tr;
+    final actual = _currentResolution;
+    return (_initialResolution?.matchesAligned(actual) == true
+            ? '分辨率不满足自适应要求，已使用默认分辨率（@size）'
+            : '远端未切换到默认分辨率，已保留当前分辨率（@size）')
+        .trParams({'size': actual.label});
   }
 
   @override
@@ -1128,9 +1233,17 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                       constraints.maxWidth,
                       constraints.maxHeight,
                     );
-                    if (_viewport != viewport) {
+                    final tooSmall =
+                        !_isVnc &&
+                        (constraints.maxWidth <
+                                RdpResolution.minimumDimension ||
+                            constraints.maxHeight <
+                                RdpResolution.minimumDimension);
+                    if (_viewport != viewport ||
+                        _viewportTooSmall != tooSmall) {
                       _deferredAutoResolution = null;
                       _viewport = viewport;
+                      _viewportTooSmall = tooSmall;
                       _scheduleAutomaticResize();
                     }
                   }
@@ -1269,6 +1382,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
               child: RdpFullscreenToolbar(
                 controls: _toolbarControls(),
                 holdOpen: _openMenus > 0 || _typingText,
+                notice: _resolutionFallbackNotice,
                 onRefocus: _focus.requestFocus,
               ),
             ),

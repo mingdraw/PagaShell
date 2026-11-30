@@ -65,23 +65,20 @@ impl QualityTier {
         }
     }
 
-    /// Frame ACK pacing and congestion signaling for this quality tier.
+    /// Frame ACK pacing for this quality tier.
     pub(crate) fn flow_config(self) -> FrameFlowConfig {
         match self {
             Self::High => FrameFlowConfig {
                 ack_wait: Duration::from_millis(24),
                 ack_limit: 8,
-                congestion_hint_bytes: 0,
             },
             Self::Balanced => FrameFlowConfig {
                 ack_wait: Duration::from_millis(33),
                 ack_limit: 4,
-                congestion_hint_bytes: 32 * 1024,
             },
             Self::Low => FrameFlowConfig {
                 ack_wait: Duration::from_millis(50),
                 ack_limit: 2,
-                congestion_hint_bytes: 96 * 1024,
             },
         }
     }

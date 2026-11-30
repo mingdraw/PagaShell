@@ -573,7 +573,7 @@ class _SessionView extends StatelessWidget {
           when session.kind == SessionKind.remoteDesktop &&
               session.desktopSession != null =>
         RdpDesktopPanel(
-          key: ValueKey('rdp-${session.id}'),
+          key: ObjectKey(session.desktopSession),
           session: session.desktopSession!,
           protocolLabel: session.host.serviceType.label,
           active: active,
@@ -586,8 +586,11 @@ class _SessionView extends StatelessWidget {
                       ? fullscreen.exit()
                       : fullscreen.enter(session.id),
                 ),
-          onError: (message) =>
-              Get.find<SessionController>().desktopFailed(session.id, message),
+          onError: (message) => Get.find<SessionController>().desktopFailed(
+            session.id,
+            message,
+            source: session.desktopSession,
+          ),
         ),
       SessionPhase.ready ||
       SessionPhase.closed when session.terminal != null => _TerminalHost(

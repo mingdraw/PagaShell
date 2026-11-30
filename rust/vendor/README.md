@@ -82,6 +82,12 @@ future IronRDP rebases:
      `recv_event`, coalesces queued client socket writes in a 128 KiB I/O loop,
      adds dynamic mid-session `set_pixel_format` (including `PixelFormat::rgb565`
      and 16-bit cursor decoding), and preserves UTF-8 / ISO 8859-1 clipboard text.
+8. `0008-ironrdp-session-preserve-server-error-info.patch`
+   - Keeps the typed Set Error Info diagnostic in the active stage output so
+     PagaShell can identify graphics failures during a display change.
+9. `0009-ironrdp-egfx-track-observed-codecs.patch`
+   - Tracks only the codec IDs on the wire since the last graphics reset, so a
+     disconnect report can distinguish received codecs from negotiated support.
 
 ## Testing & rebasing
 

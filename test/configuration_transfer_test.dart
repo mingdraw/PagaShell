@@ -262,6 +262,19 @@ void main() {
     expect(() => ConnectionConfiguration.fromJson(data), _configurationError);
   });
 
+  test('忽略旧 RDP 图形模式字段，重新导出时保留其余服务配置', () {
+    final data = _fixture().toJson();
+    final services = (data['services']! as List<Object?>)
+        .cast<Map<String, Object?>>();
+    services.singleWhere((service) => service['id'] == 'rdp')
+      ..['rdpGraphicsMode'] = 'avc420'
+      ..['rdpBitmapCompatibility'] = true;
+    expect(
+      ConnectionConfiguration.fromJson(data).toJson(),
+      _fixture().toJson(),
+    );
+  });
+
   test('默认导出未加密文件，无密码导入保留配置、排序与全部凭据', () async {
     final source = _Store();
     late ConnectionConfiguration exported;

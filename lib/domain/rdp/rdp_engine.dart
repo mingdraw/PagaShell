@@ -144,3 +144,15 @@ class DesktopAuthenticationException extends SshEngineException {
 class RdpAuthenticationException extends DesktopAuthenticationException {
   const RdpAuthenticationException(super.message, {super.cause});
 }
+
+/// The RDP server ended the session with a graphics reset or encoding error.
+class RdpGraphicsException extends SshEngineException {
+  const RdpGraphicsException(String message, {Object? cause})
+    : super(message, cause);
+}
+
+/// The requested size exceeds the server's limits, or the resize timed out.
+class RdpResolutionChangeException extends SshEngineException {
+  const RdpResolutionChangeException(String message, {Object? cause})
+    : super(message, cause);
+}

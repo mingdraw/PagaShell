@@ -11,7 +11,7 @@ use crate::api::desktop::{
     DesktopCursor, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
 };
 use crate::desktop_clipboard::{Clipboard, Command as ClipboardCommand};
-use crate::desktop_display::{DisplayControl, ResizeRequest};
+use crate::desktop_display::{DisplayControl, PreparedResize, ResizeRequest};
 use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest};
 use crate::desktop_frame_flow::FrameFlow;
 use crate::desktop_network::{
@@ -20,6 +20,7 @@ use crate::desktop_network::{
 };
 use crate::desktop_transport::{Packet, PacketReader};
 use crate::desktop_udp::Sideband;
+use crate::rdp::ServerDisconnect;
 use anyhow::{anyhow, bail, Context, Result};
 use ironrdp::connector::{self, ClientConnector, Credentials};
 use ironrdp::core::WriteBuf;
@@ -27,10 +28,12 @@ use ironrdp::dvc::{pdu::SoftSyncTunnelType, DrdynvcClient, DvcMessageBatch};
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::autodetect::AutoDetectRequest;
-use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp::session::{
+    ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
+};
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
-use ironrdp_egfx::pdu::{CacheToSurfacePdu, SolidFillPdu, SurfaceToSurfacePdu};
+use ironrdp_egfx::pdu::{CacheToSurfacePdu, CapabilityVersion, SolidFillPdu, SurfaceToSurfacePdu};
 use ironrdp_tokio::{split_tokio_framed, FramedWrite, TokioFramed};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, WriteHalf};
@@ -109,6 +112,7 @@ type Framed = TokioFramed<SessionStream>;
 type Writer = TokioFramed<WriteHalf<SessionStream>>;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const REDRAW_INTERVAL: Duration = Duration::from_secs(2);
+const DISPLAY_CHANGE_WINDOW: Duration = Duration::from_secs(3);
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Desktop>>>> = LazyLock::new(Default::default);
 
 pub(crate) fn reserve_session_id() -> u32 {
@@ -162,22 +166,24 @@ const GRAPHICS_COMMITTED: u8 = 1 << 2;
 const GRAPHICS_CLOSED: u8 = 1 << 3;
 
 #[derive(Clone, Default)]
-struct GraphicsEvents(Arc<AtomicU8>);
+struct GraphicsEvents {
+    state: Arc<AtomicU8>,
+}
 
 impl GraphicsEvents {
     fn take_transitions(&self) -> u8 {
         // Callbacks run inline in stage.process; only the session drains them.
         let clear = GRAPHICS_RESET | GRAPHICS_CLOSED;
-        let state = self.0.load(Ordering::Relaxed);
+        let state = self.state.load(Ordering::Relaxed);
         if state & clear != 0 {
-            self.0.fetch_and(!clear, Ordering::Relaxed);
+            self.state.fetch_and(!clear, Ordering::Relaxed);
         }
         state
     }
 
     fn content(&self) {
-        if self.0.load(Ordering::Relaxed) & GRAPHICS_CONTENT == 0 {
-            self.0.fetch_or(GRAPHICS_CONTENT, Ordering::Relaxed);
+        if self.state.load(Ordering::Relaxed) & GRAPHICS_CONTENT == 0 {
+            self.state.fetch_or(GRAPHICS_CONTENT, Ordering::Relaxed);
         }
     }
 
@@ -201,7 +207,7 @@ impl GraphicsEvents {
                 flow.enqueue(id, client.take_frame_acks(), started);
                 client.dropped_updates()
             });
-        recovery.observe(stage.take_bitmap_recovery_request(), drops);
+        recovery.observe(transitions, stage.take_bitmap_recovery_request(), drops);
         transitions
     }
 }
@@ -212,7 +218,7 @@ impl GraphicsPipelineHandler for GraphicsEvents {
     }
 
     fn on_reset_graphics(&mut self, _: u32, _: u32) {
-        self.0.store(GRAPHICS_RESET, Ordering::Relaxed);
+        self.state.store(GRAPHICS_RESET, Ordering::Relaxed);
     }
 
     fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
@@ -248,14 +254,14 @@ impl GraphicsPipelineHandler for GraphicsEvents {
     }
 
     fn on_frame_complete(&mut self, _: u32) {
-        let state = self.0.load(Ordering::Relaxed);
+        let state = self.state.load(Ordering::Relaxed);
         if state & GRAPHICS_CONTENT != 0 && state & GRAPHICS_COMMITTED == 0 {
-            self.0.fetch_or(GRAPHICS_COMMITTED, Ordering::Relaxed);
+            self.state.fetch_or(GRAPHICS_COMMITTED, Ordering::Relaxed);
         }
     }
 
     fn on_close(&mut self) {
-        self.0.fetch_or(GRAPHICS_CLOSED, Ordering::Relaxed);
+        self.state.fetch_or(GRAPHICS_CLOSED, Ordering::Relaxed);
     }
 }
 
@@ -280,29 +286,54 @@ impl FrameAvailability {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedrawMethod {
+    RefreshRect,
+    OutputToggle,
+}
+
+impl RedrawMethod {
+    fn select(refresh_rect: bool, suppress_output: bool) -> Option<Self> {
+        if suppress_output {
+            Some(Self::OutputToggle)
+        } else if refresh_rect {
+            Some(Self::RefreshRect)
+        } else {
+            None
+        }
+    }
+}
+
 struct RedrawRecovery {
     pending: bool,
     next_at: Instant,
     egfx_drops: u64,
-    refresh_rect: bool,
-    suppress_output: bool,
+    method: Option<RedrawMethod>,
 }
 
 impl RedrawRecovery {
-    fn new(refresh_rect: bool, suppress_output: bool) -> Self {
+    fn new(method: Option<RedrawMethod>) -> Self {
         Self {
             pending: false,
             next_at: Instant::now(),
             egfx_drops: 0,
-            refresh_rect,
-            suppress_output,
+            method,
         }
     }
 
-    fn observe(&mut self, bitmap_discarded: bool, egfx_drops: u64) {
-        self.pending |= (self.refresh_rect || self.suppress_output)
-            && (bitmap_discarded || egfx_drops > self.egfx_drops);
+    fn observe(&mut self, transitions: u8, bitmap_discarded: bool, egfx_drops: u64) {
+        if transitions & (GRAPHICS_RESET | GRAPHICS_CLOSED) != 0 {
+            // The new output has no dependency on pixels dropped on the old
+            // one. Later drops can schedule a fresh request.
+            self.pending = false;
+        } else if bitmap_discarded || egfx_drops > self.egfx_drops {
+            self.schedule();
+        }
         self.egfx_drops = egfx_drops;
+    }
+
+    fn schedule(&mut self) {
+        self.pending |= self.method.is_some();
     }
 
     fn sent(&mut self) {
@@ -332,6 +363,24 @@ fn graphics_pipeline(graphics: GraphicsEvents) -> GraphicsPipelineClient {
     };
     GraphicsPipelineClient::new(Box::new(graphics), shared_decoder())
         .with_h264_decoder_factory(Box::new(new_decoder))
+}
+
+fn configure_graphics(
+    connector: &mut ClientConnector,
+    display: &DisplayControl,
+    graphics: &GraphicsEvents,
+) {
+    connector.config.support_dyn_vc_gfx_protocol = true;
+    connector.attach_static_channel(
+        DrdynvcClient::new()
+            .with_dynamic_channel(
+                graphics_pipeline(graphics.clone())
+                    .with_deferred_frame_acks()
+                    .with_direct_output()
+                    .with_opaque_surface_base(),
+            )
+            .with_dynamic_channel(display.client()),
+    );
 }
 
 pub(crate) async fn prepare(
@@ -411,7 +460,6 @@ async fn prepare_inner(
         // Moving the pointer must not trigger full framebuffer transfers.
         config.enable_server_pointer = true;
         config.pointer_software_rendering = false;
-        config.support_dyn_vc_gfx_protocol = true;
         config.enable_gdi_caches =
             std::env::var_os("PAGASHELL_RDP_GDI_CACHE").as_deref() != Some("0".as_ref());
         let mut connector = ClientConnector::new(config, "0.0.0.0:0".parse()?);
@@ -419,16 +467,6 @@ async fn prepare_inner(
         let clipboard = Clipboard::new();
         let graphics = GraphicsEvents::default();
         connector.attach_static_channel(clipboard.client());
-        connector.attach_static_channel(
-            DrdynvcClient::new()
-                .with_dynamic_channel(
-                    graphics_pipeline(graphics.clone())
-                        .with_deferred_frame_acks()
-                        .with_direct_output()
-                        .with_opaque_surface_base(),
-                )
-                .with_dynamic_channel(display.client()),
-        );
         let mut framed = TokioFramed::new(stream);
         let negotiation_started = Instant::now();
         let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -605,6 +643,7 @@ pub(crate) async fn authenticate_with_gpu(
         connector.config.credentials = Credentials::UsernamePassword { username, password };
         connector.config.domain = (!domain.is_empty()).then_some(domain);
         preferences.apply_to(&mut connector.config);
+        configure_graphics(&mut connector, &display, &graphics);
         let result = crate::rdp_connection::finalize(
             upgraded,
             connector,
@@ -1097,14 +1136,31 @@ fn attach_gpu_compositor(stage: &mut ActiveStage, gpu_adapter_luid: Option<u64>)
     }
 }
 
+async fn flush_egfx_acks(
+    stage: &mut ActiveStage,
+    writer: &Mutex<Writer>,
+    udp: &Sideband,
+    flow: &mut FrameFlow,
+) -> Result<()> {
+    if let Some(batch) = flow.take_ready(Instant::now(), true)? {
+        send_dvc(stage, writer, udp, batch, false)
+            .await
+            .context("RDP 帧确认发送失败")?;
+    }
+    Ok(())
+}
+
 async fn request_gpu_fallback(
     stage: &mut ActiveStage,
     writer: &Mutex<Writer>,
     udp: &Sideband,
+    flow: &mut FrameFlow,
     encoder: &mut FrameEncoder,
     recovery: &mut RedrawRecovery,
     image: &ironrdp::session::image::DecodedImage,
-) -> Result<()> {
+) -> Result<bool> {
+    // Client-initiated CAPS_ADVERTISE restarts the decoded frame count.
+    flush_egfx_acks(stage, writer, udp, flow).await?;
     let reset_batch = stage
         .get_dvc_mut::<GraphicsPipelineClient>()
         .and_then(|mut channel| {
@@ -1120,25 +1176,28 @@ async fn request_gpu_fallback(
             .ok()?;
             DvcMessageBatch::try_new(channel_id, messages).ok()
         });
+    let sent_reset = reset_batch.is_some();
     if let Some(batch) = reset_batch {
         send_dvc(stage, writer, udp, batch, false)
             .await
             .context("RDP GPU 回退重置发送失败")?;
-    } else if recovery.refresh_rect || recovery.suppress_output {
-        recovery.pending = true;
+    } else {
+        recovery.schedule();
     }
     encoder.invalidate(image.width(), image.height());
-    Ok(())
+    Ok(sent_reset)
 }
 
 async fn apply_egfx_quality_reset(
     stage: &mut ActiveStage,
     writer: &Mutex<Writer>,
     udp: &Sideband,
+    flow: &mut FrameFlow,
     encoder: &mut FrameEncoder,
     image: &ironrdp::session::image::DecodedImage,
     tier: QualityTier,
 ) -> Result<bool> {
+    flush_egfx_acks(stage, writer, udp, flow).await?;
     let (thin_client, small_cache) = tier.egfx_flags();
     let reset_batch = stage
         .get_dvc_mut::<GraphicsPipelineClient>()
@@ -1202,6 +1261,109 @@ fn should_request_reactivation_refresh(
         && server_rdp_version.0 <= ironrdp::pdu::gcc::RdpVersion::V5_PLUS.0
 }
 
+fn recent_display_change(sent: Option<Instant>, now: Instant) -> bool {
+    sent.is_some_and(|sent| now.duration_since(sent) < DISPLAY_CHANGE_WINDOW)
+}
+
+fn display_layout_changing(pending: bool, sent: Option<Instant>, now: Instant) -> bool {
+    pending || recent_display_change(sent, now)
+}
+
+#[derive(Default)]
+struct GraphicsTimeline {
+    caps: Option<CapabilityVersion>,
+    codec_ids: u16,
+    last_layout: Option<(u16, u16, Instant)>,
+    server_reset_at: Option<Instant>,
+    redraw: Option<(RedrawMethod, Instant)>,
+    client_reset: Option<(&'static str, Instant)>,
+}
+
+impl GraphicsTimeline {
+    fn layout_sent_at(&self) -> Option<Instant> {
+        self.last_layout.map(|(_, _, sent)| sent)
+    }
+
+    fn allows_quality_reset(&self, frame_ready: bool, layout_pending: bool) -> bool {
+        // Once a layout was sent, the server owns graphics reconfiguration.
+        // Resending CAPS_ADVERTISE for quality can break it even after the new
+        // desktop has rendered, so do not defer that reset to a later tick.
+        frame_ready && !layout_pending && self.last_layout.is_none()
+    }
+
+    fn observe_wire(&mut self, gfx: &GraphicsPipelineClient) {
+        if let Some(caps) = gfx.negotiated_capabilities() {
+            self.caps = Some(caps.version());
+            self.codec_ids = gfx.observed_codec_ids();
+        }
+    }
+
+    fn summary(&self, now: Instant, (width, height): (u16, u16), drops: u64, udp: bool) -> String {
+        let age = |when| now.saturating_duration_since(when).as_millis();
+        let caps = self
+            .caps
+            .map_or_else(|| "none".into(), |cap| format!("0x{:08X}", cap.0));
+        let codecs = if self.codec_ids == 0 {
+            "none".into()
+        } else {
+            [
+                (0, "Raw"),
+                (3, "RemoteFX"),
+                (8, "Clear"),
+                (9, "Progressive"),
+                (10, "Planar"),
+                (11, "AVC420"),
+                (12, "Alpha"),
+                (14, "AVC444"),
+                (15, "AVC444v2"),
+            ]
+            .into_iter()
+            .filter_map(|(id, name)| (self.codec_ids & (1 << id) != 0).then_some(name))
+            .collect::<Vec<_>>()
+            .join("+")
+        };
+        let layout = self.last_layout.map_or_else(
+            || "none".into(),
+            |(w, h, sent)| format!("{w}x{h}@{}ms", age(sent)),
+        );
+        let reset = self
+            .server_reset_at
+            .map_or_else(|| "none".into(), |at| format!("{}ms", age(at)));
+        let redraw = self.redraw.map_or_else(
+            || "none".into(),
+            |(method, at)| format!("{method:?}@{}ms", age(at)),
+        );
+        let client_reset = self.client_reset.map_or_else(
+            || "none".into(),
+            |(kind, at)| format!("{kind}@{}ms", age(at)),
+        );
+        format!("mode=Standard; caps={caps}; codecs={codecs}; size={width}x{height}; layout={layout}; reset={reset}; redraw={redraw}; client-reset={client_reset}; drops={drops}; udp={udp}")
+    }
+}
+
+fn display_change_error(
+    error: anyhow::Error,
+    timeline: &GraphicsTimeline,
+    now: Instant,
+    size: (u16, u16),
+    drops: u64,
+    udp: bool,
+) -> anyhow::Error {
+    let Some(code) = error
+        .downcast_ref::<ServerDisconnect>()
+        .and_then(|reason| reason.graphics_error_code())
+    else {
+        return error;
+    };
+    let context = timeline.summary(now, size, drops, udp);
+    let error = anyhow!("{error:#} [RDP-GFX {context}]");
+    if recent_display_change(timeline.layout_sent_at(), now) {
+        error.context(format!("RDP 调整分辨率后远端图形异常 (0x{code:08X})"))
+    } else {
+        error
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stage(
     result: connector::ConnectionResult,
@@ -1241,8 +1403,10 @@ async fn run_stage(
     let initial_network = result.network_characteristics;
     let activation_factory = result.activation_factory;
     let mut image = crate::rdp::new_image(result.desktop_size)?;
-    let mut recovery =
-        RedrawRecovery::new(result.refresh_rect_support, result.suppress_output_support);
+    let mut recovery = RedrawRecovery::new(RedrawMethod::select(
+        result.refresh_rect_support,
+        result.suppress_output_support,
+    ));
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
@@ -1280,33 +1444,53 @@ async fn run_stage(
     let diagnostics = crate::desktop_diagnostics::GraphicsDiagnostics::new();
     let mut pending_resize: Option<ResizeRequest> = None;
     let mut resize_deadline = Instant::now();
+    let mut graphics_timeline = GraphicsTimeline::default();
     let mut pending_gpu_frame: Option<Box<dyn ironrdp_egfx::gpu::GpuPresentedFrame>> = None;
     let mut gpu_disabled = false;
     loop {
         if *cancel.borrow() {
             break;
         }
-        if let Some(batch) = flow.take_ready(Instant::now(), false)? {
+        let now = Instant::now();
+        // ACK promptly while the server applies a new layout.
+        let immediate_ack = recent_display_change(graphics_timeline.layout_sent_at(), now);
+        if let Some(batch) = flow.take_ready(now, immediate_ack)? {
             send_dvc(&mut stage, writer, &udp, batch, false)
                 .await
                 .context("RDP 帧确认发送失败")?;
         }
+        let mut resize_ready_at = None;
         if let Some(request) = pending_resize.as_ref() {
             if request.reply.is_closed() {
                 pending_resize = None;
-            } else if let Some(encoded) =
-                display.prepare_resize(&mut stage, request.width, request.height)
+            } else if !stage
+                .get_dvc::<GraphicsPipelineClient>()
+                .is_some_and(|channel| {
+                    let gfx = channel.processor();
+                    gfx.negotiated_capabilities().is_some() && !gfx.is_active()
+                })
             {
-                let request = pending_resize.take().unwrap();
-                match encoded {
-                    Ok(batch) => {
-                        send_dvc(&mut stage, writer, &udp, batch, false)
-                            .await
-                            .context("RDP 分辨率请求发送失败")?;
-                        let _ = request.reply.send(Ok(true));
-                    }
-                    Err(error) => {
-                        let _ = request.reply.send(Err(error));
+                match display.prepare_resize(&mut stage, request.width, request.height, now) {
+                    PreparedResize::WaitingForCaps => {}
+                    PreparedResize::WaitUntil(ready_at) => resize_ready_at = Some(ready_at),
+                    PreparedResize::Ready(encoded) => {
+                        let request = pending_resize.take().unwrap();
+                        match encoded {
+                            Ok(batch) => {
+                                // Send ACKs already queued for the current layout
+                                // before sending the new monitor layout.
+                                flush_egfx_acks(&mut stage, writer, &udp, &mut flow).await?;
+                                send_dvc(&mut stage, writer, &udp, batch, false)
+                                    .await
+                                    .context("RDP 分辨率请求发送失败")?;
+                                graphics_timeline.last_layout =
+                                    Some((request.width, request.height, Instant::now()));
+                                let _ = request.reply.send(Ok(true));
+                            }
+                            Err(error) => {
+                                let _ = request.reply.send(Err(error));
+                            }
+                        }
                     }
                 }
             }
@@ -1318,13 +1502,23 @@ async fn run_stage(
                 .is_some_and(|request| pending_gpu_frame.is_some() || encoder.ready(request.after));
         let mut transitions = 0;
         let ack_deadline = flow.deadline();
+        // Defer recovery redraws while the server applies a new layout.
+        let layout_changing = display_layout_changing(
+            pending_resize.is_some(),
+            graphics_timeline.layout_sent_at(),
+            Instant::now(),
+        );
+        let egfx_reset_ready =
+            graphics_timeline.allows_quality_reset(availability.ready, pending_resize.is_some());
         let outputs = tokio::select! {
                 _ = cancel.changed() => break,
                 _ = gpu_disable.changed(), if !gpu_disabled => {
                     if *gpu_disable.borrow() {
                         gpu_disabled = true;
                         pending_gpu_frame = None;
-                        request_gpu_fallback(&mut stage, writer, &udp, &mut encoder, &mut recovery, &image).await?;
+                        if request_gpu_fallback(&mut stage, writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
+                            graphics_timeline.client_reset = Some(("gpu", Instant::now()));
+                        }
                     }
                     continue;
                 }
@@ -1340,7 +1534,7 @@ async fn run_stage(
                 _ = quality_mode.changed() => {
                     let mode = *quality_mode.borrow_and_update();
                     let now = Instant::now();
-                    let outcome = tracker.set_quality_mode(mode, now, availability.ready);
+                    let outcome = tracker.set_quality_mode(mode, now, egfx_reset_ready);
                     flow.set_config(outcome.flow_config);
                     network_stats.send_replace(outcome.stats);
                     if let Some(target_tier) = outcome.egfx_reset_target {
@@ -1348,6 +1542,7 @@ async fn run_stage(
                             &mut stage,
                             writer,
                             &udp,
+                            &mut flow,
                             &mut encoder,
                             &image,
                             target_tier,
@@ -1355,6 +1550,7 @@ async fn run_stage(
                         .await?
                         {
                             pending_gpu_frame = None;
+                            graphics_timeline.client_reset = Some(("quality", Instant::now()));
                         }
                         tracker.mark_egfx_applied(target_tier, now);
                     }
@@ -1374,7 +1570,7 @@ async fn run_stage(
                         tracker.observe_udp_stats(udp_stats);
                     }
                     tracker.observe_egfx_drops(recovery.egfx_drops);
-                    let outcome = tracker.tick(now, availability.ready, flow.pending_count());
+                    let outcome = tracker.tick(now, egfx_reset_ready, flow.pending_count());
                     flow.set_config(outcome.flow_config);
                     network_stats.send_replace(outcome.stats);
                     if let Some(target_tier) = outcome.egfx_reset_target {
@@ -1382,6 +1578,7 @@ async fn run_stage(
                             &mut stage,
                             writer,
                             &udp,
+                            &mut flow,
                             &mut encoder,
                             &image,
                             target_tier,
@@ -1389,6 +1586,7 @@ async fn run_stage(
                         .await?
                         {
                             pending_gpu_frame = None;
+                            graphics_timeline.client_reset = Some(("quality", Instant::now()));
                         }
                         tracker.mark_egfx_applied(target_tier, now);
                     }
@@ -1400,7 +1598,8 @@ async fn run_stage(
                     resize_deadline = Instant::now() + Duration::from_secs(3);
                     continue;
                 }
-                _ = tokio::time::sleep_until(resize_deadline), if pending_resize.is_some() => {
+                _ = async { tokio::time::sleep_until(resize_ready_at.unwrap()).await }, if resize_ready_at.is_some() => continue,
+                _ = tokio::time::sleep_until(resize_deadline), if pending_resize.is_some() && resize_ready_at.is_none() => {
                     let request = pending_resize.take().unwrap();
                     let _ = request.reply.send(Ok(false));
                     continue;
@@ -1444,9 +1643,11 @@ async fn run_stage(
                 }
                 _ = async { tokio::time::sleep_until(ack_deadline.unwrap()).await }, if ack_deadline.is_some() => continue,
                 _ = async { waiting.front_mut().unwrap().reply.closed().await }, if !waiting.is_empty() => continue,
-                _ = tokio::time::sleep_until(recovery.next_at), if recovery.pending => {
+                _ = tokio::time::sleep_until(recovery.next_at), if recovery.pending && !layout_changing => {
+                    let method = recovery.method.expect("pending recovery has a supported method");
                     let redraw = stage.request_full_redraw(
-                        image.width(), image.height(), recovery.refresh_rect, recovery.suppress_output,
+                        image.width(), image.height(), method == RedrawMethod::RefreshRect,
+                        method == RedrawMethod::OutputToggle,
                     ).context("RDP 无法请求重绘")?;
                     tokio::time::timeout(TIMEOUT, async {
                         let mut writer = writer.lock().await;
@@ -1455,6 +1656,7 @@ async fn run_stage(
                         }
                         Ok::<_, std::io::Error>(())
                     }).await.context("RDP 重绘请求发送超时")?.context("RDP 重绘请求发送失败")?;
+                    graphics_timeline.redraw = Some((method, Instant::now()));
                     recovery.sent();
                     continue;
                 }
@@ -1503,6 +1705,7 @@ async fn run_stage(
         // same pixel budget as the initial framebuffer and Flutter consumer.
         crate::rdp::validate_desktop_size(image.width(), image.height())?;
         if transitions & GRAPHICS_RESET != 0 {
+            graphics_timeline.server_reset_at = Some(Instant::now());
             pending_gpu_frame = None;
             encoder.invalidate(image.width(), image.height());
         }
@@ -1510,6 +1713,7 @@ async fn run_stage(
         if let Some(mut channel) = stage.get_dvc_mut::<GraphicsPipelineClient>() {
             egfx_used = true;
             let gfx = channel.processor_mut();
+            graphics_timeline.observe_wire(gfx);
             gpu_failed = gfx.take_gpu_failed();
             if let Some(gpu_frame) = gfx.take_gpu_frame() {
                 pending_gpu_frame = Some(gpu_frame);
@@ -1518,15 +1722,19 @@ async fn run_stage(
         if gpu_failed {
             gpu_disabled = true;
             pending_gpu_frame = None;
-            request_gpu_fallback(
+            if request_gpu_fallback(
                 &mut stage,
                 writer,
                 &udp,
+                &mut flow,
                 &mut encoder,
                 &mut recovery,
                 &image,
             )
-            .await?;
+            .await?
+            {
+                graphics_timeline.client_reset = Some(("gpu", Instant::now()));
+            }
         }
         // EGFX reports a bounding rectangle in GraphicsUpdate and preserves the
         // exact regions separately. Keep those regions separate through to Dart.
@@ -1586,13 +1794,19 @@ async fn run_stage(
                         rgba,
                     });
                 }
+                ActiveStageOutput::Terminate(GracefulDisconnectReason::ServerError(info)) => {
+                    return Err(display_change_error(
+                        ServerDisconnect(info).into(),
+                        &graphics_timeline,
+                        Instant::now(),
+                        (image.width(), image.height()),
+                        recovery.egfx_drops,
+                        stage.reliable_udp_dvc_tunnel_in_use(),
+                    ));
+                }
                 ActiveStageOutput::Terminate(reason) => bail!("RDP 服务器结束了会话：{reason}"),
                 ActiveStageOutput::DeactivateAll => {
-                    if let Some(batch) = flow.take_ready(Instant::now(), true)? {
-                        send_dvc(&mut stage, writer, &udp, batch, false)
-                            .await
-                            .context("RDP 帧确认发送失败")?;
-                    }
+                    flush_egfx_acks(&mut stage, writer, &udp, &mut flow).await?;
                     let mut activation = activation_factory.create();
                     let io_channel_id = activation.io_channel_id();
                     let mut buf = WriteBuf::new();
@@ -1666,15 +1880,27 @@ async fn run_stage(
                                 encoder.invalidate(image.width(), image.height());
                                 pending_gpu_frame = None;
                                 availability = FrameAvailability::default();
-                                recovery.refresh_rect = refresh_rect_support;
-                                recovery.suppress_output = suppress_output_support;
+                                recovery.method = RedrawMethod::select(
+                                    refresh_rect_support,
+                                    suppress_output_support,
+                                );
                                 recovery.pending = false;
                                 break;
                             }
                         }
                         Ok::<_, anyhow::Error>(())
                     })
-                    .await??;
+                    .await?
+                    .map_err(|error| {
+                        display_change_error(
+                            error,
+                            &graphics_timeline,
+                            Instant::now(),
+                            (image.width(), image.height()),
+                            recovery.egfx_drops,
+                            stage.reliable_udp_dvc_tunnel_in_use(),
+                        )
+                    })?;
                 }
                 ActiveStageOutput::MultitransportRequest(request) => {
                     let id = request.request_id;
@@ -1780,13 +2006,15 @@ mod tests {
         else {
             panic!("expected graphics capabilities");
         };
-        assert_eq!(advertised.0[0].version, CapabilityVersion::V10_7);
+        assert!(advertised
+            .0
+            .iter()
+            .any(|caps| caps.version == CapabilityVersion::V10_7));
         let avc420 = advertised
             .0
             .iter()
-            .find(|cap| cap.version == CapabilityVersion::V8_1)
-            .unwrap();
-        assert_eq!(advertised.0.last().unwrap().version, CapabilityVersion::V8);
+            .find(|caps| caps.version == CapabilityVersion::V8_1)
+            .expect("the server can still negotiate AVC420");
 
         // Exercise the actual bundled decoder with a locally generated IDR
         // frame, through the public ZGFX/DVC wire interface and compositor.
@@ -1857,6 +2085,10 @@ mod tests {
         let responses = client.process(1, &wrap_uncompressed(&bytes)).unwrap();
         assert!(client.codec_capabilities().avc420);
         assert!(!client.codec_capabilities().avc444);
+        assert_eq!(
+            client.observed_codec_ids(),
+            1 << u16::from(Codec1Type::Avc420)
+        );
         let updates = client.drain_output();
         assert_eq!(updates.len(), 1);
         availability.update(graphics.take_transitions(), true);
@@ -1917,16 +2149,78 @@ mod tests {
             .process(1, &wrap_uncompressed(&encode_vec(&headers[1]).unwrap()))
             .unwrap();
         assert_eq!(client.take_output_reset(), Some((64, 64)));
+        assert_eq!(client.observed_codec_ids(), 0);
         availability.update(graphics.take_transitions(), false);
         assert!(
             !availability.ready,
             "a same-size reset must hide the new base until painted"
         );
 
+        // A server changes the output extent and starts a new H.264 stream
+        // without renegotiating EGFX capabilities or its frame count.
+        let resized = Encoder::new()
+            .unwrap()
+            .encode(&YUVBuffer::from_vec(vec![128; 96 * 64 * 3 / 2], 96, 64))
+            .unwrap()
+            .to_vec();
+        let before_resize = client.total_frames_decoded();
+        let responses = send_egfx(
+            &mut client,
+            [
+                GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                    width: 96,
+                    height: 64,
+                    monitors: vec![],
+                }),
+                GfxPdu::CreateSurface(CreateSurfacePdu {
+                    surface_id: 1,
+                    width: 96,
+                    height: 64,
+                    pixel_format: PixelFormat::XRgb,
+                }),
+                headers[3].clone(),
+                GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                    surface_id: 1,
+                    codec_id: Codec1Type::Avc420,
+                    pixel_format: PixelFormat::XRgb,
+                    destination_rectangle: ExclusiveRectangle {
+                        left: 0,
+                        top: 0,
+                        right: 96,
+                        bottom: 64,
+                    },
+                    bitmap_data: encode_avc420_bitmap_stream(
+                        &[Avc420Region::full_frame(96, 64, 20)],
+                        &resized,
+                    ),
+                }),
+                GfxPdu::EndFrame(EndFramePdu { frame_id: 9 }),
+            ],
+        );
+        assert_eq!(client.take_output_reset(), Some((96, 64)));
+        assert_eq!(
+            client.observed_codec_ids(),
+            1 << u16::from(Codec1Type::Avc420)
+        );
+        assert_eq!(client.drain_output()[0].data.len(), 96 * 64 * 4);
+        assert_eq!(client.dropped_updates(), 0);
+        assert!(responses.iter().any(|response| matches!(
+            decode::<GfxPdu>(&encode_vec(response.as_ref()).unwrap()).unwrap(),
+            GfxPdu::FrameAcknowledge(ack)
+                if ack.frame_id == 9 && ack.total_frames_decoded == before_resize + 1
+        )));
+        assert!(client.request_quality_reset(true, true).is_none());
+
         // Negotiate V10.7 and exercise the actual decoder for both views of an
         // AVC444v2 update, rather than just testing the advertised flags.
         let mut avc444 = graphics_pipeline(GraphicsEvents::default());
-        avc444.start(1).unwrap();
+        let advertised = avc444.start(1).unwrap();
+        let GfxPdu::CapabilitiesAdvertise(advertised) =
+            decode::<GfxPdu>(&encode_vec(advertised[0].as_ref()).unwrap()).unwrap()
+        else {
+            panic!("expected standard graphics capabilities");
+        };
+        assert_eq!(advertised.0[0].version, CapabilityVersion::V10_7);
         send_egfx(
             &mut avc444,
             [
@@ -2331,33 +2625,45 @@ mod tests {
         );
         assert_eq!(client.dropped_updates(), 1);
         assert!(client.drain_output().is_empty());
-        let mut recovery = RedrawRecovery::new(true, false);
-        recovery.observe(false, client.dropped_updates());
+        let mut recovery = RedrawRecovery::new(Some(RedrawMethod::RefreshRect));
+        recovery.observe(0, false, client.dropped_updates());
         assert!(recovery.pending);
     }
 
     #[tokio::test(start_paused = true)]
     async fn redraw_recovery_coalesces_graphics_failures_and_respects_capabilities() {
-        let mut unsupported = RedrawRecovery::new(false, false);
-        unsupported.observe(true, 1);
+        let mut unsupported = RedrawRecovery::new(None);
+        unsupported.observe(0, true, 1);
         assert!(!unsupported.pending);
 
-        let mut recovery = RedrawRecovery::new(true, false);
-        recovery.observe(false, 1);
+        let mut recovery = RedrawRecovery::new(Some(RedrawMethod::RefreshRect));
+        recovery.observe(0, false, 1);
         assert!(recovery.pending && recovery.next_at <= Instant::now());
         recovery.sent();
-        recovery.observe(false, 1);
+        recovery.observe(0, false, 1);
         assert!(
             !recovery.pending,
             "an old drop must not cause repeated redraws"
         );
-        recovery.observe(false, 2);
-        recovery.observe(true, 3);
+        recovery.observe(0, false, 2);
+        recovery.observe(0, true, 3);
         assert!(recovery.pending && recovery.next_at > Instant::now());
         tokio::time::advance(REDRAW_INTERVAL).await;
         assert!(recovery.pending && recovery.next_at <= Instant::now());
         recovery.sent();
         assert!(!recovery.pending);
+    }
+
+    #[test]
+    fn resized_egfx_drops_stale_redraws() {
+        let mut recovery = RedrawRecovery::new(RedrawMethod::select(true, true));
+        recovery.observe(0, false, 1);
+        assert!(recovery.pending);
+        recovery.observe(GRAPHICS_RESET, false, 1);
+        recovery.observe(0, false, 1);
+        assert!(!recovery.pending, "the old viewport's drop stays retired");
+        recovery.observe(0, false, 2);
+        assert!(recovery.pending, "new viewport drops can still be repaired");
     }
 
     #[test]
@@ -2411,6 +2717,142 @@ mod tests {
         for (width, height) in [(0, 100), (100, 0), (4097, 4096)] {
             assert!(crate::rdp::validate_desktop_size(width, height).is_err());
         }
+    }
+
+    #[test]
+    fn standard_handshake_advertises_graphics_and_virtual_channels() {
+        use ironrdp::connector::{ClientConnectorState, Sequence};
+        use ironrdp::pdu::gcc::ClientEarlyCapabilityFlags;
+        use ironrdp::pdu::mcs::ConnectInitial;
+        use ironrdp::pdu::x224::X224Data;
+
+        let mut config = crate::rdp::config();
+        config.multitransport_flags = Some(crate::desktop_udp::advertised_flags());
+        config.enable_gdi_caches = true;
+        let mut connector = ClientConnector::new(config, "127.0.0.1:0".parse().unwrap());
+        connector.attach_static_channel(Clipboard::new().client());
+        connector.state = ClientConnectorState::BasicSettingsExchangeSendInitial {
+            selected_protocol: SecurityProtocol::SSL,
+        };
+        configure_graphics(
+            &mut connector,
+            &DisplayControl::default(),
+            &GraphicsEvents::default(),
+        );
+        let mut output = WriteBuf::new();
+        connector.step_no_input(&mut output).unwrap();
+        let packet = decode::<X224<X224Data<'_>>>(output.filled()).unwrap().0;
+        let initial = decode::<ConnectInitial>(packet.data.as_ref()).unwrap();
+        let gcc = initial.conference_create_request.gcc_blocks();
+        let flags = gcc.core.optional_data.early_capability_flags.unwrap();
+        assert!(flags.contains(ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL));
+        assert!(flags.contains(ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU));
+        let channels = &gcc.network.as_ref().unwrap().channels;
+        for name in ["cliprdr", "drdynvc"] {
+            assert!(channels
+                .iter()
+                .any(|channel| channel.name.as_str() == Some(name)));
+        }
+        assert!(connector.config.multitransport_flags.is_some());
+        assert!(connector.config.enable_gdi_caches);
+        assert!(connector.config.enable_tls && connector.config.enable_credssp);
+    }
+
+    #[test]
+    fn a_sent_layout_prevents_quality_resets_even_after_the_resize_window() {
+        let start = Instant::now();
+        let before_resize = GraphicsTimeline::default();
+        assert!(before_resize.allows_quality_reset(true, false));
+        assert!(!before_resize.allows_quality_reset(true, true));
+        let after_resize = GraphicsTimeline {
+            last_layout: Some((934, 674, start)),
+            ..Default::default()
+        };
+
+        let mut tracker = DesktopNetworkTracker::new(TRANSPORT_TCP, None);
+        tracker.observe_auto_detect(Some(20), 240, Some(700));
+        for elapsed_ms in [1311, 2311, 3311, 30_000] {
+            let now = start + Duration::from_millis(elapsed_ms);
+            let outcome = tracker.tick(now, after_resize.allows_quality_reset(true, false), 0);
+            assert_eq!(outcome.egfx_reset_target, None);
+            if elapsed_ms >= 3311 {
+                assert_eq!(outcome.stats.quality_tier, QualityTier::Low.as_u8());
+                assert_eq!(outcome.flow_config, QualityTier::Low.flow_config());
+            }
+        }
+
+        let choice = tracker.set_quality_mode(
+            crate::desktop_network::QUALITY_MODE_BALANCED,
+            start + Duration::from_secs(31),
+            after_resize.allows_quality_reset(true, false),
+        );
+        assert_eq!(choice.stats.quality_tier, QualityTier::Balanced.as_u8());
+        assert_eq!(choice.flow_config, QualityTier::Balanced.flow_config());
+        assert_eq!(choice.egfx_reset_target, None);
+    }
+
+    #[test]
+    fn only_graphics_disconnects_near_a_sent_layout_are_reported_as_display_change_errors() {
+        use ironrdp::pdu::rdp::server_error_info::{
+            ErrorInfo, ProtocolIndependentCode, RdpSpecificCode,
+        };
+
+        let sent = Instant::now();
+        let error = || {
+            ServerDisconnect(ErrorInfo::RdpSpecificCode(
+                RdpSpecificCode::GraphicsSubsystemFailed,
+            ))
+            .into()
+        };
+        let timeline = GraphicsTimeline {
+            caps: Some(CapabilityVersion::V8_1),
+            codec_ids: 1 << u16::from(ironrdp_egfx::pdu::Codec1Type::Avc420),
+            last_layout: Some((1366, 768, sent)),
+            server_reset_at: Some(sent + Duration::from_millis(250)),
+            ..Default::default()
+        };
+        let failure = display_change_error(
+            error(),
+            &timeline,
+            sent + Duration::from_secs(1),
+            (1366, 768),
+            0,
+            false,
+        );
+        assert!(format!("{failure:#}").starts_with("RDP 调整分辨率后远端图形异常 (0x0000112F): "));
+        let no_layout = GraphicsTimeline::default();
+        for (trace, now) in [
+            (&no_layout, sent),
+            (&timeline, sent + DISPLAY_CHANGE_WINDOW),
+        ] {
+            let outside_resize = display_change_error(error(), trace, now, (1366, 768), 0, false);
+            assert!(outside_resize
+                .to_string()
+                .starts_with("RDP 服务器结束了会话："));
+            assert!(outside_resize
+                .to_string()
+                .contains("(0x0000112F) [RDP-GFX "));
+        }
+        let late = display_change_error(
+            error(),
+            &timeline,
+            sent + Duration::from_secs(5),
+            (1366, 768),
+            1,
+            false,
+        )
+        .to_string();
+        assert!(late.contains("mode=Standard; caps=0x00080105; codecs=AVC420; size=1366x768"));
+        assert!(late.contains(
+            "layout=1366x768@5000ms; reset=4750ms; redraw=none; client-reset=none; drops=1"
+        ));
+        let other = ServerDisconnect(ErrorInfo::ProtocolIndependentCode(
+            ProtocolIndependentCode::LogoffByUser,
+        ));
+        assert_eq!(
+            display_change_error(other.into(), &timeline, sent, (1280, 800), 0, false).to_string(),
+            other.to_string()
+        );
     }
 
     #[tokio::test]

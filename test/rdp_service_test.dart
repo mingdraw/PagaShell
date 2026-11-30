@@ -349,7 +349,9 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.text('请选择凭证'), findsOneWidget);
-    await tester.tap(find.byType(shadcn.Select<String>).last);
+    final credentialSelect = find.byType(shadcn.Select<String>).last;
+    await tester.ensureVisible(credentialSelect);
+    await tester.tap(credentialSelect);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Windows RDP（operator）').last);
     await tester.pumpAndSettle();
