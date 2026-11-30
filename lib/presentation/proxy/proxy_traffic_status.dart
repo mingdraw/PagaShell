@@ -10,11 +10,13 @@ class ProxyTrafficStatus extends StatefulWidget {
   const ProxyTrafficStatus({
     required this.source,
     this.active = true,
+    this.compact = false,
     super.key,
   });
 
   final DynamicProxyTrafficSource source;
   final bool active;
+  final bool compact;
 
   @override
   State<ProxyTrafficStatus> createState() => _ProxyTrafficStatusState();
@@ -100,35 +102,34 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final sample = _last;
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: DefaultTextStyle.merge(
-        style: TextStyle(
-          fontSize: 12,
-          color: colors.mutedForeground,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-        child: sample == null
-            ? Text('等待流量采样…'.tr)
-            : Wrap(
-                spacing: 16,
-                runSpacing: 4,
-                children: [
-                  Text(
-                    '发送 @rate/s · 累计 @total'.trParams({
-                      'rate': _amount(_sentRate),
-                      'total': _amount(sample.sent),
-                    }),
-                  ),
-                  Text(
-                    '接收 @rate/s · 累计 @total'.trParams({
-                      'rate': _amount(_receivedRate),
-                      'total': _amount(sample.received),
-                    }),
-                  ),
-                ],
-              ),
+    final content = DefaultTextStyle.merge(
+      style: TextStyle(
+        fontSize: widget.compact ? 11.5 : 12,
+        color: colors.mutedForeground,
+        fontFeatures: const [FontFeature.tabularFigures()],
       ),
+      child: sample == null
+          ? Text('等待流量采样…'.tr)
+          : Wrap(
+              spacing: widget.compact ? 12 : 16,
+              runSpacing: 4,
+              children: [
+                Text(
+                  '发送 @rate/s · 累计 @total'.trParams({
+                    'rate': _amount(_sentRate),
+                    'total': _amount(sample.sent),
+                  }),
+                ),
+                Text(
+                  '接收 @rate/s · 累计 @total'.trParams({
+                    'rate': _amount(_receivedRate),
+                    'total': _amount(sample.received),
+                  }),
+                ),
+              ],
+            ),
     );
+    if (widget.compact) return content;
+    return Padding(padding: const EdgeInsets.only(top: 8), child: content);
   }
 }

@@ -95,7 +95,7 @@ class _V2RayExtensionDialogState extends State<V2RayExtensionDialog> {
 
   @override
   Widget build(BuildContext context) => AppDialog(
-    title: Text('V2Ray 扩展配置'.tr),
+    title: Text('v2rayN 扩展配置'.tr),
     maxWidth: AppTheme.proxyExportDialogMaxWidth,
     scrollable: true,
     content: Column(

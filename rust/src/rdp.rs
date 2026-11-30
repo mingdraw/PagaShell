@@ -54,11 +54,13 @@ pub(crate) fn config() -> connector::Config {
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         bitmap: None,
-        // Advertise a modern Windows 10 build (matching FreeRDP's default).
-        // xrdp v0.9 checks `client_info->build <= 419` in `libxrdp_reset` and
+        // Advertise the standard RDP 5.x+ client build (`2600` / `0x0A28` per
+        // MS-RDPBCGR 2.2.1.3.2), matching `RdpVersion::V5_PLUS`. xrdp v0.9
+        // checks `client_info->build <= 419` in `libxrdp_reset` and
         // `server_reset`, silently skipping DeactivateAll/DemandActive resizes
-        // when `client_build` is 0.
-        client_build: 18363,
+        // when `client_build` is 0, whereas a Windows 10 build (18363) paired
+        // with `V5_PLUS` mismatches the negotiated protocol version on Windows.
+        client_build: 2600,
         client_name: "PagaShell".into(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
         platform: if cfg!(target_os = "windows") {
@@ -385,10 +387,11 @@ mod tests {
     }
 
     #[test]
-    fn client_config_advertises_modern_build_for_dynamic_resize() {
-        // xrdp v0.9 skips DeactivateAll/DemandActive resizes when clientBuild <= 419.
+    fn client_config_advertises_v5_plus_build_for_dynamic_resize() {
+        // xrdp v0.9 skips DeactivateAll/DemandActive resizes when clientBuild <= 419,
+        // while 2600 matches RdpVersion::V5_PLUS per MS-RDPBCGR 2.2.1.3.2.
         let cfg = config();
-        assert_eq!(cfg.client_build, 18363);
+        assert_eq!(cfg.client_build, 2600);
         assert!(cfg.client_build > 419);
     }
 }

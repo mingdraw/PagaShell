@@ -1184,6 +1184,24 @@ impl Drop for RdpTimerResolution {
     }
 }
 
+/// Legacy non-EGFX servers such as xrdp v0.9 (`RdpVersion::V5_PLUS`, no MCS
+/// message channel, no EGFX) may complete `DeactivateAll` without repainting
+/// after resize. Modern Windows RDP servers (RDP 8+ message channel, RDP 10+,
+/// or EGFX) manage their own post-reactivation redraws and can fail when sent
+/// a legacy `RefreshRectangle` immediately after `DeactivateAll` before EGFX
+/// finishes resetting.
+fn should_request_reactivation_refresh(
+    server_rdp_version: ironrdp::pdu::gcc::RdpVersion,
+    has_message_channel: bool,
+    egfx_active: bool,
+    refresh_rect_support: bool,
+) -> bool {
+    refresh_rect_support
+        && !egfx_active
+        && !has_message_channel
+        && server_rdp_version.0 <= ironrdp::pdu::gcc::RdpVersion::V5_PLUS.0
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stage(
     result: connector::ConnectionResult,
@@ -1217,6 +1235,9 @@ async fn run_stage(
     network_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut published_first_frame = false;
     let soft_sync = result.multitransport_soft_sync();
+    let server_rdp_version = result.server_rdp_version;
+    let has_message_channel = result.message_channel_id.is_some();
+    let mut egfx_used = false;
     let initial_network = result.network_characteristics;
     let activation_factory = result.activation_factory;
     let mut image = crate::rdp::new_image(result.desktop_size)?;
@@ -1487,6 +1508,7 @@ async fn run_stage(
         }
         let mut gpu_failed = false;
         if let Some(mut channel) = stage.get_dvc_mut::<GraphicsPipelineClient>() {
+            egfx_used = true;
             let gfx = channel.processor_mut();
             gpu_failed = gfx.take_gpu_failed();
             if let Some(gpu_frame) = gfx.take_gpu_frame() {
@@ -1616,21 +1638,30 @@ async fn run_stage(
                                 ) {
                                     bail!("RDP 通道重新激活失败");
                                 }
-                                // Servers such as xrdp v0.9 invalidate and draw right after
-                                // sending DemandActive before FontMap completes; ask for a
-                                // clean repaint once the resized framebuffer is active.
+                                // Legacy non-EGFX servers such as xrdp v0.9 may need an explicit
+                                // RefreshRectangle repaint once the resized framebuffer is active.
                                 // Avoid SuppressOutput here because xrdp blocks DisplayControl
-                                // resizes while client-requested output suppression is active.
-                                for frame in stage
-                                    .request_full_redraw(
-                                        image.width(),
-                                        image.height(),
-                                        refresh_rect_support,
-                                        false,
-                                    )
-                                    .context("RDP 重新激活后无法请求重绘")?
-                                {
-                                    writer.write_all(&frame).await?;
+                                // resizes while client-requested output suppression is active, and
+                                // skip RefreshRectangle on Windows RDP 8+/10+/EGFX sessions.
+                                let egfx_active = egfx_used
+                                    || stage.get_dvc::<GraphicsPipelineClient>().is_some();
+                                if should_request_reactivation_refresh(
+                                    server_rdp_version,
+                                    has_message_channel,
+                                    egfx_active,
+                                    refresh_rect_support,
+                                ) {
+                                    for frame in stage
+                                        .request_full_redraw(
+                                            image.width(),
+                                            image.height(),
+                                            refresh_rect_support,
+                                            false,
+                                        )
+                                        .context("RDP 重新激活后无法请求重绘")?
+                                    {
+                                        writer.write_all(&frame).await?;
+                                    }
                                 }
                                 encoder.invalidate(image.width(), image.height());
                                 pending_gpu_frame = None;
@@ -3424,5 +3455,49 @@ mod tests {
             .request_full_redraw(1920, 1080, false, false)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn reactivation_refresh_targets_only_legacy_non_egfx_v5_servers() {
+        use ironrdp::pdu::gcc::RdpVersion;
+
+        // xrdp v0.9 / legacy V5 server without message channel or EGFX needs RefreshRectangle.
+        assert!(should_request_reactivation_refresh(
+            RdpVersion::V5_PLUS,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_request_reactivation_refresh(
+            RdpVersion::V5_PLUS,
+            false,
+            false,
+            false,
+        ));
+        // Windows 8 / Server 2012+ (message channel and/or EGFX) and Windows 10+ (V10+) must not.
+        assert!(!should_request_reactivation_refresh(
+            RdpVersion::V5_PLUS,
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_request_reactivation_refresh(
+            RdpVersion::V5_PLUS,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_request_reactivation_refresh(
+            RdpVersion::V10,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_request_reactivation_refresh(
+            RdpVersion::V10_12,
+            true,
+            true,
+            true,
+        ));
     }
 }

@@ -48,20 +48,29 @@ class _Proxy implements DynamicProxySession, DynamicProxyHotReload {
   bool reportDoneOnClose = true;
   Future<void>? _closing;
   final reloadedConfigs = <ProxyConfig>[];
+  final reloadedUpstreams = <UpstreamProxyConfig?>[];
   Object? reloadError;
   @override
   Future<void> get done => ended.future;
   @override
-  Future<void> updateRouting(ProxyConfig config) async {
+  Future<void> updateRouting(
+    ProxyConfig config, {
+    UpstreamProxyConfig? upstream,
+  }) async {
     if (reloadError != null) throw reloadError!;
     reloadedConfigs.add(config);
+    reloadedUpstreams.add(upstream);
   }
 
   @override
   Future<void> close() => _closing ??= () async {
     await closeGate?.future;
     closed = true;
-    if (reportDoneOnClose && !ended.isCompleted) ended.complete();
+    if (reportDoneOnClose && !ended.isCompleted) {
+      ended.complete();
+      // 模拟真实 Rust 会话在 proxyStop 触发 done 后仍需异步关闭网关连接。
+      await Future<void>.microtask(() {});
+    }
   }();
 }
 
@@ -82,6 +91,7 @@ class _Engine implements SshEngine, DynamicProxyEngine {
   final proxies = <_Proxy>[];
   final gateways = <SshGateway?>[];
   final configs = <ProxyConfig>[];
+  final upstreams = <UpstreamProxyConfig?>[];
   Completer<void>? startGate;
   _Proxy Function() createProxy = _Proxy.new;
   SshHostKey? hostKey;
@@ -92,11 +102,13 @@ class _Engine implements SshEngine, DynamicProxyEngine {
   Future<DynamicProxySession> startProxy(
     ProxyConfig config, {
     SshGateway? gateway,
+    UpstreamProxyConfig? upstream,
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
   }) async {
     configs.add(config);
     gateways.add(gateway);
+    upstreams.add(upstream);
     unawaited(cancelled?.then((_) => this.cancelled = true));
     if (hostKey case final key?) {
       final accepted = await verifyHostKey!(key);
@@ -132,10 +144,23 @@ class _SystemBackend implements SystemProxyBackend {
   Completer<void>? enableGate;
   Completer<void>? restoreGate;
   bool enableFails = false, restoreFails = false;
+  UpstreamProxyConfig? previewUpstream;
+  UpstreamProxyConfig? enabledUpstream;
+  Object? inspectFailure;
   String? owner;
   void Function()? onEnable;
+
   @override
-  Future<void> enable(String owner, ProxyConfig config) async {
+  Future<UpstreamProxyConfig?> inspectUpstream(ProxyConfig config) async {
+    if (inspectFailure case final error?) throw error;
+    if (!config.chainSystemProxy && previewUpstream != null) {
+      throw const SystemProxyException('系统代理已被占用，请先停止其他代理或取消自动设置');
+    }
+    return config.chainSystemProxy ? previewUpstream : null;
+  }
+
+  @override
+  Future<UpstreamProxyConfig?> enable(String owner, ProxyConfig config) async {
     events.add('enable');
     onEnable?.call();
     await enableGate?.future;
@@ -143,6 +168,9 @@ class _SystemBackend implements SystemProxyBackend {
     if (enableFails) {
       throw const SystemProxyException('自动设置系统代理失败，请检查系统设置或取消自动设置');
     }
+    return config.chainSystemProxy
+        ? (enabledUpstream ?? previewUpstream)
+        : null;
   }
 
   @override
@@ -707,6 +735,120 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('多规则支持筛选过滤（不丢隐藏规则）与批量编辑自动保存和热更新', (tester) async {
+    final host = _gateway.copyWith(
+      proxyConfig: ProxyConfig(
+        mode: ProxyMode.rule,
+        socks5Enabled: true,
+        rules: [
+          for (var i = 1; i <= 12; i++)
+            ProxyRule(type: ProxyRuleType.ip, value: '10.110.167.$i'),
+          const ProxyRule(type: ProxyRuleType.domainSuffix, value: 'sslip.io'),
+          const ProxyRule(
+            type: ProxyRuleType.domainExact,
+            value: 'git.corp.internal',
+          ),
+          const ProxyRule(type: ProxyRuleType.domainPrefix, value: 'k8s.'),
+        ],
+      ),
+    );
+    final (engine, _, sessions) = await pump(tester, host: host);
+    sessions.openProxy(host);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('proxy-rule-count')),
+        matching: find.text('15'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(15));
+    await capture(tester, 'proxy-rules-many-wide');
+
+    // 窄屏下同样无溢出。
+    tester.view.physicalSize = const Size(800, 720);
+    await tester.pumpAndSettle();
+    await capture(tester, 'proxy-rules-many-narrow');
+    expect(tester.takeException(), isNull);
+
+    // 搜索筛选：只展示匹配项，修改后保留未展示规则。
+    final search = find.byKey(const ValueKey('proxy-rule-search'));
+    await tester.enterText(search, 'sslip');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('proxy-rule-count')),
+        matching: find.text('1/15'),
+      ),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('proxy-rule-value')),
+      'apps.sslip.io',
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    final controller = Get.find<GatewayController>();
+    final savedAfterFilterEdit = (await controller.findSaved(host.id))!
+        .proxyConfig
+        .rules;
+    expect(savedAfterFilterEdit, hasLength(15));
+    expect(savedAfterFilterEdit.any((r) => r.value == 'apps.sslip.io'), isTrue);
+
+    // 无匹配时可一键清除筛选。
+    await tester.enterText(search, 'no-such-rule-xyz');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNothing);
+    expect(find.text('没有匹配的规则'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('proxy-rule-search-reset')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(15));
+
+    // 启动运行后通过批量编辑一次性替换规则，应直接校验错误、去重并热更新。
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('proxy-batch-rules')));
+    await tester.pumpAndSettle();
+    final editor = find.byKey(const ValueKey('proxy-batch-editor'));
+    expect(editor, findsOneWidget);
+    final editorText = tester.widget<shadcn.TextField>(editor).controller!.text;
+    expect(editorText, contains('*.apps.sslip.io'));
+    expect(editorText, contains('\ngit.corp.internal\n'));
+    expect(editorText, endsWith('\nk8s.*'));
+    await tester.enterText(editor, '10.0.0.1\nhttps://invalid.example');
+    await tester.tap(find.byKey(const ValueKey('proxy-batch-apply')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('proxy-batch-error')), findsOneWidget);
+    expect(find.textContaining('第 2 行'), findsOneWidget);
+
+    await tester.enterText(
+      editor,
+      '# 常用内网\n10.74.20.125\n*.sslip.io\napi.internal.test\ndev.*\n*SSLIP.IO\nAPI.INTERNAL.TEST\n',
+    );
+    await tester.tap(find.byKey(const ValueKey('proxy-batch-apply')));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('proxy-batch-editor')), findsNothing);
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(4));
+    expect(engine.proxies.single.reloadedConfigs.last.rules, hasLength(4));
+    expect(
+      engine.proxies.single.reloadedConfigs.last.rules
+          .map((r) => (r.type, r.value))
+          .toList(),
+      [
+        (ProxyRuleType.ip, '10.74.20.125'),
+        (ProxyRuleType.domainSuffix, 'sslip.io'),
+        (ProxyRuleType.domainExact, 'api.internal.test'),
+        (ProxyRuleType.domainPrefix, 'dev.'),
+      ],
+    );
+    expect(tester.takeException(), isNull);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
   test('关闭启动中的代理等待迟到句柄清理后才允许同网关重新启动', () async {
     final engine = _Engine()..startGate = Completer<void>();
     final sessions = SessionController(engine: engine);
@@ -875,6 +1017,10 @@ void main() {
       find.byKey(const ValueKey('proxy-HTTP(S)-port')),
       '28080',
     );
+    await tester.enterText(
+      find.byKey(const ValueKey('proxy-rule-value')).first,
+      'new.corp.internal',
+    );
     await tester.tap(find.byKey(const ValueKey('proxy-clash-script')));
     await tester.pumpAndSettle();
     final dialog = tester.widget<ClashExtensionDialog>(
@@ -884,15 +1030,11 @@ void main() {
     expect(dialog.script.mode, ProxyMode.rule);
     expect(
       dialog.script.rules.first,
-      startsWith('DOMAIN-SUFFIX,corp.internal,'),
+      startsWith('DOMAIN-SUFFIX,new.corp.internal,'),
     );
     expect(
       find.text('规则模式：命中已配置规则的请求通过 PagaShell 网关，其余流量沿用 Clash 原有分流。'),
       findsOneWidget,
-    );
-    expect(
-      find.text('由 Clash 开启系统代理并使用规则模式；PagaShell 关闭自动设置系统网络代理，使用全局模式后启动。'),
-      findsNothing,
     );
     expect(find.byKey(const ValueKey('clash-extension-code')), findsOneWidget);
     expect(secrets.reads, 0);
@@ -974,7 +1116,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('V2Ray 配置使用未启动的当前草稿，在窄屏可复制', (tester) async {
+  testWidgets('v2rayN 配置使用未启动的当前草稿，在窄屏可复制', (tester) async {
     final host = _gateway.copyWith(
       proxyConfig: const ProxyConfig(
         mode: ProxyMode.rule,
@@ -990,6 +1132,10 @@ void main() {
     await tester.enterText(
       find.byKey(const ValueKey('proxy-HTTP(S)-port')),
       '28080',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('proxy-rule-value')),
+      'new.corp.internal',
     );
     final button = find.byKey(const ValueKey('proxy-v2ray-config'));
     await tester.ensureVisible(button);
@@ -1024,7 +1170,7 @@ void main() {
         ],
       },
     });
-    expect(clipboard, contains('domain:corp.internal'));
+    expect(clipboard, contains('domain:new.corp.internal'));
     expect(find.text('已复制'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('关闭'));
@@ -1032,7 +1178,7 @@ void main() {
     await sessions.closeAll();
   });
 
-  testWidgets('自动系统代理默认关闭，勾选自动保存且运行时不可修改', (tester) async {
+  testWidgets('系统代理切换串联与扩展入口，自动保存且运行时锁定', (tester) async {
     final backend = _SystemBackend();
     final (engine, _, sessions) = await pump(
       tester,
@@ -1041,25 +1187,35 @@ void main() {
     sessions.openProxy(_gateway);
     await tester.pumpAndSettle();
     final checkbox = find.byKey(const ValueKey('proxy-auto-system'));
-    final clashScript = find.byKey(const ValueKey('proxy-clash-script'));
-    final v2rayConfig = find.byKey(const ValueKey('proxy-v2ray-config'));
-    expect(clashScript, findsOneWidget);
-    expect(v2rayConfig, findsOneWidget);
+    final chainBox = find.byKey(const ValueKey('proxy-chain-system'));
+    final clash = find.byKey(const ValueKey('proxy-clash-script'));
+    final v2ray = find.byKey(const ValueKey('proxy-v2ray-config'));
+    expect(
+      find.descendant(of: checkbox, matching: find.text('系统代理')),
+      findsOneWidget,
+    );
+    expect(clash, findsOneWidget);
+    expect(v2ray, findsOneWidget);
+    expect(chainBox, findsNothing);
     expect(
       tester.widget<shadcn.Checkbox>(checkbox).state,
       shadcn.CheckboxState.unchecked,
     );
+    await capture(tester, 'proxy-system-proxy-off');
     await tester.tap(checkbox);
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
-    expect(clashScript, findsNothing);
-    expect(v2rayConfig, findsNothing);
+    expect(chainBox, findsOneWidget);
+    expect(find.text('串联已有系统代理'), findsOneWidget);
+    expect(clash, findsNothing);
+    expect(v2ray, findsNothing);
     expect(
       (await Get.find<GatewayController>().findSaved(_gateway.id))!
           .proxyConfig
           .autoSystemProxy,
       isTrue,
     );
+    await capture(tester, 'proxy-system-proxy-on');
     await tester.tap(find.text('启动代理'));
     await tester.pumpAndSettle();
     expect(engine.configs.single.autoSystemProxy, isTrue);
@@ -1071,8 +1227,96 @@ void main() {
     await tester.tap(checkbox);
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
-    expect(clashScript, findsOneWidget);
-    expect(v2rayConfig, findsOneWidget);
+    expect(chainBox, findsNothing);
+    expect(clash, findsOneWidget);
+    expect(v2ray, findsOneWidget);
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+    expect(engine.configs.last.autoSystemProxy, isFalse);
+    expect(backend.events, ['enable', 'restore']);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('串联已有系统代理在启用前预注入上游、界面展示提示并在规则热更新时保留', (tester) async {
+    const previousUpstream = UpstreamProxyConfig(
+      http: UpstreamProxyEndpoint(
+        protocol: UpstreamProxyProtocol.http,
+        host: '127.0.0.1',
+        port: 7897,
+      ),
+      https: UpstreamProxyEndpoint(
+        protocol: UpstreamProxyProtocol.http,
+        host: '127.0.0.1',
+        port: 7897,
+      ),
+      bypass: ['localhost', '10.*'],
+    );
+    final backend = _SystemBackend()..previewUpstream = previousUpstream;
+    final (engine, _, sessions) = await pump(
+      tester,
+      systemProxy: DesktopSystemProxy(backend: backend),
+    );
+    final chainedGateway = _gateway.copyWith(
+      proxyConfig: const ProxyConfig(
+        mode: ProxyMode.rule,
+        autoSystemProxy: true,
+        chainSystemProxy: true,
+        rules: [ProxyRule(type: ProxyRuleType.ip, value: '10.110.167.11')],
+      ),
+    );
+    await Get.find<GatewayController>().saveProxyConfig(
+      _gateway.id,
+      chainedGateway.proxyConfig,
+    );
+    sessions.openProxy(chainedGateway);
+    await tester.pumpAndSettle();
+
+    final chainBox = find.byKey(const ValueKey('proxy-chain-system'));
+    expect(chainBox, findsOneWidget);
+    expect(find.text('串联已有系统代理'), findsOneWidget);
+    expect(
+      tester.widget<shadcn.Checkbox>(chainBox).state,
+      shadcn.CheckboxState.checked,
+    );
+
+    backend.onEnable = () {
+      // Upstream must already be passed to the listener before OS proxy flips.
+      expect(engine.upstreams, [previousUpstream]);
+    };
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey('proxy-chained-upstream-hint')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('127.0.0.1:7897'), findsOneWidget);
+    expect(tester.widget<shadcn.Checkbox>(chainBox).onChanged, isNull);
+
+    // Hot-reloading rules while running must keep the chained upstream intact.
+    await Get.find<GatewayController>().saveProxyConfig(
+      _gateway.id,
+      ProxyConfig.fromJson({
+        ...chainedGateway.proxyConfig.toJson(),
+        'rules': [
+          const ProxyRule(
+            type: ProxyRuleType.domainSuffix,
+            value: 'sslip.io',
+          ).toJson(),
+        ],
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(engine.proxies.single.reloadedUpstreams.last, previousUpstream);
+
+    await tester.tap(find.text('停止代理'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('proxy-chained-upstream-hint')),
+      findsNothing,
+    );
+    expect(backend.events, ['enable', 'restore']);
     await sessions.closeAll();
     await tester.pumpAndSettle();
   });
@@ -1121,7 +1365,10 @@ void main() {
       ..failure = StateError(
         '/Users/test/private/proxy.sock: platform failure',
       );
-    final sessions = SessionController(engine: engine);
+    final sessions = SessionController(
+      engine: engine,
+      systemProxy: DesktopSystemProxy(backend: _SystemBackend()),
+    );
     final id = sessions.openProxy(autoHost);
     await sessions.startProxy(id, autoHost, gateway: route(autoHost));
     expect(sessions.sessions.single.phase, SessionPhase.failed);
@@ -1130,7 +1377,37 @@ void main() {
     sessions.onClose();
   });
 
-  test('监听启动失败不设置系统代理，设置失败回滚并关闭已启动监听', () async {
+  test('不启用串联已有系统代理时，先检测系统代理占用再启动监听并保留真实错误', () async {
+    final engine = _Engine();
+    final backend = _SystemBackend()
+      ..previewUpstream = const UpstreamProxyConfig(
+        http: UpstreamProxyEndpoint(
+          protocol: UpstreamProxyProtocol.http,
+          host: '127.0.0.1',
+          port: 7897,
+        ),
+      );
+    final sessions = SessionController(
+      engine: engine,
+      systemProxy: DesktopSystemProxy(backend: backend),
+    );
+    final strictHost = _gateway.copyWith(
+      proxyConfig: const ProxyConfig(
+        autoSystemProxy: true,
+        chainSystemProxy: false,
+      ),
+    );
+    final id = sessions.openProxy(strictHost);
+    await sessions.startProxy(id, strictHost, gateway: route(strictHost));
+    expect(engine.proxies, isEmpty);
+    expect(backend.events, isEmpty);
+    expect(sessions.sessions.single.phase, SessionPhase.failed);
+    expect(sessions.sessions.single.error, '系统代理已被占用，请先停止其他代理或取消自动设置');
+    await sessions.closeAll();
+    sessions.onClose();
+  });
+
+  test('监听启动失败不设置系统代理，设置失败回滚并关闭已启动监听且保留真实错误', () async {
     final engine = _Engine()..failure = const SshEngineException('bind failed');
     final backend = _SystemBackend();
     final sessions = SessionController(
@@ -1145,6 +1422,7 @@ void main() {
     await sessions.startProxy(id, autoHost, gateway: route(autoHost));
     expect(backend.events, ['enable', 'restore']);
     expect(sessions.sessions.single.phase, SessionPhase.failed);
+    expect(sessions.sessions.single.error, '自动设置系统代理失败，请检查系统设置或取消自动设置');
     expect(engine.proxies.last.closed, isTrue);
     expect(backend.owner, isNull);
     await sessions.closeAll();
@@ -1243,7 +1521,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test('多个网关不能覆盖系统代理所有权，第二个启动回滚监听', () async {
+  test('多个网关不能覆盖系统代理所有权，第二个启动前即被拒绝', () async {
     final engine = _Engine();
     final backend = _SystemBackend();
     final sessions = SessionController(
@@ -1261,9 +1539,10 @@ void main() {
     final second = sessions.openProxy(secondHost);
     await sessions.startProxy(second, secondHost, gateway: route(secondHost));
     expect(backend.events, ['enable']);
+    expect(engine.proxies, hasLength(1));
     expect(engine.proxies.first.closed, isFalse);
-    expect(engine.proxies.last.closed, isTrue);
     expect(sessions.sessions.last.phase, SessionPhase.failed);
+    expect(sessions.sessions.last.error, '系统代理已被占用，请先停止其他代理或取消自动设置');
     await sessions.closeAll();
     expect(backend.events, ['enable', 'restore']);
     sessions.onClose();

@@ -298,13 +298,28 @@ void main() {
     return (engine, secrets);
   }
 
+  Finder forwardField(String label, {int index = 0}) => switch (label) {
+    '本地端口' || 'Local port' => find.byKey(ValueKey('forward-local-$index')),
+    '目标地址' || 'Target address' => find.byKey(ValueKey('forward-host-$index')),
+    '目标端口' || 'Target port' => find.byKey(ValueKey('forward-target-$index')),
+    '备注' || 'Notes' => find.byKey(ValueKey('forward-note-$index')),
+    _ => find.widgetWithText(AppTextFormField, label).at(index),
+  };
+
+  Finder allForwardFields(String prefix) => find.byWidgetPredicate(
+    (widget) =>
+        widget is AppTextFormField &&
+        widget.key is ValueKey<String> &&
+        (widget.key! as ValueKey<String>).value.startsWith(prefix),
+  );
+
   Future<void> field(
     WidgetTester tester,
     String label,
     String value, {
     int index = 0,
   }) async {
-    final target = find.widgetWithText(AppTextFormField, label).at(index);
+    final target = forwardField(label, index: index);
     await tester.ensureVisible(target);
     await tester.enterText(target, value);
     await tester.pump();
@@ -351,13 +366,13 @@ void main() {
 
   void expectMappings(WidgetTester tester, List<ForwardPort> ports) {
     final locals = tester.widgetList<AppTextFormField>(
-      find.widgetWithText(AppTextFormField, '本地端口'),
+      allForwardFields('forward-local-'),
     );
     final targets = tester.widgetList<AppTextFormField>(
-      find.widgetWithText(AppTextFormField, '目标端口'),
+      allForwardFields('forward-target-'),
     );
     final hosts = tester.widgetList<AppTextFormField>(
-      find.widgetWithText(AppTextFormField, '目标地址'),
+      allForwardFields('forward-host-'),
     );
     expect(hosts.map((f) => f.controller.text), ports.map((p) => p.targetHost));
     expect(
@@ -405,15 +420,13 @@ void main() {
     expect(findAppIconButton('复制本机端口'), findsNothing);
     expect(find.text('保存配置'), findsNothing);
     final panel = find.byType(ForwardSessionPanel);
-    final card = find
-        .descendant(of: panel, matching: find.byType(shadcn.Card))
-        .first;
-    final local = find.widgetWithText(AppTextFormField, '本地端口').first;
-    final target = find.widgetWithText(AppTextFormField, '目标端口').first;
-    final before = tester.getSize(local).width;
+    final table = find.byKey(const ValueKey('forward-table'));
+    final hostField = find.byKey(const ValueKey('forward-host-0'));
+    final target = find.byKey(const ValueKey('forward-target-0'));
+    final before = tester.getSize(hostField).width;
     expect(
-      tester.getTopRight(card).dx,
-      closeTo(tester.getTopRight(panel).dx - 24, 0.1),
+      tester.getTopRight(table).dx,
+      closeTo(tester.getTopRight(panel).dx - 16, 0.1),
     );
     expect(
       tester.getCenter(findAppIconButton('移除映射').first).dx,
@@ -421,14 +434,14 @@ void main() {
     );
     tester.view.physicalSize = const Size(1680, 900);
     await tester.pumpAndSettle();
-    expect(tester.getSize(local).width, greaterThan(before + 70));
+    expect(tester.getSize(hostField).width, greaterThan(before + 70));
     expect(
-      tester.getTopRight(card).dx,
-      closeTo(tester.getTopRight(panel).dx - 24, 0.1),
+      tester.getTopRight(table).dx,
+      closeTo(tester.getTopRight(panel).dx - 16, 0.1),
     );
     expect(find.text('连接到 Database server'), findsNothing);
     expect(find.text('名称'), findsNothing);
-    expect(find.text('目标地址'), findsNWidgets(2));
+    expect(find.text('目标地址'), findsOneWidget);
     expect(find.text('关联网关：Operations gateway'), findsOneWidget);
     await capture(tester, 'gateway-forward-idle');
     expect(tester.takeException(), isNull);
@@ -525,7 +538,7 @@ void main() {
     await tester.tap(find.text('添加映射'));
     await autoSave(tester);
     expect(hosts.hosts.single.forwardPorts, _ports);
-    expect(find.widgetWithText(AppTextFormField, '本地端口'), findsNWidgets(3));
+    expect(allForwardFields('forward-local-'), findsNWidgets(3));
     expect(secrets.reads, 0);
     expect(engine.sessions, isEmpty);
     await field(tester, '本地端口', '');
@@ -566,7 +579,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final localField = find.widgetWithText(AppTextFormField, '本地端口').first;
+    final localField = find.byKey(const ValueKey('forward-local-0'));
     final editor = tester.widget<AppTextFormField>(localField).controller;
     final gate = Completer<void>();
     tree.saveGate = gate;
@@ -669,7 +682,7 @@ void main() {
     expect(
       tester
           .widget<AppTextFormField>(
-            find.widgetWithText(AppTextFormField, '本地端口').first,
+            find.byKey(const ValueKey('forward-local-0')),
           )
           .enabled,
       isFalse,
@@ -699,7 +712,7 @@ void main() {
     expect(
       tester
           .widget<AppTextFormField>(
-            find.widgetWithText(AppTextFormField, '本地端口').first,
+            find.byKey(const ValueKey('forward-local-0')),
           )
           .enabled,
       isTrue,
@@ -1104,12 +1117,66 @@ void main() {
     for (final label in ['Add mapping', 'Start forwarding']) {
       expect(find.text(label).hitTestable(), findsOneWidget);
     }
-    final lastField = find.widgetWithText(AppTextFormField, 'Local port').last;
+    final lastField = find.byKey(const ValueKey('forward-local-7'));
     await tester.ensureVisible(lastField);
     await tester.pumpAndSettle();
     expect(find.text('Save configuration'), findsNothing);
     expect(find.text('Start forwarding').hitTestable(), findsOneWidget);
     await capture(tester, 'service-forward-english-small');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('多映射高密度表格支持按端口和备注筛选且不丢失隐藏项', (tester) async {
+    final many = _gateway.copyWith(
+      forwardPorts: [
+        for (var i = 0; i < 12; i++)
+          ForwardPort(
+            localPort: 15000 + i,
+            targetHost: '10.10.0.${i + 1}',
+            targetPort: 3306 + i,
+            note: i == 9 ? '生产订单库' : '节点-$i',
+          ),
+      ],
+    );
+    await pump(tester, gateway: many);
+    await open(tester, gateway: many);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('forward-count')),
+        matching: find.text('12'),
+      ),
+      findsOneWidget,
+    );
+    expect(allForwardFields('forward-local-'), findsNWidgets(12));
+    await capture(tester, 'gateway-forward-many-wide');
+
+    final search = find.byKey(const ValueKey('forward-search'));
+    await tester.enterText(search, '生产订单');
+    await tester.pumpAndSettle();
+    expect(allForwardFields('forward-local-'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('forward-count')),
+        matching: find.text('1/12'),
+      ),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('forward-note-9')),
+      '生产订单主库',
+    );
+    await autoSave(tester);
+    final saved = Get.find<GatewayController>().hosts.single.forwardPorts;
+    expect(saved, hasLength(12));
+    expect(saved[9].note, '生产订单主库');
+
+    await tester.enterText(search, 'no-such-port');
+    await tester.pumpAndSettle();
+    expect(allForwardFields('forward-local-'), findsNothing);
+    expect(find.text('没有匹配的映射'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('forward-search-reset')));
+    await tester.pumpAndSettle();
+    expect(allForwardFields('forward-local-'), findsNWidgets(12));
     expect(tester.takeException(), isNull);
   });
 

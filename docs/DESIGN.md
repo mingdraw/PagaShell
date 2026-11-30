@@ -104,7 +104,7 @@
 - 每个 SSH / Page 网关独立保存 `ProxyConfig`，右键「动态代理」打开唯一的配置页签，不读取凭据。HTTP(S)、SOCKS5 CONNECT 可独立勾选和配置端口；HTTP(S) 共用一个开关和端口，同时处理 HTTP 请求与 HTTPS CONNECT；相同端口共用监听，固定绑定本机 `127.0.0.1`
 - `DynamicProxyEngine` 创建独立代理会话：全局全部走网关，规则模式按 IPv4/IPv6/CIDR 或域名前缀/后缀/全匹配选路，未匹配直连；旧直连模式归并为规则模式。域名先匹配域名规则，未命中且存在 IP 规则时用本机 DNS 结果匹配，解析失败报错；网关目标仍使用原始域名，网关失败绝不自动回退直连
 - Rust 使用 Hyper 流式转发 HTTP 请求和响应，HTTPS 通过 CONNECT 双向透传网站 TLS，SOCKS5 支持 IPv4/IPv6/域名的无认证 TCP CONNECT。SSH 仅认证专用网关连接，Page 每次建立自己的中转流；不登录目标 SSH，不改 hosts
-- 启动按钮旁提供「自动设置系统网络代理」，默认关闭并随网关保存。macOS 通过 SystemConfiguration/Authorization Services 设置当前主网络服务，Windows 通过 WinINet 设置当前用户默认 LAN 代理，Linux 支持 GNOME GSettings 与 KDE 5/6 KConfig。应用内互斥所有权，已有代理/PAC/WPAD 时拒绝覆盖；监听成功后设置、失败回滚，停止及正常退出先条件恢复再关闭监听。其他应用接管时保留其设置；恢复失败保留标签和监听供重试并取消退出。macOS GitHub 构建取消 App Sandbox，数据库与保险库沿用各自已有容器路径
+- 启动按钮旁提供「系统代理」，默认关闭并随网关保存。macOS 通过 SystemConfiguration/Authorization Services 设置当前主网络服务，Windows 通过 WinINet 设置当前用户默认 LAN 代理，Linux 支持 GNOME GSettings 与 KDE 5/6 KConfig。应用内互斥所有权，已有代理/PAC/WPAD 时拒绝覆盖；监听成功后设置、失败回滚，停止及正常退出先条件恢复再关闭监听。其他应用接管时保留其设置；恢复失败保留标签和监听供重试并取消退出。macOS GitHub 构建取消 App Sandbox，数据库与保险库沿用各自已有容器路径
 - 全部端口绑定成功才 ready，失败整体回滚；停止、关闭、删除网关时取消协商、活动隧道和 HTTP 驱动并等待监听释放。启动中可停止，同一网关再次启动等待旧任务清理；代理、端口转发和终端生命周期互相独立。配置自动保存，运行中不可编辑，重启应用后手动启用。详情见 [动态代理](dynamic-proxy.md)
 
 **安全与存储**

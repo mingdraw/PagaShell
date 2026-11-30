@@ -28,6 +28,7 @@ import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 import 'clash_extension_dialog.dart';
 import 'proxy_rule_preview_dialog.dart';
+import 'proxy_rules_batch_dialog.dart';
 import 'proxy_traffic_status.dart';
 import 'v2ray_extension_dialog.dart';
 
@@ -47,10 +48,17 @@ class DynamicProxyPanel extends StatefulWidget {
 class _RuleEditor {
   _RuleEditor(ProxyRule rule)
     : type = rule.type,
-      value = TextEditingController(text: rule.value);
+      value = TextEditingController(text: rule.value),
+      focusNode = FocusNode();
   final key = UniqueKey();
   ProxyRuleType type;
   final TextEditingController value;
+  final FocusNode focusNode;
+
+  void dispose() {
+    value.dispose();
+    focusNode.dispose();
+  }
 }
 
 class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
@@ -58,8 +66,10 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   late final GatewayController _gateways;
   final _http = TextEditingController();
   final _socks = TextEditingController();
+  final _ruleSearch = TextEditingController();
+  final _rulesScroll = ScrollController();
   late ProxyMode _mode;
-  late bool _httpEnabled, _socksEnabled, _autoSystemProxy;
+  late bool _httpEnabled, _socksEnabled, _autoSystemProxy, _chainSystemProxy;
   int _lastValidHttpPort = 18080;
   int _lastValidSocksPort = 1080;
   List<_RuleEditor> _rules = [];
@@ -76,7 +86,12 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   void initState() {
     super.initState();
     _gateways = Get.find<GatewayController>();
+    _ruleSearch.addListener(_onRuleSearchChanged);
     _load(widget.session.host.proxyConfig);
+  }
+
+  void _onRuleSearchChanged() {
+    if (mounted) setState(() {});
   }
 
   void _load(ProxyConfig config) {
@@ -85,6 +100,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     _httpEnabled = config.httpEnabled || config.httpsEnabled;
     _socksEnabled = config.socks5Enabled;
     _autoSystemProxy = config.autoSystemProxy;
+    _chainSystemProxy = config.chainSystemProxy;
     // 兼容旧配置：只启用 HTTPS 时沿用其端口，否则优先沿用 HTTP 端口。
     _lastValidHttpPort = !config.httpEnabled && config.httpsEnabled
         ? config.httpsPort
@@ -110,6 +126,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   @override
   void dispose() {
     _timer?.cancel();
+    _ruleSearch.removeListener(_onRuleSearchChanged);
     final controller = Get.isRegistered<SessionController>()
         ? Get.find<SessionController>()
         : null;
@@ -123,12 +140,12 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         // An incomplete draft must not replace the last valid configuration.
       }
     }
-    for (final c in [
-      _http,
-      _socks,
-      ...[..._rules, ..._retired].map((r) => r.value),
-    ]) {
-      c.dispose();
+    _http.dispose();
+    _socks.dispose();
+    _ruleSearch.dispose();
+    _rulesScroll.dispose();
+    for (final row in [..._rules, ..._retired]) {
+      row.dispose();
     }
     super.dispose();
   }
@@ -178,6 +195,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       socks5Enabled: _socksEnabled,
       socks5Port: socksPort,
       autoSystemProxy: _autoSystemProxy,
+      chainSystemProxy: _chainSystemProxy,
       rules: _ruleDraft(),
     );
     config.validate();
@@ -189,6 +207,36 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       if (row.value.text.trim().isNotEmpty)
         ProxyRule(type: row.type, value: row.value.text.trim()),
   ]);
+
+  void _addRule() {
+    final editor = _RuleEditor(
+      const ProxyRule(type: ProxyRuleType.domainSuffix, value: ''),
+    );
+    setState(() {
+      if (_ruleSearch.text.isNotEmpty) _ruleSearch.clear();
+      _rules.add(editor);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_rulesScroll.hasClients) {
+        _rulesScroll.jumpTo(_rulesScroll.position.maxScrollExtent);
+      }
+      editor.focusNode.requestFocus();
+    });
+  }
+
+  Future<void> _showBatchEditor() async {
+    final updated = await AppNavigation.dialog<List<ProxyRule>>(
+      ProxyRulesBatchDialog(rules: _ruleDraft()),
+    );
+    if (updated == null || !mounted) return;
+    setState(() {
+      _retired.addAll(_rules);
+      _rules = updated.map(_RuleEditor.new).toList();
+      _ruleSearch.clear();
+    });
+    _changed();
+  }
 
   void _showRulePreview() {
     if (!(_form.currentState?.validate() ?? false)) return;
@@ -293,8 +341,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     try {
       final dialog = buildDialog(widget.session.host, _read());
       unawaited(AppNavigation.dialog<void>(dialog));
-    } on StateError catch (e) {
-      setState(() => _error = e.message.toString());
+    } on StateError catch (error) {
+      setState(() => _error = error.message.toString());
     }
   }
 
@@ -329,6 +377,21 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     return 'export ${parts.join(' ')}';
   }
 
+  List<(int, _RuleEditor)> _filteredRules() {
+    final query = _ruleSearch.text.trim().toLowerCase();
+    return [
+      for (var i = 0; i < _rules.length; i++)
+        if (query.isEmpty ||
+            _rules[i].focusNode.hasFocus ||
+            _rules[i].value.text.toLowerCase().contains(query) ||
+            proxyRuleTypeLabel(_rules[i].type).tr
+                .toLowerCase()
+                .contains(query) ||
+            _rules[i].type.name.toLowerCase().contains(query))
+          (i, _rules[i]),
+    ];
+  }
+
   Widget _protocol(
     String name,
     String scheme,
@@ -336,64 +399,79 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     TextEditingController port,
     ValueChanged<bool> onChanged,
     bool editable,
-  ) => shadcn.Card(
-    child: Row(
-      children: [
-        Expanded(
-          child: shadcn.Checkbox(
-            state: selected
-                ? shadcn.CheckboxState.checked
-                : shadcn.CheckboxState.unchecked,
-            onChanged: editable
-                ? (s) {
-                    setState(
-                      () => onChanged(s == shadcn.CheckboxState.checked),
-                    );
-                    _changed();
-                  }
-                : null,
-            trailing: Text(name),
-          ),
-        ),
-        const SizedBox(width: 12),
-        SizedBox(
-          width: 190,
-          child: AppTextFormField(
-            key: ValueKey('proxy-$name-port'),
-            controller: port,
-            enabled: editable && selected,
-            decoration: AppInputDecoration(
-              labelText: '监听端口'.tr,
-              inlineLabel: true,
+  ) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: colors.card,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: shadcn.Checkbox(
+              state: selected
+                  ? shadcn.CheckboxState.checked
+                  : shadcn.CheckboxState.unchecked,
+              onChanged: editable
+                  ? (s) {
+                      setState(
+                        () => onChanged(s == shadcn.CheckboxState.checked),
+                      );
+                      _changed();
+                    }
+                  : null,
+              trailing: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
             ),
-            validator: (s) {
-              if (!selected) return null;
-              final n = int.tryParse(s?.trim() ?? '');
-              return n == null || n < 1 || n > 65535 ? '1-65535' : null;
+          ),
+          const SizedBox(width: 6),
+          SizedBox(
+            width: 72,
+            child: AppTextFormField(
+              key: ValueKey('proxy-$name-port'),
+              controller: port,
+              enabled: editable && selected,
+              compact: true,
+              decoration: AppInputDecoration(hintText: '端口'.tr),
+              validator: (s) {
+                if (!selected) return null;
+                final n = int.tryParse(s?.trim() ?? '');
+                return n == null || n < 1 || n > 65535 ? '1-65535' : null;
+              },
+            ),
+          ),
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: port,
+            builder: (context, value, _) {
+              final n = int.tryParse(value.text.trim());
+              if (!selected || n == null || n < 1 || n > 65535) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(left: 2),
+                child: AppCopyButton(
+                  key: ValueKey('proxy-copy-$scheme'),
+                  text: '$scheme://127.0.0.1:$n',
+                  size: 13,
+                  semanticLabel: '复制代理地址'.tr,
+                ),
+              );
             },
           ),
-        ),
-        ValueListenableBuilder<TextEditingValue>(
-          valueListenable: port,
-          builder: (context, value, _) {
-            final n = int.tryParse(value.text.trim());
-            if (!selected || n == null || n < 1 || n > 65535) {
-              return const SizedBox.shrink();
-            }
-            return Padding(
-              padding: const EdgeInsets.only(left: 4),
-              child: AppCopyButton(
-                key: ValueKey('proxy-copy-$scheme'),
-                text: '$scheme://127.0.0.1:$n',
-                size: 14,
-                semanticLabel: '复制代理地址'.tr,
-              ),
-            );
-          },
-        ),
-      ],
-    ),
-  );
+        ],
+      ),
+    );
+  }
 
   Widget _protocols(bool editable) => LayoutBuilder(
     builder: (context, constraints) {
@@ -413,16 +491,16 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         (selected) => _socksEnabled = selected,
         editable,
       );
-      if (constraints.maxWidth < 800) {
+      if (constraints.maxWidth < 460) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [http, const SizedBox(height: 8), socks],
+          children: [http, const SizedBox(height: 6), socks],
         );
       }
       return Row(
         children: [
           Expanded(child: http),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
           Expanded(child: socks),
         ],
       );
@@ -443,16 +521,23 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         key: ValueKey('proxy-mode-${mode.name}'),
         value: mode,
         enabled: editable,
-        theme: const shadcn.RadioCardTheme(padding: EdgeInsets.all(12)),
+        theme: const shadcn.RadioCardTheme(
+          padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(label.tr, style: const TextStyle(fontWeight: FontWeight.w600)),
-            const SizedBox(height: 6),
+            Text(
+              label.tr,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 2),
             Text(
               description.tr,
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
             ),
           ],
         ),
@@ -473,119 +558,431 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       builder: (context, constraints) {
         final rule = _modeCard(ProxyMode.rule, editable);
         final global = _modeCard(ProxyMode.global, editable);
-        const cardWidth = AppTheme.proxyModeCardWidth;
-        final Widget cards;
-        if (constraints.maxWidth < cardWidth * 2 + 12) {
-          cards = SizedBox(
-            width: cardWidth,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [rule, const SizedBox(height: 12), global],
-            ),
-          );
-        } else {
-          cards = SizedBox(
-            width: cardWidth * 2 + 12,
-            child: IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(child: rule),
-                  const SizedBox(width: 12),
-                  Expanded(child: global),
-                ],
-              ),
-            ),
+        if (constraints.maxWidth < 340) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [rule, const SizedBox(height: 6), global],
           );
         }
-        return Align(alignment: Alignment.centerLeft, child: cards);
+        return IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: rule),
+              const SizedBox(width: 8),
+              Expanded(child: global),
+            ],
+          ),
+        );
       },
     ),
   );
 
-  Widget _rule(_RuleEditor row, bool editable) => Padding(
-    key: row.key,
-    padding: const EdgeInsets.only(bottom: 12),
-    child: shadcn.Card(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final type = AppSelectField<ProxyRuleType>(
-            initialValue: row.type,
-            label: '匹配方式'.tr,
-            inlineLabel: true,
-            items: [
-              for (final t in ProxyRuleType.values)
-                AppSelectOption(
-                  value: t,
-                  child: Text(proxyRuleTypeLabel(t).tr),
+  Widget _configSection({
+    required bool routingEditable,
+    required bool listenerEditable,
+  }) => LayoutBuilder(
+    builder: (context, constraints) {
+      final modeGroup = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '代理模式'.tr,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 6),
+          _modes(routingEditable),
+        ],
+      );
+      final protocolGroup = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '协议端口'.tr,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 6),
+          _protocols(listenerEditable),
+        ],
+      );
+      if (constraints.maxWidth >= 960) {
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(flex: 10, child: modeGroup),
+            const SizedBox(width: 10),
+            Expanded(flex: 11, child: protocolGroup),
+          ],
+        );
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [modeGroup, const SizedBox(height: 10), protocolGroup],
+      );
+    },
+  );
+
+  Widget _ruleRow(
+    int index,
+    _RuleEditor row, {
+    required bool editable,
+    required bool isLast,
+    required double selectWidth,
+  }) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final type = AppSelectField<ProxyRuleType>(
+      initialValue: row.type,
+      label: '匹配方式'.tr,
+      showLabel: false,
+      compact: true,
+      items: [
+        for (final t in ProxyRuleType.values)
+          AppSelectOption(value: t, child: Text(proxyRuleTypeLabel(t).tr)),
+      ],
+      onChanged: editable
+          ? (t) {
+              if (t == null) return;
+              setState(() => row.type = t);
+              if (row.value.text.trim().isNotEmpty) _changed();
+            }
+          : null,
+    );
+    final value = AppTextFormField(
+      key: const ValueKey('proxy-rule-value'),
+      controller: row.value,
+      focusNode: row.focusNode,
+      enabled: editable,
+      compact: true,
+      decoration: AppInputDecoration(
+        hintText: row.type == ProxyRuleType.ip
+            ? '10.0.0.0/16 / 2001:db8::/32'
+            : 'example.com',
+      ),
+      onFieldSubmitted: editable && isLast
+          ? (_) {
+              if (row.value.text.trim().isNotEmpty) _addRule();
+            }
+          : null,
+      validator: (value) {
+        if (value == null || value.trim().isEmpty) return null;
+        try {
+          ProxyRule(type: row.type, value: value).validate();
+        } on StateError catch (e) {
+          return e.message.toString().tr;
+        }
+        return null;
+      },
+    );
+    return Padding(
+      key: row.key,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 26,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '${index + 1}',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: colors.mutedForeground,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
-            ],
-            onChanged: editable
-                ? (t) {
-                    if (t == null) return;
-                    setState(() => row.type = t);
-                    if (row.value.text.trim().isNotEmpty) _changed();
-                  }
-                : null,
-          );
-          final value = AppTextFormField(
-            key: const ValueKey('proxy-rule-value'),
-            controller: row.value,
-            enabled: editable,
-            decoration: AppInputDecoration(
-              labelText: '匹配内容'.tr,
-              inlineLabel: true,
-              hintText: row.type == ProxyRuleType.ip
-                  ? '10.0.0.0/16 / 2001:db8::/32'
-                  : 'example.com',
+              ),
             ),
-            validator: (value) {
-              if (value == null || value.trim().isEmpty) return null;
-              try {
-                ProxyRule(type: row.type, value: value).validate();
-              } on StateError catch (e) {
-                return e.message.toString().tr;
-              }
-              return null;
-            },
-          );
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: constraints.maxWidth < 600
-                    ? Column(
-                        children: [type, const SizedBox(height: 12), value],
-                      )
-                    : Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          SizedBox(width: 300, child: type),
-                          const SizedBox(width: 12),
-                          Expanded(child: value),
-                        ],
+          ),
+          const SizedBox(width: 6),
+          SizedBox(width: selectWidth, child: type),
+          const SizedBox(width: 8),
+          Expanded(child: value),
+          const SizedBox(width: 4),
+          SizedBox(
+            width: 28,
+            height: 28,
+            child: AppIconButton(
+              semanticLabel: '移除规则'.tr,
+              tooltip: '移除规则'.tr,
+              icon: const AppIcon(AppIcons.trash2, size: 14),
+              onPressed: editable
+                  ? () {
+                      setState(() {
+                        _rules.remove(row);
+                        _retired.add(row);
+                      });
+                      _changed();
+                    }
+                  : null,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _rulesToolbar({
+    required bool editable,
+    required List<(int, _RuleEditor)> visible,
+  }) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final hasQuery = _ruleSearch.text.trim().isNotEmpty;
+    final countText = hasQuery
+        ? '${visible.length}/${_rules.length}'
+        : '${_rules.length}';
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '代理规则'.tr,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(width: 6),
+            Container(
+              key: const ValueKey('proxy-rule-count'),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+              decoration: BoxDecoration(
+                color: AppTheme.surface(context),
+                border: Border.all(color: colors.border),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                countText,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: colors.mutedForeground,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_rules.isNotEmpty)
+          SizedBox(
+            width: 136,
+            height: AppTheme.inputCompactMinHeight,
+            child: shadcn.TextField(
+              key: const ValueKey('proxy-rule-search'),
+              controller: _ruleSearch,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              placeholder: Text(
+                '筛选规则'.tr,
+                style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
+              ),
+              style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
+              features: [
+                shadcn.InputFeature.leading(
+                  AppIcon(
+                    AppIcons.search,
+                    size: 13,
+                    color: colors.mutedForeground,
+                  ),
+                ),
+                if (_ruleSearch.text.isNotEmpty)
+                  shadcn.InputFeature.trailing(
+                    shadcn.WidgetStatesProvider.boundary(
+                      child: AppIconButton(
+                        key: const ValueKey('proxy-rule-search-clear'),
+                        semanticLabel: '清除筛选'.tr,
+                        icon: const AppIcon(AppIcons.x, size: 12),
+                        onPressed: _ruleSearch.clear,
                       ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        shadcn.OutlineButton(
+          onPressed: editable ? _addRule : null,
+          size: shadcn.ButtonSize.small,
+          leading: const AppIcon(AppIcons.plus, size: 14),
+          child: Text('添加规则'.tr),
+        ),
+        shadcn.OutlineButton(
+          key: const ValueKey('proxy-batch-rules'),
+          onPressed: editable ? () => unawaited(_showBatchEditor()) : null,
+          size: shadcn.ButtonSize.small,
+          leading: const AppIcon(AppIcons.squarePen, size: 13),
+          child: Text('批量编辑'.tr),
+        ),
+        shadcn.OutlineButton(
+          key: const ValueKey('proxy-test-rules'),
+          onPressed: _showRulePreview,
+          size: shadcn.ButtonSize.small,
+          child: Text('测试代理规则'.tr),
+        ),
+      ],
+    );
+  }
+
+  Widget _rulesTable({
+    required bool editable,
+    required List<(int, _RuleEditor)> visible,
+    required bool scrollInternally,
+  }) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final allBlank =
+        _rules.isEmpty || _rules.every((row) => row.value.text.trim().isEmpty);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final selectWidth = constraints.maxWidth < 480 ? 116.0 : 128.0;
+        final headerRow = Container(
+          color: AppTheme.surface(context),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 26,
+                child: Text(
+                  '#',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: colors.mutedForeground,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: selectWidth,
+                child: Text(
+                  '匹配方式'.tr,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: colors.mutedForeground,
+                  ),
+                ),
               ),
               const SizedBox(width: 8),
-              AppIconButton(
-                semanticLabel: '移除规则'.tr,
-                icon: const AppIcon(AppIcons.trash2, size: 16),
-                onPressed: editable
-                    ? () {
-                        setState(() {
-                          _rules.remove(row);
-                          _retired.add(row);
-                        });
-                        _changed();
-                      }
-                    : null,
+              Expanded(
+                child: Text(
+                  '匹配内容'.tr,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: colors.mutedForeground,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 32),
+            ],
+          ),
+        );
+
+        Widget buildRows() => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (allBlank && _rules.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: colors.border)),
+                ),
+                child: Text(
+                  '当前无匹配规则，所有流量将直连'.tr,
+                  key: const ValueKey('proxy-empty-rules-hint'),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: colors.mutedForeground,
+                  ),
+                ),
+              ),
+            for (var i = 0; i < visible.length; i++) ...[
+              if (i > 0) Container(height: 1, color: colors.border),
+              _ruleRow(
+                visible[i].$1,
+                visible[i].$2,
+                editable: editable,
+                isLast: i == visible.length - 1,
+                selectWidth: selectWidth,
               ),
             ],
+          ],
+        );
+
+        Widget body;
+        if (_rules.isEmpty) {
+          body = Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
+            child: Center(
+              child: Text(
+                '当前无匹配规则，所有流量将直连'.tr,
+                key: const ValueKey('proxy-empty-rules-hint'),
+                style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+              ),
+            ),
           );
-        },
-      ),
-    ),
-  );
+        } else if (visible.isEmpty) {
+          body = Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
+            child: Center(
+              child: Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '没有匹配的规则'.tr,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                  shadcn.OutlineButton(
+                    key: const ValueKey('proxy-rule-search-reset'),
+                    size: shadcn.ButtonSize.small,
+                    onPressed: _ruleSearch.clear,
+                    child: Text('清除筛选'.tr),
+                  ),
+                ],
+              ),
+            ),
+          );
+        } else {
+          final rows = buildRows();
+          body = scrollInternally
+              ? SingleChildScrollView(controller: _rulesScroll, child: rows)
+              : rows;
+        }
+
+        return Container(
+          decoration: BoxDecoration(
+            color: colors.card,
+            border: Border.all(color: colors.border),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: scrollInternally
+                ? MainAxisSize.max
+                : MainAxisSize.min,
+            children: [
+              if (_rules.isNotEmpty) ...[
+                headerRow,
+                Container(height: 1, color: colors.border),
+              ],
+              if (scrollInternally) Expanded(child: body) else body,
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -609,21 +1006,28 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
             ),
             _ => ('正在连接', StatusColors.connecting),
           };
+    final showHostKey =
+        session.phase == SessionPhase.hostKeyPending &&
+        session.hostKeyReview != null;
+    final visibleRules = _mode == ProxyMode.rule
+        ? _filteredRules()
+        : const <(int, _RuleEditor)>[];
+
     return Padding(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Wrap(
-            spacing: 12,
-            runSpacing: 8,
+            spacing: 8,
+            runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const AppIcon(AppIcons.proxy, size: 22),
+              const AppIcon(AppIcons.proxy, size: 18),
               Text(
                 '动态代理'.tr,
                 style: const TextStyle(
-                  fontSize: 22,
+                  fontSize: 16,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -645,161 +1049,192 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                   ],
                 ),
               ),
+              Obx(() {
+                final host =
+                    _gateways.hosts.firstWhereOrNull(
+                      (h) => h.id == session.host.id,
+                    ) ??
+                    session.host;
+                return Text(
+                  '关联网关：@name'.trParams({'name': host.name}),
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+                );
+              }),
             ],
           ),
-          const SizedBox(height: 12),
-          Obx(() {
-            final host =
-                _gateways.hosts.firstWhereOrNull(
-                  (h) => h.id == session.host.id,
-                ) ??
-                session.host;
-            return Text(
-              '关联网关：@name'.trParams({'name': host.name}),
-              overflow: TextOverflow.ellipsis,
-            );
-          }),
-          const SizedBox(height: 8),
+          const SizedBox(height: 4),
           Text(
             '监听地址：127.0.0.1；支持手动配置或自动设置系统网络代理'.tr,
-            style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+            style: TextStyle(fontSize: 11.5, color: colors.mutedForeground),
           ),
-          if (session.phase == SessionPhase.ready) ...[
-            const SizedBox(height: 4),
-            Text(
-              (canHotReload
-                      ? '运行中协议端口与系统代理已锁定，代理模式与规则支持热更新'
-                      : '运行中配置已锁定，停止代理后可修改')
-                  .tr,
-              key: const ValueKey('proxy-locked-hint'),
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-            ),
-            if (session.proxySession
-                case final DynamicProxyTrafficSource source)
-              ProxyTrafficStatus(
-                key: ObjectKey(source),
-                source: source,
-                active: widget.active,
+          if (session.phase == SessionPhase.ready)
+            Container(
+              margin: const EdgeInsets.only(top: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppTheme.surface(context),
+                border: Border.all(color: colors.border),
+                borderRadius: BorderRadius.circular(6),
               ),
-          ],
-          const SizedBox(height: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 3,
+                children: [
+                  if (session.proxySession
+                      case final DynamicProxyTrafficSource source)
+                    ProxyTrafficStatus(
+                      key: ObjectKey(source),
+                      source: source,
+                      active: widget.active,
+                      compact: true,
+                    ),
+                  if (session.chainedUpstream case final upstream?
+                      when upstream.hasEndpoint)
+                    Text(
+                      '未命中规则转发至原系统代理：@target（停止后自动恢复）'.trParams({
+                        'target': upstream.displaySummary,
+                      }),
+                      key: const ValueKey('proxy-chained-upstream-hint'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
+                  Text(
+                    (canHotReload
+                            ? '运行中协议端口与系统代理已锁定，代理模式与规则支持热更新'
+                            : '运行中配置已锁定，停止代理后可修改')
+                        .tr,
+                    key: const ValueKey('proxy-locked-hint'),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 10),
           Expanded(
-            child: SingleChildScrollView(
-              child: Form(
-                key: _form,
-                onChanged: _changed,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (session.phase == SessionPhase.hostKeyPending &&
-                        session.hostKeyReview != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        child: HostKeyConfirmation(
-                          review: session.hostKeyReview!,
-                          onDecision: (trust) => controller.confirmHostKey(
-                            session.id,
-                            trust: trust,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final pinRulesLayout =
+                    _mode == ProxyMode.rule &&
+                    !showHostKey &&
+                    constraints.maxHeight >= 280;
+                final configSection = _configSection(
+                  routingEditable: routingEditable,
+                  listenerEditable: listenerEditable,
+                );
+                if (pinRulesLayout) {
+                  return Form(
+                    key: _form,
+                    onChanged: _changed,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        configSection,
+                        const SizedBox(height: 10),
+                        _rulesToolbar(
+                          editable: routingEditable,
+                          visible: visibleRules,
+                        ),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: _rulesTable(
+                            editable: routingEditable,
+                            visible: visibleRules,
+                            scrollInternally: true,
                           ),
                         ),
-                      ),
-                    Text(
-                      '代理模式'.tr,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    _modes(routingEditable),
-                    const SizedBox(height: 16),
-                    Text(
-                      '协议端口'.tr,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    _protocols(listenerEditable),
-                    if (_mode == ProxyMode.rule) ...[
-                      const SizedBox(height: 24),
-                      Wrap(
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 12,
-                        children: [
-                          Text(
-                            '代理规则'.tr,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          shadcn.OutlineButton(
-                            key: const ValueKey('proxy-test-rules'),
-                            onPressed: _showRulePreview,
-                            size: shadcn.ButtonSize.small,
-                            child: Text('测试代理规则'.tr),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      if (_rules.isEmpty ||
-                          _rules.every((row) => row.value.text.trim().isEmpty))
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: Text(
-                            '当前无匹配规则，所有流量将直连'.tr,
-                            key: const ValueKey('proxy-empty-rules-hint'),
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: colors.mutedForeground,
+                  );
+                }
+                return SingleChildScrollView(
+                  child: Form(
+                    key: _form,
+                    onChanged: _changed,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (showHostKey)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: HostKeyConfirmation(
+                              review: session.hostKeyReview!,
+                              onDecision: (trust) => controller.confirmHostKey(
+                                session.id,
+                                trust: trust,
+                              ),
                             ),
                           ),
-                        ),
-                      for (final row in _rules) _rule(row, routingEditable),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: shadcn.OutlineButton(
-                          onPressed: routingEditable
-                              ? () {
-                                  setState(
-                                    () => _rules.add(
-                                      _RuleEditor(
-                                        const ProxyRule(
-                                          type: ProxyRuleType.domainSuffix,
-                                          value: '',
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                }
-                              : null,
-                          leading: const AppIcon(AppIcons.plus, size: 16),
-                          child: Text('添加规则'.tr),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
+                        configSection,
+                        if (_mode == ProxyMode.rule) ...[
+                          const SizedBox(height: 12),
+                          _rulesToolbar(
+                            editable: routingEditable,
+                            visible: visibleRules,
+                          ),
+                          const SizedBox(height: 8),
+                          _rulesTable(
+                            editable: routingEditable,
+                            visible: visibleRules,
+                            scrollInternally: false,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Container(height: 1, color: colors.border),
+          const SizedBox(height: 8),
           Builder(
             builder: (context) {
-              final autoSystemProxy = shadcn.Checkbox(
-                key: const ValueKey('proxy-auto-system'),
-                state: _autoSystemProxy
-                    ? shadcn.CheckboxState.checked
-                    : shadcn.CheckboxState.unchecked,
-                onChanged: listenerEditable
-                    ? (state) {
-                        setState(
-                          () => _autoSystemProxy =
-                              state == shadcn.CheckboxState.checked,
-                        );
-                        _changed();
-                      }
-                    : null,
-                trailing: Text('自动设置系统网络代理'.tr),
+              final autoSystemProxy = Wrap(
+                spacing: 16,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  shadcn.Checkbox(
+                    key: const ValueKey('proxy-auto-system'),
+                    state: _autoSystemProxy
+                        ? shadcn.CheckboxState.checked
+                        : shadcn.CheckboxState.unchecked,
+                    onChanged: listenerEditable
+                        ? (state) {
+                            setState(
+                              () => _autoSystemProxy =
+                                  state == shadcn.CheckboxState.checked,
+                            );
+                            _changed();
+                          }
+                        : null,
+                    trailing: Text('系统代理'.tr),
+                  ),
+                  if (_autoSystemProxy)
+                    shadcn.Checkbox(
+                      key: const ValueKey('proxy-chain-system'),
+                      state: _chainSystemProxy
+                          ? shadcn.CheckboxState.checked
+                          : shadcn.CheckboxState.unchecked,
+                      onChanged: listenerEditable
+                          ? (state) {
+                              setState(
+                                () => _chainSystemProxy =
+                                    state == shadcn.CheckboxState.checked,
+                              );
+                              _changed();
+                            }
+                          : null,
+                      trailing: Text('串联已有系统代理'.tr),
+                    ),
+                ],
               );
               final platform = shadcn.Theme.of(context).platform;
               final envCommand = _terminalProxyCommand(platform);
@@ -858,7 +1293,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                       leading: const AppIcon(AppIcons.terminal, size: 16),
                       child: Text('复制终端代理命令'.tr),
                     ),
-                  if (!_autoSystemProxy)
+                  if (!_autoSystemProxy) ...[
                     shadcn.OutlineButton(
                       key: const ValueKey('proxy-clash-script'),
                       onPressed: () => _showProxyExport(
@@ -869,7 +1304,6 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                       leading: const AppIcon(AppIcons.code, size: 16),
                       child: Text('Clash 扩展脚本'.tr),
                     ),
-                  if (!_autoSystemProxy)
                     shadcn.OutlineButton(
                       key: const ValueKey('proxy-v2ray-config'),
                       onPressed: () => _showProxyExport(
@@ -878,14 +1312,15 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                         ),
                       ),
                       leading: const AppIcon(AppIcons.code, size: 16),
-                      child: Text('V2Ray 扩展配置'.tr),
+                      child: Text('v2rayN 扩展配置'.tr),
                     ),
+                  ],
                   if (error != null)
                     Text(error, style: TextStyle(color: colors.destructive)),
                 ],
               );
               return Column(
-                spacing: 12,
+                spacing: 10,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [autoSystemProxy, actions],
               );

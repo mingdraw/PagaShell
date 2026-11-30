@@ -1,6 +1,8 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../theme/app_theme.dart';
+
 class AppSelectOption<T> {
   const AppSelectOption({required this.value, required this.child});
   final T value;
@@ -15,6 +17,8 @@ class AppSelectField<T> extends FormField<T> {
     required List<AppSelectOption<T>> items,
     required ValueChanged<T?>? onChanged,
     bool inlineLabel = false,
+    bool showLabel = true,
+    bool compact = false,
     bool canUnselect = false,
     WidgetBuilder? popupBuilder,
     super.initialValue,
@@ -24,68 +28,84 @@ class AppSelectField<T> extends FormField<T> {
          enabled: onChanged != null,
          builder: (state) {
            final colors = shadcn.Theme.of(state.context).colorScheme;
+           final fontSize = compact
+               ? AppTheme.inputCompactFontSize
+               : AppTheme.inputFontSize;
            final labelText = Text(
              label,
              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
            );
+           final select = shadcn.OverlayAnchor(
+             anchor: state,
+             child: ConstrainedBox(
+               constraints: BoxConstraints(
+                 minHeight: compact
+                     ? AppTheme.inputCompactMinHeight
+                     : AppTheme.inputMinHeight,
+               ),
+               child: shadcn.Select<T>(
+                 theme: shadcn.SelectTheme(
+                   adaptiveOverlay: false,
+                   padding: compact ? AppTheme.inputCompactPadding : null,
+                   overlayConfiguration: shadcn.PopoverConfiguration(
+                     anchor: shadcn.LinkedAnchor(state),
+                     alignment: Alignment.topCenter,
+                     offset: const Offset(0, 4),
+                     widthConstraint: shadcn.PopoverConstraint.anchorFixedSize,
+                   ),
+                 ),
+                 value: state.value,
+                 // 此版本 Select 的默认值会覆盖 SelectTheme.canUnselect。
+                 // ignore: deprecated_member_use
+                 canUnselect: canUnselect,
+                 enabled: onChanged != null,
+                 placeholder: Text(label, style: TextStyle(fontSize: fontSize)),
+                 itemBuilder: (_, value) => DefaultTextStyle.merge(
+                   maxLines: 1,
+                   overflow: TextOverflow.ellipsis,
+                   style: compact ? TextStyle(fontSize: fontSize) : null,
+                   child: items
+                       .firstWhere(
+                         (item) => item.value == value,
+                         orElse: () => AppSelectOption(
+                           value: value,
+                           child: Text('$value'),
+                         ),
+                       )
+                       .child,
+                 ),
+                 popup:
+                     popupBuilder ??
+                     shadcn.SelectPopup<T>(
+                       items: shadcn.SelectItemList(
+                         children: [
+                           for (final item in items)
+                             shadcn.SelectItemButton<T>(
+                               value: item.value,
+                               child: DefaultTextStyle.merge(
+                                 maxLines: 2,
+                                 overflow: TextOverflow.ellipsis,
+                                 style: compact
+                                     ? TextStyle(fontSize: fontSize)
+                                     : null,
+                                 child: item.child,
+                               ),
+                             ),
+                         ],
+                       ),
+                     ).call,
+                 onChanged: (value) {
+                   onChanged?.call(value);
+                   if (state.mounted) state.didChange(state.value);
+                 },
+               ),
+             ),
+           );
            final input = Column(
              crossAxisAlignment: CrossAxisAlignment.stretch,
+             mainAxisSize: MainAxisSize.min,
              children: [
-               shadcn.OverlayAnchor(
-                 anchor: state,
-                 child: shadcn.Select<T>(
-                   theme: shadcn.SelectTheme(
-                     adaptiveOverlay: false,
-                     overlayConfiguration: shadcn.PopoverConfiguration(
-                       anchor: shadcn.LinkedAnchor(state),
-                       alignment: Alignment.topCenter,
-                       offset: const Offset(0, 4),
-                       widthConstraint:
-                           shadcn.PopoverConstraint.anchorFixedSize,
-                     ),
-                   ),
-                   value: state.value,
-                   // 此版本 Select 的默认值会覆盖 SelectTheme.canUnselect。
-                   // ignore: deprecated_member_use
-                   canUnselect: canUnselect,
-                   enabled: onChanged != null,
-                   placeholder: Text(label),
-                   itemBuilder: (_, value) => DefaultTextStyle.merge(
-                     maxLines: 1,
-                     overflow: TextOverflow.ellipsis,
-                     child: items
-                         .firstWhere(
-                           (item) => item.value == value,
-                           orElse: () => AppSelectOption(
-                             value: value,
-                             child: Text('$value'),
-                           ),
-                         )
-                         .child,
-                   ),
-                   popup:
-                       popupBuilder ??
-                       shadcn.SelectPopup<T>(
-                         items: shadcn.SelectItemList(
-                           children: [
-                             for (final item in items)
-                               shadcn.SelectItemButton<T>(
-                                 value: item.value,
-                                 child: DefaultTextStyle.merge(
-                                   maxLines: 2,
-                                   overflow: TextOverflow.ellipsis,
-                                   child: item.child,
-                                 ),
-                               ),
-                           ],
-                         ),
-                       ).call,
-                   onChanged: (value) {
-                     onChanged?.call(value);
-                     if (state.mounted) state.didChange(state.value);
-                   },
-                 ),
-               ),
+               showLabel ? select : Semantics(label: label, child: select),
                if (state.hasError) ...[
                  const SizedBox(height: 6),
                  Text(
@@ -95,6 +115,7 @@ class AppSelectField<T> extends FormField<T> {
                ],
              ],
            );
+           if (!showLabel) return input;
            if (inlineLabel) {
              return Row(
                crossAxisAlignment: CrossAxisAlignment.start,

@@ -760,7 +760,10 @@ class SessionController extends GetxController {
     }
     final handle = _runtimes[id]?.proxyHandle ?? session.proxySession;
     if (handle case final DynamicProxyHotReload reloader) {
-      await reloader.updateRouting(config);
+      await reloader.updateRouting(
+        config,
+        upstream: _runtimes[id]?.chainedUpstream,
+      );
       return;
     }
     throw StateError('请先停止动态代理再编辑配置');
@@ -796,9 +799,25 @@ class SessionController extends GetxController {
       if (engine is! DynamicProxyEngine) {
         throw const SshEngineException('当前引擎不支持动态代理');
       }
+      UpstreamProxyConfig? previewUpstream;
+      if (host.proxyConfig.autoSystemProxy) {
+        final systemProxy = _systemProxy;
+        if (systemProxy == null) {
+          throw const SystemProxyException('当前系统不支持自动设置网络代理，请手动设置');
+        }
+        // 启动网关与本地监听前先检查系统代理占用并探测可串联的上游代理。
+        previewUpstream = await systemProxy.inspectUpstream(host.proxyConfig);
+        if (cancellation.isCompleted ||
+            _disposed ||
+            _find(id) == null ||
+            _find(id)?.phase == SessionPhase.stopping) {
+          return;
+        }
+      }
       final proxy = await (engine as DynamicProxyEngine).startProxy(
         host.proxyConfig,
         gateway: gateway,
+        upstream: previewUpstream,
         verifyHostKey: (key) => _verifyHostKey(id, key),
         cancelled: cancellation.future,
       );
@@ -818,14 +837,22 @@ class SessionController extends GetxController {
               ended(error is SshEngineException ? error.message : '动态代理监听已断开'),
         ),
       );
+      UpstreamProxyConfig? chainedUpstream;
       if (!cancellation.isCompleted && host.proxyConfig.autoSystemProxy) {
-        final systemProxy = _systemProxy;
-        if (systemProxy == null) {
-          throw const SystemProxyException('当前系统不支持自动设置网络代理，请手动设置');
-        }
+        final systemProxy = _systemProxy!;
         final lease = systemProxy.createLease(host.proxyConfig);
         _runtimes[id]?.systemProxyLease = lease;
         await lease.enable();
+        chainedUpstream = lease.chainedUpstream;
+        if (chainedUpstream != previewUpstream) {
+          if (proxy case final DynamicProxyHotReload reloader) {
+            await reloader.updateRouting(
+              host.proxyConfig,
+              upstream: chainedUpstream,
+            );
+          }
+        }
+        _runtimes[id]?.chainedUpstream = chainedUpstream;
       }
       if (cancellation.isCompleted ||
           _disposed ||
@@ -836,7 +863,11 @@ class SessionController extends GetxController {
       }
       _update(
         id,
-        (s) => s.copyWith(phase: SessionPhase.ready, proxySession: proxy),
+        (s) => s.copyWith(
+          phase: SessionPhase.ready,
+          proxySession: proxy,
+          chainedUpstream: chainedUpstream,
+        ),
       );
     } on Object catch (e) {
       Object failure = e;
@@ -2224,17 +2255,17 @@ class SessionController extends GetxController {
       await lease.restore();
     }
     _runtimes[id]?.systemProxyLease = null;
+    _runtimes[id]?.chainedUpstream = null;
     _runtimes[id]?.proxyRestoreFailed = false;
     _markCloseStep(id, SessionCloseStep.dynamicProxy);
     final proxy = _runtimes[id]?.proxyHandle;
     if (proxy != null) {
+      // 先解除句柄绑定再关闭监听，避免 proxy.close() 内部提前触发 proxy.done 时被误判为意外断开并覆盖真实错误。
+      _runtimes[id]?.proxyHandle = null;
       try {
         await proxy.close();
       } on Object {
         // An unexpectedly terminated listener can already be closed.
-      }
-      if (identical(_runtimes[id]?.proxyHandle, proxy)) {
-        _runtimes[id]?.proxyHandle = null;
       }
     }
   }
