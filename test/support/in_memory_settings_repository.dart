@@ -11,6 +11,9 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.automaticUpdates = true,
     this.closeTerminalOnDisconnect = false,
     this.minimizeToTrayOnClose = false,
+    this.rdpPerformanceMode,
+    this.rdpGpuAcceleration,
+    this.rdpH264HardwareDecoding,
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
     SidebarState? sidebarState,
@@ -22,6 +25,8 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
   bool? rdpPerformanceMode;
+  bool? rdpGpuAcceleration;
+  bool? rdpH264HardwareDecoding;
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
 
@@ -73,6 +78,20 @@ class InMemorySettingsRepository implements SettingsRepository {
   @override
   Future<void> saveRdpPerformanceMode(bool enabled) async =>
       rdpPerformanceMode = enabled;
+
+  @override
+  Future<bool?> readRdpGpuAcceleration() async => rdpGpuAcceleration;
+
+  @override
+  Future<void> saveRdpGpuAcceleration(bool enabled) async =>
+      rdpGpuAcceleration = enabled;
+
+  @override
+  Future<bool?> readRdpH264HardwareDecoding() async => rdpH264HardwareDecoding;
+
+  @override
+  Future<void> saveRdpH264HardwareDecoding(bool enabled) async =>
+      rdpH264HardwareDecoding = enabled;
 
   @override
   Future<AppProxySettings> readProxySettings() async => proxySettings;

@@ -1942,9 +1942,16 @@ class AppTranslations extends Translations {
     '键盘输入模式': 'Keyboard input mode',
     '远端键盘': 'Remote keyboard',
     '本机输入法': 'Local input method',
+    '设置将在下次连接 RDP 时生效。':
+        'These settings apply the next time you connect via RDP.',
     'RDP 性能模式': 'RDP performance mode',
-    '重新连接后请求远端关闭壁纸、主题特效和光标阴影。': 'Reconnect to request that the server disable wallpaper, themes, and cursor shadows.',
-    'RDP 性能模式保存失败，请重试': 'Could not save RDP performance mode. Try again.',
+    '请求远端关闭壁纸、主题特效和光标阴影。':
+        'Ask the server to disable wallpaper, themes, and cursor shadows.',
+    'GPU 加速': 'GPU acceleration',
+    '尝试使用本机 GPU 合成或显示远程桌面。不可用时沿用常规渲染。': 'Use the local GPU to compose or display the remote desktop when available.',
+    'H.264 硬件解码': 'H.264 hardware decoding',
+    '远端使用 H.264 时尝试硬件解码。不可用时切回软件解码。': 'Use hardware to decode H.264 when available. Otherwise use software decoding.',
+    'RDP 设置保存失败，请重试': 'Could not save RDP settings. Try again.',
     '防火墙': 'Firewall',
     '展开防火墙': 'Expand firewall',
     '折叠防火墙': 'Collapse firewall',

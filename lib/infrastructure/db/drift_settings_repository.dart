@@ -21,6 +21,8 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
+  static const _rdpGpuAccelerationKey = 'rdp_gpu_acceleration';
+  static const _rdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
   static const _automaticUpdatesKey = 'automatic_updates';
   static const _proxySettingsKey = 'proxy_settings';
   static const _customQuickCommandsKey = 'custom_quick_commands';
@@ -71,21 +73,40 @@ class DriftSettingsRepository implements SettingsRepository {
   }
 
   @override
-  Future<bool?> readRdpPerformanceMode() async {
+  Future<bool?> readRdpPerformanceMode() =>
+      _readRdpFlag(_rdpPerformanceModeKey);
+
+  @override
+  Future<void> saveRdpPerformanceMode(bool enabled) =>
+      _saveRdpFlag(_rdpPerformanceModeKey, enabled);
+
+  @override
+  Future<bool?> readRdpGpuAcceleration() =>
+      _readRdpFlag(_rdpGpuAccelerationKey);
+
+  @override
+  Future<void> saveRdpGpuAcceleration(bool enabled) =>
+      _saveRdpFlag(_rdpGpuAccelerationKey, enabled);
+
+  @override
+  Future<bool?> readRdpH264HardwareDecoding() =>
+      _readRdpFlag(_rdpH264HardwareDecodingKey);
+
+  @override
+  Future<void> saveRdpH264HardwareDecoding(bool enabled) =>
+      _saveRdpFlag(_rdpH264HardwareDecodingKey, enabled);
+
+  Future<bool?> _readRdpFlag(String key) async {
     final row = await (_db.select(
       _db.appSettings,
-    )..where((s) => s.key.equals(_rdpPerformanceModeKey))).getSingleOrNull();
+    )..where((s) => s.key.equals(key))).getSingleOrNull();
     return row == null ? null : row.value == 'true';
   }
 
-  @override
-  Future<void> saveRdpPerformanceMode(bool enabled) => _db
+  Future<void> _saveRdpFlag(String key, bool enabled) => _db
       .into(_db.appSettings)
       .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _rdpPerformanceModeKey,
-          value: enabled.toString(),
-        ),
+        AppSettingsCompanion.insert(key: key, value: enabled.toString()),
       );
 
   @override

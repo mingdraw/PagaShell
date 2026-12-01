@@ -96,6 +96,7 @@ abstract class RustLibApi extends BaseApi {
     required String domain,
     int? keyboardLayout,
     required bool performanceMode,
+    required bool h264HardwareDecoding,
   });
 
   Future<void> crateApiDesktopDesktopClipboardActive({
@@ -569,6 +570,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String domain,
     int? keyboardLayout,
     required bool performanceMode,
+    required bool h264HardwareDecoding,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -581,6 +583,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(domain, serializer);
           sse_encode_opt_box_autoadd_u_32(keyboardLayout, serializer);
           sse_encode_bool(performanceMode, serializer);
+          sse_encode_bool(h264HardwareDecoding, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -601,6 +604,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           domain,
           keyboardLayout,
           performanceMode,
+          h264HardwareDecoding,
         ],
         apiImpl: this,
       ),
@@ -618,6 +622,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           "domain",
           "keyboardLayout",
           "performanceMode",
+          "h264HardwareDecoding",
         ],
       );
 

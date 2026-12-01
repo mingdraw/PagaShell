@@ -19,6 +19,7 @@ import '../../domain/proxy/system_proxy.dart';
 import '../../domain/rdp/rdp_clipboard.dart';
 import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/rdp/rdp_network_stats.dart';
+import '../../domain/rdp/rdp_preferences.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/firewall.dart';
@@ -316,10 +317,23 @@ class RustSshEngine
   }
 }
 
-class RustRdpEngine implements RdpEngine {
-  const RustRdpEngine({this.performanceMode});
+bool get _desktopTextureSupported =>
+    Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
-  final Future<bool> Function()? performanceMode;
+bool get _startupDesktopTextureEnabled =>
+    const bool.fromEnvironment('PAGASHELL_RDP_GPU') ||
+    Platform.environment['PAGASHELL_RDP_GPU'] == '1';
+
+class RustRdpEngine implements RdpEngine {
+  const RustRdpEngine({this.preferences});
+
+  final Future<RdpPreferences> Function()? preferences;
+
+  static RdpPreferences get startupPreferences => RdpPreferences(
+    performanceMode: const bool.fromEnvironment('PAGASHELL_RDP_PERFORMANCE'),
+    gpuAcceleration: _startupDesktopTextureEnabled,
+    h264HardwareDecoding: Platform.environment['PAGASHELL_RDP_HWDEC'] == '1',
+  );
 
   @override
   Future<RdpEngineSession> connectDesktop(
@@ -438,11 +452,10 @@ class RustRdpEngine implements RdpEngine {
       }
       checkCancelled();
       final keyboardState = await _windowsRdpKeyboardState();
-      final faster =
-          await performanceMode?.call() ??
-          const bool.fromEnvironment('PAGASHELL_RDP_PERFORMANCE');
+      final options = await preferences?.call() ?? startupPreferences;
+      final useTexture = options.gpuAcceleration && _desktopTextureSupported;
       checkCancelled();
-      if (_RustDesktopSession.shouldUseTexture) {
+      if (useTexture) {
         textureAttached = await _RustDesktopSession.attachTextureForSession(id);
       }
       checkCancelled();
@@ -453,13 +466,15 @@ class RustRdpEngine implements RdpEngine {
         password: credentials.password!,
         domain: credentials.rdpDomain ?? host.rdpDomain,
         keyboardLayout: keyboardState?['layout'],
-        performanceMode: faster,
+        performanceMode: options.performanceMode,
+        h264HardwareDecoding: options.h264HardwareDecoding,
       );
       checkCancelled();
       success = true;
       return _RustRdpDesktopSession(
         id,
         sshGateway,
+        useTexture: useTexture,
         preAttachedTexture: textureAttached,
       );
     } on AnyhowException catch (e) {
@@ -601,6 +616,7 @@ class _RustRdpDesktopSession extends _RustDesktopSession
   _RustRdpDesktopSession(
     super.id,
     super.gateway, {
+    required super.useTexture,
     super.preAttachedTexture = false,
   });
 
@@ -644,7 +660,11 @@ class _RustRdpDesktopSession extends _RustDesktopSession
 
 class _RustVncDesktopSession extends _RustDesktopSession
     implements VncEngineSession, RdpBatchInputSession {
-  _RustVncDesktopSession(super.id, super.gateway) : super(isVnc: true);
+  _RustVncDesktopSession(super.id, super.gateway)
+    : super(
+        isVnc: true,
+        useTexture: _desktopTextureSupported && _startupDesktopTextureEnabled,
+      );
 
   @override
   Future<void> keySymbol(int keysym, {required bool down}) =>
@@ -687,6 +707,7 @@ class _RustDesktopSession
   _RustDesktopSession(
     this.id,
     this.gateway, {
+    required this.useTexture,
     this.isVnc = false,
     bool preAttachedTexture = false,
   }) {
@@ -694,12 +715,7 @@ class _RustDesktopSession
       _textureRegistration = Future<bool>.value(true);
     }
   }
-  static const _textureEnabled = bool.fromEnvironment('PAGASHELL_RDP_GPU');
   static const _textureChannel = MethodChannel('pagashell/rdpTexture');
-
-  static bool get shouldUseTexture =>
-      (_textureEnabled || Platform.environment['PAGASHELL_RDP_GPU'] == '1') &&
-      (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
 
   static Future<bool> attachTextureForSession(int sessionId) async {
     try {
@@ -724,6 +740,7 @@ class _RustDesktopSession
 
   final int id;
   final _RustEngineSession? gateway;
+  final bool useTexture;
   final bool isVnc;
   bool _closed = false;
   Future<void>? _closing;
@@ -834,7 +851,7 @@ class _RustDesktopSession
       if (pumping || controller.isClosed) return;
       pumping = true;
       try {
-        if (shouldUseTexture && !_closed) {
+        if (useTexture && !_closed) {
           await (_textureRegistration ??= _attachTexture());
         }
         // An async* stream only suspends at yield. When the frame RPC times

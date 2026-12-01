@@ -28,6 +28,14 @@ abstract interface class SettingsRepository {
 
   Future<void> saveRdpPerformanceMode(bool enabled);
 
+  Future<bool?> readRdpGpuAcceleration();
+
+  Future<void> saveRdpGpuAcceleration(bool enabled);
+
+  Future<bool?> readRdpH264HardwareDecoding();
+
+  Future<void> saveRdpH264HardwareDecoding(bool enabled);
+
   Future<bool> readAutomaticUpdates();
 
   Future<void> saveAutomaticUpdates(bool enabled);

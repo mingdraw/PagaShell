@@ -76,6 +76,7 @@ fn wire__crate__api__desktop__desktop_authenticate_impl(
             let api_domain = <String>::sse_decode(&mut deserializer);
             let api_keyboard_layout = <Option<u32>>::sse_decode(&mut deserializer);
             let api_performance_mode = <bool>::sse_decode(&mut deserializer);
+            let api_h264_hardware_decoding = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
@@ -88,6 +89,7 @@ fn wire__crate__api__desktop__desktop_authenticate_impl(
                             api_domain,
                             api_keyboard_layout,
                             api_performance_mode,
+                            api_h264_hardware_decoding,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

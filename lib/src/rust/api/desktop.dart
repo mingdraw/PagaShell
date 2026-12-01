@@ -120,6 +120,7 @@ Future<void> desktopAuthenticate({
   required String domain,
   int? keyboardLayout,
   required bool performanceMode,
+  required bool h264HardwareDecoding,
 }) => RustLib.instance.api.crateApiDesktopDesktopAuthenticate(
   sessionId: sessionId,
   expectedFingerprint: expectedFingerprint,
@@ -128,6 +129,7 @@ Future<void> desktopAuthenticate({
   domain: domain,
   keyboardLayout: keyboardLayout,
   performanceMode: performanceMode,
+  h264HardwareDecoding: h264HardwareDecoding,
 );
 
 /// Long poll coalesced damage. Pixels are copied only when a consumer is ready.

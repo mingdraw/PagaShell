@@ -207,6 +207,8 @@ pub async fn desktop_handshake_via_page(
     crate::desktop::prepare_with_page(host, port, None, Some(gateway)).await
 }
 
+// FRB maps these to named arguments in Dart.
+#[allow(clippy::too_many_arguments)]
 pub async fn desktop_authenticate(
     session_id: u32,
     expected_fingerprint: String,
@@ -215,10 +217,12 @@ pub async fn desktop_authenticate(
     domain: String,
     keyboard_layout: Option<u32>,
     performance_mode: bool,
+    h264_hardware_decoding: bool,
 ) -> Result<()> {
     let preferences = crate::rdp::ClientPreferences {
         keyboard_layout,
         performance_mode,
+        h264_hardware_decoding,
     };
     #[cfg(windows)]
     let gpu_adapter_luid =

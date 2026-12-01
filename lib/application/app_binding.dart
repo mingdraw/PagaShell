@@ -107,18 +107,14 @@ class AppBinding extends Bindings {
       SettingsController(
         repository: settingsRepository,
         secretStore: secretStore,
+        rdpDefaults: RustRdpEngine.startupPreferences,
       ),
       permanent: true,
     );
     final sessions = Get.put<SessionController>(
       SessionController(
         engine: sshEngine,
-        rdpEngine: RustRdpEngine(
-          performanceMode: () async {
-            await settings.ready;
-            return settings.rdpPerformanceMode.value;
-          },
-        ),
+        rdpEngine: RustRdpEngine(preferences: settings.readRdpPreferences),
         vncEngine: const RustVncEngine(),
         knownHosts: knownHosts,
         transfers: transfers,

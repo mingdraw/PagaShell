@@ -142,6 +142,8 @@ struct SessionChannels {
     tcp_probe: Option<Arc<TcpInfoSampler>>,
     transport_kind: u8,
     handshake_rtt: Option<Duration>,
+    gpu_adapter_luid: Option<u64>,
+    h264_hardware_decoding: bool,
 }
 struct Desktop {
     fingerprint: String,
@@ -342,26 +344,26 @@ impl RedrawRecovery {
     }
 }
 
-fn graphics_pipeline(graphics: GraphicsEvents) -> GraphicsPipelineClient {
+fn graphics_pipeline(
+    graphics: GraphicsEvents,
+    h264_hardware_decoding: bool,
+) -> GraphicsPipelineClient {
     // A server may send independent H.264 streams on different surfaces.
     // The bundled decoder exposes YUV planes, allowing AVC444 and AVC444v2.
-    let new_decoder = || {
-        OpenH264Decoder::new()
-            .ok()
-            .map(|decoder| Box::new(decoder) as Box<dyn H264Decoder>)
-    };
-    let shared_decoder = || -> Option<Box<dyn H264Decoder>> {
+    let new_decoder = move || -> Option<Box<dyn H264Decoder>> {
         let software = OpenH264Decoder::new().ok()?;
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-        if std::env::var_os("PAGASHELL_RDP_HWDEC").as_deref() == Some("1".as_ref()) {
+        if h264_hardware_decoding {
             return Some(Box::new(crate::desktop_h264::NativeFallback::new(
                 software,
                 crate::desktop_h264::open_native,
             )));
         }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        let _ = h264_hardware_decoding;
         Some(Box::new(software))
     };
-    GraphicsPipelineClient::new(Box::new(graphics), shared_decoder())
+    GraphicsPipelineClient::new(Box::new(graphics), new_decoder())
         .with_h264_decoder_factory(Box::new(new_decoder))
 }
 
@@ -369,12 +371,13 @@ fn configure_graphics(
     connector: &mut ClientConnector,
     display: &DisplayControl,
     graphics: &GraphicsEvents,
+    h264_hardware_decoding: bool,
 ) {
     connector.config.support_dyn_vc_gfx_protocol = true;
     connector.attach_static_channel(
         DrdynvcClient::new()
             .with_dynamic_channel(
-                graphics_pipeline(graphics.clone())
+                graphics_pipeline(graphics.clone(), h264_hardware_decoding)
                     .with_deferred_frame_acks()
                     .with_direct_output()
                     .with_opaque_surface_base(),
@@ -643,7 +646,12 @@ pub(crate) async fn authenticate_with_gpu(
         connector.config.credentials = Credentials::UsernamePassword { username, password };
         connector.config.domain = (!domain.is_empty()).then_some(domain);
         preferences.apply_to(&mut connector.config);
-        configure_graphics(&mut connector, &display, &graphics);
+        configure_graphics(
+            &mut connector,
+            &display,
+            &graphics,
+            preferences.h264_hardware_decoding,
+        );
         let result = crate::rdp_connection::finalize(
             upgraded,
             connector,
@@ -725,9 +733,10 @@ pub(crate) async fn authenticate_with_gpu(
                 tcp_probe,
                 transport_kind,
                 handshake_rtt,
+                gpu_adapter_luid,
+                h264_hardware_decoding: preferences.h264_hardware_decoding,
             },
             resizes,
-            gpu_adapter_luid,
         ),
     );
     Ok(())
@@ -1047,7 +1056,6 @@ async fn run(
     requests: mpsc::Receiver<FrameRequest>,
     channels: SessionChannels,
     resizes: mpsc::Receiver<ResizeRequest>,
-    gpu_adapter_luid: Option<u64>,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = RdpTimerResolution::new();
@@ -1074,7 +1082,6 @@ async fn run(
             requests,
             channels,
             resizes,
-            gpu_adapter_luid,
         ) => {
             let _ = stop_input.send(true);
             if tokio::time::timeout(Duration::from_millis(750), &mut input).await.is_err() {
@@ -1086,7 +1093,13 @@ async fn run(
     }
 }
 
-fn attach_gpu_compositor(stage: &mut ActiveStage, gpu_adapter_luid: Option<u64>) {
+fn attach_gpu_compositor(
+    stage: &mut ActiveStage,
+    gpu_adapter_luid: Option<u64>,
+    h264_hardware_decoding: bool,
+) {
+    #[cfg(not(windows))]
+    let _ = h264_hardware_decoding;
     let Some(luid) = gpu_adapter_luid else {
         return;
     };
@@ -1108,7 +1121,7 @@ fn attach_gpu_compositor(stage: &mut ActiveStage, gpu_adapter_luid: Option<u64>)
             Ok(compositor) => {
                 let opener = compositor.decoder_opener();
                 gfx.set_gpu_compositor(Some(Box::new(compositor)));
-                if std::env::var_os("PAGASHELL_RDP_HWDEC").as_deref() == Some("1".as_ref()) {
+                if h264_hardware_decoding {
                     let shared = OpenH264Decoder::new().ok().map(|software| {
                         let opener = opener.clone();
                         Box::new(crate::desktop_h264::NativeFallback::new(
@@ -1380,7 +1393,6 @@ async fn run_stage(
     mut requests: mpsc::Receiver<FrameRequest>,
     channels: SessionChannels,
     mut resizes: mpsc::Receiver<ResizeRequest>,
-    gpu_adapter_luid: Option<u64>,
 ) -> Result<()> {
     let SessionChannels {
         display,
@@ -1390,6 +1402,8 @@ async fn run_stage(
         tcp_probe,
         transport_kind,
         handshake_rtt,
+        gpu_adapter_luid,
+        h264_hardware_decoding,
     } = channels;
     let mut clipboard_commands = clipboard.receiver();
     let mut clipboard_tick = tokio::time::interval(Duration::from_secs(5));
@@ -1422,7 +1436,7 @@ async fn run_stage(
         pointer_software_rendering: false,
     }
     .build();
-    attach_gpu_compositor(&mut stage, gpu_adapter_luid);
+    attach_gpu_compositor(&mut stage, gpu_adapter_luid, h264_hardware_decoding);
     if udp.transport.is_some() {
         stage.enable_reliable_udp_dvc_tunnel()?;
     }
@@ -2003,7 +2017,7 @@ mod tests {
         use openh264::formats::YUVBuffer;
 
         let graphics = GraphicsEvents::default();
-        let mut client = graphics_pipeline(graphics.clone());
+        let mut client = graphics_pipeline(graphics.clone(), false);
         let mut availability = FrameAvailability::default();
         assert!(!availability.ready);
         let advertised = client.start(1).unwrap();
@@ -2219,7 +2233,7 @@ mod tests {
 
         // Negotiate V10.7 and exercise the actual decoder for both views of an
         // AVC444v2 update, rather than just testing the advertised flags.
-        let mut avc444 = graphics_pipeline(GraphicsEvents::default());
+        let mut avc444 = graphics_pipeline(GraphicsEvents::default(), false);
         let advertised = avc444.start(1).unwrap();
         let GfxPdu::CapabilitiesAdvertise(advertised) =
             decode::<GfxPdu>(&encode_vec(advertised[0].as_ref()).unwrap()).unwrap()
@@ -2328,7 +2342,7 @@ mod tests {
     #[test]
     fn egfx_ack_reports_only_unprocessed_graphics_bytes() {
         use ironrdp_egfx::pdu::{EndFramePdu, GfxPdu, QueueDepth};
-        let mut client = graphics_pipeline(GraphicsEvents::default());
+        let mut client = graphics_pipeline(GraphicsEvents::default(), false);
         let last = GfxPdu::EndFrame(EndFramePdu { frame_id: 2 });
         let pending = encode_vec(&last).unwrap().len() as u32;
         let replies = send_egfx(
@@ -2422,8 +2436,8 @@ mod tests {
                 (update.regions, image.data().to_vec())
             };
             assert_eq!(
-                play(graphics_pipeline(GraphicsEvents::default())),
-                play(graphics_pipeline(GraphicsEvents::default()).with_direct_output())
+                play(graphics_pipeline(GraphicsEvents::default(), false)),
+                play(graphics_pipeline(GraphicsEvents::default(), false).with_direct_output())
             );
         }
     }
@@ -2436,7 +2450,7 @@ mod tests {
             Codec1Type, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat,
             Point, ResetGraphicsPdu, SurfaceToCachePdu, WireToSurface1Pdu,
         };
-        let mut client = graphics_pipeline(GraphicsEvents::default())
+        let mut client = graphics_pipeline(GraphicsEvents::default(), false)
             .with_direct_output()
             .with_opaque_surface_base();
         let rect = ExclusiveRectangle {
@@ -2529,7 +2543,7 @@ mod tests {
             Codec1Type, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat,
             ResetGraphicsPdu, WireToSurface1Pdu,
         };
-        let mut client = graphics_pipeline(GraphicsEvents::default());
+        let mut client = graphics_pipeline(GraphicsEvents::default(), false);
         let rect = ExclusiveRectangle {
             left: 1,
             top: 1,
@@ -2611,7 +2625,7 @@ mod tests {
     #[test]
     fn egfx_missing_cache_entry_is_counted_for_redraw() {
         use ironrdp_egfx::pdu::{CreateSurfacePdu, EndFramePdu, GfxPdu, PixelFormat, Point};
-        let mut client = graphics_pipeline(GraphicsEvents::default());
+        let mut client = graphics_pipeline(GraphicsEvents::default(), false);
         send_egfx(
             &mut client,
             [
@@ -2744,6 +2758,7 @@ mod tests {
             &mut connector,
             &DisplayControl::default(),
             &GraphicsEvents::default(),
+            false,
         );
         let mut output = WriteBuf::new();
         connector.step_no_input(&mut output).unwrap();

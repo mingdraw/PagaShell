@@ -124,6 +124,8 @@ pub(crate) fn config() -> connector::Config {
 pub(crate) struct ClientPreferences {
     pub keyboard_layout: Option<u32>,
     pub performance_mode: bool,
+    #[cfg_attr(any(windows, test), serde(default))]
+    pub h264_hardware_decoding: bool,
 }
 
 impl ClientPreferences {

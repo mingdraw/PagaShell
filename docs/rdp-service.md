@@ -24,7 +24,7 @@ PagaShell 会检查证书链、有效期和连接地址。首次连接、证书�
 
 单击画面后可以使用键盘、鼠标和滚轮。`Esc` 会发给远端；切换标签或窗口失焦时，应用释放已按下的按键。
 
-画面卡顿时可在「设置 → 通用」开启「RDP 性能模式」，然后重新连接。该选项请求远端关闭壁纸、主题特效和光标阴影。
+画面卡顿时可在「设置 → RDP」开启「RDP 性能模式」，然后重新连接。该选项请求远端关闭壁纸、主题特效和光标阴影。
 
 ## 网关与会话
 
@@ -157,15 +157,22 @@ flutter test integration_test/rdp_rendering_performance_test.dart -d macos
 
 耗时变化为 `(新路径总耗时 / 旧路径总耗时 - 1) × 100%`；该稀疏更新示例的像素量减少 96.1%。测试保留了滚动和整屏场景的少量额外开销，没有将局部更新收益推广到所有场景。GPU 工作可能异步排队，离屏图像完成时间不能直接作为屏幕呈现时间；H.264 解码收益和真实 Windows App 对比仍需远端实测。
 
-### 原生纹理、硬解、GDI 缓存和 UDP
+### RDP 设置与图形加速
+
+打开「设置 → RDP」（在「终端」之后），可以独立选择性能模式、GPU 加速和 H.264 硬件解码。设置保存后在下次连接时生效。性能模式请求远端关掉壁纸、主题特效和光标阴影；GPU 加速控制 RDP 原生纹理路径；硬件解码仅在远端发送 H.264 时使用。
+
+三个选项默认关闭。没有保存的选择时，仍接受 `--dart-define=PAGASHELL_RDP_PERFORMANCE=true`、`PAGASHELL_RDP_GPU=1`（或 `--dart-define=PAGASHELL_RDP_GPU=true`）和 `PAGASHELL_RDP_HWDEC=1` 作为各自的初始值。保存值优先于启动参数。
 
 - 目标 Flutter SDK 已默认启用 Windows [Impeller](https://docs.flutter.dev/perf/impeller)。`drawImage` 和 `drawRawAtlas` 已走引擎渲染；定位渲染后端时可以用 `flutter run -d windows --profile --no-enable-impeller` 做对照。
-- `PAGASHELL_RDP_GPU=1`（或 `--dart-define=PAGASHELL_RDP_GPU=true`）为 RDP 启用外部纹理和 GPU 端 EGFX 合成，默认关闭：
+- 开启「GPU 加速」会尝试使用外部纹理和 GPU 端 EGFX 合成：
   - **Windows**：主进程通过 [Texture Registrar](https://api.flutter.dev/windows-embedder/flutter__texture__registrar_8h.html) 导出 Flutter 所在显卡的 `IDXGIAdapter` LUID；子进程在相同适配器创建 `ID3D11Device` 执行 HLSL Compute 着色器（AVC420 / AVC444 / AVC444v2、ClearCodec、SolidFill、SurfaceToSurface、SurfaceCache），输出到三缓冲 `D3D11_RESOURCE_MISC_SHARED` DXGI 纹理环并以 `ID3D11Fence` 同步；主进程通过 `OpenSharedResource` 按代际号缓存句柄直接交给 Flutter 呈现，无需 CPU 回读和共享内存拷贝。CPU 上传回退路径也升级为三槽纹理池复用。
   - **macOS**：`MetalGpuCompositor` 在 Metal Compute 管线中合成 EGFX 表面并直接输出到 `IOSurface` 支持的池化 `CVPixelBuffer`（`kCVPixelFormatType_32BGRA`），直接交由 [FlutterTexture](https://api.flutter.dev/macos-embedder/protocol_flutter_texture-p.html) 呈现，零 CPU 通道重排和整帧拷贝。
   - **Linux**：运行期通过 `dlsym` 解析 OpenGL 符号并优先使用 `FlTextureGL`，仅用 `glTexSubImage2D` 增量上传脏分块；符号不可用时自动回退到 [FlPixelBufferTexture](https://api.flutter.dev/linux-embedder/fl__pixel__buffer__texture_8h.html)。
   - GPU 合成或共享纹理提交失败时，自动关闭 GPU 合成器、发送 EGFX 协议重置或重绘恢复请求，并平滑回退到 CPU 合成与图集路径。
-- 设置 `PAGASHELL_RDP_HWDEC=1` 启用 H.264 硬解：Windows 用 [Media Foundation 和 D3D11](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)，macOS 用 [VideoToolbox](https://developer.apple.com/documentation/videotoolbox/kvtvideodecoderspecification_requirehardwareacceleratedvideodecoder)，Linux 用运行期加载的 FFmpeg VA-API。同时开启 `PAGASHELL_RDP_GPU=1` 时，Windows Media Foundation 共享 `D3D11GpuCompositor` 的同一个 `ID3D11Device`（零 `ContiguousCopyTo` 回读），macOS VideoToolbox 直接交付未锁定的 `IOSurface` NV12 `CVPixelBuffer` 给 Metal 着色器（零 `CVPixelBufferLockBaseAddress` 回读）。硬解失败后在下一个关键帧切回 OpenH264。
+- 开启「H.264 硬件解码」时，Windows 尝试 [Media Foundation 和 D3D11](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)，macOS 尝试 [VideoToolbox](https://developer.apple.com/documentation/videotoolbox/kvtvideodecoderspecification_requirehardwareacceleratedvideodecoder)，Linux 尝试运行期加载的 FFmpeg VA-API。同时开启 GPU 加速且原生合成器可用时，Windows Media Foundation 与合成器共享同一个 `ID3D11Device`，macOS VideoToolbox 可将 `IOSurface` 支持的 NV12 `CVPixelBuffer` 直接交给 Metal。硬解失败后在下一个关键帧切回 OpenH264。
+
+### GDI 缓存和传输选项
+
 - 非 EGFX 服务端默认启用传统 MS-RDPEGDI 绘图指令与客户端缓存：协商 `Order`、`BitmapCacheRev2`（32 MiB 上限）、`GlyphCache` + 片段缓存（8 MiB 上限）与 `OffscreenBitmapCache`（7.5 MiB / 100 项声明，16 MiB 上限），支持 `DstBlt` / `PatBlt` / `ScrBlt` / `OpaqueRect` / `MultiOpaqueRect` / `MemBlt` / `FastIndex` / `FastGlyph` / `GlyphIndex` / `SwitchSurface` / `CreateOffscreenBitmap`，重激活时自动清空缓存。如需排查兼容问题，可设置 `PAGASHELL_RDP_GDI_CACHE=0` 关闭声明。
 - 设置 `PAGASHELL_RDP_UDP=1` 为直连会话启用可靠 UDP Multitransport。辅助通道要求与已核验的 TCP 证书一致；服务端不支持 Soft-Sync、UDP 建立失败或虚拟通道迁移前断开时继续用 TCP。迁移后断开需要重连。SSH/Page 网关继续走 TCP。
 - `PAGASHELL_RDP_NATIVE_CURSOR=1`（或 `--dart-define=PAGASHELL_RDP_NATIVE_CURSOR=true`）可单独启用 Windows 原生光标。创建失败时使用 Flutter 位图；光标随视口命中区域启停。
@@ -174,7 +181,7 @@ flutter test integration_test/rdp_rendering_performance_test.dart -d macos
 ### 现场验收与未完成项
 
 - 上述 Windows 网关/VNC 子进程隔离、GPU 直通硬解合成、传统 GDI 缓存及本地补丁整理已完成实现，并通过本机 macOS Rust 回归（含真实 Metal GPU 合成输出 `CVPixelBuffer` 像素校验、经典 GDI 缓存与指令回归）、`ironrdp-egfx-native` 的 `x86_64-pc-windows-gnu` 交叉编译检查、以及 Flutter 静态分析与单元/组件测试。
-- 仍需在同一台真实 Windows 机器和同一远端主机上，用 Profile/Release 在 1080p / 1440p 做对照实测：分别对比关闭与开启 `PAGASHELL_RDP_GPU=1`、`PAGASHELL_RDP_HWDEC=1`、`PAGASHELL_RDP_UDP=1` 时的首帧速度、黑块是否彻底消除、偏色、滚动帧率、键鼠延迟、双显卡适配器 LUID `OpenSharedResource` 兼容性、网关/VNC 子进程崩溃隔离、Win+Space / Alt+Tab / 失焦 / 剪贴板及断开重连；Linux 还需在真实 OpenGL / VA-API 环境中验证 `FlTextureGL` 增量上传与硬解。
+- 仍需在同一台真实 Windows 机器和同一远端主机上，用 Profile/Release 在 1080p / 1440p 对照实测。每次只修改一个选项，重新连接后对比首帧速度、黑块、偏色、滚动帧率和键鼠延迟。还需验证 `PAGASHELL_RDP_UDP=1`、双显卡适配器 LUID `OpenSharedResource` 兼容性、网关/VNC 子进程崩溃隔离、Win+Space / Alt+Tab / 失焦 / 剪贴板及断开重连；Linux 还需在真实 OpenGL / VA-API 环境中验证 `FlTextureGL` 增量上传与硬解。
 
 ### 仅探测握手
 

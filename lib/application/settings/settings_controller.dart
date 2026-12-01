@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/sidebar_state.dart';
+import '../../domain/rdp/rdp_preferences.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../../domain/vault/secret_store.dart';
@@ -27,7 +28,13 @@ class QuickCommandsException implements Exception {
 }
 
 class SettingsController extends GetxController {
-  SettingsController({required this._repository, this._secretStore});
+  SettingsController({
+    required this._repository,
+    this._secretStore,
+    RdpPreferences rdpDefaults = const RdpPreferences(),
+  }) : rdpPerformanceMode = rdpDefaults.performanceMode.obs,
+       rdpGpuAcceleration = rdpDefaults.gpuAcceleration.obs,
+       rdpH264HardwareDecoding = rdpDefaults.h264HardwareDecoding.obs;
 
   final SettingsRepository _repository;
   final SecretStore? _secretStore;
@@ -54,10 +61,12 @@ class SettingsController extends GetxController {
   final savingCloseTerminalOnDisconnect = false.obs;
   final minimizeToTrayOnClose = false.obs;
   final savingMinimizeToTrayOnClose = false.obs;
-  final rdpPerformanceMode = (const bool.fromEnvironment(
-    'PAGASHELL_RDP_PERFORMANCE',
-  )).obs;
+  final RxBool rdpPerformanceMode;
+  final RxBool rdpGpuAcceleration;
+  final RxBool rdpH264HardwareDecoding;
   final savingRdpPerformanceMode = false.obs;
+  final savingRdpGpuAcceleration = false.obs;
+  final savingRdpH264HardwareDecoding = false.obs;
   final isLoaded = false.obs;
   final automaticUpdates = true.obs;
   final savingAutomaticUpdates = false.obs;
@@ -88,7 +97,7 @@ class SettingsController extends GetxController {
 
   Future<void> _load() async {
     // 各项偏好相互独立，并行读取；各自失败只回退该项，不影响其他项与启动。
-    await (
+    await Future.wait<void>([
       _repository.readThemeMode().then<void>(
         (saved) {
           if (!isClosed) themeMode.value = saved;
@@ -125,6 +134,12 @@ class SettingsController extends GetxController {
       }, onError: (Object _) {}),
       _repository.readRdpPerformanceMode().then<void>((saved) {
         if (!isClosed && saved != null) rdpPerformanceMode.value = saved;
+      }, onError: (Object _) {}),
+      _repository.readRdpGpuAcceleration().then<void>((saved) {
+        if (!isClosed && saved != null) rdpGpuAcceleration.value = saved;
+      }, onError: (Object _) {}),
+      _repository.readRdpH264HardwareDecoding().then<void>((saved) {
+        if (!isClosed && saved != null) rdpH264HardwareDecoding.value = saved;
       }, onError: (Object _) {}),
       _repository.readAutomaticUpdates().then<void>(
         (saved) {
@@ -163,7 +178,7 @@ class SettingsController extends GetxController {
           }
         },
       ),
-    ).wait;
+    ]);
     if (isClosed) return;
     for (final entry in _sidebarFolders.entries) {
       entry.value.assignAll(sidebarState.value.expandedFolders(entry.key));
@@ -293,17 +308,52 @@ class SettingsController extends GetxController {
     }
   }
 
+  Future<RdpPreferences> readRdpPreferences() async {
+    await ready;
+    return RdpPreferences(
+      performanceMode: rdpPerformanceMode.value,
+      gpuAcceleration: rdpGpuAcceleration.value,
+      h264HardwareDecoding: rdpH264HardwareDecoding.value,
+    );
+  }
+
+  Future<void> setRdpPerformanceMode(bool enabled) => _setRdpFlag(
+    enabled,
+    rdpPerformanceMode,
+    savingRdpPerformanceMode,
+    _repository.saveRdpPerformanceMode,
+  );
+
+  Future<void> setRdpGpuAcceleration(bool enabled) => _setRdpFlag(
+    enabled,
+    rdpGpuAcceleration,
+    savingRdpGpuAcceleration,
+    _repository.saveRdpGpuAcceleration,
+  );
+
+  Future<void> setRdpH264HardwareDecoding(bool enabled) => _setRdpFlag(
+    enabled,
+    rdpH264HardwareDecoding,
+    savingRdpH264HardwareDecoding,
+    _repository.saveRdpH264HardwareDecoding,
+  );
+
   /// 保存成功后再应用开关；写入期间禁用重复操作。
-  Future<void> setRdpPerformanceMode(bool enabled) async {
-    if (isClosed || savingRdpPerformanceMode.value) return;
-    savingRdpPerformanceMode.value = true;
+  Future<void> _setRdpFlag(
+    bool enabled,
+    RxBool value,
+    RxBool saving,
+    Future<void> Function(bool) save,
+  ) async {
+    if (isClosed || saving.value) return;
+    saving.value = true;
     try {
       await ready;
-      if (isClosed || rdpPerformanceMode.value == enabled) return;
-      await _repository.saveRdpPerformanceMode(enabled);
-      if (!isClosed) rdpPerformanceMode.value = enabled;
+      if (isClosed || value.value == enabled) return;
+      await save(enabled);
+      if (!isClosed) value.value = enabled;
     } finally {
-      if (!isClosed) savingRdpPerformanceMode.value = false;
+      if (!isClosed) saving.value = false;
     }
   }
 

@@ -250,6 +250,7 @@ mod tests {
                     preferences: crate::rdp::ClientPreferences {
                         keyboard_layout: Some(0x0804),
                         performance_mode: true,
+                        h264_hardware_decoding: true,
                     },
                     gpu_adapter_luid: None,
                 },
@@ -259,8 +260,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             read::<Request>(&mut reader).await.unwrap().body,
-            Request::Authenticate { preferences, .. }
-                if preferences.keyboard_layout == Some(0x0804) && preferences.performance_mode
+            Request::Authenticate { preferences, gpu_adapter_luid: None, .. }
+                if preferences.keyboard_layout == Some(0x0804)
+                    && preferences.performance_mode && preferences.h264_hardware_decoding
         ));
     }
 

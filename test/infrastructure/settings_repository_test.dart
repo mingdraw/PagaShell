@@ -2,10 +2,12 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
@@ -13,6 +15,53 @@ import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 
 void main() {
+  test('RDP 保留旧性能模式，重开后显式关闭覆盖启动默认值', () async {
+    final directory = await Directory.systemTemp.createTemp('pagashell-rdp-');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/test.sqlite');
+    final db = AppDatabase.forTesting(NativeDatabase(file));
+    const defaults = RdpPreferences(
+      gpuAcceleration: true,
+      h264HardwareDecoding: true,
+    );
+    final controller = SettingsController(
+      repository: DriftSettingsRepository(db),
+      rdpDefaults: defaults,
+    );
+    try {
+      // Seed the key used before the dedicated RDP tab existed.
+      await db
+          .into(db.appSettings)
+          .insert(
+            AppSettingsCompanion.insert(
+              key: 'rdp_performance_mode',
+              value: 'true',
+            ),
+          );
+      final initial = await controller.readRdpPreferences();
+      expect(initial.performanceMode, isTrue);
+      expect(initial.gpuAcceleration, isTrue);
+      expect(initial.h264HardwareDecoding, isTrue);
+      await controller.setRdpGpuAcceleration(false);
+      await controller.setRdpH264HardwareDecoding(false);
+    } finally {
+      controller.onClose();
+      await db.close();
+    }
+
+    final reopened = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(reopened.close);
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(reopened),
+      rdpDefaults: defaults,
+    );
+    addTearDown(restored.onClose);
+    final saved = await restored.readRdpPreferences();
+    expect(saved.performanceMode, isTrue);
+    expect(saved.gpuAcceleration, isFalse);
+    expect(saved.h264HardwareDecoding, isFalse);
+  });
+
   test('侧栏偏好缺失或损坏时使用默认布局，无效字段不影响其他分组', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

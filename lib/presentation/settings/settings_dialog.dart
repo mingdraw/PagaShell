@@ -26,11 +26,13 @@ import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
 import 'mcp_settings_section.dart';
 import 'quick_commands_settings_section.dart';
+import 'rdp_settings_section.dart';
 import 'terminal_settings_section.dart';
 
 enum SettingsTab {
   general('通用'),
   terminal('终端'),
+  rdp('RDP'),
   quickCommands('常用指令'),
   proxy('代理'),
   ai('AI 设置'),
@@ -427,7 +429,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 child: Text(
                   tab.label.tr,
                   textAlign: TextAlign.center,
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -444,6 +446,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
               )
             else if (_tab == SettingsTab.terminal)
               const TerminalSettingsSection()
+            else if (_tab == SettingsTab.rdp)
+              const RdpSettingsSection()
             else if (_tab == SettingsTab.quickCommands)
               const QuickCommandsSettingsSection()
             else if (_tab == SettingsTab.proxy)
@@ -898,7 +902,6 @@ class _GeneralSettings extends StatelessWidget {
     final settings = Get.find<SettingsController>();
     final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
     final trayLabel = '关闭时最小化到托盘'.tr;
-    final rdpLabel = 'RDP 性能模式'.tr;
     return Obx(
       () => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -964,47 +967,6 @@ class _GeneralSettings extends StatelessWidget {
                       AppNotice.error('语言设置保存失败，请重试');
                     }
                   },
-          ),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      rdpLabel,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '重新连接后请求远端关闭壁纸、主题特效和光标阴影。'.tr,
-                      style: TextStyle(fontSize: 12, color: muted),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 16),
-              Semantics(
-                label: rdpLabel,
-                child: shadcn.Switch(
-                  key: const ValueKey('rdp-performance-mode'),
-                  value: settings.rdpPerformanceMode.value,
-                  onChanged: settings.savingRdpPerformanceMode.value
-                      ? null
-                      : (value) async {
-                          try {
-                            await settings.setRdpPerformanceMode(value);
-                          } on Object {
-                            AppNotice.error('RDP 性能模式保存失败，请重试');
-                          }
-                        },
-                ),
-              ),
-            ],
           ),
           const SizedBox(height: 20),
           Row(
