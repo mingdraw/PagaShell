@@ -166,6 +166,16 @@ jobs:
         with:
           workspaces: rust
           key: ci-${{ matrix.target }}-${{ matrix.arch }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: native/virtual_adapter/go.mod
+          cache-dependency-path: native/virtual_adapter/go.sum
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Test the virtual adapter component
+        working-directory: native/virtual_adapter
+        run: go test -mod=readonly ./...
       - name: Set up Flutter on Linux and macOS
         if: runner.os != 'Windows'
         shell: bash
@@ -202,3 +212,5 @@ jobs:
             -configuration Release -derivedDataPath build/macos \
             -destination 'generic/platform=macOS' \
             ARCHS="$XCODE_ARCH" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+      - name: Verify the bundled virtual adapter
+        run: python scripts/package_release.py --check-virtual-adapter --platform ${{ matrix.target }} --arch ${{ matrix.arch }}

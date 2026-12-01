@@ -172,6 +172,7 @@ fn gateway_pin(gateway: &PageGateway) -> Result<Option<Vec<u8>>> {
 
 enum ServerEndpoint {
     Fixed(SocketAddr),
+    Pinned(Arc<[SocketAddr]>),
     CachedDns(Mutex<Option<(Arc<[SocketAddr]>, Instant)>>),
 }
 
@@ -183,6 +184,13 @@ pub(crate) struct PageConnector {
 
 impl PageConnector {
     pub fn new(gateway: PageGateway) -> Result<Self> {
+        Self::with_addresses(gateway, None)
+    }
+
+    pub(crate) fn with_addresses(
+        gateway: PageGateway,
+        addresses: Option<Arc<[SocketAddr]>>,
+    ) -> Result<Self> {
         let tls = if let Some(fingerprint) = gateway_pin(&gateway)? {
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             // Reuse the verifier and config; require the pinned certificate on
@@ -202,9 +210,10 @@ impl PageConnector {
         } else {
             None
         };
-        let endpoint = match gateway.server_host.trim().parse::<IpAddr>() {
-            Ok(ip) => ServerEndpoint::Fixed(SocketAddr::new(ip, gateway.server_port)),
-            Err(_) => ServerEndpoint::CachedDns(Mutex::new(None)),
+        let endpoint = match (addresses, gateway.server_host.trim().parse::<IpAddr>()) {
+            (Some(addresses), _) => ServerEndpoint::Pinned(addresses),
+            (_, Ok(ip)) => ServerEndpoint::Fixed(SocketAddr::new(ip, gateway.server_port)),
+            _ => ServerEndpoint::CachedDns(Mutex::new(None)),
         };
         Ok(Self {
             gateway,
@@ -220,6 +229,12 @@ impl PageConnector {
                 .await
                 .context("连接 Page Server 超时")?
                 .context("无法连接 Page Server"),
+            ServerEndpoint::Pinned(addresses) => {
+                timeout_at(deadline, crate::proxy::connect_happy_eyeballs(addresses))
+                    .await
+                    .context("连接 Page Server 超时")?
+                    .context("无法连接 Page Server")
+            }
             ServerEndpoint::CachedDns(cache) => {
                 let cached = cache
                     .lock()

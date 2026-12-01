@@ -250,6 +250,7 @@
 				33CC110E2044A8840003C045 /* Bundle Framework */,
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				E0A3FDA77F1300214B5BB7CC /* [CP] Embed Pods Frameworks */,
+				ACE713C9758340E2B10C5734 /* Bundle Virtual Adapter */,
 			);
 			buildRules = (
 			);
@@ -338,6 +339,17 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		ACE713C9758340E2B10C5734 /* Bundle Virtual Adapter */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			name = "Bundle Virtual Adapter";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\noutput=\"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers\"\ncomponent=\"$output/pagashell-tun-helper\"\nif [ \"${PAGASHELL_BUNDLE_VIRTUAL_ADAPTER:-1}\" = 0 ]; then\n  rm -f \"$component\"\n  exit 0\nfi\nexport PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin\"\npython3 \"$SRCROOT/../scripts/build_tun_helper.py\" --platform darwin --macos-archs \"$ARCHS\" --output-dir \"$output\"\nif [ \"${CODE_SIGNING_ALLOWED:-YES}\" != NO ]; then\n  codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"$component\"\nfi\n";
+		};
 		1E54326917D2F8678BE56E2C /* [CP] Check Pods Manifest.lock */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;

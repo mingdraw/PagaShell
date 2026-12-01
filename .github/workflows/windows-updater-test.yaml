@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 60
     env:
       BUILD_VERSION: ${{ inputs.version || '0.2.99' }}
+      PAGASHELL_BUNDLE_VIRTUAL_ADAPTER: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2

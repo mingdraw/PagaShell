@@ -9,6 +9,7 @@ abstract interface class DynamicProxyEngine {
     ProxyConfig config, {
     SshGateway? gateway,
     UpstreamProxyConfig? upstream,
+    Map<String, List<String>> tunControlAddresses = const {},
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
   });

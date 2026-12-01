@@ -462,6 +462,87 @@ async fn proxy_global_and_matching_rules_never_fallback_to_direct() {
 }
 
 #[tokio::test]
+async fn virtual_adapter_uses_the_pinned_page_server_and_preserves_the_target() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = port().await;
+    let mut gateway = unavailable_page(server.local_addr().unwrap().port());
+    gateway.server_host = "page.invalid".into();
+    let settings = json!({
+        "mode": "rule", "httpPort": proxy_port, "httpsPort": proxy_port,
+        "rules": [{"type":"domainSuffix", "value":"corp.test"}],
+        "tunControlAddresses": {"page.invalid": ["127.0.0.1"]},
+    });
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let size = stream.read_u32().await.unwrap() as usize;
+        let mut request = vec![0; size];
+        stream.read_exact(&mut request).await.unwrap();
+        let request: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(request["host"], "git.corp.test");
+        assert_eq!(request["port"], 443);
+        let ready = br#"{"version":1,"kind":"ready"}"#;
+        stream.write_u32(ready.len() as u32).await.unwrap();
+        stream.write_all(ready).await.unwrap();
+        let mut data = [0; 4];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ping");
+        stream.write_all(&data).await.unwrap();
+    });
+    let proxy = start(&settings.to_string(), None, Some(gateway))
+        .await
+        .unwrap();
+    let mut socket = tunnel(proxy_port, "git.corp.test:443").await;
+    socket.write_all(b"ping").await.unwrap();
+    let mut reply = [0; 4];
+    timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"ping");
+    task.await.unwrap();
+    proxy.stop().await;
+}
+
+#[tokio::test]
+async fn virtual_adapter_uses_original_network_without_looping_through_local_upstream() {
+    let (echo, mut upstream_connections) = echo(false).await;
+    let proxy_port = port().await;
+    let settings = json!({
+        "mode": "rule", "httpPort": proxy_port, "httpsPort": proxy_port,
+        "rules": [{"type":"ip", "value":"10.110.167.11"}],
+        "tunControlAddresses": {"localhost": ["127.0.0.1"]},
+        "upstream": {"http": {
+            "protocol": "http", "host": "localhost", "port": echo.address.port(),
+        }}
+    });
+    let proxy = start(&settings.to_string(), None, Some(unavailable_page(1)))
+        .await
+        .unwrap();
+    let select = |target: &'static str| async move {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port))
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nx-pagashell-adapter-route: select\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        header(&mut socket).await
+    };
+    let direct = select("192.0.2.3:443").await;
+    assert!(direct.starts_with("HTTP/1.1 409"));
+    assert!(direct.contains("x-pagashell-adapter-route: direct"));
+    assert!(upstream_connections.try_recv().is_err());
+
+    let denied = select("10.110.167.11:443").await;
+    assert!(denied.starts_with("HTTP/1.1 502"));
+    assert!(!denied.contains("x-pagashell-adapter-route: direct"));
+    assert!(upstream_connections.try_recv().is_err());
+    proxy.stop().await;
+}
+
+#[tokio::test]
 async fn proxy_bind_failure_rolls_back_and_stop_cancels_active_and_pending_connections() {
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second = TcpListener::bind("127.0.0.1:0").await.unwrap();

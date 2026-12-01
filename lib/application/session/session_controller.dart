@@ -7,6 +7,7 @@ import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
+import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/repositories/known_host_repository.dart';
@@ -41,6 +42,8 @@ enum SessionCloseStep {
   connection,
 }
 
+enum TunInstallationAction { install, update, uninstall }
+
 typedef HostSessionActivity = ({
   bool active,
   int count,
@@ -60,6 +63,7 @@ class SessionController extends GetxController {
     this._rdpEngine,
     this._vncEngine,
     this._systemProxy,
+    this._proxyTun,
     this._shouldCloseTerminalOnDisconnect,
   }) {
     _sessionsChanged = sessions.listen((snapshot) {
@@ -75,6 +79,7 @@ class SessionController extends GetxController {
   final RdpEngine? _rdpEngine;
   final VncEngine? _vncEngine;
   final SystemProxy? _systemProxy;
+  final ProxyTun? _proxyTun;
   final KnownHostRepository? _knownHosts;
   final TransferController? _transfers;
   final bool Function()? _shouldCloseTerminalOnDisconnect;
@@ -391,7 +396,7 @@ class SessionController extends GetxController {
 
   Set<SessionCloseStep> get pendingCloseSteps => {
     for (final close in _pendingCloses.values) close.step,
-    if (_runtimes.values.any((runtime) => runtime.systemProxyLease != null))
+    if (_runtimes.values.any((runtime) => runtime.hasNetworkProxy))
       SessionCloseStep.systemProxy,
   };
 
@@ -407,6 +412,64 @@ class SessionController extends GetxController {
 
   bool proxyNeedsCleanup(String id) =>
       _runtimes[id]?.proxyRestoreFailed ?? false;
+
+  final _tunInstallation = Rxn<ProxyTunInstallation>();
+  final _tunInstallationAction = Rxn<TunInstallationAction>();
+  Future<void>? _readingTunInstallation;
+  final _tunOwner = RxnString();
+
+  ProxyTunInstallation? get tunInstallation => _proxyTun == null
+      ? ProxyTunInstallation.unavailable
+      : _tunInstallation.value;
+
+  TunInstallationAction? get tunInstallationAction =>
+      _tunInstallationAction.value;
+  bool get virtualAdapterInUse => _tunOwner.value != null;
+
+  Future<void> refreshTunInstallation() {
+    if (_proxyTun == null || tunInstallationAction != null) {
+      return Future.value();
+    }
+    return _readingTunInstallation ??= _readTunInstallation().whenComplete(() {
+      _readingTunInstallation = null;
+    });
+  }
+
+  Future<void> _readTunInstallation() async {
+    final state = await _proxyTun!.inspectInstallation();
+    if (!_disposed) _tunInstallation.value = state;
+  }
+
+  Future<void> changeTunInstallation({required bool install}) async {
+    final backend = _proxyTun;
+    if (backend == null || tunInstallationAction != null || _disposed) return;
+    if (virtualAdapterInUse) {
+      throw const SystemProxyException('请先停止正在使用虚拟网卡的代理');
+    }
+    _tunInstallationAction.value = switch (install) {
+      false => TunInstallationAction.uninstall,
+      true when tunInstallation == ProxyTunInstallation.updateRequired =>
+        TunInstallationAction.update,
+      true => TunInstallationAction.install,
+    };
+    try {
+      await _readingTunInstallation;
+      if (install) {
+        await backend.install();
+      } else {
+        await backend.uninstall();
+      }
+    } finally {
+      try {
+        await _readTunInstallation();
+      } finally {
+        _tunInstallationAction.value = null;
+      }
+    }
+  }
+
+  bool get hasProxyTunLease =>
+      _runtimes.values.any((runtime) => runtime.tunLease != null);
 
   int _nextId = 1;
 
@@ -767,6 +830,7 @@ class SessionController extends GetxController {
         session == null ||
         session.kind != SessionKind.dynamicProxy ||
         session.phase != SessionPhase.ready ||
+        _runtimes[id]?.tunLease != null ||
         proxyNeedsCleanup(id)) {
       return false;
     }
@@ -781,6 +845,7 @@ class SessionController extends GetxController {
         session == null ||
         session.kind != SessionKind.dynamicProxy ||
         session.phase != SessionPhase.ready ||
+        _runtimes[id]?.tunLease != null ||
         proxyNeedsCleanup(id)) {
       throw StateError('请先停止动态代理再编辑配置');
     }
@@ -825,6 +890,22 @@ class SessionController extends GetxController {
       if (engine is! DynamicProxyEngine) {
         throw const SshEngineException('当前引擎不支持动态代理');
       }
+      ProxyTunLease? tun;
+      if (host.proxyConfig.usesTun) {
+        final backend = _proxyTun;
+        if (backend == null) {
+          throw const SystemProxyException('当前系统没有可用的虚拟网卡后端');
+        }
+        if (tunInstallationAction != null ||
+            (virtualAdapterInUse && _tunOwner.value != id)) {
+          throw const SystemProxyException('虚拟网卡正在使用，请稍后重试');
+        }
+        _tunOwner.value = id;
+        tun = await backend.prepare(host.proxyConfig);
+        if (cancellation.isCompleted || _disposed || _find(id) == null) {
+          return;
+        }
+      }
       UpstreamProxyConfig? previewUpstream;
       if (host.proxyConfig.autoSystemProxy) {
         final systemProxy = _systemProxy;
@@ -840,10 +921,18 @@ class SessionController extends GetxController {
           return;
         }
       }
+      final tunControlAddresses = await tun?.prepareControlHosts([
+        host.hostname,
+        if (previewUpstream?.http case final endpoint?) endpoint.host,
+        if (previewUpstream?.https case final endpoint?) endpoint.host,
+        if (previewUpstream?.socks5 case final endpoint?) endpoint.host,
+      ]);
+      if (cancellation.isCompleted || _disposed || _find(id) == null) return;
       final proxy = await (engine as DynamicProxyEngine).startProxy(
         host.proxyConfig,
         gateway: gateway,
         upstream: previewUpstream,
+        tunControlAddresses: tunControlAddresses ?? const {},
         verifyHostKey: (key) => _verifyHostKey(id, key),
         cancelled: cancellation.future,
       );
@@ -871,6 +960,9 @@ class SessionController extends GetxController {
         await lease.enable();
         chainedUpstream = lease.chainedUpstream;
         if (chainedUpstream != previewUpstream) {
+          if (tun != null) {
+            throw const SystemProxyException('原系统代理在启动期间发生变化，请重试启动虚拟网卡');
+          }
           if (proxy case final DynamicProxyHotReload reloader) {
             await reloader.updateRouting(
               host.proxyConfig,
@@ -879,6 +971,17 @@ class SessionController extends GetxController {
           }
         }
         _runtimes[id]?.chainedUpstream = chainedUpstream;
+      }
+      if (tun != null && !cancellation.isCompleted) {
+        final lease = tun;
+        _runtimes[id]?.tunLease = lease;
+        await lease.enable(cancelled: cancellation.future);
+        unawaited(
+          lease.done.then((_) async {
+            if (!identical(_runtimes[id]?.tunLease, lease)) return;
+            await _proxyFailed(id, '虚拟网卡连接已中断');
+          }),
+        );
       }
       if (cancellation.isCompleted ||
           _disposed ||
@@ -924,6 +1027,9 @@ class SessionController extends GetxController {
         );
       }
     } finally {
+      if (_tunOwner.value == id && _runtimes[id]?.tunLease == null) {
+        _tunOwner.value = null;
+      }
       _runtimes[id]?.connectionCancel = null;
       if (!cancellation.isCompleted) cancellation.complete();
       _runtimes[id]?.proxyStarting = null;
@@ -961,7 +1067,7 @@ class SessionController extends GetxController {
         session.kind != SessionKind.dynamicProxy ||
         (!session.phase.isAlive &&
             _runtimes[id]?.proxyHandle == null &&
-            _runtimes[id]?.systemProxyLease == null)) {
+            _runtimes[id]?.hasNetworkProxy != true)) {
       return;
     }
     _update(
@@ -2144,7 +2250,7 @@ class SessionController extends GetxController {
     SessionKind.dynamicProxy =>
       session.phase.isAlive ||
           _runtimes[session.id]?.proxyHandle != null ||
-          _runtimes[session.id]?.systemProxyLease != null ||
+          _runtimes[session.id]?.hasNetworkProxy == true ||
           _runtimes[session.id]?.proxyStarting != null ||
           _runtimes[session.id]?.proxyCleanup != null,
     _ => false,
@@ -2156,7 +2262,7 @@ class SessionController extends GetxController {
     if (_pendingCloses[id] case final pending?) return pending.result.future;
     final pending = _PendingSessionClose(switch (session.kind) {
       SessionKind.dynamicProxy =>
-        _runtimes[id]?.systemProxyLease != null
+        _runtimes[id]?.hasNetworkProxy == true
             ? SessionCloseStep.systemProxy
             : SessionCloseStep.dynamicProxy,
       SessionKind.portForward => SessionCloseStep.portForward,
@@ -2180,10 +2286,10 @@ class SessionController extends GetxController {
     final current = _find(id);
     if (current?.kind == SessionKind.dynamicProxy &&
         (current!.host.proxyConfig.autoSystemProxy ||
-            _runtimes[id]?.systemProxyLease != null)) {
+            _runtimes[id]?.hasNetworkProxy == true)) {
       await stopProxy(id);
       if (_runtimes[id]?.proxyHandle != null ||
-          _runtimes[id]?.systemProxyLease != null) {
+          _runtimes[id]?.hasNetworkProxy == true) {
         return;
       }
     }
@@ -2247,7 +2353,7 @@ class SessionController extends GetxController {
     final runtime = _runtimes[id];
     if (_find(id) == null &&
         runtime?.tabCloseRequest == null &&
-        runtime?.systemProxyLease == null) {
+        runtime?.hasNetworkProxy != true) {
       _runtimes.remove(id);
     }
   }
@@ -2295,6 +2401,12 @@ class SessionController extends GetxController {
 
   Future<void> _releaseProxyResources(String id) async {
     // Restore first: a failed restore must not leave the system pointing at a dead listener.
+    if (_runtimes[id]?.tunLease case final lease?) {
+      _markCloseStep(id, SessionCloseStep.systemProxy);
+      await lease.restore();
+      _runtimes[id]?.tunLease = null;
+      if (_tunOwner.value == id) _tunOwner.value = null;
+    }
     if (_runtimes[id]?.systemProxyLease case final lease?) {
       _markCloseStep(id, SessionCloseStep.systemProxy);
       await lease.restore();
@@ -2339,7 +2451,7 @@ class SessionController extends GetxController {
   Future<void> closeAll() async {
     final ids = sessions.map((session) => session.id).toList();
     await Future.wait(ids.map(close));
-    if (_runtimes.values.any((runtime) => runtime.systemProxyLease != null)) {
+    if (_runtimes.values.any((runtime) => runtime.hasNetworkProxy)) {
       throw SystemProxyException(systemProxyRestoreError ?? '恢复系统代理失败，请重试停止代理');
     }
   }

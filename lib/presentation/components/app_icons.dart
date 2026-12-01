@@ -26,6 +26,7 @@ enum AppIcons {
   circleAlert(Mdi.alert_circle_outline),
   circleArrowUp(Mdi.arrow_up_circle_outline),
   circleCheck(Mdi.check_circle_outline),
+  circleHelp(Mdi.help_circle_outline),
   circleX(Mdi.close_circle_outline),
   code(Mdi.code_tags),
   columns2(Mdi.view_split_vertical),

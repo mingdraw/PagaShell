@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show InternetAddress, NetworkInterface, Platform;
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -15,6 +15,7 @@ import '../../domain/entities/identity.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
+import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/rdp/rdp_clipboard.dart';
 import '../../domain/rdp/rdp_engine.dart';
@@ -75,6 +76,7 @@ class RustSshEngine
     ProxyConfig config, {
     SshGateway? gateway,
     UpstreamProxyConfig? upstream,
+    Map<String, List<String>> tunControlAddresses = const {},
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
   }) async {
@@ -109,16 +111,36 @@ class RustSshEngine
       checkCancelled();
       if (gateway == null) throw const SshEngineException('所选网关不可用');
       if (gateway.host.gatewayType == GatewayType.ssh) {
-        sshGateway = await connect(
+        final hostname = normalizeTunControlHostname(gateway.host.hostname);
+        sshGateway = await _connect(
           gateway.host,
           gateway.credentials,
           verifyHostKey: verifyHostKey,
           cancelled: cancelled,
+          directAddresses: tunControlAddresses[hostname] ?? const [],
         ) as _RustEngineSession;
       }
       checkCancelled();
+      final interfaces = config.usesTun && tunControlAddresses.isNotEmpty
+          ? await NetworkInterface.list(
+              includeLoopback: true,
+              includeLinkLocal: true,
+            )
+          : const <NetworkInterface>[];
+      final tunLocalAddresses = {
+        for (final interface in interfaces)
+          for (final address in interface.addresses)
+            InternetAddress.fromRawAddress(address.rawAddress).address,
+      }.toList();
+      checkCancelled();
       id = await proxy.proxyStart(
-        configJson: jsonEncode(config.toEngineJson(upstream: upstream)),
+        configJson: jsonEncode(
+          config.toEngineJson(
+            upstream: upstream,
+            tunControlAddresses: tunControlAddresses,
+            tunLocalAddresses: tunLocalAddresses,
+          ),
+        ),
         sshGatewayId: sshGateway?._sessionId,
         pageGateway: gateway.host.gatewayType == GatewayType.page
             ? _pageSettings(gateway)
@@ -202,6 +224,21 @@ class RustSshEngine
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+  }) => _connect(
+    host,
+    credentials,
+    verifyHostKey: verifyHostKey,
+    cancelled: cancelled,
+    gateway: gateway,
+  );
+
+  Future<SshEngineSession> _connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+    List<String> directAddresses = const [],
   }) async {
     if (host.isDesktop) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
@@ -230,6 +267,23 @@ class RustSshEngine
       if (verifyHostKey == null) {
         throw const SshEngineException('未配置主机密钥校验，已拒绝连接');
       }
+      Future<rust.SshHandshake> handshakeDirect(Host endpoint) async {
+        final addresses =
+            identical(endpoint, host) && directAddresses.isNotEmpty
+            ? directAddresses
+            : [endpoint.hostname];
+        AnyhowException? lastError;
+        for (final address in addresses) {
+          if (wasCancelled) throw const SshEngineException('连接已取消');
+          try {
+            return await rust.sshHandshake(host: address, port: endpoint.port);
+          } on AnyhowException catch (error) {
+            lastError = error;
+          }
+        }
+        throw lastError!;
+      }
+
       Future<int> connectEndpoint(
         Host endpoint,
         SshCredentials login, {
@@ -244,10 +298,7 @@ class RustSshEngine
                 gateway: pageGateway,
               )
             : gatewayId == null
-            ? await rust.sshHandshake(
-                host: endpoint.hostname,
-                port: endpoint.port,
-              )
+            ? await handshakeDirect(endpoint)
             : await rust.sshHandshakeViaGateway(
                 host: endpoint.hostname,
                 port: endpoint.port,

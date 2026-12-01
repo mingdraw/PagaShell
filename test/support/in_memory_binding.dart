@@ -20,6 +20,7 @@ import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/repositories/folder_repository.dart';
@@ -62,6 +63,7 @@ class InMemoryBinding extends Bindings {
     this.vncEngine,
     this.knownHosts,
     this.systemProxy,
+    this.proxyTun,
     AppWindow? appWindow,
     SystemTray? systemTray,
     LocalFileRepository? localFiles,
@@ -78,6 +80,7 @@ class InMemoryBinding extends Bindings {
   final VncEngine? vncEngine;
   final KnownHostRepository? knownHosts;
   final SystemProxy? systemProxy;
+  final ProxyTun? proxyTun;
   final AppWindow appWindow;
   final SystemTray systemTray;
   final SecretStore secretStore;
@@ -116,6 +119,7 @@ class InMemoryBinding extends Bindings {
         vncEngine: vncEngine,
         knownHosts: knownHosts,
         systemProxy: systemProxy,
+        proxyTun: proxyTun,
         shouldCloseTerminalOnDisconnect: () =>
             settings.closeTerminalOnDisconnect.value,
       ),

@@ -14,6 +14,8 @@ import '../../application/session/session_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
+import '../../domain/proxy/proxy_tun.dart';
+import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
@@ -70,6 +72,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   final _rulesScroll = ScrollController();
   late ProxyMode _mode;
   late bool _httpEnabled, _socksEnabled, _autoSystemProxy, _chainSystemProxy;
+  late bool _tunEnabled;
   int _lastValidHttpPort = 18080;
   int _lastValidSocksPort = 1080;
   List<_RuleEditor> _rules = [];
@@ -88,6 +91,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     _gateways = Get.find<GatewayController>();
     _ruleSearch.addListener(_onRuleSearchChanged);
     _load(widget.session.host.proxyConfig);
+    unawaited(Get.find<SessionController>().refreshTunInstallation());
   }
 
   void _onRuleSearchChanged() {
@@ -101,6 +105,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     _socksEnabled = config.socks5Enabled;
     _autoSystemProxy = config.autoSystemProxy;
     _chainSystemProxy = config.chainSystemProxy;
+    _tunEnabled = config.tunEnabled;
     // 兼容旧配置：只启用 HTTPS 时沿用其端口，否则优先沿用 HTTP 端口。
     _lastValidHttpPort = !config.httpEnabled && config.httpsEnabled
         ? config.httpsPort
@@ -115,6 +120,9 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   @override
   void didUpdateWidget(covariant DynamicProxyPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      unawaited(Get.find<SessionController>().refreshTunInstallation());
+    }
     if (!_dirty &&
         _pendingSave == null &&
         !_starting &&
@@ -196,11 +204,168 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       socks5Port: socksPort,
       autoSystemProxy: _autoSystemProxy,
       chainSystemProxy: _chainSystemProxy,
+      tunEnabled: _tunEnabled,
       rules: _ruleDraft(),
     );
     config.validate();
     return config;
   }
+
+  Future<void> _changeTunInstallation(
+    SessionController controller, {
+    required bool install,
+  }) async {
+    try {
+      await controller.changeTunInstallation(install: install);
+      if (!mounted) return;
+      if (!install && _tunEnabled) {
+        setState(() => _tunEnabled = false);
+        _changed();
+      }
+      setState(() => _error = null);
+    } on SystemProxyException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    }
+  }
+
+  Widget _proxyOptions(
+    SessionController controller, {
+    required bool editable,
+  }) => Obx(() {
+    final installation = controller.tunInstallation;
+    final installationAction = controller.tunInstallationAction;
+    final changing = installationAction != null;
+    final installed = installation == ProxyTunInstallation.installed;
+    final isUninstallAction = changing
+        ? installationAction == TunInstallationAction.uninstall
+        : installed;
+    final canEdit = editable && !changing;
+    final canChangeInstallation = canEdit && !controller.virtualAdapterInUse;
+    final showAction =
+        changing ||
+        (editable &&
+            installation != null &&
+            installation != ProxyTunInstallation.unavailable);
+    final (actionLabel, actionIcon) = switch (installation) {
+      ProxyTunInstallation.installed => ('卸载虚拟网卡'.tr, AppIcons.trash2),
+      ProxyTunInstallation.updateRequired => ('更新虚拟网卡'.tr, AppIcons.rotateCw),
+      _ => ('安装虚拟网卡'.tr, AppIcons.download),
+    };
+    final statusLabel = (switch (installationAction) {
+      TunInstallationAction.install => '正在安装虚拟网卡',
+      TunInstallationAction.update => '正在更新虚拟网卡',
+      TunInstallationAction.uninstall => '正在卸载虚拟网卡',
+      null => switch (installation) {
+        null => '正在检查虚拟网卡',
+        ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
+        ProxyTunInstallation.notInstalled => '虚拟网卡未安装',
+        ProxyTunInstallation.updateRequired => '虚拟网卡组件待更新',
+        ProxyTunInstallation.installed => '虚拟网卡已安装',
+      },
+    }).tr;
+    final tunHint = '虚拟网卡模式将接替系统全部流量'.tr;
+    return Wrap(
+      spacing: 16,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        shadcn.Checkbox(
+          key: const ValueKey('proxy-auto-system'),
+          state: _autoSystemProxy
+              ? shadcn.CheckboxState.checked
+              : shadcn.CheckboxState.unchecked,
+          onChanged: editable
+              ? (state) {
+                  setState(
+                    () => _autoSystemProxy =
+                        state == shadcn.CheckboxState.checked,
+                  );
+                  _changed();
+                }
+              : null,
+          trailing: Text('系统代理'.tr),
+        ),
+        if (_autoSystemProxy)
+          shadcn.Checkbox(
+            key: const ValueKey('proxy-chain-system'),
+            state: _chainSystemProxy
+                ? shadcn.CheckboxState.checked
+                : shadcn.CheckboxState.unchecked,
+            onChanged: editable
+                ? (state) {
+                    setState(
+                      () => _chainSystemProxy =
+                          state == shadcn.CheckboxState.checked,
+                    );
+                    _changed();
+                  }
+                : null,
+            trailing: Text('串联已有系统代理'.tr),
+          ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
+          children: [
+            shadcn.Checkbox(
+              key: const ValueKey('proxy-tun'),
+              state: _tunEnabled
+                  ? shadcn.CheckboxState.checked
+                  : shadcn.CheckboxState.unchecked,
+              onChanged: canEdit && (_tunEnabled || (installed && _httpEnabled))
+                  ? (state) {
+                      setState(
+                        () =>
+                            _tunEnabled = state == shadcn.CheckboxState.checked,
+                      );
+                      _changed();
+                    }
+                  : null,
+              trailing: Text('虚拟网卡模式'.tr),
+            ),
+            shadcn.Tooltip(
+              key: const ValueKey('proxy-tun-help'),
+              tooltip: (_) => shadcn.TooltipContainer(child: Text(tunHint)),
+              child: AppIcon(
+                AppIcons.circleHelp,
+                size: 14,
+                semanticLabel: tunHint,
+              ),
+            ),
+          ],
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showAction)
+              AppIconButton(
+                key: ValueKey(
+                  isUninstallAction
+                      ? 'proxy-tun-uninstall'
+                      : 'proxy-tun-install',
+                ),
+                icon: changing
+                    ? const SizedBox.square(
+                        dimension: 16,
+                        child: shadcn.CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                        ),
+                      )
+                    : AppIcon(actionIcon, size: 16),
+                semanticLabel: changing ? statusLabel : actionLabel,
+                tooltip: changing ? null : actionLabel,
+                onPressed: canChangeInstallation
+                    ? () => _changeTunInstallation(
+                        controller,
+                        install: !installed,
+                      )
+                    : null,
+              ),
+            Flexible(child: Text(statusLabel)),
+          ],
+        ),
+      ],
+    );
+  });
 
   List<ProxyRule> _ruleDraft() => List.unmodifiable([
     for (final row in _rules)
@@ -315,6 +480,21 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     if (_starting || widget.session.phase.isAlive) return;
     setState(() => _starting = true);
     try {
+      if (_tunEnabled) {
+        final controller = Get.find<SessionController>();
+        await controller.refreshTunInstallation();
+        if (!mounted) return;
+        final error = switch (controller.tunInstallation) {
+          ProxyTunInstallation.installed => null,
+          ProxyTunInstallation.updateRequired => '请先更新虚拟网卡组件',
+          ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
+          _ => '请先安装虚拟网卡组件',
+        };
+        if (error != null) {
+          setState(() => _error = error);
+          return;
+        }
+      }
       final host = await _save(forStart: true);
       if (host == null || !mounted) return;
       await connectToHost(
@@ -1101,6 +1281,15 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                         color: colors.mutedForeground,
                       ),
                     ),
+                  if (session.host.proxyConfig.usesTun &&
+                      !controller.proxyNeedsCleanup(session.id))
+                    Text(
+                      '虚拟网卡模式已启用'.tr,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
                   Text(
                     (canHotReload
                             ? '运行中协议端口与系统代理已锁定，代理模式与规则支持热更新'
@@ -1196,46 +1385,6 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           const SizedBox(height: 8),
           Builder(
             builder: (context) {
-              final autoSystemProxy = Wrap(
-                spacing: 16,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  shadcn.Checkbox(
-                    key: const ValueKey('proxy-auto-system'),
-                    state: _autoSystemProxy
-                        ? shadcn.CheckboxState.checked
-                        : shadcn.CheckboxState.unchecked,
-                    onChanged: listenerEditable
-                        ? (state) {
-                            setState(
-                              () => _autoSystemProxy =
-                                  state == shadcn.CheckboxState.checked,
-                            );
-                            _changed();
-                          }
-                        : null,
-                    trailing: Text('系统代理'.tr),
-                  ),
-                  if (_autoSystemProxy)
-                    shadcn.Checkbox(
-                      key: const ValueKey('proxy-chain-system'),
-                      state: _chainSystemProxy
-                          ? shadcn.CheckboxState.checked
-                          : shadcn.CheckboxState.unchecked,
-                      onChanged: listenerEditable
-                          ? (state) {
-                              setState(
-                                () => _chainSystemProxy =
-                                    state == shadcn.CheckboxState.checked,
-                              );
-                              _changed();
-                            }
-                          : null,
-                      trailing: Text('串联已有系统代理'.tr),
-                    ),
-                ],
-              );
               final platform = shadcn.Theme.of(context).platform;
               final envCommand = _terminalProxyCommand(platform);
               final needsCleanup = controller.proxyNeedsCleanup(session.id);
@@ -1322,7 +1471,10 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
               return Column(
                 spacing: 10,
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [autoSystemProxy, actions],
+                children: [
+                  _proxyOptions(controller, editable: listenerEditable),
+                  actions,
+                ],
               );
             },
           ),

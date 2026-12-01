@@ -48,6 +48,7 @@ pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const HTTP: u8 = 1;
 const HTTPS: u8 = 2;
 const SOCKS: u8 = 4;
+const ADAPTER_ROUTE_HEADER: &str = "x-pagashell-adapter-route";
 
 fn interleave_addresses(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut v6 = addresses.iter().copied().filter(SocketAddr::is_ipv6);
@@ -218,6 +219,8 @@ struct Config {
     socks5_port: u16,
     rules: Vec<RuleSpec>,
     upstream: Option<UpstreamConfig>,
+    tun_control_addresses: HashMap<String, Vec<IpAddr>>,
+    tun_local_addresses: HashSet<IpAddr>,
 }
 
 impl Default for Config {
@@ -232,6 +235,8 @@ impl Default for Config {
             socks5_port: 1080,
             rules: Vec::new(),
             upstream: None,
+            tun_control_addresses: HashMap::new(),
+            tun_local_addresses: HashSet::new(),
         }
     }
 }
@@ -953,6 +958,7 @@ struct DnsCacheState {
 #[derive(Default)]
 struct DnsCache {
     state: StdMutex<DnsCacheState>,
+    pinned: HashMap<String, Vec<IpAddr>>,
 }
 
 struct DnsInFlightGuard<'a> {
@@ -1002,6 +1008,9 @@ impl DnsCache {
 
     async fn resolve(&self, host: &str, port: u16) -> Result<Arc<[SocketAddr]>> {
         let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(addresses) = self.pinned.get(&key) {
+            return Ok(with_port(addresses, port));
+        }
         loop {
             let action = {
                 let mut guard = self.state.lock().unwrap();
@@ -1155,6 +1164,7 @@ pub(crate) struct Router {
     routing: StdRwLock<Arc<RoutingTable>>,
     local_ports: HashSet<u16>,
     gateway: Option<Gateway>,
+    tun_local_addresses: HashSet<IpAddr>,
     traffic: Arc<Traffic>,
     dns: DnsCache,
     http_pool: HttpPool,
@@ -1182,6 +1192,7 @@ impl Router {
             })),
             local_ports,
             gateway,
+            tun_local_addresses: HashSet::new(),
             traffic: Arc::default(),
             dns: DnsCache::default(),
             http_pool: HttpPool::default(),
@@ -1311,17 +1322,53 @@ impl Router {
     }
 
     async fn connect(&self, host: &str, port: u16, kind: TrafficKind) -> Result<Stream> {
+        self.connect_or_use_original_network(host, port, kind, false)
+            .await?
+            .context("代理目标连接失败")
+    }
+
+    fn uses_local_upstream(&self, endpoint: &UpstreamEndpoint) -> bool {
+        // A proxy on this machine can make outbound connections which are
+        // themselves captured by the adapter. Don't feed them back to it.
+        let local = |ip: IpAddr| ip.is_loopback() || self.tun_local_addresses.contains(&ip);
+        is_loopback_host(&endpoint.host)
+            || endpoint.host.parse::<IpAddr>().is_ok_and(local)
+            || self
+                .dns
+                .pinned
+                .get(&endpoint.host)
+                .is_some_and(|ips| ips.iter().copied().any(local))
+    }
+
+    async fn connect_or_use_original_network(
+        &self,
+        host: &str,
+        port: u16,
+        kind: TrafficKind,
+        allow_original_network: bool,
+    ) -> Result<Option<Stream>> {
         let routing = self.current_routing();
         let deadline = Instant::now() + OPEN_TIMEOUT;
         let io = timeout_at(deadline, async {
             let route = self.route_with(&routing, host, port, kind).await?;
-            self.dial_route(route, host, port, deadline).await
+            if allow_original_network {
+                match &route {
+                    Route::Direct | Route::Resolved(_) => return Ok(None),
+                    Route::Upstream(endpoint) if self.uses_local_upstream(endpoint) => {
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+            self.dial_route(route, host, port, deadline).await.map(Some)
         })
         .await
         .context("代理目标连接超时")??;
-        Ok(Box::new(MeteredStream {
-            io,
-            traffic: self.traffic.clone(),
+        Ok(io.map(|io| {
+            Box::new(MeteredStream {
+                io,
+                traffic: self.traffic.clone(),
+            }) as Stream
         }))
     }
 
@@ -1455,6 +1502,21 @@ pub(crate) async fn start(
     );
     ensure!(config.rules.len() <= 10000, "代理规则过多");
     ensure!(ssh_id.is_none() || page.is_none(), "网关配置无效");
+    ensure!(
+        config.tun_control_addresses.len() <= 64
+            && config
+                .tun_control_addresses
+                .values()
+                .all(|ips| !ips.is_empty())
+            && config
+                .tun_control_addresses
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+                <= 1024
+            && config.tun_local_addresses.len() <= 1024,
+        "虚拟网卡控制地址无效"
+    );
     let mut ports = BTreeMap::<u16, u8>::new();
     for (enabled, port, kind) in [
         (config.http_enabled, config.http_port, HTTP),
@@ -1478,18 +1540,21 @@ pub(crate) async fn start(
     } else {
         None
     };
-    let gateway = ssh_monitor
-        .clone()
-        .map(Gateway::Ssh)
-        .or(page.map(PageConnector::new).transpose()?.map(Gateway::Page));
+    let gateway = ssh_monitor.clone().map(Gateway::Ssh).or(page
+        .map(|gateway| {
+            let addresses = config
+                .tun_control_addresses
+                .get(&normalize_host(&gateway.server_host))
+                .map(|ips| with_port(ips, gateway.server_port));
+            PageConnector::with_addresses(gateway, addresses)
+        })
+        .transpose()?
+        .map(Gateway::Page));
     ensure!(gateway.is_some(), "所选网关不可用");
-    let router = Arc::new(Router::with_upstream(
-        config.mode,
-        rules,
-        upstream,
-        local_ports,
-        gateway,
-    ));
+    let mut router = Router::with_upstream(config.mode, rules, upstream, local_ports, gateway);
+    router.tun_local_addresses = config.tun_local_addresses;
+    router.dns.pinned = config.tun_control_addresses;
+    let router = Arc::new(router);
     let traffic = router.traffic.clone();
     let mut listeners = Vec::new();
     for (port, protocols) in ports {
@@ -1806,11 +1871,34 @@ async fn http(
                 "Invalid CONNECT destination\n",
             ));
         };
-        let Ok(mut target) = router.connect(&host, port, TrafficKind::Https).await else {
-            return Ok(response(
-                StatusCode::BAD_GATEWAY,
-                "Proxy target connection failed\n",
-            ));
+        // Only the local adapter requests an original-network decision, and
+        // only for the literal destination address seen in an IP packet.
+        let allow_original_network = !router.dns.pinned.is_empty()
+            && host.parse::<IpAddr>().is_ok()
+            && req.headers().get(ADAPTER_ROUTE_HEADER) == Some(&HeaderValue::from_static("select"));
+        let mut target = match router
+            .connect_or_use_original_network(
+                &host,
+                port,
+                TrafficKind::Https,
+                allow_original_network,
+            )
+            .await
+        {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                let mut result = response(StatusCode::CONFLICT, "");
+                result
+                    .headers_mut()
+                    .insert(ADAPTER_ROUTE_HEADER, HeaderValue::from_static("direct"));
+                return Ok(result);
+            }
+            Err(_) => {
+                return Ok(response(
+                    StatusCode::BAD_GATEWAY,
+                    "Proxy target connection failed\n",
+                ));
+            }
         };
         let upgrade = hyper::upgrade::on(&mut req);
         spawn(&tracker, &token, async move {

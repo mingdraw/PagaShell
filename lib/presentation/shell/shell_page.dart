@@ -56,6 +56,7 @@ class ShellPage extends StatefulWidget {
 class _ShellPageState extends State<ShellPage> with AppWindowListener {
   static const _windowChannel = MethodChannel('pagashell/window');
   static const _exitCleanupTimeout = Duration(seconds: 5);
+  static const _tunExitCleanupTimeout = Duration(seconds: 70);
 
   String? _fullscreenId;
   bool _fullscreenBusy = false;
@@ -393,6 +394,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     // are shared by the controller if their earlier cleanup is still running.
     final failure = await _waitForExitCleanup(
       Future<void>.sync(_sessions.closeForExit),
+      timeout: _sessions.hasProxyTunLease
+          ? _tunExitCleanupTimeout
+          : _exitCleanupTimeout,
     );
     if (failure != null && !await _confirmExit(_sessionExitIssues(failure))) {
       return false;
@@ -423,9 +427,12 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }),
   );
 
-  Future<Object?> _waitForExitCleanup(Future<void> cleanup) async {
+  Future<Object?> _waitForExitCleanup(
+    Future<void> cleanup, {
+    Duration timeout = _exitCleanupTimeout,
+  }) async {
     try {
-      await cleanup.timeout(_exitCleanupTimeout);
+      await cleanup.timeout(timeout);
       return null;
     } on Object catch (failure) {
       return failure;
@@ -453,7 +460,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
           SessionCloseStep.systemProxy => (
             reason: proxyError?.tr ?? _cleanupReason('恢复系统代理', failure),
             consequence:
-                '系统代理可能仍指向已停止的 PagaShell，导致浏览器等应用无法联网。可在系统设置中移除 PagaShell 的代理。'
+                (_sessions.hasProxyTunLease
+                        ? '虚拟网卡路由或 DNS 可能仍在生效，建议取消退出后重试停止代理。'
+                        : '系统代理可能仍指向已停止的 PagaShell，导致浏览器等应用无法联网。可在系统设置中移除 PagaShell 的代理。')
                     .tr,
           ),
           SessionCloseStep.dynamicProxy => _cleanupIssue(

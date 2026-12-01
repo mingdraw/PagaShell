@@ -29,9 +29,12 @@ class _SessionRuntime {
   Completer<void>? proxyStarting;
   DynamicProxySession? proxyHandle;
   SystemProxyLease? systemProxyLease;
+  ProxyTunLease? tunLease;
   UpstreamProxyConfig? chainedUpstream;
   bool proxyRestoreFailed = false;
   Future<void>? tabCloseRequest;
+
+  bool get hasNetworkProxy => systemProxyLease != null || tunLease != null;
 
   void cancelPending() {
     final cancellation = connectionCancel;

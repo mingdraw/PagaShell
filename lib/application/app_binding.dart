@@ -33,6 +33,7 @@ import '../infrastructure/db/drift_settings_repository.dart';
 import '../infrastructure/files/io_local_file_repository.dart';
 import '../infrastructure/files/system_clipboard.dart';
 import '../infrastructure/mcp/local_mcp_http_server.dart';
+import '../infrastructure/proxy/desktop_proxy_tun.dart';
 import '../infrastructure/proxy/desktop_system_proxy.dart';
 import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
@@ -119,6 +120,7 @@ class AppBinding extends Bindings {
         knownHosts: knownHosts,
         transfers: transfers,
         systemProxy: DesktopSystemProxy(),
+        proxyTun: DesktopProxyTun.forCurrentPlatform(),
         shouldCloseTerminalOnDisconnect: () =>
             settings.closeTerminalOnDisconnect.value,
       ),

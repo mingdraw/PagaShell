@@ -2,6 +2,7 @@
 """Verify native desktop binaries and package one GitHub Release asset."""
 
 import argparse
+import os
 import re
 import shutil
 import struct
@@ -52,8 +53,7 @@ def check_binary(path, platform, arch):
             subprocess.run(['lipo', str(path), '-verify_arch', expected], check=True)
 
 
-def package(platform, arch, version):
-    check_version(version)
+def desktop_paths(platform, arch):
     flutter_arch = 'x64' if arch == 'amd64' else 'arm64'
     if platform == 'linux':
         source = ROOT / 'build/linux' / flutter_arch / 'release/bundle'
@@ -67,6 +67,37 @@ def package(platform, arch, version):
         source = ROOT / 'build/macos/Build/Products/Release/pagashell.app'
         executable = source / 'Contents/MacOS/pagashell'
         rust_library = None  # Cargokit statically links Rust into the app.
+    return source, executable, rust_library
+
+
+def check_virtual_adapter(source, platform, arch):
+    if platform == 'macos':
+        directory = source / 'Contents/Helpers'
+    else:
+        directory = source / 'virtual_adapter'
+    name = 'pagashell-tun-helper.exe' if platform == 'windows' else 'pagashell-tun-helper'
+    adapter = directory / name
+    files = [adapter]
+    if platform == 'windows':
+        files.extend([directory / 'wintun.dll', directory / 'wintun.LICENSE.txt'])
+    if os.environ.get('PAGASHELL_BUNDLE_VIRTUAL_ADAPTER') == '0':
+        for file in files:
+            if file.exists():
+                raise ValueError(f'Unexpected virtual adapter payload: {file}')
+        return
+    for file in files:
+        if not file.is_file():
+            raise ValueError(f'Missing virtual adapter payload: {file}')
+    check_binary(adapter, platform, arch)
+    if platform == 'windows':
+        check_binary(directory / 'wintun.dll', platform, arch)
+    elif not os.access(adapter, os.X_OK):
+        raise ValueError(f'Virtual adapter is not executable: {adapter}')
+
+
+def package(platform, arch, version):
+    check_version(version)
+    source, executable, rust_library = desktop_paths(platform, arch)
 
     check_binary(executable, platform, arch)
     if rust_library is not None:
@@ -74,6 +105,7 @@ def package(platform, arch, version):
     if platform == 'windows':
         for library in source.glob('*.dll'):
             check_binary(library, platform, arch)
+    check_virtual_adapter(source, platform, arch)
 
     output = ROOT / 'dist'
     output.mkdir(exist_ok=True)
@@ -110,12 +142,19 @@ def package(platform, arch, version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check-version')
+    parser.add_argument('--check-virtual-adapter', action='store_true')
     parser.add_argument('--platform', choices=['linux', 'macos', 'windows'])
     parser.add_argument('--arch', choices=['amd64', 'arm64'])
     parser.add_argument('--version')
     args = parser.parse_args()
     if args.check_version:
         check_version(args.check_version)
+        return
+    if args.check_virtual_adapter:
+        if not args.platform or not args.arch:
+            parser.error('--platform and --arch are required to check the virtual adapter')
+        source, _, _ = desktop_paths(args.platform, args.arch)
+        check_virtual_adapter(source, args.platform, args.arch)
         return
     if not all([args.platform, args.arch, args.version]):
         parser.error('--platform, --arch and --version are required for packaging')

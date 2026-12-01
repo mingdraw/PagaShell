@@ -16,6 +16,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -23,6 +24,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/system_proxy_backend.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
+import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/proxy/clash_extension_dialog.dart';
@@ -31,6 +33,69 @@ import 'package:pagashell/presentation/proxy/v2ray_extension_dialog.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
+
+class _Tun implements ProxyTun, ProxyTunLease {
+  final ended = Completer<void>();
+  final events = <String>[];
+  bool failEnable = false;
+  bool failRestore = false;
+  ProxyTunInstallation installation = ProxyTunInstallation.installed;
+  bool failInstall = false;
+  Completer<void>? installGate;
+  Completer<void>? uninstallGate;
+  int installs = 0;
+  int uninstalls = 0;
+  VoidCallback? beforeRestore;
+
+  @override
+  Future<ProxyTunInstallation> inspectInstallation() async => installation;
+
+  @override
+  Future<void> install() async {
+    installs++;
+    await installGate?.future;
+    if (failInstall) {
+      throw const SystemProxyException('虚拟网卡安装未完成，请确认管理员授权后重试');
+    }
+    installation = ProxyTunInstallation.installed;
+  }
+
+  @override
+  Future<void> uninstall() async {
+    uninstalls++;
+    await uninstallGate?.future;
+    installation = ProxyTunInstallation.notInstalled;
+  }
+
+  @override
+  Future<ProxyTunLease> prepare(ProxyConfig config) async {
+    events.add('prepare');
+    return this;
+  }
+
+  @override
+  Future<Map<String, List<String>>> prepareControlHosts(
+    Iterable<String> hosts,
+  ) async => {
+    for (final host in hosts) host: ['192.0.2.21'],
+  };
+
+  @override
+  Future<void> enable({required Future<void> cancelled}) async {
+    events.add('enable');
+    if (failEnable) throw const SystemProxyException('TUN startup failed');
+  }
+
+  @override
+  Future<void> get done => ended.future;
+
+  @override
+  Future<void> restore() async {
+    beforeRestore?.call();
+    events.add('restore');
+    if (failRestore) throw const SystemProxyException('TUN restore failed');
+  }
+}
 
 class _Secrets extends InMemorySecretStore {
   int reads = 0;
@@ -103,6 +168,7 @@ class _Engine implements SshEngine, DynamicProxyEngine {
     ProxyConfig config, {
     SshGateway? gateway,
     UpstreamProxyConfig? upstream,
+    Map<String, List<String>> tunControlAddresses = const {},
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
   }) async {
@@ -211,6 +277,7 @@ void main() {
     WidgetTester tester, {
     Host host = _gateway,
     SystemProxy? systemProxy,
+    ProxyTun? proxyTun,
     KnownHostRepository? knownHosts,
   }) async {
     tester.view.physicalSize = const Size(1360, 1000);
@@ -227,6 +294,7 @@ void main() {
             sshEngine: engine,
             secretStore: secrets,
             systemProxy: systemProxy,
+            proxyTun: proxyTun,
             knownHosts: knownHosts,
           ),
           platform: TargetPlatform.macOS,
@@ -1175,6 +1243,221 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
+    await sessions.closeAll();
+  });
+
+  testWidgets('虚拟网卡默认关闭，启用后锁定规则', (tester) async {
+    final tun = _Tun();
+    final backend = _SystemBackend();
+    final host = _gateway.copyWith(
+      proxyConfig: const ProxyConfig(
+        mode: ProxyMode.rule,
+        autoSystemProxy: true,
+        rules: [
+          ProxyRule(type: ProxyRuleType.domainSuffix, value: 'corp.test'),
+        ],
+      ),
+    );
+    final (engine, _, sessions) = await pump(
+      tester,
+      host: host,
+      systemProxy: DesktopSystemProxy(backend: backend),
+      proxyTun: tun,
+    );
+    final id = sessions.openProxy(host);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('proxy-tun'));
+    expect(
+      tester.widget<shadcn.Checkbox>(toggle).state,
+      shadcn.CheckboxState.unchecked,
+    );
+    await tester.tap(toggle);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    final saved = await Get.find<GatewayController>().findSaved(host.id);
+    expect(saved?.proxyConfig.tunEnabled, isTrue);
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+    expect(tun.events, ['prepare', 'enable']);
+    expect(sessions.canHotReloadProxy(id), isFalse);
+    expect(find.text('虚拟网卡模式已启用'), findsOneWidget);
+    expect(tester.widget<shadcn.Checkbox>(toggle).onChanged, isNull);
+    tun.beforeRestore = () {
+      expect(engine.proxies.single.closed, isFalse);
+      expect(backend.events, ['enable']);
+    };
+    await tester.tap(find.text('停止代理'));
+    await tester.pumpAndSettle();
+    expect(tun.events.last, 'restore');
+    expect(backend.events, ['enable', 'restore']);
+    expect(engine.proxies.single.closed, isTrue);
+    await sessions.closeAll();
+  });
+
+  testWidgets('虚拟网卡可独立于系统代理安装、启用和卸载', (tester) async {
+    final installGate = Completer<void>();
+    final uninstallGate = Completer<void>();
+    final tun = _Tun()
+      ..installation = ProxyTunInstallation.notInstalled
+      ..installGate = installGate
+      ..uninstallGate = uninstallGate
+      ..failInstall = true;
+    final systemProxy = _SystemBackend();
+    final (engine, _, sessions) = await pump(
+      tester,
+      systemProxy: DesktopSystemProxy(backend: systemProxy),
+      proxyTun: tun,
+    );
+    sessions.openProxy(_gateway);
+    await tester.pumpAndSettle();
+    final system = find.byKey(const ValueKey('proxy-auto-system'));
+    final toggle = find.byKey(const ValueKey('proxy-tun'));
+    final install = find.byKey(const ValueKey('proxy-tun-install'));
+    final uninstall = find.byKey(const ValueKey('proxy-tun-uninstall'));
+    final notInstalled = find.text('虚拟网卡未安装');
+    expect(notInstalled, findsOneWidget);
+    final installRect = tester.getRect(install);
+    expect(installRect.right, closeTo(tester.getRect(notInstalled).left, 0.5));
+    expect(
+      tester.getCenter(toggle).dy,
+      closeTo(tester.getCenter(system).dy, 0.5),
+    );
+    expect(tester.widget<AppIconButton>(install).tooltip, '安装虚拟网卡');
+    expect(tester.widget<shadcn.Checkbox>(toggle).onChanged, isNull);
+    await capture(tester, 'proxy-virtual-adapter-install');
+    final help = find.byKey(const ValueKey('proxy-tun-help'));
+    const helpText = '虚拟网卡模式将接替系统全部流量';
+    expect(find.text(helpText), findsNothing);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(help));
+    await tester.pump();
+    expect(
+      tester.binding.mouseTracker.debugDeviceActiveCursor(1),
+      SystemMouseCursors.basic,
+    );
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text(helpText), findsOneWidget);
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    await tester.tap(install);
+    await tester.pump();
+    expect(tun.installs, 1);
+    expect(find.text('正在安装虚拟网卡'), findsOneWidget);
+    expect(tester.getRect(install), installRect);
+    expect(tester.widget<AppIconButton>(install).onPressed, isNull);
+    expect(
+      find.descendant(
+        of: install,
+        matching: find.byType(shadcn.CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
+    await tester.tapAt(installRect.center);
+    await tester.pump();
+    expect(tun.installs, 1);
+    installGate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('虚拟网卡安装未完成，请确认管理员授权后重试'), findsOneWidget);
+    expect(tester.widget<shadcn.Checkbox>(toggle).onChanged, isNull);
+
+    tun.failInstall = false;
+    await tester.tap(install);
+    await tester.pumpAndSettle();
+    final installed = find.text('虚拟网卡已安装');
+    expect(installed, findsOneWidget);
+    expect(
+      tester.getRect(uninstall).right,
+      closeTo(tester.getRect(installed).left, 0.5),
+    );
+    expect(tester.widget<AppIconButton>(uninstall).tooltip, '卸载虚拟网卡');
+    await tester.tapAt(tester.getCenter(help));
+    await tester.pump();
+    expect(
+      tester.widget<shadcn.Checkbox>(toggle).state,
+      shadcn.CheckboxState.unchecked,
+    );
+    expect(engine.proxies, isEmpty);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+
+    await tester.tap(system);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<shadcn.Checkbox>(toggle).state,
+      shadcn.CheckboxState.checked,
+    );
+    await tester.tap(system);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<shadcn.Checkbox>(toggle).state,
+      shadcn.CheckboxState.checked,
+    );
+    expect(installed, findsOneWidget);
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+    expect(find.text('虚拟网卡模式已启用'), findsOneWidget);
+    expect(engine.configs.single.usesTun, isTrue);
+    expect(engine.configs.single.autoSystemProxy, isFalse);
+    expect(tun.events, ['prepare', 'enable']);
+    expect(systemProxy.events, isEmpty);
+    expect(uninstall, findsNothing);
+    await tester.tap(find.text('停止代理'));
+    await tester.pumpAndSettle();
+    expect(tun.events, ['prepare', 'enable', 'restore']);
+    expect(systemProxy.events, isEmpty);
+
+    await tester.tap(uninstall);
+    await tester.pump();
+    expect(find.text('正在卸载虚拟网卡'), findsOneWidget);
+    expect(tester.widget<AppIconButton>(uninstall).onPressed, isNull);
+    uninstallGate.complete();
+    await tester.pumpAndSettle();
+    expect(tun.installs, 2);
+    expect(tun.uninstalls, 1);
+    expect(find.text('虚拟网卡未安装'), findsOneWidget);
+    expect(
+      tester.widget<shadcn.Checkbox>(toggle).state,
+      shadcn.CheckboxState.unchecked,
+    );
+    await sessions.closeAll();
+  });
+
+  testWidgets('TUN 启动和恢复失败保留可重试的监听，恢复后才关闭', (tester) async {
+    final tun = _Tun()
+      ..failEnable = true
+      ..failRestore = true;
+    final backend = _SystemBackend();
+    final host = _gateway.copyWith(
+      proxyConfig: const ProxyConfig(
+        mode: ProxyMode.rule,
+        autoSystemProxy: true,
+        tunEnabled: true,
+        rules: [ProxyRule(type: ProxyRuleType.ip, value: '10.200.0.1')],
+      ),
+    );
+    final (engine, _, sessions) = await pump(
+      tester,
+      host: host,
+      systemProxy: DesktopSystemProxy(backend: backend),
+      proxyTun: tun,
+    );
+    final id = sessions.openProxy(host);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+    expect(tun.events, ['prepare', 'enable', 'restore']);
+    expect(sessions.proxyNeedsCleanup(id), isTrue);
+    expect(backend.events, ['enable']);
+    expect(engine.proxies.single.closed, isFalse);
+    tun.failRestore = false;
+    await tester.tap(find.byKey(const ValueKey('proxy-retry-cleanup')));
+    await tester.pumpAndSettle();
+    expect(tun.events, ['prepare', 'enable', 'restore', 'restore']);
+    expect(backend.events, ['enable', 'restore']);
+    expect(engine.proxies.single.closed, isTrue);
     await sessions.closeAll();
   });
 

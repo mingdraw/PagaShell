@@ -56,6 +56,7 @@ class ProxyConfig {
     this.socks5Port = 1080,
     this.autoSystemProxy = false,
     this.chainSystemProxy = true,
+    this.tunEnabled = false,
     this.rules = const [],
   });
 
@@ -68,7 +69,10 @@ class ProxyConfig {
   final int socks5Port;
   final bool autoSystemProxy;
   final bool chainSystemProxy;
+  final bool tunEnabled;
   final List<ProxyRule> rules;
+
+  bool get usesTun => tunEnabled;
 
   void validate({bool forStart = false}) {
     for (final port in [httpPort, httpsPort, socks5Port]) {
@@ -78,6 +82,9 @@ class ProxyConfig {
     }
     if (forStart && !httpEnabled && !httpsEnabled && !socks5Enabled) {
       throw StateError('请至少启用一种代理协议');
+    }
+    if (forStart && usesTun && !httpsEnabled) {
+      throw StateError('虚拟网卡模式需要启用 HTTP(S)');
     }
     if (rules.length > 10000) throw StateError('代理规则过多');
     for (final rule in rules) {
@@ -93,10 +100,15 @@ class ProxyConfig {
       socks5Enabled == other.socks5Enabled &&
       socks5Port == other.socks5Port &&
       autoSystemProxy == other.autoSystemProxy &&
-      chainSystemProxy == other.chainSystemProxy;
+      chainSystemProxy == other.chainSystemProxy &&
+      tunEnabled == other.tunEnabled;
 
   /// Only listener/routing settings cross the strict Rust configuration boundary.
-  Map<String, Object?> toEngineJson({UpstreamProxyConfig? upstream}) => {
+  Map<String, Object?> toEngineJson({
+    UpstreamProxyConfig? upstream,
+    Map<String, List<String>> tunControlAddresses = const {},
+    List<String> tunLocalAddresses = const [],
+  }) => {
     'mode': mode.name,
     'httpEnabled': httpEnabled,
     'httpPort': httpPort,
@@ -107,12 +119,17 @@ class ProxyConfig {
     'rules': rules.map((r) => r.toJson()).toList(),
     if (upstream != null && upstream.hasEndpoint)
       'upstream': upstream.toEngineJson(),
+    if (usesTun && tunControlAddresses.isNotEmpty)
+      'tunControlAddresses': tunControlAddresses,
+    if (usesTun && tunLocalAddresses.isNotEmpty)
+      'tunLocalAddresses': tunLocalAddresses,
   };
 
   Map<String, Object?> toJson() => {
     ...toEngineJson(),
     'autoSystemProxy': autoSystemProxy,
     'chainSystemProxy': chainSystemProxy,
+    'tunEnabled': tunEnabled,
   };
 
   factory ProxyConfig.fromJson(Map<String, dynamic> json) {
@@ -128,6 +145,7 @@ class ProxyConfig {
       socks5Port: json['socks5Port'] as int? ?? 1080,
       autoSystemProxy: json['autoSystemProxy'] as bool? ?? false,
       chainSystemProxy: json['chainSystemProxy'] as bool? ?? true,
+      tunEnabled: json['tunEnabled'] as bool? ?? false,
       rules: List.unmodifiable(
         (json['rules'] as List<dynamic>? ?? []).map(
           (r) => ProxyRule.fromJson(r as Map<String, dynamic>),
