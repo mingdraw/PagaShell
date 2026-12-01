@@ -71,6 +71,32 @@ END_PORTS
     });
   }
 
+  test('ss 保留网卡限定的通配地址和带符号的网卡名', () {
+    final sample = parseNetworkPorts('''PAGA_NETWORK_PORTS_V1
+ACCESS LIMITED
+SS4
+tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*
+udp    UNCONN     0      0                        *%virbr0:67                                          *:* users:(("dnsmasq",pid=42,fd=3))
+udp UNCONN 0 0 0.0.0.0%lan+0:68 0.0.0.0:*
+SS6
+udp UNCONN 0 0 *%lan+0:546 *:*
+tcp LISTEN 0 128 [fe80::1]%lan@wan:8080 [::]:*
+END_PORTS
+''');
+    expect(sample.limited, isTrue);
+    expect(sample.ports.map((port) => port.port), [22, 67, 68, 546, 8080]);
+    expect(
+      sample.ports.map((port) => port.addresses.single.endpoint(port.port)),
+      [
+        '0.0.0.0:22',
+        '0.0.0.0%virbr0:67',
+        '0.0.0.0%lan+0:68',
+        '[::%lan+0]:546',
+        '[fe80::1%lan@wan]:8080',
+      ],
+    );
+  });
+
   test('IPv6 区域标识的括号或后缀损坏时仍报错', () {
     for (final host in [
       '[fe80::1]ens18',

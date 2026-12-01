@@ -4874,11 +4874,23 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     #[tokio::test]
     async fn network_ports_use_separate_readonly_channels_and_sanitize_failures() {
         use crate::api::network_ports::ssh_read_network_ports;
+        let frame = b"PAGA_NETWORK_PORTS_V1\nACCESS LIMITED\nSS4\nSS6\nEND_PORTS\n";
         for (code, output, error) in [
+            (0, frame.to_vec(), None),
             (
                 0,
-                b"PAGA_NETWORK_PORTS_V1\nACCESS FULL\nSS4\nSS6\nEND_PORTS\n".to_vec(),
+                [b"server greeting\n".as_slice(), frame, b"session notice\n"].concat(),
                 None,
+            ),
+            (
+                0,
+                b"server greeting\nPAGA_NETWORK_PORTS_V1\nACCESS LIMITED\nSS4\n".to_vec(),
+                Some("网络端口数据格式无效，请重试"),
+            ),
+            (
+                0,
+                [frame.as_slice(), frame].concat(),
+                Some("网络端口数据格式无效，请重试"),
             ),
             (
                 64,
@@ -4901,7 +4913,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 Some("网络端口数据过大，无法读取"),
             ),
         ] {
-            let expected = output.clone();
             let (id, task) = process_test_connection(StatusServer {
                 output,
                 exit_code: code,
@@ -4915,7 +4926,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             if let Some(message) = error {
                 assert_eq!(result.unwrap_err().to_string(), message);
             } else {
-                assert_eq!(result.unwrap().as_bytes(), expected);
+                assert_eq!(result.unwrap().as_bytes(), frame);
             }
             assert!(rx.try_recv().is_err());
             ssh_write(id, b"echo shell-still-open\n".to_vec())

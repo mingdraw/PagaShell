@@ -16,6 +16,25 @@ const POLICY: ReadOnlyExecPolicy = ReadOnlyExecPolicy {
     incomplete: "网络端口查询未完成，请重试",
 };
 
+fn network_ports_frame(output: &str) -> Option<&str> {
+    // A remote shell can print startup or logout messages on the exec stdout.
+    // Keep exactly one complete frame, with both markers on their own lines.
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        let next = offset + line.len();
+        match line.trim_end_matches(['\r', '\n']) {
+            "PAGA_NETWORK_PORTS_V1" if start.is_none() => start = Some(offset),
+            "END_PORTS" if start.is_some() && end.is_none() => end = Some(next),
+            "PAGA_NETWORK_PORTS_V1" | "END_PORTS" => return None,
+            _ => {}
+        }
+        offset = next;
+    }
+    output.get(start?..end?)
+}
+
 /// 固定只读命令，独立 exec 通道，无 PTY，不读取进程命令行参数。
 pub async fn ssh_read_network_ports(session_id: u32) -> Result<String> {
     let probe = should_probe_sudo(session_id, SudoProbe::Ports);
@@ -26,11 +45,13 @@ pub async fn ssh_read_network_ports(session_id: u32) -> Result<String> {
     let (output, code) = read_only_exec(session_id, command, &POLICY, 2 * 1024 * 1024).await?;
     match code {
         0 => {
-            let output = String::from_utf8_lossy(&output).into_owned();
-            if probe && output.lines().nth(1) == Some("ACCESS LIMITED") {
+            let output = String::from_utf8_lossy(&output);
+            let frame = network_ports_frame(&output)
+                .ok_or_else(|| anyhow!("网络端口数据格式无效，请重试"))?;
+            if probe && frame.lines().nth(1) == Some("ACCESS LIMITED") {
                 defer_sudo_probe(session_id, SudoProbe::Ports);
             }
-            Ok(output)
+            Ok(frame.to_owned())
         }
         64 => Err(anyhow!("网络端口仅支持 Linux 和 macOS")),
         69 => Err(anyhow!("未找到端口采集工具，请安装 ss 或 lsof")),

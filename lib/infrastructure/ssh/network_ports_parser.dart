@@ -8,8 +8,9 @@ final _ssRow = RegExp(
 );
 final _ssProcess = RegExp(r'\("((?:\\.|[^"\\])*)",pid=(\d+),');
 final _controls = RegExp(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]');
-final _ipv6 = RegExp(r'^[0-9a-fA-F:.]+(?:%[a-zA-Z0-9_.:-]+)?$');
-final _ipv4 = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}(?:%[a-zA-Z0-9_.:-]+)?$');
+final _ipv6 = RegExp(r'^[0-9a-fA-F:.]+$');
+final _ipv4 = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
+final _scope = RegExp(r'^[^\s/%\[\]]+$');
 
 NetworkPortsSnapshot parseNetworkPorts(String raw) {
   try {
@@ -135,21 +136,30 @@ _Binding _binding(
     // ss may place the interface outside the brackets: [fe80::1]%ens18.
     host = '${host.substring(1, end)}$suffix';
   }
+  // ss can also append the interface to a wildcard address: *%eth0.
+  final scopeStart = host.indexOf('%');
+  final scope = scopeStart < 0 ? '' : host.substring(scopeStart);
+  if (scopeStart >= 0) {
+    if (!_scope.hasMatch(scope.substring(1)) || _controls.hasMatch(scope)) {
+      _invalid();
+    }
+    host = host.substring(0, scopeStart);
+  }
   if (host == '*') host = ipv6 ? '::' : '0.0.0.0';
   // lsof can report an IPv6 socket's mapped address as a plain IPv4 literal.
   if (ipv6 && _ipv4.hasMatch(host)) ipv6 = false;
   if (ipv6) {
     if (!host.contains(':') || !_ipv6.hasMatch(host)) _invalid();
   } else {
-    final octets = host.split('%').first.split('.');
-    if (!_ipv4.hasMatch(host) || octets.any((v) => int.parse(v) > 255)) {
+    if (!_ipv4.hasMatch(host) ||
+        host.split('.').any((v) => int.parse(v) > 255)) {
       _invalid();
     }
   }
   return _Binding(
     protocol,
     port,
-    NetworkPortAddress(address: host, ipv6: ipv6),
+    NetworkPortAddress(address: '$host$scope', ipv6: ipv6),
     processes,
   );
 }
