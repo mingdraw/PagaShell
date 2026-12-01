@@ -19,6 +19,7 @@ class AppTextFormField extends FormField<String> {
     List<TextInputFormatter>? inputFormatters,
     int? maxLines = 1,
     int? minLines,
+    ValueChanged<String>? onChanged,
     ValueChanged<String>? onFieldSubmitted,
     super.enabled = true,
     super.autovalidateMode,
@@ -79,7 +80,10 @@ class AppTextFormField extends FormField<String> {
                      onChanged: (value) {
                        // shadcn 0.0.55 retains an external controller listener
                        // after disposal when conditional form fields are removed.
-                       if (state.mounted) state.didChange(value);
+                       if (state.mounted) {
+                         state.didChange(value);
+                         onChanged?.call(value);
+                       }
                      },
                      onSubmitted: onFieldSubmitted,
                      border: state.hasError
