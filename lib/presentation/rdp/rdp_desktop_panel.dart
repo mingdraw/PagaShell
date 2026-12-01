@@ -41,6 +41,7 @@ class RdpDesktopPanel extends StatefulWidget {
     this.fullscreen = false,
     this.fullscreenBusy = false,
     this.onToggleFullscreen,
+    this.onCloseFullscreenTab,
     this.protocolLabel = 'RDP',
     this.dynamicResolution = true,
   });
@@ -50,6 +51,7 @@ class RdpDesktopPanel extends StatefulWidget {
   final bool fullscreen;
   final bool fullscreenBusy;
   final VoidCallback? onToggleFullscreen;
+  final VoidCallback? onCloseFullscreenTab;
   final String protocolLabel;
   final bool dynamicResolution;
   @override
@@ -1074,15 +1076,25 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             : shadcn.ButtonSize.normal,
         child: const Text('Ctrl+Alt+Del'),
       ),
-      if (widget.fullscreen)
+      if (widget.fullscreen) ...[
         shadcn.OutlineButton(
           key: const ValueKey('rdp-exit-fullscreen'),
           onPressed: widget.fullscreenBusy ? null : widget.onToggleFullscreen,
           size: shadcn.ButtonSize.small,
           leading: const AppIcon(AppIcons.minimize, size: 15),
           child: Text('退出全屏'.tr),
-        )
-      else
+        ),
+        if (widget.onCloseFullscreenTab != null)
+          AppIconButton(
+            key: const ValueKey('rdp-fullscreen-close'),
+            semanticLabel: '关闭当前标签'.tr,
+            tooltip: '关闭当前标签'.tr,
+            icon: const AppIcon(AppIcons.x, size: 16),
+            onPressed: widget.fullscreenBusy
+                ? null
+                : widget.onCloseFullscreenTab,
+          ),
+      ] else
         AppIconButton(
           key: const ValueKey('rdp-enter-fullscreen'),
           semanticLabel: '全屏（Ctrl+Alt+Enter）'.tr,

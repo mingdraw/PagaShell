@@ -14,6 +14,7 @@ import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_resolution.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rdp_connection_error.dart';
+import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_menu.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
@@ -26,6 +27,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_app_window.dart';
 import 'support/fake_rdp_engine.dart';
+import 'support/fake_vnc_engine.dart';
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
 
@@ -34,6 +36,7 @@ const _menuKey = ValueKey('rdp-resolution-menu');
 const _fallbackKey = ValueKey('rdp-resolution-fallback');
 const _enterKey = ValueKey('rdp-enter-fullscreen');
 const _exitKey = ValueKey('rdp-exit-fullscreen');
+const _closeKey = ValueKey('rdp-fullscreen-close');
 const _defaultNotice = '分辨率不满足自适应要求，已使用默认分辨率（1280 × 800）';
 const _graphicsMessage =
     'RDP 服务器结束了会话：[RDP specific code]: Graphics subsystem failed (0x0000112F)';
@@ -47,8 +50,9 @@ Future<void> _frame(
   WidgetTester tester,
   FakeRdpSession session,
   int width,
-  int height,
-) async {
+  int height, {
+  String protocolLabel = 'RDP',
+}) async {
   session.output.add(
     RdpFrame(
       width: width,
@@ -71,7 +75,7 @@ Future<void> _frame(
       if (surface.width == width &&
           surface.height == height &&
           find
-              .text('RDP · $width × $height', skipOffstage: false)
+              .text('$protocolLabel · $width × $height', skipOffstage: false)
               .evaluate()
               .isNotEmpty) {
         await tester.pump();
@@ -143,17 +147,20 @@ Future<FakeRdpSession> _desktop(
   WidgetTester tester,
   SessionController sessions, {
   bool fixedResolution = true,
+  ServiceType serviceType = ServiceType.rdp,
 }) async {
-  final desktop = FakeRdpSession();
+  final desktop = serviceType == ServiceType.vnc
+      ? FakeVncSession()
+      : FakeRdpSession();
   sessions.sessions.add(
     Session(
       id: 'desktop',
-      host: const Host(
+      host: Host(
         id: 'w',
         name: 'Windows',
         hostname: 'windows.test',
-        serviceType: ServiceType.rdp,
-        port: 3389,
+        serviceType: serviceType,
+        port: serviceType.defaultPort,
       ),
       kind: SessionKind.remoteDesktop,
       phase: SessionPhase.ready,
@@ -162,7 +169,7 @@ Future<FakeRdpSession> _desktop(
   );
   sessions.activate('desktop');
   await tester.pump();
-  await _frame(tester, desktop, 1280, 800);
+  await _frame(tester, desktop, 1280, 800, protocolLabel: serviceType.label);
   // Fullscreen lifecycle fixtures keep a fixed image; automatic resizing is
   // exercised separately with explicit server frame confirmations.
   if (fixedResolution) await _choose(tester, '1280 × 800');
@@ -704,6 +711,59 @@ void main() {
     });
   }
 
+  for (final serviceType in [ServiceType.rdp, ServiceType.vnc]) {
+    testWidgets('${serviceType.label} 全屏关闭等待窗口退出，只关闭当前标签', (tester) async {
+      final native = FakeAppWindow();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        appWindow: native,
+      );
+      sessions.sessions.add(
+        const Session(
+          id: 'other',
+          host: Host(id: 'ssh', name: 'SSH', hostname: 'ssh.test'),
+          phase: SessionPhase.failed,
+        ),
+      );
+      final desktop = await _desktop(
+        tester,
+        sessions,
+        fixedResolution: false,
+        serviceType: serviceType,
+      );
+      expect(find.byKey(_closeKey), findsNothing);
+      await tester.tap(find.byKey(_enterKey));
+      await tester.pumpAndSettle();
+      final close = find.byKey(_closeKey);
+      expect(close.hitTestable(), findsOneWidget);
+
+      native.emitFullscreenEvents = false;
+      await tester.tap(close);
+      await tester.pump();
+      expect(native.fullscreenRequests, [true, false]);
+      expect(tester.widget<AppIconButton>(close).onPressed, isNull);
+      expect(sessions.sessions.map((s) => s.id), ['other', 'desktop']);
+      expect(desktop.closes, 0);
+
+      native.emitFullScreen(false);
+      await tester.pumpAndSettle();
+      expect(sessions.sessions.single.id, 'other');
+      expect(sessions.activeSessionId.value, 'other');
+      expect(desktop.closes, 1);
+      expect(native.fullscreenRequests, [true, false]);
+      expect(
+        native.calls,
+        isNot(anyOf(contains('close'), contains('destroy'), contains('hide'))),
+      );
+      expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
+      expect(find.byKey(_closeKey), findsNothing);
+      await sessions.closeAll();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('原生全屏动画期间禁止重复请求，系统退出事件恢复页签', (tester) async {
     final native = FakeAppWindow()..emitFullscreenEvents = false;
     final sessions = await _shell(
@@ -768,7 +828,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('全屏命令失败可重试，退出失败保留悬浮入口', (tester) async {
+  testWidgets('全屏命令失败可重试，关闭前退出失败保留会话', (tester) async {
     final native = FakeAppWindow()..failEnterFullScreen = true;
     final sessions = await _shell(
       tester,
@@ -784,10 +844,11 @@ void main() {
     await tester.tap(find.byKey(_enterKey));
     await tester.pumpAndSettle();
     native.failExitFullScreen = true;
-    await tester.tap(find.byKey(_exitKey));
+    await tester.tap(find.byKey(_closeKey));
     await tester.pumpAndSettle();
-    expect(find.byKey(_exitKey).hitTestable(), findsOneWidget);
+    expect(find.byKey(_closeKey).hitTestable(), findsOneWidget);
     expect(find.text('无法退出全屏，请重试'), findsOneWidget);
+    expect(desktop.closes, 0);
     native.failExitFullScreen = false;
     await tester.tap(find.byKey(_exitKey));
     await tester.pumpAndSettle();

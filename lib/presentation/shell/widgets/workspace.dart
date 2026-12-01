@@ -586,6 +586,9 @@ class _SessionView extends StatelessWidget {
                       ? fullscreen.exit()
                       : fullscreen.enter(session.id),
                 ),
+          onCloseFullscreenTab: fullscreen == null
+              ? null
+              : () => unawaited(fullscreen.closeTab(session.id)),
           onError: (message) => Get.find<SessionController>().desktopFailed(
             session.id,
             message,

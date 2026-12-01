@@ -1626,10 +1626,7 @@ class SessionController extends GetxController {
         }
         _update(
           id,
-          (s) => s.copyWith(
-            phase: SessionPhase.ready,
-            desktopSession: desktop,
-          ),
+          (s) => s.copyWith(phase: SessionPhase.ready, desktopSession: desktop),
         );
         return null;
       }

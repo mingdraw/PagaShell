@@ -223,16 +223,24 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
-  Future<void> _exitFullscreen() async {
-    if (_fullscreenBusy || _fullscreenId == null) return;
+  Future<void> _exitFullscreen({String? closeSessionId}) async {
+    if (_fullscreenBusy ||
+        _fullscreenId == null ||
+        (closeSessionId != null && _fullscreenId != closeSessionId)) {
+      return;
+    }
     setState(() => _fullscreenBusy = true);
     try {
       await _setNativeFullscreen(false);
       if (mounted) setState(() => _fullscreenId = null);
     } on Object {
       if (mounted) AppNotice.error('无法退出全屏，请重试'.tr);
+      return;
     } finally {
       if (mounted) setState(() => _fullscreenBusy = false);
+    }
+    if (mounted && !_destroying && closeSessionId != null) {
+      await requestSessionTabClose(_sessions, [closeSessionId]);
     }
   }
 
@@ -787,6 +795,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
           busy: _fullscreenBusy,
           enter: _enterFullscreen,
           exit: _exitFullscreen,
+          closeTab: (id) => _exitFullscreen(closeSessionId: id),
           child: shadcn.Scaffold(
             child: AgentWorkspace(
               sidebar: _AnimatedSidebar(sidebarKey: _sidebar),

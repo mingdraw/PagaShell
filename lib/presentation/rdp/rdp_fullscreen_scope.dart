@@ -7,6 +7,7 @@ class RdpFullscreenScope extends InheritedWidget {
     required this.busy,
     required this.enter,
     required this.exit,
+    required this.closeTab,
     required super.child,
     super.key,
   });
@@ -14,6 +15,7 @@ class RdpFullscreenScope extends InheritedWidget {
   final bool busy;
   final Future<void> Function(String sessionId) enter;
   final Future<void> Function() exit;
+  final Future<void> Function(String sessionId) closeTab;
   bool get fullscreen => sessionId != null;
 
   static RdpFullscreenScope? maybeOf(BuildContext context) =>
