@@ -77,7 +77,8 @@ void ReplyWithRemoteOffer(FlMethodCall* call, const std::string& change) {
 bool StaleRead(ClipboardRead* read) {
   // An async selection request may finish after our remote offer claimed
   // ownership. Never fall through to requesting text from our own provider.
-  if (auto offer = read->state->offer.lock(); offer && offer->valid) {
+  const auto offer = read->state->offer.lock();
+  if (offer && offer->valid) {
     ReplyWithRemoteOffer(read->call, offer->change);
     delete read;
     return true;
