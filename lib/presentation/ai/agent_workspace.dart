@@ -6,10 +6,12 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
+import '../../application/forward/global_port_forward_controller.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../forward/port_forward_header_button.dart';
 import '../navigation/app_notice.dart';
 import '../proxy/dynamic_proxy_header_button.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
@@ -251,9 +253,13 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final captionWidth = isMac ? 0.0 : AppTheme.windowButtonWidth * 3;
     final leadingWidth =
         left + headerControlSize + WorkspaceHeaderActions.width(context);
+    final hasGlobalForward = Get.isRegistered<GlobalPortForwardController>();
     final hasGlobalProxy = Get.isRegistered<GlobalDynamicProxyController>();
     final trailingCount =
-        1 + (hasGlobalProxy ? 1 : 0) + (agentButton == null ? 0 : 1);
+        1 +
+        (hasGlobalForward ? 1 : 0) +
+        (hasGlobalProxy ? 1 : 0) +
+        (agentButton == null ? 0 : 1);
     final trailingWidth = captionWidth + headerControlSize * trailingCount;
     final workspace = KeyedSubtree(key: _workspaceKey, child: widget.child);
     return Stack(
@@ -314,6 +320,8 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (hasGlobalForward)
+                  const WindowHeaderButton(child: PortForwardHeaderButton()),
                 if (hasGlobalProxy)
                   const WindowHeaderButton(child: DynamicProxyHeaderButton()),
                 if (agentButton case final button?)

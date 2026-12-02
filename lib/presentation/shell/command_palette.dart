@@ -853,6 +853,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
               final title =
                   session.id == SessionController.globalDynamicProxySessionId
                   ? '动态代理中心'.tr
+                  : session.id == SessionController.globalPortForwardSessionId
+                  ? '端口转发中心'.tr
                   : session.title;
               return entry.isSplit ? '$title · ${entry.paneLabel}' : title;
             }(),

@@ -9,7 +9,6 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/folder.dart';
-import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/repositories/host_tree_repository.dart';
@@ -172,7 +171,6 @@ void main() {
           name: 'Service leaf',
           hostname: 'service.test',
           folderId: 'services-inner',
-          forwardPorts: [ForwardPort(localPort: 13306, targetPort: 3306)],
         ),
       );
       await Get.find<GatewayController>().save(

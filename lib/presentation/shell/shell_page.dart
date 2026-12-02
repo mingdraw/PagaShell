@@ -8,7 +8,9 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
+import '../../application/forward/global_port_forward_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
+import '../../application/hosts/host_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
@@ -39,7 +41,7 @@ import 'widgets/window_controls.dart';
 import 'widgets/workspace.dart';
 import 'workspace_visibility.dart';
 
-enum _ExitCleanup { agent, mcp, tray }
+enum _ExitCleanup { agent, mcp, forward, tray }
 
 typedef _ExitIssue = ({String? reason, String consequence});
 
@@ -81,6 +83,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   bool _trayDisposing = false;
   SystemTrayController? _tray;
   GlobalDynamicProxyController? _globalProxy;
+  GlobalPortForwardController? _globalForward;
   AppUpdateController? _updates;
   late final Future<bool> Function(Future<void> Function()) _updateExit;
   final _shortcutKeys = <PhysicalKeyboardKey>{};
@@ -140,6 +143,13 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       globalProxy.onResolveGatewayCredentials =
           _resolveGlobalProxyGatewayCredentials;
       globalProxy.onReviewHostKey = _reviewGlobalProxyHostKey;
+    }
+    if (Get.isRegistered<GlobalPortForwardController>()) {
+      final globalForward = _globalForward =
+          Get.find<GlobalPortForwardController>();
+      globalForward.onOpenForwardCenter = _openGlobalForwardCenter;
+      globalForward.onResolveTarget = _resolveGlobalForwardTarget;
+      globalForward.onReviewHostKey = _reviewGlobalProxyHostKey;
     }
     if (Get.isRegistered<SystemTrayController>()) {
       final tray = _tray = Get.find<SystemTrayController>();
@@ -361,6 +371,26 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     _sessions.openGlobalDynamicProxy();
   }
 
+  Future<void> _openGlobalForwardCenter({String? hostId}) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying) return;
+    if (_fullscreenId != null) {
+      await _exitFullscreen();
+    }
+    if (!mounted || _destroying) return;
+    _sessions.openGlobalPortForward();
+  }
+
+  Future<PortForwardTarget?> _resolveGlobalForwardTarget(Host service) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying) return null;
+    if (!Get.isRegistered<HostController>()) return null;
+    final hosts = Get.find<HostController>();
+    final fresh = await hosts.findSaved(service.id) ?? service;
+    if (!mounted || _destroying) return null;
+    return prepareHostConnection(context, fresh, hosts);
+  }
+
   Future<SshGateway?> _resolveGlobalProxyGatewayCredentials(
     Host endpoint,
   ) async {
@@ -441,6 +471,22 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
             _cleanupIssue('停止本地 MCP 服务', '正在通过 MCP 执行的请求可能被中断。', failure),
           ])) {
         return false;
+      }
+    }
+
+    if (Get.isRegistered<GlobalPortForwardController>()) {
+      final globalForward = Get.find<GlobalPortForwardController>();
+      if (globalForward.hasActiveOrCleaningUp) {
+        final failure = await _runExitCleanup(
+          _ExitCleanup.forward,
+          globalForward.shutdownForExit,
+        );
+        if (failure != null &&
+            !await _confirmExit([
+              _cleanupIssue('停止端口转发', '通过端口转发的连接会中断。', failure),
+            ])) {
+          return false;
+        }
       }
     }
 
@@ -644,6 +690,17 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void dispose() {
+    if (_globalForward case final globalForward?) {
+      if (globalForward.onOpenForwardCenter == _openGlobalForwardCenter) {
+        globalForward.onOpenForwardCenter = null;
+      }
+      if (globalForward.onResolveTarget == _resolveGlobalForwardTarget) {
+        globalForward.onResolveTarget = null;
+      }
+      if (globalForward.onReviewHostKey == _reviewGlobalProxyHostKey) {
+        globalForward.onReviewHostKey = null;
+      }
+    }
     if (_globalProxy case final globalProxy?) {
       if (globalProxy.onOpenProxyCenter == _openGlobalProxyCenter) {
         globalProxy.onOpenProxyCenter = null;

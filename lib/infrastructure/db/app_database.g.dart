@@ -865,18 +865,6 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     requiredDuringInsert: false,
     defaultValue: const Constant(0),
   );
-  static const VerificationMeta _forwardPortsJsonMeta = const VerificationMeta(
-    'forwardPortsJson',
-  );
-  @override
-  late final GeneratedColumn<String> forwardPortsJson = GeneratedColumn<String>(
-    'forward_ports_json',
-    aliasedName,
-    false,
-    type: DriftSqlType.string,
-    requiredDuringInsert: false,
-    defaultValue: const Constant('[]'),
-  );
   static const VerificationMeta _proxyConfigJsonMeta = const VerificationMeta(
     'proxyConfigJson',
   );
@@ -908,7 +896,6 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     identityId,
     colorValue,
     sortOrder,
-    forwardPortsJson,
     proxyConfigJson,
   ];
   @override
@@ -1037,15 +1024,6 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         sortOrder.isAcceptableOrUnknown(data['sort_order']!, _sortOrderMeta),
       );
     }
-    if (data.containsKey('forward_ports_json')) {
-      context.handle(
-        _forwardPortsJsonMeta,
-        forwardPortsJson.isAcceptableOrUnknown(
-          data['forward_ports_json']!,
-          _forwardPortsJsonMeta,
-        ),
-      );
-    }
     if (data.containsKey('proxy_config_json')) {
       context.handle(
         _proxyConfigJsonMeta,
@@ -1132,10 +1110,6 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         DriftSqlType.int,
         data['${effectivePrefix}sort_order'],
       )!,
-      forwardPortsJson: attachedDatabase.typeMapping.read(
-        DriftSqlType.string,
-        data['${effectivePrefix}forward_ports_json'],
-      )!,
       proxyConfigJson: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}proxy_config_json'],
@@ -1167,7 +1141,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
   final String? identityId;
   final int? colorValue;
   final int sortOrder;
-  final String forwardPortsJson;
   final String proxyConfigJson;
   const HostRow({
     required this.isGateway,
@@ -1187,7 +1160,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     this.identityId,
     this.colorValue,
     required this.sortOrder,
-    required this.forwardPortsJson,
     required this.proxyConfigJson,
   });
   @override
@@ -1218,7 +1190,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       map['color_value'] = Variable<int>(colorValue);
     }
     map['sort_order'] = Variable<int>(sortOrder);
-    map['forward_ports_json'] = Variable<String>(forwardPortsJson);
     map['proxy_config_json'] = Variable<String>(proxyConfigJson);
     return map;
   }
@@ -1250,7 +1221,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ? const Value.absent()
           : Value(colorValue),
       sortOrder: Value(sortOrder),
-      forwardPortsJson: Value(forwardPortsJson),
       proxyConfigJson: Value(proxyConfigJson),
     );
   }
@@ -1280,7 +1250,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       identityId: serializer.fromJson<String?>(json['identityId']),
       colorValue: serializer.fromJson<int?>(json['colorValue']),
       sortOrder: serializer.fromJson<int>(json['sortOrder']),
-      forwardPortsJson: serializer.fromJson<String>(json['forwardPortsJson']),
       proxyConfigJson: serializer.fromJson<String>(json['proxyConfigJson']),
     );
   }
@@ -1305,7 +1274,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       'identityId': serializer.toJson<String?>(identityId),
       'colorValue': serializer.toJson<int?>(colorValue),
       'sortOrder': serializer.toJson<int>(sortOrder),
-      'forwardPortsJson': serializer.toJson<String>(forwardPortsJson),
       'proxyConfigJson': serializer.toJson<String>(proxyConfigJson),
     };
   }
@@ -1328,7 +1296,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     Value<String?> identityId = const Value.absent(),
     Value<int?> colorValue = const Value.absent(),
     int? sortOrder,
-    String? forwardPortsJson,
     String? proxyConfigJson,
   }) => HostRow(
     isGateway: isGateway ?? this.isGateway,
@@ -1348,7 +1315,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     identityId: identityId.present ? identityId.value : this.identityId,
     colorValue: colorValue.present ? colorValue.value : this.colorValue,
     sortOrder: sortOrder ?? this.sortOrder,
-    forwardPortsJson: forwardPortsJson ?? this.forwardPortsJson,
     proxyConfigJson: proxyConfigJson ?? this.proxyConfigJson,
   );
   HostRow copyWithCompanion(HostsCompanion data) {
@@ -1380,9 +1346,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ? data.colorValue.value
           : this.colorValue,
       sortOrder: data.sortOrder.present ? data.sortOrder.value : this.sortOrder,
-      forwardPortsJson: data.forwardPortsJson.present
-          ? data.forwardPortsJson.value
-          : this.forwardPortsJson,
       proxyConfigJson: data.proxyConfigJson.present
           ? data.proxyConfigJson.value
           : this.proxyConfigJson,
@@ -1409,7 +1372,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ..write('identityId: $identityId, ')
           ..write('colorValue: $colorValue, ')
           ..write('sortOrder: $sortOrder, ')
-          ..write('forwardPortsJson: $forwardPortsJson, ')
           ..write('proxyConfigJson: $proxyConfigJson')
           ..write(')'))
         .toString();
@@ -1434,7 +1396,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     identityId,
     colorValue,
     sortOrder,
-    forwardPortsJson,
     proxyConfigJson,
   );
   @override
@@ -1458,7 +1419,6 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           other.identityId == this.identityId &&
           other.colorValue == this.colorValue &&
           other.sortOrder == this.sortOrder &&
-          other.forwardPortsJson == this.forwardPortsJson &&
           other.proxyConfigJson == this.proxyConfigJson);
 }
 
@@ -1480,7 +1440,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
   final Value<String?> identityId;
   final Value<int?> colorValue;
   final Value<int> sortOrder;
-  final Value<String> forwardPortsJson;
   final Value<String> proxyConfigJson;
   final Value<int> rowid;
   const HostsCompanion({
@@ -1501,7 +1460,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.identityId = const Value.absent(),
     this.colorValue = const Value.absent(),
     this.sortOrder = const Value.absent(),
-    this.forwardPortsJson = const Value.absent(),
     this.proxyConfigJson = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -1523,7 +1481,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.identityId = const Value.absent(),
     this.colorValue = const Value.absent(),
     this.sortOrder = const Value.absent(),
-    this.forwardPortsJson = const Value.absent(),
     this.proxyConfigJson = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -1547,7 +1504,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Expression<String>? identityId,
     Expression<int>? colorValue,
     Expression<int>? sortOrder,
-    Expression<String>? forwardPortsJson,
     Expression<String>? proxyConfigJson,
     Expression<int>? rowid,
   }) {
@@ -1570,7 +1526,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       if (identityId != null) 'identity_id': identityId,
       if (colorValue != null) 'color_value': colorValue,
       if (sortOrder != null) 'sort_order': sortOrder,
-      if (forwardPortsJson != null) 'forward_ports_json': forwardPortsJson,
       if (proxyConfigJson != null) 'proxy_config_json': proxyConfigJson,
       if (rowid != null) 'rowid': rowid,
     });
@@ -1594,7 +1549,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Value<String?>? identityId,
     Value<int?>? colorValue,
     Value<int>? sortOrder,
-    Value<String>? forwardPortsJson,
     Value<String>? proxyConfigJson,
     Value<int>? rowid,
   }) {
@@ -1617,7 +1571,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       identityId: identityId ?? this.identityId,
       colorValue: colorValue ?? this.colorValue,
       sortOrder: sortOrder ?? this.sortOrder,
-      forwardPortsJson: forwardPortsJson ?? this.forwardPortsJson,
       proxyConfigJson: proxyConfigJson ?? this.proxyConfigJson,
       rowid: rowid ?? this.rowid,
     );
@@ -1679,9 +1632,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     if (sortOrder.present) {
       map['sort_order'] = Variable<int>(sortOrder.value);
     }
-    if (forwardPortsJson.present) {
-      map['forward_ports_json'] = Variable<String>(forwardPortsJson.value);
-    }
     if (proxyConfigJson.present) {
       map['proxy_config_json'] = Variable<String>(proxyConfigJson.value);
     }
@@ -1711,7 +1661,6 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
           ..write('identityId: $identityId, ')
           ..write('colorValue: $colorValue, ')
           ..write('sortOrder: $sortOrder, ')
-          ..write('forwardPortsJson: $forwardPortsJson, ')
           ..write('proxyConfigJson: $proxyConfigJson, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -3296,7 +3245,6 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<String?> identityId,
   Value<int?> colorValue,
   Value<int> sortOrder,
-  Value<String> forwardPortsJson,
   Value<String> proxyConfigJson,
   Value<int> rowid,
 });
@@ -3318,7 +3266,6 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<String?> identityId,
   Value<int?> colorValue,
   Value<int> sortOrder,
-  Value<String> forwardPortsJson,
   Value<String> proxyConfigJson,
   Value<int> rowid,
 });
@@ -3413,11 +3360,6 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<int> get sortOrder => $composableBuilder(
     column: $table.sortOrder,
-    builder: (column) => ColumnFilters(column),
-  );
-
-  ColumnFilters<String> get forwardPortsJson => $composableBuilder(
-    column: $table.forwardPortsJson,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3521,11 +3463,6 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
-  ColumnOrderings<String> get forwardPortsJson => $composableBuilder(
-    column: $table.forwardPortsJson,
-    builder: (column) => ColumnOrderings(column),
-  );
-
   ColumnOrderings<String> get proxyConfigJson => $composableBuilder(
     column: $table.proxyConfigJson,
     builder: (column) => ColumnOrderings(column),
@@ -3602,11 +3539,6 @@ class $$HostsTableAnnotationComposer
   GeneratedColumn<int> get sortOrder =>
       $composableBuilder(column: $table.sortOrder, builder: (column) => column);
 
-  GeneratedColumn<String> get forwardPortsJson => $composableBuilder(
-    column: $table.forwardPortsJson,
-    builder: (column) => column,
-  );
-
   GeneratedColumn<String> get proxyConfigJson => $composableBuilder(
     column: $table.proxyConfigJson,
     builder: (column) => column,
@@ -3658,7 +3590,6 @@ class $$HostsTableTableManager
                 Value<String?> identityId = const Value.absent(),
                 Value<int?> colorValue = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
-                Value<String> forwardPortsJson = const Value.absent(),
                 Value<String> proxyConfigJson = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => HostsCompanion(
@@ -3679,7 +3610,6 @@ class $$HostsTableTableManager
                 identityId: identityId,
                 colorValue: colorValue,
                 sortOrder: sortOrder,
-                forwardPortsJson: forwardPortsJson,
                 proxyConfigJson: proxyConfigJson,
                 rowid: rowid,
               ),
@@ -3702,7 +3632,6 @@ class $$HostsTableTableManager
                 Value<String?> identityId = const Value.absent(),
                 Value<int?> colorValue = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
-                Value<String> forwardPortsJson = const Value.absent(),
                 Value<String> proxyConfigJson = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => HostsCompanion.insert(
@@ -3723,7 +3652,6 @@ class $$HostsTableTableManager
                 identityId: identityId,
                 colorValue: colorValue,
                 sortOrder: sortOrder,
-                forwardPortsJson: forwardPortsJson,
                 proxyConfigJson: proxyConfigJson,
                 rowid: rowid,
               ),

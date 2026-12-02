@@ -50,7 +50,7 @@ enum SessionKind {
   bool get isInteractiveTerminal =>
       this == terminal || this == containerTerminal;
 
-  bool get usesGatewayEndpoint => this == portForward || this == dynamicProxy;
+  bool get usesGatewayEndpoint => this == dynamicProxy;
 }
 
 /// 一个终端、文件传输或端口转发标签对应的会话快照（不可变）。
@@ -63,7 +63,6 @@ class Session {
     this.phase = SessionPhase.connecting,
     this.error,
     this.engineSession,
-    this.forwardSession,
     this.proxySession,
     this.chainedUpstream,
     this.terminal,
@@ -110,7 +109,6 @@ class Session {
 
   /// ready 后持有的引擎会话句柄。
   final SshEngineSession? engineSession;
-  final PortForwardSession? forwardSession;
   final DynamicProxySession? proxySession;
   final UpstreamProxyConfig? chainedUpstream;
   final RdpEngineSession? desktopSession;
@@ -128,7 +126,6 @@ class Session {
     String? error,
     bool clearError = false,
     SshEngineSession? engineSession,
-    PortForwardSession? forwardSession,
     DynamicProxySession? proxySession,
     UpstreamProxyConfig? chainedUpstream,
     bool clearChainedUpstream = false,
@@ -148,7 +145,6 @@ class Session {
       phase: nextPhase,
       error: clearError ? null : (error ?? this.error),
       engineSession: engineSession ?? this.engineSession,
-      forwardSession: forwardSession ?? this.forwardSession,
       proxySession: proxySession ?? this.proxySession,
       chainedUpstream: clearChainedUpstream || nextPhase != SessionPhase.ready
           ? null

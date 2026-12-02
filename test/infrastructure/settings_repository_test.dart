@@ -236,9 +236,6 @@ void main() {
     await old.customStatement('ALTER TABLE folders DROP COLUMN is_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN is_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN gateway_id');
-    await old.customStatement(
-      'ALTER TABLE hosts DROP COLUMN forward_ports_json',
-    );
     await old.customStatement('DROP TABLE IF EXISTS forward_folders');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN gateway_type');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN rdp_domain');

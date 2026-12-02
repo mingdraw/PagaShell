@@ -8,6 +8,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
@@ -909,14 +910,14 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    final hosts = Get.find<HostController>();
+    const sshService = Host(id: 'svc-1', name: 'db-ssh', hostname: '10.0.0.6');
+    await hosts.save(sshService);
     final gateways = Get.find<GatewayController>();
     const gateway = Host(
       id: 'gw-1',
       name: 'old-gw',
       hostname: '10.0.0.5',
-      forwardPorts: [
-        ForwardPort(localPort: 5432, targetHost: '127.0.0.1', targetPort: 5432),
-      ],
       proxyConfig: ProxyConfig(
         mode: ProxyMode.rule,
         httpEnabled: true,
@@ -930,11 +931,19 @@ void main() {
     );
     await gateways.save(gateway);
     final sessions = Get.find<SessionController>();
+    final globalForward = Get.find<GlobalPortForwardController>();
+    await globalForward.ready;
+    await globalForward.addService(sshService.id);
+    await globalForward.updateServicePorts(sshService.id, const [
+      ForwardPort(localPort: 5432, targetHost: '127.0.0.1', targetPort: 5432),
+    ]);
 
-    // 端口转发复制本地地址。
-    final fwdId = sessions.openForward(gateway);
+    // 端口转发中心复制本地地址。
+    final fwdId = sessions.openGlobalPortForward();
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('forward-copy-5432')));
+    await tester.tap(
+      find.byKey(const ValueKey('global-forward-copy-svc-1-5432')),
+    );
     await tester.pump();
     expect(clipboard.text, '127.0.0.1:5432');
     await tester.pump(const Duration(seconds: 2));

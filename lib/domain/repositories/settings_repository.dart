@@ -1,6 +1,7 @@
 import '../entities/app_proxy_settings.dart';
 import '../entities/app_theme_mode.dart';
 import '../entities/global_dynamic_proxy_config.dart';
+import '../entities/global_port_forward_config.dart';
 import '../entities/sidebar_state.dart';
 import '../terminal/quick_command.dart';
 
@@ -52,4 +53,8 @@ abstract interface class SettingsRepository {
   Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig();
 
   Future<void> saveGlobalDynamicProxyConfig(GlobalDynamicProxyConfig config);
+
+  Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig();
+
+  Future<void> saveGlobalPortForwardConfig(GlobalPortForwardConfig config);
 }

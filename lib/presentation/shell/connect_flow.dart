@@ -180,15 +180,11 @@ Future<void> _connectToHost(
     if (!context.mounted) return;
     final gateway = await _prepareGateway(context, endpoint, controller);
     if (gateway != null && context.mounted) {
-      if (kind == SessionKind.dynamicProxy) {
-        await sessionController.startProxy(
-          forwardSessionId!,
-          gateway.host,
-          gateway: gateway,
-        );
-      } else {
-        await sessionController.startForward(forwardSessionId!, gateway);
-      }
+      await sessionController.startProxy(
+        forwardSessionId!,
+        gateway.host,
+        gateway: gateway,
+      );
     }
     return;
   } else if (splitTarget == null &&
@@ -261,7 +257,15 @@ _prepareHostConnection(
   return (host: login.$1, credentials: login.$2, gateway: gateway);
 }
 
-/// 为全局动态代理或端口转发准备单个网关的登录凭据（优先从凭据库读取，缺失时弹窗）。
+/// 为全局端口转发中心准备单个 SSH 服务的登录凭据与可选跳板网关（优先从凭据库读取，缺失时弹窗）。
+Future<({Host host, SshCredentials credentials, SshGateway? gateway})?>
+prepareHostConnection(
+  BuildContext context,
+  Host host,
+  HostController hostController,
+) => _prepareHostConnection(context, host, hostController);
+
+/// 为全局动态代理准备单个网关的登录凭据（优先从凭据库读取，缺失时弹窗）。
 Future<SshGateway?> prepareGatewayCredentials(
   BuildContext context,
   Host endpoint,

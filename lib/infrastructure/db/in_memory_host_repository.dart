@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/repositories/host_repository.dart';
 
@@ -23,7 +22,6 @@ class InMemoryHostRepository implements HostRepository {
 
   @override
   Future<void> upsert(Host host) async {
-    ForwardPort.validateAll(host.forwardPorts);
     _hosts[host.id] = host;
     _changes.add(_snapshot);
   }

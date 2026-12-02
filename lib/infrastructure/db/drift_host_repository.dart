@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:drift/drift.dart';
 
-import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/repositories/host_repository.dart';
@@ -46,13 +45,6 @@ class DriftHostRepository implements HostRepository {
     rdpDomain: gateways ? '' : row.rdpDomain,
     colorValue: row.colorValue,
     sortOrder: row.sortOrder,
-    forwardPorts: row.forwardPortsJson == '[]'
-        ? const []
-        : List.unmodifiable(
-            (jsonDecode(row.forwardPortsJson) as List<dynamic>).map(
-              (value) => ForwardPort.fromJson(value as Map<String, dynamic>),
-            ),
-          ),
     proxyConfig: row.proxyConfigJson == '{}'
         ? const ProxyConfig()
         : ProxyConfig.fromJson(
@@ -70,7 +62,6 @@ class DriftHostRepository implements HostRepository {
 
   @override
   Future<void> upsert(Host host) => _db.transaction(() async {
-    ForwardPort.validateAll(host.forwardPorts);
     host.proxyConfig.validate();
     final otherGroup =
         await (_db.selectOnly(_db.hosts)
@@ -121,9 +112,6 @@ class DriftHostRepository implements HostRepository {
             isGateway: Value(gateways),
             colorValue: Value(host.colorValue),
             sortOrder: Value(host.sortOrder),
-            forwardPortsJson: Value(
-              jsonEncode(host.forwardPorts.map((p) => p.toJson()).toList()),
-            ),
             proxyConfigJson: Value(jsonEncode(host.proxyConfig.toJson())),
           ),
         );

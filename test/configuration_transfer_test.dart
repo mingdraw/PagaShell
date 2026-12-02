@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
 import 'package:pagashell/domain/entities/connection_configuration.dart';
 import 'package:pagashell/domain/entities/folder.dart';
-import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/identity.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
@@ -117,13 +116,6 @@ ConnectionConfiguration _fixture() => ConnectionConfiguration(
         ],
       ),
       sortOrder: 0,
-      forwardPorts: [
-        ForwardPort(
-          localPort: 13306,
-          targetHost: 'db.internal',
-          targetPort: 3306,
-        ),
-      ],
     ),
     Host(
       id: 'jump',
@@ -131,7 +123,6 @@ ConnectionConfiguration _fixture() => ConnectionConfiguration(
       hostname: 'jump.example',
       folderId: 'gf-child',
       identityId: 'key',
-      forwardPorts: [ForwardPort(localPort: 8080, targetPort: 80)],
     ),
   ],
   identityFolders: const [
@@ -198,17 +189,29 @@ void main() {
     });
   }
 
-  for (final version in [1, 2]) {
-    test('导入 v$version 清除旧端口映射，保留服务、网关和凭据', () async {
+  for (final version in [1, 2, 3, 4, 5]) {
+    test('导入 v$version 忽略旧端口映射字段，保留服务、网关和凭据', () async {
       final data = _fixture().toJson();
       data['version'] = version;
       final services = data['services']! as List<Object?>;
       (services.first! as Map<String, Object?>)['forwardPorts'] = [
         {'localPort': 8080, 'targetPort': 80},
       ];
+      final gateways = data['gateways']! as List<Object?>;
+      (gateways.first! as Map<String, Object?>)['forwardPorts'] = [
+        {'localPort': 13306, 'targetHost': 'db.internal', 'targetPort': 3306},
+      ];
       final converted = ConnectionConfiguration.fromJson(data);
-      expect(converted.services.every((h) => h.forwardPorts.isEmpty), isTrue);
-      expect(converted.gateways.every((h) => h.forwardPorts.isEmpty), isTrue);
+      final reexported = converted.toJson();
+      for (final item in [
+        ...(reexported['services']! as List<Object?>),
+        ...(reexported['gateways']! as List<Object?>),
+      ]) {
+        expect(
+          (item! as Map<String, Object?>).containsKey('forwardPorts'),
+          isFalse,
+        );
+      }
       expect(
         converted.services.map((h) => h.hostname),
         _fixture().services.map((h) => h.hostname),
@@ -242,7 +245,7 @@ void main() {
     });
   }
 
-  test('v3 保留网关目标地址，拒绝服务上的端口映射', () {
+  test('v3 缺少 proxyConfig 时默认补齐全局模式', () {
     final data = _fixture().toJson();
     expect(data['version'], 5);
     data['version'] = 3;
@@ -251,15 +254,6 @@ void main() {
     }
     final converted = ConnectionConfiguration.fromJson(data);
     expect(converted.gateways.first.proxyConfig.mode, ProxyMode.global);
-    expect(
-      converted.gateways.first.forwardPorts.first.targetHost,
-      'db.internal',
-    );
-    final services = data['services']! as List<Object?>;
-    (services.first! as Map<String, Object?>)['forwardPorts'] = [
-      {'localPort': 8080, 'targetHost': 'db.internal', 'targetPort': 80},
-    ];
-    expect(() => ConnectionConfiguration.fromJson(data), _configurationError);
   });
 
   test('忽略旧 RDP 图形模式字段，重新导出时保留其余服务配置', () {
@@ -817,19 +811,6 @@ void main() {
           services: [Host(id: 'a', name: 'A', hostname: 'a', port: 65536)],
         ),
         const ConnectionConfiguration(
-          gateways: [
-            Host(
-              id: 'a',
-              name: 'A',
-              hostname: 'a',
-              forwardPorts: [
-                ForwardPort(localPort: 80, targetPort: 80),
-                ForwardPort(localPort: 80, targetPort: 443),
-              ],
-            ),
-          ],
-        ),
-        const ConnectionConfiguration(
           identities: [
             Identity(
               id: 'key',
@@ -1109,7 +1090,6 @@ void main() {
       expect(imported.identities, isEmpty);
       expect(imported.gateways.map((g) => g.id), ['page']);
       expect(imported.gateways.single.gatewayType, GatewayType.page);
-      expect(imported.gateways.single.forwardPorts.single.localPort, 13306);
       expect(imported.gateways.single.proxyConfig.mode, ProxyMode.rule);
       expect(imported.hostSecrets, {'page': 'test-page-token'});
 

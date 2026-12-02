@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
-import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
@@ -31,14 +30,7 @@ const config = ProxyConfig(
     ProxyRule(type: ProxyRuleType.domainSuffix, value: 'example.test'),
   ],
 );
-const gateway = Host(
-  id: 'gateway',
-  name: 'Proxy',
-  hostname: 'jump.test',
-  forwardPorts: [
-    ForwardPort(localPort: 13306, targetHost: 'db.test', targetPort: 3306),
-  ],
-);
+const gateway = Host(id: 'gateway', name: 'Proxy', hostname: 'jump.test');
 
 void main() {
   test('代理配置验证 IPv4/IPv6、CIDR、域名及启用协议', () {
@@ -130,12 +122,6 @@ void main() {
       expect(saved.name, 'Updated');
       expect(saved.hostname, 'new.test');
       expect(saved.note, 'keep');
-      expect(saved.forwardPorts, gateway.forwardPorts);
-      await tree.saveForwardPorts(gateway.id, []);
-      expect(
-        (await hosts.getAll()).single.proxyConfig.toJson(),
-        config.toJson(),
-      );
       expect(
         () => saved.proxyConfig.rules.add(config.rules.first),
         throwsUnsupportedError,
@@ -157,7 +143,7 @@ void main() {
     });
   }
 
-  test('schema 12 升级保留网关端口映射与服务引用；代理配置关闭重开保留', () async {
+  test('schema 12 升级保留网关与服务引用；代理配置关闭重开保留', () async {
     final dir = await Directory.systemTemp.createTemp(
       'pagashell-proxy-migration-',
     );
@@ -185,7 +171,6 @@ void main() {
       upgraded,
       gateways: true,
     ).getAll()).single;
-    expect(saved.forwardPorts, gateway.forwardPorts);
     expect(saved.proxyConfig.toJson(), const ProxyConfig().toJson());
     expect(
       (await DriftHostRepository(upgraded).getAll()).single.gatewayId,
@@ -204,7 +189,6 @@ void main() {
       gateways: true,
     ).getAll()).single;
     expect(persisted.proxyConfig.toJson(), config.toJson());
-    expect(persisted.forwardPorts, gateway.forwardPorts);
   });
 
   test('AppDatabase 在后台连接上启用 SQLite WAL、NORMAL 与 busy_timeout', () async {

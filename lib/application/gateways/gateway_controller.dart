@@ -64,7 +64,6 @@ class GatewayController extends HostController {
       }
       rethrow;
     }
-    await _sessions?.closeForwardForHost(id);
   }
 }
 

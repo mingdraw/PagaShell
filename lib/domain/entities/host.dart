@@ -1,4 +1,3 @@
-import 'forward_port.dart';
 import 'proxy_config.dart';
 
 enum GatewayType {
@@ -49,7 +48,6 @@ class Host {
     this.rdpDomain = '',
     this.pageClientId = '',
     this.pageServerFingerprint = '',
-    this.forwardPorts = const [],
     this.proxyConfig = const ProxyConfig(),
   });
 
@@ -78,8 +76,6 @@ class Host {
   final String pageClientId;
   final String pageServerFingerprint;
 
-  /// 随网关保存的端口映射；打开页签不会自动启动。
-  final List<ForwardPort> forwardPorts;
   final ProxyConfig proxyConfig;
 
   /// 侧边栏色标（ARGB），null 表示未设置。
@@ -117,7 +113,6 @@ class Host {
     String? pageServerFingerprint,
     int? colorValue,
     int? sortOrder,
-    List<ForwardPort>? forwardPorts,
     ProxyConfig? proxyConfig,
   }) {
     return Host(
@@ -145,7 +140,6 @@ class Host {
           pageServerFingerprint ?? this.pageServerFingerprint,
       colorValue: colorValue ?? this.colorValue,
       sortOrder: sortOrder ?? this.sortOrder,
-      forwardPorts: forwardPorts ?? this.forwardPorts,
       proxyConfig: proxyConfig ?? this.proxyConfig,
     );
   }

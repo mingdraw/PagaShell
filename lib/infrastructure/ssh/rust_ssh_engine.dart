@@ -68,7 +68,6 @@ class RustSshEngine
     implements
         SshEngine,
         PrivateKeyValidator,
-        GatewayForwardEngine,
         DynamicProxyEngine,
         GlobalDynamicProxyEngine {
   const RustSshEngine();
@@ -206,51 +205,6 @@ class RustSshEngine
     } finally {
       finished = true;
       if (!success) await cleanup();
-    }
-  }
-
-  @override
-  Future<PortForwardSession> connectForward(
-    SshGateway gateway, {
-    HostKeyVerifier? verifyHostKey,
-    Future<void>? cancelled,
-  }) async {
-    if (gateway.host.gatewayType == GatewayType.ssh) {
-      final session = await connect(
-        gateway.host,
-        gateway.credentials,
-        verifyHostKey: verifyHostKey,
-        cancelled: cancelled,
-      );
-      return session as PortForwardSession;
-    }
-    var wasCancelled = false;
-    var finished = false;
-    int? id;
-    if (cancelled != null) {
-      unawaited(
-        cancelled.then((_) async {
-          if (finished) return;
-          wasCancelled = true;
-          if (id != null) {
-            await rust
-                .pageForwardDisconnect(sessionId: id)
-                .catchError((Object _) {});
-          }
-        }),
-      );
-    }
-    try {
-      id = await rust.pageForwardCreate(gateway: _pageSettings(gateway));
-      if (wasCancelled) {
-        await rust.pageForwardDisconnect(sessionId: id);
-        throw const SshEngineException('连接已取消');
-      }
-      return _RustPageForwardSession(id);
-    } on AnyhowException catch (e) {
-      throw SshEngineException(e.message.split('\n').first, e);
-    } finally {
-      finished = true;
     }
   }
 
@@ -2180,44 +2134,4 @@ class _RustGlobalProxySession implements GlobalDynamicProxySession {
 
   @override
   Future<void> close() => _closing ??= proxy.proxyStop(proxyId: id);
-}
-
-class _RustPageForwardSession implements PortForwardSession {
-  _RustPageForwardSession(this.id);
-  final int id;
-  bool _closed = false;
-
-  @override
-  Stream<PortForwardEvent> startPortForwards(List<ForwardPort> ports) async* {
-    if (_closed) throw const SshEngineException('端口转发已断开');
-    try {
-      await for (final event in rust.pageStartPortForwards(
-        sessionId: id,
-        ports: [
-          for (final port in ports)
-            rust.ForwardPortSpec(
-              localPort: port.localPort,
-              bindHost: port.bindHost,
-              targetHost: port.targetHost,
-              targetPort: port.targetPort,
-            ),
-        ],
-      )) {
-        yield PortForwardEvent(
-          kind: event.kind,
-          localPort: event.localPort,
-          message: event.message,
-        );
-      }
-    } on AnyhowException catch (e) {
-      throw SshEngineException(e.message.split('\n').first, e);
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await rust.pageForwardDisconnect(sessionId: id);
-  }
 }

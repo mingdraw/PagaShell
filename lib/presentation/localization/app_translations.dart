@@ -49,11 +49,19 @@ class AppTranslations extends Translations {
         'reason': error(forwardDetail[2]!),
       });
     }
-    final forward = RegExp(r'^本地端口 (\d+) 的目标连接失败，请检查目标地址、端口和网关转发权限$')
+    final forwardOccupied = RegExp(r'^本地端口 (\d+) 已被运行中的服务「(.+)」占用$')
         .firstMatch(message);
-    if (forward != null) {
-      return '本地端口 @port 的目标连接失败，请检查目标地址、端口和网关转发权限'.trParams({
-        'port': forward[1]!,
+    if (forwardOccupied != null) {
+      return '本地端口 @port 已被运行中的服务「@service」占用'.trParams({
+        'port': forwardOccupied[1]!,
+        'service': forwardOccupied[2]!,
+      });
+    }
+    final forwardSsh = RegExp(r'^本地端口 (\d+) 的目标连接失败，请检查目标地址、端口和 SSH 转发权限$')
+        .firstMatch(message);
+    if (forwardSsh != null) {
+      return '本地端口 @port 的目标连接失败，请检查目标地址、端口和 SSH 转发权限'.trParams({
+        'port': forwardSsh[1]!,
       });
     }
     for (final prefix in _errorPrefixes) {
@@ -2598,5 +2606,48 @@ class AppTranslations extends Translations {
         'Gateway authentication was cancelled or credentials are missing',
     '虚拟网卡已意外断开，已恢复网络设置': 'Virtual adapter disconnected unexpectedly; network settings were restored',
     '动态代理操作失败，请重试': 'Dynamic proxy operation failed. Try again.',
+    '端口转发中心': 'Port Forwarding Center',
+    '打开端口转发中心…': 'Open Port Forwarding Center…',
+    '端口转发 · @count 服务': 'Forwarding · @count services',
+    '端口转发（未运行）': 'Port Forwarding (Stopped)',
+    '端口转发（连接中）': 'Port Forwarding (Connecting)',
+    '端口转发（运行中 · @count 服务）': 'Port Forwarding (Running · @count services)',
+    '端口转发：运行中 · @services 服务 · @mappings 映射':
+        'Port Forwarding: Running · @services services · @mappings mappings',
+    '端口转发：连接中': 'Port Forwarding: Connecting',
+    '端口转发：连接异常': 'Port Forwarding: Connection Error',
+    '端口转发操作失败，请重试': 'Port forwarding operation failed. Try again.',
+    '端口转发启动失败': 'Failed to start port forwarding',
+    '将 SSH 服务器上的远程端口映射到本地监听地址，关闭此页签保持后台运行': 'Forward remote ports via SSH servers to local listeners. Closing this tab keeps forwarding active in the background.',
+    '目标地址由该 SSH 服务所在主机访问，127.0.0.1 指该 SSH 服务器本机': 'Target addresses are reached from this SSH host; 127.0.0.1 refers to the SSH server itself.',
+    '运行中 · @count 服务': 'Running · @count services',
+    '连接异常': 'Error',
+    '异常': 'Error',
+    '部分异常': 'Partial Error',
+    '@count 条映射运行中': '@count active mappings',
+    '全部停止': 'Stop All',
+    '搜索端口、目标、备注或服务': 'Search ports, targets, notes, or services',
+    '添加服务': 'Add Service',
+    '已加入 @count 个服务': '@count services added',
+    '@count 处跨服务端口冲突': '@count cross-service port conflicts',
+    '没有匹配的端口转发映射': 'No matching port forwarding mappings',
+    '松开以加入端口转发中心': 'Drop to add to Port Forwarding Center',
+    '从左侧「服务」栏拖拽 SSH 服务到此处':
+        'Drag an SSH service from the left “Services” list here',
+    '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在端口转发中心': 'Or click “Add Service” above or “Port Forwarding” on a sidebar SSH service. Mappings are stored centrally here.',
+    '经 @gateway': 'via @gateway',
+    '拖拽调整顺序': 'Drag to reorder',
+    '@count 条映射': '@count mappings',
+    '移出端口转发': 'Remove from port forwarding',
+    '请先停止端口转发后再移出服务': 'Stop port forwarding before removing this service',
+    '展开映射': 'Expand mappings',
+    '折叠映射': 'Collapse mappings',
+    '尚未配置端口映射': 'No port mappings configured',
+    '已启用 @enabled / @total': 'Enabled @enabled / @total',
+    '本地端口 @port 与服务「@services」冲突':
+        'Local port @port conflicts with service “@services”',
+    '本地端口 @port 已被运行中的服务「@service」占用':
+        'Local port @port is already in use by running service “@service”',
+    '本地端口 @port 的目标连接失败，请检查目标地址、端口和 SSH 转发权限': 'Target connection failed for local port @port. Check the target address, port, and SSH forwarding permissions.',
   };
 }

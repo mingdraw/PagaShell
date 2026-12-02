@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:get/get.dart';
 import 'package:pagashell/terminal/core.dart';
 
-import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
@@ -109,11 +108,7 @@ class SessionController extends GetxController {
   void _updateHostActivity(List<Session> snapshot, String? active) {
     final next = <(String, bool), HostSessionActivity>{};
     for (final session in snapshot) {
-      final key = (
-        session.host.id,
-        session.kind == SessionKind.portForward ||
-            session.kind == SessionKind.dynamicProxy,
-      );
+      final key = (session.host.id, session.kind == SessionKind.dynamicProxy);
       final included =
           session.kind != SessionKind.containerTerminal &&
           session.phase != SessionPhase.closed;
@@ -406,7 +401,6 @@ class SessionController extends GetxController {
   final Map<(String, String), ServerStatusConnection> _serverStatusConnections =
       {};
   // 跨标签共享的网关清理队列；重新启动必须等旧监听端口释放。
-  final Map<String, Future<void>> _forwardHostCleanup = {};
   final Map<String, Future<void>> _proxyHostCleanup = {};
   Future<void>? _tabCloseConfirmation;
 
@@ -717,85 +711,34 @@ class SessionController extends GetxController {
     return id;
   }
 
-  /// 打开配置页签，不读取凭据、不建立连接。
-  String openForward(Host host) {
-    if (host.isDesktop) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
-    }
-    final existing = findByHost(host.id, kind: SessionKind.portForward);
+  static const globalDynamicProxySessionId = 'global:dynamic-proxy';
+  static const globalPortForwardSessionId = 'global:port-forward';
+
+  /// 打开或切换到全应用唯一的「端口转发中心」标签页。
+  /// 关闭该标签仅关闭视图，不会停止后台运行的端口转发。
+  String openGlobalPortForward() {
+    final existing = _find(globalPortForwardSessionId);
     if (existing != null) {
       activate(existing.id);
       return existing.id;
     }
-    final id = 'ssn-${_nextId++}';
-    _runtimes[id] = _SessionRuntime();
+    _runtimes[globalPortForwardSessionId] = _SessionRuntime();
     sessions.add(
-      Session(
-        id: id,
-        host: host,
+      const Session(
+        id: globalPortForwardSessionId,
+        host: Host(
+          id: globalPortForwardSessionId,
+          name: '端口转发中心',
+          hostname: '127.0.0.1',
+          username: '',
+        ),
         kind: SessionKind.portForward,
         phase: SessionPhase.closed,
       ),
     );
-    _selectSession(id);
-    return id;
+    _selectSession(globalPortForwardSessionId);
+    return globalPortForwardSessionId;
   }
-
-  /// 每次启动都由调用方重新准备网关配置和网关凭据。
-  Future<void> startForward(String id, SshGateway gateway) async {
-    final host = gateway.host;
-    final credentials = gateway.credentials;
-    if (host.isDesktop) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
-    }
-    final session = _find(id);
-    if (_disposed ||
-        session == null ||
-        session.kind != SessionKind.portForward ||
-        session.host.id != host.id ||
-        session.phase.isAlive) {
-      return;
-    }
-    ForwardPort.validateAll(host.forwardPorts, allowEmpty: false);
-    final runtime = _runtimes[id]!;
-    final starting = runtime.forwardStarting = Completer<void>();
-    runtime.credentials = credentials;
-    runtime.gateway = null;
-    runtime.forwardErrorPort = null;
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: host,
-        kind: s.kind,
-        loginUsername: credentials.username ?? host.username,
-      ),
-    );
-    try {
-      await _connect(id, host, credentials);
-    } finally {
-      runtime.forwardStarting = null;
-      starting.complete();
-    }
-  }
-
-  void updateForwardHost(Host host) {
-    final session = findByHost(host.id, kind: SessionKind.portForward);
-    if (session != null && !session.phase.isAlive) {
-      _update(session.id, (s) => s.copyWith(host: host));
-    }
-  }
-
-  Future<void> closeForwardForHost(String hostId) async {
-    final ids = sessions
-        .where((s) => s.host.id == hostId && s.kind == SessionKind.portForward)
-        .map((s) => s.id)
-        .toList();
-    await Future.wait(ids.map(close));
-    await _forwardHostCleanup[hostId];
-  }
-
-  static const globalDynamicProxySessionId = 'global:dynamic-proxy';
 
   /// 打开或切换到全应用唯一的「动态代理中心」标签页。
   /// 关闭该标签仅关闭视图，不会停止后台运行的全局动态代理。
@@ -1620,16 +1563,6 @@ class SessionController extends GetxController {
     final cancellation = Completer<void>();
     _runtimes[id]?.connectionCancel = cancellation;
     try {
-      final session = _find(id);
-      final cleanup = session?.kind == SessionKind.portForward
-          ? _forwardHostCleanup[host.id]
-          : null;
-      if (cleanup != null) {
-        await cleanup;
-        if (_disposed || _find(id) == null || cancellation.isCompleted) {
-          return null;
-        }
-      }
       if (host.gatewayId != null &&
           _runtimes[id]?.gateway?.host.id != host.gatewayId) {
         throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
@@ -1656,70 +1589,6 @@ class SessionController extends GetxController {
           id,
           (s) => s.copyWith(phase: SessionPhase.ready, desktopSession: desktop),
         );
-        return null;
-      }
-      if (_find(id)!.kind == SessionKind.portForward) {
-        final engine = _engine;
-        if (engine is! GatewayForwardEngine) {
-          throw const SshEngineException('当前引擎不支持端口转发');
-        }
-        final forwarder = await (engine as GatewayForwardEngine).connectForward(
-          SshGateway(host: host, credentials: credentials),
-          verifyHostKey: (key) => _verifyHostKey(
-            id,
-            key,
-            connectionCancelled: () => cancellation.isCompleted,
-          ),
-          cancelled: cancellation.future,
-        );
-        if (_disposed || _find(id) == null || cancellation.isCompleted) {
-          await forwarder.close();
-          return null;
-        }
-        final enabledPorts = [
-          for (final port in host.forwardPorts)
-            if (port.enabled) port,
-        ];
-        if (enabledPorts.isEmpty) {
-          throw const SshEngineException('请至少启用一组端口映射');
-        }
-        _update(id, (s) => s.copyWith(forwardSession: forwarder));
-        _runtimes[id]?.forwardSubscription = forwarder
-            .startPortForwards(enabledPorts)
-            .listen(
-              (event) {
-                if (!identical(_find(id)?.forwardSession, forwarder)) return;
-                if (event.kind == 'ready') {
-                  _runtimes[id]?.forwardErrorPort = null;
-                  _update(
-                    id,
-                    (s) =>
-                        s.copyWith(phase: SessionPhase.ready, clearError: true),
-                  );
-                } else if (event.kind == 'connectionRecovered') {
-                  if (_runtimes[id]?.forwardErrorPort == event.localPort) {
-                    _runtimes[id]?.forwardErrorPort = null;
-                    _update(id, (s) => s.copyWith(clearError: true));
-                  }
-                } else if (event.kind == 'connectionError') {
-                  _runtimes[id]?.forwardErrorPort = event.localPort;
-                  final detail = event.message?.trim();
-                  _update(
-                    id,
-                    (s) => s.copyWith(
-                      error: detail != null && detail.isNotEmpty
-                          ? '本地端口 ${event.localPort} 的目标连接失败：$detail'
-                          : '本地端口 ${event.localPort} 的目标连接失败，请检查目标地址、端口和网关转发权限',
-                    ),
-                  );
-                } else if (event.kind == 'closed') {
-                  unawaited(_forwardFailed(id, '端口转发已断开'));
-                }
-              },
-              onError: (Object e) =>
-                  unawaited(_forwardFailed(id, _displayFailure(e, '端口转发已断开'))),
-              onDone: () => unawaited(_forwardFailed(id, '端口转发已断开')),
-            );
         return null;
       }
 
@@ -1819,13 +1688,7 @@ class SessionController extends GetxController {
       return e;
     } on Object catch (e) {
       final message = _displayFailure(e, '连接失败，请检查连接配置和网络后重试');
-      if (_find(id)?.kind == SessionKind.portForward) {
-        await _forwardFailed(
-          id,
-          message,
-          hostKeyFailure: e is HostKeyChangedException ? e.review : null,
-        );
-      } else if (_find(id) case final session?
+      if (_find(id) case final session?
           when session.dockerTarget != null && session.terminal != null) {
         _onDockerShellFailed(id, session.terminal!, e);
       } else {
@@ -2080,95 +1943,6 @@ class SessionController extends GetxController {
     sessions.assignAll(reordered);
   }
 
-  Future<void> _forwardFailed(
-    String id,
-    String message, {
-    HostKeyReview? hostKeyFailure,
-  }) async {
-    final session = _find(id);
-    if (session == null ||
-        !session.phase.isAlive ||
-        session.phase == SessionPhase.stopping) {
-      return;
-    }
-    _runtimes[id]?.forwardErrorPort = null;
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.failed,
-        error: message,
-        loginUsername: s.loginUsername,
-        hostKeyFailure: hostKeyFailure,
-      ),
-    );
-    await _cleanupForward(session);
-  }
-
-  Future<void> stopForward(String id) async {
-    final session = _find(id);
-    if (session == null ||
-        session.kind != SessionKind.portForward ||
-        !session.phase.isAlive ||
-        session.phase == SessionPhase.stopping) {
-      return;
-    }
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.stopping,
-        loginUsername: s.loginUsername,
-      ),
-    );
-    final runtime = _runtimes[id];
-    runtime?.cancelPending();
-    await _cleanupForward(
-      session,
-      waitForStart: runtime?.forwardStarting?.future,
-    );
-  }
-
-  Future<void> _cleanupForward(
-    Session session, {
-    Future<void>? waitForStart,
-  }) async {
-    final existing = _runtimes[session.id]?.forwardCleanup;
-    if (existing != null) {
-      await existing;
-      return;
-    }
-    final hostId = session.host.id;
-    final previous = _forwardHostCleanup[hostId];
-    final cleanup = () async {
-      if (previous != null) await previous;
-      try {
-        await waitForStart;
-        await _releaseResources(session);
-      } finally {
-        if (_find(session.id)?.phase == SessionPhase.stopping) {
-          _update(session.id, (s) => s.copyWith(phase: SessionPhase.closed));
-        }
-      }
-    }();
-    _runtimes[session.id]?.forwardCleanup = cleanup;
-    _forwardHostCleanup[hostId] = cleanup;
-    try {
-      await cleanup;
-    } finally {
-      if (identical(_runtimes[session.id]?.forwardCleanup, cleanup)) {
-        _runtimes[session.id]?.forwardCleanup = null;
-      }
-      if (identical(_forwardHostCleanup[hostId], cleanup)) {
-        unawaited(_forwardHostCleanup.remove(hostId));
-      }
-    }
-  }
-
   /// 该主机的首个同类型会话（按标签顺序），无则返回 null。
   Session? findByHost(
     String hostId, {
@@ -2270,8 +2044,6 @@ class SessionController extends GetxController {
   }
 
   bool _needsTabCloseConfirmation(Session session) => switch (session.kind) {
-    SessionKind.portForward =>
-      session.phase.isAlive || _runtimes[session.id]?.forwardCleanup != null,
     SessionKind.dynamicProxy =>
       session.phase.isAlive ||
           _runtimes[session.id]?.proxyHandle != null ||
@@ -2347,14 +2119,9 @@ class SessionController extends GetxController {
     final statusClose = _closeUnusedMonitoring(tab.id, session.host.id);
 
     try {
-      if (session.kind == SessionKind.portForward) {
-        await _cleanupForward(
-          session,
-          waitForStart: _runtimes[id]?.forwardStarting?.future,
-        );
-      } else if (session.kind == SessionKind.dynamicProxy) {
+      if (session.kind == SessionKind.dynamicProxy) {
         await _cleanupProxy(session);
-      } else {
+      } else if (session.kind != SessionKind.portForward) {
         await _releaseResources(session);
         // 标签已关闭，其传输记录不会再显示；连接失败重连时保留，因此只在这里清理。
         _transfers?.clearFinished(sessionId: id);
@@ -2407,14 +2174,10 @@ class SessionController extends GetxController {
     // 同时断开连接，再一起等待，避免取消与断开互相等待。
     final outputCancellation = _runtimes[session.id]
         ?.cancelOutputSubscription();
-    final forwardCancellation = _runtimes[session.id]
-        ?.cancelForwardSubscription();
     await Future.wait([
       ?outputCancellation,
-      ?forwardCancellation,
       () async {
         try {
-          await session.forwardSession?.close();
           await session.engineSession?.close();
           await session.desktopSession?.close();
         } on Object catch (_) {
@@ -2549,7 +2312,6 @@ class SessionController extends GetxController {
       identical(a, b) ||
       (a == b &&
           identical(a.engineSession, b.engineSession) &&
-          identical(a.forwardSession, b.forwardSession) &&
           identical(a.proxySession, b.proxySession) &&
           identical(a.desktopSession, b.desktopSession) &&
           identical(a.terminal, b.terminal));

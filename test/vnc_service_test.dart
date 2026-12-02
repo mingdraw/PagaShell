@@ -418,10 +418,6 @@ void main() {
       ),
       throwsA(isA<SshEngineException>()),
     );
-    expect(
-      () => controller.openForward(host),
-      throwsA(isA<SshEngineException>()),
-    );
     expect(controller.sessions, isEmpty);
   });
 

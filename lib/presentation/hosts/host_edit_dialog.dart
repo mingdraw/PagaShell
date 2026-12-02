@@ -349,7 +349,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
         pageServerFingerprint: _isPage ? _pageFingerprint.text.trim() : '',
         colorValue: _colorValue,
         sortOrder: widget.host?.sortOrder ?? 0,
-        forwardPorts: latest?.forwardPorts ?? const [],
         proxyConfig: latest?.proxyConfig ?? const ProxyConfig(),
       );
       await controller.save(host);

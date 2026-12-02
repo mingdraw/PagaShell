@@ -1542,101 +1542,6 @@ pub struct PortForwardEvent {
     pub message: Option<String>,
 }
 
-#[derive(Clone)]
-enum ForwardTransport {
-    Ssh(Arc<RwLock<Handle<PinningHandler>>>),
-    Page(Arc<crate::page::PageConnector>),
-}
-
-impl ForwardTransport {
-    fn monitors_connection(&self) -> bool {
-        matches!(self, Self::Ssh(_))
-    }
-
-    fn is_closed(&self) -> bool {
-        if let Self::Ssh(handle) = self {
-            if let Ok(guard) = handle.try_read() {
-                return guard.is_closed();
-            }
-        }
-        false
-    }
-}
-
-enum ForwardStream {
-    Ssh(russh::ChannelStream<client::Msg>),
-    Page(crate::page::PageStream),
-}
-
-struct PageForwardEntry {
-    connector: Arc<crate::page::PageConnector>,
-    forwards: Option<(watch::Sender<bool>, JoinHandle<()>)>,
-}
-
-static PAGE_FORWARD_SESSIONS: LazyLock<Mutex<HashMap<u32, PageForwardEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// 创建 Page 网关转发句柄。每次接受本地连接时独立鉴权并连接目标 TCP。
-pub async fn page_forward_create(gateway: crate::api::page::PageGateway) -> Result<u32> {
-    let connector = Arc::new(crate::page::PageConnector::new(gateway)?);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    PAGE_FORWARD_SESSIONS.lock().await.insert(
-        id,
-        PageForwardEntry {
-            connector,
-            forwards: None,
-        },
-    );
-    Ok(id)
-}
-
-pub async fn page_start_port_forwards(
-    session_id: u32,
-    ports: Vec<ForwardPortSpec>,
-    output: StreamSink<PortForwardEvent>,
-) -> Result<()> {
-    start_page_port_forwards(session_id, ports, move |event| output.add(event).is_ok()).await
-}
-
-async fn start_page_port_forwards(
-    session_id: u32,
-    ports: Vec<ForwardPortSpec>,
-    emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,
-) -> Result<()> {
-    let bound = bind_forward_ports(ports).await?;
-    let mut sessions = PAGE_FORWARD_SESSIONS.lock().await;
-    let entry = sessions.get_mut(&session_id).context("端口转发已断开")?;
-    if entry.forwards.is_some() {
-        return Err(anyhow!("端口转发已启动"));
-    }
-    entry.forwards = Some(spawn_port_forwards(
-        bound,
-        ForwardTransport::Page(entry.connector.clone()),
-        emit,
-    ));
-    Ok(())
-}
-
-/// 释放 Page 转发的监听、已接受连接和正在建立的目标通道。
-pub async fn page_forward_disconnect(session_id: u32) -> Result<()> {
-    let entry = PAGE_FORWARD_SESSIONS.lock().await.remove(&session_id);
-    if let Some(PageForwardEntry {
-        forwards: Some((cancel, mut task)),
-        ..
-    }) = entry
-    {
-        let _ = cancel.send(true);
-        if tokio::time::timeout(Duration::from_secs(2), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    Ok(())
-}
-
 /// 一条专用 SSH 会话上的多端口转发。任一 bind 失败时不保留部分监听。
 pub async fn ssh_start_port_forwards(
     session_id: u32,
@@ -1659,11 +1564,7 @@ async fn start_port_forwards(
     if entry.forwards.is_some() {
         return Err(anyhow!("端口转发已启动"));
     }
-    entry.forwards = Some(spawn_port_forwards(
-        bound,
-        ForwardTransport::Ssh(entry.handle.clone()),
-        emit,
-    ));
+    entry.forwards = Some(spawn_port_forwards(bound, entry.handle.clone(), emit));
     Ok(())
 }
 
@@ -1697,7 +1598,7 @@ async fn bind_forward_ports(
 
 fn spawn_port_forwards(
     bound: Vec<(TcpListener, ForwardPortSpec)>,
-    transport: ForwardTransport,
+    handle: Arc<RwLock<Handle<PinningHandler>>>,
     emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (cancel, mut cancelled) = watch::channel(false);
@@ -1707,12 +1608,12 @@ fn spawn_port_forwards(
     let task = tokio::spawn(async move {
         let mut listeners = JoinSet::new();
         for (listener, port) in bound {
-            let transport = transport.clone();
+            let handle = handle.clone();
             let emit = emit.clone();
             let cancelled = cancelled.clone();
             let slots = slots.clone();
             listeners.spawn(forward_listener(
-                listener, port, transport, cancelled, slots, emit,
+                listener, port, handle, cancelled, slots, emit,
             ));
         }
         if emit(PortForwardEvent {
@@ -1721,17 +1622,15 @@ fn spawn_port_forwards(
             message: None,
         }) {
             let monitor = async {
-                if transport.monitors_connection() {
-                    let mut tick = tokio::time::interval(Duration::from_millis(250));
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tick.tick().await;
-                        if transport.is_closed() {
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    if let Ok(guard) = handle.try_read() {
+                        if guard.is_closed() {
                             break;
                         }
                     }
-                } else {
-                    std::future::pending::<()>().await;
                 }
             };
             tokio::select! {
@@ -1754,7 +1653,7 @@ fn spawn_port_forwards(
 async fn forward_listener(
     listener: TcpListener,
     port: ForwardPortSpec,
-    transport: ForwardTransport,
+    handle: Arc<RwLock<Handle<PinningHandler>>>,
     mut cancelled: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
     emit: Arc<impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static>,
@@ -1787,7 +1686,7 @@ async fn forward_listener(
                     continue;
                 };
                 let _ = socket.set_nodelay(true);
-                let transport = transport.clone();
+                let handle = handle.clone();
                 let port = port.clone();
                 let emit = emit.clone();
                 let mut cancelled = cancelled.clone();
@@ -1795,37 +1694,26 @@ async fn forward_listener(
                 connections.spawn(async move {
                     let _permit = permit;
                     let connect = async {
-                        match transport {
-                            ForwardTransport::Ssh(handle) => {
-                                let channel = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
-                                    let guard = handle.read().await;
-                                    if guard.is_closed() {
-                                        return Err(anyhow!("网关连接不存在或已关闭"));
-                                    }
-                                    guard
-                                        .channel_open_direct_tcpip(
-                                            port.target_host,
-                                            u32::from(port.target_port),
-                                            peer.ip().to_string(),
-                                            u32::from(peer.port()),
-                                        )
-                                        .await
-                                        .map_err(|_| anyhow!("无法通过网关建立隧道，请检查网关转发权限和目标地址"))
-                                })
+                        let channel = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
+                            let guard = handle.read().await;
+                            if guard.is_closed() {
+                                return Err(anyhow!("网关连接不存在或已关闭"));
+                            }
+                            guard
+                                .channel_open_direct_tcpip(
+                                    port.target_host,
+                                    u32::from(port.target_port),
+                                    peer.ip().to_string(),
+                                    u32::from(peer.port()),
+                                )
                                 .await
-                                .map_err(|_| anyhow!("目标端口连接超时"))??;
-                                Ok::<_, anyhow::Error>(ForwardStream::Ssh(channel.into_stream()))
-                            }
-                            ForwardTransport::Page(connector) => {
-                                let deadline = tokio::time::Instant::now() + FORWARD_OPEN_TIMEOUT;
-                                let stream = connector
-                                    .connect(&port.target_host, port.target_port, deadline)
-                                    .await?;
-                                Ok(ForwardStream::Page(stream))
-                            }
-                        }
+                                .map_err(|_| anyhow!("无法通过网关建立隧道，请检查网关转发权限和目标地址"))
+                        })
+                        .await
+                        .map_err(|_| anyhow!("目标端口连接超时"))??;
+                        Ok::<_, anyhow::Error>(channel.into_stream())
                     };
-                    let mut stream = tokio::select! {
+                    let mut remote = tokio::select! {
                         biased;
                         _ = cancelled.changed() => return,
                         result = connect => match result {
@@ -1855,26 +1743,13 @@ async fn forward_listener(
                         },
                     };
                     let relay = async {
-                        match &mut stream {
-                            ForwardStream::Ssh(remote) => {
-                                let _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut socket,
-                                    remote,
-                                    FORWARD_BUFFER,
-                                    FORWARD_BUFFER,
-                                )
-                                .await;
-                            }
-                            ForwardStream::Page(remote) => {
-                                let _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut socket,
-                                    remote,
-                                    FORWARD_BUFFER,
-                                    FORWARD_BUFFER,
-                                )
-                                .await;
-                            }
-                        }
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut socket,
+                            &mut remote,
+                            FORWARD_BUFFER,
+                            FORWARD_BUFFER,
+                        )
+                        .await;
                     };
                     tokio::select! {
                         biased;
@@ -3367,279 +3242,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert_eq!(closed.kind, "closed");
         assert!(TcpListener::bind(("127.0.0.1", local_port)).await.is_ok());
         ssh_disconnect(id).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn page_forward_reports_specific_error_recovers_and_ignores_client_reset() {
-        let relay = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let relay_port = relay.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            // 1. 首次连接返回明确 ACL 拒绝错误。
-            let (mut first, _) = relay.accept().await.unwrap();
-            let size = first.read_u32().await.unwrap() as usize;
-            let mut buf = vec![0; size];
-            first.read_exact(&mut buf).await.unwrap();
-            let denied = br#"{"version":1,"kind":"error","error":"targetDenied"}"#;
-            first
-                .write_all(&(denied.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            first.write_all(denied).await.unwrap();
-            drop(first);
-
-            // 2. 第二次连接建连成功后对端突然断开（模拟转发期客户端 reset）。
-            let (mut second, _) = relay.accept().await.unwrap();
-            let size = second.read_u32().await.unwrap() as usize;
-            let mut buf = vec![0; size];
-            second.read_exact(&mut buf).await.unwrap();
-            let ready = br#"{"version":1,"kind":"ready"}"#;
-            second
-                .write_all(&(ready.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            second.write_all(ready).await.unwrap();
-            let mut ping = [0; 4];
-            second.read_exact(&mut ping).await.unwrap();
-            second.write_all(&ping).await.unwrap();
-            let _ = second.read(&mut [0; 16]).await;
-        });
-
-        let gateway = crate::api::page::PageGateway {
-            server_host: "127.0.0.1".into(),
-            server_port: relay_port,
-            client_id: "test".into(),
-            token: "access".into(),
-            server_fingerprint: String::new(),
-        };
-        let id = page_forward_create(gateway).await.unwrap();
-        let local_port = free_forward_port().await;
-        let (events, mut received) = mpsc::unbounded_channel();
-        start_page_port_forwards(
-            id,
-            vec![ForwardPortSpec {
-                local_port,
-                target_host: "10.0.0.8".into(),
-                target_port: 5432,
-                bind_host: "127.0.0.1".into(),
-            }],
-            move |event| events.send(event).is_ok(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(received.recv().await.unwrap().kind, "ready");
-
-        let mut first = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
-            .await
-            .unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(error.kind, "connectionError");
-        assert_eq!(error.local_port, Some(local_port));
-        assert_eq!(
-            error.message.as_deref(),
-            Some("Page Client 未允许此目标地址和端口")
-        );
-        let mut byte = [0];
-        assert_eq!(first.read(&mut byte).await.unwrap(), 0);
-
-        let mut second = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
-            .await
-            .unwrap();
-        second.write_all(b"ping").await.unwrap();
-        let mut echoed = [0; 4];
-        second.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"ping");
-        let recovered = tokio::time::timeout(Duration::from_secs(3), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(recovered.kind, "connectionRecovered");
-        assert_eq!(recovered.local_port, Some(local_port));
-        assert_eq!(recovered.message, None);
-
-        // 模拟本地客户端异常 RST 断开，不能触发 connectionError。
-        let _ = second.set_zero_linger();
-        drop(second);
-        server.await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), received.recv())
-                .await
-                .is_err()
-        );
-
-        page_forward_disconnect(id).await.unwrap();
-        assert_eq!(received.recv().await.unwrap().kind, "closed");
-    }
-
-    #[tokio::test]
-    async fn page_forward_bind_rollback_and_stop_cancel_pending_connections() {
-        let relay = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let gateway = crate::api::page::PageGateway {
-            server_host: "127.0.0.1".into(),
-            server_port: relay.local_addr().unwrap().port(),
-            client_id: "test".into(),
-            token: "access".into(),
-            server_fingerprint: String::new(),
-        };
-        let mut invalid = gateway.clone();
-        invalid.token.clear();
-        assert!(page_forward_create(invalid).await.is_err());
-        let id = page_forward_create(gateway).await.unwrap();
-        let local_port = free_forward_port().await;
-        let mapping = ForwardPortSpec {
-            local_port,
-            target_host: "10.20.30.40".into(),
-            target_port: 3306,
-            bind_host: "0.0.0.0".into(),
-        };
-        let occupied = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
-        let blocked = occupied.local_addr().unwrap().port();
-        let result = start_page_port_forwards(
-            id,
-            vec![
-                mapping.clone(),
-                ForwardPortSpec {
-                    local_port: blocked,
-                    ..mapping.clone()
-                },
-            ],
-            |_| true,
-        )
-        .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains(&blocked.to_string()));
-        assert!(TcpListener::bind(("0.0.0.0", local_port)).await.is_ok());
-        let (events, mut received) = mpsc::unbounded_channel();
-        start_page_port_forwards(id, vec![mapping], move |event| events.send(event).is_ok())
-            .await
-            .unwrap();
-        assert_eq!(received.recv().await.unwrap().kind, "ready");
-        let mut local = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
-            .await
-            .unwrap();
-        // 假中转接受连接后不发 ready，覆盖仍在建立目标通道时停止。
-        let (mut remote, _) = tokio::time::timeout(Duration::from_secs(2), relay.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), page_forward_disconnect(id))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(received.recv().await.unwrap().kind, "closed");
-        assert!(!PAGE_FORWARD_SESSIONS.lock().await.contains_key(&id));
-        assert!(TcpListener::bind(("0.0.0.0", local_port)).await.is_ok());
-        for socket in [&mut local, &mut remote] {
-            let mut bytes = Vec::new();
-            let ended =
-                tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut bytes))
-                    .await
-                    .unwrap();
-            // TCP 允许以 EOF 或 reset 结束；均不能残留等待目标响应的连接。
-            if let Err(error) = ended {
-                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-            }
-        }
-        page_forward_disconnect(id).await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires PAGAGATEWAY_BIN; starts actual Go relay"]
-    async fn page_go_relay_forwards_tcp_without_target_ssh_and_releases_listeners() {
-        for use_tls in [true, false] {
-            let echo = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let target_port = echo.local_addr().unwrap().port();
-            let echo_task = tokio::spawn(async move {
-                loop {
-                    let (mut socket, _) = echo.accept().await.unwrap();
-                    tokio::spawn(async move {
-                        let (mut read, mut write) = socket.split();
-                        let _ = tokio::io::copy(&mut read, &mut write).await;
-                    });
-                }
-            });
-            let relay = crate::page::GoRelay::start(&[target_port], use_tls).await;
-            let id = page_forward_create(relay.gateway.clone()).await.unwrap();
-            let first = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
-            let second = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
-            let ports = [
-                first.local_addr().unwrap().port(),
-                second.local_addr().unwrap().port(),
-            ];
-            drop((first, second));
-            let (events, mut received) = mpsc::unbounded_channel();
-            start_page_port_forwards(
-                id,
-                vec![
-                    ForwardPortSpec {
-                        local_port: ports[0],
-                        target_host: "127.0.0.1".into(),
-                        target_port,
-                        bind_host: "127.0.0.1".into(),
-                    },
-                    // 实际目标可从本机直连，Page ACL 拒绝时必须报错，不能回退直连。
-                    ForwardPortSpec {
-                        local_port: ports[1],
-                        target_host: "localhost".into(),
-                        target_port,
-                        bind_host: "0.0.0.0".into(),
-                    },
-                ],
-                move |event| events.send(event).is_ok(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(received.recv().await.unwrap().kind, "ready");
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", ports[0]))
-                .await
-                .unwrap();
-            let data = b"raw TCP target without an SSH server";
-            socket.write_all(data).await.unwrap();
-            socket.shutdown().await.unwrap();
-            let mut reply = Vec::new();
-            tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut reply))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(reply, data);
-            let mut denied = tokio::net::TcpStream::connect(("127.0.0.1", ports[1]))
-                .await
-                .unwrap();
-            let event = tokio::time::timeout(Duration::from_secs(3), received.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(event.kind, "connectionError");
-            assert_eq!(event.local_port, Some(ports[1]));
-            let mut byte = [0];
-            assert_eq!(denied.read(&mut byte).await.unwrap(), 0);
-            // 一条目标失败不关闭其他监听，后续连接仍可成功。
-            let mut active = tokio::net::TcpStream::connect(("127.0.0.1", ports[0]))
-                .await
-                .unwrap();
-            active.write_all(b"ok").await.unwrap();
-            let mut reply = [0; 2];
-            tokio::time::timeout(Duration::from_secs(3), active.read_exact(&mut reply))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(&reply, b"ok");
-            page_forward_disconnect(id).await.unwrap();
-            assert_eq!(received.recv().await.unwrap().kind, "closed");
-            assert!(!PAGE_FORWARD_SESSIONS.lock().await.contains_key(&id));
-            for port in ports {
-                assert!(TcpListener::bind(("0.0.0.0", port)).await.is_ok());
-            }
-            let ended = tokio::time::timeout(Duration::from_secs(2), active.read(&mut byte))
-                .await
-                .unwrap();
-            assert!(ended.is_err() || ended.unwrap() == 0);
-            echo_task.abort();
-        }
     }
 
     struct TestServer {

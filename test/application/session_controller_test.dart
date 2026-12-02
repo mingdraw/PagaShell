@@ -1003,7 +1003,7 @@ void main() {
         _credentials,
         kind: SessionKind.fileTransfer,
       );
-      final forward = controller.openForward(_host);
+      final forward = controller.openGlobalPortForward();
       expect(controller.canSendCommandToSession(first), isTrue);
       expect(controller.sendCommandToSession(first, 'pwd'), isTrue);
       for (final id in [transfer, forward]) {
@@ -2034,14 +2034,14 @@ void main() {
       expect(controller.findByHost(_host.id)?.id, first);
     });
 
-    test('批量关闭仅确认运行中的转发和代理，取消保留全部标签，确认只关闭请求快照', () async {
+    test('批量关闭仅确认运行中的动态代理（端口转发中心不阻断关页签），取消保留全部标签，确认只关闭请求快照', () async {
       final controller = SessionController(engine: _FakeEngine());
       final initial = [
         const Session(id: 'terminal', host: _host, phase: SessionPhase.ready),
         const Session(
-          id: 'forward',
+          id: 'ready-proxy',
           host: _host,
-          kind: SessionKind.portForward,
+          kind: SessionKind.dynamicProxy,
           phase: SessionPhase.ready,
         ),
         const Session(
@@ -2050,7 +2050,7 @@ void main() {
           kind: SessionKind.dynamicProxy,
         ),
         const Session(
-          id: 'idle-forward',
+          id: 'forward-center',
           host: _host,
           kind: SessionKind.portForward,
           phase: SessionPhase.closed,
@@ -2066,10 +2066,10 @@ void main() {
       controller.activate('terminal');
       var confirmations = 0;
       await controller.requestTabClose(
-        [...initial.map((s) => s.id), 'forward', 'missing'],
+        [...initial.map((s) => s.id), 'ready-proxy', 'missing'],
         confirm: (running) async {
           confirmations++;
-          expect(running.map((s) => s.id), ['forward', 'starting-proxy']);
+          expect(running.map((s) => s.id), ['ready-proxy', 'starting-proxy']);
           return false;
         },
       );
@@ -2106,38 +2106,38 @@ void main() {
     test('关闭其他标签确认后激活保留项，保留项消失则不继续关闭', () async {
       final controller = SessionController(engine: _FakeEngine());
       const keep = Session(id: 'keep', host: _host, phase: SessionPhase.closed);
-      const forward = Session(
-        id: 'forward',
+      const runningProxy = Session(
+        id: 'running-proxy',
         host: _host,
-        kind: SessionKind.portForward,
+        kind: SessionKind.dynamicProxy,
         phase: SessionPhase.ready,
       );
-      controller.sessions.addAll([keep, forward]);
-      controller.activate(forward.id);
+      controller.sessions.addAll([keep, runningProxy]);
+      controller.activate(runningProxy.id);
       await controller.requestTabClose(
-        [forward.id],
+        [runningProxy.id],
         keepSessionId: 'missing',
         confirm: (_) async => fail('保留项不存在时不应确认'),
       );
-      expect(controller.sessions, [keep, forward]);
+      expect(controller.sessions, [keep, runningProxy]);
       await controller.requestTabClose(
-        [forward.id],
+        [runningProxy.id],
         keepSessionId: keep.id,
         confirm: (_) async {
           await controller.close(keep.id);
           return true;
         },
       );
-      expect(controller.sessions, [forward]);
+      expect(controller.sessions, [runningProxy]);
       controller.sessions.add(keep);
       await controller.requestTabClose(
-        [forward.id],
+        [runningProxy.id],
         keepSessionId: keep.id,
         confirm: (_) async => false,
       );
-      expect(controller.activeSessionId.value, forward.id);
+      expect(controller.activeSessionId.value, runningProxy.id);
       await controller.requestTabClose(
-        [keep.id, forward.id],
+        [keep.id, runningProxy.id],
         keepSessionId: keep.id,
         confirm: (_) async => true,
       );
@@ -2211,7 +2211,7 @@ void main() {
         const Session(
           id: 'second',
           host: _host,
-          kind: SessionKind.portForward,
+          kind: SessionKind.dynamicProxy,
           phase: SessionPhase.ready,
         ),
       ]);

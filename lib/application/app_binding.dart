@@ -47,6 +47,7 @@ import 'ai/agent_controller.dart';
 import 'ai/ai_settings_controller.dart';
 import 'configuration/configuration_transfer.dart';
 import 'folders/folder_controller.dart';
+import 'forward/global_port_forward_controller.dart';
 import 'gateways/gateway_controller.dart';
 import 'hosts/host_controller.dart';
 import 'hosts/host_tree_controller.dart';
@@ -251,6 +252,16 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    final globalForward = Get.put<GlobalPortForwardController>(
+      GlobalPortForwardController(
+        engine: sshEngine,
+        settingsRepository: settingsRepository,
+        hosts: hosts,
+        knownHosts: knownHosts,
+      ),
+      permanent: true,
+    );
+    hosts.addHostRemovingHandler(globalForward.handleServiceRemoving);
     final folders = Get.put<FolderController>(
       FolderController(
         folderRepository: folderRepository,
@@ -321,6 +332,7 @@ class AppBinding extends Bindings {
         sessions: sessions,
         mcp: mcpServer,
         globalProxy: globalProxy,
+        globalForward: globalForward,
       ),
       permanent: true,
     );

@@ -323,16 +323,9 @@ void main() {
 
     final sessions = Get.find<SessionController>();
     const gateway = Host(id: 'gw-1', name: 'bastion', hostname: '10.0.0.2');
-    sessions.openForward(gateway);
+    sessions.openGlobalPortForward();
     await tester.pumpAndSettle();
-
-    final forwardDot = tester.widget<Container>(
-      find.byKey(const ValueKey('forward-status-dot')),
-    );
-    expect(
-      (forwardDot.decoration! as BoxDecoration).color,
-      StatusColors.closed,
-    );
+    expect(find.text('端口转发中心'), findsNWidgets(2));
 
     sessions.openProxy(gateway);
     await tester.pumpAndSettle();

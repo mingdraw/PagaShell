@@ -21,10 +21,6 @@ class _SessionRuntime {
   StreamSubscription<Object?>? outputSubscription;
   Future<void>? shellCleanup;
   Future<SshEngineSession>? fileTransferReconnect;
-  StreamSubscription<PortForwardEvent>? forwardSubscription;
-  Completer<void>? forwardStarting;
-  Future<void>? forwardCleanup;
-  int? forwardErrorPort;
   Future<void>? proxyCleanup;
   Completer<void>? proxyStarting;
   DynamicProxySession? proxyHandle;
@@ -60,12 +56,6 @@ class _SessionRuntime {
   Future<void>? cancelOutputSubscription() {
     final cancellation = outputSubscription?.cancel();
     outputSubscription = null;
-    return cancellation;
-  }
-
-  Future<void>? cancelForwardSubscription() {
-    final cancellation = forwardSubscription?.cancel();
-    forwardSubscription = null;
     return cancellation;
   }
 }

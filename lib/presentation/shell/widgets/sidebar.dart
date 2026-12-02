@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/folders/folder_controller.dart';
+import '../../../application/forward/global_port_forward_controller.dart';
 import '../../../application/gateways/gateway_controller.dart';
 import '../../../application/hosts/host_controller.dart';
 import '../../../application/hosts/host_tree_controller.dart';
@@ -960,7 +961,13 @@ class _HostTileState extends State<_HostTile> {
           kind: SessionKind.fileTransfer,
         );
       case 'port-forward':
-        Get.find<SessionController>().openForward(widget.host);
+        if (Get.isRegistered<GlobalPortForwardController>()) {
+          unawaited(
+            Get.find<GlobalPortForwardController>().openForwardCenter(
+              hostId: widget.host.id,
+            ),
+          );
+        }
       case 'edit':
         await showHostEditDialog(
           context,
@@ -992,7 +999,7 @@ class _HostTileState extends State<_HostTile> {
     final actions = [
       if (!widget.gateway) ('new-session', '新建会话'.tr),
       if (!widget.gateway && !host.isDesktop) ('open-transfer', '文件传输'.tr),
-      if (widget.gateway) ('port-forward', '端口转发'.tr),
+      if (!widget.gateway && !host.isDesktop) ('port-forward', '端口转发'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1068,7 +1075,7 @@ class _HostTileState extends State<_HostTile> {
           ? Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (!widget.gateway && !host.isDesktop)
+                if (!widget.gateway && !host.isDesktop) ...[
                   _SidebarQuickActionButton(
                     key: ValueKey('host-quick-sftp-${host.id}'),
                     icon: AppIcons.folderOpen,
@@ -1081,14 +1088,20 @@ class _HostTileState extends State<_HostTile> {
                       ),
                     ),
                   ),
-                if (widget.gateway)
                   _SidebarQuickActionButton(
-                    key: ValueKey('gateway-quick-forward-${host.id}'),
+                    key: ValueKey('host-quick-forward-${host.id}'),
                     icon: AppIcons.arrowLeftRight,
                     label: '端口转发'.tr,
-                    onPressed: () =>
-                        Get.find<SessionController>().openForward(host),
+                    onPressed: () {
+                      if (Get.isRegistered<GlobalPortForwardController>()) {
+                        unawaited(
+                          Get.find<GlobalPortForwardController>()
+                              .openForwardCenter(hostId: host.id),
+                        );
+                      }
+                    },
                   ),
+                ],
                 _SidebarQuickActionButton(
                   key: ValueKey('host-quick-edit-${host.id}'),
                   icon: AppIcons.pencil,
@@ -1149,6 +1162,40 @@ class _HostTileState extends State<_HostTile> {
                     showQuickActions: _hovered,
                     showStatus: true,
                     active: summary.active,
+                    sessionCount: summary.count,
+                    statusColor: !hasActivity
+                        ? null
+                        : ready
+                        ? StatusColors.ready
+                        : connecting
+                        ? StatusColors.connecting
+                        : StatusColors.failed,
+                  );
+                });
+              }
+              if (!widget.gateway &&
+                  !host.isDesktop &&
+                  Get.isRegistered<GlobalPortForwardController>()) {
+                final globalForward = Get.find<GlobalPortForwardController>();
+                return Obx(() {
+                  final forwardRuntime = globalForward.runtimeOf(host.id);
+                  final forwardActive =
+                      forwardRuntime.phase.isAlive ||
+                      forwardRuntime.phase == PortForwardServicePhase.failed;
+                  final hasActivity = summary.count > 0 || forwardActive;
+                  final ready =
+                      summary.ready ||
+                      forwardRuntime.phase == PortForwardServicePhase.ready;
+                  final connecting =
+                      summary.connecting || forwardRuntime.isBusy;
+                  final forwardFocused =
+                      controller.activeSessionId.value ==
+                          SessionController.globalPortForwardSessionId &&
+                      globalForward.focusedHostId.value == host.id;
+                  return buildRow(
+                    showQuickActions: _hovered,
+                    showStatus: true,
+                    active: summary.active || forwardFocused,
                     sessionCount: summary.count,
                     statusColor: !hasActivity
                         ? null

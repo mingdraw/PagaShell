@@ -12,6 +12,7 @@ import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/tray/system_tray.dart';
 import '../ai/ai_settings_controller.dart';
+import '../forward/global_port_forward_controller.dart';
 import '../mcp/mcp_server_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
@@ -29,12 +30,15 @@ class SystemTrayController extends GetxController {
     required this._sessions,
     this._mcp,
     this._globalProxy,
+    this._globalForward,
     Future<bool> Function(String text)? copyText,
   }) : _copyText = copyText ?? _defaultCopyText;
 
   static const actionShowWindow = 'window.show';
   static const actionHideWindow = 'window.hide';
   static const actionStopAllForwards = 'forward.stopAll';
+  static const actionGlobalForwardOpenCenter = 'forward.global.openCenter';
+  static const globalForwardServicePrefix = 'forward.global.service:';
   static const actionStopAllProxies = 'proxy.stopAll';
   static const actionGlobalProxyToggle = 'proxy.global.toggle';
   static const actionGlobalProxyOpenCenter = 'proxy.global.openCenter';
@@ -59,6 +63,7 @@ class SystemTrayController extends GetxController {
   final SessionController _sessions;
   final McpServerController? _mcp;
   final GlobalDynamicProxyController? _globalProxy;
+  final GlobalPortForwardController? _globalForward;
   final Future<bool> Function(String text) _copyText;
 
   final windowHiddenInTray = false.obs;
@@ -108,6 +113,11 @@ class SystemTrayController extends GetxController {
         globalProxy.tunInstallationAction,
         globalProxy.gatewayRuntimes,
         globalProxy.gatewaysVersion,
+      ],
+      if (_globalForward case final globalForward?) ...[
+        globalForward.config,
+        globalForward.serviceRuntimes,
+        globalForward.servicesVersion,
       ],
     ];
     _workers.add(everAll(observables, (_) => refreshMenu()));
@@ -174,11 +184,6 @@ class SystemTrayController extends GetxController {
   /// 根据当前语言、后台服务及会话状态构建不可变托盘快照。
   SystemTrayState buildTrayState() {
     final allSessions = _sessions.sessions.toList(growable: false);
-    final activeForwards = [
-      for (final session in allSessions)
-        if (session.kind == SessionKind.portForward && session.phase.isAlive)
-          session,
-    ];
     final activeProxies = [
       for (final session in allSessions)
         if (session.kind == SessionKind.dynamicProxy &&
@@ -187,7 +192,10 @@ class SystemTrayController extends GetxController {
     ];
     final interactiveSessions = [
       for (final session in allSessions)
-        if (!session.kind.usesGatewayEndpoint && session.phase.isAlive) session,
+        if (session.kind != SessionKind.portForward &&
+            session.kind != SessionKind.dynamicProxy &&
+            session.phase.isAlive)
+          session,
     ];
 
     final mcp = _mcp;
@@ -201,9 +209,15 @@ class SystemTrayController extends GetxController {
     final useGlobalProxy = globalProxy != null && activeProxies.isEmpty;
     final globalProxyRunning = useGlobalProxy && globalProxy.isRunning;
 
+    final globalForward = _globalForward;
+    final globalForwardRunning =
+        globalForward != null && globalForward.runningServiceCount > 0;
+
     final tooltipParts = <String>[
-      if (activeForwards.isNotEmpty)
-        '端口转发 @count'.trParams({'count': '${activeForwards.length}'}),
+      if (globalForwardRunning)
+        '端口转发 · @count 服务'.trParams({
+          'count': '${globalForward.runningServiceCount}',
+        }),
       if (globalProxyRunning)
         globalProxy.connectedGatewayCount > 0
             ? '动态代理 · @count 网关'.trParams({
@@ -231,7 +245,10 @@ class SystemTrayController extends GetxController {
       else
         SystemTrayMenuItem.action(id: actionHideWindow, label: '隐藏到托盘'.tr),
       const SystemTrayMenuItem.separator(),
-      _buildForwardMenuItem(activeForwards),
+      if (globalForward != null)
+        _buildGlobalForwardMenuItem(globalForward)
+      else
+        SystemTrayMenuItem.info('端口转发：未运行'.tr),
       if (useGlobalProxy)
         _buildGlobalProxyMenuItem(globalProxy)
       else
@@ -265,35 +282,62 @@ class SystemTrayController extends GetxController {
       hasActiveServices:
           mcpRunning ||
           globalProxyRunning ||
-          activeForwards.any((s) => s.phase == SessionPhase.ready) ||
+          globalForwardRunning ||
           activeProxies.any((s) => s.phase == SessionPhase.ready),
     );
   }
 
-  SystemTrayMenuItem _buildForwardMenuItem(List<Session> activeForwards) {
-    if (activeForwards.isEmpty) {
-      return SystemTrayMenuItem.info('端口转发：未运行'.tr);
-    }
-    final listed = activeForwards.take(_maxListedServiceSessions);
-    final overflow = activeForwards.length - _maxListedServiceSessions;
-    final canStop = activeForwards.any((s) => s.phase != SessionPhase.stopping);
+  SystemTrayMenuItem _buildGlobalForwardMenuItem(
+    GlobalPortForwardController global,
+  ) {
+    final services = global.orderedServices;
+    final listed = services.take(_maxListedServiceSessions);
+    final overflow = services.length - _maxListedServiceSessions;
+    final runningCount = global.runningServiceCount;
+    final busyCount = global.busyServiceCount;
+    final activeCount = global.activeServices.length;
+    final header = runningCount > 0
+        ? '端口转发（运行中 · @count 服务）'.trParams({'count': '$runningCount'})
+        : busyCount > 0
+        ? '端口转发（连接中）'.tr
+        : '端口转发（未运行）'.tr;
     return SystemTrayMenuItem.submenu(
-      label: '端口转发（@count 运行中）'.trParams({'count': '${activeForwards.length}'}),
+      label: header,
       children: [
-        for (final session in listed)
-          SystemTrayMenuItem.action(
-            id: '$sessionFocusPrefix${session.id}',
-            label: _formatForwardSessionLabel(session),
-          ),
+        for (final host in listed)
+          () {
+            final runtime = global.runtimeOf(host.id);
+            final ports = _summarizeForwardPorts(global.portsOf(host.id));
+            final base = ports == null ? host.name : '${host.name} ($ports)';
+            final suffix = switch (runtime.phase) {
+              PortForwardServicePhase.connecting => '连接中'.tr,
+              PortForwardServicePhase.stopping => '停止中'.tr,
+              PortForwardServicePhase.failed => '失败'.tr,
+              PortForwardServicePhase.ready
+                  when runtime.errorLocalPort != null =>
+                '异常'.tr,
+              _ => null,
+            };
+            return SystemTrayMenuItem.checkbox(
+              id: '$globalForwardServicePrefix${host.id}',
+              label: suffix == null ? base : '$base · $suffix',
+              checked: runtime.phase == PortForwardServicePhase.ready,
+              enabled: runtime.phase != PortForwardServicePhase.stopping,
+            );
+          }(),
         if (overflow > 0)
           SystemTrayMenuItem.info(
             '还有 @count 项…'.trParams({'count': '$overflow'}),
           ),
-        const SystemTrayMenuItem.separator(),
+        if (services.isNotEmpty) const SystemTrayMenuItem.separator(),
+        if (activeCount > 0)
+          SystemTrayMenuItem.action(
+            id: actionStopAllForwards,
+            label: (activeCount == 1 ? '停止此端口转发' : '停止全部端口转发').tr,
+          ),
         SystemTrayMenuItem.action(
-          id: actionStopAllForwards,
-          label: (activeForwards.length == 1 ? '停止此端口转发' : '停止全部端口转发').tr,
-          enabled: canStop,
+          id: actionGlobalForwardOpenCenter,
+          label: '打开端口转发中心…'.tr,
         ),
       ],
     );
@@ -584,13 +628,6 @@ class SystemTrayController extends GetxController {
     );
   }
 
-  String _formatForwardSessionLabel(Session session) {
-    final ports = _summarizeForwardPorts(session.host.forwardPorts);
-    final status = _phaseTag(session.phase);
-    final base = ports == null ? session.title : '${session.title} ($ports)';
-    return status == null ? base : '$base · $status';
-  }
-
   String _formatProxySessionLabel(Session session) {
     final details = _summarizeProxyConfig(session.host.proxyConfig);
     final status = _sessions.proxyNeedsCleanup(session.id)
@@ -672,6 +709,13 @@ class SystemTrayController extends GetxController {
       }
       return;
     }
+    if (itemId.startsWith(globalForwardServicePrefix)) {
+      final hostId = itemId.substring(globalForwardServicePrefix.length);
+      if (hostId.isNotEmpty) {
+        await _toggleGlobalForwardService(hostId);
+      }
+      return;
+    }
     if (itemId.startsWith(globalProxyGatewayPrefix)) {
       final gatewayId = itemId.substring(globalProxyGatewayPrefix.length);
       if (gatewayId.isNotEmpty) {
@@ -686,6 +730,11 @@ class SystemTrayController extends GetxController {
         await _invokeAsync(() async => onHideWindow?.call());
       case actionStopAllForwards:
         await _stopAllForwards();
+      case actionGlobalForwardOpenCenter:
+        await _invokeAsync(() async {
+          await onShowWindow?.call();
+          await _globalForward?.openForwardCenter();
+        });
       case actionStopAllProxies:
         await _stopAllProxies();
       case actionGlobalProxyToggle:
@@ -717,15 +766,32 @@ class SystemTrayController extends GetxController {
   }
 
   Future<void> _stopAllForwards() async {
-    final ids = [
-      for (final session in _sessions.sessions)
-        if (session.kind == SessionKind.portForward &&
-            session.phase.isAlive &&
-            session.phase != SessionPhase.stopping)
-          session.id,
-    ];
-    if (ids.isEmpty) return;
-    await Future.wait(ids.map(_sessions.stopForward));
+    final global = _globalForward;
+    if (global != null && global.hasActiveOrCleaningUp) {
+      await global.stopAll();
+    }
+  }
+
+  Future<void> _toggleGlobalForwardService(String hostId) async {
+    final global = _globalForward;
+    if (global == null) return;
+    try {
+      final runtime = global.runtimeOf(hostId);
+      if (runtime.phase.isAlive) {
+        await global.stopService(hostId);
+      } else {
+        await global.startService(hostId);
+      }
+    } on SshEngineException catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
+    } on StateError catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
+    } on Object {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call('端口转发操作失败，请重试');
+    }
   }
 
   Future<void> _stopAllProxies() async {

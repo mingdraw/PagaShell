@@ -1,5 +1,4 @@
 import '../../domain/entities/folder.dart';
-import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/proxy_config.dart';
@@ -33,20 +32,6 @@ abstract class StoredHostTreeRepository implements HostTreeRepository {
   Future<void> saveHost(Host host) => transaction(() async {
     await hosts.upsert((await _snapshot()).prepareHost(host));
   });
-
-  @override
-  Future<Host> saveForwardPorts(String hostId, List<ForwardPort> ports) =>
-      transaction(() async {
-        ForwardPort.validateAll(ports);
-        final all = await hosts.getAll();
-        final matches = all.where((host) => host.id == hostId);
-        if (matches.isEmpty) throw StateError('所选网关已不存在');
-        final host = matches.first.copyWith(
-          forwardPorts: List.unmodifiable(ports),
-        );
-        await hosts.upsert(host);
-        return host;
-      });
 
   @override
   Future<Host> saveProxyConfig(String hostId, ProxyConfig config) =>

@@ -261,17 +261,13 @@ void main() {
     expect(controller.sessions, isEmpty);
   });
 
-  test('RDP 服务拒绝 SFTP 和端口转发入口', () async {
+  test('RDP 服务拒绝 SFTP 入口', () async {
     final controller = SessionController(
       engine: _NoSsh(),
       rdpEngine: FakeRdpEngine(),
     );
     await expectLater(
       controller.open(host, credentials, kind: SessionKind.fileTransfer),
-      throwsA(isA<SshEngineException>()),
-    );
-    expect(
-      () => controller.openForward(host),
       throwsA(isA<SshEngineException>()),
     );
     expect(controller.sessions, isEmpty);

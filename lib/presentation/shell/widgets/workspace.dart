@@ -15,7 +15,7 @@ import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_list_row.dart';
-import '../../forward/forward_session_panel.dart';
+import '../../forward/port_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../localization/app_translations.dart';
 import '../../proxy/dynamic_proxy_center_panel.dart';
@@ -522,7 +522,7 @@ class _SessionView extends StatelessWidget {
   Widget build(BuildContext context) {
     final fullscreen = RdpFullscreenScope.maybeOf(context);
     if (session.kind == SessionKind.portForward) {
-      return ForwardSessionPanel(session: session);
+      return const PortForwardCenterPanel();
     }
     if (session.kind == SessionKind.dynamicProxy) {
       if (session.id == SessionController.globalDynamicProxySessionId) {

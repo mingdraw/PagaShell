@@ -76,55 +76,51 @@ void main() {
   );
   final editFailed = find.byKey(const ValueKey('failed-edit-host'));
 
-  for (final kind in [SessionKind.portForward, SessionKind.dynamicProxy]) {
-    testWidgets('${kind.name} 标签编辑 Page 网关并保留网关配置', (tester) async {
-      await mount(tester);
-      final gateways = Get.find<GatewayController>();
-      final hosts = Get.find<HostController>();
-      final sessions = Get.find<SessionController>();
-      await gateways.save(_page);
-      await gateways.savePassword(_page.id, 'fixture-token');
-      await hosts.save(
-        const Host(
-          id: 'service',
-          name: 'Internal',
-          hostname: 'internal.test',
-          gatewayId: 'page',
-        ),
-      );
-      final id = kind == SessionKind.portForward
-          ? sessions.openForward(_page)
-          : sessions.openProxy(_page);
-      await tester.pumpAndSettle();
-      await tester.tap(tab(id), buttons: kSecondaryMouseButton);
-      await tester.pumpAndSettle();
-      final edit = find.widgetWithText(shadcn.MenuButton, '编辑网关');
-      expect(edit, findsOneWidget);
-      expect(find.widgetWithText(shadcn.MenuButton, '编辑服务'), findsNothing);
-      final closeRight = find.widgetWithText(shadcn.MenuButton, '关闭右侧标签');
-      expect(tester.widget<shadcn.MenuButton>(closeRight).enabled, isFalse);
-      await tester.tap(edit);
-      await tester.pumpAndSettle();
-      expect(
-        tester.widget<HostEditDialog>(find.byType(HostEditDialog)).gateway,
-        isTrue,
-      );
-      await tester.enterText(
-        find.widgetWithText(AppTextFormField, '名称'),
-        'Updated relay',
-      );
-      await tester.tap(find.widgetWithText(shadcn.PrimaryButton, '保存'));
-      await tester.pumpAndSettle();
-      expect(find.byType(HostEditDialog), findsNothing);
-      final saved = await gateways.findSaved(_page.id);
-      expect(saved?.name, 'Updated relay');
-      expect(saved?.gatewayType, GatewayType.page);
-      expect(saved?.pageClientId, _page.pageClientId);
-      expect(saved?.pageServerFingerprint, _page.pageServerFingerprint);
-      expect(await hosts.findSaved(_page.id), isNull);
-      expect((await hosts.findSaved('service'))?.gatewayId, _page.id);
-    });
-  }
+  testWidgets('dynamicProxy 标签编辑 Page 网关并保留网关配置', (tester) async {
+    await mount(tester);
+    final gateways = Get.find<GatewayController>();
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    await gateways.save(_page);
+    await gateways.savePassword(_page.id, 'fixture-token');
+    await hosts.save(
+      const Host(
+        id: 'service',
+        name: 'Internal',
+        hostname: 'internal.test',
+        gatewayId: 'page',
+      ),
+    );
+    final id = sessions.openProxy(_page);
+    await tester.pumpAndSettle();
+    await tester.tap(tab(id), buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    final edit = find.widgetWithText(shadcn.MenuButton, '编辑网关');
+    expect(edit, findsOneWidget);
+    expect(find.widgetWithText(shadcn.MenuButton, '编辑服务'), findsNothing);
+    final closeRight = find.widgetWithText(shadcn.MenuButton, '关闭右侧标签');
+    expect(tester.widget<shadcn.MenuButton>(closeRight).enabled, isFalse);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<HostEditDialog>(find.byType(HostEditDialog)).gateway,
+      isTrue,
+    );
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '名称'),
+      'Updated relay',
+    );
+    await tester.tap(find.widgetWithText(shadcn.PrimaryButton, '保存'));
+    await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsNothing);
+    final saved = await gateways.findSaved(_page.id);
+    expect(saved?.name, 'Updated relay');
+    expect(saved?.gatewayType, GatewayType.page);
+    expect(saved?.pageClientId, _page.pageClientId);
+    expect(saved?.pageServerFingerprint, _page.pageServerFingerprint);
+    expect(await hosts.findSaved(_page.id), isNull);
+    expect((await hosts.findSaved('service'))?.gatewayId, _page.id);
+  });
 
   for (final connectOnSave in [false, true]) {
     testWidgets('失败窗格${connectOnSave ? '保存并连接' : '保存后重试'}读取新地址、凭据和网关', (

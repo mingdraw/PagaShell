@@ -366,7 +366,7 @@ void main() {
       sessions.openGlobalDynamicProxy(),
       SessionController.globalDynamicProxySessionId,
     );
-    sessions.openForward(_gateway);
+    sessions.openGlobalPortForward();
     expect(sessions.sessions, hasLength(2));
     sessions.openGlobalDynamicProxy();
     await tester.pumpAndSettle();
@@ -697,7 +697,7 @@ void main() {
     expect(traffic.reads, 2);
     expect(original, findsOneWidget);
 
-    sessions.openForward(_gateway);
+    sessions.openGlobalPortForward();
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 3));
     expect(traffic.reads, 2);

@@ -57,7 +57,6 @@ class Hosts extends Table {
   TextColumn get identityId => text().nullable()();
   IntColumn get colorValue => integer().nullable()();
   IntColumn get sortOrder => integer().withDefault(const Constant(0))();
-  TextColumn get forwardPortsJson => text().withDefault(const Constant('[]'))();
   TextColumn get proxyConfigJson => text().withDefault(const Constant('{}'))();
 
   @override
@@ -122,7 +121,7 @@ class AppDatabase extends _$AppDatabase {
     : super(_open(directory: () async => directory, tempDirectory: directory));
 
   @override
-  int get schemaVersion => 17;
+  int get schemaVersion => 18;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -147,7 +146,6 @@ class AppDatabase extends _$AppDatabase {
         await _addColumnIfMissing(m, hosts, hosts.gatewayId);
       }
       if (from < 8) {
-        await _addColumnIfMissing(m, hosts, hosts.forwardPortsJson);
         // 未发布版本的独立转发配置已停用，不迁移旧数据。
         await customStatement('DROP TABLE IF EXISTS forward_rules');
         await customStatement('DROP TABLE IF EXISTS forward_folders');
@@ -222,10 +220,6 @@ class AppDatabase extends _$AppDatabase {
           }
         }
       }
-      if (from < 12) {
-        // 转发改为归属网关；用户确认清除旧的服务映射，不推断新的目标地址。
-        await customStatement("UPDATE hosts SET forward_ports_json = '[]'");
-      }
       if (from < 17) {
         for (final column in [
           'rdp_graphics_mode',
@@ -234,6 +228,12 @@ class AppDatabase extends _$AppDatabase {
           if (await _hasColumn(hosts.actualTableName, column)) {
             await m.dropColumn(hosts, column);
           }
+        }
+      }
+      if (from < 18) {
+        // 端口转发已迁移为独立「端口转发中心」，清理旧版本网关关联列。
+        if (await _hasColumn(hosts.actualTableName, 'forward_ports_json')) {
+          await m.dropColumn(hosts, 'forward_ports_json');
         }
       }
     },

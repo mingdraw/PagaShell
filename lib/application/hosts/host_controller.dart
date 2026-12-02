@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 
-import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/proxy_config.dart';
@@ -36,6 +35,11 @@ class HostController extends GetxController {
   final RxString searchQuery = ''.obs;
 
   StreamSubscription<List<Host>>? _subscription;
+  final _hostRemovingHandlers = <Future<void> Function(String hostId)>[];
+
+  /// 注册删除主机前的异步清理回调（如停止端口转发中心中该 SSH 服务的活跃转发）。
+  void addHostRemovingHandler(Future<void> Function(String hostId) handler) =>
+      _hostRemovingHandlers.add(handler);
 
   @override
   void onInit() {
@@ -90,16 +94,6 @@ class HostController extends GetxController {
   /// 兜底校验读仓库权威状态，避免依赖流投递时机；表单层应先用
   /// [isNameTaken] 校验并就地提示。
   Future<void> save(Host host) => _treeRepository.saveHost(host);
-
-  Future<Host> saveForwardPorts(String id, List<ForwardPort> ports) async {
-    final session = _sessions?.findByHost(id, kind: SessionKind.portForward);
-    if (session?.phase.isAlive ?? false) {
-      throw StateError('请先停止端口转发再编辑配置');
-    }
-    final saved = await _treeRepository.saveForwardPorts(id, ports);
-    _sessions?.updateForwardHost(saved);
-    return saved;
-  }
 
   Future<Host> saveProxyConfig(String id, ProxyConfig config) async {
     config.validate();
@@ -159,8 +153,13 @@ class HostController extends GetxController {
     }
   }
 
-  /// 删除主机时一并清掉其自有密码密文。
+  /// 删除主机时一并停止关联的后台端口转发并清掉其自有密码密文。
   Future<void> remove(String id) async {
+    for (final handler in List<Future<void> Function(String)>.of(
+      _hostRemovingHandlers,
+    )) {
+      await handler(id);
+    }
     final password = await passwordOf(id);
     await clearPassword(id);
     try {
@@ -169,7 +168,6 @@ class HostController extends GetxController {
       if (password != null) await savePassword(id, password);
       rethrow;
     }
-    await _sessions?.closeForwardForHost(id);
   }
 
   /// 保存主机自有密码（覆盖旧值）。

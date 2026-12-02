@@ -1,6 +1,7 @@
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
+import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/terminal/quick_command.dart';
@@ -18,6 +19,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
     this.globalDynamicProxyConfig,
+    this.globalPortForwardConfig,
     SidebarState? sidebarState,
   }) : sidebarState = sidebarState ?? SidebarState();
 
@@ -32,6 +34,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
   GlobalDynamicProxyConfig? globalDynamicProxyConfig;
+  GlobalPortForwardConfig? globalPortForwardConfig;
 
   @override
   Future<bool> readAutomaticUpdates() async => automaticUpdates;
@@ -120,4 +123,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveGlobalDynamicProxyConfig(
     GlobalDynamicProxyConfig config,
   ) async => globalDynamicProxyConfig = config;
+
+  @override
+  Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig() async =>
+      globalPortForwardConfig;
+
+  @override
+  Future<void> saveGlobalPortForwardConfig(
+    GlobalPortForwardConfig config,
+  ) async => globalPortForwardConfig = config;
 }

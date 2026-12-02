@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
@@ -14,6 +15,7 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
+import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
@@ -218,21 +220,11 @@ class _FakeMcpFactory implements McpServerFactory {
 class _TrackingSessionController extends SessionController {
   _TrackingSessionController() : super(engine: _StubEngine());
 
-  final stoppedForwards = <String>[];
   final stoppedProxies = <String>[];
   final cleanupNeeded = <String>{};
 
   @override
   bool proxyNeedsCleanup(String id) => cleanupNeeded.contains(id);
-
-  @override
-  Future<void> stopForward(String id) async {
-    stoppedForwards.add(id);
-    final idx = sessions.indexWhere((s) => s.id == id);
-    if (idx >= 0) {
-      sessions[idx] = sessions[idx].copyWith(phase: SessionPhase.closed);
-    }
-  }
 
   @override
   Future<void> stopProxy(String id) async {
@@ -375,7 +367,6 @@ void main() {
     final liveSessions = sessions.sessions;
     liveSessions.addAll(const [
       Session(id: 'ssh', host: host, phase: SessionPhase.ready),
-      Session(id: 'forward', host: host, kind: SessionKind.portForward),
       Session(id: 'proxy', host: host, kind: SessionKind.dynamicProxy),
     ]);
 
@@ -389,10 +380,6 @@ void main() {
     liveSessions[1] = liveSessions[1].copyWith(phase: SessionPhase.ready);
     expect(await badgeVisible(), isTrue);
 
-    liveSessions[2] = liveSessions[2].copyWith(phase: SessionPhase.ready);
-    await sessions.stopForward('forward');
-    expect(await badgeVisible(), isTrue);
-
     await sessions.stopProxy('proxy');
     expect(await badgeVisible(), isFalse);
 
@@ -403,25 +390,8 @@ void main() {
     expect(await badgeVisible(), isFalse);
   });
 
-  test('后台服务运行中时汇总 Tooltip 并生成端口转发、动态代理、MCP 与会话子菜单', () async {
+  test('后台服务运行中时汇总 Tooltip 并生成动态代理、MCP 与会话子菜单', () async {
     sessions.sessions.addAll([
-      const Session(
-        id: 'fwd-1',
-        host: Host(
-          id: 'gw-1',
-          name: '生产网关',
-          hostname: 'gw.example.test',
-          forwardPorts: [
-            ForwardPort(localPort: 3306, targetPort: 3306),
-            ForwardPort(localPort: 6379, targetPort: 6379),
-            ForwardPort(localPort: 5432, targetPort: 5432),
-            ForwardPort(localPort: 9200, targetPort: 9200),
-            ForwardPort(localPort: 19999, targetPort: 9999, enabled: false),
-          ],
-        ),
-        kind: SessionKind.portForward,
-        phase: SessionPhase.ready,
-      ),
       const Session(
         id: 'proxy-1',
         host: Host(
@@ -451,11 +421,9 @@ void main() {
     await Future<void>.delayed(Duration.zero);
 
     final state = controller.buildTrayState();
-    expect(state.tooltip, 'PagaShell · 端口转发 1 · 动态代理 1 · MCP :47321 · 会话 1');
+    expect(state.tooltip, 'PagaShell · 动态代理 1 · MCP :47321 · 会话 1');
 
-    final forwardMenu = state.items.firstWhere((i) => i.label == '端口转发（1 运行中）');
-    expect(forwardMenu.children.first.label, '生产网关 (:3306, :6379, :5432 +1)');
-    expect(forwardMenu.children.last.label, '停止此端口转发');
+    expect(state.items.any((i) => i.label == '端口转发：未运行' && !i.enabled), isTrue);
 
     final proxyMenu = state.items.firstWhere((i) => i.label == '动态代理（1 运行中）');
     expect(
@@ -530,24 +498,14 @@ void main() {
     expect(shown, 1);
     expect(errors.last, contains('MCP 服务端口已被占用'));
 
-    sessions.sessions.addAll([
-      const Session(
-        id: 'f1',
-        host: Host(id: 'g1', name: 'GW1', hostname: 'g1.test'),
-        kind: SessionKind.portForward,
-        phase: SessionPhase.ready,
-      ),
+    sessions.sessions.add(
       const Session(
         id: 'p1',
         host: Host(id: 'g2', name: 'GW2', hostname: 'g2.test'),
         kind: SessionKind.dynamicProxy,
         phase: SessionPhase.ready,
       ),
-    ]);
-    await controller.handleMenuAction(
-      SystemTrayController.actionStopAllForwards,
     );
-    expect(sessions.stoppedForwards, ['f1']);
 
     sessions.cleanupNeeded.add('p1');
     await controller.handleMenuAction(
@@ -825,4 +783,184 @@ void main() {
       globalProxy.onClose();
     }
   });
+
+  test('接入全局端口转发控制器后托盘支持单服务启停、停止全部、打开中心与英文翻译', () async {
+    final hostRepo = InMemoryHostRepository();
+    final folderRepo = InMemoryFolderRepository();
+    final treeRepo = InMemoryHostTreeRepository(
+      folders: folderRepo,
+      hosts: hostRepo,
+    );
+    const svcA = Host(
+      id: 'svc-a',
+      name: '研发数据库机',
+      hostname: 'dev.example.test',
+    );
+    await hostRepo.upsert(svcA);
+    final hosts = HostController(
+      repository: hostRepo,
+      secretStore: InMemorySecretStore(),
+      treeRepository: treeRepo,
+    );
+    hosts.onInit();
+    await Future<void>.delayed(Duration.zero);
+
+    final forwardEngine = _FakeTrayForwardEngine();
+    final globalForward = GlobalPortForwardController(
+      engine: forwardEngine,
+      settingsRepository: InMemorySettingsRepository(
+        globalPortForwardConfig: const GlobalPortForwardConfig(
+          services: [
+            GlobalPortForwardServiceEntry(
+              hostId: 'svc-a',
+              ports: [ForwardPort(localPort: 13306, targetPort: 3306)],
+            ),
+          ],
+        ),
+      ),
+      hosts: hosts,
+    );
+    var openedCenter = 0;
+    globalForward.onOpenForwardCenter = ({String? hostId}) async {
+      openedCenter++;
+    };
+    globalForward.onResolveTarget = (host) async => (
+      host: host,
+      credentials: const SshCredentials.password('secret'),
+      gateway: null,
+    );
+    globalForward.onInit();
+    await globalForward.ready;
+
+    final trayForGlobal = FakeSystemTray();
+    final globalController = SystemTrayController(
+      tray: trayForGlobal,
+      settings: settings,
+      sessions: sessions,
+      mcp: mcp,
+      globalForward: globalForward,
+    );
+    var shown = 0;
+    globalController.onShowWindow = () async => shown++;
+    globalController.onInit();
+    await Future<void>.delayed(Duration.zero);
+
+    try {
+      final idleMenu = globalController.buildTrayState().items.firstWhere(
+        (i) => i.label == '端口转发（未运行）',
+      );
+      expect(
+        idleMenu.children.any(
+          (c) =>
+              c.id ==
+                  '${SystemTrayController.globalForwardServicePrefix}svc-a' &&
+              c.label == '研发数据库机 (:13306)' &&
+              c.checked == false,
+        ),
+        isTrue,
+      );
+
+      await globalController.handleMenuAction(
+        '${SystemTrayController.globalForwardServicePrefix}svc-a',
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(globalForward.runningServiceCount, 1);
+      final runningState = globalController.buildTrayState();
+      expect(runningState.hasActiveServices, isTrue);
+      expect(runningState.tooltip, contains('端口转发 · 1 服务'));
+      final runningMenu = runningState.items.firstWhere(
+        (i) => i.label == '端口转发（运行中 · 1 服务）',
+      );
+      expect(
+        runningMenu.children.any(
+          (c) =>
+              c.id ==
+                  '${SystemTrayController.globalForwardServicePrefix}svc-a' &&
+              c.checked == true,
+        ),
+        isTrue,
+      );
+
+      Get.locale = AppTranslations.englishLocale;
+      expect(
+        globalController.buildTrayState().items.any(
+          (i) => i.label == 'Port Forwarding (Running · 1 services)',
+        ),
+        isTrue,
+      );
+      Get.locale = AppTranslations.defaultLocale;
+
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalForwardOpenCenter,
+      );
+      expect(shown, 1);
+      expect(openedCenter, 1);
+
+      await globalController.handleMenuAction(
+        SystemTrayController.actionStopAllForwards,
+      );
+      expect(globalForward.runningServiceCount, 0);
+      expect(globalController.buildTrayState().hasActiveServices, isFalse);
+    } finally {
+      await globalController.disposeTray();
+      globalForward.onClose();
+    }
+  });
+}
+
+class _FakeTrayForwardSession implements SshEngineSession, PortForwardSession {
+  final _events = StreamController<PortForwardEvent>();
+
+  @override
+  Stream<PortForwardEvent> startPortForwards(List<ForwardPort> ports) async* {
+    _events.add(const PortForwardEvent(kind: 'ready'));
+    await for (final event in _events.stream) {
+      yield event;
+    }
+  }
+
+  @override
+  void write(String data) {}
+
+  @override
+  void resizeTerminal(int width, int height) {}
+
+  @override
+  Future<List<SftpDirEntry>> listDir(String path) async => const [];
+
+  @override
+  Future<String> canonicalize(String path) async => path;
+
+  @override
+  Stream<SftpTransferProgress> download(String remotePath, String localPath) =>
+      const Stream.empty();
+
+  @override
+  Stream<SftpTransferProgress> upload(String localPath, String remotePath) =>
+      const Stream.empty();
+
+  @override
+  Future<void> createDir(String path) async {}
+
+  @override
+  Future<void> rename(String oldPath, String newPath) async {}
+
+  @override
+  Future<void> remove(String path, {required bool isDir}) async {}
+
+  @override
+  Future<void> close() async {
+    if (!_events.isClosed) unawaited(_events.close());
+  }
+}
+
+class _FakeTrayForwardEngine implements SshEngine {
+  @override
+  Future<SshEngineSession> connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+  }) async => _FakeTrayForwardSession();
 }

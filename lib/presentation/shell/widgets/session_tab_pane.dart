@@ -10,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/ai/ai_settings_controller.dart';
+import '../../../application/forward/global_port_forward_controller.dart';
 import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
@@ -21,6 +22,7 @@ import '../../ai/agent_workspace.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_menu.dart';
+import '../../forward/port_forward_header_button.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../navigation/app_notice.dart';
 import '../../proxy/dynamic_proxy_header_button.dart';
@@ -266,6 +268,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                           sessionsById[tab.id]!.id ==
                                   SessionController.globalDynamicProxySessionId
                               ? '动态代理中心'.tr
+                              : sessionsById[tab.id]!.id ==
+                                    SessionController.globalPortForwardSessionId
+                              ? '端口转发中心'.tr
                               : '${sessionsById[tab.id]!.title} · ${switch (sessionsById[tab.id]!.kind) {
                                   SessionKind.terminal => '终端'.tr,
                                   SessionKind.containerTerminal => '容器终端'.tr,
@@ -297,6 +302,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                 ),
               ),
               if (headerInsets == null) ...[
+                if (Get.isRegistered<GlobalPortForwardController>())
+                  const WindowHeaderButton(child: PortForwardHeaderButton()),
                 if (Get.isRegistered<GlobalDynamicProxyController>())
                   const WindowHeaderButton(child: DynamicProxyHeaderButton()),
                 if (Get.isRegistered<AiSettingsController>())
@@ -318,13 +325,14 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               final canReconnect = controller.canReconnect(session.id);
               final hosts = savedHostControllerForSession(session);
               final hasRightTabs = index < tabs.length - 1;
-              final isGlobalProxyTab =
-                  session.id == SessionController.globalDynamicProxySessionId;
+              final isGlobalCenterTab =
+                  session.id == SessionController.globalDynamicProxySessionId ||
+                  session.id == SessionController.globalPortForwardSessionId;
               final sessionActions = <(String, String)>[
                 if (canDuplicate) ('new-session', '新建会话'.tr),
                 if (canTransfer) ('open-transfer', '文件传输'.tr),
                 if (canReconnect) ('reconnect', '重新连接'.tr),
-                if (!isGlobalProxyTab && session.address.isNotEmpty)
+                if (!isGlobalCenterTab && session.address.isNotEmpty)
                   ('copy-address', '复制地址'.tr),
               ];
               final closeActions = <(String, String)>[
@@ -514,7 +522,24 @@ class _SessionTabState extends State<_SessionTab> {
   bool get _isGlobalProxyTab =>
       widget.session.id == SessionController.globalDynamicProxySessionId;
 
+  bool get _isGlobalForwardTab =>
+      widget.session.id == SessionController.globalPortForwardSessionId;
+
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
+    if (_isGlobalForwardTab &&
+        Get.isRegistered<GlobalPortForwardController>()) {
+      final global = Get.find<GlobalPortForwardController>();
+      final running = global.runningServiceCount;
+      if (running > 0) {
+        return '端口转发：运行中 · @services 服务 · @mappings 映射'.trParams({
+          'services': '$running',
+          'mappings': '${global.runningMappingCount}',
+        });
+      }
+      if (global.busyServiceCount > 0) return '端口转发：连接中'.tr;
+      if (global.failedServiceCount > 0) return '端口转发：连接异常'.tr;
+      return '端口转发：未运行'.tr;
+    }
     if (_isGlobalProxyTab && Get.isRegistered<GlobalDynamicProxyController>()) {
       final global = Get.find<GlobalDynamicProxyController>();
       if (global.needsRestoreCleanup) return '动态代理：待恢复'.tr;
@@ -632,6 +657,19 @@ class _SessionTabState extends State<_SessionTab> {
   }
 
   Color get _statusColor {
+    if (_isGlobalForwardTab &&
+        Get.isRegistered<GlobalPortForwardController>()) {
+      final global = Get.find<GlobalPortForwardController>();
+      if (global.failedServiceCount > 0 && global.runningServiceCount == 0) {
+        return StatusColors.failed;
+      }
+      if (global.busyServiceCount > 0 || global.errorPortServiceCount > 0) {
+        return StatusColors.connecting;
+      }
+      return global.runningServiceCount > 0
+          ? StatusColors.ready
+          : StatusColors.closed;
+    }
     if (widget.session.id == SessionController.globalDynamicProxySessionId &&
         Get.isRegistered<GlobalDynamicProxyController>()) {
       final global = Get.find<GlobalDynamicProxyController>();
@@ -748,8 +786,24 @@ class _SessionTabState extends State<_SessionTab> {
           ),
           child: shadcn.Label(
             leading:
-                _isGlobalProxyTab &&
-                    Get.isRegistered<GlobalDynamicProxyController>()
+                _isGlobalForwardTab &&
+                    Get.isRegistered<GlobalPortForwardController>()
+                ? Obx(() {
+                    final global = Get.find<GlobalPortForwardController>();
+                    global.config.value;
+                    global.serviceRuntimes.length;
+                    for (final runtime in global.serviceRuntimes.values) {
+                      runtime.phase;
+                      runtime.errorLocalPort;
+                    }
+                    return AppIcon(
+                      AppIcons.arrowLeftRight,
+                      size: 14,
+                      color: _statusColor,
+                    );
+                  })
+                : _isGlobalProxyTab &&
+                      Get.isRegistered<GlobalDynamicProxyController>()
                 ? Obx(() {
                     final global = Get.find<GlobalDynamicProxyController>();
                     // 订阅各运行状态，确保标签图标颜色随全局代理状态实时更新。
@@ -808,6 +862,8 @@ class _SessionTabState extends State<_SessionTab> {
                       : null;
                   final displayTitle = _isGlobalProxyTab
                       ? '动态代理中心'.tr
+                      : _isGlobalForwardTab
+                      ? '端口转发中心'.tr
                       : session.title;
                   final label = Text(
                     tab.sessionIds.length > 1

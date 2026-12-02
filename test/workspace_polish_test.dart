@@ -206,6 +206,9 @@ void main() {
       username: 'root',
       password: 'secret',
     );
+    await Get.find<HostController>().save(
+      const Host(id: 'h1', name: 'web-1', hostname: 'web-1.example.test'),
+    );
     await Get.find<GatewayController>().save(
       const Host(id: 'gw1', name: 'bastion', hostname: 'bastion.example.test'),
     );
@@ -223,6 +226,7 @@ void main() {
       findsNothing,
     );
     expect(find.byKey(const ValueKey('gateway-quick-proxy-gw1')), findsNothing);
+    expect(find.byKey(const ValueKey('host-quick-forward-h1')), findsNothing);
     expect(find.byKey(const ValueKey('host-quick-edit-gw1')), findsNothing);
 
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -253,28 +257,32 @@ void main() {
     final gwForward = find.byKey(const ValueKey('gateway-quick-forward-gw1'));
     final gwProxy = find.byKey(const ValueKey('gateway-quick-proxy-gw1'));
     final gwEdit = find.byKey(const ValueKey('host-quick-edit-gw1'));
-    expect(gwForward, findsOneWidget);
+    expect(gwForward, findsNothing);
     expect(gwProxy, findsNothing);
     expect(gwEdit, findsOneWidget);
     final gatewayRow = find.byKey(const ValueKey('sidebar-host-row-gw1'));
     expect(tester.widget<AppListRow>(gatewayRow).subtitle, isNull);
-
-    await tester.tap(gwForward);
-    await tester.pumpAndSettle();
-
-    final sessions = Get.find<SessionController>();
-    expect(sessions.sessions.map((s) => s.kind).toList(), [
-      SessionKind.portForward,
-    ]);
-    final activeGateway = tester.widget<AppListRow>(gatewayRow);
-    expect(activeGateway.selected, isTrue);
-    expect(activeGateway.subtitle, isNull);
 
     await tester.tap(gwEdit);
     await tester.pumpAndSettle();
     expect(find.byType(HostEditDialog), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
+
+    // SSH 服务悬停展示快捷端口转发按钮，点击打开端口转发中心并高亮该服务。
+    await mouse.moveTo(tester.getCenter(find.text('web-1')));
+    await tester.pumpAndSettle();
+    final svcForward = find.byKey(const ValueKey('host-quick-forward-h1'));
+    expect(svcForward, findsOneWidget);
+    await tester.tap(svcForward);
+    await tester.pumpAndSettle();
+
+    final sessions = Get.find<SessionController>();
+    expect(sessions.sessions.map((s) => s.kind).toList(), [
+      SessionKind.portForward,
+    ]);
+    final serviceRow = find.byKey(const ValueKey('sidebar-host-row-h1'));
+    expect(tester.widget<AppListRow>(serviceRow).selected, isTrue);
   });
 
   testWidgets('命令面板支持行内快捷操作、已打开标签切换与命令搜索，侧边栏显示在线状态点与会话数', (tester) async {

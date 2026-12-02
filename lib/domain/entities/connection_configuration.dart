@@ -4,7 +4,6 @@ import '../services/host_tree.dart';
 import '../services/identity_protocol_migration.dart';
 import '../services/identity_tree.dart';
 import 'folder.dart';
-import 'forward_port.dart';
 import 'host.dart';
 import 'identity.dart';
 import 'proxy_config.dart';
@@ -447,8 +446,8 @@ class ConnectionConfiguration {
   factory ConnectionConfiguration.fromJson(Map<String, dynamic> json) {
     try {
       final legacy = json['version'] == 1;
-      final oldForwards = legacy || json['version'] == 2;
-      if (!oldForwards &&
+      if (json['version'] != 1 &&
+          json['version'] != 2 &&
           json['version'] != 3 &&
           json['version'] != 4 &&
           json['version'] != 5) {
@@ -461,17 +460,9 @@ class ConnectionConfiguration {
       final partial = partialValue == true;
       var result = ConnectionConfiguration(
         serviceFolders: _list(json, 'serviceFolders', _folder),
-        services: _list(
-          json,
-          'services',
-          (v) => _host(v, discardForwards: oldForwards),
-        ),
+        services: _list(json, 'services', _host),
         gatewayFolders: _list(json, 'gatewayFolders', _folder),
-        gateways: _list(
-          json,
-          'gateways',
-          (v) => _host(v, discardForwards: oldForwards),
-        ),
+        gateways: _list(json, 'gateways', _host),
         identityFolders: _list(json, 'identityFolders', _folder),
         identities: _list(
           json,
@@ -599,7 +590,6 @@ class ConnectionConfiguration {
                 !credentialIds.contains(host.identityId))) {
           throw const FormatException();
         }
-        ForwardPort.validateAll(host.forwardPorts);
         host.proxyConfig.validate();
         if (host.identityId != null &&
             identities.firstWhere((i) => i.id == host.identityId).serviceType !=
@@ -609,8 +599,7 @@ class ConnectionConfiguration {
       }
       for (final host in services) {
         serviceTree.prepareHost(host);
-        if (host.forwardPorts.isNotEmpty ||
-            host.gatewayType != GatewayType.ssh ||
+        if (host.gatewayType != GatewayType.ssh ||
             (host.gatewayId != null && !gatewayIds.contains(host.gatewayId))) {
           throw const FormatException();
         }
@@ -716,13 +705,9 @@ class ConnectionConfiguration {
     'pageServerFingerprint': value.pageServerFingerprint,
     'colorValue': value.colorValue,
     'sortOrder': value.sortOrder,
-    'forwardPorts': value.forwardPorts.map((v) => v.toJson()).toList(),
     'proxyConfig': value.proxyConfig.toJson(),
   };
-  static Host _host(
-    Map<String, dynamic> json, {
-    bool discardForwards = false,
-  }) => Host(
+  static Host _host(Map<String, dynamic> json) => Host(
     id: _text(json, 'id'),
     name: _text(json, 'name'),
     hostname: _text(json, 'hostname'),
@@ -740,9 +725,6 @@ class ConnectionConfiguration {
     pageServerFingerprint: _text(json, 'pageServerFingerprint'),
     colorValue: json['colorValue'] as int?,
     sortOrder: json['sortOrder'] as int,
-    forwardPorts: discardForwards
-        ? const []
-        : _list(json, 'forwardPorts', ForwardPort.fromJson),
     proxyConfig: ProxyConfig.fromJson(
       json['proxyConfig'] as Map<String, dynamic>? ?? {},
     ),

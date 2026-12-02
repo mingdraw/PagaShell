@@ -1,4 +1,4 @@
-/// 通过网关将目标 TCP 地址和端口映射到本地监听端口。
+/// 通过 SSH 服务将目标 TCP 地址和端口映射到本地监听端口。
 class ForwardPort {
   const ForwardPort({
     required this.localPort,

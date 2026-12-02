@@ -121,16 +121,7 @@ abstract interface class ResumableSftpSession {
   );
 }
 
-/// 独立网关转发连接；不需要目标服务的 SSH 登录信息。
-abstract interface class GatewayForwardEngine {
-  Future<PortForwardSession> connectForward(
-    SshGateway gateway, {
-    HostKeyVerifier? verifyHostKey,
-    Future<void>? cancelled,
-  });
-}
-
-/// 网关转发连接的可选能力，不要求终端/SFTP 测试替身实现。
+/// SSH 端口转发会话的可选能力，不要求纯终端/SFTP 测试替身实现。
 abstract interface class PortForwardSession {
   Stream<PortForwardEvent> startPortForwards(List<ForwardPort> ports);
   Future<void> close();
