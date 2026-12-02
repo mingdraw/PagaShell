@@ -4,10 +4,10 @@ use anyhow::Result;
 use tun_rs::{AsyncDevice, DeviceBuilder, SyncDevice};
 
 fn make_builder(iface: &str, mtu: u16) -> Result<DeviceBuilder> {
-    let builder = DeviceBuilder::new()
-        .name(iface)
-        .mtu(mtu)
-        .inherit_enable_state();
+    let builder = DeviceBuilder::new().name(iface).mtu(mtu);
+
+    #[cfg(not(windows))]
+    let builder = builder.inherit_enable_state();
 
     #[cfg(target_os = "macos")]
     let builder = builder.with(|opt| {
@@ -27,7 +27,10 @@ fn make_builder(iface: &str, mtu: u16) -> Result<DeviceBuilder> {
             .ok_or_else(|| anyhow::anyhow!("missing executable parent directory"))?
             .join("wintun.dll");
         let dll_str = dll.to_string_lossy().into_owned();
-        builder.with(move |opt| {
+        // On Windows, `tun-rs` starts the Wintun ring session (`WintunStartSession`)
+        // only when the device is explicitly enabled; otherwise OperStatus stays down
+        // and recv/send fail with "The interface has been disabled".
+        builder.enable(true).with(move |opt| {
             opt.wintun_file(dll_str.clone())
                 .wintun_log(false)
                 .delete_driver(false);

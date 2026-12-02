@@ -11,6 +11,14 @@ on:
         description: Only verify Windows native WinINet proxy handling
         type: boolean
         default: false
+      windows_tun_only:
+        description: Only verify Windows virtual adapter helper install/uninstall
+        type: boolean
+        default: false
+      windows_package_only:
+        description: Only build and upload a testable Windows amd64 release ZIP
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +29,7 @@ env:
 
 jobs:
   windows-proxy:
-    if: inputs.helpers_only != true
+    if: inputs.helpers_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true
     name: Windows proxy ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -46,8 +54,188 @@ jobs:
           & "$env:RUNNER_TEMP\windows_proxy_tests\Release\system_proxy_wininet_test.exe"
           if ($LASTEXITCODE -ne 0) { throw 'system_proxy_wininet_test failed' }
 
+  windows-virtual-adapter:
+    if: inputs.helpers_only != true && inputs.windows_proxy_only != true && inputs.windows_package_only != true
+    name: Windows virtual adapter ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: amd64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: ci-win-tun-${{ matrix.arch }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Lint and unit-test pagashell-tun-helper on Windows
+        working-directory: rust
+        run: |
+          cargo clippy -p pagashell-tun-helper --locked --all-targets -- -D warnings
+          cargo test -p pagashell-tun-helper --locked
+      - name: Exercise real Windows virtual adapter install and uninstall
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --manifest-path rust/Cargo.toml -p pagashell-tun-helper --bin pagashell-tun-helper --locked --release
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build pagashell-tun-helper failed' }
+
+          $bundle = Join-Path $env:RUNNER_TEMP 'virtual_adapter_bundle'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item 'rust\target\release\pagashell-tun-helper.exe' (Join-Path $bundle 'pagashell-tun-helper.exe') -Force
+          $env:BUNDLE_DIR = $bundle
+
+          $stageScript = @'
+          import hashlib, io, os, pathlib, urllib.request, zipfile
+          arch = os.environ['ARCH']
+          bundle = pathlib.Path(os.environ['BUNDLE_DIR'])
+          data = urllib.request.urlopen('https://www.wintun.net/builds/wintun-0.14.1.zip', timeout=30).read()
+          digest = hashlib.sha256(data).hexdigest()
+          assert digest == '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51', digest
+          with zipfile.ZipFile(io.BytesIO(data)) as zf:
+              (bundle / 'wintun.dll').write_bytes(zf.read(f'wintun/bin/{arch}/wintun.dll'))
+              (bundle / 'wintun.LICENSE.txt').write_bytes(zf.read('wintun/LICENSE.txt'))
+          '@
+          $stageScript | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to stage Wintun DLL' }
+
+          $runtimeTest = @'
+          import json, os, secrets, socket, subprocess, sys
+
+          helper = os.environ['INSTALLED_HELPER']
+          worker_token = secrets.token_hex(24)
+          app_token = secrets.token_hex(24)
+          session_id = secrets.token_hex(24)
+
+          server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          server.bind(('127.0.0.1', 0))
+          server.listen(1)
+          server.settimeout(20)
+          port = server.getsockname()[1]
+
+          proc = subprocess.Popen(
+              [helper, str(port), worker_token, app_token],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          conn = None
+          try:
+              conn, _ = server.accept()
+              conn.settimeout(60)
+              reader = conn.makefile('r', encoding='utf-8')
+              writer = conn.makefile('w', encoding='utf-8')
+
+              hello = reader.readline().strip()
+              assert hello == worker_token, f'unexpected worker token: {hello!r}'
+
+              plan = {
+                  'token': app_token,
+                  'id': session_id,
+                  'restore': False,
+                  'global': False,
+                  'routes': ['198.51.100.125/32'],
+                  'exact': [],
+                  'suffix': ['alpha.pagashell.test'],
+                  'port': 18080,
+                  'controlIps': ['1.1.1.1'],
+                  'controlHosts': [],
+              }
+              writer.write(json.dumps(plan) + '\n')
+              writer.flush()
+
+              reply = reader.readline().strip()
+              assert reply == 'ready', f'expected ready, got {reply!r}'
+
+              plan['routes'].append('203.0.113.170/32')
+              plan['suffix'].append('beta.pagashell.test')
+              writer.write('reconfigure ' + json.dumps(plan) + '\n')
+              writer.flush()
+
+              reconf = reader.readline().strip()
+              assert reconf == 'reconfigured', f'expected reconfigured, got {reconf!r}'
+
+              writer.write('stop\n')
+              writer.flush()
+
+              stopped = reader.readline().strip()
+              assert stopped == 'stopped', f'expected stopped, got {stopped!r}'
+              out, err = proc.communicate(timeout=15)
+              assert proc.returncode == 0, f'helper exited {proc.returncode}: out={out!r} err={err!r}'
+              print('Windows runtime lifecycle OK: ready -> reconfigured -> stopped')
+          except Exception:
+              try:
+                  if conn is not None:
+                      conn.sendall(b'stop\n')
+              except Exception:
+                  pass
+              try:
+                  out, err = proc.communicate(timeout=15)
+              except Exception:
+                  proc.kill()
+                  out, err = proc.communicate()
+              print(f'Helper stdout: {out}', file=sys.stderr)
+              print(f'Helper stderr: {err}', file=sys.stderr)
+              raise
+          finally:
+              if conn is not None:
+                  conn.close()
+              server.close()
+          '@
+
+          $helper = Join-Path $bundle 'pagashell-tun-helper.exe'
+          try {
+            $before = (& $helper installation-status | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $before.state -ne 'notInstalled') {
+              throw "Expected initial notInstalled, got exit=$LASTEXITCODE state=$($before.state)"
+            }
+
+            & $helper install
+            if ($LASTEXITCODE -ne 0) { throw "First install failed with exit=$LASTEXITCODE" }
+
+            $after = (& $helper installation-status | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $after.state -ne 'installed' -or -not (Test-Path $after.path)) {
+              throw "Expected installed after first install, got exit=$LASTEXITCODE state=$($after.state) path=$($after.path)"
+            }
+
+            $env:INSTALLED_HELPER = $after.path
+            $runtimeTest | python -
+            if ($LASTEXITCODE -ne 0) { throw 'Windows runtime virtual adapter lifecycle test failed' }
+
+            # Re-install exercises the upgrade/backup-and-swap activation path.
+            & $helper install
+            if ($LASTEXITCODE -ne 0) { throw "Re-install failed with exit=$LASTEXITCODE" }
+
+            $afterUpgrade = (& $helper installation-status | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $afterUpgrade.state -ne 'installed') {
+              throw "Expected installed after upgrade, got exit=$LASTEXITCODE state=$($afterUpgrade.state)"
+            }
+
+            & $helper uninstall
+            if ($LASTEXITCODE -ne 0) { throw "Uninstall failed with exit=$LASTEXITCODE" }
+
+            $final = (& $helper installation-status | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0 -or $final.state -ne 'notInstalled') {
+              throw "Expected notInstalled after uninstall, got exit=$LASTEXITCODE state=$($final.state)"
+            }
+          } finally {
+            & $helper uninstall 2>$null | Out-Null
+          }
+
   update-helpers:
-    if: inputs.windows_proxy_only != true
+    if: inputs.windows_proxy_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true
     name: Update helper ${{ matrix.platform }} ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -77,7 +265,7 @@ jobs:
       - run: python scripts/test_updater_helpers.py
 
   analyze-and-test:
-    if: inputs.helpers_only != true && inputs.windows_proxy_only != true
+    if: inputs.helpers_only != true && inputs.windows_proxy_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +283,7 @@ jobs:
           "$RUNNER_TEMP/system_proxy_settings_test"
 
   rust-check:
-    if: inputs.helpers_only != true && inputs.windows_proxy_only != true
+    if: inputs.helpers_only != true && inputs.windows_proxy_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,8 +305,8 @@ jobs:
         working-directory: rust
 
   build:
-    if: inputs.helpers_only != true && inputs.windows_proxy_only != true
-    needs: [windows-proxy, analyze-and-test, rust-check, update-helpers]
+    if: inputs.helpers_only != true && inputs.windows_proxy_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true
+    needs: [windows-proxy, windows-virtual-adapter, analyze-and-test, rust-check, update-helpers]
     name: Build ${{ matrix.target }} ${{ matrix.arch }}
     timeout-minutes: 90
     strategy:
@@ -210,3 +398,90 @@ jobs:
             ARCHS="$XCODE_ARCH" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
       - name: Verify the bundled virtual adapter
         run: python scripts/package_release.py --check-virtual-adapter --platform ${{ matrix.target }} --arch ${{ matrix.arch }}
+
+  windows-package:
+    if: inputs.windows_package_only == true
+    name: Package Windows amd64 test build
+    timeout-minutes: 60
+    runs-on: windows-2022
+    env:
+      PAGASHELL_BUNDLE_VIRTUAL_ADAPTER: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Windows build dependencies
+        run: |
+          choco install nasm --yes --no-progress
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\NASM'
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: release-windows-amd64
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build Windows amd64 release
+        run: flutter build windows --release --no-pub
+      - name: Include Visual C++ runtime
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio installation was not found' }
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $crt) { throw 'Visual C++ runtime for x64 was not found' }
+          $destination = 'build\windows\x64\runner\Release'
+          $runtimes = @(Get-ChildItem "$($crt.FullName)\*.dll")
+          foreach ($dll in $runtimes) {
+            $bytes = [System.IO.File]::ReadAllBytes($dll.FullName)
+            $peOffset = [BitConverter]::ToInt32($bytes, 60)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              continue
+            }
+            Copy-Item $dll.FullName "$destination\" -Force
+          }
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin was not found' }
+          foreach ($binary in Get-ChildItem "$destination\*.exe", "$destination\*.dll") {
+            $dependencies = & $dumpbin.FullName /dependents $binary.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $($binary.Name)" }
+            foreach ($line in $dependencies) {
+              if ($line -match '^\s+(\S+\.dll)\s*$') {
+                $dependency = $Matches[1]
+                if ($runtimes.Name -contains $dependency) {
+                  if (-not (Test-Path "$destination\$dependency")) {
+                    throw "$($binary.Name) requires missing CRT $dependency"
+                  }
+                }
+              }
+            }
+          }
+      - name: Package Windows amd64 archive
+        shell: pwsh
+        run: |
+          $pubspec = Get-Content 'pubspec.yaml' -Raw
+          if ($pubspec -notmatch '(?m)^version:\s*([^+\s]+)') {
+            throw 'Cannot parse version from pubspec.yaml'
+          }
+          $tag = "v$($Matches[1])"
+          python scripts/package_release.py --platform windows --arch amd64 --version $tag
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          Get-ChildItem dist/*.zip | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content dist/checksums.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pagashell-windows-amd64-test
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

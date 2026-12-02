@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as path;
 
 import '../../domain/entities/proxy_config.dart';
@@ -76,6 +77,41 @@ class DesktopProxyTun implements ProxyTun {
   Future<void> uninstall() =>
       _changeInstallation('uninstall', ProxyTunInstallation.notInstalled);
 
+  static const int _windowsElevationCancelledExitCode = 1223;
+  static const int _windowsElevationFailedExitCode = 1224;
+
+  @visibleForTesting
+  static String get windowsElevateScript => _elevate;
+
+  @visibleForTesting
+  static String installationFailureMessage(
+    String action, {
+    required int? exitCode,
+    String stderr = '',
+    bool? isWindows,
+    bool? isMacOS,
+    bool? isLinux,
+  }) {
+    final windows = isWindows ?? Platform.isWindows;
+    final macOS = isMacOS ?? Platform.isMacOS;
+    final linux = isLinux ?? Platform.isLinux;
+    final isInstall = action == 'install';
+    final authorizationIncomplete = switch (exitCode) {
+      null => true,
+      _windowsElevationCancelledExitCode ||
+      _windowsElevationFailedExitCode when windows => true,
+      126 || 127 when linux => true,
+      final code when macOS && code != 0 =>
+        stderr.contains('(-128)') ||
+            stderr.toLowerCase().contains('user canceled'),
+      _ => false,
+    };
+    if (authorizationIncomplete) {
+      return isInstall ? '虚拟网卡安装未完成，请确认管理员授权后重试' : '虚拟网卡卸载未完成，请确认管理员授权后重试';
+    }
+    return isInstall ? '虚拟网卡安装失败，请检查系统权限或安全软件后重试' : '虚拟网卡卸载失败，请检查是否有程序占用后重试';
+  }
+
   Future<void> _changeInstallation(
     String action,
     ProxyTunInstallation expected,
@@ -83,21 +119,31 @@ class DesktopProxyTun implements ProxyTun {
     if (await inspectInstallation() == ProxyTunInstallation.unavailable) {
       throw const SystemProxyException('当前构建缺少虚拟网卡组件');
     }
+    int? exitCode;
+    var stderrText = '';
     try {
       final process = await _launch(_bundledHelper, [
         action,
       ], waitForExit: true);
-      process.stdout.drain<void>().ignore();
-      process.stderr.drain<void>().ignore();
-      if (await process.exitCode == 0 &&
-          await inspectInstallation() == expected) {
+      final stdoutDone = process.stdout.drain<void>();
+      final stderrFuture = const Utf8Decoder(allowMalformed: true)
+          .bind(process.stderr)
+          .join();
+      exitCode = await process.exitCode;
+      await stdoutDone;
+      stderrText = await stderrFuture;
+      if (exitCode == 0 && await inspectInstallation() == expected) {
         return;
       }
     } on Object {
       // Platform prompts can be canceled or fail to run.
     }
     throw SystemProxyException(
-      action == 'install' ? '虚拟网卡安装未完成，请确认管理员授权后重试' : '虚拟网卡卸载未完成，请确认管理员授权后重试',
+      installationFailureMessage(
+        action,
+        exitCode: exitCode,
+        stderr: stderrText,
+      ),
     );
   }
 
@@ -202,7 +248,16 @@ try {
     exit $child.ExitCode
   }
   Start-Process -FilePath $request.helper -ArgumentList $request.args -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
-} catch { exit 1 }
+} catch {
+  $ex = $_.Exception
+  while ($null -ne $ex) {
+    if ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) {
+      exit 1223
+    }
+    $ex = $ex.InnerException
+  }
+  exit 1224
+}
 ''';
 
   static const _appleScript = '''

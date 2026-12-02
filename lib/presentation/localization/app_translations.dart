@@ -227,6 +227,8 @@ class AppTranslations extends Translations {
     '请先更新虚拟网卡组件': 'Update the virtual adapter component first.',
     '虚拟网卡安装未完成，请确认管理员授权后重试': 'The virtual adapter installation did not finish. Authorize it and try again.',
     '虚拟网卡卸载未完成，请确认管理员授权后重试': 'The virtual adapter could not be uninstalled. Authorize the change and try again.',
+    '虚拟网卡安装失败，请检查系统权限或安全软件后重试': 'Virtual adapter installation failed. Check system permissions or security software and try again.',
+    '虚拟网卡卸载失败，请检查是否有程序占用后重试': 'Virtual adapter uninstallation failed. Check whether another process is using it and try again.',
     '请先停止正在使用虚拟网卡的代理':
         'Stop the proxy that is using the virtual adapter first.',
     '虚拟网卡正在使用，请稍后重试': 'The virtual adapter is in use. Try again later.',

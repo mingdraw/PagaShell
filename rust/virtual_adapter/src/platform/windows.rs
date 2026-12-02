@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -7,32 +7,40 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawSocket, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::str::FromStr;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use ipnet::IpNet;
-use serde::Deserialize;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use socket2::Socket;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::time::timeout;
-use windows_sys::core::{PCWSTR, PWSTR};
+use windows_sys::core::{GUID, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW,
-    ERROR_NO_DATA, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HMODULE,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_OBJECT_ALREADY_EXISTS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HMODULE,
     INVALID_HANDLE_VALUE, NO_ERROR, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TYPE_LOOPBACK,
+use windows_sys::Win32::NetworkManagement::Dns::{
+    DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_BYPASS_CACHE, DNS_QUERY_NO_HOSTS_FILE,
+    DNS_QUERY_NO_MULTICAST, DNS_QUERY_NO_NETBT, DNS_RECORDA, DNS_TYPE_A,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToAlias, CreateIpForwardEntry2,
+    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetAdaptersAddresses,
+    GetBestRoute2, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+    InitializeUnicastIpAddressEntry, SetIpInterfaceEntry, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IF_TYPE_LOOPBACK, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    MIB_UNICASTIPADDRESS_ROW,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
-    setsockopt, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-    IP_UNICAST_IF, SOCKADDR_IN, SOCKADDR_IN6, SOCKET,
+    setsockopt, IpDadStatePreferred, NlroManual, RouterDiscoveryDisabled, AF_INET, AF_INET6,
+    AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, MIB_IPPROTO_NETMGMT,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -52,17 +60,27 @@ use windows_sys::Win32::Storage::FileSystem::{
     WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
-    CREATE_NO_WINDOW,
 };
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX86,
+    FOLDERID_Public, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+};
 
-use super::{contains_address, interface_by_name, NetInterface};
-use crate::config::{dns_overlap, route_prefix, AddressSet, HostRoute, Plan, ADDRESS_SETS};
+use super::{interface_by_name, NetInterface};
+use crate::config::{dns_overlap, AddressSet, HostRoute, Plan, ADDRESS_SETS};
 use crate::install::installation_digest;
 
 const INSTALLATION_SECURITY: &str = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
@@ -349,146 +367,138 @@ fn windows_root() -> Result<String> {
         .into_owned())
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
+struct MibForwardTableGuard(*mut MIB_IPFORWARD_TABLE2);
 
-async fn powershell(limit: Duration, statement: &str) -> Result<Vec<u8>> {
-    powershell_with_input(limit, statement, None).await
-}
-
-async fn powershell_with_input(
-    limit: Duration,
-    statement: &str,
-    input: Option<serde_json::Value>,
-) -> Result<Vec<u8>> {
-    let root = windows_root()?;
-    let header = "\n$ErrorActionPreference = 'Stop'\n$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules')\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n";
-    let full = format!("{header}{statement}");
-    let mut utf16le = Vec::with_capacity(full.len() * 2);
-    for unit in full.encode_utf16() {
-        utf16le.extend_from_slice(&unit.to_le_bytes());
-    }
-    let encoded = base64_encode(&utf16le);
-    let ps_exe = Path::new(&root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-
-    let mut cmd = Command::new(ps_exe);
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        &encoded,
-    ])
-    .creation_flags(CREATE_NO_WINDOW)
-    .env_clear()
-    .env("SystemRoot", &root)
-    .env("PATH", Path::new(&root).join("System32"))
-    .env(
-        "PSModulePath",
-        Path::new(&root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("Modules"),
-    )
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
-
-    if input.is_some() {
-        cmd.stdin(std::process::Stdio::piped());
-    } else {
-        cmd.stdin(std::process::Stdio::null());
-    }
-
-    let mut child = cmd.spawn()?;
-    if let Some(payload) = input {
-        let data = serde_json::to_vec(&payload)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&data).await?;
-            stdin.shutdown().await?;
+impl Drop for MibForwardTableGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
         }
     }
-    let output = timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("PowerShell command timed out"))??;
-    if !output.status.success() {
-        bail!("PowerShell command failed: {}", output.status);
+}
+
+fn ip_to_sockaddr_inet(ip: IpAddr) -> SOCKADDR_INET {
+    let mut sa: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+    match ip {
+        IpAddr::V4(v4) => {
+            sa.Ipv4.sin_family = AF_INET;
+            sa.Ipv4.sin_addr.S_un.S_addr = u32::from(v4).to_be();
+        }
+        IpAddr::V6(v6) => {
+            sa.Ipv6.sin6_family = AF_INET6;
+            sa.Ipv6.sin6_addr.u.Byte = v6.octets();
+        }
     }
-    Ok(output.stdout)
+    sa
+}
+
+fn sockaddr_inet_to_ip(sa: &SOCKADDR_INET) -> Option<IpAddr> {
+    let family = unsafe { sa.si_family };
+    if family == AF_INET {
+        let raw = unsafe { sa.Ipv4.sin_addr.S_un.S_addr };
+        Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(raw))))
+    } else if family == AF_INET6 {
+        let raw = unsafe { sa.Ipv6.sin6_addr.u.Byte };
+        Some(IpAddr::V6(Ipv6Addr::from(raw)))
+    } else {
+        None
+    }
+}
+
+fn alias_to_luid(iface: &str) -> Result<NET_LUID_LH> {
+    let wide = to_wide_null(iface);
+    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    let rc = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    Ok(luid)
+}
+
+fn luid_to_alias(luid: &NET_LUID_LH) -> Option<String> {
+    let mut buf = [0u16; 257];
+    let rc = unsafe { ConvertInterfaceLuidToAlias(luid, buf.as_mut_ptr(), buf.len()) };
+    if rc != NO_ERROR {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(
+        OsString::from_wide(&buf[..len])
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 pub async fn configure_interface(
     iface: &str,
     addresses: AddressSet,
-    limit: Duration,
+    _limit: Duration,
 ) -> Result<()> {
-    powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Set-NetIPInterface -InterfaceAlias $p.iface -AddressFamily IPv6 -DadTransmits 0 -RouterDiscovery Disabled
-foreach ($value in $p.addresses) {
-  $a = $value.Split('/')
-  New-NetIPAddress -InterfaceAlias $p.iface -IPAddress $a[0] -PrefixLength ([byte] $a[1]) -PolicyStore ActiveStore | Out-Null
-}
-"#,
-        Some(json!({
-            "iface": iface,
-            "addresses": [addresses.link4, addresses.link6],
-        })),
-    )
-    .await?;
+    let luid = alias_to_luid(iface)?;
+    let mut v6_iface: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    v6_iface.Family = AF_INET6;
+    v6_iface.InterfaceLuid = luid;
+    let rc = unsafe { GetIpInterfaceEntry(&mut v6_iface) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    v6_iface.DadTransmits = 0;
+    v6_iface.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+    v6_iface.NlMtu = 1500;
+    v6_iface.SitePrefixLength = 0;
+    let rc = unsafe { SetIpInterfaceEntry(&mut v6_iface) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+
+    for cidr in [addresses.link4, addresses.link6] {
+        let net = IpNet::from_str(cidr)?;
+        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { std::mem::zeroed() };
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceLuid = luid;
+        row.Address = ip_to_sockaddr_inet(net.addr());
+        row.OnLinkPrefixLength = net.prefix_len();
+        row.DadState = IpDadStatePreferred;
+        let rc = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+    }
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct WinRouteEntry {
-    destination_prefix: String,
-    interface_alias: String,
-}
+pub async fn read_routes(_limit: Duration) -> Result<Vec<HostRoute>> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    if table.is_null() {
+        return Ok(Vec::new());
+    }
+    let _guard = MibForwardTableGuard(table);
+    let count = unsafe { (*table).NumEntries } as usize;
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
 
-pub async fn read_routes(limit: Duration) -> Result<Vec<HostRoute>> {
-    let out = powershell(
-        limit,
-        "ConvertTo-Json -Compress -InputObject @(Get-NetRoute -PolicyStore ActiveStore | Select-Object DestinationPrefix, InterfaceAlias)",
-    )
-    .await?;
-    let entries: Vec<WinRouteEntry> = serde_json::from_slice(&out)?;
-    let mut routes = Vec::with_capacity(entries.len());
-    for row in entries {
-        if let Some(p) = route_prefix(&row.destination_prefix) {
-            routes.push(HostRoute {
-                block: p,
-                iface: row.interface_alias,
-            });
-        }
+    let mut alias_cache: HashMap<u64, String> = HashMap::new();
+    let mut routes = Vec::with_capacity(count);
+    for row in rows {
+        let Some(ip) = sockaddr_inet_to_ip(&row.DestinationPrefix.Prefix) else {
+            continue;
+        };
+        let Ok(net) = IpNet::new(ip, row.DestinationPrefix.PrefixLength) else {
+            continue;
+        };
+        let luid_val = unsafe { row.InterfaceLuid.Value };
+        let iface = alias_cache
+            .entry(luid_val)
+            .or_insert_with(|| luid_to_alias(&row.InterfaceLuid).unwrap_or_default());
+        routes.push(HostRoute {
+            block: net.trunc(),
+            iface: iface.clone(),
+        });
     }
     Ok(routes)
 }
@@ -499,15 +509,8 @@ pub struct RouteUndo {
 }
 
 impl RouteUndo {
-    pub async fn undo(&self, limit: Duration) -> Result<()> {
-        remove_windows_routes(
-            limit,
-            json!({
-                "iface": self.iface,
-                "routes": self.routes,
-            }),
-        )
-        .await
+    pub async fn undo(&self, _limit: Duration) -> Result<()> {
+        remove_windows_routes(&self.iface, Some(&self.routes))
     }
 
     pub fn merge(&mut self, other: RouteUndo) {
@@ -518,18 +521,11 @@ impl RouteUndo {
         }
     }
 
-    pub async fn remove_routes(&mut self, routes: &[String], limit: Duration) -> Result<()> {
+    pub async fn remove_routes(&mut self, routes: &[String], _limit: Duration) -> Result<()> {
         if routes.is_empty() {
             return Ok(());
         }
-        remove_windows_routes(
-            limit,
-            json!({
-                "iface": self.iface,
-                "routes": routes,
-            }),
-        )
-        .await?;
+        remove_windows_routes(&self.iface, Some(routes))?;
         self.routes.retain(|route| !routes.contains(route));
         Ok(())
     }
@@ -538,44 +534,88 @@ impl RouteUndo {
 pub async fn configure_routes(
     iface: &str,
     routes: &[String],
-    limit: Duration,
+    _limit: Duration,
 ) -> (RouteUndo, Result<()>) {
     let undo = RouteUndo {
         iface: iface.to_string(),
         routes: routes.to_vec(),
     };
-    let res = powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-foreach ($route in $p.routes) {
-  $hop = if ($route.Contains(':')) { '::' } else { '0.0.0.0' }
-  New-NetRoute -DestinationPrefix $route -InterfaceAlias $p.iface -NextHop $hop -RouteMetric 0 -PolicyStore ActiveStore | Out-Null
-}
-"#,
-        Some(json!({
-            "iface": iface,
-            "routes": routes,
-        })),
-    )
-    .await
-    .map(|_| ());
+    let res = (|| -> Result<()> {
+        let luid = alias_to_luid(iface)?;
+        for route in routes {
+            let net = IpNet::from_str(route)?.trunc();
+            let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+            unsafe { InitializeIpForwardEntry(&mut row) };
+            row.InterfaceLuid = luid;
+            row.DestinationPrefix.Prefix = ip_to_sockaddr_inet(net.network());
+            row.DestinationPrefix.PrefixLength = net.prefix_len();
+            row.NextHop = ip_to_sockaddr_inet(match net {
+                IpNet::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpNet::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            });
+            row.Metric = 0;
+            row.Protocol = MIB_IPPROTO_NETMGMT;
+            row.Origin = NlroManual;
+            let rc = unsafe { CreateIpForwardEntry2(&row) };
+            if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
+                return Err(io::Error::from_raw_os_error(rc as i32).into());
+            }
+        }
+        Ok(())
+    })();
     (undo, res)
 }
 
-async fn remove_windows_routes(limit: Duration, input: serde_json::Value) -> Result<()> {
-    powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Get-NetRoute -PolicyStore ActiveStore | Where-Object {
-  $_.InterfaceAlias -eq $p.iface -and ($p.all -or $_.DestinationPrefix -in $p.routes) -and
-  $_.RouteMetric -eq 0 -and $_.NextHop -in @('0.0.0.0','::')
-} | Remove-NetRoute -Confirm:$false
-"#,
-        Some(input),
-    )
-    .await?;
+fn remove_windows_routes(iface: &str, routes: Option<&[String]>) -> Result<()> {
+    let Ok(luid) = alias_to_luid(iface) else {
+        // When the adapter is already destroyed, Windows has removed its routes.
+        return Ok(());
+    };
+    let target_luid = unsafe { luid.Value };
+    let filter: Option<HashSet<IpNet>> = routes.map(|list| {
+        list.iter()
+            .filter_map(|r| IpNet::from_str(r).ok().map(|n| n.trunc()))
+            .collect()
+    });
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    if table.is_null() {
+        return Ok(());
+    }
+    let _guard = MibForwardTableGuard(table);
+    let count = unsafe { (*table).NumEntries } as usize;
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+
+    for row in rows {
+        if unsafe { row.InterfaceLuid.Value } != target_luid || row.Metric != 0 {
+            continue;
+        }
+        let Some(hop) = sockaddr_inet_to_ip(&row.NextHop) else {
+            continue;
+        };
+        if !hop.is_unspecified() {
+            continue;
+        }
+        if let Some(ref targets) = filter {
+            let Some(ip) = sockaddr_inet_to_ip(&row.DestinationPrefix.Prefix) else {
+                continue;
+            };
+            let Ok(net) = IpNet::new(ip, row.DestinationPrefix.PrefixLength) else {
+                continue;
+            };
+            if !targets.contains(&net.trunc()) {
+                continue;
+            }
+        }
+        let rc = unsafe { DeleteIpForwardEntry2(row) };
+        if rc != NO_ERROR && rc != ERROR_NOT_FOUND {
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+    }
     Ok(())
 }
 
@@ -591,27 +631,38 @@ pub async fn route_interface(address: &str, limit: Duration) -> Result<String> {
 
 pub async fn route_interfaces(
     addresses: &[String],
-    limit: Duration,
+    _limit: Duration,
 ) -> Result<HashMap<String, String>> {
     if addresses.is_empty() {
         return Ok(HashMap::new());
     }
-    let out = powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$selected = @{}
-foreach ($address in $p.addresses) {
-  $links = @(Find-NetRoute -RemoteIPAddress $address -ErrorAction SilentlyContinue |
-    Where-Object { $_.DestinationPrefix } | Select-Object -ExpandProperty InterfaceAlias -Unique)
-  if ($links.Count -eq 1) { $selected[$address] = $links[0] }
-}
-ConvertTo-Json -InputObject $selected -Compress
-"#,
-        Some(json!({ "addresses": addresses })),
-    )
-    .await?;
-    let result: HashMap<String, String> = serde_json::from_slice(&out)?;
+    let mut result = HashMap::with_capacity(addresses.len());
+    for address in addresses {
+        let Ok(ip) = IpAddr::from_str(address) else {
+            continue;
+        };
+        let dest = ip_to_sockaddr_inet(ip);
+        let mut best_route: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        let mut best_source: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            GetBestRoute2(
+                ptr::null(),
+                0,
+                ptr::null(),
+                &dest,
+                0,
+                &mut best_route,
+                &mut best_source,
+            )
+        };
+        if rc == NO_ERROR {
+            if let Some(alias) = luid_to_alias(&best_route.InterfaceLuid) {
+                if !alias.is_empty() {
+                    result.insert(address.clone(), alias);
+                }
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -637,19 +688,266 @@ pub fn bind_original_socket(sock: &Socket, iface: &NetInterface, ipv6: bool) -> 
     Ok(())
 }
 
-pub async fn check_dns(plan: &Plan, probe: &str, limit: Duration) -> Result<()> {
-    let out = powershell(
-        limit,
-        "Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace }",
-    )
-    .await?;
-    let text = String::from_utf8_lossy(&out);
-    for existing in text.split_whitespace() {
-        if dns_overlap(existing, probe)
-            || plan.exact.iter().any(|name| dns_overlap(existing, name))
-            || plan.suffix.iter().any(|name| dns_overlap(existing, name))
-        {
-            bail!("a resolver already handles the domain");
+const NRPT_LOCAL_ROOT: &str =
+    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+const NRPT_POLICY_ROOT: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
+const NRPT_CONFIG_OPTION_GENERIC_DNS_SERVER: u32 = 0x0000_0008;
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn reg_open_hklm(subkey: &str, access: u32) -> Result<Option<RegKeyGuard>> {
+    let wide = to_wide_null(subkey);
+    let mut handle: HKEY = ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, access, &mut handle) };
+    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    Ok(Some(RegKeyGuard(handle)))
+}
+
+fn reg_enum_subkeys(parent: HKEY) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                parent,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc != NO_ERROR {
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+        names.push(
+            OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .into_owned(),
+        );
+        index += 1;
+    }
+    Ok(names)
+}
+
+fn reg_read_strings(key: HKEY, value_name: &str) -> Result<Vec<String>> {
+    let wide_name = to_wide_null(value_name);
+    let mut value_type = 0u32;
+    let mut byte_len = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            wide_name.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    if rc != NO_ERROR && rc != ERROR_MORE_DATA {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    if byte_len == 0 || (value_type != REG_SZ && value_type != REG_MULTI_SZ) {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            wide_name.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            buf.as_mut_ptr(),
+            &mut byte_len,
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    let units: Vec<u16> = buf[..byte_len as usize]
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    if value_type == REG_MULTI_SZ {
+        Ok(units
+            .split(|&c| c == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| OsString::from_wide(part).to_string_lossy().into_owned())
+            .collect())
+    } else {
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        if end == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![OsString::from_wide(&units[..end])
+                .to_string_lossy()
+                .into_owned()])
+        }
+    }
+}
+
+fn reg_set_dword(key: HKEY, name: &str, value: u32) -> Result<()> {
+    let wide_name = to_wide_null(name);
+    let bytes = value.to_le_bytes();
+    let rc = unsafe {
+        RegSetValueExW(
+            key,
+            wide_name.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    Ok(())
+}
+
+fn reg_set_sz(key: HKEY, name: &str, value: &str) -> Result<()> {
+    let wide_name = to_wide_null(name);
+    let wide_value = to_wide_null(value);
+    let byte_len = (wide_value.len() * std::mem::size_of::<u16>()) as u32;
+    let rc = unsafe {
+        RegSetValueExW(
+            key,
+            wide_name.as_ptr(),
+            0,
+            REG_SZ,
+            wide_value.as_ptr().cast(),
+            byte_len,
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    Ok(())
+}
+
+fn reg_set_multi_sz(key: HKEY, name: &str, values: &[String]) -> Result<()> {
+    let wide_name = to_wide_null(name);
+    let mut encoded: Vec<u16> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        encoded.extend(OsString::from(value).encode_wide());
+        encoded.push(0);
+    }
+    if encoded.is_empty() {
+        encoded.push(0);
+    }
+    encoded.push(0);
+    let byte_len = (encoded.len() * std::mem::size_of::<u16>()) as u32;
+    let rc = unsafe {
+        RegSetValueExW(
+            key,
+            wide_name.as_ptr(),
+            0,
+            REG_MULTI_SZ,
+            encoded.as_ptr().cast(),
+            byte_len,
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    Ok(())
+}
+
+fn nrpt_rule_guid(id: &str) -> String {
+    let hex: String = id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(32)
+        .collect();
+    if hex.len() == 32 {
+        format!(
+            "{{{}-{}-{}-{}-{}}}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        )
+    } else {
+        format!("PagaShell-TUN-{id}")
+    }
+}
+
+fn flush_dns_cache() {
+    let dll = to_wide_null("dnsapi.dll");
+    let module =
+        unsafe { LoadLibraryExW(dll.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return;
+    }
+    if let Some(proc) = unsafe { GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) } {
+        let flush: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(proc) };
+        unsafe {
+            let _ = flush();
+        }
+    }
+    unsafe {
+        FreeLibrary(module);
+    }
+}
+
+fn read_nrpt_namespaces(root_path: &str) -> Result<Vec<String>> {
+    let Some(root) = reg_open_hklm(root_path, KEY_READ)? else {
+        return Ok(Vec::new());
+    };
+    let mut namespaces = Vec::new();
+    for subkey in reg_enum_subkeys(root.0)? {
+        let wide = to_wide_null(&subkey);
+        let mut child: HKEY = ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(root.0, wide.as_ptr(), 0, KEY_READ, &mut child) };
+        if rc != NO_ERROR {
+            continue;
+        }
+        let child_guard = RegKeyGuard(child);
+        if let Ok(entries) = reg_read_strings(child_guard.0, "Name") {
+            namespaces.extend(entries);
+        }
+    }
+    Ok(namespaces)
+}
+
+pub async fn check_dns(plan: &Plan, probe: &str, _limit: Duration) -> Result<()> {
+    for root_path in [NRPT_POLICY_ROOT, NRPT_LOCAL_ROOT] {
+        for existing in read_nrpt_namespaces(root_path)? {
+            if dns_overlap(&existing, probe)
+                || plan.exact.iter().any(|name| dns_overlap(&existing, name))
+                || plan.suffix.iter().any(|name| dns_overlap(&existing, name))
+            {
+                bail!("a resolver already handles the domain");
+            }
         }
     }
     Ok(())
@@ -671,7 +969,7 @@ pub async fn configure_dns(
     probe: &str,
     _iface: &str,
     dns: &str,
-    limit: Duration,
+    _limit: Duration,
 ) -> (Option<DnsUndo>, Result<()>) {
     let marker = format!("PagaShell TUN {probe}");
     let mut names = plan.exact.clone();
@@ -683,41 +981,85 @@ pub async fn configure_dns(
         marker: marker.clone(),
         dns: dns.to_string(),
     });
-    let res = powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Add-DnsClientNrptRule -Namespace ([string[]] $p.names) -NameServers $p.dns -DisplayName $p.marker
-Clear-DnsClientCache"#,
-        Some(json!({
-            "marker": marker,
-            "dns": dns,
-            "names": names,
-        })),
-    )
-    .await
-    .map(|_| ());
+    let res = (|| -> Result<()> {
+        let subkey = format!(r"{NRPT_LOCAL_ROOT}\{}", nrpt_rule_guid(&plan.id));
+        let wide_subkey = to_wide_null(&subkey);
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if rc != NO_ERROR {
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+        let guard = RegKeyGuard(hkey);
+        reg_set_dword(guard.0, "Version", 2)?;
+        reg_set_multi_sz(guard.0, "Name", &names)?;
+        reg_set_sz(guard.0, "GenericDNSServers", dns)?;
+        reg_set_dword(
+            guard.0,
+            "ConfigOptions",
+            NRPT_CONFIG_OPTION_GENERIC_DNS_SERVER,
+        )?;
+        reg_set_sz(guard.0, "DisplayName", &marker)?;
+        reg_set_sz(guard.0, "Comment", "")?;
+        drop(guard);
+        flush_dns_cache();
+        Ok(())
+    })();
     (undo, res)
 }
 
-async fn remove_windows_dns(limit: Duration, marker: &str, dns: &[&str]) -> Result<()> {
-    powershell_with_input(
-        limit,
-        r#"
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq $p.marker } |
-ForEach-Object {
-  $servers = @($_.NameServers)
-  if ($servers.Count -ne 1 -or $servers[0] -notin $p.dns) { throw 'DNS rule changed' }
-  Remove-DnsClientNrptRule -Name $_.Name -Confirm:$false
-}
-Clear-DnsClientCache"#,
-        Some(json!({
-            "marker": marker,
-            "dns": dns,
-        })),
-    )
-    .await?;
+async fn remove_windows_dns(_limit: Duration, marker: &str, dns: &[&str]) -> Result<()> {
+    let Some(root) = reg_open_hklm(NRPT_LOCAL_ROOT, KEY_READ | KEY_WRITE)? else {
+        return Ok(());
+    };
+    let subkeys = reg_enum_subkeys(root.0)?;
+    let mut removed = false;
+    for subkey in subkeys {
+        let wide = to_wide_null(&subkey);
+        let mut child: HKEY = ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(root.0, wide.as_ptr(), 0, KEY_READ, &mut child) };
+        if rc != NO_ERROR {
+            continue;
+        }
+        let child_guard = RegKeyGuard(child);
+        let display = reg_read_strings(child_guard.0, "DisplayName")?;
+        if display.first().map(String::as_str) != Some(marker) {
+            continue;
+        }
+        let servers_raw = reg_read_strings(child_guard.0, "GenericDNSServers")?;
+        let servers: Vec<&str> = servers_raw
+            .first()
+            .map(|s| {
+                s.split(';')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if servers.len() != 1 || !dns.contains(&servers[0]) {
+            bail!("DNS rule changed");
+        }
+        drop(child_guard);
+        let rc = unsafe { RegDeleteTreeW(root.0, wide.as_ptr()) };
+        if rc != NO_ERROR && rc != ERROR_FILE_NOT_FOUND && rc != ERROR_NOT_FOUND {
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+        removed = true;
+    }
+    if removed {
+        flush_dns_cache();
+    }
     Ok(())
 }
 
@@ -731,23 +1073,63 @@ pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
         )
         .await?;
     }
-    remove_windows_routes(
-        limit,
-        json!({
-            "iface": format!("PagaShellTun-{}", plan.interface_id()),
-            "all": true,
-        }),
-    )
-    .await
+    remove_windows_routes(&format!("PagaShellTun-{}", plan.interface_id()), None)
+}
+
+struct DnsRecordGuard(*mut DNS_RECORDA);
+
+impl Drop for DnsRecordGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DnsFree(self.0.cast(), DnsFreeRecordList);
+            }
+        }
+    }
 }
 
 pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
-    let script = format!(
-        "Resolve-DnsName -DnsOnly -NoHostsFile -QuickTimeout -Type A -Name '{probe}' | ForEach-Object {{ $_.IPAddress }}"
-    );
-    match powershell(limit, &script).await {
-        Ok(out) => contains_address(&String::from_utf8_lossy(&out), fake),
-        Err(_) => false,
+    let query_name = probe.to_string();
+    let res = timeout(
+        limit,
+        tokio::task::spawn_blocking(move || -> std::result::Result<Vec<IpAddr>, u32> {
+            let wide = to_wide_null(&query_name);
+            let options = DNS_QUERY_BYPASS_CACHE
+                | DNS_QUERY_NO_HOSTS_FILE
+                | DNS_QUERY_NO_NETBT
+                | DNS_QUERY_NO_MULTICAST;
+            let mut records: *mut DNS_RECORDA = ptr::null_mut();
+            let rc = unsafe {
+                DnsQuery_W(
+                    wide.as_ptr(),
+                    DNS_TYPE_A,
+                    options,
+                    ptr::null_mut(),
+                    &mut records,
+                    ptr::null_mut(),
+                )
+            };
+            if rc != NO_ERROR {
+                return Err(rc);
+            }
+            let _guard = DnsRecordGuard(records);
+            let mut ips = Vec::new();
+            let mut cur = records;
+            while !cur.is_null() {
+                let rec = unsafe { &*cur };
+                cur = rec.pNext;
+                if rec.wType == DNS_TYPE_A {
+                    let raw = unsafe { rec.Data.A.IpAddress };
+                    ips.push(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())));
+                }
+            }
+            Ok(ips)
+        }),
+    )
+    .await;
+    match res {
+        Ok(Ok(Ok(ips))) => ips.into_iter().any(|ip| fake.contains(&ip)),
+        _ => false,
     }
 }
 
@@ -805,13 +1187,173 @@ pub fn installed_driver_matches(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Default)]
+struct WindowsKnownFolders {
+    program_files: Option<String>,
+    program_files_x86: Option<String>,
+    common_program_files: Option<String>,
+    common_program_files_x86: Option<String>,
+    program_data: Option<String>,
+    public_dir: Option<String>,
+    user_profile: Option<String>,
+    app_data: Option<String>,
+    local_app_data: Option<String>,
+}
+
+fn known_folder_path(folder_id: &GUID) -> Option<String> {
+    let mut raw: PWSTR = ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, ptr::null_mut(), &mut raw) };
+    if hr != 0 || raw.is_null() {
+        return None;
+    }
+    let path = unsafe {
+        let s = pwstr_to_string(raw);
+        CoTaskMemFree(raw.cast());
+        s
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn windows_drive(root: &str) -> Option<String> {
+    let bytes = root.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(root[..2].to_string())
+    } else {
+        None
+    }
+}
+
+fn processor_architecture() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        "AMD64"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "ARM64"
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "x86"
+    }
+}
+
+fn build_windows_system_environment(
+    root: &str,
+    folders: &WindowsKnownFolders,
+) -> Vec<(&'static str, String)> {
+    let mut env = Vec::with_capacity(24);
+    if !root.is_empty() {
+        let root_path = Path::new(root);
+        let system32 = root_path.join("System32");
+        let wbem = system32.join("Wbem");
+        let powershell = system32.join("WindowsPowerShell").join("v1.0");
+        let path = format!(
+            "{};{};{};{}",
+            system32.display(),
+            root_path.display(),
+            wbem.display(),
+            powershell.display(),
+        );
+        let temp = root_path.join("Temp").to_string_lossy().into_owned();
+        let comspec = system32.join("cmd.exe").to_string_lossy().into_owned();
+        let driver_data = system32
+            .join("Drivers")
+            .join("DriverData")
+            .to_string_lossy()
+            .into_owned();
+        env.push(("SystemRoot", root.to_string()));
+        env.push(("WINDIR", root.to_string()));
+        if let Some(drive) = windows_drive(root) {
+            env.push(("SystemDrive", drive));
+        }
+        env.push(("PATH", path));
+        env.push(("ComSpec", comspec));
+        env.push(("DriverData", driver_data));
+        env.push(("TEMP", temp.clone()));
+        env.push(("TMP", temp));
+    }
+    env.push(("OS", "Windows_NT".to_string()));
+    env.push((
+        "PATHEXT",
+        ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".to_string(),
+    ));
+    env.push((
+        "PROCESSOR_ARCHITECTURE",
+        processor_architecture().to_string(),
+    ));
+    if let Ok(cpus) = std::thread::available_parallelism() {
+        env.push(("NUMBER_OF_PROCESSORS", cpus.get().to_string()));
+    }
+    if let Some(dir) = folders.program_files.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("ProgramFiles", dir.to_string()));
+        #[cfg(target_pointer_width = "64")]
+        env.push(("ProgramW6432", dir.to_string()));
+    }
+    if let Some(dir) = folders
+        .program_files_x86
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("ProgramFiles(x86)", dir.to_string()));
+    }
+    if let Some(dir) = folders
+        .common_program_files
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("CommonProgramFiles", dir.to_string()));
+        #[cfg(target_pointer_width = "64")]
+        env.push(("CommonProgramW6432", dir.to_string()));
+    }
+    if let Some(dir) = folders
+        .common_program_files_x86
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("CommonProgramFiles(x86)", dir.to_string()));
+    }
+    if let Some(dir) = folders.program_data.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("ProgramData", dir.to_string()));
+        env.push(("ALLUSERSPROFILE", dir.to_string()));
+    }
+    if let Some(dir) = folders.public_dir.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("PUBLIC", dir.to_string()));
+    }
+    if let Some(dir) = folders.user_profile.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("USERPROFILE", dir.to_string()));
+    }
+    if let Some(dir) = folders.app_data.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("APPDATA", dir.to_string()));
+    }
+    if let Some(dir) = folders.local_app_data.as_deref().filter(|s| !s.is_empty()) {
+        env.push(("LOCALAPPDATA", dir.to_string()));
+    }
+    env
+}
+
+fn windows_system_environment(root: &str) -> Vec<(&'static str, String)> {
+    let folders = WindowsKnownFolders {
+        program_files: known_folder_path(&FOLDERID_ProgramFiles),
+        program_files_x86: known_folder_path(&FOLDERID_ProgramFilesX86),
+        common_program_files: known_folder_path(&FOLDERID_ProgramFilesCommon),
+        common_program_files_x86: known_folder_path(&FOLDERID_ProgramFilesCommonX86),
+        program_data: known_folder_path(&FOLDERID_ProgramData),
+        public_dir: known_folder_path(&FOLDERID_Public),
+        user_profile: known_folder_path(&FOLDERID_Profile),
+        app_data: known_folder_path(&FOLDERID_RoamingAppData),
+        local_app_data: known_folder_path(&FOLDERID_LocalAppData),
+    };
+    build_windows_system_environment(root, &folders)
+}
+
 pub fn installation_environment() -> Vec<(&'static str, String)> {
     let root = windows_root().unwrap_or_default();
-    let path = Path::new(&root)
-        .join("System32")
-        .to_string_lossy()
-        .into_owned();
-    vec![("SystemRoot", root), ("PATH", path)]
+    windows_system_environment(&root)
 }
 
 struct LocalFreeGuard(HLOCAL);
@@ -855,11 +1397,17 @@ pub fn ensure_installation_root(dir: &Path) -> Result<()> {
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    if unsafe { CreateDirectoryW(target.as_ptr(), &attrs) } == 0 {
+    let created = if unsafe { CreateDirectoryW(target.as_ptr(), &attrs) } == 0 {
         let err = unsafe { GetLastError() };
         if err != ERROR_ALREADY_EXISTS {
             return Err(io::Error::from_raw_os_error(err as i32).into());
         }
+        false
+    } else {
+        true
+    };
+    if created {
+        protect_installation_path(dir)?;
     }
     verify_installation_directory(dir)
 }
@@ -1044,4 +1592,134 @@ fn protect_installation_path(path: &Path) -> Result<()> {
         return Err(io::Error::from_raw_os_error(rc as i32).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drive_extracts_drive_prefix() {
+        assert_eq!(windows_drive(r"C:\Windows"), Some("C:".to_string()));
+        assert_eq!(windows_drive(r"D:\Win"), Some("D:".to_string()));
+        assert_eq!(windows_drive(""), None);
+        assert_eq!(windows_drive(r"\Windows"), None);
+    }
+
+    #[test]
+    fn build_windows_system_environment_includes_setupapi_essentials() {
+        let folders = WindowsKnownFolders {
+            program_files: Some(r"C:\Program Files".to_string()),
+            program_files_x86: Some(r"C:\Program Files (x86)".to_string()),
+            common_program_files: Some(r"C:\Program Files\Common Files".to_string()),
+            common_program_files_x86: Some(r"C:\Program Files (x86)\Common Files".to_string()),
+            program_data: Some(r"C:\ProgramData".to_string()),
+            public_dir: Some(r"C:\Users\Public".to_string()),
+            user_profile: Some(r"C:\Users\Admin".to_string()),
+            app_data: Some(r"C:\Users\Admin\AppData\Roaming".to_string()),
+            local_app_data: Some(r"C:\Users\Admin\AppData\Local".to_string()),
+        };
+        let env: HashMap<&'static str, String> =
+            build_windows_system_environment(r"C:\Windows", &folders)
+                .into_iter()
+                .collect();
+
+        assert_eq!(
+            env.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(env.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(env.get("SystemDrive").map(String::as_str), Some("C:"));
+        assert_eq!(
+            env.get("ComSpec").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            env.get("DriverData").map(String::as_str),
+            Some(r"C:\Windows\System32\Drivers\DriverData")
+        );
+        assert_eq!(
+            env.get("TEMP").map(String::as_str),
+            Some(r"C:\Windows\Temp")
+        );
+        assert_eq!(env.get("TMP").map(String::as_str), Some(r"C:\Windows\Temp"));
+        assert_eq!(env.get("OS").map(String::as_str), Some("Windows_NT"));
+        assert_eq!(
+            env.get("ProgramFiles").map(String::as_str),
+            Some(r"C:\Program Files")
+        );
+        assert_eq!(
+            env.get("ProgramData").map(String::as_str),
+            Some(r"C:\ProgramData")
+        );
+        assert_eq!(
+            env.get("ALLUSERSPROFILE").map(String::as_str),
+            Some(r"C:\ProgramData")
+        );
+        let path = env.get("PATH").expect("PATH must be present");
+        assert!(path.contains(r"C:\Windows\System32"));
+        assert!(path.contains(r"C:\Windows\System32\Wbem"));
+        assert!(path.contains(r"C:\Windows\System32\WindowsPowerShell\v1.0"));
+        assert!(!path.contains(r"C:\Users\Admin"));
+    }
+
+    #[test]
+    fn installation_environment_resolves_live_windows_system_vars() {
+        let env: HashMap<&'static str, String> = installation_environment().into_iter().collect();
+        for required in [
+            "SystemRoot",
+            "WINDIR",
+            "SystemDrive",
+            "PATH",
+            "ComSpec",
+            "DriverData",
+            "TEMP",
+            "TMP",
+            "OS",
+            "PATHEXT",
+            "PROCESSOR_ARCHITECTURE",
+            "ProgramFiles",
+            "ProgramData",
+            "ALLUSERSPROFILE",
+        ] {
+            let value = env
+                .get(required)
+                .unwrap_or_else(|| panic!("missing required Windows env var {required}"));
+            assert!(
+                !value.is_empty(),
+                "expected non-empty Windows env var {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn sockaddr_inet_roundtrips_ipv4_and_ipv6() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(198, 19, 252, 1));
+        assert_eq!(sockaddr_inet_to_ip(&ip_to_sockaddr_inet(v4)), Some(v4));
+
+        let v6 = IpAddr::V6(Ipv6Addr::from_str("fdac:198:19:ffff::1").unwrap());
+        assert_eq!(sockaddr_inet_to_ip(&ip_to_sockaddr_inet(v6)), Some(v6));
+    }
+
+    #[tokio::test]
+    async fn native_iphelper_read_routes_returns_host_routes() {
+        let routes = read_routes(Duration::from_secs(5))
+            .await
+            .expect("GetIpForwardTable2 should succeed");
+        assert!(!routes.is_empty(), "expected non-empty Windows route table");
+    }
+
+    #[test]
+    fn nrpt_rule_guid_formats_standard_guid_from_session_id() {
+        assert_eq!(
+            nrpt_rule_guid("0123456789abcdef0123456789abcdef0123456789abcdef"),
+            "{01234567-89ab-cdef-0123-456789abcdef}"
+        );
+    }
+
+    #[test]
+    fn read_nrpt_namespaces_reads_registry_cleanly() {
+        let _ = read_nrpt_namespaces(NRPT_POLICY_ROOT).expect("policy root read should succeed");
+        let _ = read_nrpt_namespaces(NRPT_LOCAL_ROOT).expect("local root read should succeed");
+    }
 }

@@ -9,6 +9,7 @@ import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_proxy_tun.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_tun_plan.dart';
+import 'package:pagashell/presentation/localization/app_translations.dart';
 
 void main() {
   test('助手断开后按原会话恢复，恢复失败可以重试', () async {
@@ -196,6 +197,98 @@ void main() {
     expect(workers, hasLength(2));
     expect(workers.last.request['restore'], true);
     expect(workers.last.request['suffix'], ['alpha.test', 'beta.test']);
+  });
+
+  test('安装与卸载失败文案区分管理员授权未完成与助手执行失败', () {
+    final enUs = AppTranslations().keys['en_US']!;
+    String check(
+      String action, {
+      required int? exitCode,
+      String stderr = '',
+      bool isWindows = false,
+      bool isMacOS = false,
+      bool isLinux = false,
+    }) {
+      final msg = DesktopProxyTun.installationFailureMessage(
+        action,
+        exitCode: exitCode,
+        stderr: stderr,
+        isWindows: isWindows,
+        isMacOS: isMacOS,
+        isLinux: isLinux,
+      );
+      expect(enUs.containsKey(msg), isTrue, reason: '缺少英文翻译: $msg');
+      return msg;
+    }
+
+    // Windows: 1223 (UAC cancelled) and 1224 (Start-Process elevation failed)
+    // prompt for administrator authorization; helper exit code 1 reports failure.
+    expect(
+      check('install', exitCode: 1223, isWindows: true),
+      '虚拟网卡安装未完成，请确认管理员授权后重试',
+    );
+    expect(
+      check('uninstall', exitCode: 1224, isWindows: true),
+      '虚拟网卡卸载未完成，请确认管理员授权后重试',
+    );
+    expect(
+      check('install', exitCode: 1, isWindows: true),
+      '虚拟网卡安装失败，请检查系统权限或安全软件后重试',
+    );
+    expect(
+      check('uninstall', exitCode: 1, isWindows: true),
+      '虚拟网卡卸载失败，请检查是否有程序占用后重试',
+    );
+    expect(
+      check('install', exitCode: null, isWindows: true),
+      '虚拟网卡安装未完成，请确认管理员授权后重试',
+    );
+
+    // macOS: osascript (-128) indicates user canceled authorization.
+    expect(
+      check(
+        'install',
+        exitCode: 1,
+        stderr: 'execution error: User canceled. (-128)',
+        isMacOS: true,
+      ),
+      '虚拟网卡安装未完成，请确认管理员授权后重试',
+    );
+    expect(
+      check(
+        'install',
+        exitCode: 1,
+        stderr: 'virtual adapter probe failed',
+        isMacOS: true,
+      ),
+      '虚拟网卡安装失败，请检查系统权限或安全软件后重试',
+    );
+
+    // Linux: pkexec 126/127 indicates authorization dismissal or failure.
+    expect(
+      check('install', exitCode: 126, isLinux: true),
+      '虚拟网卡安装未完成，请确认管理员授权后重试',
+    );
+    expect(
+      check('uninstall', exitCode: 127, isLinux: true),
+      '虚拟网卡卸载未完成，请确认管理员授权后重试',
+    );
+    expect(
+      check('install', exitCode: 1, isLinux: true),
+      '虚拟网卡安装失败，请检查系统权限或安全软件后重试',
+    );
+
+    // Windows elevation script preserves distinct UAC cancel/launch exit codes.
+    expect(
+      DesktopProxyTun.windowsElevateScript,
+      contains('NativeErrorCode -eq 1223'),
+    );
+    expect(DesktopProxyTun.windowsElevateScript, contains('exit 1223'));
+    expect(DesktopProxyTun.windowsElevateScript, contains('exit 1224'));
+    expect(
+      DesktopProxyTun.windowsElevateScript,
+      contains(r'exit $child.ExitCode'),
+    );
   });
 }
 

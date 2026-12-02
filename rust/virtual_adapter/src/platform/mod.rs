@@ -77,6 +77,7 @@ pub fn interface_by_index(index: u32) -> Result<NetInterface> {
         .ok_or_else(|| anyhow::anyhow!("interface index not found: {index}"))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn contains_address(output: &str, block: IpNet) -> bool {
     output
         .split_whitespace()

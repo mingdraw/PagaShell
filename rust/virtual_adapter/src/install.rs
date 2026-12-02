@@ -111,7 +111,7 @@ pub fn change_installation(action: &str) -> Result<()> {
             Err(err) => return Err(err.into()),
         }
         // Only remove this application's copy. The OS driver can be shared.
-        fs::remove_dir_all(&active)?;
+        remove_installation_dir(&active)?;
         return Ok(());
     }
 
@@ -121,7 +121,7 @@ pub fn change_installation(action: &str) -> Result<()> {
         .parent()
         .context("missing executable parent directory")?;
     let staged = platform::stage_installation(&root)?;
-    let _cleanup = StagedGuard(Some(staged.clone()));
+    let mut cleanup = StagedGuard(Some(staged.clone()));
 
     for asset in platform::installation_files() {
         copy_installation_file(&staged.join(asset), &exe_dir.join(asset))?;
@@ -132,15 +132,22 @@ pub fn change_installation(action: &str) -> Result<()> {
 
     platform::finalize_staged_directory(&staged)?;
     activate_installation(&staged, &active)?;
+    cleanup.disarm();
     Ok(())
 }
 
 struct StagedGuard(Option<PathBuf>);
 
+impl StagedGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for StagedGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(path);
+            let _ = remove_installation_dir(&path);
         }
     }
 }
@@ -164,7 +171,7 @@ fn run_probe_subprocess(staged: &Path) -> Result<()> {
         .spawn()
         .context("failed to launch virtual adapter probe")?;
 
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(status) = child.try_wait()? {
             let output = child.wait_with_output()?;
@@ -211,10 +218,48 @@ fn copy_installation_file(destination: &Path, source: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_retryable_fs_error(err: &io::Error) -> bool {
+    if cfg!(windows) {
+        err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+    } else {
+        false
+    }
+}
+
+fn rename_installation_dir(from: &Path, to: &Path) -> io::Result<()> {
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_fs_error(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn remove_installation_dir(path: &Path) -> io::Result<()> {
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0;
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_fs_error(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn activate_installation(staged: &Path, active: &Path) -> Result<()> {
     match fs::symlink_metadata(active) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::rename(staged, active)?;
+            rename_installation_dir(staged, active)?;
             return Ok(());
         }
         Err(err) => return Err(err.into()),
@@ -224,11 +269,11 @@ fn activate_installation(staged: &Path, active: &Path) -> Result<()> {
     let mut backup = staged.as_os_str().to_os_string();
     backup.push("-previous");
     let backup = PathBuf::from(backup);
-    fs::rename(active, &backup)?;
-    if let Err(err) = fs::rename(staged, active) {
-        let _ = fs::rename(&backup, active);
+    rename_installation_dir(active, &backup)?;
+    if let Err(err) = rename_installation_dir(staged, active) {
+        let _ = rename_installation_dir(&backup, active);
         return Err(err.into());
     }
-    let _ = fs::remove_dir_all(backup);
+    let _ = remove_installation_dir(&backup);
     Ok(())
 }

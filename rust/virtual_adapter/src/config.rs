@@ -416,6 +416,7 @@ pub fn dns_overlap(a: &str, b: &str) -> bool {
 }
 
 /// BSD netstat can abbreviate IPv4 routes (e.g. 10/8) and append an IPv6 zone.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn route_prefix(raw: &str) -> Option<IpNet> {
     let (addr_part, bits_opt) = match raw.split_once('/') {
         Some((a, b)) => (a, Some(b)),

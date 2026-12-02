@@ -244,7 +244,13 @@ async fn run(args: &[String]) -> Result<()> {
         biased;
         _ = run_cancel.cancelled() => "failed",
         res = timeout(Duration::from_secs(55), start_adapter(&plan, &mut resources, &mut active)) => {
-            res.unwrap_or("failed")
+            match res {
+                Ok(code) => code,
+                Err(_) => {
+                    eprintln!("start_adapter: timed out after 55s");
+                    "failed"
+                }
+            }
         }
     };
 
@@ -387,76 +393,112 @@ async fn start_adapter(
 
     let current = match platform::read_routes(rem()).await {
         Ok(routes) => routes,
-        Err(_) => return "failed",
+        Err(err) => {
+            eprintln!("start_adapter: read_routes failed: {err}");
+            return "failed";
+        }
     };
     let Some(addresses) = choose_addresses(plan, &current) else {
+        eprintln!("start_adapter: choose_addresses conflict");
         return "conflict";
     };
     let routes = match capture_routes(plan, addresses, &current) {
         Ok(routes) => routes,
-        Err(_) => return "conflict",
+        Err(err) => {
+            eprintln!("start_adapter: capture_routes conflict: {err}");
+            return "conflict";
+        }
     };
     let direct = match OriginalDirectDialer::discover(&current, rem()).await {
         Ok(dialer) => dialer,
-        Err(_) => return "conflict",
+        Err(err) => {
+            eprintln!("start_adapter: original_direct_dialer conflict: {err}");
+            return "conflict";
+        }
     };
     let control_routes = match original_control_routes(&plan.control_ips, rem()).await {
         Ok(map) => map,
-        Err(_) => return "conflict",
+        Err(err) => {
+            eprintln!("start_adapter: original_control_routes conflict: {err}");
+            return "conflict";
+        }
     };
     let iface = match platform::choose_interface(plan.interface_id()) {
         Ok(name) => name,
-        Err(_) => return "failed",
+        Err(err) => {
+            eprintln!("start_adapter: choose_interface failed: {err}");
+            return "failed";
+        }
     };
     let probe = plan.probe_domain();
-    if plan.has_dns() && platform::check_dns(plan, &probe, rem()).await.is_err() {
-        return "conflict";
+    if plan.has_dns() {
+        if let Err(err) = platform::check_dns(plan, &probe, rem()).await {
+            eprintln!("start_adapter: check_dns conflict: {err}");
+            return "conflict";
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
         match write_darwin_owner(plan, addresses, &iface) {
             Ok(path) => resources.darwin_owner_file = Some(path),
-            Err(_) => return "failed",
+            Err(err) => {
+                eprintln!("start_adapter: write_darwin_owner failed: {err}");
+                return "failed";
+            }
         }
     }
 
     let driver_guard = match platform::verify_driver() {
         Ok(guard) => guard,
-        Err(_) => return "driver",
+        Err(err) => {
+            eprintln!("start_adapter: verify_driver failed: {err}");
+            return "driver";
+        }
     };
     let opened = tun_device::open_async(&iface, 1500);
     drop(driver_guard);
     let device = match opened {
         Ok(dev) => dev,
-        Err(_) => return "driver",
+        Err(err) => {
+            eprintln!("start_adapter: open_async failed: {err}");
+            return "driver";
+        }
     };
     let actual_name = device.name().unwrap_or_default();
     resources.device = Some(device.clone());
 
-    if !actual_name.eq_ignore_ascii_case(&iface)
-        || platform::configure_interface(&iface, addresses, rem())
-            .await
-            .is_err()
-        || wait_for_interface(addresses, &iface, rem()).await.is_err()
-    {
+    if !actual_name.eq_ignore_ascii_case(&iface) {
+        eprintln!("start_adapter: interface name mismatch: expected={iface} actual={actual_name}");
+        return "failed";
+    }
+    if let Err(err) = platform::configure_interface(&iface, addresses, rem()).await {
+        eprintln!("start_adapter: configure_interface failed: {err}");
+        return "failed";
+    }
+    if let Err(err) = wait_for_interface(addresses, &iface, rem()).await {
+        eprintln!("start_adapter: wait_for_interface failed: {err}");
         return "failed";
     }
 
     let plane = PacketPlane::new(plan.clone(), addresses, direct);
     let stack = match plane.clone().attach_device(device) {
         Ok(handle) => handle,
-        Err(_) => return "failed",
+        Err(err) => {
+            eprintln!("start_adapter: attach_device failed: {err}");
+            return "failed";
+        }
     };
     resources.stack = Some(stack);
 
     let (route_undo, route_res) = platform::configure_routes(&iface, &routes, rem()).await;
     resources.undo_routes = Some(route_undo);
-    if route_res.is_err() {
+    if let Err(err) = route_res {
+        eprintln!("start_adapter: configure_routes conflict: {err}");
         return "conflict";
     }
 
-    if wait_for_routes(
+    if let Err(err) = wait_for_routes(
         &iface,
         &routes,
         plan,
@@ -466,8 +508,8 @@ async fn start_adapter(
         rem(),
     )
     .await
-    .is_err()
     {
+        eprintln!("start_adapter: wait_for_routes failed: {err}");
         return "failed";
     }
 
@@ -476,7 +518,12 @@ async fn start_adapter(
             platform::configure_dns(plan, &probe, &iface, addresses.dns, rem()).await;
         resources.undo_dns = dns_undo;
         let fake4 = IpNet::from_str(addresses.fake4).expect("valid fake4");
-        if dns_res.is_err() || !wait_for_dns(&probe, fake4, rem()).await {
+        if let Err(err) = dns_res {
+            eprintln!("start_adapter: configure_dns failed: {err}");
+            return "dns";
+        }
+        if !wait_for_dns(&probe, fake4, rem()).await {
+            eprintln!("start_adapter: wait_for_dns failed");
             return "dns";
         }
     }
