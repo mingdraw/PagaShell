@@ -34,6 +34,9 @@ tun-rs = { version = "2", features = ["async"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.5", features = ["all"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

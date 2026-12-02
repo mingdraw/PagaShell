@@ -1283,8 +1283,10 @@ mod tests {
         ];
         // Compute IPv4 header checksum.
         let ip_sum: u32 = icmp_pkt[..20]
-            .chunks_exact(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(u16::from_be_bytes(*c)))
             .sum();
         let ip_sum = (ip_sum & 0xffff) + (ip_sum >> 16);
         let ip_csum = !(ip_sum as u16);
@@ -1333,8 +1335,10 @@ mod tests {
         ];
         udp_pkt.extend_from_slice(payload);
         let ip_sum: u32 = udp_pkt[..20]
-            .chunks_exact(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(u16::from_be_bytes(*c)))
             .sum();
         let ip_sum = (ip_sum & 0xffff) + (ip_sum >> 16);
         let ip_csum = !(ip_sum as u16);
@@ -1381,8 +1385,10 @@ mod tests {
             198, 19, 252, 2, 0x00, 0x35, 0x00, 0x35,
         ];
         let sum: u32 = bad_udp[..20]
-            .chunks_exact(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(u16::from_be_bytes(*c)))
             .sum();
         let sum = (sum & 0xffff) + (sum >> 16);
         let csum = !(sum as u16);
@@ -1425,8 +1431,10 @@ mod tests {
         ];
         dns_pkt.extend_from_slice(&dns_query);
         let sum: u32 = dns_pkt[..20]
-            .chunks_exact(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(u16::from_be_bytes(*c)))
             .sum();
         let sum = (sum & 0xffff) + (sum >> 16);
         let csum = !(sum as u16);
