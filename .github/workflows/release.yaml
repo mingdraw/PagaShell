@@ -33,32 +33,32 @@ jobs:
           - runner: ubuntu-22.04
             platform: linux
             arch: amd64
-            virtual_adapter: false
+            virtual_adapter: true
           - runner: ubuntu-22.04-arm
             platform: linux
             arch: arm64
-            virtual_adapter: false
+            virtual_adapter: true
           - runner: macos-15-intel
             platform: macos
             arch: amd64
             xcode_arch: x86_64
-            virtual_adapter: false
+            virtual_adapter: true
           - runner: macos-15
             platform: macos
             arch: arm64
             xcode_arch: arm64
-            virtual_adapter: false
+            virtual_adapter: true
           - runner: windows-2022
             platform: windows
             arch: amd64
-            virtual_adapter: false
+            virtual_adapter: true
           - runner: windows-11-arm
             platform: windows
             arch: arm64
-            virtual_adapter: false
+            virtual_adapter: true
     runs-on: ${{ matrix.runner }}
     env:
-      # Set virtual_adapter: true on a matrix entry after its native acceptance.
+      # Bundle the optional component so users can install it from the app.
       PAGASHELL_BUNDLE_VIRTUAL_ADAPTER: ${{ matrix.virtual_adapter == true && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
