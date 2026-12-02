@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 
 /// Split routes and DNS policy for a single explicit proxy listener.
@@ -20,36 +21,81 @@ class DesktopTunPlan {
     required bool exactDns,
   }) {
     config.validate(forStart: true);
+    return DesktopTunPlan.fromSpec(
+      TunRoutingSpec(
+        port: config.httpsPort,
+        global: config.mode == ProxyMode.global,
+        gateways: [
+          TunGatewayRules(
+            gatewayId: 'default',
+            gatewayName: '',
+            rules: config.rules,
+          ),
+        ],
+      ),
+      exactDns: exactDns,
+    );
+  }
+
+  factory DesktopTunPlan.fromSpec(
+    TunRoutingSpec spec, {
+    required bool exactDns,
+  }) {
+    if (spec.port < 1 || spec.port > 65535) {
+      throw const SystemProxyException('请填写有效的端口（1-65535）');
+    }
     final exact = <String>{};
     final suffix = <String>{};
     final networks = <String, _Network>{};
-    for (final rule in config.rules) {
-      final value = _normalize(rule.value);
-      if ((rule.type == ProxyRuleType.domainExact ||
-              rule.type == ProxyRuleType.domainSuffix) &&
-          !_validDnsNamespace(value)) {
-        throw const SystemProxyException('虚拟网卡需要完整域名，不支持本地或反向解析域');
-      }
-      switch (rule.type) {
-        case ProxyRuleType.domainExact:
-          if (!exactDns) {
-            throw const SystemProxyException('当前平台的虚拟网卡暂仅支持域名后缀规则');
-          }
-          exact.add(value);
-        case ProxyRuleType.domainSuffix:
-          suffix.add(value);
-        case ProxyRuleType.domainPrefix:
-          throw const SystemProxyException('虚拟网卡暂不支持域名前缀规则');
-        case ProxyRuleType.ip:
-          if (config.mode == ProxyMode.global) continue;
-          final network = _Network.parse(value);
-          if (network.bits == 0 ||
-              _reserved.any((reserved) => network.overlaps(reserved))) {
-            throw const SystemProxyException(
-              '虚拟网卡的 IP 规则不能使用全地址段、回环、链路本地或组播地址',
+
+    String withGateway(String gatewayName, String message) =>
+        gatewayName.isEmpty ? message : '网关「$gatewayName」：$message';
+
+    for (final gateway in spec.gateways) {
+      for (final rule in gateway.rules) {
+        try {
+          rule.validate();
+        } on StateError catch (error) {
+          throw SystemProxyException(
+            withGateway(gateway.gatewayName, error.message),
+          );
+        }
+        final value = _normalize(rule.value);
+        if ((rule.type == ProxyRuleType.domainExact ||
+                rule.type == ProxyRuleType.domainSuffix) &&
+            !_validDnsNamespace(value)) {
+          throw SystemProxyException(
+            withGateway(gateway.gatewayName, '虚拟网卡需要完整域名，不支持本地或反向解析域'),
+          );
+        }
+        switch (rule.type) {
+          case ProxyRuleType.domainExact:
+            if (!exactDns) {
+              throw SystemProxyException(
+                withGateway(gateway.gatewayName, '当前平台的虚拟网卡暂仅支持域名后缀规则'),
+              );
+            }
+            exact.add(value);
+          case ProxyRuleType.domainSuffix:
+            suffix.add(value);
+          case ProxyRuleType.domainPrefix:
+            throw SystemProxyException(
+              withGateway(gateway.gatewayName, '虚拟网卡暂不支持域名前缀规则'),
             );
-          }
-          networks[network.cidr] = network;
+          case ProxyRuleType.ip:
+            if (spec.global) continue;
+            final network = _Network.parse(value);
+            if (network.bits == 0 ||
+                _reserved.any((reserved) => network.overlaps(reserved))) {
+              throw SystemProxyException(
+                withGateway(
+                  gateway.gatewayName,
+                  '虚拟网卡的 IP 规则不能使用全地址段、回环、链路本地或组播地址',
+                ),
+              );
+            }
+            networks[network.cidr] = network;
+        }
       }
     }
     final count = exact.length + suffix.length + networks.length;
@@ -57,8 +103,8 @@ class DesktopTunPlan {
       throw const SystemProxyException('虚拟网卡模式最多支持 256 条代理规则');
     }
     return DesktopTunPlan._(
-      config.httpsPort,
-      config.mode == ProxyMode.global,
+      spec.port,
+      spec.global,
       List.unmodifiable(exact),
       List.unmodifiable(suffix),
       List.unmodifiable(networks.values),

@@ -1,3 +1,8 @@
+[workspace]
+members = ["virtual_adapter"]
+exclude = ["vendor"]
+resolver = "2"
+
 [package]
 name = "rust_lib_pagashell"
 version = "0.1.0"

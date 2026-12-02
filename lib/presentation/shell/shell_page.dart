@@ -8,13 +8,18 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
+import '../../application/gateways/gateway_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
+import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../application/updates/app_update_controller.dart';
+import '../../domain/entities/host.dart';
 import '../../domain/proxy/system_proxy.dart';
+import '../../domain/ssh/host_key.dart';
+import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/window/app_window.dart';
 import '../ai/agent_workspace.dart';
 import '../components/app_dialog.dart';
@@ -27,6 +32,7 @@ import '../settings/settings_dialog.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'command_palette.dart';
+import 'connect_flow.dart';
 import 'session_close_confirmation.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/window_controls.dart';
@@ -74,6 +80,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   bool _destroying = false;
   bool _trayDisposing = false;
   SystemTrayController? _tray;
+  GlobalDynamicProxyController? _globalProxy;
   AppUpdateController? _updates;
   late final Future<bool> Function(Future<void> Function()) _updateExit;
   final _shortcutKeys = <PhysicalKeyboardKey>{};
@@ -126,6 +133,14 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       final id = _fullscreenId;
       if (id != null && !_isDesktopReady(id)) unawaited(_exitFullscreen());
     });
+    if (Get.isRegistered<GlobalDynamicProxyController>()) {
+      final globalProxy = _globalProxy =
+          Get.find<GlobalDynamicProxyController>();
+      globalProxy.onOpenProxyCenter = _openGlobalProxyCenter;
+      globalProxy.onResolveGatewayCredentials =
+          _resolveGlobalProxyGatewayCredentials;
+      globalProxy.onReviewHostKey = _reviewGlobalProxyHostKey;
+    }
     if (Get.isRegistered<SystemTrayController>()) {
       final tray = _tray = Get.find<SystemTrayController>();
       tray.onShowWindow = _showFromTray;
@@ -336,6 +351,37 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
+  Future<void> _openGlobalProxyCenter({String? gatewayId}) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying) return;
+    if (_fullscreenId != null) {
+      await _exitFullscreen();
+    }
+    if (!mounted || _destroying) return;
+    _sessions.openGlobalDynamicProxy();
+  }
+
+  Future<SshGateway?> _resolveGlobalProxyGatewayCredentials(
+    Host endpoint,
+  ) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying) return null;
+    if (!Get.isRegistered<GatewayController>()) return null;
+    final gateways = Get.find<GatewayController>();
+    final fresh = await gateways.findSaved(endpoint.id) ?? endpoint;
+    if (!mounted || _destroying) return null;
+    return prepareGatewayCredentials(context, fresh, gateways);
+  }
+
+  Future<bool> _reviewGlobalProxyHostKey(
+    Host gateway,
+    HostKeyReview review,
+  ) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying) return false;
+    return showGatewayHostKeyReviewDialog(context, gateway, review);
+  }
+
   Future<bool> _exitApplication({
     Future<void> Function()? beforeDestroy,
     bool fromSystem = false,
@@ -395,6 +441,40 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
             _cleanupIssue('停止本地 MCP 服务', '正在通过 MCP 执行的请求可能被中断。', failure),
           ])) {
         return false;
+      }
+    }
+
+    if (Get.isRegistered<GlobalDynamicProxyController>()) {
+      final globalProxy = Get.find<GlobalDynamicProxyController>();
+      if (globalProxy.isActiveOrCleaningUp) {
+        final hadTun = globalProxy.virtualAdapterInUse;
+        final failure = await _waitForExitCleanup(
+          Future<void>.sync(() async {
+            final restoreError = await globalProxy.shutdownForExit();
+            if (restoreError != null) {
+              throw SystemProxyException(restoreError);
+            }
+          }),
+          timeout: hadTun ? _tunExitCleanupTimeout : _exitCleanupTimeout,
+        );
+        if (failure != null &&
+            !await _confirmExit([
+              (
+                reason: failure is SystemProxyException
+                    ? failure.message.tr
+                    : _cleanupReason(hadTun ? '恢复虚拟网卡' : '停止动态代理', failure),
+                consequence:
+                    (globalProxy.virtualAdapterInUse || hadTun
+                            ? '虚拟网卡路由或 DNS 可能仍在生效，建议取消退出后重试停止代理。'
+                            : globalProxy.systemProxyNeedsRestore ||
+                                  globalProxy.systemProxyActive
+                            ? '系统代理可能仍指向已停止的 PagaShell，导致浏览器等应用无法联网。可在系统设置中移除 PagaShell 的代理。'
+                            : '仍在使用动态代理的连接会中断。')
+                        .tr,
+              ),
+            ])) {
+          return false;
+        }
       }
     }
 
@@ -564,6 +644,18 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void dispose() {
+    if (_globalProxy case final globalProxy?) {
+      if (globalProxy.onOpenProxyCenter == _openGlobalProxyCenter) {
+        globalProxy.onOpenProxyCenter = null;
+      }
+      if (globalProxy.onResolveGatewayCredentials ==
+          _resolveGlobalProxyGatewayCredentials) {
+        globalProxy.onResolveGatewayCredentials = null;
+      }
+      if (globalProxy.onReviewHostKey == _reviewGlobalProxyHostKey) {
+        globalProxy.onReviewHostKey = null;
+      }
+    }
     if (_tray case final tray?) {
       if (tray.onShowWindow == _showFromTray) tray.onShowWindow = null;
       if (tray.onHideWindow == _hideToTray) tray.onHideWindow = null;

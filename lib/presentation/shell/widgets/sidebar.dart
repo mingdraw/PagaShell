@@ -13,6 +13,7 @@ import '../../../application/hosts/host_tree_controller.dart';
 import '../../../application/identities/identity_controller.dart';
 import '../../../application/identities/identity_folder_controller.dart';
 import '../../../application/identities/identity_tree_controller.dart';
+import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart' show SessionKind;
 import '../../../application/session/session_controller.dart';
 import '../../../application/settings/settings_controller.dart';
@@ -960,8 +961,6 @@ class _HostTileState extends State<_HostTile> {
         );
       case 'port-forward':
         Get.find<SessionController>().openForward(widget.host);
-      case 'dynamic-proxy':
-        Get.find<SessionController>().openProxy(widget.host);
       case 'edit':
         await showHostEditDialog(
           context,
@@ -994,7 +993,6 @@ class _HostTileState extends State<_HostTile> {
       if (!widget.gateway) ('new-session', '新建会话'.tr),
       if (!widget.gateway && !host.isDesktop) ('open-transfer', '文件传输'.tr),
       if (widget.gateway) ('port-forward', '端口转发'.tr),
-      if (widget.gateway) ('dynamic-proxy', '动态代理'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1083,7 +1081,7 @@ class _HostTileState extends State<_HostTile> {
                       ),
                     ),
                   ),
-                if (widget.gateway) ...[
+                if (widget.gateway)
                   _SidebarQuickActionButton(
                     key: ValueKey('gateway-quick-forward-${host.id}'),
                     icon: AppIcons.arrowLeftRight,
@@ -1091,14 +1089,6 @@ class _HostTileState extends State<_HostTile> {
                     onPressed: () =>
                         Get.find<SessionController>().openForward(host),
                   ),
-                  _SidebarQuickActionButton(
-                    key: ValueKey('gateway-quick-proxy-${host.id}'),
-                    icon: AppIcons.proxy,
-                    label: '动态代理'.tr,
-                    onPressed: () =>
-                        Get.find<SessionController>().openProxy(host),
-                  ),
-                ],
                 _SidebarQuickActionButton(
                   key: ValueKey('host-quick-edit-${host.id}'),
                   icon: AppIcons.pencil,
@@ -1137,6 +1127,39 @@ class _HostTileState extends State<_HostTile> {
                 host.id,
                 gateway: widget.gateway,
               );
+              if (widget.gateway &&
+                  Get.isRegistered<GlobalDynamicProxyController>()) {
+                final globalProxy = Get.find<GlobalDynamicProxyController>();
+                return Obx(() {
+                  final proxyActive =
+                      globalProxy.isRunning &&
+                      globalProxy.activeRuleGateways.any(
+                        (g) => g.id == host.id,
+                      );
+                  final proxyRuntime = proxyActive
+                      ? globalProxy.runtimeOf(host.id)
+                      : null;
+                  final hasActivity = summary.count > 0 || proxyRuntime != null;
+                  final ready =
+                      summary.ready ||
+                      proxyRuntime?.phase == ProxyGatewayPhase.connected;
+                  final connecting =
+                      summary.connecting || (proxyRuntime?.isBusy ?? false);
+                  return buildRow(
+                    showQuickActions: _hovered,
+                    showStatus: true,
+                    active: summary.active,
+                    sessionCount: summary.count,
+                    statusColor: !hasActivity
+                        ? null
+                        : ready
+                        ? StatusColors.ready
+                        : connecting
+                        ? StatusColors.connecting
+                        : StatusColors.failed,
+                  );
+                });
+              }
               return buildRow(
                 showQuickActions: _hovered,
                 showStatus: true,
@@ -1174,7 +1197,7 @@ class _HostTileState extends State<_HostTile> {
     );
 
     final item = widget.gateway
-        ? HostTreeItem.host(host.id)
+        ? GatewayProxyDrag(host.id)
         : ServiceTerminalDrag(host.id);
     final draggable = HostTreeDraggable(
       item: item,

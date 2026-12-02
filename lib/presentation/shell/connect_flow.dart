@@ -13,6 +13,7 @@ import '../../application/session/session_layout.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
 import '../components/app_dialog.dart';
@@ -23,6 +24,7 @@ import '../components/app_text_form_field.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
+import '../ssh/host_key_confirmation.dart';
 import '../ssh/private_key_fields.dart';
 import '../theme/app_theme.dart';
 
@@ -258,6 +260,35 @@ _prepareHostConnection(
   }
   return (host: login.$1, credentials: login.$2, gateway: gateway);
 }
+
+/// 为全局动态代理或端口转发准备单个网关的登录凭据（优先从凭据库读取，缺失时弹窗）。
+Future<SshGateway?> prepareGatewayCredentials(
+  BuildContext context,
+  Host endpoint,
+  GatewayController controller,
+) => _prepareGateway(context, endpoint, controller);
+
+/// 为全局动态代理弹窗核验 SSH 网关主机指纹。
+Future<bool> showGatewayHostKeyReviewDialog(
+  BuildContext context,
+  Host gateway,
+  HostKeyReview review,
+) async =>
+    await AppNavigation.dialog<bool>(
+      AppDialog(
+        key: const ValueKey('gateway-host-key-dialog'),
+        title: Text(gateway.name),
+        maxWidth: 660,
+        scrollable: true,
+        content: HostKeyConfirmation(
+          review: review,
+          onDecision: (accepted) =>
+              AppNavigation.closeDialog<bool>(result: accepted),
+        ),
+        actions: const [],
+      ),
+    ) ==
+    true;
 
 Future<SshGateway?> _prepareGateway(
   BuildContext context,

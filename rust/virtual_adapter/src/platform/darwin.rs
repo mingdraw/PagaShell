@@ -1,0 +1,455 @@
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use ipnet::IpNet;
+use socket2::Socket;
+
+use super::{contains_address, interface_by_name, list_interfaces, run_unix_command, NetInterface};
+use crate::config::{
+    dns_overlap, prefixes, route_prefix, AddressSet, HostRoute, Plan, ADDRESS_SETS,
+};
+
+const RESOLVER_DIR: &str = "/etc/resolver";
+
+pub fn choose_interface(_id: &str) -> Result<String> {
+    let used: HashSet<String> = list_interfaces()?.into_iter().map(|i| i.name).collect();
+    for i in 0..256 {
+        let name = format!("utun{i}");
+        if !used.contains(&name) {
+            return Ok(name);
+        }
+    }
+    bail!("no free utun interface")
+}
+
+pub async fn configure_interface(
+    iface: &str,
+    addresses: AddressSet,
+    limit: Duration,
+) -> Result<()> {
+    let v4 = IpNet::from_str(addresses.link4)?;
+    // utun is point-to-point. The peer is the virtual DNS server.
+    let v4_addr = v4.addr().to_string();
+    run_unix_command(
+        limit,
+        "/sbin/ifconfig",
+        &[
+            iface,
+            "inet",
+            &v4_addr,
+            addresses.dns,
+            "netmask",
+            "255.255.255.252",
+            "up",
+        ],
+    )
+    .await?;
+    run_unix_command(
+        limit,
+        "/sbin/ifconfig",
+        &[iface, "inet6", addresses.link6, "up"],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn read_routes(limit: Duration) -> Result<Vec<HostRoute>> {
+    let mut routes = Vec::new();
+    for family in ["inet", "inet6"] {
+        let output =
+            run_unix_command(limit, "/usr/sbin/netstat", &["-rn", "-W", "-f", family]).await?;
+        let text = String::from_utf8_lossy(&output);
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 || fields[0] == "Destination" {
+                continue;
+            }
+            if fields[0] == "default" {
+                let block = if family == "inet6" {
+                    "::/0"
+                } else {
+                    "0.0.0.0/0"
+                };
+                routes.push(HostRoute {
+                    block: IpNet::from_str(block)?,
+                    iface: fields[3].to_string(),
+                });
+                continue;
+            }
+            if let Some(mut p) = route_prefix(fields[0]) {
+                if fields[2].contains('H') {
+                    p = IpNet::from(p.addr());
+                }
+                routes.push(HostRoute {
+                    block: p,
+                    iface: fields[3].to_string(),
+                });
+            }
+        }
+    }
+    Ok(routes)
+}
+
+pub struct RouteUndo {
+    iface: String,
+    added: Vec<IpNet>,
+}
+
+impl RouteUndo {
+    pub async fn undo(&self, limit: Duration) -> Result<()> {
+        let deadline = Instant::now() + limit;
+        let current = read_routes(limit).await?;
+        let mut last_err: Option<anyhow::Error> = None;
+        for &block in &self.added {
+            for record in &current {
+                if record.block == block && record.iface == self.iface {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if let Err(err) = run_route_action(rem, "delete", block, &self.iface).await {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: RouteUndo) {
+        for block in other.added {
+            if !self.added.contains(&block) {
+                self.added.push(block);
+            }
+        }
+    }
+
+    pub async fn remove_routes(&mut self, routes: &[String], limit: Duration) -> Result<()> {
+        let targets = prefixes(routes);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let subset = RouteUndo {
+            iface: self.iface.clone(),
+            added: targets.clone(),
+        };
+        subset.undo(limit).await?;
+        self.added.retain(|block| !targets.contains(block));
+        Ok(())
+    }
+}
+
+async fn run_route_action(limit: Duration, action: &str, block: IpNet, iface: &str) -> Result<()> {
+    let family = if matches!(block, IpNet::V4(_)) {
+        "-inet"
+    } else {
+        "-inet6"
+    };
+    let block_str = block.to_string();
+    run_unix_command(
+        limit,
+        "/sbin/route",
+        &[
+            "-n",
+            action,
+            family,
+            "-net",
+            &block_str,
+            "-interface",
+            iface,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn configure_routes(
+    iface: &str,
+    routes: &[String],
+    limit: Duration,
+) -> (RouteUndo, Result<()>) {
+    let deadline = Instant::now() + limit;
+    let mut added = Vec::new();
+    for block in prefixes(routes) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        // Use add; never replace an existing route on another interface.
+        if let Err(err) = run_route_action(rem, "add", block, iface).await {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let owned = read_routes(rem)
+                .await
+                .map(|existing| {
+                    existing
+                        .iter()
+                        .any(|route| route.block == block && route.iface == iface)
+                })
+                .unwrap_or(false);
+            if !owned {
+                return (
+                    RouteUndo {
+                        iface: iface.to_string(),
+                        added,
+                    },
+                    Err(err),
+                );
+            }
+            continue; // point-to-point peer routes are added by ifconfig
+        }
+        added.push(block);
+    }
+    (
+        RouteUndo {
+            iface: iface.to_string(),
+            added,
+        },
+        Ok(()),
+    )
+}
+
+pub async fn route_interface(address: &str, limit: Duration) -> Result<String> {
+    let family = if address.contains(':') {
+        "-inet6"
+    } else {
+        "-inet"
+    };
+    let output = run_unix_command(limit, "/sbin/route", &["-n", "get", family, address]).await?;
+    let text = String::from_utf8_lossy(&output);
+    for line in text.lines() {
+        if let Some(name) = line.trim().strip_prefix("interface:") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    bail!("no route interface")
+}
+
+pub fn bind_original_socket(sock: &Socket, iface: &NetInterface, ipv6: bool) -> io::Result<()> {
+    let fd = sock.as_raw_fd();
+    let idx: libc::c_uint = iface.index;
+    let (level, opt) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&idx as *const libc::c_uint).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub async fn check_dns(plan: &Plan, probe: &str, limit: Duration) -> Result<()> {
+    let output = run_unix_command(limit, "/usr/sbin/scutil", &["--dns"]).await?;
+    let text = String::from_utf8_lossy(&output);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("domain") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let Some(existing) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if dns_overlap(existing, probe)
+            || plan.suffix.iter().any(|name| dns_overlap(existing, name))
+        {
+            bail!("a resolver already handles the domain");
+        }
+    }
+    Ok(())
+}
+
+pub struct DnsUndo {
+    files: Vec<PathBuf>,
+    content: String,
+    dns: String,
+}
+
+impl DnsUndo {
+    pub async fn undo(&self, _limit: Duration) -> Result<()> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for name in &self.files {
+            match fs::read_to_string(name) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => last_err = Some(err.into()),
+                Ok(body) if body == self.content => {
+                    if let Err(err) = fs::remove_file(name) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            last_err = Some(err.into());
+                        }
+                    }
+                }
+                Ok(body) if body.contains(&self.dns) => {
+                    bail!("resolver still points to the TUN after an external change");
+                }
+                Ok(_) => {}
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+pub async fn configure_dns(
+    plan: &Plan,
+    probe: &str,
+    _iface: &str,
+    dns: &str,
+    _limit: Duration,
+) -> (Option<DnsUndo>, Result<()>) {
+    let dir = Path::new(RESOLVER_DIR);
+    if let Err(err) = fs::create_dir(dir) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return (None, Err(err.into()));
+        }
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) => return (None, Err(err.into())),
+    };
+    if !meta.file_type().is_dir() || (meta.mode() & 0o022) != 0 {
+        return (None, Err(anyhow::anyhow!("unsafe resolver directory")));
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+
+    let content = resolver_content(probe, dns);
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for domain in plan.resolver_domains(probe) {
+        if !seen.insert(domain.clone()) {
+            continue;
+        }
+        let path = dir.join(&domain);
+        let write_result = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+            .and_then(|mut f| f.write_all(content.as_bytes()));
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&path);
+            return (
+                Some(DnsUndo {
+                    files,
+                    content,
+                    dns: dns.to_string(),
+                }),
+                Err(err.into()),
+            );
+        }
+        files.push(path);
+    }
+    (
+        Some(DnsUndo {
+            files,
+            content,
+            dns: dns.to_string(),
+        }),
+        Ok(()),
+    )
+}
+
+fn resolver_content(probe: &str, dns: &str) -> String {
+    format!("# PagaShell TUN {probe}\nnameserver {dns}\n")
+}
+
+pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    if plan.has_dns() {
+        let probe = plan.probe_domain();
+        for domain in plan.resolver_domains(&probe) {
+            let file = Path::new(RESOLVER_DIR).join(&domain);
+            let body = match fs::read_to_string(&file) {
+                Ok(b) => b,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            for a in ADDRESS_SETS {
+                if body == resolver_content(&probe, a.dns) {
+                    if let Err(err) = fs::remove_file(&file) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(err.into());
+                        }
+                    }
+                    break;
+                }
+                if body.starts_with(&format!("# PagaShell TUN {probe}\n")) && body.contains(a.dns) {
+                    bail!("resolver changed");
+                }
+            }
+        }
+    }
+
+    // The kernel closes the original worker's utun on process exit.
+    let owner_path = plan.darwin_owner_file();
+    let owner_body = match fs::read_to_string(&owner_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_file(format!("{owner_path}.pending"));
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let Some((iface, addresses)) = owner_body.split_once('\n') else {
+        bail!("invalid TUN owner record");
+    };
+    if !iface.starts_with("utun") {
+        bail!("invalid TUN owner record");
+    }
+    let expected: HashSet<IpAddr> = addresses
+        .split_whitespace()
+        .filter_map(|s| IpAddr::from_str(s).ok())
+        .collect();
+    loop {
+        match interface_by_name(iface) {
+            Err(_) => break,
+            Ok(device) => {
+                let owned = device.addrs.iter().any(|ip| expected.contains(ip));
+                if !owned {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for previous utun to close");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    fs::remove_file(&owner_path)?;
+    Ok(())
+}
+
+pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
+    match run_unix_command(
+        limit,
+        "/usr/bin/dscacheutil",
+        &["-q", "host", "-a", "name", probe],
+    )
+    .await
+    {
+        Ok(output) => contains_address(&String::from_utf8_lossy(&output), fake),
+        Err(_) => false,
+    }
+}

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 
@@ -15,19 +16,49 @@ class V2RayConfigException implements Exception {
   final int? port;
 }
 
-/// A V2Ray/Xray JSON export using the current gateway's local TCP listener.
+/// A V2Ray/Xray JSON export using PagaShell's local TCP listener.
 class V2RayExtensionConfig {
-  V2RayExtensionConfig(this._gateway, this._config) {
+  V2RayExtensionConfig(Host gateway, ProxyConfig config)
+    : _remarks = 'PagaShell - ${gateway.name}',
+      _tag = 'pagashell-${Uri.encodeComponent(gateway.id)}',
+      _config = config {
     _config.validate(forStart: true);
   }
 
-  final Host _gateway;
+  /// 导出全局动态代理节点（单一本机端口 + 所有已启用网关合并规则）。
+  factory V2RayExtensionConfig.fromGlobalConfig(
+    GlobalDynamicProxyConfig config, {
+    Iterable<String>? validGatewayIds,
+  }) {
+    final validSet = validGatewayIds?.toSet();
+    final mergedRules = <ProxyRule>[
+      for (final entry in config.gateways)
+        if (entry.enabled &&
+            (validSet == null || validSet.contains(entry.gatewayId)))
+          ...entry.rules,
+    ];
+    final listener = config.toListenerProxyConfig(rules: mergedRules);
+    listener.validate(forStart: true);
+    return V2RayExtensionConfig._(
+      remarks: 'PagaShell',
+      tag: 'pagashell-global',
+      config: listener,
+    );
+  }
+
+  V2RayExtensionConfig._({
+    required this._remarks,
+    required this._tag,
+    required this._config,
+  });
+
+  final String _remarks;
+  final String _tag;
   final ProxyConfig _config;
 
   ProxyMode get mode => _config.mode;
   bool get hasRules => _config.rules.isNotEmpty;
 
-  String get _tag => 'pagashell-${Uri.encodeComponent(_gateway.id)}';
   Set<int> get _gatewayPorts => {
     if (_config.httpEnabled) _config.httpPort,
     if (_config.httpsEnabled) _config.httpsPort,
@@ -46,7 +77,7 @@ class V2RayExtensionConfig {
   int get httpInboundPort => socksInboundPort + 1;
 
   String get source => _merge({
-    'remarks': 'PagaShell - ${_gateway.name}',
+    'remarks': _remarks,
     'inbounds': <_Json>[
       {
         'tag': 'socks',

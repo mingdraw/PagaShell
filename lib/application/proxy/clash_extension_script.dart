@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 
@@ -17,6 +18,31 @@ class ClashExtensionScript {
     String label(String value) =>
         value.replaceAll(RegExp(r'[\x00-\x1f\x7f,]'), ' ').trim();
     final name = 'PagaShell-${label(gateway.name)} [${label(gateway.id)}]';
+    return _build(name: name, config: config, rules: config.rules);
+  }
+
+  /// 导出全局动态代理节点（单一本机端口 + 所有已启用网关按优先级合并去重后的规则）。
+  factory ClashExtensionScript.fromGlobalConfig(
+    GlobalDynamicProxyConfig config, {
+    Iterable<String>? validGatewayIds,
+  }) {
+    final listener = config.toListenerProxyConfig();
+    listener.validate(forStart: true);
+    final validSet = validGatewayIds?.toSet();
+    final mergedRules = <ProxyRule>[
+      for (final entry in config.gateways)
+        if (entry.enabled &&
+            (validSet == null || validSet.contains(entry.gatewayId)))
+          ...entry.rules,
+    ];
+    return _build(name: 'PagaShell', config: listener, rules: mergedRules);
+  }
+
+  static ClashExtensionScript _build({
+    required String name,
+    required ProxyConfig config,
+    required List<ProxyRule> rules,
+  }) {
     final http = config.httpEnabled || config.httpsEnabled;
     final node = <String, Object>{
       'name': name,
@@ -46,17 +72,17 @@ class ClashExtensionScript {
 
     // Match all domain rules before any IP rule can trigger local DNS, as the
     // gateway router does. Keep IP resolution enabled for domain-to-CIDR rules.
-    final rules = <String>{
+    final exportedRules = <String>{
       if (config.mode == ProxyMode.global)
         'MATCH,$name'
       else ...[
-        for (final rule in config.rules)
+        for (final rule in rules)
           if (rule.type != ProxyRuleType.ip) convert(rule),
-        for (final rule in config.rules)
+        for (final rule in rules)
           if (rule.type == ProxyRuleType.ip) convert(rule),
       ],
     };
-    return ClashExtensionScript._(config.mode, node, rules.toList());
+    return ClashExtensionScript._(config.mode, node, exportedRules.toList());
   }
 
   final ProxyMode mode;

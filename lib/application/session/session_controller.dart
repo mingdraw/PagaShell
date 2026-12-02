@@ -795,6 +795,34 @@ class SessionController extends GetxController {
     await _forwardHostCleanup[hostId];
   }
 
+  static const globalDynamicProxySessionId = 'global:dynamic-proxy';
+
+  /// 打开或切换到全应用唯一的「动态代理中心」标签页。
+  /// 关闭该标签仅关闭视图，不会停止后台运行的全局动态代理。
+  String openGlobalDynamicProxy() {
+    final existing = _find(globalDynamicProxySessionId);
+    if (existing != null) {
+      activate(existing.id);
+      return existing.id;
+    }
+    _runtimes[globalDynamicProxySessionId] = _SessionRuntime();
+    sessions.add(
+      const Session(
+        id: globalDynamicProxySessionId,
+        host: Host(
+          id: globalDynamicProxySessionId,
+          name: '动态代理中心',
+          hostname: '127.0.0.1',
+          username: '',
+        ),
+        kind: SessionKind.dynamicProxy,
+        phase: SessionPhase.closed,
+      ),
+    );
+    _selectSession(globalDynamicProxySessionId);
+    return globalDynamicProxySessionId;
+  }
+
   String openProxy(Host host) {
     final existing = findByHost(host.id, kind: SessionKind.dynamicProxy);
     if (existing != null) {

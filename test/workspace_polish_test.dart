@@ -254,20 +254,17 @@ void main() {
     final gwProxy = find.byKey(const ValueKey('gateway-quick-proxy-gw1'));
     final gwEdit = find.byKey(const ValueKey('host-quick-edit-gw1'));
     expect(gwForward, findsOneWidget);
-    expect(gwProxy, findsOneWidget);
+    expect(gwProxy, findsNothing);
     expect(gwEdit, findsOneWidget);
     final gatewayRow = find.byKey(const ValueKey('sidebar-host-row-gw1'));
     expect(tester.widget<AppListRow>(gatewayRow).subtitle, isNull);
 
     await tester.tap(gwForward);
     await tester.pumpAndSettle();
-    await tester.tap(gwProxy);
-    await tester.pumpAndSettle();
 
     final sessions = Get.find<SessionController>();
     expect(sessions.sessions.map((s) => s.kind).toList(), [
       SessionKind.portForward,
-      SessionKind.dynamicProxy,
     ]);
     final activeGateway = tester.widget<AppListRow>(gatewayRow);
     expect(activeGateway.selected, isTrue);

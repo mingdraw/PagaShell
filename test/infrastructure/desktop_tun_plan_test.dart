@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_tun_plan.dart';
 
@@ -83,5 +84,64 @@ void main() {
         throwsA(isA<SystemProxyException>()),
       );
     }
+  });
+
+  test('多网关汇总去重并精确指明不支持规则所属的网关', () {
+    final merged = DesktopTunPlan.fromSpec(
+      const TunRoutingSpec(
+        port: 18080,
+        global: false,
+        gateways: [
+          TunGatewayRules(
+            gatewayId: 'gw-a',
+            gatewayName: '华星开发机',
+            rules: [
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'csot.test'),
+              ProxyRule(type: ProxyRuleType.ip, value: '10.74.20.125'),
+            ],
+          ),
+          TunGatewayRules(
+            gatewayId: 'gw-b',
+            gatewayName: '格创武汉UAT',
+            rules: [
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'csot.test'),
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'uat.test'),
+              ProxyRule(type: ProxyRuleType.ip, value: '10.200.0.0/16'),
+            ],
+          ),
+        ],
+      ),
+      exactDns: false,
+    );
+    expect(merged.suffix, ['csot.test', 'uat.test']);
+    expect(merged.routes, ['10.74.20.125/32', '10.200.0.0/16']);
+    expect(merged.captures('api.uat.test'), isTrue);
+    expect(merged.captures('10.200.1.8'), isTrue);
+
+    expect(
+      () => DesktopTunPlan.fromSpec(
+        const TunRoutingSpec(
+          port: 18080,
+          global: false,
+          gateways: [
+            TunGatewayRules(
+              gatewayId: 'gw-a',
+              gatewayName: '华星开发机',
+              rules: [
+                ProxyRule(type: ProxyRuleType.domainPrefix, value: 'dev.'),
+              ],
+            ),
+          ],
+        ),
+        exactDns: false,
+      ),
+      throwsA(
+        isA<SystemProxyException>().having(
+          (e) => e.message,
+          'message',
+          allOf(contains('华星开发机'), contains('域名前缀')),
+        ),
+      ),
+    );
   });
 }

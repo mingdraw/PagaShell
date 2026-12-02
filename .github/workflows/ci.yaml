@@ -109,11 +109,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo fmt --check
+      - run: cargo fmt -p rust_lib_pagashell -p pagashell-tun-helper --check
         working-directory: rust
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
         working-directory: rust
-      - run: cargo test
+      - run: cargo test --workspace --locked
         working-directory: rust
 
   build:
@@ -166,16 +166,12 @@ jobs:
         with:
           workspaces: rust
           key: ci-${{ matrix.target }}-${{ matrix.arch }}
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: native/virtual_adapter/go.mod
-          cache-dependency-path: native/virtual_adapter/go.sum
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - name: Test the virtual adapter component
-        working-directory: native/virtual_adapter
-        run: go test -mod=readonly ./...
+        working-directory: rust
+        run: cargo test -p pagashell-tun-helper --locked
       - name: Set up Flutter on Linux and macOS
         if: runner.os != 'Windows'
         shell: bash
@@ -199,7 +195,7 @@ jobs:
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
-          cargo test --locked --manifest-path rust/Cargo.toml --lib desktop_worker::windows_handles
+          cargo test --locked --manifest-path rust/Cargo.toml -p rust_lib_pagashell --lib desktop_worker::windows_handles
           if ($LASTEXITCODE -ne 0) { throw 'RDP worker mapping tests failed' }
           flutter test --no-pub -d windows integration_test/rdp_worker_windows_test.dart --reporter expanded
       - name: Build macOS

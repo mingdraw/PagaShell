@@ -7,14 +7,20 @@ import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/forward_port.dart';
+import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
+import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
+import 'package:pagashell/domain/proxy/system_proxy.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
@@ -31,6 +37,134 @@ import '../support/in_memory_ai_settings_repository.dart';
 import '../support/in_memory_settings_repository.dart';
 
 class _StubEngine extends Fake implements SshEngine {}
+
+class _FakeTrayGatewaySession implements ProxyGatewaySession {
+  final _done = Completer<void>();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+class _FakeTrayGlobalProxySession implements GlobalDynamicProxySession {
+  final _done = Completer<void>();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<ProxyTrafficSnapshot?> readTraffic() async => null;
+
+  @override
+  Future<void> updateRoutes(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async {}
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+class _FakeTrayGlobalProxyEngine implements GlobalDynamicProxyEngine {
+  @override
+  Future<ProxyGatewaySession> connectSshGateway(
+    SshGateway gateway, {
+    List<String> directAddresses = const [],
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+  }) async => _FakeTrayGatewaySession();
+
+  @override
+  Future<GlobalDynamicProxySession> startGlobalProxy(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async => _FakeTrayGlobalProxySession();
+}
+
+class _FakeTraySystemProxy implements SystemProxy, SystemProxyLease {
+  bool active = false;
+
+  @override
+  UpstreamProxyConfig? get chainedUpstream => null;
+
+  @override
+  Future<UpstreamProxyConfig?> inspectUpstream(ProxyConfig config) async =>
+      null;
+
+  @override
+  SystemProxyLease createLease(ProxyConfig config) => this;
+
+  @override
+  Future<void> enable() async {
+    active = true;
+  }
+
+  @override
+  Future<void> restore() async {
+    active = false;
+  }
+}
+
+class _FakeTrayTun implements ProxyTun, ProxyTunLease {
+  final _done = Completer<void>();
+  bool active = false;
+
+  @override
+  Future<ProxyTunInstallation> inspectInstallation() async =>
+      ProxyTunInstallation.installed;
+
+  @override
+  Future<void> install() async {}
+
+  @override
+  Future<void> uninstall() async {}
+
+  @override
+  Future<ProxyTunLease> prepare(ProxyConfig config) async => this;
+
+  @override
+  Future<ProxyTunLease> prepareGlobal(TunRoutingSpec spec) async => this;
+
+  @override
+  Future<Map<String, List<String>>> prepareControlHosts(
+    Iterable<String> hosts,
+  ) async => {
+    for (final h in hosts) h: ['192.0.2.1'],
+  };
+
+  @override
+  Future<void> enable({required Future<void> cancelled}) async {
+    active = true;
+  }
+
+  @override
+  Future<Map<String, List<String>>> reconfigure(
+    TunRoutingSpec spec, {
+    required Iterable<String> controlHosts,
+  }) async => {
+    for (final h in controlHosts) h: ['192.0.2.1'],
+  };
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> restore() async {
+    active = false;
+  }
+}
 
 class _FakeMcpHandle implements McpServerHandle {
   _FakeMcpHandle(this.port);
@@ -328,6 +462,14 @@ void main() {
       proxyMenu.children.first.label,
       '办公网关 (HTTP :18080 · SOCKS5 :1080 · 系统代理)',
     );
+    expect(
+      proxyMenu.children.any((c) => c.label == '系统代理：已启用' && !c.enabled),
+      isTrue,
+    );
+    expect(
+      proxyMenu.children.any((c) => c.label == '虚拟网卡模式：未启用' && !c.enabled),
+      isTrue,
+    );
 
     final mcpMenu = state.items.firstWhere(
       (i) => i.label == '本地 MCP 服务（运行中 :47321）',
@@ -420,5 +562,267 @@ void main() {
     );
     expect(settings.minimizeToTrayOnClose.value, isTrue);
     expect(settingsRepo.minimizeToTrayOnClose, isTrue);
+  });
+
+  test('动态代理子菜单展示系统代理与虚拟网卡模式启用状态，支持连接中与英文翻译', () {
+    sessions.sessions.add(
+      const Session(
+        id: 'proxy-tun',
+        host: Host(
+          id: 'gw-tun',
+          name: '华星开发机',
+          hostname: 'dev.example.test',
+          proxyConfig: ProxyConfig(
+            httpEnabled: true,
+            httpPort: 18080,
+            socks5Enabled: true,
+            socks5Port: 1080,
+            autoSystemProxy: false,
+            tunEnabled: true,
+          ),
+        ),
+        kind: SessionKind.dynamicProxy,
+        phase: SessionPhase.connecting,
+      ),
+    );
+
+    final connectingMenu = controller.buildTrayState().items.firstWhere(
+      (i) => i.label == '动态代理（1 运行中）',
+    );
+    expect(
+      connectingMenu.children.first.label,
+      '华星开发机 (HTTP :18080 · SOCKS5 :1080 · 虚拟网卡) · 连接中',
+    );
+    expect(
+      connectingMenu.children.any((c) => c.label == '系统代理：未启用' && !c.enabled),
+      isTrue,
+    );
+    expect(
+      connectingMenu.children.any((c) => c.label == '虚拟网卡模式：启用中' && !c.enabled),
+      isTrue,
+    );
+
+    sessions.sessions[0] = sessions.sessions[0].copyWith(
+      phase: SessionPhase.ready,
+    );
+    final readyMenu = controller.buildTrayState().items.firstWhere(
+      (i) => i.label == '动态代理（1 运行中）',
+    );
+    expect(
+      readyMenu.children.first.label,
+      '华星开发机 (HTTP :18080 · SOCKS5 :1080 · 虚拟网卡)',
+    );
+    expect(
+      readyMenu.children.any((c) => c.label == '系统代理：未启用' && !c.enabled),
+      isTrue,
+    );
+    expect(
+      readyMenu.children.any((c) => c.label == '虚拟网卡模式：已启用' && !c.enabled),
+      isTrue,
+    );
+
+    Get.locale = AppTranslations.englishLocale;
+    final enMenu = controller.buildTrayState().items.firstWhere(
+      (i) => i.label == 'Dynamic Proxy (1 active)',
+    );
+    expect(
+      enMenu.children.first.label,
+      '华星开发机 (HTTP :18080 · SOCKS5 :1080 · Virtual Adapter)',
+    );
+    expect(
+      enMenu.children.any((c) => c.label == 'System Proxy: Off' && !c.enabled),
+      isTrue,
+    );
+    expect(
+      enMenu.children.any(
+        (c) => c.label == 'Virtual Adapter Mode: Enabled' && !c.enabled,
+      ),
+      isTrue,
+    );
+  });
+
+  test('接入全局动态代理控制器后托盘支持交互式启停、实时开关系统代理/虚拟网卡与多网关切换', () async {
+    final secretStore = InMemorySecretStore();
+    final gatewayRepo = InMemoryHostRepository();
+    final hostRepo = InMemoryHostRepository();
+    final gwA = const Host(
+      id: 'gw-a',
+      name: '研发网关',
+      hostname: 'dev.example.test',
+      gatewayType: GatewayType.page,
+      pageClientId: 'dev',
+      proxyConfig: ProxyConfig(
+        rules: [
+          ProxyRule(type: ProxyRuleType.domainSuffix, value: 'dev.local'),
+        ],
+      ),
+    );
+    final gwB = const Host(
+      id: 'gw-b',
+      name: '生产网关',
+      hostname: 'prod.example.test',
+      gatewayType: GatewayType.page,
+      pageClientId: 'prod',
+      proxyConfig: ProxyConfig(
+        rules: [
+          ProxyRule(type: ProxyRuleType.domainSuffix, value: 'prod.local'),
+        ],
+      ),
+    );
+    await gatewayRepo.upsert(gwA);
+    await gatewayRepo.upsert(gwB);
+    final gateways = GatewayController(
+      repository: gatewayRepo,
+      secretStore: secretStore,
+      treeRepository: InMemoryHostTreeRepository(
+        folders: InMemoryFolderRepository(),
+        hosts: gatewayRepo,
+      ),
+      services: hostRepo,
+      sessions: sessions,
+    );
+    gateways.onInit();
+    await Future<void>.delayed(Duration.zero);
+
+    final fakeSystemProxy = _FakeTraySystemProxy();
+    final fakeTun = _FakeTrayTun();
+    final globalProxy = GlobalDynamicProxyController(
+      engine: _FakeTrayGlobalProxyEngine(),
+      settingsRepository: settingsRepo,
+      gateways: gateways,
+      systemProxy: fakeSystemProxy,
+      proxyTun: fakeTun,
+    );
+    globalProxy.onResolveGatewayCredentials = (host) async =>
+        SshGateway.page(host: host, token: 'tok');
+    var openedCenter = 0;
+    globalProxy.onOpenProxyCenter = ({gatewayId}) async {
+      openedCenter++;
+    };
+    globalProxy.onInit();
+    await globalProxy.ready;
+
+    final globalTray = FakeSystemTray();
+    final globalController = SystemTrayController(
+      tray: globalTray,
+      settings: settings,
+      sessions: sessions,
+      mcp: mcp,
+      globalProxy: globalProxy,
+    );
+    var shown = 0;
+    globalController.onShowWindow = () async => shown++;
+    globalController.onInit();
+    await Future<void>.delayed(Duration.zero);
+
+    try {
+      final idleMenu = globalController.buildTrayState().items.firstWhere(
+        (i) => i.label == '动态代理（未运行）',
+      );
+      expect(
+        idleMenu.children.any(
+          (c) =>
+              c.id == SystemTrayController.actionGlobalProxyToggle &&
+              c.label == '启动动态代理',
+        ),
+        isTrue,
+      );
+
+      // 首次迁移会自动勾选带规则的 gw-a 与 gw-b；先通过托盘取消勾选 gw-b，再启动全局代理。
+      await globalController.handleMenuAction(
+        '${SystemTrayController.globalProxyGatewayPrefix}gw-b',
+      );
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalProxyToggle,
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(globalProxy.isRunning, isTrue);
+      final runningState = globalController.buildTrayState();
+      expect(runningState.hasActiveServices, isTrue);
+      expect(runningState.tooltip, contains('动态代理 · 1 网关'));
+      final runningMenu = runningState.items.firstWhere(
+        (i) => i.label == '动态代理（运行中 · 1 网关）',
+      );
+      expect(
+        runningMenu.children.any(
+          (c) =>
+              c.id == SystemTrayController.actionGlobalProxyToggleSystemProxy &&
+              c.label == '系统代理：未启用' &&
+              c.checked == false &&
+              c.enabled,
+        ),
+        isTrue,
+      );
+
+      // 运行中通过托盘勾选系统代理、虚拟网卡与第二个网关。
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalProxyToggleSystemProxy,
+      );
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalProxyToggleTun,
+      );
+      await globalController.handleMenuAction(
+        '${SystemTrayController.globalProxyGatewayPrefix}gw-b',
+      );
+      expect(fakeSystemProxy.active, isTrue);
+      expect(fakeTun.active, isTrue);
+      expect(globalProxy.connectedGatewayCount, 2);
+
+      final activeMenu = globalController.buildTrayState().items.firstWhere(
+        (i) => i.label == '动态代理（运行中 · 2 网关）',
+      );
+      expect(
+        activeMenu.children.any(
+          (c) =>
+              c.id == SystemTrayController.actionGlobalProxyToggleSystemProxy &&
+              c.label == '系统代理：已启用' &&
+              c.checked == true,
+        ),
+        isTrue,
+      );
+      expect(
+        activeMenu.children.any(
+          (c) =>
+              c.id == SystemTrayController.actionGlobalProxyToggleTun &&
+              c.label == '虚拟网卡模式：已启用' &&
+              c.checked == true,
+        ),
+        isTrue,
+      );
+
+      // 验证英文翻译。
+      Get.locale = AppTranslations.englishLocale;
+      final enMenu = globalController.buildTrayState().items.firstWhere(
+        (i) => i.label == 'Dynamic Proxy (Running · 2 gateways)',
+      );
+      expect(
+        enMenu.children.any((c) => c.label == 'System Proxy: Enabled'),
+        isTrue,
+      );
+      expect(
+        enMenu.children.any((c) => c.label == 'Virtual Adapter Mode: Enabled'),
+        isTrue,
+      );
+      Get.locale = AppTranslations.defaultLocale;
+
+      // 打开动态代理中心与停止动态代理。
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalProxyOpenCenter,
+      );
+      expect(shown, 1);
+      expect(openedCenter, 1);
+
+      await globalController.handleMenuAction(
+        SystemTrayController.actionGlobalProxyToggle,
+      );
+      expect(globalProxy.isRunning, isFalse);
+      expect(fakeSystemProxy.active, isFalse);
+      expect(fakeTun.active, isFalse);
+      expect(globalController.buildTrayState().hasActiveServices, isFalse);
+    } finally {
+      await globalController.disposeTray();
+      globalProxy.onClose();
+    }
   });
 }

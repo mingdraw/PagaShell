@@ -10,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/ai/ai_settings_controller.dart';
+import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
 import '../../../application/session/session_layout.dart';
@@ -22,6 +23,7 @@ import '../../components/app_icon_button.dart';
 import '../../components/app_menu.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../navigation/app_notice.dart';
+import '../../proxy/dynamic_proxy_header_button.dart';
 import '../../rdp/rdp_network_indicator.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
@@ -261,14 +263,17 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                       for (final tab in tabs)
                         (
                           tab.id,
-                          '${sessionsById[tab.id]!.title} · ${switch (sessionsById[tab.id]!.kind) {
-                            SessionKind.terminal => '终端'.tr,
-                            SessionKind.containerTerminal => '容器终端'.tr,
-                            SessionKind.fileTransfer => '文件传输'.tr,
-                            SessionKind.portForward => '端口转发'.tr,
-                            SessionKind.dynamicProxy => '动态代理'.tr,
-                            SessionKind.remoteDesktop => '远程桌面'.tr,
-                          }}',
+                          sessionsById[tab.id]!.id ==
+                                  SessionController.globalDynamicProxySessionId
+                              ? '动态代理中心'.tr
+                              : '${sessionsById[tab.id]!.title} · ${switch (sessionsById[tab.id]!.kind) {
+                                  SessionKind.terminal => '终端'.tr,
+                                  SessionKind.containerTerminal => '容器终端'.tr,
+                                  SessionKind.fileTransfer => '文件传输'.tr,
+                                  SessionKind.portForward => '端口转发'.tr,
+                                  SessionKind.dynamicProxy => '动态代理'.tr,
+                                  SessionKind.remoteDesktop => '远程桌面'.tr,
+                                }}',
                         ),
                     ],
                     onSelected: (value) {
@@ -292,6 +297,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                 ),
               ),
               if (headerInsets == null) ...[
+                if (Get.isRegistered<GlobalDynamicProxyController>())
+                  const WindowHeaderButton(child: DynamicProxyHeaderButton()),
                 if (Get.isRegistered<AiSettingsController>())
                   const WindowHeaderButton(child: AgentToggleButton()),
                 const WindowHeaderButton(child: SettingsMenuButton()),
@@ -311,11 +318,14 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               final canReconnect = controller.canReconnect(session.id);
               final hosts = savedHostControllerForSession(session);
               final hasRightTabs = index < tabs.length - 1;
+              final isGlobalProxyTab =
+                  session.id == SessionController.globalDynamicProxySessionId;
               final sessionActions = <(String, String)>[
                 if (canDuplicate) ('new-session', '新建会话'.tr),
                 if (canTransfer) ('open-transfer', '文件传输'.tr),
                 if (canReconnect) ('reconnect', '重新连接'.tr),
-                if (session.address.isNotEmpty) ('copy-address', '复制地址'.tr),
+                if (!isGlobalProxyTab && session.address.isNotEmpty)
+                  ('copy-address', '复制地址'.tr),
               ];
               final closeActions = <(String, String)>[
                 ('close-current', '关闭当前标签'.tr),
@@ -501,7 +511,27 @@ class _SessionTabState extends State<_SessionTab> {
     super.dispose();
   }
 
+  bool get _isGlobalProxyTab =>
+      widget.session.id == SessionController.globalDynamicProxySessionId;
+
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
+    if (_isGlobalProxyTab && Get.isRegistered<GlobalDynamicProxyController>()) {
+      final global = Get.find<GlobalDynamicProxyController>();
+      if (global.needsRestoreCleanup) return '动态代理：待恢复'.tr;
+      return switch (global.phase.value) {
+        GlobalProxyPhase.stopped => '动态代理：未运行'.tr,
+        GlobalProxyPhase.starting => '动态代理：正在启动'.tr,
+        GlobalProxyPhase.stopping => '动态代理：正在停止'.tr,
+        GlobalProxyPhase.running => () {
+          final tags = <String>[
+            '@count 网关'.trParams({'count': '${global.connectedGatewayCount}'}),
+            if (global.systemProxyActive) '系统代理'.tr,
+            if (global.tunActive) '虚拟网卡'.tr,
+          ];
+          return '动态代理：运行中 · @tags'.trParams({'tags': tags.join(' · ')});
+        }(),
+      };
+    }
     final session = widget.session;
     final desktopSession = session.desktopSession;
     final networkStats =
@@ -601,12 +631,28 @@ class _SessionTabState extends State<_SessionTab> {
         SessionPhase.closed;
   }
 
-  Color get _statusColor => switch (_groupPhase) {
-    SessionPhase.failed => StatusColors.failed,
-    SessionPhase.ready => StatusColors.ready,
-    SessionPhase.closed => StatusColors.closed,
-    _ => StatusColors.connecting,
-  };
+  Color get _statusColor {
+    if (widget.session.id == SessionController.globalDynamicProxySessionId &&
+        Get.isRegistered<GlobalDynamicProxyController>()) {
+      final global = Get.find<GlobalDynamicProxyController>();
+      if (global.needsRestoreCleanup) return StatusColors.failed;
+      return switch (global.phase.value) {
+        GlobalProxyPhase.running =>
+          global.failedGatewayCount > 0
+              ? StatusColors.connecting
+              : StatusColors.ready,
+        GlobalProxyPhase.starting ||
+        GlobalProxyPhase.stopping => StatusColors.connecting,
+        GlobalProxyPhase.stopped => StatusColors.closed,
+      };
+    }
+    return switch (_groupPhase) {
+      SessionPhase.failed => StatusColors.failed,
+      SessionPhase.ready => StatusColors.ready,
+      SessionPhase.closed => StatusColors.closed,
+      _ => StatusColors.connecting,
+    };
+  }
 
   String get _kindLabel => switch (widget.session.kind) {
     SessionKind.terminal => '终端'.tr,
@@ -701,20 +747,39 @@ class _SessionTabState extends State<_SessionTab> {
             minWidth: AppTheme.sessionTabMinWidth,
           ),
           child: shadcn.Label(
-            leading: AppIcon(
-              switch (session.kind) {
-                SessionKind.fileTransfer => AppIcons.folderOpen,
-                SessionKind.portForward => AppIcons.arrowLeftRight,
-                SessionKind.dynamicProxy => AppIcons.proxy,
-                SessionKind.terminal => AppIcons.terminal,
-                SessionKind.containerTerminal => AppIcons.container,
-                SessionKind.remoteDesktop => AppIcons.forServiceType(
-                  session.host.serviceType,
-                ),
-              },
-              size: 14,
-              color: _statusColor,
-            ),
+            leading:
+                _isGlobalProxyTab &&
+                    Get.isRegistered<GlobalDynamicProxyController>()
+                ? Obx(() {
+                    final global = Get.find<GlobalDynamicProxyController>();
+                    // 订阅各运行状态，确保标签图标颜色随全局代理状态实时更新。
+                    global.phase.value;
+                    global.systemProxyPhase.value;
+                    global.tunPhase.value;
+                    global.gatewayRuntimes.length;
+                    for (final runtime in global.gatewayRuntimes.values) {
+                      runtime.phase;
+                    }
+                    return AppIcon(
+                      AppIcons.proxy,
+                      size: 14,
+                      color: _statusColor,
+                    );
+                  })
+                : AppIcon(
+                    switch (session.kind) {
+                      SessionKind.fileTransfer => AppIcons.folderOpen,
+                      SessionKind.portForward => AppIcons.arrowLeftRight,
+                      SessionKind.dynamicProxy => AppIcons.proxy,
+                      SessionKind.terminal => AppIcons.terminal,
+                      SessionKind.containerTerminal => AppIcons.container,
+                      SessionKind.remoteDesktop => AppIcons.forServiceType(
+                        session.host.serviceType,
+                      ),
+                    },
+                    size: 14,
+                    color: _statusColor,
+                  ),
             trailing: Opacity(
               opacity: widget.active || _hovered ? 1.0 : 0.0,
               child: AppIconButton(
@@ -741,10 +806,13 @@ class _SessionTabState extends State<_SessionTab> {
                           desktopSession is RdpNetworkSession
                       ? desktopSession
                       : null;
+                  final displayTitle = _isGlobalProxyTab
+                      ? '动态代理中心'.tr
+                      : session.title;
                   final label = Text(
                     tab.sessionIds.length > 1
-                        ? '${session.title} · ${tab.sessionIds.length}'
-                        : session.title,
+                        ? '$displayTitle · ${tab.sessionIds.length}'
+                        : displayTitle,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: widget.active

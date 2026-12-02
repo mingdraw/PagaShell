@@ -1,5 +1,6 @@
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
+import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/terminal/quick_command.dart';
@@ -16,6 +17,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.rdpH264HardwareDecoding,
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
+    this.globalDynamicProxyConfig,
     SidebarState? sidebarState,
   }) : sidebarState = sidebarState ?? SidebarState();
 
@@ -29,6 +31,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool? rdpH264HardwareDecoding;
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
+  GlobalDynamicProxyConfig? globalDynamicProxyConfig;
 
   @override
   Future<bool> readAutomaticUpdates() async => automaticUpdates;
@@ -108,4 +111,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveCustomQuickCommandGroups(
     List<QuickCommandCategory> groups,
   ) async => customQuickCommandGroups = List.unmodifiable(groups);
+
+  @override
+  Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async =>
+      globalDynamicProxyConfig;
+
+  @override
+  Future<void> saveGlobalDynamicProxyConfig(
+    GlobalDynamicProxyConfig config,
+  ) async => globalDynamicProxyConfig = config;
 }

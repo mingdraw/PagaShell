@@ -18,6 +18,7 @@ import '../../components/app_list_row.dart';
 import '../../forward/forward_session_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../localization/app_translations.dart';
+import '../../proxy/dynamic_proxy_center_panel.dart';
 import '../../proxy/dynamic_proxy_panel.dart';
 import '../../rdp/rdp_certificate_prompt.dart';
 import '../../rdp/rdp_desktop_panel.dart';
@@ -524,6 +525,9 @@ class _SessionView extends StatelessWidget {
       return ForwardSessionPanel(session: session);
     }
     if (session.kind == SessionKind.dynamicProxy) {
+      if (session.id == SessionController.globalDynamicProxySessionId) {
+        return DynamicProxyCenterPanel(active: active);
+      }
       return DynamicProxyPanel(session: session, active: active);
     }
     if (session.kind == SessionKind.fileTransfer &&

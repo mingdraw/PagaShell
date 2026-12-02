@@ -849,9 +849,13 @@ class _CommandPaletteState extends State<_CommandPalette> {
             color: statusColor,
           ),
           title: Text(
-            entry.isSplit
-                ? '${session.title} · ${entry.paneLabel}'
-                : session.title,
+            () {
+              final title =
+                  session.id == SessionController.globalDynamicProxySessionId
+                  ? '动态代理中心'.tr
+                  : session.title;
+              return entry.isSplit ? '$title · ${entry.paneLabel}' : title;
+            }(),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),

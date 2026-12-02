@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_proxy_tun.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_tun_plan.dart';
@@ -103,6 +104,98 @@ void main() {
       Socket.connect(InternetAddress.loopbackIPv4, int.parse(args[0])),
       throwsA(isA<SocketException>()),
     );
+  });
+
+  test('运行中热更新通过现有鉴权通道下发 reconfigure，失败保留旧计划，成功同步最新计划', () async {
+    final workers = <_Worker>[];
+    final lease = _lease((args) async {
+      final worker = await _Worker.connect(args);
+      workers.add(worker);
+      worker.reply(workers.length == 1 ? 'ready' : 'stopped');
+      return _Bootstrap();
+    });
+    addTearDown(() async {
+      for (final worker in workers) {
+        await worker.disconnect();
+      }
+    });
+    await lease.prepareControlHosts(['192.0.2.21']);
+    await lease.enable(cancelled: Completer<void>().future);
+    final worker = workers.single;
+
+    // 1. Hot reconfigure succeeds with new gateway domains & control IPs.
+    final reconfigured = lease.reconfigure(
+      const TunRoutingSpec(
+        port: 18080,
+        global: false,
+        gateways: [
+          TunGatewayRules(
+            gatewayId: 'gw-a',
+            gatewayName: 'A',
+            rules: [
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'alpha.test'),
+            ],
+          ),
+          TunGatewayRules(
+            gatewayId: 'gw-b',
+            gatewayName: 'B',
+            rules: [
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'beta.test'),
+              ProxyRule(type: ProxyRuleType.ip, value: '10.88.0.0/16'),
+            ],
+          ),
+        ],
+      ),
+      controlHosts: const ['192.0.2.21', '198.51.100.22'],
+    );
+    final line = await worker.next();
+    expect(line, startsWith('reconfigure '));
+    final payload = jsonDecode(
+      line.substring('reconfigure '.length),
+    ) as Map<String, Object?>;
+    expect(payload['token'], worker.request['token']);
+    expect(payload['id'], worker.request['id']);
+    expect(payload['suffix'], ['alpha.test', 'beta.test']);
+    expect(payload['routes'], ['10.88.0.0/16']);
+    expect(payload['controlIps'], containsAll(['192.0.2.21', '198.51.100.22']));
+    worker.reply('reconfigured');
+    final pinned = await reconfigured;
+    expect(pinned.keys, containsAll(['192.0.2.21', '198.51.100.22']));
+    expect(lease.plan.suffix, ['alpha.test', 'beta.test']);
+
+    // 2. Failed reconfigure throws and leaves previous active plan intact.
+    final failing = lease.reconfigure(
+      const TunRoutingSpec(
+        port: 18080,
+        global: false,
+        gateways: [
+          TunGatewayRules(
+            gatewayId: 'gw-c',
+            gatewayName: 'C',
+            rules: [
+              ProxyRule(type: ProxyRuleType.domainSuffix, value: 'gamma.test'),
+            ],
+          ),
+        ],
+      ),
+      controlHosts: const ['192.0.2.21'],
+    );
+    final failCheck = expectLater(
+      failing,
+      throwsA(isA<SystemProxyException>()),
+    );
+    expect(await worker.next(), startsWith('reconfigure '));
+    worker.reply('reconfigure-failed:conflict');
+    await failCheck;
+    expect(lease.plan.suffix, ['alpha.test', 'beta.test']);
+
+    // 3. Recovery after unexpected disconnect uses the latest committed plan.
+    await worker.disconnect();
+    await lease.done;
+    await lease.restore();
+    expect(workers, hasLength(2));
+    expect(workers.last.request['restore'], true);
+    expect(workers.last.request['suffix'], ['alpha.test', 'beta.test']);
   });
 }
 

@@ -4,11 +4,16 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../../domain/entities/forward_port.dart';
+import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
+import '../../domain/proxy/proxy_tun.dart';
+import '../../domain/proxy/system_proxy.dart';
+import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/tray/system_tray.dart';
 import '../ai/ai_settings_controller.dart';
 import '../mcp/mcp_server_controller.dart';
+import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
@@ -23,6 +28,7 @@ class SystemTrayController extends GetxController {
     required this._settings,
     required this._sessions,
     this._mcp,
+    this._globalProxy,
     Future<bool> Function(String text)? copyText,
   }) : _copyText = copyText ?? _defaultCopyText;
 
@@ -30,6 +36,12 @@ class SystemTrayController extends GetxController {
   static const actionHideWindow = 'window.hide';
   static const actionStopAllForwards = 'forward.stopAll';
   static const actionStopAllProxies = 'proxy.stopAll';
+  static const actionGlobalProxyToggle = 'proxy.global.toggle';
+  static const actionGlobalProxyOpenCenter = 'proxy.global.openCenter';
+  static const actionGlobalProxyToggleSystemProxy =
+      'proxy.global.toggleSystemProxy';
+  static const actionGlobalProxyToggleTun = 'proxy.global.toggleTun';
+  static const globalProxyGatewayPrefix = 'proxy.global.gateway:';
   static const actionToggleMcp = 'mcp.toggle';
   static const actionCopyMcpEndpoint = 'mcp.copyEndpoint';
   static const actionOpenMcpSettings = 'mcp.settings';
@@ -46,6 +58,7 @@ class SystemTrayController extends GetxController {
   final SettingsController _settings;
   final SessionController _sessions;
   final McpServerController? _mcp;
+  final GlobalDynamicProxyController? _globalProxy;
   final Future<bool> Function(String text) _copyText;
 
   final windowHiddenInTray = false.obs;
@@ -85,6 +98,16 @@ class SystemTrayController extends GetxController {
         mcp.boundPort,
         mcp.activeClients,
         mcp.statusError,
+      ],
+      if (_globalProxy case final globalProxy?) ...[
+        globalProxy.phase,
+        globalProxy.config,
+        globalProxy.systemProxyPhase,
+        globalProxy.tunPhase,
+        globalProxy.tunInstallation,
+        globalProxy.tunInstallationAction,
+        globalProxy.gatewayRuntimes,
+        globalProxy.gatewaysVersion,
       ],
     ];
     _workers.add(everAll(observables, (_) => refreshMenu()));
@@ -174,10 +197,20 @@ class SystemTrayController extends GetxController {
     final mcpPort = mcp == null ? 0 : (mcp.boundPort.value ?? mcp.config.port);
     final mcpError = mcp?.statusError.value;
 
+    final globalProxy = _globalProxy;
+    final useGlobalProxy = globalProxy != null && activeProxies.isEmpty;
+    final globalProxyRunning = useGlobalProxy && globalProxy.isRunning;
+
     final tooltipParts = <String>[
       if (activeForwards.isNotEmpty)
         '端口转发 @count'.trParams({'count': '${activeForwards.length}'}),
-      if (activeProxies.isNotEmpty)
+      if (globalProxyRunning)
+        globalProxy.connectedGatewayCount > 0
+            ? '动态代理 · @count 网关'.trParams({
+                'count': '${globalProxy.connectedGatewayCount}',
+              })
+            : '动态代理'.tr
+      else if (activeProxies.isNotEmpty)
         '动态代理 @count'.trParams({'count': '${activeProxies.length}'}),
       if (mcpRunning) 'MCP :@port'.trParams({'port': '$mcpPort'}),
       if (interactiveSessions.isNotEmpty)
@@ -199,7 +232,10 @@ class SystemTrayController extends GetxController {
         SystemTrayMenuItem.action(id: actionHideWindow, label: '隐藏到托盘'.tr),
       const SystemTrayMenuItem.separator(),
       _buildForwardMenuItem(activeForwards),
-      _buildProxyMenuItem(activeProxies),
+      if (useGlobalProxy)
+        _buildGlobalProxyMenuItem(globalProxy)
+      else
+        _buildProxyMenuItem(activeProxies),
       if (mcp != null)
         _buildMcpMenuItem(
           running: mcpRunning,
@@ -228,6 +264,7 @@ class SystemTrayController extends GetxController {
       items: List.unmodifiable(items),
       hasActiveServices:
           mcpRunning ||
+          globalProxyRunning ||
           activeForwards.any((s) => s.phase == SessionPhase.ready) ||
           activeProxies.any((s) => s.phase == SessionPhase.ready),
     );
@@ -262,6 +299,160 @@ class SystemTrayController extends GetxController {
     );
   }
 
+  SystemTrayMenuItem _buildGlobalProxyMenuItem(
+    GlobalDynamicProxyController global,
+  ) {
+    final cfg = global.config.value;
+    final phase = global.phase.value;
+    final needsRestore = global.needsRestoreCleanup;
+    final installed =
+        global.tunInstallation.value == ProxyTunInstallation.installed;
+    final gateways = global.orderedGateways;
+    final listed = gateways.take(_maxListedServiceSessions);
+    final overflow = gateways.length - _maxListedServiceSessions;
+
+    final header = needsRestore
+        ? '动态代理（待恢复）'.tr
+        : switch (phase) {
+            GlobalProxyPhase.starting => '动态代理（启动中）'.tr,
+            GlobalProxyPhase.stopping => '动态代理（停止中）'.tr,
+            GlobalProxyPhase.stopped => '动态代理（未运行）'.tr,
+            GlobalProxyPhase.running =>
+              global.failedGatewayCount > 0
+                  ? '动态代理（运行中 · @count 异常）'.trParams({
+                      'count': '${global.failedGatewayCount}',
+                    })
+                  : global.connectedGatewayCount > 0
+                  ? '动态代理（运行中 · @count 网关）'.trParams({
+                      'count': '${global.connectedGatewayCount}',
+                    })
+                  : '动态代理（运行中）'.tr,
+          };
+
+    final portParts = <String>[
+      if (cfg.httpEnabled) 'HTTP :${cfg.httpPort}',
+      if (cfg.socks5Enabled) 'SOCKS5 :${cfg.socks5Port}',
+    ];
+    final statusLine = needsRestore
+        ? '状态：系统代理或虚拟网卡待恢复'.tr
+        : switch (phase) {
+            GlobalProxyPhase.starting => '状态：正在启动…'.tr,
+            GlobalProxyPhase.stopping => '状态：正在停止…'.tr,
+            GlobalProxyPhase.stopped => '状态：未运行'.tr,
+            GlobalProxyPhase.running =>
+              portParts.isEmpty
+                  ? '状态：运行中'.tr
+                  : '${'状态：运行中'.tr}（${portParts.join(' · ')}）',
+          };
+
+    final toggleLabel = needsRestore
+        ? '重试停止动态代理'.tr
+        : switch (phase) {
+            GlobalProxyPhase.running => '停止动态代理'.tr,
+            GlobalProxyPhase.starting => '取消启动'.tr,
+            GlobalProxyPhase.stopping => '正在停止…'.tr,
+            GlobalProxyPhase.stopped => '启动动态代理'.tr,
+          };
+
+    return SystemTrayMenuItem.submenu(
+      label: header,
+      children: [
+        SystemTrayMenuItem.info(statusLine),
+        const SystemTrayMenuItem.separator(),
+        SystemTrayMenuItem.checkbox(
+          id: actionGlobalProxyToggleSystemProxy,
+          label: _globalSystemProxyTrayLabel(global),
+          checked: cfg.autoSystemProxy,
+          enabled:
+              global.hasSystemProxySupport &&
+              !global.systemProxyBusy &&
+              !global.isBusy,
+        ),
+        SystemTrayMenuItem.checkbox(
+          id: actionGlobalProxyToggleTun,
+          label: _globalTunTrayLabel(global, installed: installed),
+          checked: cfg.tunEnabled,
+          enabled:
+              global.hasTunSupport &&
+              !global.tunBusy &&
+              !global.isBusy &&
+              (cfg.tunEnabled || (installed && cfg.httpEnabled)),
+        ),
+        if (gateways.isNotEmpty) ...[
+          const SystemTrayMenuItem.separator(),
+          for (final host in listed)
+            SystemTrayMenuItem.checkbox(
+              id: '$globalProxyGatewayPrefix${host.id}',
+              label: _formatGlobalGatewayTrayLabel(global, host),
+              checked: cfg.mode == ProxyMode.global
+                  ? cfg.globalGatewayId == host.id
+                  : cfg.enabledGatewayIds.contains(host.id),
+              enabled: !global.isBusy && !global.runtimeOf(host.id).isBusy,
+            ),
+          if (overflow > 0)
+            SystemTrayMenuItem.info(
+              '还有 @count 项…'.trParams({'count': '$overflow'}),
+            ),
+        ],
+        const SystemTrayMenuItem.separator(),
+        SystemTrayMenuItem.action(
+          id: actionGlobalProxyOpenCenter,
+          label: '打开动态代理中心…'.tr,
+        ),
+        SystemTrayMenuItem.action(
+          id: actionGlobalProxyToggle,
+          label: toggleLabel,
+          enabled: phase != GlobalProxyPhase.stopping,
+        ),
+      ],
+    );
+  }
+
+  String _globalSystemProxyTrayLabel(GlobalDynamicProxyController global) =>
+      switch (global.systemProxyPhase.value) {
+        GlobalTakeoverPhase.active => '系统代理：已启用'.tr,
+        GlobalTakeoverPhase.enabling => '系统代理：启用中'.tr,
+        GlobalTakeoverPhase.disabling => '系统代理：关闭中'.tr,
+        GlobalTakeoverPhase.restoreFailed => '系统代理：恢复失败'.tr,
+        GlobalTakeoverPhase.off => global.isRunning ? '系统代理：未启用'.tr : '系统代理'.tr,
+      };
+
+  String _globalTunTrayLabel(
+    GlobalDynamicProxyController global, {
+    required bool installed,
+  }) => switch (global.tunPhase.value) {
+    GlobalTakeoverPhase.active => '虚拟网卡模式：已启用'.tr,
+    GlobalTakeoverPhase.enabling => '虚拟网卡模式：启用中'.tr,
+    GlobalTakeoverPhase.disabling => '虚拟网卡模式：关闭中'.tr,
+    GlobalTakeoverPhase.restoreFailed => '虚拟网卡模式：恢复失败'.tr,
+    GlobalTakeoverPhase.off =>
+      !installed
+          ? '虚拟网卡模式：未安装'.tr
+          : global.isRunning
+          ? '虚拟网卡模式：未启用'.tr
+          : '虚拟网卡模式'.tr,
+  };
+
+  String _formatGlobalGatewayTrayLabel(
+    GlobalDynamicProxyController global,
+    Host host,
+  ) {
+    final cfg = global.config.value;
+    final enabled = cfg.mode == ProxyMode.global
+        ? cfg.globalGatewayId == host.id
+        : cfg.enabledGatewayIds.contains(host.id);
+    if (!global.isRunning || !enabled) return host.name;
+    final status = switch (global.runtimeOf(host.id).phase) {
+      ProxyGatewayPhase.connected => '已连接'.tr,
+      ProxyGatewayPhase.failed => '已断开'.tr,
+      ProxyGatewayPhase.connecting ||
+      ProxyGatewayPhase.hostKeyPending ||
+      ProxyGatewayPhase.authenticating => '连接中'.tr,
+      ProxyGatewayPhase.idle => null,
+    };
+    return status == null ? host.name : '${host.name} · $status';
+  }
+
   SystemTrayMenuItem _buildProxyMenuItem(List<Session> activeProxies) {
     if (activeProxies.isEmpty) {
       return SystemTrayMenuItem.info('动态代理：未运行'.tr);
@@ -269,6 +460,20 @@ class SystemTrayController extends GetxController {
     final listed = activeProxies.take(_maxListedServiceSessions);
     final overflow = activeProxies.length - _maxListedServiceSessions;
     final canStop = activeProxies.any((s) => s.phase != SessionPhase.stopping);
+    final systemProxyStatus = _proxyFeatureStatus(
+      activeProxies,
+      (config) => config.autoSystemProxy,
+      enabledLabel: '系统代理：已启用',
+      enablingLabel: '系统代理：启用中',
+      disabledLabel: '系统代理：未启用',
+    );
+    final tunStatus = _proxyFeatureStatus(
+      activeProxies,
+      (config) => config.usesTun,
+      enabledLabel: '虚拟网卡模式：已启用',
+      enablingLabel: '虚拟网卡模式：启用中',
+      disabledLabel: '虚拟网卡模式：未启用',
+    );
     return SystemTrayMenuItem.submenu(
       label: '动态代理（@count 运行中）'.trParams({'count': '${activeProxies.length}'}),
       children: [
@@ -282,6 +487,9 @@ class SystemTrayController extends GetxController {
             '还有 @count 项…'.trParams({'count': '$overflow'}),
           ),
         const SystemTrayMenuItem.separator(),
+        SystemTrayMenuItem.info(systemProxyStatus),
+        SystemTrayMenuItem.info(tunStatus),
+        const SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.action(
           id: actionStopAllProxies,
           label: (activeProxies.length == 1 ? '停止此动态代理' : '停止全部动态代理').tr,
@@ -289,6 +497,27 @@ class SystemTrayController extends GetxController {
         ),
       ],
     );
+  }
+
+  String _proxyFeatureStatus(
+    List<Session> activeProxies,
+    bool Function(ProxyConfig config) enabledInConfig, {
+    required String enabledLabel,
+    required String enablingLabel,
+    required String disabledLabel,
+  }) {
+    final matching = [
+      for (final session in activeProxies)
+        if (enabledInConfig(session.host.proxyConfig)) session,
+    ];
+    if (matching.isEmpty) return disabledLabel.tr;
+    final active = matching.any(
+      (session) =>
+          session.phase == SessionPhase.ready ||
+          session.phase == SessionPhase.stopping ||
+          _sessions.proxyNeedsCleanup(session.id),
+    );
+    return (active ? enabledLabel : enablingLabel).tr;
   }
 
   SystemTrayMenuItem _buildMcpMenuItem({
@@ -417,6 +646,9 @@ class SystemTrayController extends GetxController {
     if (config.autoSystemProxy) {
       parts.add('系统代理'.tr);
     }
+    if (config.usesTun) {
+      parts.add('虚拟网卡'.tr);
+    }
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
@@ -440,6 +672,13 @@ class SystemTrayController extends GetxController {
       }
       return;
     }
+    if (itemId.startsWith(globalProxyGatewayPrefix)) {
+      final gatewayId = itemId.substring(globalProxyGatewayPrefix.length);
+      if (gatewayId.isNotEmpty) {
+        await _toggleGlobalProxyGateway(gatewayId);
+      }
+      return;
+    }
     switch (itemId) {
       case actionShowWindow:
         await _invokeAsync(() async => onShowWindow?.call());
@@ -449,6 +688,17 @@ class SystemTrayController extends GetxController {
         await _stopAllForwards();
       case actionStopAllProxies:
         await _stopAllProxies();
+      case actionGlobalProxyToggle:
+        await _toggleGlobalProxy();
+      case actionGlobalProxyOpenCenter:
+        await _invokeAsync(() async {
+          await onShowWindow?.call();
+          await _globalProxy?.openProxyCenter();
+        });
+      case actionGlobalProxyToggleSystemProxy:
+        await _toggleGlobalSystemProxy();
+      case actionGlobalProxyToggleTun:
+        await _toggleGlobalTun();
       case actionToggleMcp:
         await _toggleMcp();
       case actionCopyMcpEndpoint:
@@ -494,6 +744,65 @@ class SystemTrayController extends GetxController {
       onNoticeError?.call('恢复系统代理失败，请重试停止代理');
     }
   }
+
+  Future<void> _runGlobalProxyAction(
+    Future<void> Function(GlobalDynamicProxyController global) action,
+  ) async {
+    final global = _globalProxy;
+    if (global == null) return;
+    try {
+      await action(global);
+    } on SystemProxyException catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
+    } on SshEngineException catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
+    } on StateError catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
+    } on Object {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call('动态代理操作失败，请重试');
+    }
+  }
+
+  Future<void> _toggleGlobalProxy() => _runGlobalProxyAction((global) async {
+    if (global.phase.value == GlobalProxyPhase.starting) {
+      global.cancelStart();
+      return;
+    }
+    if (global.isRunning || global.needsRestoreCleanup) {
+      await global.stop();
+    } else {
+      await global.start();
+    }
+  });
+
+  Future<void> _toggleGlobalSystemProxy() => _runGlobalProxyAction(
+    (global) =>
+        global.setSystemProxyEnabled(!global.config.value.autoSystemProxy),
+  );
+
+  Future<void> _toggleGlobalTun() => _runGlobalProxyAction(
+    (global) => global.setTunEnabled(!global.config.value.tunEnabled),
+  );
+
+  Future<void> _toggleGlobalProxyGateway(String gatewayId) =>
+      _runGlobalProxyAction((global) async {
+        final cfg = global.config.value;
+        if (cfg.mode == ProxyMode.global) {
+          await global.setRoutingMode(
+            ProxyMode.global,
+            globalGatewayId: gatewayId,
+          );
+        } else {
+          await global.setGatewayEnabled(
+            gatewayId,
+            !cfg.enabledGatewayIds.contains(gatewayId),
+          );
+        }
+      });
 
   Future<void> _toggleMcp() async {
     final mcp = _mcp;

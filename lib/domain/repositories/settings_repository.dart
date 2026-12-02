@@ -1,5 +1,6 @@
 import '../entities/app_proxy_settings.dart';
 import '../entities/app_theme_mode.dart';
+import '../entities/global_dynamic_proxy_config.dart';
 import '../entities/sidebar_state.dart';
 import '../terminal/quick_command.dart';
 
@@ -47,4 +48,8 @@ abstract interface class SettingsRepository {
   Future<List<QuickCommandCategory>> readCustomQuickCommandGroups();
 
   Future<void> saveCustomQuickCommandGroups(List<QuickCommandCategory> groups);
+
+  Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig();
+
+  Future<void> saveGlobalDynamicProxyConfig(GlobalDynamicProxyConfig config);
 }

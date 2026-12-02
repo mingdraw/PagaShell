@@ -9,6 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'page.dart';
 
+// These functions are ignored because they are not marked as `pub`: `insert_proxy`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
+
 /// All enabled ports are bound before returning. Settings contain no credentials.
 Future<int> proxyStart({
   required String configJson,
@@ -20,6 +23,15 @@ Future<int> proxyStart({
   pageGateway: pageGateway,
 );
 
+/// Starts a global proxy listener routing across zero or more ordered gateways.
+Future<int> proxyStartMulti({
+  required String configJson,
+  required List<ProxyGatewayBinding> gateways,
+}) => RustLib.instance.api.crateApiProxyProxyStartMulti(
+  configJson: configJson,
+  gateways: gateways,
+);
+
 /// None means an explicit stop; a message means the listener unexpectedly ended.
 Future<String?> proxyWait({required int proxyId}) =>
     RustLib.instance.api.crateApiProxyProxyWait(proxyId: proxyId);
@@ -28,7 +40,7 @@ Future<String?> proxyWait({required int proxyId}) =>
 Future<ProxyTraffic?> proxyTraffic({required int proxyId}) =>
     RustLib.instance.api.crateApiProxyProxyTraffic(proxyId: proxyId);
 
-/// Hot-reloads routing mode and rules for a running proxy without touching listeners.
+/// Hot-reloads routing mode and rules for a running single-gateway proxy without touching listeners.
 Future<void> proxyUpdateRules({
   required int proxyId,
   required String configJson,
@@ -37,18 +49,93 @@ Future<void> proxyUpdateRules({
   configJson: configJson,
 );
 
+/// Hot-reloads multi-gateway routing, upstream chaining, TUN metadata and live gateway bindings.
+Future<void> proxyUpdateRoutes({
+  required int proxyId,
+  required String configJson,
+  required List<ProxyGatewayBinding> gateways,
+}) => RustLib.instance.api.crateApiProxyProxyUpdateRoutes(
+  proxyId: proxyId,
+  configJson: configJson,
+  gateways: gateways,
+);
+
 /// Cancels negotiations, tunnels and HTTP drivers, then releases every listener.
 Future<void> proxyStop({required int proxyId}) =>
     RustLib.instance.api.crateApiProxyProxyStop(proxyId: proxyId);
 
-class ProxyTraffic {
+/// Resolves once the given SSH gateway session closes (remotely or locally).
+Future<void> proxyWaitSshGateway({required int sshGatewayId}) => RustLib
+    .instance
+    .api
+    .crateApiProxyProxyWaitSshGateway(sshGatewayId: sshGatewayId);
+
+/// Connects a logical gateway ID in multi-gateway routing config to its live tunnel handle.
+/// Kept as a typed FFI struct so Page tokens never cross JSON config or logs.
+class ProxyGatewayBinding {
+  final String gatewayId;
+  final int? sshGatewayId;
+  final PageGateway? pageGateway;
+
+  const ProxyGatewayBinding({
+    required this.gatewayId,
+    this.sshGatewayId,
+    this.pageGateway,
+  });
+
+  @override
+  int get hashCode =>
+      gatewayId.hashCode ^ sshGatewayId.hashCode ^ pageGateway.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProxyGatewayBinding &&
+          runtimeType == other.runtimeType &&
+          gatewayId == other.gatewayId &&
+          sshGatewayId == other.sshGatewayId &&
+          pageGateway == other.pageGateway;
+}
+
+/// Cumulative bytes carried through a single logical gateway.
+class ProxyGatewayTraffic {
+  final String gatewayId;
   final BigInt sent;
   final BigInt received;
 
-  const ProxyTraffic({required this.sent, required this.received});
+  const ProxyGatewayTraffic({
+    required this.gatewayId,
+    required this.sent,
+    required this.received,
+  });
 
   @override
-  int get hashCode => sent.hashCode ^ received.hashCode;
+  int get hashCode => gatewayId.hashCode ^ sent.hashCode ^ received.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProxyGatewayTraffic &&
+          runtimeType == other.runtimeType &&
+          gatewayId == other.gatewayId &&
+          sent == other.sent &&
+          received == other.received;
+}
+
+/// Cumulative bytes carried by this listener instance, plus per-gateway breakdown.
+class ProxyTraffic {
+  final BigInt sent;
+  final BigInt received;
+  final List<ProxyGatewayTraffic> gateways;
+
+  const ProxyTraffic({
+    required this.sent,
+    required this.received,
+    required this.gateways,
+  });
+
+  @override
+  int get hashCode => sent.hashCode ^ received.hashCode ^ gateways.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -56,5 +143,6 @@ class ProxyTraffic {
       other is ProxyTraffic &&
           runtimeType == other.runtimeType &&
           sent == other.sent &&
-          received == other.received;
+          received == other.received &&
+          gateways == other.gateways;
 }

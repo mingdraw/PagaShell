@@ -11,6 +11,12 @@ class ServiceTerminalDrag extends HostTreeItem {
   const ServiceTerminalDrag(super.id) : super.host();
 }
 
+/// Still usable for sorting the gateway tree, while distinguishing a dragged
+/// gateway from a service or folder in the Dynamic Proxy Center.
+class GatewayProxyDrag extends HostTreeItem {
+  const GatewayProxyDrag(super.id) : super.host();
+}
+
 class HostTreeDraggable extends StatelessWidget {
   const HostTreeDraggable({
     required this.item,

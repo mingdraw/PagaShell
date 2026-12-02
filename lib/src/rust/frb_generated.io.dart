@@ -196,6 +196,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<ProxyGatewayBinding> dco_decode_list_proxy_gateway_binding(dynamic raw);
+
+  @protected
+  List<ProxyGatewayTraffic> dco_decode_list_proxy_gateway_traffic(dynamic raw);
+
+  @protected
   List<SftpEntry> dco_decode_list_sftp_entry(dynamic raw);
 
   @protected
@@ -247,6 +253,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PortForwardEvent dco_decode_port_forward_event(dynamic raw);
+
+  @protected
+  ProxyGatewayBinding dco_decode_proxy_gateway_binding(dynamic raw);
+
+  @protected
+  ProxyGatewayTraffic dco_decode_proxy_gateway_traffic(dynamic raw);
 
   @protected
   ProxyTraffic dco_decode_proxy_traffic(dynamic raw);
@@ -508,6 +520,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<ProxyGatewayBinding> sse_decode_list_proxy_gateway_binding(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ProxyGatewayTraffic> sse_decode_list_proxy_gateway_traffic(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<SftpEntry> sse_decode_list_sftp_entry(SseDeserializer deserializer);
 
   @protected
@@ -573,6 +595,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PortForwardEvent sse_decode_port_forward_event(SseDeserializer deserializer);
+
+  @protected
+  ProxyGatewayBinding sse_decode_proxy_gateway_binding(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProxyGatewayTraffic sse_decode_proxy_gateway_traffic(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ProxyTraffic sse_decode_proxy_traffic(SseDeserializer deserializer);
@@ -891,6 +923,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_proxy_gateway_binding(
+    List<ProxyGatewayBinding> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_proxy_gateway_traffic(
+    List<ProxyGatewayTraffic> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_sftp_entry(
     List<SftpEntry> self,
     SseSerializer serializer,
@@ -971,6 +1015,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_port_forward_event(
     PortForwardEvent self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_proxy_gateway_binding(
+    ProxyGatewayBinding self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_proxy_gateway_traffic(
+    ProxyGatewayTraffic self,
     SseSerializer serializer,
   );
 

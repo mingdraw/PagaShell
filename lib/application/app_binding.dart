@@ -56,6 +56,7 @@ import 'identities/identity_tree_controller.dart';
 import 'mcp/mcp_server_controller.dart';
 import 'network/app_connect.dart';
 import 'network/app_proxy_resolver.dart';
+import 'proxy/global_dynamic_proxy_controller.dart';
 import 'session/session_controller.dart';
 import 'settings/settings_controller.dart';
 import 'transfer/transfer_controller.dart';
@@ -112,6 +113,8 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    final systemProxy = DesktopSystemProxy();
+    final proxyTun = DesktopProxyTun.forCurrentPlatform();
     final sessions = Get.put<SessionController>(
       SessionController(
         engine: sshEngine,
@@ -119,8 +122,8 @@ class AppBinding extends Bindings {
         vncEngine: const RustVncEngine(),
         knownHosts: knownHosts,
         transfers: transfers,
-        systemProxy: DesktopSystemProxy(),
-        proxyTun: DesktopProxyTun.forCurrentPlatform(),
+        systemProxy: systemProxy,
+        proxyTun: proxyTun,
         shouldCloseTerminalOnDisconnect: () =>
             settings.closeTerminalOnDisconnect.value,
       ),
@@ -146,6 +149,18 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    final globalProxy = Get.put<GlobalDynamicProxyController>(
+      GlobalDynamicProxyController(
+        engine: sshEngine,
+        settingsRepository: settingsRepository,
+        gateways: gateways,
+        knownHosts: knownHosts,
+        systemProxy: systemProxy,
+        proxyTun: proxyTun,
+      ),
+      permanent: true,
+    );
+    gateways.onGatewayRemoving = globalProxy.handleGatewayRemoving;
     final gatewayFolderController = Get.put<GatewayFolderController>(
       GatewayFolderController(
         folderRepository: gatewayFolders,
@@ -305,6 +320,7 @@ class AppBinding extends Bindings {
         settings: settings,
         sessions: sessions,
         mcp: mcpServer,
+        globalProxy: globalProxy,
       ),
       permanent: true,
     );

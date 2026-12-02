@@ -7,6 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `network_ports_frame`
+
 /// 固定只读命令，独立 exec 通道，无 PTY，不读取进程命令行参数。
 Future<String> sshReadNetworkPorts({required int sessionId}) => RustLib
     .instance

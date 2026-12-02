@@ -1,0 +1,462 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:pagashell/app.dart';
+import 'package:pagashell/application/gateways/gateway_controller.dart';
+import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
+import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
+import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
+import 'package:pagashell/domain/proxy/proxy_tun.dart';
+import 'package:pagashell/domain/proxy/system_proxy.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
+import 'package:pagashell/presentation/components/app_icon.dart';
+import 'package:pagashell/presentation/proxy/dynamic_proxy_center_panel.dart';
+import 'package:pagashell/presentation/theme/app_theme.dart';
+
+import '../support/fake_app_window.dart';
+import '../support/in_memory_binding.dart';
+
+class _FakeWidgetGatewaySession implements ProxyGatewaySession {
+  final _done = Completer<void>();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+class _FakeWidgetGlobalProxySession implements GlobalDynamicProxySession {
+  final _done = Completer<void>();
+  List<ProxyGatewayRoute> latestRoutes = const [];
+  bool latestTunActive = false;
+  bool closed = false;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<ProxyTrafficSnapshot?> readTraffic() async => null;
+
+  @override
+  Future<void> updateRoutes(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async {
+    latestRoutes = gateways;
+    latestTunActive = tunActive;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+class _FakeWidgetGlobalProxyEngine implements GlobalDynamicProxyEngine {
+  _FakeWidgetGlobalProxySession? activeSession;
+
+  @override
+  Future<ProxyGatewaySession> connectSshGateway(
+    SshGateway gateway, {
+    List<String> directAddresses = const [],
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+  }) async => _FakeWidgetGatewaySession();
+
+  @override
+  Future<GlobalDynamicProxySession> startGlobalProxy(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async {
+    final session = _FakeWidgetGlobalProxySession()
+      ..latestRoutes = gateways
+      ..latestTunActive = tunActive;
+    return activeSession = session;
+  }
+}
+
+class _FakeWidgetSystemProxy implements SystemProxy, SystemProxyLease {
+  bool active = false;
+  int enableCount = 0;
+  int restoreCount = 0;
+
+  @override
+  UpstreamProxyConfig? get chainedUpstream => null;
+
+  @override
+  Future<UpstreamProxyConfig?> inspectUpstream(ProxyConfig config) async =>
+      null;
+
+  @override
+  SystemProxyLease createLease(ProxyConfig config) => this;
+
+  @override
+  Future<void> enable() async {
+    enableCount++;
+    active = true;
+  }
+
+  @override
+  Future<void> restore() async {
+    restoreCount++;
+    active = false;
+  }
+}
+
+class _FakeWidgetTun implements ProxyTun, ProxyTunLease {
+  final _done = Completer<void>();
+  bool active = false;
+  int reconfigureCount = 0;
+  int restoreCount = 0;
+
+  @override
+  Future<ProxyTunInstallation> inspectInstallation() async =>
+      ProxyTunInstallation.installed;
+
+  @override
+  Future<void> install() async {}
+
+  @override
+  Future<void> uninstall() async {}
+
+  @override
+  Future<ProxyTunLease> prepare(ProxyConfig config) async => this;
+
+  @override
+  Future<ProxyTunLease> prepareGlobal(TunRoutingSpec spec) async => this;
+
+  @override
+  Future<Map<String, List<String>>> prepareControlHosts(
+    Iterable<String> hosts,
+  ) async => {
+    for (final host in hosts) host: ['192.0.2.10'],
+  };
+
+  @override
+  Future<void> enable({required Future<void> cancelled}) async {
+    active = true;
+  }
+
+  @override
+  Future<Map<String, List<String>>> reconfigure(
+    TunRoutingSpec spec, {
+    required Iterable<String> controlHosts,
+  }) async {
+    reconfigureCount++;
+    return {
+      for (final host in controlHosts) host: ['192.0.2.10'],
+    };
+  }
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> restore() async {
+    restoreCount++;
+    active = false;
+  }
+}
+
+void main() {
+  tearDown(Get.reset);
+
+  Future<
+    ({
+      _FakeWidgetGlobalProxyEngine engine,
+      _FakeWidgetSystemProxy systemProxy,
+      _FakeWidgetTun tun,
+      FakeAppWindow appWindow,
+      GlobalDynamicProxyController globalProxy,
+      SessionController sessions,
+    })
+  >
+  pumpApp(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final engine = _FakeWidgetGlobalProxyEngine();
+    final systemProxy = _FakeWidgetSystemProxy();
+    final tun = _FakeWidgetTun();
+    final appWindow = FakeAppWindow();
+    final secretStore = InMemorySecretStore();
+
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(
+          globalProxyEngine: engine,
+          systemProxy: systemProxy,
+          proxyTun: tun,
+          appWindow: appWindow,
+          secretStore: secretStore,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final gateways = Get.find<GatewayController>();
+    const gwA = Host(
+      id: 'gw-a',
+      name: '研发网关',
+      hostname: 'dev-gw.example.test',
+      gatewayType: GatewayType.page,
+      pageClientId: 'dev',
+    );
+    const gwB = Host(
+      id: 'gw-b',
+      name: '测试网关',
+      hostname: 'qa-gw.example.test',
+      gatewayType: GatewayType.page,
+      pageClientId: 'qa',
+    );
+    await gateways.save(gwA);
+    await gateways.savePassword(gwA.id, 'tok-a');
+    await gateways.save(gwB);
+    await gateways.savePassword(gwB.id, 'tok-b');
+    await tester.pumpAndSettle();
+
+    final globalProxy = Get.find<GlobalDynamicProxyController>();
+    await globalProxy.ready;
+    await tester.pumpAndSettle();
+
+    return (
+      engine: engine,
+      systemProxy: systemProxy,
+      tun: tun,
+      appWindow: appWindow,
+      globalProxy: globalProxy,
+      sessions: Get.find<SessionController>(),
+    );
+  }
+
+  testWidgets('顶栏打开动态代理中心默认为空，支持从侧栏拖入网关、独立保存规则、冲突提示、拖拽排序、移出与关标签保活', (
+    tester,
+  ) async {
+    final env = await pumpApp(tester);
+
+    // 顶栏动态代理图标应与按钮居中对齐，并与右侧设置图标垂直对齐。
+    final proxyButton = find.byKey(
+      const ValueKey('global-proxy-header-button'),
+    );
+    final proxyIcon = find.descendant(
+      of: proxyButton,
+      matching: find.byType(AppIcon),
+    );
+    final settingsButton = find.byKey(const ValueKey('app-settings-button'));
+    final settingsIcon = find.descendant(
+      of: settingsButton,
+      matching: find.byType(AppIcon),
+    );
+    final proxyButtonCenter = tester.getCenter(proxyButton);
+    final proxyIconCenter = tester.getCenter(proxyIcon);
+    final settingsIconCenter = tester.getCenter(settingsIcon);
+    expect((proxyIconCenter.dx - proxyButtonCenter.dx).abs(), lessThan(0.5));
+    expect((proxyIconCenter.dy - proxyButtonCenter.dy).abs(), lessThan(0.5));
+    expect((proxyIconCenter.dy - settingsIconCenter.dy).abs(), lessThan(0.5));
+
+    // 左侧网关不再展示动态代理入口。
+    expect(
+      find.byKey(const ValueKey('gateway-quick-proxy-gw-a')),
+      findsNothing,
+    );
+
+    // 点击顶栏动态代理按钮直接打开「动态代理中心」页签，不再弹出悬浮窗。
+    await tester.tap(proxyButton);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('global-proxy-quick-popover')),
+      findsNothing,
+    );
+    expect(find.byType(DynamicProxyCenterPanel), findsOneWidget);
+    expect(
+      env.sessions.activeSessionId.value,
+      SessionController.globalDynamicProxySessionId,
+    );
+    // 页签标题与面板标题均展示「动态代理中心」，不再显示旧标题「动态代理」。
+    expect(find.text('动态代理中心'), findsNWidgets(2));
+    expect(find.text('动态代理'), findsNothing);
+
+    // 默认没有已加入的网关，展示侧栏拖入空态提示。
+    expect(env.globalProxy.orderedGateways, isEmpty);
+    expect(find.text('从左侧「网关」栏拖拽网关到此处'), findsOneWidget);
+
+    // 点击「添加网关」打开的下拉弹层宽度应保持紧凑（不撑满整屏），关闭后再走拖拽验证。
+    final addButton = find.byKey(const ValueKey('global-proxy-add-gateway'));
+    await tester.tap(addButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final addPopover = find.byKey(
+      const ValueKey('global-proxy-add-gateway-popover'),
+    );
+    expect(addPopover, findsOneWidget);
+    final popoverRect = tester.getRect(addPopover);
+    expect(popoverRect.width, inInclusiveRange(200, 280));
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+
+    // 协议端口输入框采用紧凑高度（28px）。
+    final httpPortSize = tester.getSize(
+      find.byKey(const ValueKey('global-proxy-http-port')),
+    );
+    final socksPortSize = tester.getSize(
+      find.byKey(const ValueKey('global-proxy-socks-port')),
+    );
+    expect(httpPortSize.height, AppTheme.inputCompactMinHeight);
+    expect(socksPortSize.height, AppTheme.inputCompactMinHeight);
+
+    // 从左侧侧边栏拖拽 gw-a 到动态代理中心拖放区。
+    final sidebarGwA = find.byKey(const ValueKey('sidebar-host-row-gw-a'));
+    final dropZone = find.byKey(
+      const ValueKey('global-proxy-sidebar-drop-zone'),
+    );
+    final dragA = await tester.startGesture(tester.getCenter(sidebarGwA));
+    await tester.pump();
+    await dragA.moveTo(tester.getCenter(dropZone));
+    await tester.pump();
+    await dragA.up();
+    await tester.pumpAndSettle();
+    expect(env.globalProxy.orderedGateways.map((g) => g.id), ['gw-a']);
+
+    // 筛选规则输入框采用与小号操作按钮匹配的紧凑高度。
+    final filterSize = tester.getSize(
+      find.byKey(const ValueKey('global-proxy-filter-rule-gw-a')),
+    );
+    final addRuleSize = tester.getSize(
+      find.byKey(const ValueKey('global-proxy-add-rule-gw-a')),
+    );
+    expect(filterSize.height, AppTheme.inputCompactMinHeight);
+    expect(
+      (filterSize.height - addRuleSize.height).abs(),
+      lessThanOrEqualTo(4),
+    );
+
+    // 再从左侧拖拽 gw-b 到 gw-a 卡片下半区域，插位到 #2。
+    final sidebarGwB = find.byKey(const ValueKey('sidebar-host-row-gw-b'));
+    final cardA = find.byKey(const ValueKey('global-proxy-gw-gw-a'));
+    final rectA = tester.getRect(cardA);
+    final dragB = await tester.startGesture(tester.getCenter(sidebarGwB));
+    await tester.pump();
+    await dragB.moveTo(Offset(rectA.center.dx, rectA.bottom - 6));
+    await tester.pump();
+    await dragB.up();
+    await tester.pumpAndSettle();
+    expect(env.globalProxy.orderedGateways.map((g) => g.id), ['gw-a', 'gw-b']);
+
+    // 在动态代理中心独立配置规则（不回写网关实体），应检测到 gw-b 的 internal.test 规则冲突。
+    await env.globalProxy.updateGatewayRules('gw-a', const [
+      ProxyRule(type: ProxyRuleType.domainSuffix, value: 'internal.test'),
+    ]);
+    await env.globalProxy.updateGatewayRules('gw-b', const [
+      ProxyRule(type: ProxyRuleType.domainSuffix, value: 'internal.test'),
+      ProxyRule(type: ProxyRuleType.domainSuffix, value: 'qa.test'),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('1 冲突'), findsOneWidget);
+    expect(
+      Get.find<GatewayController>().hosts
+          .firstWhere((h) => h.id == 'gw-a')
+          .proxyConfig
+          .rules,
+      isEmpty,
+    );
+
+    // 启动全局动态代理。
+    await tester.tap(find.byKey(const ValueKey('global-proxy-start-button')));
+    await tester.pumpAndSettle();
+    expect(env.globalProxy.isRunning, isTrue);
+    expect(env.globalProxy.connectedGatewayCount, 2);
+    expect(find.text('↑ 0 B/s (0 B) · ↓ 0 B/s (0 B)'), findsOneWidget);
+    expect(find.textContaining('Total'), findsNothing);
+
+    // 运行中实时开启系统代理与虚拟网卡模式。
+    await tester.tap(find.byKey(const ValueKey('global-proxy-system-toggle')));
+    await tester.pumpAndSettle();
+    expect(env.systemProxy.active, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('global-proxy-tun-toggle')));
+    await tester.pumpAndSettle();
+    expect(env.tun.active, isTrue);
+
+    // 不应显示上移/下移按钮，改为左侧拖拽手柄调整网关优先级。
+    expect(find.byKey(const ValueKey('global-proxy-gw-up-gw-a')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('global-proxy-gw-down-gw-a')),
+      findsNothing,
+    );
+    final dragHandleA = find.byKey(const ValueKey('global-proxy-gw-drag-gw-a'));
+    final cardB = find.byKey(const ValueKey('global-proxy-gw-gw-b'));
+    expect(dragHandleA, findsOneWidget);
+
+    // 拖拽 gw-a 到 gw-b 下半区域，实时热更新路由顺序为 [gw-b, gw-a]。
+    final start = tester.getCenter(dragHandleA);
+    final rectB = tester.getRect(cardB);
+    final dropTarget = Offset(rectB.center.dx, rectB.bottom - 6);
+    final gesture = await tester.startGesture(start);
+    await tester.pump();
+    await gesture.moveTo(dropTarget);
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(
+      env.engine.activeSession!.latestRoutes.map((r) => r.gatewayId).toList(),
+      ['gw-b', 'gw-a'],
+    );
+
+    // 运行中点击移出按钮将 gw-b 移出动态代理中心，触发虚拟网卡 reconfigure，且侧栏网关保留。
+    await tester.tap(find.byKey(const ValueKey('global-proxy-gw-remove-gw-b')));
+    await tester.pumpAndSettle();
+    expect(env.tun.reconfigureCount, greaterThanOrEqualTo(1));
+    expect(
+      env.engine.activeSession!.latestRoutes.map((r) => r.gatewayId).toList(),
+      ['gw-a'],
+    );
+    expect(
+      Get.find<GatewayController>().hosts.any((h) => h.id == 'gw-b'),
+      isTrue,
+    );
+
+    // 关闭「动态代理中心」标签页：不弹确认框，全局动态代理保持后台运行。
+    await tester.tap(
+      find.byKey(
+        const ValueKey(
+          'session-tab-close-${SessionController.globalDynamicProxySessionId}',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(Get.isDialogOpen, isFalse);
+    expect(env.sessions.sessions, isEmpty);
+    expect(env.globalProxy.isRunning, isTrue);
+    expect(env.systemProxy.active, isTrue);
+    expect(env.tun.active, isTrue);
+
+    // 正常退出应用时自动恢复虚拟网卡与系统代理并停止全局动态代理。
+    env.appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(env.globalProxy.isRunning, isFalse);
+    expect(env.tun.active, isFalse);
+    expect(env.systemProxy.active, isFalse);
+    expect(env.tun.restoreCount, 1);
+    expect(env.systemProxy.restoreCount, 1);
+    expect(env.appWindow.calls, contains('destroy'));
+  });
+}

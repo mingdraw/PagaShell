@@ -56,6 +56,12 @@ class UpstreamProxyConfig {
 
   bool get hasEndpoint => http != null || https != null || socks5 != null;
 
+  List<String> get hostnames => <String>{
+    if (http case final ep?) ep.host,
+    if (https case final ep?) ep.host,
+    if (socks5 case final ep?) ep.host,
+  }.toList(growable: false);
+
   String get displaySummary {
     final labels = <String>{
       if (http case final ep?) ep.displayLabel,

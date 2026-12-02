@@ -1,0 +1,645 @@
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use anyhow::{bail, Result};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use serde::{Deserialize, Deserializer};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub token: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub restore: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub port: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub global: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exact: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub suffix: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub routes: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub control_ips: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub control_hosts: Vec<String>,
+}
+
+pub fn is_valid_token(s: &str) -> bool {
+    s.len() == 48 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_valid_domain(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    })
+}
+
+pub fn reserved_prefixes() -> Vec<IpNet> {
+    prefixes(&[
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/3",
+        "::/127",
+        "::ffff:0:0/96",
+        "fe80::/10",
+        "ff00::/8",
+    ])
+}
+
+impl Plan {
+    pub fn port_u16(&self) -> u16 {
+        self.port as u16
+    }
+
+    pub fn validate(&mut self, exact_dns: bool) -> Result<()> {
+        let count = self.exact.len() + self.suffix.len() + self.routes.len();
+        if !is_valid_token(&self.id)
+            || !(1..=65535).contains(&self.port)
+            || count > 256
+            || (!exact_dns && !self.exact.is_empty())
+            || self.control_ips.len() > 256
+            || self.control_hosts.len() > 256
+        {
+            bail!("invalid TUN options");
+        }
+        for value in &self.control_ips {
+            let Ok(ip) = IpAddr::from_str(value) else {
+                bail!("invalid control address");
+            };
+            if ip.is_unspecified() || ip.is_multicast() {
+                bail!("invalid control address");
+            }
+        }
+        for names in [&self.exact, &self.suffix] {
+            for name in names {
+                if name.len() > 253
+                    || !name.contains('.')
+                    || !is_valid_domain(name)
+                    || name.ends_with(".invalid")
+                    || dns_overlap(name, "localhost")
+                    || dns_overlap(name, "local")
+                    || dns_overlap(name, "in-addr.arpa")
+                    || dns_overlap(name, "ip6.arpa")
+                {
+                    bail!("invalid DNS namespace");
+                }
+                for label in name.split('.') {
+                    if label.len() > 63 {
+                        bail!("invalid DNS label");
+                    }
+                }
+            }
+        }
+        let reserved = reserved_prefixes();
+        for route in &mut self.routes {
+            let Ok(cidr) = IpNet::from_str(route) else {
+                bail!("invalid TUN route");
+            };
+            if cidr.prefix_len() == 0 {
+                bail!("invalid TUN route");
+            }
+            let masked = cidr.trunc();
+            if reserved
+                .iter()
+                .any(|block| prefixes_overlap(masked, *block))
+            {
+                bail!("reserved TUN route");
+            }
+            *route = masked.to_string();
+        }
+        Ok(())
+    }
+
+    pub fn has_dns(&self) -> bool {
+        !self.exact.is_empty() || !self.suffix.is_empty()
+    }
+
+    pub fn dns_signature(&self) -> (Vec<String>, Vec<String>) {
+        let mut exact = self.exact.clone();
+        exact.sort();
+        exact.dedup();
+        let mut suffix = self.suffix.clone();
+        suffix.sort();
+        suffix.dedup();
+        (exact, suffix)
+    }
+
+    pub fn matches_name(&self, name: &str) -> bool {
+        if self.global || self.exact.iter().any(|item| item == name) {
+            return true;
+        }
+        self.suffix.iter().any(|suffix| {
+            name == suffix
+                || name
+                    .strip_suffix(suffix.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    pub fn probe_domain(&self) -> String {
+        let label = format!("ps-{}", &self.id[..12]);
+        if let Some(first) = self.suffix.first() {
+            if first.len() + label.len() < 253 {
+                return format!("{label}.{first}");
+            }
+        }
+        format!("{label}.pagashell.example")
+    }
+
+    pub fn interface_id(&self) -> &str {
+        &self.id[..8]
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn darwin_owner_file(&self) -> String {
+        format!("/var/run/pagashell-tun-{}.owner", self.id)
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", windows)),
+        allow(dead_code)
+    )]
+    pub fn resolver_domains(&self, probe: &str) -> Vec<String> {
+        for domain in &self.suffix {
+            if probe == domain
+                || probe
+                    .strip_suffix(domain.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            {
+                return self.suffix.clone();
+            }
+        }
+        let mut out = Vec::with_capacity(self.suffix.len() + 1);
+        out.push(probe.to_string());
+        out.extend(self.suffix.iter().cloned());
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRoute {
+    pub block: IpNet,
+    pub iface: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressSet {
+    pub link4: &'static str,
+    pub link6: &'static str,
+    pub dns: &'static str,
+    pub fake4: &'static str,
+    pub fake6: &'static str,
+}
+
+pub const ADDRESS_SETS: [AddressSet; 2] = [
+    AddressSet {
+        link4: "198.19.252.1/30",
+        link6: "fdac:198:19:ffff::1/126",
+        dns: "198.19.252.2",
+        fake4: "198.19.0.0/17",
+        fake6: "fdac:198:19:e000::/64",
+    },
+    AddressSet {
+        link4: "198.18.252.1/30",
+        link6: "fdac:198:18:ffff::1/126",
+        dns: "198.18.252.2",
+        fake4: "198.18.0.0/17",
+        fake6: "fdac:198:18:e000::/64",
+    },
+];
+
+pub fn prefixes<S: AsRef<str>>(values: &[S]) -> Vec<IpNet> {
+    values
+        .iter()
+        .map(|s| IpNet::from_str(s.as_ref()).expect("valid prefix").trunc())
+        .collect()
+}
+
+pub fn prefixes_overlap(a: IpNet, b: IpNet) -> bool {
+    let a = a.trunc();
+    let b = b.trunc();
+    match (a, b) {
+        (IpNet::V4(a), IpNet::V4(b)) => a.contains(&b) || b.contains(&a),
+        (IpNet::V6(a), IpNet::V6(b)) => a.contains(&b) || b.contains(&a),
+        _ => false,
+    }
+}
+
+pub fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+pub fn plan_compatible_with_addresses(
+    plan: &Plan,
+    addresses: AddressSet,
+    current: &[HostRoute],
+) -> bool {
+    let wants = prefixes(&plan.routes);
+    for want in &wants {
+        for existing in current {
+            // A longer existing route would bypass the gateway for part of a
+            // rule. Never replace a route of identical specificity either.
+            if existing.block.prefix_len() >= want.prefix_len()
+                && prefixes_overlap(*want, existing.block)
+            {
+                return false;
+            }
+        }
+    }
+    let synthetic = prefixes(&[
+        addresses.link4,
+        addresses.link6,
+        addresses.fake4,
+        addresses.fake6,
+    ]);
+    for block in synthetic {
+        for existing in current {
+            if existing.block.prefix_len() != 0 && prefixes_overlap(block, existing.block) {
+                return false;
+            }
+        }
+        for want in &wants {
+            if prefixes_overlap(block, *want) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn choose_addresses(plan: &Plan, current: &[HostRoute]) -> Option<AddressSet> {
+    ADDRESS_SETS
+        .into_iter()
+        .find(|&candidate| plan_compatible_with_addresses(plan, candidate, current))
+}
+
+/// Install default coverage without replacing any existing on-link or VPN route.
+/// Control addresses are holes in the coverage, so their original route remains
+/// usable even after a forced stop; no persistent bypass route is necessary.
+pub fn capture_routes(
+    plan: &Plan,
+    addresses: AddressSet,
+    current: &[HostRoute],
+) -> Result<Vec<String>> {
+    let mut explicit_raw = plan.routes.clone();
+    explicit_raw.push(format!("{}/32", addresses.dns));
+    explicit_raw.push(addresses.fake4.to_string());
+    explicit_raw.push(addresses.fake6.to_string());
+    let explicit = prefixes(&explicit_raw);
+
+    let mut excluded = reserved_prefixes();
+    excluded.extend(prefixes(&[addresses.link4, addresses.link6]));
+
+    let mut protected = Vec::new();
+    for route in current {
+        if route.block.prefix_len() == 1 {
+            bail!("an existing tunnel owns a split default route");
+        }
+        if route.block.prefix_len() > 1 {
+            protected.push(route.block.trunc());
+        }
+    }
+
+    let mut controls = Vec::new();
+    for raw in &plan.control_ips {
+        let ip = unmap_ip(IpAddr::from_str(raw)?);
+        let block = IpNet::from(ip);
+        controls.push(block);
+        let covered = protected.iter().any(|original| original.contains(&ip));
+        if !covered {
+            excluded.push(block);
+        }
+    }
+
+    let mut result = BTreeSet::new();
+    fn visit(block: IpNet, protected: &[IpNet], excluded: &[IpNet], result: &mut BTreeSet<String>) {
+        for original in protected {
+            if original.prefix_len() <= block.prefix_len() && original.contains(&block.addr()) {
+                return;
+            }
+        }
+        for hole in excluded {
+            if !prefixes_overlap(block, *hole) {
+                continue;
+            }
+            if hole.prefix_len() <= block.prefix_len() {
+                return;
+            }
+            let (left, right) = split_prefix(block);
+            visit(left, protected, excluded, result);
+            visit(right, protected, excluded, result);
+            return;
+        }
+        result.insert(block.to_string());
+    }
+
+    for root in prefixes(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]) {
+        visit(root, &protected, &excluded, &mut result);
+    }
+
+    for block in explicit {
+        for control in &controls {
+            if prefixes_overlap(block, *control) {
+                bail!("rule captures a control address");
+            }
+        }
+        result.insert(block.to_string());
+    }
+
+    if result.len() > 512 {
+        bail!("too many route exceptions");
+    }
+
+    Ok(result.into_iter().collect())
+}
+
+pub fn split_prefix(block: IpNet) -> (IpNet, IpNet) {
+    let block = block.trunc();
+    match block {
+        IpNet::V4(v4) => {
+            let n = v4.prefix_len();
+            let mut raw = v4.network().octets();
+            raw[(n / 8) as usize] |= 1 << (7 - (n % 8));
+            let left = Ipv4Net::new(v4.network(), n + 1).expect("valid v4 split");
+            let right = Ipv4Net::new(Ipv4Addr::from(raw), n + 1).expect("valid v4 split");
+            (IpNet::V4(left), IpNet::V4(right))
+        }
+        IpNet::V6(v6) => {
+            let n = v6.prefix_len();
+            let mut raw = v6.network().octets();
+            raw[(n / 8) as usize] |= 1 << (7 - (n % 8));
+            let left = Ipv6Net::new(v6.network(), n + 1).expect("valid v6 split");
+            let right = Ipv6Net::new(Ipv6Addr::from(raw), n + 1).expect("valid v6 split");
+            (IpNet::V6(left), IpNet::V6(right))
+        }
+    }
+}
+
+pub fn dns_overlap(a: &str, b: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let a = a.trim_matches('.');
+    let b = b.to_ascii_lowercase();
+    let b = b.trim_matches('.');
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    a.strip_suffix(b).is_some_and(|p| p.ends_with('.'))
+        || b.strip_suffix(a).is_some_and(|p| p.ends_with('.'))
+}
+
+/// BSD netstat can abbreviate IPv4 routes (e.g. 10/8) and append an IPv6 zone.
+pub fn route_prefix(raw: &str) -> Option<IpNet> {
+    let (addr_part, bits_opt) = match raw.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    let addr_part = addr_part
+        .split_once('%')
+        .map_or(addr_part, |(before, _)| before);
+    if !addr_part.contains(':') && !addr_part.is_empty() {
+        let mut parts: Vec<&str> = addr_part.split('.').collect();
+        let bits = match bits_opt {
+            Some(b) => b.parse::<u8>().ok()?,
+            None => (parts.len() * 8) as u8,
+        };
+        while parts.len() < 4 {
+            parts.push("0");
+        }
+        let full = parts.join(".");
+        let ip = Ipv4Addr::from_str(&full).ok()?;
+        let net = Ipv4Net::new(ip, bits).ok()?;
+        return Some(IpNet::V4(net.trunc()));
+    }
+    if let Some(bits) = bits_opt {
+        let bits = bits.parse::<u8>().ok()?;
+        let ip = IpAddr::from_str(addr_part).ok()?;
+        let net = IpNet::new(ip, bits).ok()?;
+        return Some(net.trunc());
+    }
+    let ip = IpAddr::from_str(addr_part).ok()?;
+    Some(IpNet::from(ip))
+}
+
+pub fn route_samples(routes: &[String]) -> Vec<String> {
+    let mut samples = Vec::with_capacity(routes.len());
+    for route in prefixes(routes) {
+        let addr = match route {
+            IpNet::V4(v4) => {
+                let raw = u32::from(v4.network());
+                let next = if v4.prefix_len() < 32 {
+                    raw.saturating_add(1)
+                } else {
+                    raw
+                };
+                IpAddr::V4(Ipv4Addr::from(next))
+            }
+            IpNet::V6(v6) => {
+                let raw = u128::from(v6.network());
+                let next = if v6.prefix_len() < 128 {
+                    raw.saturating_add(1)
+                } else {
+                    raw
+                };
+                IpAddr::V6(Ipv6Addr::from(next))
+            }
+        };
+        samples.push(addr.to_string());
+    }
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::underlay::{default_route_probe, SAMPLE4, SAMPLE6};
+
+    const TEST_ID: &str = "1234567890abcdef1234567890abcdef1234567890abcdef";
+
+    #[test]
+    fn capture_routes_preserve_vpn_and_control() {
+        let plan = Plan {
+            id: TEST_ID.to_string(),
+            port: 18080,
+            routes: vec!["10.110.167.11/32".to_string()],
+            suffix: vec!["gateway.test".to_string()],
+            control_ips: vec!["192.0.2.102".to_string(), "2001:db8::102".to_string()],
+            ..Default::default()
+        };
+        let old = vec![
+            HostRoute {
+                block: IpNet::from_str("0.0.0.0/0").unwrap(),
+                iface: "primary".to_string(),
+            },
+            HostRoute {
+                block: IpNet::from_str("::/0").unwrap(),
+                iface: "primary".to_string(),
+            },
+            HostRoute {
+                block: IpNet::from_str("10.0.0.0/8").unwrap(),
+                iface: "vpn".to_string(),
+            },
+            HostRoute {
+                block: IpNet::from_str("198.19.0.0/16").unwrap(),
+                iface: "vpn".to_string(),
+            },
+        ];
+        let selected = choose_addresses(&plan, &old).expect("should pick fallback set");
+        assert_eq!(selected, ADDRESS_SETS[1]);
+        let routes = capture_routes(&plan, selected, &old).expect("capture routes");
+        let parsed_routes = prefixes(&routes);
+
+        let cases = [
+            ("192.0.2.103", true),
+            ("192.0.2.102", false),
+            ("2001:db8::103", true),
+            ("2001:db8::102", false),
+            ("10.110.167.11", true),
+            ("10.110.167.12", false),
+            ("127.0.0.1", false),
+            ("2001:db8:b::9", true),
+            ("8.9.10.11", true),
+            ("ff02::1", false),
+        ];
+        for (address, want) in cases {
+            let ip = IpAddr::from_str(address).unwrap();
+            let mut original: i32 = -1;
+            let mut new_bits: i32 = -1;
+            for route in &old {
+                if route.block.contains(&ip) {
+                    original = original.max(route.block.prefix_len() as i32);
+                }
+            }
+            for route in &parsed_routes {
+                if route.contains(&ip) {
+                    new_bits = new_bits.max(route.prefix_len() as i32);
+                }
+            }
+            assert_eq!(
+                new_bits > original,
+                want,
+                "{ip} has capture /{new_bits} and original /{original}, want captured: {want}"
+            );
+        }
+
+        let mut with_host = old.clone();
+        with_host.push(HostRoute {
+            block: IpNet::from_str("10.110.167.11/32").unwrap(),
+            iface: "vpn".to_string(),
+        });
+        assert!(choose_addresses(&plan, &with_host).is_none());
+
+        let mut with_split = old;
+        with_split.push(HostRoute {
+            block: IpNet::from_str("0.0.0.0/1").unwrap(),
+            iface: "vpn".to_string(),
+        });
+        assert!(capture_routes(&plan, selected, &with_split).is_err());
+    }
+
+    #[test]
+    fn plan_rejects_unsupported_dns_and_routes() {
+        type PlanMutator = Box<dyn FnOnce(&mut Plan)>;
+        let mut cases: Vec<(&str, PlanMutator)> = vec![
+            ("missing owner", Box::new(|p| p.id.clear())),
+            (
+                "exact DNS outside Windows",
+                Box::new(|p| p.exact = vec!["git.gateway.test".to_string()]),
+            ),
+            (
+                "mDNS",
+                Box::new(|p| p.suffix = vec!["company.local".to_string()]),
+            ),
+            (
+                "loopback",
+                Box::new(|p| p.routes = vec!["127.0.0.1/32".to_string()]),
+            ),
+            (
+                "default route rule",
+                Box::new(|p| p.routes = vec!["::/0".to_string()]),
+            ),
+            (
+                "unexpected control format",
+                Box::new(|p| p.control_ips = vec!["https://gateway.test".to_string()]),
+            ),
+        ];
+        for (name, change) in cases.drain(..) {
+            let mut plan = Plan {
+                id: TEST_ID.to_string(),
+                port: 18080,
+                suffix: vec!["gateway.test".to_string()],
+                ..Default::default()
+            };
+            change(&mut plan);
+            assert!(
+                plan.validate(false).is_err(),
+                "{name}: unsafe control request accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn default_route_probe_avoids_specific_vpn_route() {
+        for (sample, vpn, family) in [
+            (SAMPLE4, "192.0.2.0/24", "0.0.0.0/0"),
+            (SAMPLE6, "2001:db8::/32", "2000::/3"),
+        ] {
+            let sample = IpAddr::from_str(sample).unwrap();
+            let vpn = IpNet::from_str(vpn).unwrap();
+            let family = IpNet::from_str(family).unwrap();
+            let probe = default_route_probe(
+                sample,
+                family,
+                &[HostRoute {
+                    block: vpn,
+                    iface: "vpn".to_string(),
+                }],
+            )
+            .expect("probe address");
+            assert!(family.contains(&probe) && !vpn.contains(&probe));
+        }
+    }
+
+    #[test]
+    fn route_prefix_handles_bsd_abbreviations_and_zones() {
+        assert_eq!(
+            route_prefix("10/8"),
+            Some(IpNet::from_str("10.0.0.0/8").unwrap())
+        );
+        assert_eq!(
+            route_prefix("192.168.1"),
+            Some(IpNet::from_str("192.168.1.0/24").unwrap())
+        );
+        assert_eq!(
+            route_prefix("fe80::1%en0/64"),
+            Some(IpNet::from_str("fe80::/64").unwrap())
+        );
+    }
+}

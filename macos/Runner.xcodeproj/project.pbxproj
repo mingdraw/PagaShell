@@ -348,7 +348,7 @@
 			name = "Bundle Virtual Adapter";
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\noutput=\"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers\"\ncomponent=\"$output/pagashell-tun-helper\"\nif [ \"${PAGASHELL_BUNDLE_VIRTUAL_ADAPTER:-1}\" = 0 ]; then\n  rm -f \"$component\"\n  exit 0\nfi\nexport PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin\"\npython3 \"$SRCROOT/../scripts/build_tun_helper.py\" --platform darwin --macos-archs \"$ARCHS\" --output-dir \"$output\"\nif [ \"${CODE_SIGNING_ALLOWED:-YES}\" != NO ]; then\n  codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"$component\"\nfi\n";
+			shellScript = "set -eu\noutput=\"$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers\"\ncomponent=\"$output/pagashell-tun-helper\"\nif [ \"${PAGASHELL_BUNDLE_VIRTUAL_ADAPTER:-1}\" = 0 ]; then\n  rm -f \"$component\"\n  exit 0\nfi\nexport PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin\"\ndart_bin=\"${FLUTTER_ROOT:+$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart}\"\nif [ -z \"$dart_bin\" ] || [ ! -x \"$dart_bin\" ]; then\n  dart_bin=\"$(command -v dart)\"\nfi\n\"$dart_bin\" \"$SRCROOT/../scripts/build_tun_helper.dart\" --platform darwin --macos-archs \"$ARCHS\" --output-dir \"$output\"\nif [ \"${CODE_SIGNING_ALLOWED:-YES}\" != NO ]; then\n  codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"$component\"\nfi\n";
 		};
 		1E54326917D2F8678BE56E2C /* [CP] Check Pods Manifest.lock */ = {
 			isa = PBXShellScriptBuildPhase;

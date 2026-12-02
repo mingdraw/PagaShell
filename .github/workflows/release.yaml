@@ -84,11 +84,6 @@ jobs:
         with:
           workspaces: rust
           key: release-${{ matrix.platform }}-${{ matrix.arch }}
-      - uses: actions/setup-go@v6
-        if: env.PAGASHELL_BUNDLE_VIRTUAL_ADAPTER == '1'
-        with:
-          go-version-file: native/virtual_adapter/go.mod
-          cache-dependency-path: native/virtual_adapter/go.sum
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -122,9 +117,9 @@ jobs:
         run: |
           flutter analyze --no-pub
           flutter test --no-pub
-          cargo fmt --manifest-path rust/Cargo.toml --check
-          cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path rust/Cargo.toml --locked
+          cargo fmt --manifest-path rust/Cargo.toml -p rust_lib_pagashell -p pagashell-tun-helper --check
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --workspace --locked
       - name: Verify Windows terminal input and close lifecycle
         if: runner.os == 'Windows'
         run: flutter test --no-pub test/terminal_input_test.dart test/window_close_test.dart --reporter expanded

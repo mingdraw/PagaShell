@@ -21,6 +21,9 @@ class GatewayController extends HostController {
   final HostRepository _gateways;
   final HostRepository services;
 
+  /// 删除网关前由全局动态代理控制器注册的清理回调。
+  Future<void> Function(String gatewayId)? onGatewayRemoving;
+
   /// 先检查全部网关，避免因后面的网关被引用而提前删除前面的网关。
   @override
   Future<void> removeInFolders(Set<String> folderIds) async {
@@ -44,6 +47,7 @@ class GatewayController extends HostController {
     final password = await passwordOf(id);
     // Restore system settings before deleting credentials or metadata. A failed
     // restoration must leave the gateway available for retry.
+    await onGatewayRemoving?.call(id);
     await _sessions?.closeProxyForHost(id);
     // 钥匙串不可用时保留网关，允许用户重试删除。
     await clearPassword(id);

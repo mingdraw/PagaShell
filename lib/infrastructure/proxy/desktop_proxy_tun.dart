@@ -107,6 +107,16 @@ class DesktopProxyTun implements ProxyTun {
       config,
       exactDns: Platform.isWindows,
     );
+    return _prepareLease(plan);
+  }
+
+  @override
+  Future<ProxyTunLease> prepareGlobal(TunRoutingSpec spec) async {
+    final plan = DesktopTunPlan.fromSpec(spec, exactDns: Platform.isWindows);
+    return _prepareLease(plan);
+  }
+
+  Future<ProxyTunLease> _prepareLease(DesktopTunPlan plan) async {
     final installation = await _installation();
     final helper = installation.executable;
     if (installation.state != ProxyTunInstallation.installed ||
@@ -117,7 +127,11 @@ class DesktopProxyTun implements ProxyTun {
         _ => '请先安装虚拟网卡组件',
       });
     }
-    return DesktopTunLease(plan: plan, launch: (args) => _launch(helper, args));
+    return DesktopTunLease(
+      plan: plan,
+      launch: (args) => _launch(helper, args),
+      exactDns: Platform.isWindows,
+    );
   }
 
   static Future<Process> _launch(
@@ -204,21 +218,30 @@ end run
 
 /// One network lease, potentially served by more than one helper process.
 class DesktopTunLease implements ProxyTunLease {
-  DesktopTunLease({required this.plan, required this.launch});
+  DesktopTunLease({
+    required this._plan,
+    required this.launch,
+    this.exactDns = false,
+  });
 
-  final DesktopTunPlan plan;
+  DesktopTunPlan _plan;
+  final bool exactDns;
   Map<String, List<String>> _pinned = const {};
   final Future<Process> Function(List<String>) launch;
   final _id = _token();
   final _done = Completer<void>();
   _TunHelperAttempt? _attempt;
   Completer<bool>? _stopResult;
+  Completer<String>? _reconfigureResult;
   Future<void>? _restoring;
+  Future<void> _reconfigureQueue = Future<void>.value();
   bool _requested = false;
   bool _stopping = false;
   bool _activationSent = false;
   bool _ready = false;
   bool _cleaned = false;
+
+  DesktopTunPlan get plan => _plan;
 
   @override
   Future<void> get done => _done.future;
@@ -241,25 +264,117 @@ class DesktopTunLease implements ProxyTunLease {
   @override
   Future<Map<String, List<String>>> prepareControlHosts(
     Iterable<String> raw,
+  ) async => _pinned = await _resolveControlHosts(_plan, raw);
+
+  Future<Map<String, List<String>>> _resolveControlHosts(
+    DesktopTunPlan targetPlan,
+    Iterable<String> raw,
   ) async {
     final hosts = raw
         .map(normalizeTunControlHostname)
         .where((host) => host.isNotEmpty)
         .toSet();
-    if (hosts.any(plan.captures)) throw SystemProxyException(_message('loop'));
-    final ips = await Future.wait(hosts.map(_resolve));
-    if (ips.any((addresses) => addresses.isEmpty) ||
-        ips.expand((addresses) => addresses).toSet().length > 64) {
-      throw SystemProxyException(_message('control'));
-    }
-    if (ips.expand((addresses) => addresses).any(plan.captures)) {
+    if (hosts.any(targetPlan.captures)) {
       throw SystemProxyException(_message('loop'));
     }
-    return _pinned = Map<String, List<String>>.unmodifiable({
+    final ips = await Future.wait(hosts.map(_resolve));
+    if (ips.any((addresses) => addresses.isEmpty) ||
+        ips.expand((addresses) => addresses).toSet().length > 256) {
+      throw SystemProxyException(_message('control'));
+    }
+    if (ips.expand((addresses) => addresses).any(targetPlan.captures)) {
+      throw SystemProxyException(_message('loop'));
+    }
+    return Map<String, List<String>>.unmodifiable({
       for (final (index, host) in hosts.indexed)
         host: List<String>.unmodifiable(ips[index]),
     });
   }
+
+  @override
+  Future<Map<String, List<String>>> reconfigure(
+    TunRoutingSpec spec, {
+    required Iterable<String> controlHosts,
+  }) {
+    final completer = Completer<Map<String, List<String>>>();
+    final run = _reconfigureQueue.then((_) async {
+      try {
+        final result = await _reconfigureLocked(
+          spec,
+          controlHosts: controlHosts,
+        );
+        completer.complete(result);
+      } on Object catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    _reconfigureQueue = run.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return completer.future;
+  }
+
+  Future<Map<String, List<String>>> _reconfigureLocked(
+    TunRoutingSpec spec, {
+    required Iterable<String> controlHosts,
+  }) async {
+    if (!_ready || _stopping || _cleaned) {
+      throw const SystemProxyException('虚拟网卡未运行');
+    }
+    final nextPlan = DesktopTunPlan.fromSpec(spec, exactDns: exactDns);
+    if (nextPlan.port != _plan.port) {
+      throw const SystemProxyException('虚拟网卡运行中无法变更代理端口');
+    }
+    final nextPinned = await _resolveControlHosts(nextPlan, controlHosts);
+    final attempt = _attempt;
+    final appToken = attempt?.appToken;
+    if (attempt == null ||
+        attempt.socket == null ||
+        appToken == null ||
+        !attempt.authenticated ||
+        _stopping) {
+      throw const SystemProxyException('虚拟网卡未运行');
+    }
+    final pending = _reconfigureResult = Completer<String>();
+    attempt.socket!.writeln(
+      'reconfigure ${jsonEncode(_payload(appToken, nextPlan, nextPinned, restore: false))}',
+    );
+    final status = await pending.future.timeout(
+      const Duration(seconds: 50),
+      onTimeout: () => 'reconfigure-failed:timeout',
+    );
+    if (identical(_reconfigureResult, pending)) {
+      _reconfigureResult = null;
+    }
+    if (status != 'reconfigured') {
+      final code = status.startsWith('reconfigure-failed:')
+          ? status.substring('reconfigure-failed:'.length)
+          : status;
+      throw SystemProxyException(_message(code));
+    }
+    _plan = nextPlan;
+    _pinned = nextPinned;
+    return nextPinned;
+  }
+
+  Map<String, Object?> _payload(
+    String appToken,
+    DesktopTunPlan targetPlan,
+    Map<String, List<String>> pinned, {
+    required bool restore,
+  }) => {
+    'token': appToken,
+    'id': _id,
+    'restore': restore,
+    'global': targetPlan.global,
+    'routes': targetPlan.routes,
+    'exact': targetPlan.exact,
+    'suffix': targetPlan.suffix,
+    'port': targetPlan.port,
+    'controlIps': pinned.values.expand((ips) => ips).toSet().toList(),
+    'controlHosts': pinned.keys.toList(),
+  };
 
   bool _acceptsHandshake(_TunHelperAttempt attempt) =>
       identical(_attempt, attempt) && (!_stopping || attempt.recovery);
@@ -275,6 +390,7 @@ class DesktopTunLease implements ProxyTunLease {
       attempt.server = listener;
       final workerToken = _token();
       final appToken = _token();
+      attempt.appToken = appToken;
       listener.listen(
         (socket) => _connect(attempt, socket, workerToken, appToken),
         onError: (Object _) => attempt.complete('failed'),
@@ -319,6 +435,7 @@ class DesktopTunLease implements ProxyTunLease {
       socket.destroy();
       if (!attempt.authenticated) return;
       attempt.complete('failed');
+      _completeReconfigure('reconfigure-failed:failed');
       _completeStop(_cleaned);
       _notifyDone();
     }
@@ -346,21 +463,9 @@ class DesktopTunLease implements ProxyTunLease {
             attempt.server?.close().ignore();
             attempt.server = null;
             socket.writeln(
-              jsonEncode({
-                'token': appToken,
-                'id': _id,
-                'restore': attempt.recovery,
-                'global': plan.global,
-                'routes': plan.routes,
-                'exact': plan.exact,
-                'suffix': plan.suffix,
-                'port': plan.port,
-                'controlIps': _pinned.values
-                    .expand((ips) => ips)
-                    .toSet()
-                    .toList(),
-                'controlHosts': _pinned.keys.toList(),
-              }),
+              jsonEncode(
+                _payload(appToken, _plan, _pinned, restore: attempt.recovery),
+              ),
             );
           },
           onError: (Object _) => disconnected(),
@@ -382,6 +487,10 @@ class DesktopTunLease implements ProxyTunLease {
       attempt.complete(line);
       return;
     }
+    if (line == 'reconfigured' || line.startsWith('reconfigure-failed:')) {
+      _completeReconfigure(line);
+      return;
+    }
     switch (line) {
       case 'ready':
         _ready = true;
@@ -390,14 +499,17 @@ class DesktopTunLease implements ProxyTunLease {
         // The helper has rejected the request before touching the network.
         _cleaned = true;
         attempt.complete('failed');
+        _completeReconfigure('reconfigure-failed:failed');
         _completeStop(true);
       case 'stopped':
         _cleaned = true;
         attempt.complete('failed');
+        _completeReconfigure('reconfigure-failed:failed');
         _completeStop(true);
         _notifyDone();
       case 'restore-failed':
         attempt.complete('failed');
+        _completeReconfigure('reconfigure-failed:failed');
         _completeStop(false);
         _notifyDone();
       case 'driver' || 'conflict' || 'dns' || 'failed':
@@ -407,6 +519,12 @@ class DesktopTunLease implements ProxyTunLease {
 
   void _notifyDone() {
     if (_ready && !_stopping && !_done.isCompleted) _done.complete();
+  }
+
+  void _completeReconfigure(String status) {
+    if (_reconfigureResult case final result? when !result.isCompleted) {
+      result.complete(status);
+    }
   }
 
   void _completeStop(bool restored) {
@@ -429,6 +547,7 @@ class DesktopTunLease implements ProxyTunLease {
 
   Future<void> _restore() async {
     _stopping = true;
+    _completeReconfigure('reconfigure-failed:cancelled');
     final attempt = _attempt;
     attempt?.complete('cancelled');
     final socket = attempt?.socket;
@@ -518,6 +637,7 @@ class _TunHelperAttempt {
   ServerSocket? server;
   Socket? socket;
   Process? bootstrap;
+  String? appToken;
   bool authenticated = false;
 
   void complete(String status) {

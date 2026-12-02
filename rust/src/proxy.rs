@@ -18,6 +18,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{
     copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
 };
@@ -29,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::api::page::PageGateway;
+use crate::api::proxy::ProxyGatewayBinding;
 use crate::api::ssh::{ssh_gateway_handle, SshGatewayHandle};
 use crate::page::PageConnector;
 
@@ -208,6 +210,14 @@ struct UpstreamConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GatewayRouteSpec {
+    id: String,
+    #[serde(default)]
+    rules: Vec<RuleSpec>,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
     mode: Mode,
@@ -218,7 +228,10 @@ struct Config {
     socks5_enabled: bool,
     socks5_port: u16,
     rules: Vec<RuleSpec>,
+    global_gateway_id: Option<String>,
+    gateways: Vec<GatewayRouteSpec>,
     upstream: Option<UpstreamConfig>,
+    tun_active: bool,
     tun_control_addresses: HashMap<String, Vec<IpAddr>>,
     tun_local_addresses: HashSet<IpAddr>,
 }
@@ -234,7 +247,10 @@ impl Default for Config {
             socks5_enabled: false,
             socks5_port: 1080,
             rules: Vec::new(),
+            global_gateway_id: None,
+            gateways: Vec::new(),
             upstream: None,
+            tun_active: false,
             tun_control_addresses: HashMap::new(),
             tun_local_addresses: HashSet::new(),
         }
@@ -669,6 +685,7 @@ struct Traffic {
 struct MeteredStream {
     io: Stream,
     traffic: Arc<Traffic>,
+    gateway_traffic: Option<Arc<Traffic>>,
 }
 
 impl AsyncRead for MeteredStream {
@@ -680,9 +697,11 @@ impl AsyncRead for MeteredStream {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.io).poll_read(cx, buf);
         if matches!(result, Poll::Ready(Ok(()))) {
-            self.traffic
-                .received
-                .fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+            let delta = (buf.filled().len() - before) as u64;
+            self.traffic.received.fetch_add(delta, Ordering::Relaxed);
+            if let Some(gateway) = &self.gateway_traffic {
+                gateway.received.fetch_add(delta, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -696,9 +715,11 @@ impl AsyncWrite for MeteredStream {
     ) -> Poll<std::io::Result<usize>> {
         let result = Pin::new(&mut self.io).poll_write(cx, buf);
         if let Poll::Ready(Ok(written)) = result {
-            self.traffic
-                .sent
-                .fetch_add(written as u64, Ordering::Relaxed);
+            let delta = written as u64;
+            self.traffic.sent.fetch_add(delta, Ordering::Relaxed);
+            if let Some(gateway) = &self.gateway_traffic {
+                gateway.sent.fetch_add(delta, Ordering::Relaxed);
+            }
         }
         result
     }
@@ -916,13 +937,48 @@ async fn connect_via_upstream(
     }
 }
 
+const DEFAULT_GATEWAY_ID: &str = "default";
+
+#[derive(Clone, PartialEq, Eq)]
+enum GatewayIdentity {
+    Ssh(u32),
+    Page {
+        server_host: String,
+        server_port: u16,
+        client_id: String,
+        token_sha256: [u8; 32],
+        server_fingerprint: String,
+        pinned: Option<Vec<IpAddr>>,
+    },
+    #[cfg(test)]
+    TestStatic,
+}
+
 enum Gateway {
     Ssh(SshGatewayHandle),
     Page(PageConnector),
 }
 
+struct GatewayRuntime {
+    gateway: Arc<Gateway>,
+    cancel: CancellationToken,
+    traffic: Arc<Traffic>,
+    identity: GatewayIdentity,
+}
+
+enum GatewayBindingState {
+    Connected(Arc<GatewayRuntime>),
+    Unavailable,
+}
+
+struct GatewayEntry {
+    id: String,
+    rules: RuleIndex,
+    state: GatewayBindingState,
+}
+
 enum Route {
-    Gateway,
+    Gateway(String),
     Direct,
     Resolved(Arc<[SocketAddr]>),
     Upstream(UpstreamEndpoint),
@@ -935,9 +991,37 @@ enum HttpPlan {
 
 struct RoutingTable {
     mode: Mode,
-    rules: RuleIndex,
+    global_gateway_id: Option<String>,
+    gateways: Vec<GatewayEntry>,
     upstream: Option<UpstreamRouter>,
+    tun_active: bool,
+    tun_local_addresses: HashSet<IpAddr>,
     version: u64,
+}
+
+impl RoutingTable {
+    fn has_ip_rules(&self) -> bool {
+        self.gateways.iter().any(|g| !g.rules.networks.is_empty())
+    }
+
+    #[cfg(test)]
+    fn domain_matches_any(&self, host: &str) -> bool {
+        self.gateways.iter().any(|g| g.rules.domain_matches(host))
+    }
+
+    fn find_gateway(&self, id: &str) -> Option<&GatewayEntry> {
+        self.gateways.iter().find(|g| g.id == id)
+    }
+
+    fn global_target_id(&self) -> Option<String> {
+        if let Some(id) = &self.global_gateway_id {
+            return Some(id.clone());
+        }
+        if self.gateways.len() == 1 {
+            return Some(self.gateways[0].id.clone());
+        }
+        None
+    }
 }
 
 struct DnsEntry {
@@ -958,7 +1042,7 @@ struct DnsCacheState {
 #[derive(Default)]
 struct DnsCache {
     state: StdMutex<DnsCacheState>,
-    pinned: HashMap<String, Vec<IpAddr>>,
+    pinned: StdRwLock<HashMap<String, Vec<IpAddr>>>,
 }
 
 struct DnsInFlightGuard<'a> {
@@ -980,6 +1064,18 @@ fn with_port(ips: &[IpAddr], port: u16) -> Arc<[SocketAddr]> {
 }
 
 impl DnsCache {
+    fn set_pinned(&self, pinned: HashMap<String, Vec<IpAddr>>) {
+        *self.pinned.write().unwrap() = pinned;
+    }
+
+    fn has_pinned(&self) -> bool {
+        !self.pinned.read().unwrap().is_empty()
+    }
+
+    fn get_pinned(&self, key: &str) -> Option<Vec<IpAddr>> {
+        self.pinned.read().unwrap().get(key).cloned()
+    }
+
     fn put(&self, key: String, ips: Arc<[IpAddr]>, expires: Instant) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
@@ -1008,8 +1104,8 @@ impl DnsCache {
 
     async fn resolve(&self, host: &str, port: u16) -> Result<Arc<[SocketAddr]>> {
         let key = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(addresses) = self.pinned.get(&key) {
-            return Ok(with_port(addresses, port));
+        if let Some(addresses) = self.get_pinned(&key) {
+            return Ok(with_port(&addresses, port));
         }
         loop {
             let action = {
@@ -1079,7 +1175,12 @@ impl DnsCache {
     }
 }
 
-type HttpPoolKey = (String, u16, u64, bool);
+type HttpPoolKey = (String, u16, u64, bool, Option<String>);
+
+struct DialedStream {
+    io: Stream,
+    cancel: Option<CancellationToken>,
+}
 
 struct PooledHttp {
     sender: hyper::client::conn::http1::SendRequest<Incoming>,
@@ -1163,9 +1264,8 @@ impl HttpPool {
 pub(crate) struct Router {
     routing: StdRwLock<Arc<RoutingTable>>,
     local_ports: HashSet<u16>,
-    gateway: Option<Gateway>,
-    tun_local_addresses: HashSet<IpAddr>,
     traffic: Arc<Traffic>,
+    gateway_traffics: StdMutex<HashMap<String, Arc<Traffic>>>,
     dns: DnsCache,
     http_pool: HttpPool,
 }
@@ -1173,30 +1273,72 @@ pub(crate) struct Router {
 impl Router {
     #[cfg(test)]
     fn new(mode: Mode, rules: impl IntoIterator<Item = Rule>, gateway: Option<Gateway>) -> Self {
-        Self::with_upstream(mode, rules, None, HashSet::new(), gateway)
+        let traffic = Arc::new(Traffic::default());
+        let state = match gateway {
+            Some(gw) => GatewayBindingState::Connected(Arc::new(GatewayRuntime {
+                gateway: Arc::new(gw),
+                cancel: CancellationToken::new(),
+                traffic: traffic.clone(),
+                identity: GatewayIdentity::TestStatic,
+            })),
+            None => GatewayBindingState::Unavailable,
+        };
+        let entry = GatewayEntry {
+            id: DEFAULT_GATEWAY_ID.to_owned(),
+            rules: rules.into_iter().collect(),
+            state,
+        };
+        let mut gateway_traffics = HashMap::new();
+        gateway_traffics.insert(DEFAULT_GATEWAY_ID.to_owned(), traffic);
+        Self::from_table(
+            RoutingTable {
+                mode,
+                global_gateway_id: Some(DEFAULT_GATEWAY_ID.to_owned()),
+                gateways: vec![entry],
+                upstream: None,
+                tun_active: false,
+                tun_local_addresses: HashSet::new(),
+                version: 1,
+            },
+            HashSet::new(),
+            gateway_traffics,
+        )
     }
 
-    fn with_upstream(
-        mode: Mode,
-        rules: impl IntoIterator<Item = Rule>,
-        upstream: Option<UpstreamRouter>,
+    fn from_table(
+        table: RoutingTable,
         local_ports: HashSet<u16>,
-        gateway: Option<Gateway>,
+        gateway_traffics: HashMap<String, Arc<Traffic>>,
     ) -> Self {
         Self {
-            routing: StdRwLock::new(Arc::new(RoutingTable {
-                mode,
-                rules: rules.into_iter().collect(),
-                upstream,
-                version: 1,
-            })),
+            routing: StdRwLock::new(Arc::new(table)),
             local_ports,
-            gateway,
-            tun_local_addresses: HashSet::new(),
             traffic: Arc::default(),
+            gateway_traffics: StdMutex::new(gateway_traffics),
             dns: DnsCache::default(),
             http_pool: HttpPool::default(),
         }
+    }
+
+    fn traffic_for_gateway(&self, id: &str) -> Arc<Traffic> {
+        let mut map = self.gateway_traffics.lock().unwrap();
+        map.entry(id.to_owned()).or_default().clone()
+    }
+
+    fn gateway_traffic_snapshot(&self) -> Vec<(String, u64, u64)> {
+        let map = self.gateway_traffics.lock().unwrap();
+        let mut entries: Vec<(String, u64, u64)> = map
+            .iter()
+            .map(|(id, traffic)| {
+                (
+                    id.clone(),
+                    traffic.sent.load(Ordering::Relaxed),
+                    traffic.received.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
     }
 
     fn current_routing(&self) -> Arc<RoutingTable> {
@@ -1207,7 +1349,11 @@ impl Router {
         self.routing.read().unwrap().version
     }
 
-    fn update_routing(
+    fn is_tun_active(&self, routing: &RoutingTable) -> bool {
+        routing.tun_active || self.dns.has_pinned()
+    }
+
+    fn update_single_routing(
         &self,
         mode: Mode,
         rules: impl IntoIterator<Item = Rule>,
@@ -1217,14 +1363,74 @@ impl Router {
         {
             let mut guard = self.routing.write().unwrap();
             let next_version = guard.version.wrapping_add(1).max(1);
+            let state = match guard.gateways.first() {
+                Some(GatewayEntry {
+                    state: GatewayBindingState::Connected(rt),
+                    ..
+                }) => GatewayBindingState::Connected(rt.clone()),
+                _ => GatewayBindingState::Unavailable,
+            };
+            let gateway_id = guard
+                .gateways
+                .first()
+                .map_or_else(|| DEFAULT_GATEWAY_ID.to_owned(), |g| g.id.clone());
             *guard = Arc::new(RoutingTable {
                 mode,
-                rules: index,
+                global_gateway_id: Some(gateway_id.clone()),
+                gateways: vec![GatewayEntry {
+                    id: gateway_id,
+                    rules: index,
+                    state,
+                }],
                 upstream,
+                tun_active: guard.tun_active,
+                tun_local_addresses: guard.tun_local_addresses.clone(),
                 version: next_version,
             });
         }
         self.http_pool.clear();
+    }
+
+    fn replace_multi_routing(
+        &self,
+        mut next_table: RoutingTable,
+        tun_control_addresses: HashMap<String, Vec<IpAddr>>,
+    ) {
+        let mut to_cancel = Vec::new();
+        {
+            let mut guard = self.routing.write().unwrap();
+            let mut previous: HashMap<&str, &Arc<GatewayRuntime>> = HashMap::new();
+            for old in &guard.gateways {
+                if let GatewayBindingState::Connected(rt) = &old.state {
+                    previous.insert(old.id.as_str(), rt);
+                }
+            }
+            let mut reused_ids: HashSet<String> = HashSet::new();
+            for entry in &mut next_table.gateways {
+                if let GatewayBindingState::Connected(new_rt) = &entry.state {
+                    if let Some(old_rt) = previous.get(entry.id.as_str()) {
+                        if old_rt.identity == new_rt.identity {
+                            entry.state = GatewayBindingState::Connected((*old_rt).clone());
+                            reused_ids.insert(entry.id.clone());
+                        }
+                    }
+                }
+            }
+            for old in &guard.gateways {
+                if let GatewayBindingState::Connected(rt) = &old.state {
+                    if !reused_ids.contains(&old.id) {
+                        to_cancel.push(rt.cancel.clone());
+                    }
+                }
+            }
+            next_table.version = guard.version.wrapping_add(1).max(1);
+            *guard = Arc::new(next_table);
+        }
+        self.dns.set_pinned(tun_control_addresses);
+        self.http_pool.clear();
+        for token in to_cancel {
+            token.cancel();
+        }
     }
 
     async fn resolve(&self, host: &str, port: u16) -> Result<Arc<[SocketAddr]>> {
@@ -1266,22 +1472,26 @@ impl Router {
         kind: TrafficKind,
     ) -> Result<Route> {
         if routing.mode == Mode::Global {
-            return Ok(Route::Gateway);
+            let target = routing.global_target_id().unwrap_or_default();
+            return Ok(Route::Gateway(target));
         }
         let normalized = normalize_host(host);
         if let Ok(ip) = normalized.parse::<IpAddr>() {
-            return Ok(if routing.rules.ip_matches(ip) {
-                Route::Gateway
-            } else {
-                Self::fallback_route(routing, &normalized, port, kind, None)
-            });
+            if let Some(gateway) = routing.gateways.iter().find(|g| g.rules.ip_matches(ip)) {
+                return Ok(Route::Gateway(gateway.id.clone()));
+            }
+            return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
         }
-        if routing.rules.domain_matches(&normalized) {
-            return Ok(Route::Gateway);
+        if let Some(gateway) = routing
+            .gateways
+            .iter()
+            .find(|g| g.rules.domain_matches(&normalized))
+        {
+            return Ok(Route::Gateway(gateway.id.clone()));
         }
         // Only IP rules need DNS before routing. A domain match retains DNS on
         // the gateway; direct access reuses the very addresses we evaluated.
-        if routing.rules.networks.is_empty() {
+        if !routing.has_ip_rules() {
             return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
         }
         if let Some(upstream) = &routing.upstream {
@@ -1293,11 +1503,12 @@ impl Router {
                     if let Ok(Ok(addresses)) =
                         timeout(UPSTREAM_DNS_PROBE_TIMEOUT, self.resolve(host, port)).await
                     {
-                        if addresses
-                            .iter()
-                            .any(|address| routing.rules.ip_matches(address.ip()))
-                        {
-                            return Ok(Route::Gateway);
+                        if let Some(gateway) = routing.gateways.iter().find(|g| {
+                            addresses
+                                .iter()
+                                .any(|address| g.rules.ip_matches(address.ip()))
+                        }) {
+                            return Ok(Route::Gateway(gateway.id.clone()));
                         }
                     }
                     return Ok(Route::Upstream(endpoint.clone()));
@@ -1305,11 +1516,12 @@ impl Router {
             }
         }
         let addresses = self.resolve(host, port).await?;
-        if addresses
-            .iter()
-            .any(|address| routing.rules.ip_matches(address.ip()))
-        {
-            Ok(Route::Gateway)
+        if let Some(gateway) = routing.gateways.iter().find(|g| {
+            addresses
+                .iter()
+                .any(|address| g.rules.ip_matches(address.ip()))
+        }) {
+            Ok(Route::Gateway(gateway.id.clone()))
         } else {
             Ok(Self::fallback_route(
                 routing,
@@ -1321,23 +1533,22 @@ impl Router {
         }
     }
 
-    async fn connect(&self, host: &str, port: u16, kind: TrafficKind) -> Result<Stream> {
+    async fn connect(&self, host: &str, port: u16, kind: TrafficKind) -> Result<DialedStream> {
         self.connect_or_use_original_network(host, port, kind, false)
             .await?
             .context("代理目标连接失败")
     }
 
-    fn uses_local_upstream(&self, endpoint: &UpstreamEndpoint) -> bool {
+    fn uses_local_upstream(&self, routing: &RoutingTable, endpoint: &UpstreamEndpoint) -> bool {
         // A proxy on this machine can make outbound connections which are
         // themselves captured by the adapter. Don't feed them back to it.
-        let local = |ip: IpAddr| ip.is_loopback() || self.tun_local_addresses.contains(&ip);
+        let local = |ip: IpAddr| ip.is_loopback() || routing.tun_local_addresses.contains(&ip);
         is_loopback_host(&endpoint.host)
             || endpoint.host.parse::<IpAddr>().is_ok_and(local)
             || self
                 .dns
-                .pinned
-                .get(&endpoint.host)
-                .is_some_and(|ips| ips.iter().copied().any(local))
+                .get_pinned(&endpoint.host)
+                .is_some_and(|ips| ips.into_iter().any(local))
     }
 
     async fn connect_or_use_original_network(
@@ -1346,69 +1557,97 @@ impl Router {
         port: u16,
         kind: TrafficKind,
         allow_original_network: bool,
-    ) -> Result<Option<Stream>> {
+    ) -> Result<Option<DialedStream>> {
         let routing = self.current_routing();
         let deadline = Instant::now() + OPEN_TIMEOUT;
-        let io = timeout_at(deadline, async {
+        let dialed = timeout_at(deadline, async {
             let route = self.route_with(&routing, host, port, kind).await?;
             if allow_original_network {
                 match &route {
                     Route::Direct | Route::Resolved(_) => return Ok(None),
-                    Route::Upstream(endpoint) if self.uses_local_upstream(endpoint) => {
+                    Route::Upstream(endpoint) if self.uses_local_upstream(&routing, endpoint) => {
                         return Ok(None);
                     }
                     _ => {}
                 }
             }
-            self.dial_route(route, host, port, deadline).await.map(Some)
+            self.dial_route(&routing, route, host, port, deadline)
+                .await
+                .map(Some)
         })
         .await
         .context("代理目标连接超时")??;
-        Ok(io.map(|io| {
-            Box::new(MeteredStream {
-                io,
-                traffic: self.traffic.clone(),
-            }) as Stream
-        }))
+        Ok(dialed)
     }
 
     async fn dial_route(
         &self,
+        routing: &RoutingTable,
         route: Route,
         host: &str,
         port: u16,
         deadline: Instant,
-    ) -> Result<Stream> {
-        let direct = match route {
-            Route::Gateway => {
+    ) -> Result<DialedStream> {
+        let (io, gateway_traffic, cancel) = match route {
+            Route::Gateway(gateway_id) => {
                 // A selected gateway failure is never retried using direct access.
-                return match self.gateway.as_ref().context("所选网关不可用")? {
-                    Gateway::Ssh(gateway) => Ok(Box::new(
-                        gateway.open_direct_tcpip(host.to_owned(), port).await?,
-                    ) as Stream),
+                let runtime = match routing.find_gateway(&gateway_id) {
+                    Some(GatewayEntry {
+                        state: GatewayBindingState::Connected(rt),
+                        ..
+                    }) => rt,
+                    _ => bail!("所选网关不可用"),
+                };
+                let stream: Stream = match runtime.gateway.as_ref() {
+                    Gateway::Ssh(gateway) => {
+                        Box::new(gateway.open_direct_tcpip(host.to_owned(), port).await?)
+                    }
                     Gateway::Page(gateway) => {
-                        Ok(Box::new(gateway.connect(host, port, deadline).await?) as Stream)
+                        Box::new(gateway.connect(host, port, deadline).await?)
                     }
                 };
+                (
+                    stream,
+                    Some(runtime.traffic.clone()),
+                    Some(runtime.cancel.clone()),
+                )
             }
-            Route::Upstream(endpoint) => {
-                return connect_via_upstream(&endpoint, host, port, &self.dns).await;
-            }
+            Route::Upstream(endpoint) => (
+                connect_via_upstream(&endpoint, host, port, &self.dns).await?,
+                None,
+                None,
+            ),
             Route::Direct => {
-                if let Ok(ip) = normalize_host(host).parse::<IpAddr>() {
+                let direct = if let Ok(ip) = normalize_host(host).parse::<IpAddr>() {
                     TcpStream::connect(SocketAddr::new(ip, port)).await?
                 } else {
                     let addresses = self.resolve(host, port).await?;
                     connect_happy_eyeballs(&addresses).await?
-                }
+                };
+                direct.set_nodelay(true)?;
+                (Box::new(direct) as Stream, None, None)
             }
-            Route::Resolved(addresses) => connect_happy_eyeballs(&addresses).await?,
+            Route::Resolved(addresses) => {
+                let direct = connect_happy_eyeballs(&addresses).await?;
+                direct.set_nodelay(true)?;
+                (Box::new(direct) as Stream, None, None)
+            }
         };
-        direct.set_nodelay(true)?;
-        Ok(Box::new(direct) as Stream)
+        Ok(DialedStream {
+            io: Box::new(MeteredStream {
+                io,
+                traffic: self.traffic.clone(),
+                gateway_traffic,
+            }),
+            cancel,
+        })
     }
 
-    async fn resolve_http_plan(&self, host: &str, port: u16) -> Result<(HttpPlan, u64)> {
+    async fn resolve_http_plan(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(Arc<RoutingTable>, HttpPlan, u64)> {
         let routing = self.current_routing();
         let version = routing.version;
         let route = timeout(
@@ -1423,28 +1662,39 @@ impl Router {
             }
             other => HttpPlan::Origin(other),
         };
-        Ok((plan, version))
+        Ok((routing, plan, version))
     }
 
-    async fn dial_http_plan(&self, plan: HttpPlan, host: &str, port: u16) -> Result<Stream> {
+    async fn dial_http_plan(
+        &self,
+        routing: &RoutingTable,
+        plan: HttpPlan,
+        host: &str,
+        port: u16,
+    ) -> Result<DialedStream> {
         let deadline = Instant::now() + OPEN_TIMEOUT;
-        let io = timeout_at(deadline, async {
+        timeout_at(deadline, async {
             match plan {
                 HttpPlan::HttpUpstream(endpoint) => {
                     let stream = connect_upstream_tcp(&endpoint, &self.dns)
                         .await
                         .context("无法连接上游系统代理")?;
-                    Ok::<_, anyhow::Error>(Box::new(stream) as Stream)
+                    Ok::<_, anyhow::Error>(DialedStream {
+                        io: Box::new(MeteredStream {
+                            io: Box::new(stream),
+                            traffic: self.traffic.clone(),
+                            gateway_traffic: None,
+                        }),
+                        cancel: None,
+                    })
                 }
-                HttpPlan::Origin(route) => self.dial_route(route, host, port, deadline).await,
+                HttpPlan::Origin(route) => {
+                    self.dial_route(routing, route, host, port, deadline).await
+                }
             }
         })
         .await
-        .context("代理目标连接超时")??;
-        Ok(Box::new(MeteredStream {
-            io,
-            traffic: self.traffic.clone(),
-        }))
+        .context("代理目标连接超时")?
     }
 }
 
@@ -1457,10 +1707,19 @@ pub(crate) struct RunningProxy {
 }
 
 impl RunningProxy {
+    #[cfg(test)]
     pub(crate) fn traffic(&self) -> (u64, u64) {
         (
             self.traffic.sent.load(Ordering::Relaxed),
             self.traffic.received.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn traffic_detail(&self) -> (u64, u64, Vec<(String, u64, u64)>) {
+        (
+            self.traffic.sent.load(Ordering::Relaxed),
+            self.traffic.received.load(Ordering::Relaxed),
+            self.router.gateway_traffic_snapshot(),
         )
     }
 
@@ -1469,10 +1728,138 @@ impl RunningProxy {
         update_routing(&self.router, json)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn update_routes(
+        &self,
+        json: &str,
+        gateways: Vec<ProxyGatewayBinding>,
+    ) -> Result<()> {
+        update_routes(&self.router, json, gateways).await
+    }
+
     pub(crate) async fn stop(self) {
         self.cancel.cancel();
         let _ = self.task.await;
     }
+}
+
+fn validate_tun_addresses(config: &Config) -> Result<()> {
+    ensure!(
+        config.tun_control_addresses.len() <= 256
+            && config
+                .tun_control_addresses
+                .values()
+                .all(|ips| !ips.is_empty())
+            && config
+                .tun_control_addresses
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+                <= 2048
+            && config.tun_local_addresses.len() <= 1024,
+        "虚拟网卡控制地址无效"
+    );
+    Ok(())
+}
+
+fn page_identity(page: &PageGateway, pinned: Option<&Vec<IpAddr>>) -> GatewayIdentity {
+    let mut hasher = Sha256::new();
+    hasher.update(page.token.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    GatewayIdentity::Page {
+        server_host: normalize_host(&page.server_host),
+        server_port: page.server_port,
+        client_id: page.client_id.clone(),
+        token_sha256: digest,
+        server_fingerprint: page.server_fingerprint.clone(),
+        pinned: pinned.cloned(),
+    }
+}
+
+async fn resolve_gateway_binding(
+    binding: ProxyGatewayBinding,
+    tun_control_addresses: &HashMap<String, Vec<IpAddr>>,
+    traffic: Arc<Traffic>,
+) -> Result<Option<Arc<GatewayRuntime>>> {
+    ensure!(
+        binding.ssh_gateway_id.is_none() || binding.page_gateway.is_none(),
+        "网关配置无效"
+    );
+    if let Some(ssh_id) = binding.ssh_gateway_id {
+        let handle = ssh_gateway_handle(ssh_id).await?;
+        return Ok(Some(Arc::new(GatewayRuntime {
+            gateway: Arc::new(Gateway::Ssh(handle)),
+            cancel: CancellationToken::new(),
+            traffic,
+            identity: GatewayIdentity::Ssh(ssh_id),
+        })));
+    }
+    if let Some(page) = binding.page_gateway {
+        let normalized_host = normalize_host(&page.server_host);
+        let pinned = tun_control_addresses.get(&normalized_host);
+        let identity = page_identity(&page, pinned);
+        let addresses = pinned.map(|ips| with_port(ips, page.server_port));
+        let connector = PageConnector::with_addresses(page, addresses)?;
+        return Ok(Some(Arc::new(GatewayRuntime {
+            gateway: Arc::new(Gateway::Page(connector)),
+            cancel: CancellationToken::new(),
+            traffic,
+            identity,
+        })));
+    }
+    Ok(None)
+}
+
+async fn build_multi_entries(
+    specs: Vec<GatewayRouteSpec>,
+    bindings: Vec<ProxyGatewayBinding>,
+    tun_control_addresses: &HashMap<String, Vec<IpAddr>>,
+    mut traffic_for: impl FnMut(&str) -> Arc<Traffic>,
+) -> Result<Vec<GatewayEntry>> {
+    ensure!(specs.len() <= 256, "代理网关数量过多");
+    let mut binding_map = HashMap::with_capacity(bindings.len());
+    for binding in bindings {
+        ensure!(!binding.gateway_id.trim().is_empty(), "网关标识无效");
+        ensure!(
+            binding_map
+                .insert(binding.gateway_id.clone(), binding)
+                .is_none(),
+            "存在重复的网关绑定"
+        );
+    }
+    let mut seen_ids = HashSet::with_capacity(specs.len());
+    let mut total_rules = 0usize;
+    let mut entries = Vec::with_capacity(specs.len());
+    for spec in specs {
+        ensure!(!spec.id.trim().is_empty(), "网关标识无效");
+        ensure!(seen_ids.insert(spec.id.clone()), "存在重复的网关配置");
+        total_rules += spec.rules.len();
+        ensure!(total_rules <= 10000, "代理规则过多");
+        let rules: RuleIndex = spec
+            .rules
+            .into_iter()
+            .map(Rule::parse)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .collect();
+        let traffic = traffic_for(&spec.id);
+        let state = match binding_map.remove(&spec.id) {
+            Some(binding) => {
+                match resolve_gateway_binding(binding, tun_control_addresses, traffic).await? {
+                    Some(rt) => GatewayBindingState::Connected(rt),
+                    None => GatewayBindingState::Unavailable,
+                }
+            }
+            None => GatewayBindingState::Unavailable,
+        };
+        entries.push(GatewayEntry {
+            id: spec.id,
+            rules,
+            state,
+        });
+    }
+    ensure!(binding_map.is_empty(), "网关绑定与路由配置不匹配");
+    Ok(entries)
 }
 
 pub(crate) fn update_routing(router: &Router, json: &str) -> Result<()> {
@@ -1485,37 +1872,48 @@ pub(crate) fn update_routing(router: &Router, json: &str) -> Result<()> {
         .map(Rule::parse)
         .collect::<Result<Vec<_>>>()?;
     let upstream = UpstreamRouter::parse(config.upstream, &router.local_ports)?;
-    router.update_routing(config.mode, rules, upstream);
+    router.update_single_routing(config.mode, rules, upstream);
     Ok(())
 }
 
-pub(crate) async fn start(
+pub(crate) async fn update_routes(
+    router: &Router,
     json: &str,
-    ssh_id: Option<u32>,
-    page: Option<PageGateway>,
-) -> Result<RunningProxy> {
+    gateways: Vec<ProxyGatewayBinding>,
+) -> Result<()> {
     ensure!(json.len() <= 1024 * 1024, "代理配置过大");
     let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    validate_tun_addresses(&config)?;
+    let upstream = UpstreamRouter::parse(config.upstream, &router.local_ports)?;
+    let entries = build_multi_entries(
+        config.gateways,
+        gateways,
+        &config.tun_control_addresses,
+        |id| router.traffic_for_gateway(id),
+    )
+    .await?;
+    let tun_active = config.tun_active
+        || !config.tun_control_addresses.is_empty()
+        || !config.tun_local_addresses.is_empty();
+    router.replace_multi_routing(
+        RoutingTable {
+            mode: config.mode,
+            global_gateway_id: config.global_gateway_id,
+            gateways: entries,
+            upstream,
+            tun_active,
+            tun_local_addresses: config.tun_local_addresses,
+            version: 0,
+        },
+        config.tun_control_addresses,
+    );
+    Ok(())
+}
+
+fn collect_ports(config: &Config) -> Result<BTreeMap<u16, u8>> {
     ensure!(
         config.http_port > 0 && config.https_port > 0 && config.socks5_port > 0,
         "请填写有效的端口（1-65535）"
-    );
-    ensure!(config.rules.len() <= 10000, "代理规则过多");
-    ensure!(ssh_id.is_none() || page.is_none(), "网关配置无效");
-    ensure!(
-        config.tun_control_addresses.len() <= 64
-            && config
-                .tun_control_addresses
-                .values()
-                .all(|ips| !ips.is_empty())
-            && config
-                .tun_control_addresses
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
-                <= 1024
-            && config.tun_local_addresses.len() <= 1024,
-        "虚拟网卡控制地址无效"
     );
     let mut ports = BTreeMap::<u16, u8>::new();
     for (enabled, port, kind) in [
@@ -1528,33 +1926,14 @@ pub(crate) async fn start(
         }
     }
     ensure!(!ports.is_empty(), "请至少启用一种代理协议");
-    let local_ports: HashSet<u16> = ports.keys().copied().collect();
-    let upstream = UpstreamRouter::parse(config.upstream, &local_ports)?;
-    let rules = config
-        .rules
-        .into_iter()
-        .map(Rule::parse)
-        .collect::<Result<Vec<_>>>()?;
-    let ssh_monitor = if let Some(id) = ssh_id {
-        Some(ssh_gateway_handle(id).await?)
-    } else {
-        None
-    };
-    let gateway = ssh_monitor.clone().map(Gateway::Ssh).or(page
-        .map(|gateway| {
-            let addresses = config
-                .tun_control_addresses
-                .get(&normalize_host(&gateway.server_host))
-                .map(|ips| with_port(ips, gateway.server_port));
-            PageConnector::with_addresses(gateway, addresses)
-        })
-        .transpose()?
-        .map(Gateway::Page));
-    ensure!(gateway.is_some(), "所选网关不可用");
-    let mut router = Router::with_upstream(config.mode, rules, upstream, local_ports, gateway);
-    router.tun_local_addresses = config.tun_local_addresses;
-    router.dns.pinned = config.tun_control_addresses;
-    let router = Arc::new(router);
+    Ok(ports)
+}
+
+async fn spawn_proxy_listeners(
+    ports: BTreeMap<u16, u8>,
+    router: Arc<Router>,
+    ssh_monitor: Option<SshGatewayHandle>,
+) -> Result<RunningProxy> {
     let traffic = router.traffic.clone();
     let mut listeners = Vec::new();
     for (port, protocols) in ports {
@@ -1626,6 +2005,12 @@ pub(crate) async fn start(
             _ = monitor_ssh => "SSH 网关连接已断开".to_owned(),
         };
         shutdown.cancel();
+        let routing = router.current_routing();
+        for entry in &routing.gateways {
+            if let GatewayBindingState::Connected(rt) = &entry.state {
+                rt.cancel.cancel();
+            }
+        }
         router.http_pool.clear();
         acceptors.abort_all();
         while acceptors.join_next().await.is_some() {}
@@ -1640,6 +2025,124 @@ pub(crate) async fn start(
         traffic,
         router: running_router,
     })
+}
+
+pub(crate) async fn start(
+    json: &str,
+    ssh_id: Option<u32>,
+    page: Option<PageGateway>,
+) -> Result<RunningProxy> {
+    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
+    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    ensure!(config.rules.len() <= 10000, "代理规则过多");
+    ensure!(ssh_id.is_none() || page.is_none(), "网关配置无效");
+    validate_tun_addresses(&config)?;
+    let ports = collect_ports(&config)?;
+    let local_ports: HashSet<u16> = ports.keys().copied().collect();
+    let upstream = UpstreamRouter::parse(config.upstream, &local_ports)?;
+    let rules: RuleIndex = config
+        .rules
+        .into_iter()
+        .map(Rule::parse)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .collect();
+    let ssh_monitor = if let Some(id) = ssh_id {
+        Some(ssh_gateway_handle(id).await?)
+    } else {
+        None
+    };
+    let traffic = Arc::new(Traffic::default());
+    let runtime = if let Some(handle) = ssh_monitor.clone() {
+        Some(Arc::new(GatewayRuntime {
+            gateway: Arc::new(Gateway::Ssh(handle)),
+            cancel: CancellationToken::new(),
+            traffic: traffic.clone(),
+            identity: GatewayIdentity::Ssh(ssh_id.unwrap()),
+        }))
+    } else if let Some(gateway) = page {
+        let normalized_host = normalize_host(&gateway.server_host);
+        let pinned = config.tun_control_addresses.get(&normalized_host);
+        let identity = page_identity(&gateway, pinned);
+        let addresses = pinned.map(|ips| with_port(ips, gateway.server_port));
+        let connector = PageConnector::with_addresses(gateway, addresses)?;
+        Some(Arc::new(GatewayRuntime {
+            gateway: Arc::new(Gateway::Page(connector)),
+            cancel: CancellationToken::new(),
+            traffic: traffic.clone(),
+            identity,
+        }))
+    } else {
+        None
+    };
+    let runtime = runtime.context("所选网关不可用")?;
+    let mut gateway_traffics = HashMap::new();
+    gateway_traffics.insert(DEFAULT_GATEWAY_ID.to_owned(), traffic);
+    let tun_active = config.tun_active
+        || !config.tun_control_addresses.is_empty()
+        || !config.tun_local_addresses.is_empty();
+    let router = Router::from_table(
+        RoutingTable {
+            mode: config.mode,
+            global_gateway_id: Some(DEFAULT_GATEWAY_ID.to_owned()),
+            gateways: vec![GatewayEntry {
+                id: DEFAULT_GATEWAY_ID.to_owned(),
+                rules,
+                state: GatewayBindingState::Connected(runtime),
+            }],
+            upstream,
+            tun_active,
+            tun_local_addresses: config.tun_local_addresses,
+            version: 1,
+        },
+        local_ports,
+        gateway_traffics,
+    );
+    router.dns.set_pinned(config.tun_control_addresses);
+    spawn_proxy_listeners(ports, Arc::new(router), ssh_monitor).await
+}
+
+pub(crate) async fn start_multi(
+    json: &str,
+    gateways: Vec<ProxyGatewayBinding>,
+) -> Result<RunningProxy> {
+    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
+    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    validate_tun_addresses(&config)?;
+    let ports = collect_ports(&config)?;
+    let local_ports: HashSet<u16> = ports.keys().copied().collect();
+    let upstream = UpstreamRouter::parse(config.upstream, &local_ports)?;
+    let mut gateway_traffics = HashMap::new();
+    let entries = build_multi_entries(
+        config.gateways,
+        gateways,
+        &config.tun_control_addresses,
+        |id| {
+            gateway_traffics
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Traffic::default()))
+                .clone()
+        },
+    )
+    .await?;
+    let tun_active = config.tun_active
+        || !config.tun_control_addresses.is_empty()
+        || !config.tun_local_addresses.is_empty();
+    let router = Router::from_table(
+        RoutingTable {
+            mode: config.mode,
+            global_gateway_id: config.global_gateway_id,
+            gateways: entries,
+            upstream,
+            tun_active,
+            tun_local_addresses: config.tun_local_addresses,
+            version: 1,
+        },
+        local_ports,
+        gateway_traffics,
+    );
+    router.dns.set_pinned(config.tun_control_addresses);
+    spawn_proxy_listeners(ports, Arc::new(router), None).await
 }
 
 fn spawn(
@@ -1873,10 +2376,14 @@ async fn http(
         };
         // Only the local adapter requests an original-network decision, and
         // only for the literal destination address seen in an IP packet.
-        let allow_original_network = !router.dns.pinned.is_empty()
+        let routing = router.current_routing();
+        let allow_original_network = router.is_tun_active(&routing)
             && host.parse::<IpAddr>().is_ok()
             && req.headers().get(ADAPTER_ROUTE_HEADER) == Some(&HeaderValue::from_static("select"));
-        let mut target = match router
+        let DialedStream {
+            io: mut target,
+            cancel: gw_cancel,
+        } = match router
             .connect_or_use_original_network(
                 &host,
                 port,
@@ -1885,7 +2392,7 @@ async fn http(
             )
             .await
         {
-            Ok(Some(target)) => target,
+            Ok(Some(dialed)) => dialed,
             Ok(None) => {
                 let mut result = response(StatusCode::CONFLICT, "");
                 result
@@ -1904,13 +2411,22 @@ async fn http(
         spawn(&tracker, &token, async move {
             let _lease = lease;
             if let Ok(upgraded) = upgrade.await {
-                let _ = copy_bidirectional_with_sizes(
-                    &mut TokioIo::new(upgraded),
+                let mut client = TokioIo::new(upgraded);
+                let pump = copy_bidirectional_with_sizes(
+                    &mut client,
                     &mut target,
                     TUNNEL_BUFFER,
                     TUNNEL_BUFFER,
-                )
-                .await;
+                );
+                if let Some(gw_cancel) = gw_cancel {
+                    tokio::select! {
+                        biased;
+                        _ = gw_cancel.cancelled() => {},
+                        _ = pump => {},
+                    }
+                } else {
+                    let _ = pump.await;
+                }
             }
         });
         return Ok(Response::new(
@@ -1951,16 +2467,20 @@ async fn http(
     let req_is_http11 = req.version() == Version::HTTP_11;
     let normalized_host = normalize_host(&host);
     let result = async {
-        let (plan, used_version) = router.resolve_http_plan(&host, port).await?;
+        let (routing, plan, used_version) = router.resolve_http_plan(&host, port).await?;
         let pool_key = match &plan {
             HttpPlan::HttpUpstream(ep) => {
                 let absolute = format!("http://{raw_authority}{path}");
                 *req.uri_mut() = absolute.parse().context("Invalid proxy URI")?;
-                (ep.host.clone(), ep.port, used_version, true)
+                (ep.host.clone(), ep.port, used_version, true, None)
             }
-            HttpPlan::Origin(_) => {
+            HttpPlan::Origin(route) => {
                 *req.uri_mut() = path.parse().unwrap_or_else(|_| Uri::from_static("/"));
-                (normalized_host, port, used_version, false)
+                let gateway_id = match route {
+                    Route::Gateway(id) => Some(id.clone()),
+                    _ => None,
+                };
+                (normalized_host, port, used_version, false, gateway_id)
             }
         };
         let mut reused = None;
@@ -1975,11 +2495,22 @@ async fn http(
         let mut sender = if let Some(sender) = reused {
             sender
         } else {
-            let target = router.dial_http_plan(plan, &host, port).await?;
+            let DialedStream {
+                io: target,
+                cancel: gw_cancel,
+            } = router.dial_http_plan(&routing, plan, &host, port).await?;
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(target)).await?;
             spawn(&tracker, &token, async move {
-                let _ = connection.await;
+                if let Some(gw_cancel) = gw_cancel {
+                    tokio::select! {
+                        biased;
+                        _ = gw_cancel.cancelled() => {},
+                        _ = connection => {},
+                    }
+                } else {
+                    let _ = connection.await;
+                }
             });
             sender.ready().await?;
             sender
@@ -2074,10 +2605,28 @@ async fn socks(mut socket: TcpStream, router: Arc<Router>) -> Result<()> {
         .connect(&target.0, target.1, TrafficKind::Socks5)
         .await
     {
-        Ok(mut target) => {
+        Ok(DialedStream {
+            io: mut target,
+            cancel: gw_cancel,
+        }) => {
             socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            copy_bidirectional_with_sizes(&mut socket, &mut target, TUNNEL_BUFFER, TUNNEL_BUFFER)
-                .await?;
+            let pump = copy_bidirectional_with_sizes(
+                &mut socket,
+                &mut target,
+                TUNNEL_BUFFER,
+                TUNNEL_BUFFER,
+            );
+            if let Some(gw_cancel) = gw_cancel {
+                tokio::select! {
+                    biased;
+                    _ = gw_cancel.cancelled() => {},
+                    res = pump => {
+                        res?;
+                    }
+                }
+            } else {
+                pump.await?;
+            }
         }
         Err(_) => {
             socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;

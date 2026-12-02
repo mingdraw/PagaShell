@@ -216,7 +216,7 @@ async fn proxy_rules_cover_ipv4_ipv6_cidr_and_domain_boundaries() {
         "sub.EXAMPLE.COM.",
     ] {
         assert!(
-            matches!(router.route(host, 443).await.unwrap(), Route::Gateway),
+            matches!(router.route(host, 443).await.unwrap(), Route::Gateway(_)),
             "{host}"
         );
     }
@@ -232,7 +232,7 @@ async fn proxy_rules_cover_ipv4_ipv6_cidr_and_domain_boundaries() {
         "api-evil.test",
         "sub.exact.internal",
     ] {
-        assert!(!router.current_routing().rules.domain_matches(host));
+        assert!(!router.current_routing().domain_matches_any(host));
     }
     for value in ["10.0.0.0/33", "::/129", "256.0.0.1", "10.1/8", "::1%lo0"] {
         assert!(Rule::parse(RuleSpec {
@@ -248,7 +248,7 @@ async fn proxy_rules_cover_ipv4_ipv6_cidr_and_domain_boundaries() {
     );
     assert!(matches!(
         router.route("localhost", 80).await.unwrap(),
-        Route::Gateway
+        Route::Gateway(_)
     ));
 }
 
@@ -275,7 +275,7 @@ async fn direct_proxy_dials_the_same_addresses_it_used_for_ip_rules() {
         .connect("direct.invalid", address.port(), TrafficKind::Https)
         .await
         .unwrap();
-    stream.write_all(b"OK").await.unwrap();
+    stream.io.write_all(b"OK").await.unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
     let mut bytes = [0; 2];
     peer.read_exact(&mut bytes).await.unwrap();
@@ -292,7 +292,7 @@ async fn direct_proxy_dials_the_same_addresses_it_used_for_ip_rules() {
             .route("device.gateway.invalid", address.port())
             .await
             .unwrap(),
-        Route::Gateway
+        Route::Gateway(_)
     ));
 }
 
@@ -1210,7 +1210,7 @@ async fn proxy_chains_http_connect_and_socks_to_http_upstream_with_bypass_and_lo
             .route_with(&routing, "10.110.167.11", 31288, TrafficKind::Http)
             .await
             .unwrap(),
-        Route::Gateway
+        Route::Gateway(_)
     ));
     assert!(matches!(
         proxy
@@ -1335,4 +1335,315 @@ async fn proxy_page_relay_http_connect_and_socks_work_over_tls_and_plain_tcp() {
         echo_bytes(&mut again).await;
         proxy.stop().await;
     }
+}
+
+/// Minimal mock Page v1 relay that accepts one connection at a time and responds
+/// with a tagged HTTP/1.1 payload or raw echo so multi-gateway dispatch is verifiable.
+async fn start_tagged_page_relay(tag: &'static str) -> (Service, PageGateway) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut socket, _)) = accepted else { break; };
+                    connections.spawn(async move {
+                        // Read Page v1 open frame: u32 big-endian length + JSON payload.
+                        let Ok(len) = socket.read_u32().await else { return; };
+                        let mut frame = vec![0u8; len as usize];
+                        if socket.read_exact(&mut frame).await.is_err() {
+                            return;
+                        }
+                        // Reply with Page v1 ready frame.
+                        let ok = br#"{"version":1,"kind":"ready"}"#;
+                        let header = (ok.len() as u32).to_be_bytes();
+                        if socket.write_all(&header).await.is_err()
+                            || socket.write_all(ok).await.is_err()
+                        {
+                            return;
+                        }
+                        // Serve a single HTTP/1.1 or raw tunnel echo tagged with `tag`.
+                        let mut first = [0u8; 4];
+                        if socket.peek(&mut first).await.is_err() {
+                            return;
+                        }
+                        if first.starts_with(b"GET ") {
+                            let mut buf = [0u8; 4096];
+                            let Ok(n) = socket.read(&mut buf).await else { return; };
+                            if n == 0 {
+                                return;
+                            }
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{tag}",
+                                tag.len()
+                            );
+                            let _ = socket.write_all(reply.as_bytes()).await;
+                            // Keep alive briefly for a second pipelined/reused request.
+                            if let Ok(Ok(n2)) = timeout(Duration::from_secs(2), socket.read(&mut buf)).await {
+                                if n2 > 0 {
+                                    let _ = socket.write_all(reply.as_bytes()).await;
+                                }
+                            }
+                        } else {
+                            let mut buf = [0u8; 256];
+                            loop {
+                                match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let mut out = format!("{tag}:").into_bytes();
+                                        out.extend_from_slice(&buf[..n]);
+                                        if socket.write_all(&out).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    let gateway = PageGateway {
+        server_host: "127.0.0.1".into(),
+        server_port: address.port(),
+        client_id: format!("client-{tag}"),
+        token: format!("token-{tag}"),
+        server_fingerprint: String::new(),
+    };
+    (Service { address, task }, gateway)
+}
+
+async fn http_get_full(port: u16, target: &str) -> String {
+    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    socket
+        .write_all(
+            format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut out = String::new();
+    timeout(Duration::from_secs(3), socket.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn multi_gateway_priority_fail_closed_hot_reload_and_pool_isolation() {
+    let (_relay_a, page_a) = start_tagged_page_relay("gw-a").await;
+    let (_relay_b, page_b) = start_tagged_page_relay("gw-b").await;
+    let (origin, _origin_rx) = origin().await;
+    let proxy_port = port().await;
+
+    // 1. Start multi-gateway proxy with zero active gateways in rule mode: direct works.
+    let empty_cfg = json!({
+        "mode": "rule",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "gateways": []
+    })
+    .to_string();
+    let proxy = start_multi(&empty_cfg, vec![]).await.unwrap();
+    let direct_resp = http_get_full(proxy_port, &origin.address.to_string()).await;
+    assert!(direct_resp.contains("origin response"), "{direct_resp}");
+
+    // 2. Hot-add gw-a (priority 1) and gw-b (priority 2) with an overlapping suffix rule
+    //    plus distinct rules, and verify priority dispatch & per-gateway traffic.
+    let multi_cfg = json!({
+        "mode": "rule",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "gateways": [
+            {
+                "id": "gw-a",
+                "rules": [
+                    {"type": "domainSuffix", "value": "shared.internal"},
+                    {"type": "domainSuffix", "value": "alpha.internal"},
+                    {"type": "ip", "value": "10.10.0.0/16"}
+                ]
+            },
+            {
+                "id": "gw-b",
+                "rules": [
+                    {"type": "domainSuffix", "value": "shared.internal"},
+                    {"type": "domainSuffix", "value": "beta.internal"},
+                    {"type": "ip", "value": "10.20.0.0/16"}
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let bind_a = ProxyGatewayBinding {
+        gateway_id: "gw-a".into(),
+        ssh_gateway_id: None,
+        page_gateway: Some(page_a.clone()),
+    };
+    let bind_b = ProxyGatewayBinding {
+        gateway_id: "gw-b".into(),
+        ssh_gateway_id: None,
+        page_gateway: Some(page_b.clone()),
+    };
+    proxy
+        .update_routes(&multi_cfg, vec![bind_a.clone(), bind_b.clone()])
+        .await
+        .unwrap();
+
+    // Overlapping domain picks higher priority gw-a.
+    assert!(http_get_full(proxy_port, "app.shared.internal:80")
+        .await
+        .ends_with("gw-a"));
+    // Gateway B's own domain routes to gw-b.
+    assert!(http_get_full(proxy_port, "app.beta.internal:80")
+        .await
+        .ends_with("gw-b"));
+    // IP rules route to their respective gateways.
+    assert!(http_get_full(proxy_port, "10.10.1.5:80")
+        .await
+        .ends_with("gw-a"));
+    assert!(http_get_full(proxy_port, "10.20.1.5:80")
+        .await
+        .ends_with("gw-b"));
+
+    let (total_sent, total_recv, per_gw) = proxy.traffic_detail();
+    assert!(total_sent > 0 && total_recv > 0);
+    assert!(per_gw
+        .iter()
+        .any(|(id, sent, recv)| id == "gw-a" && *sent > 0 && *recv > 0));
+    assert!(per_gw
+        .iter()
+        .any(|(id, sent, recv)| id == "gw-b" && *sent > 0 && *recv > 0));
+
+    // 3. Keep an active CONNECT tunnel through gw-a while disabling gw-b:
+    //    gw-b's active tunnel closes, gw-a's stays alive, and gw-b's rules fail closed (502).
+    let mut tun_a = tunnel(proxy_port, "stream.alpha.internal:443").await;
+    tun_a.write_all(b"hi").await.unwrap();
+    let mut reply = [0u8; 7];
+    tun_a.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"gw-a:hi");
+
+    let mut tun_b = tunnel(proxy_port, "stream.beta.internal:443").await;
+    tun_b.write_all(b"yo").await.unwrap();
+    tun_b.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"gw-b:yo");
+
+    // Mark gw-b unavailable (omitted from live bindings) while keeping its rules in config.
+    proxy
+        .update_routes(&multi_cfg, vec![bind_a.clone()])
+        .await
+        .unwrap();
+
+    // gw-b's existing tunnel is cancelled promptly.
+    let mut eof_buf = [0u8; 16];
+    let b_closed = timeout(Duration::from_secs(2), tun_b.read(&mut eof_buf))
+        .await
+        .unwrap();
+    assert!(matches!(b_closed, Ok(0) | Err(_)));
+
+    // gw-a's existing tunnel keeps flowing uninterrupted!
+    tun_a.write_all(b"ok").await.unwrap();
+    tun_a.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"gw-a:ok");
+
+    // Fail-closed: requests matching gw-b's rules return 502 (never fall back to direct!).
+    let fail_closed = http_request(proxy_port, "app.beta.internal:80").await;
+    assert!(fail_closed.starts_with("HTTP/1.1 502"));
+
+    // 4. Global mode routes all traffic to the chosen globalGatewayId, and switching
+    //    globalGatewayId from gw-a to gw-b isolates HTTP keep-alive pools cleanly.
+    let global_a = json!({
+        "mode": "global",
+        "globalGatewayId": "gw-a",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "gateways": [
+            {"id": "gw-a", "rules": []},
+            {"id": "gw-b", "rules": []}
+        ]
+    })
+    .to_string();
+    proxy
+        .update_routes(&global_a, vec![bind_a.clone(), bind_b.clone()])
+        .await
+        .unwrap();
+    assert!(http_get_full(proxy_port, "10.99.99.99:80")
+        .await
+        .ends_with("gw-a"));
+
+    let global_b = json!({
+        "mode": "global",
+        "globalGatewayId": "gw-b",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "gateways": [
+            {"id": "gw-a", "rules": []},
+            {"id": "gw-b", "rules": []}
+        ]
+    })
+    .to_string();
+    proxy
+        .update_routes(&global_b, vec![bind_a.clone(), bind_b.clone()])
+        .await
+        .unwrap();
+    assert!(http_get_full(proxy_port, "10.99.99.99:80")
+        .await
+        .ends_with("gw-b"));
+
+    // 5. Dynamic TUN toggle updates allow_original_network (ADAPTER_ROUTE_HEADER) live.
+    let tun_on_cfg = json!({
+        "mode": "rule",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "tunActive": true,
+        "gateways": [
+            {"id": "gw-a", "rules": [{"type": "ip", "value": "10.10.0.0/16"}]}
+        ]
+    })
+    .to_string();
+    proxy
+        .update_routes(&tun_on_cfg, vec![bind_a])
+        .await
+        .unwrap();
+    let mut select_conn = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port))
+        .await
+        .unwrap();
+    select_conn
+        .write_all(
+            b"CONNECT 198.51.100.10:443 HTTP/1.1\r\nHost: 198.51.100.10:443\r\nx-pagashell-adapter-route: select\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let select_reply = header(&mut select_conn).await;
+    assert!(select_reply.starts_with("HTTP/1.1 409"));
+    assert!(select_reply
+        .to_ascii_lowercase()
+        .contains("x-pagashell-adapter-route: direct"));
+
+    proxy.stop().await;
 }

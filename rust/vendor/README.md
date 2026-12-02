@@ -89,6 +89,17 @@ future IronRDP rebases:
    - Tracks only the codec IDs on the wire since the last graphics reset, so a
      disconnect report can distinguish received codecs from negotiated support.
 
+## Local `netstack-smoltcp` patches (`rust/vendor/netstack-smoltcp/`)
+
+Vendored from upstream `netstack-smoltcp 0.2.5` (MIT license preserved in-tree)
+for the `pagashell-tun-helper` workspace member (`rust/virtual_adapter/`):
+
+- `src/tcp.rs`: guards against closing a newly accepted `TcpSocket` while still
+  in `SynReceived`, avoiding early-close stalls when clients pipeline or close
+  rapidly.
+- `src/udp.rs`: skips malformed IP/UDP frames cleanly inside the TUN receive
+  loop instead of aborting UDP forwarding.
+
 ## Testing & rebasing
 
 Regression tests in `rust/src/desktop.rs`, `rust/src/rdp.rs`,

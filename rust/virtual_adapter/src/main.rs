@@ -1,0 +1,910 @@
+mod config;
+mod dns;
+mod install;
+mod packet;
+mod platform;
+mod tun_device;
+mod underlay;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::net::IpAddr;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use ipnet::IpNet;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{
+    capture_routes, choose_addresses, is_valid_token, plan_compatible_with_addresses, prefixes,
+    route_samples, AddressSet, HostRoute, Plan,
+};
+use crate::packet::{PacketPlane, StackHandle};
+use crate::platform::{DnsUndo, NetworkLock, RouteUndo};
+use crate::underlay::{
+    original_control_routes, verify_route_selection, OriginalDirectDialer, SAMPLE4, SAMPLE6,
+};
+
+fn main() -> ExitCode {
+    #[cfg(unix)]
+    platform::reset_signal_state();
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 {
+        match args[1].as_str() {
+            "installation-status" => match install::inspect_installation() {
+                Ok(status) => {
+                    if serde_json::to_writer(std::io::stdout(), &status).is_ok()
+                        && std::io::stdout().write_all(b"\n").is_ok()
+                    {
+                        return ExitCode::SUCCESS;
+                    }
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            action @ ("install" | "uninstall") => match install::change_installation(action) {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "probe-installation" => match install::probe_installation() {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let res = runtime.block_on(run(&args[1..]));
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    if res.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+struct ActiveResources {
+    undo_dns: Option<DnsUndo>,
+    undo_routes: Option<RouteUndo>,
+    stack: Option<StackHandle>,
+    device: Option<std::sync::Arc<tun_rs::AsyncDevice>>,
+    darwin_owner_file: Option<String>,
+    _lock: Option<NetworkLock>,
+}
+
+impl ActiveResources {
+    fn new() -> Self {
+        Self {
+            undo_dns: None,
+            undo_routes: None,
+            stack: None,
+            device: None,
+            darwin_owner_file: None,
+            _lock: None,
+        }
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        let limit = Duration::from_secs(10);
+        if let Some(undo_dns) = &self.undo_dns {
+            undo_dns.undo(limit).await?;
+            self.undo_dns = None;
+        }
+        if let Some(undo_routes) = &self.undo_routes {
+            undo_routes.undo(limit).await?;
+            self.undo_routes = None;
+        }
+        if let Some(stack) = self.stack.take() {
+            stack.shutdown().await;
+        }
+        self.device = None;
+        if let Some(owner_file) = &self.darwin_owner_file {
+            if let Err(err) = fs::remove_file(owner_file) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err.into());
+                }
+            }
+            self.darwin_owner_file = None;
+        }
+        Ok(())
+    }
+}
+
+async fn send_line(writer: &mut tokio::net::tcp::OwnedWriteHalf, line: &str) {
+    let msg = format!("{line}\n");
+    let _ = timeout(Duration::from_secs(2), async {
+        let _ = writer.write_all(msg.as_bytes()).await;
+        let _ = writer.flush().await;
+    })
+    .await;
+}
+
+struct ActiveState {
+    plan: Plan,
+    addresses: AddressSet,
+    iface: String,
+    baseline_routes: Vec<HostRoute>,
+    applied_routes: Vec<String>,
+    control_routes: HashMap<String, String>,
+    plane: std::sync::Arc<PacketPlane>,
+}
+
+enum ControlCmd {
+    Stop,
+    Reconfigure(String),
+}
+
+async fn run(args: &[String]) -> Result<()> {
+    if args.len() != 3 || !is_valid_token(&args[1]) || !is_valid_token(&args[2]) {
+        bail!("invalid launch parameters");
+    }
+    let port: u16 = args[0]
+        .parse()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| anyhow::anyhow!("invalid control port"))?;
+    let worker_token = &args[1];
+    let app_token = &args[2];
+
+    let stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await??;
+    let (read_half, mut write_half) = stream.into_split();
+    send_line(&mut write_half, worker_token).await;
+
+    let mut reader = BufReader::new(read_half);
+    let mut plan_line = String::new();
+    let read_ok = timeout(
+        Duration::from_secs(8),
+        read_bounded_line(&mut reader, &mut plan_line, 1 << 20),
+    )
+    .await;
+    let mut plan = match read_ok {
+        Ok(Ok(true)) => match serde_json::from_str::<Plan>(&plan_line) {
+            Ok(p) => p,
+            Err(_) => {
+                send_line(&mut write_half, "rejected").await;
+                bail!("invalid control request");
+            }
+        },
+        _ => {
+            send_line(&mut write_half, "rejected").await;
+            bail!("invalid control request");
+        }
+    };
+    if plan.token != *app_token || plan.validate(cfg!(windows)).is_err() {
+        send_line(&mut write_half, "rejected").await;
+        bail!("invalid control request");
+    }
+
+    let signal_cancel = CancellationToken::new();
+    let run_cancel = signal_cancel.child_token();
+    spawn_signal_watcher(signal_cancel.clone());
+
+    let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCmd>(8);
+    let disconnected = CancellationToken::new();
+    {
+        let run_cancel = run_cancel.clone();
+        let disconnected = disconnected.clone();
+        tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match read_bounded_line(&mut reader, &mut line, 1 << 20).await {
+                    Ok(true) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed == "stop" {
+                            let _ = stop_tx.try_send(());
+                            let _ = cmd_tx.try_send(ControlCmd::Stop);
+                            run_cancel.cancel();
+                        } else if let Some(payload) = trimmed.strip_prefix("reconfigure ") {
+                            let _ = cmd_tx
+                                .send(ControlCmd::Reconfigure(payload.to_owned()))
+                                .await;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            disconnected.cancel();
+            run_cancel.cancel();
+        });
+    }
+
+    let mut resources = ActiveResources::new();
+    let mut active: Option<ActiveState> = None;
+    let result = tokio::select! {
+        biased;
+        _ = run_cancel.cancelled() => "failed",
+        res = timeout(Duration::from_secs(55), start_adapter(&plan, &mut resources, &mut active)) => {
+            res.unwrap_or("failed")
+        }
+    };
+
+    send_line(&mut write_half, result).await;
+    if plan.restore {
+        return Ok(());
+    }
+    if result == "ready" {
+        while !run_cancel.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = run_cancel.cancelled() => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(ControlCmd::Reconfigure(raw)) => {
+                        let reply = if let Some(state) = active.as_mut() {
+                            timeout(
+                                Duration::from_secs(45),
+                                reconfigure_adapter(&raw, app_token, state, &mut resources),
+                            )
+                            .await
+                            .unwrap_or("reconfigure-failed:timeout")
+                        } else {
+                            "reconfigure-failed:failed"
+                        };
+                        send_line(&mut write_half, reply).await;
+                    }
+                    Some(ControlCmd::Stop) | None => break,
+                }
+            }
+        }
+    }
+
+    // Consume the stop command that triggered this attempt. A later
+    // command explicitly retries if the platform could not undo DNS.
+    let _ = stop_rx.try_recv();
+    loop {
+        if resources.rollback().await.is_ok() {
+            send_line(&mut write_half, "stopped").await;
+            return Ok(());
+        }
+        send_line(&mut write_half, "restore-failed").await;
+        tokio::select! {
+            biased;
+            _ = signal_cancel.cancelled() => {
+                let _ = resources.rollback().await;
+                return Ok(());
+            }
+            _ = disconnected.cancelled() => {
+                let _ = resources.rollback().await;
+                return Ok(());
+            }
+            item = stop_rx.recv() => {
+                if item.is_none() {
+                    let _ = resources.rollback().await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    limit: usize,
+) -> Result<bool> {
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if bytes.len() + pos + 1 > limit {
+                bail!("control line too large");
+            }
+            bytes.extend_from_slice(&buf[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if bytes.len() + buf.len() > limit {
+            bail!("control line too large");
+        }
+        let len = buf.len();
+        bytes.extend_from_slice(buf);
+        reader.consume(len);
+    }
+    *out = String::from_utf8(bytes)?;
+    Ok(true)
+}
+
+fn spawn_signal_watcher(cancel: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        cancel.cancel();
+    });
+}
+
+async fn start_adapter(
+    plan: &Plan,
+    resources: &mut ActiveResources,
+    active_out: &mut Option<ActiveState>,
+) -> &'static str {
+    let deadline = Instant::now() + Duration::from_secs(55);
+    let rem = || deadline.saturating_duration_since(Instant::now());
+
+    let lock = match lock_for_plan(plan.restore, rem()).await {
+        Ok(lock) => lock,
+        Err(_) => return "conflict",
+    };
+    resources._lock = Some(lock);
+
+    if plan.restore {
+        return match platform::recover_network(plan, rem()).await {
+            Ok(()) => "stopped",
+            Err(_) => "restore-failed",
+        };
+    }
+
+    let current = match platform::read_routes(rem()).await {
+        Ok(routes) => routes,
+        Err(_) => return "failed",
+    };
+    let Some(addresses) = choose_addresses(plan, &current) else {
+        return "conflict";
+    };
+    let routes = match capture_routes(plan, addresses, &current) {
+        Ok(routes) => routes,
+        Err(_) => return "conflict",
+    };
+    let direct = match OriginalDirectDialer::discover(&current, rem()).await {
+        Ok(dialer) => dialer,
+        Err(_) => return "conflict",
+    };
+    let control_routes = match original_control_routes(&plan.control_ips, rem()).await {
+        Ok(map) => map,
+        Err(_) => return "conflict",
+    };
+    let iface = match platform::choose_interface(plan.interface_id()) {
+        Ok(name) => name,
+        Err(_) => return "failed",
+    };
+    let probe = plan.probe_domain();
+    if plan.has_dns() && platform::check_dns(plan, &probe, rem()).await.is_err() {
+        return "conflict";
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match write_darwin_owner(plan, addresses, &iface) {
+            Ok(path) => resources.darwin_owner_file = Some(path),
+            Err(_) => return "failed",
+        }
+    }
+
+    let driver_guard = match platform::verify_driver() {
+        Ok(guard) => guard,
+        Err(_) => return "driver",
+    };
+    let opened = tun_device::open_async(&iface, 1500);
+    drop(driver_guard);
+    let device = match opened {
+        Ok(dev) => dev,
+        Err(_) => return "driver",
+    };
+    let actual_name = device.name().unwrap_or_default();
+    resources.device = Some(device.clone());
+
+    if !actual_name.eq_ignore_ascii_case(&iface)
+        || platform::configure_interface(&iface, addresses, rem())
+            .await
+            .is_err()
+        || wait_for_interface(addresses, &iface, rem()).await.is_err()
+    {
+        return "failed";
+    }
+
+    let plane = PacketPlane::new(plan.clone(), addresses, direct);
+    let stack = match plane.clone().attach_device(device) {
+        Ok(handle) => handle,
+        Err(_) => return "failed",
+    };
+    resources.stack = Some(stack);
+
+    let (route_undo, route_res) = platform::configure_routes(&iface, &routes, rem()).await;
+    resources.undo_routes = Some(route_undo);
+    if route_res.is_err() {
+        return "conflict";
+    }
+
+    if wait_for_routes(
+        &iface,
+        &routes,
+        plan,
+        addresses,
+        &current,
+        &control_routes,
+        rem(),
+    )
+    .await
+    .is_err()
+    {
+        return "failed";
+    }
+
+    if plan.has_dns() {
+        let (dns_undo, dns_res) =
+            platform::configure_dns(plan, &probe, &iface, addresses.dns, rem()).await;
+        resources.undo_dns = dns_undo;
+        let fake4 = IpNet::from_str(addresses.fake4).expect("valid fake4");
+        if dns_res.is_err() || !wait_for_dns(&probe, fake4, rem()).await {
+            return "dns";
+        }
+    }
+
+    *active_out = Some(ActiveState {
+        plan: plan.clone(),
+        addresses,
+        iface,
+        baseline_routes: current,
+        applied_routes: routes,
+        control_routes,
+        plane,
+    });
+    "ready"
+}
+
+fn route_delta(old_routes: &[String], new_routes: &[String]) -> (Vec<String>, Vec<String>) {
+    let old_set: HashSet<IpNet> = prefixes(old_routes).into_iter().collect();
+    let new_set: HashSet<IpNet> = prefixes(new_routes).into_iter().collect();
+    let to_add: Vec<String> = new_routes
+        .iter()
+        .filter(|r| IpNet::from_str(r).is_ok_and(|p| !old_set.contains(&p.trunc())))
+        .cloned()
+        .collect();
+    let to_remove: Vec<String> = old_routes
+        .iter()
+        .filter(|r| IpNet::from_str(r).is_ok_and(|p| !new_set.contains(&p.trunc())))
+        .cloned()
+        .collect();
+    (to_add, to_remove)
+}
+
+async fn restore_route_delta(
+    iface: &str,
+    undo_routes: &mut Option<RouteUndo>,
+    added: &[String],
+    removed: &[String],
+    limit: Duration,
+) {
+    if !removed.is_empty() {
+        let (restored_undo, _) = platform::configure_routes(iface, removed, limit).await;
+        if let Some(undo) = undo_routes.as_mut() {
+            undo.merge(restored_undo);
+        }
+    }
+    if !added.is_empty() {
+        if let Some(undo) = undo_routes.as_mut() {
+            let _ = undo.remove_routes(added, limit).await;
+        }
+    }
+}
+
+async fn reconfigure_adapter(
+    raw_json: &str,
+    app_token: &str,
+    active: &mut ActiveState,
+    resources: &mut ActiveResources,
+) -> &'static str {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let rem = || deadline.saturating_duration_since(Instant::now());
+
+    let Ok(mut next_plan) = serde_json::from_str::<Plan>(raw_json) else {
+        return "reconfigure-failed:invalid";
+    };
+    if next_plan.token != app_token
+        || next_plan.id != active.plan.id
+        || next_plan.restore
+        || next_plan.port != active.plan.port
+        || next_plan.validate(cfg!(windows)).is_err()
+    {
+        return "reconfigure-failed:invalid";
+    }
+    if !plan_compatible_with_addresses(&next_plan, active.addresses, &active.baseline_routes) {
+        return "reconfigure-failed:conflict";
+    }
+    let Ok(next_routes) = capture_routes(&next_plan, active.addresses, &active.baseline_routes)
+    else {
+        return "reconfigure-failed:conflict";
+    };
+
+    let (to_add, to_remove) = route_delta(&active.applied_routes, &next_routes);
+    if !to_add.is_empty() {
+        let (added_undo, res) = platform::configure_routes(&active.iface, &to_add, rem()).await;
+        if res.is_err() {
+            let _ = added_undo.undo(Duration::from_secs(8)).await;
+            return "reconfigure-failed:conflict";
+        }
+        if let Some(undo) = resources.undo_routes.as_mut() {
+            undo.merge(added_undo);
+        } else {
+            resources.undo_routes = Some(added_undo);
+        }
+    }
+    if !to_remove.is_empty() {
+        let remove_res = match resources.undo_routes.as_mut() {
+            Some(undo) => undo.remove_routes(&to_remove, rem()).await,
+            None => Ok(()),
+        };
+        if remove_res.is_err() {
+            restore_route_delta(
+                &active.iface,
+                &mut resources.undo_routes,
+                &to_add,
+                &to_remove,
+                Duration::from_secs(8),
+            )
+            .await;
+            return "reconfigure-failed:failed";
+        }
+    }
+    if (!to_add.is_empty() || !to_remove.is_empty())
+        && wait_for_routes(
+            &active.iface,
+            &next_routes,
+            &next_plan,
+            active.addresses,
+            &active.baseline_routes,
+            &active.control_routes,
+            rem(),
+        )
+        .await
+        .is_err()
+    {
+        restore_route_delta(
+            &active.iface,
+            &mut resources.undo_routes,
+            &to_add,
+            &to_remove,
+            Duration::from_secs(8),
+        )
+        .await;
+        return "reconfigure-failed:conflict";
+    }
+
+    // Update PacketPlane & SplitDns before verifying any newly configured DNS rules.
+    active.plane.update_plan(next_plan.clone());
+
+    let dns_changed = active.plan.dns_signature() != next_plan.dns_signature();
+    if dns_changed {
+        let previous_dns = resources.undo_dns.take();
+        if let Some(undo) = previous_dns {
+            if undo.undo(rem()).await.is_err() {
+                resources.undo_dns = Some(undo);
+                active.plane.update_plan(active.plan.clone());
+                restore_route_delta(
+                    &active.iface,
+                    &mut resources.undo_routes,
+                    &to_add,
+                    &to_remove,
+                    Duration::from_secs(8),
+                )
+                .await;
+                return "reconfigure-failed:dns";
+            }
+        }
+        if next_plan.has_dns() {
+            let probe = next_plan.probe_domain();
+            let dns_err: Option<&'static str> = if platform::check_dns(&next_plan, &probe, rem())
+                .await
+                .is_err()
+            {
+                Some("reconfigure-failed:conflict")
+            } else {
+                let (dns_undo, dns_res) = platform::configure_dns(
+                    &next_plan,
+                    &probe,
+                    &active.iface,
+                    active.addresses.dns,
+                    rem(),
+                )
+                .await;
+                let fake4 = IpNet::from_str(active.addresses.fake4).expect("valid fake4");
+                if dns_res.is_err() || !wait_for_dns(&probe, fake4, rem()).await {
+                    if let Some(partial) = dns_undo {
+                        let _ = partial.undo(Duration::from_secs(8)).await;
+                    }
+                    Some("reconfigure-failed:dns")
+                } else {
+                    resources.undo_dns = dns_undo;
+                    None
+                }
+            };
+            if let Some(code) = dns_err {
+                active.plane.update_plan(active.plan.clone());
+                if active.plan.has_dns() {
+                    let old_probe = active.plan.probe_domain();
+                    let (restored_dns, _) = platform::configure_dns(
+                        &active.plan,
+                        &old_probe,
+                        &active.iface,
+                        active.addresses.dns,
+                        Duration::from_secs(8),
+                    )
+                    .await;
+                    resources.undo_dns = restored_dns;
+                }
+                restore_route_delta(
+                    &active.iface,
+                    &mut resources.undo_routes,
+                    &to_add,
+                    &to_remove,
+                    Duration::from_secs(8),
+                )
+                .await;
+                return code;
+            }
+        }
+    }
+
+    if let Ok(resolved_controls) = original_control_routes(&next_plan.control_ips, rem()).await {
+        for (ip, iface_name) in resolved_controls {
+            if !iface_name.is_empty() && !iface_name.eq_ignore_ascii_case(&active.iface) {
+                active.control_routes.entry(ip).or_insert(iface_name);
+            }
+        }
+    }
+    active.plan = next_plan;
+    active.applied_routes = next_routes;
+    "reconfigured"
+}
+
+#[cfg(target_os = "macos")]
+fn write_darwin_owner(plan: &Plan, addresses: AddressSet, iface: &str) -> Result<String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let target = plan.darwin_owner_file();
+    let draft = format!("{target}.pending");
+    let link4 = addresses
+        .link4
+        .split_once('/')
+        .map_or(addresses.link4, |(ip, _)| ip);
+    let link6 = addresses
+        .link6
+        .split_once('/')
+        .map_or(addresses.link6, |(ip, _)| ip);
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&draft)
+        .and_then(|mut f| write!(f, "{iface}\n{link4} {link6}"));
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&draft);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&draft, &target) {
+        let _ = fs::remove_file(&draft);
+        return Err(err.into());
+    }
+    Ok(target)
+}
+
+async fn lock_for_plan(recovery: bool, limit: Duration) -> Result<NetworkLock> {
+    if !recovery {
+        return platform::lock_network();
+    }
+    // The previous helper may still be rolling back after its socket closed.
+    let deadline = Instant::now() + limit.min(Duration::from_secs(12));
+    loop {
+        match platform::lock_network() {
+            Ok(lock) => return Ok(lock),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+}
+
+async fn wait_for_interface(addresses: AddressSet, iface: &str, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    let want4 = IpAddr::from_str(
+        addresses
+            .link4
+            .split_once('/')
+            .map_or(addresses.link4, |(ip, _)| ip),
+    )?;
+    let want6 = IpAddr::from_str(
+        addresses
+            .link6
+            .split_once('/')
+            .map_or(addresses.link6, |(ip, _)| ip),
+    )?;
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Ok(device) = platform::interface_by_name(iface) {
+            if device.up && device.addrs.contains(&want4) && device.addrs.contains(&want6) {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for interface {iface}");
+        }
+    }
+}
+
+async fn wait_for_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        if platform::verify_dns(probe, fake, rem).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
+async fn wait_for_routes(
+    iface: &str,
+    routes: &[String],
+    plan: &Plan,
+    addresses: AddressSet,
+    original: &[HostRoute],
+    control_routes: &HashMap<String, String>,
+    limit: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    let want = prefixes(routes);
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            bail!("timed out waiting for routes");
+        }
+        let Ok(records) = platform::read_routes(rem).await else {
+            continue;
+        };
+        let mut matches = HashSet::new();
+        for record in records {
+            if record.iface.eq_ignore_ascii_case(iface) {
+                if record.block.prefix_len() == 0 {
+                    bail!("unexpected default route");
+                }
+                matches.insert(record.block);
+            }
+        }
+        if want.iter().all(|target| matches.contains(target)) {
+            let mut explicit = plan.routes.clone();
+            explicit.push(format!("{}/32", addresses.dns));
+            explicit.push(addresses.fake4.to_string());
+            explicit.push(addresses.fake6.to_string());
+            let mut capture = route_samples(&explicit);
+            for sample in [SAMPLE4, SAMPLE6] {
+                let ip = IpAddr::from_str(sample)?;
+                let mut owned = want.iter().any(|route| route.contains(&ip));
+                for route in original {
+                    if route.block.prefix_len() > 1 && route.block.contains(&ip) {
+                        owned = false;
+                    }
+                }
+                if owned {
+                    capture.push(sample.to_string());
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            return verify_route_selection(iface, &capture, &plan.control_ips, control_routes, rem)
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ADDRESS_SETS;
+
+    #[test]
+    fn route_delta_computes_added_and_removed_prefixes_only() {
+        let old = vec![
+            "0.0.0.0/1".to_string(),
+            "128.0.0.0/1".to_string(),
+            "10.10.0.0/16".to_string(),
+        ];
+        let new = vec![
+            "0.0.0.0/1".to_string(),
+            "128.0.0.0/1".to_string(),
+            "10.20.0.0/16".to_string(),
+        ];
+        let (to_add, to_remove) = route_delta(&old, &new);
+        assert_eq!(to_add, vec!["10.20.0.0/16"]);
+        assert_eq!(to_remove, vec!["10.10.0.0/16"]);
+    }
+
+    #[test]
+    fn split_dns_update_plan_preserves_existing_fake_ips_and_applies_new_suffixes() {
+        let initial = Plan {
+            id: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            port: 18080,
+            suffix: vec!["alpha.internal".into()],
+            ..Plan::default()
+        };
+        let dns = crate::dns::SplitDns::new(initial, ADDRESS_SETS[0]);
+        let ip_a = dns.address("app.alpha.internal", false).unwrap();
+
+        let updated = Plan {
+            id: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            port: 18080,
+            suffix: vec!["alpha.internal".into(), "beta.internal".into()],
+            ..Plan::default()
+        };
+        dns.update_plan(updated);
+
+        // Existing synthetic IP mapping stays valid after live plan update.
+        assert_eq!(
+            dns.name_for(ip_a),
+            (Some("app.alpha.internal".to_string()), true)
+        );
+        // Newly added suffix matches in SplitDns queries.
+        let query = crate::dns::DnsQuery {
+            id: 42,
+            rd: true,
+            opcode: 0,
+            question: crate::dns::DnsQuestion {
+                raw_name: "svc.beta.internal".into(),
+                qtype: crate::dns::DNS_TYPE_A,
+                qclass: crate::dns::DNS_CLASS_IN,
+            },
+        };
+        assert!(dns.answer_query(&query, true).is_some());
+    }
+}

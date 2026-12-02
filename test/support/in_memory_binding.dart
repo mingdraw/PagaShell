@@ -13,13 +13,16 @@ import 'package:pagashell/application/identities/identity_folder_controller.dart
 import 'package:pagashell/application/identities/identity_tree_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
+import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
+import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
+import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
 import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
@@ -59,6 +62,7 @@ class InMemoryBinding extends Bindings {
   InMemoryBinding({
     SettingsRepository? settingsRepository,
     this.sshEngine = const _StubEngine(),
+    this.globalProxyEngine,
     this.rdpEngine,
     this.vncEngine,
     this.knownHosts,
@@ -76,6 +80,7 @@ class InMemoryBinding extends Bindings {
 
   final SettingsRepository settingsRepository;
   final SshEngine sshEngine;
+  final GlobalDynamicProxyEngine? globalProxyEngine;
   final RdpEngine? rdpEngine;
   final VncEngine? vncEngine;
   final KnownHostRepository? knownHosts;
@@ -133,6 +138,22 @@ class InMemoryBinding extends Bindings {
         sessions: sessions,
       ),
     );
+    final proxyEngine =
+        globalProxyEngine ??
+        (sshEngine is GlobalDynamicProxyEngine
+            ? sshEngine as GlobalDynamicProxyEngine
+            : const _StubEngine());
+    final globalProxy = Get.put(
+      GlobalDynamicProxyController(
+        engine: proxyEngine,
+        settingsRepository: settingsRepository,
+        gateways: gateways,
+        knownHosts: knownHosts,
+        systemProxy: systemProxy,
+        proxyTun: proxyTun,
+      ),
+    );
+    gateways.onGatewayRemoving = globalProxy.handleGatewayRemoving;
     final gatewayFolderController = Get.put(
       GatewayFolderController(
         folderRepository: gatewayFolders,
@@ -263,6 +284,7 @@ class InMemoryBinding extends Bindings {
         settings: settings,
         sessions: sessions,
         mcp: mcp,
+        globalProxy: globalProxy,
       ),
     );
   }
@@ -305,7 +327,7 @@ class _InMemoryMcpServerHandle implements McpServerHandle {
   }
 }
 
-class _StubEngine implements SshEngine {
+class _StubEngine implements SshEngine, GlobalDynamicProxyEngine {
   const _StubEngine();
 
   @override
@@ -315,5 +337,22 @@ class _StubEngine implements SshEngine {
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+  }) => throw const SshEngineException('测试桩不建立真实连接');
+
+  @override
+  Future<ProxyGatewaySession> connectSshGateway(
+    SshGateway gateway, {
+    List<String> directAddresses = const [],
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+  }) => throw const SshEngineException('测试桩不建立真实连接');
+
+  @override
+  Future<GlobalDynamicProxySession> startGlobalProxy(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
   }) => throw const SshEngineException('测试桩不建立真实连接');
 }

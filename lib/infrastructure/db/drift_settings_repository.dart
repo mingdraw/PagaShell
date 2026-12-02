@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
+import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
@@ -26,6 +27,7 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _automaticUpdatesKey = 'automatic_updates';
   static const _proxySettingsKey = 'proxy_settings';
   static const _customQuickCommandsKey = 'custom_quick_commands';
+  static const _globalDynamicProxyKey = 'global_dynamic_proxy_config';
 
   @override
   Future<bool> readCloseTerminalOnDisconnect() async {
@@ -310,4 +312,34 @@ class DriftSettingsRepository implements SettingsRepository {
           value: jsonEncode([for (final group in groups) group.toJson()]),
         ),
       );
+
+  @override
+  Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async {
+    final row = await (_db.select(
+      _db.appSettings,
+    )..where((s) => s.key.equals(_globalDynamicProxyKey))).getSingleOrNull();
+    if (row == null) return null;
+    try {
+      final Object? decoded = jsonDecode(row.value);
+      if (decoded is Map<String, dynamic>) {
+        return GlobalDynamicProxyConfig.fromJson(decoded);
+      }
+    } on Object {
+      // Fall back to defaults / migration if stored JSON was corrupted.
+    }
+    return null;
+  }
+
+  @override
+  Future<void> saveGlobalDynamicProxyConfig(GlobalDynamicProxyConfig config) {
+    config.validate();
+    return _db
+        .into(_db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: _globalDynamicProxyKey,
+            value: jsonEncode(config.toJson()),
+          ),
+        );
+  }
 }

@@ -10,6 +10,7 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
 import '../../domain/entities/forward_port.dart';
+import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/entities/proxy_config.dart';
@@ -68,8 +69,59 @@ class RustSshEngine
         SshEngine,
         PrivateKeyValidator,
         GatewayForwardEngine,
-        DynamicProxyEngine {
+        DynamicProxyEngine,
+        GlobalDynamicProxyEngine {
   const RustSshEngine();
+
+  @override
+  Future<ProxyGatewaySession> connectSshGateway(
+    SshGateway gateway, {
+    List<String> directAddresses = const [],
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+  }) async {
+    final session = await _connect(
+      gateway.host,
+      gateway.credentials,
+      verifyHostKey: verifyHostKey,
+      cancelled: cancelled,
+      directAddresses: directAddresses,
+    ) as _RustEngineSession;
+    return _RustProxyGatewaySession(session);
+  }
+
+  @override
+  Future<GlobalDynamicProxySession> startGlobalProxy(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async {
+    config.validate(forStart: true);
+    final tunLocalAddresses = await _readTunLocalAddresses(tunActive);
+    final bindings = _buildGatewayBindings(gateways);
+    try {
+      final id = await proxy.proxyStartMulti(
+        configJson: jsonEncode(
+          config.toMultiEngineJson(
+            gateways: [
+              for (final gateway in gateways)
+                (id: gateway.gatewayId, rules: gateway.rules),
+            ],
+            upstream: upstream,
+            tunActive: tunActive,
+            tunControlAddresses: tunControlAddresses,
+            tunLocalAddresses: tunLocalAddresses,
+          ),
+        ),
+        gateways: bindings,
+      );
+      return _RustGlobalProxySession(id);
+    } on AnyhowException catch (e) {
+      throw SshEngineException(e.message.split('\n').first, e);
+    }
+  }
 
   @override
   Future<DynamicProxySession> startProxy(
@@ -2003,6 +2055,131 @@ class _RustProxySession
       await gateway?.close();
     }
   }();
+}
+
+Future<List<String>> _readTunLocalAddresses(bool tunActive) async {
+  if (!tunActive) return const [];
+  final interfaces = await NetworkInterface.list(
+    includeLoopback: true,
+    includeLinkLocal: true,
+  );
+  return {
+    for (final interface in interfaces)
+      for (final address in interface.addresses)
+        InternetAddress.fromRawAddress(address.rawAddress).address,
+  }.toList(growable: false);
+}
+
+class _RustProxyGatewaySession implements ProxyGatewaySession {
+  _RustProxyGatewaySession(this._session) {
+    done = proxy
+        .proxyWaitSshGateway(sshGatewayId: _session._sessionId)
+        .then<void>(
+          (_) {},
+          onError: (Object _) {
+            // Treat missing handle after teardown as closed.
+          },
+        );
+  }
+
+  final _RustEngineSession _session;
+
+  @override
+  late final Future<void> done;
+
+  @override
+  Future<void> close() => _session.close();
+}
+
+List<proxy.ProxyGatewayBinding> _buildGatewayBindings(
+  List<ProxyGatewayRoute> gateways,
+) {
+  final bindings = <proxy.ProxyGatewayBinding>[];
+  for (final route in gateways) {
+    final ssh = route.sshSession;
+    final pageGw = route.pageGateway;
+    if (ssh == null && pageGw == null) continue;
+    if (ssh != null && ssh is! _RustProxyGatewaySession) {
+      throw const SshEngineException('网关会话类型无效');
+    }
+    bindings.add(
+      proxy.ProxyGatewayBinding(
+        gatewayId: route.gatewayId,
+        sshGatewayId: ssh is _RustProxyGatewaySession
+            ? ssh._session._sessionId
+            : null,
+        pageGateway: pageGw == null ? null : _pageSettings(pageGw),
+      ),
+    );
+  }
+  return bindings;
+}
+
+class _RustGlobalProxySession implements GlobalDynamicProxySession {
+  _RustGlobalProxySession(this.id) {
+    done = proxy.proxyWait(proxyId: id).then((error) {
+      if (error != null) throw SshEngineException(error);
+    });
+  }
+
+  final int id;
+  @override
+  late final Future<void> done;
+  Future<void>? _closing;
+
+  @override
+  Future<ProxyTrafficSnapshot?> readTraffic() async {
+    final traffic = await proxy.proxyTraffic(proxyId: id);
+    if (traffic == null) return null;
+    return ProxyTrafficSnapshot(
+      sent: traffic.sent.toInt(),
+      received: traffic.received.toInt(),
+      gateways: [
+        for (final entry in traffic.gateways)
+          ProxyGatewayTrafficSnapshot(
+            gatewayId: entry.gatewayId,
+            sent: entry.sent.toInt(),
+            received: entry.received.toInt(),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Future<void> updateRoutes(
+    GlobalDynamicProxyConfig config, {
+    required List<ProxyGatewayRoute> gateways,
+    UpstreamProxyConfig? upstream,
+    bool tunActive = false,
+    Map<String, List<String>> tunControlAddresses = const {},
+  }) async {
+    config.validate();
+    final tunLocalAddresses = await _readTunLocalAddresses(tunActive);
+    final bindings = _buildGatewayBindings(gateways);
+    try {
+      await proxy.proxyUpdateRoutes(
+        proxyId: id,
+        configJson: jsonEncode(
+          config.toMultiEngineJson(
+            gateways: [
+              for (final gateway in gateways)
+                (id: gateway.gatewayId, rules: gateway.rules),
+            ],
+            upstream: upstream,
+            tunActive: tunActive,
+            tunControlAddresses: tunControlAddresses,
+            tunLocalAddresses: tunLocalAddresses,
+          ),
+        ),
+        gateways: bindings,
+      );
+    } on AnyhowException catch (e) {
+      throw SshEngineException(e.message.split('\n').first, e);
+    }
+  }
+
+  @override
+  Future<void> close() => _closing ??= proxy.proxyStop(proxyId: id);
 }
 
 class _RustPageForwardSession implements PortForwardSession {

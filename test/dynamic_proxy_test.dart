@@ -28,6 +28,7 @@ import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/proxy/clash_extension_dialog.dart';
+import 'package:pagashell/presentation/proxy/dynamic_proxy_center_panel.dart';
 import 'package:pagashell/presentation/proxy/dynamic_proxy_panel.dart';
 import 'package:pagashell/presentation/proxy/v2ray_extension_dialog.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -71,6 +72,21 @@ class _Tun implements ProxyTun, ProxyTunLease {
   Future<ProxyTunLease> prepare(ProxyConfig config) async {
     events.add('prepare');
     return this;
+  }
+
+  @override
+  Future<ProxyTunLease> prepareGlobal(TunRoutingSpec spec) async {
+    events.add('prepare');
+    return this;
+  }
+
+  @override
+  Future<Map<String, List<String>>> reconfigure(
+    TunRoutingSpec spec, {
+    required Iterable<String> controlHosts,
+  }) async {
+    events.add('reconfigure');
+    return prepareControlHosts(controlHosts);
   }
 
   @override
@@ -328,22 +344,33 @@ void main() {
     });
   }
 
-  testWidgets('网关右键打开独立动态代理标签，重复打开复用且不读取凭据', (tester) async {
+  testWidgets('侧栏网关无动态代理入口，顶栏按钮直接打开全局动态代理中心页签且不读取凭据', (tester) async {
     final (engine, secrets, sessions) = await pump(tester);
     await tester.tap(find.text(_gateway.name), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
-    expect(find.widgetWithText(shadcn.MenuButton, '动态代理'), findsOneWidget);
-    await tester.tap(find.text('动态代理'));
+    expect(find.widgetWithText(shadcn.MenuButton, '动态代理'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('global-proxy-header-button')));
+    await tester.pumpAndSettle();
+    expect(
+      sessions.sessions.single.id,
+      SessionController.globalDynamicProxySessionId,
+    );
+    expect(sessions.sessions.single.title, '动态代理中心');
     expect(sessions.sessions.single.kind, SessionKind.dynamicProxy);
     expect(sessions.sessions.single.phase, SessionPhase.closed);
-    expect(sessions.openProxy(_gateway), sessions.sessions.single.id);
+    expect(find.byType(DynamicProxyCenterPanel), findsOneWidget);
+    expect(
+      sessions.openGlobalDynamicProxy(),
+      SessionController.globalDynamicProxySessionId,
+    );
     sessions.openForward(_gateway);
     expect(sessions.sessions, hasLength(2));
-    sessions.openProxy(_gateway);
+    sessions.openGlobalDynamicProxy();
     await tester.pumpAndSettle();
-    expect(find.byType(DynamicProxyPanel), findsOneWidget);
-    expect(find.byType(shadcn.RadioCard<ProxyMode>), findsNWidgets(2));
+    expect(find.byType(DynamicProxyCenterPanel), findsOneWidget);
     expect(find.text('直连'), findsNothing);
     expect(engine.proxies, isEmpty);
     expect(secrets.reads, 0);
