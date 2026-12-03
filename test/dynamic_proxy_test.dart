@@ -272,8 +272,7 @@ void main() {
           'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
       'packages/shadcn_flutter/LucideIcons':
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      'FiraCode Nerd Font Mono':
-          'assets/fonts/FiraCodeNerdFontMono-Regular.ttf',
+      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
     }.entries) {
       await (FontLoader(f.key)..addFont(rootBundle.load(f.value))).load();
     }

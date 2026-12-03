@@ -2,14 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/sidebar_state.dart';
+import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/rdp/rdp_preferences.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
+import '../../domain/terminal/system_font_provider.dart';
 import '../../domain/vault/secret_store.dart';
 import 'settings_load_error.dart';
 
@@ -31,12 +34,16 @@ class SettingsController extends GetxController {
   SettingsController({
     required this._repository,
     this._secretStore,
+    this._systemFontProvider,
     RdpPreferences rdpDefaults = const RdpPreferences(),
-  }) : rdpPerformanceMode = rdpDefaults.performanceMode.obs,
+  }) : _platform = defaultTargetPlatform,
+       rdpPerformanceMode = rdpDefaults.performanceMode.obs,
        rdpHardwareAcceleration = rdpDefaults.hardwareAcceleration.obs;
 
   final SettingsRepository _repository;
   final SecretStore? _secretStore;
+  final SystemFontProvider? _systemFontProvider;
+  final TargetPlatform _platform;
   final themeMode = AppThemeMode.system.obs;
   final languageCode = RxnString();
   final savingLanguage = false.obs;
@@ -46,7 +53,17 @@ class SettingsController extends GetxController {
   /// 只关心显隐，单独订阅它，展开/折叠文件夹时不再跟着重建。
   final sidebarVisible = true.obs;
   final sidebarWidth = SidebarState.defaultWidth.obs;
-  final terminalFontSize = SidebarState.defaultTerminalFontSize.obs;
+  double get defaultTerminalFontSize => _platform == TargetPlatform.windows
+      ? SidebarState.windowsDefaultTerminalFontSize
+      : SidebarState.defaultTerminalFontSize;
+  late final terminalFontSize = defaultTerminalFontSize.obs;
+  late TerminalAppearance _savedTerminalAppearance = TerminalAppearance(
+    fontFamily:
+        _platform == TargetPlatform.macOS || _platform == TargetPlatform.linux
+        ? TerminalAppearance.jetBrainsMono
+        : TerminalAppearance.cascadiaMono,
+  );
+  late final terminalAppearance = _savedTerminalAppearance.obs;
   final _sidebarSections = {
     for (final section in SidebarSection.values) section: true.obs,
   };
@@ -78,6 +95,7 @@ class SettingsController extends GetxController {
   late final Future<void> ready = _load();
   Future<void> _pendingSave = Future<void>.value();
   Future<void> _pendingSidebarSave = Future<void>.value();
+  Future<void> _pendingTerminalAppearanceSave = Future<void>.value();
   Future<void> _pendingProxySave = Future<void>.value();
   Future<void> _pendingQuickCommandsSave = Future<void>.value();
   final _sidebarFolders = <SidebarSection, RxSet<String>>{};
@@ -85,6 +103,9 @@ class SettingsController extends GetxController {
 
   /// 当前已排队的显示偏好写入，用于退出或测试时等待落盘。
   Future<void> get sidebarSaved => _pendingSidebarSave;
+
+  Future<List<String>> listSystemMonospaceFonts() =>
+      _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
 
   @override
   void onInit() {
@@ -111,7 +132,8 @@ class SettingsController extends GetxController {
             sidebarState.value = saved;
             sidebarVisible.value = saved.visible;
             sidebarWidth.value = saved.width;
-            terminalFontSize.value = saved.terminalFontSize;
+            terminalFontSize.value =
+                saved.savedTerminalFontSize ?? defaultTerminalFontSize;
             for (final section in SidebarSection.values) {
               _sidebarSections[section]!.value = saved.isSectionExpanded(
                 section,
@@ -123,6 +145,12 @@ class SettingsController extends GetxController {
         // 显示偏好不可读时保留默认布局，不影响主题和启动。
         onError: (Object _) {},
       ),
+      _repository.readTerminalAppearance().then<void>((saved) {
+        if (!isClosed && saved != null) {
+          _savedTerminalAppearance = saved;
+          terminalAppearance.value = saved;
+        }
+      }, onError: (Object _) {}),
       _repository.readCloseTerminalOnDisconnect().then<void>((saved) {
         if (!isClosed) closeTerminalOnDisconnect.value = saved;
       }, onError: (Object _) {}),
@@ -217,10 +245,37 @@ class SettingsController extends GetxController {
 
   Future<void> setTerminalFontSize(double fontSize) {
     final next = sidebarState.value.withTerminalFontSize(fontSize);
-    if (sidebarState.value.terminalFontSize == next.terminalFontSize) {
+    if (sidebarState.value.savedTerminalFontSize ==
+        next.savedTerminalFontSize) {
       return _pendingSidebarSave;
     }
     return _saveSidebarState(next);
+  }
+
+  Future<void> updateTerminalAppearance(
+    TerminalAppearance Function(TerminalAppearance) update,
+  ) async {
+    await ready;
+    if (isClosed) return;
+    final next = update(terminalAppearance.value);
+    if (next == terminalAppearance.value) return;
+    terminalAppearance.value = next;
+    final save = _pendingTerminalAppearanceSave.then((_) async {
+      await _repository.saveTerminalAppearance(next);
+      _savedTerminalAppearance = next;
+    });
+    _pendingTerminalAppearanceSave = save.then<void>(
+      (_) {},
+      onError: (Object _) {},
+    );
+    try {
+      await save;
+    } on Object {
+      if (!isClosed && identical(terminalAppearance.value, next)) {
+        terminalAppearance.value = _savedTerminalAppearance;
+      }
+      rethrow;
+    }
   }
 
   Future<void> setSidebarSectionExpanded(
@@ -253,8 +308,9 @@ class SettingsController extends GetxController {
     if (previous.width != state.width) {
       sidebarWidth.value = state.width;
     }
-    if (previous.terminalFontSize != state.terminalFontSize) {
-      terminalFontSize.value = state.terminalFontSize;
+    if (previous.savedTerminalFontSize != state.savedTerminalFontSize) {
+      terminalFontSize.value =
+          state.savedTerminalFontSize ?? defaultTerminalFontSize;
     }
     // 点击立即更新界面，快照按顺序写入，避免快速操作后旧状态覆盖新状态。
     final save = _pendingSidebarSave.then((_) async {

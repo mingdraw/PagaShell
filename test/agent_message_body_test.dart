@@ -58,7 +58,7 @@ void main() {
     expect(spans[0].style?.fontWeight, FontWeight.w600);
     expect(spans[2].style?.fontStyle, FontStyle.italic);
     expect(spans[4].style?.decoration, TextDecoration.lineThrough);
-    expect(spans[6].style?.fontFamily, 'FiraCode Nerd Font Mono');
+    expect(spans[6].style?.fontFamily, 'Cascadia Mono');
     expect(spans[6].style?.fontFamilyFallback, contains('PingFang SC'));
     expect(find.text('3.'), findsOneWidget);
     expect(find.text('4.'), findsOneWidget);

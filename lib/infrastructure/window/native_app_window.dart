@@ -1,4 +1,6 @@
-import 'dart:ui' show Offset;
+import 'dart:io' show Platform;
+import 'dart:math' as math;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:flutter/foundation.dart' show ObserverList;
 import 'package:flutter/services.dart'
@@ -20,6 +22,7 @@ class NativeAppWindow implements AppWindow {
   Window? _cachedWindow;
   ListenerId? _listenerId;
   bool _isFullScreen = false;
+  bool _isMaximized = false;
   bool _isDestroying = false;
 
   Window? get _window =>
@@ -38,6 +41,7 @@ class NativeAppWindow implements AppWindow {
     final window = _window;
     if (window == null) return;
     _isFullScreen = window.isFullScreen;
+    _isMaximized = window.isMaximized;
     _listenerId = _tryNative(() => window.addListener(_onNativeEvent));
   }
 
@@ -72,13 +76,29 @@ class NativeAppWindow implements AppWindow {
         for (final listener in _listeners.toList()) {
           if (_listeners.contains(listener)) listener.onWindowMinimized();
         }
+      case WindowMaximizedEvent():
+        _setMaximizedState(true);
       case WindowRestoredEvent():
+        _setMaximizedState(_cachedWindow?.isMaximized ?? false);
         for (final listener in _listeners.toList()) {
           if (_listeners.contains(listener)) listener.onWindowRestored();
         }
       case _:
         // AppWindow does not expose other native events, such as scale changes.
         break;
+    }
+  }
+
+  void _setMaximizedState(bool maximized) {
+    if (maximized == _isMaximized) return;
+    _isMaximized = maximized;
+    for (final listener in _listeners.toList()) {
+      if (!_listeners.contains(listener)) continue;
+      if (maximized) {
+        listener.onWindowMaximized();
+      } else {
+        listener.onWindowUnmaximized();
+      }
     }
   }
 
@@ -136,6 +156,15 @@ class NativeAppWindow implements AppWindow {
   @override
   Future<void> minimize() async {
     _window?.minimize();
+  }
+
+  @override
+  void setMaximizeButtonBounds(math.Rectangle<double>? bounds) {
+    if (!Platform.isWindows) return;
+    final rect = bounds == null
+        ? Rect.zero
+        : Rect.fromLTWH(bounds.left, bounds.top, bounds.width, bounds.height);
+    _window?.setMaximizeButtonBounds(rect.toNative());
   }
 
   @override

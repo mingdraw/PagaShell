@@ -19,7 +19,7 @@ import '../theme/app_theme.dart';
 import 'agent_message_body.dart';
 
 const _mono = TextStyle(
-  fontFamily: 'FiraCode Nerd Font Mono',
+  fontFamily: 'Cascadia Mono',
   fontFamilyFallback: ['Menlo', 'PingFang SC', 'Microsoft YaHei', 'monospace'],
   fontSize: 12,
 );

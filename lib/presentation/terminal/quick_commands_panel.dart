@@ -14,7 +14,7 @@ import '../theme/app_theme.dart';
 import 'terminal_search_field.dart';
 
 const _commandMonoStyle = TextStyle(
-  fontFamily: 'FiraCode Nerd Font Mono',
+  fontFamily: 'Cascadia Mono',
   fontFamilyFallback: ['Menlo', 'PingFang SC', 'Microsoft YaHei', 'monospace'],
   fontSize: 12,
   height: 1.25,

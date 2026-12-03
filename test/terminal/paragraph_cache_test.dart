@@ -124,12 +124,12 @@ void main() {
   test('非 const 的等价 TerminalStyle 共享字形缓存且赋值时不失效绘制版本', () {
     final firstStyle = TerminalStyle(
       fontSize: 15,
-      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamily: 'Cascadia Mono',
       fontFamilyFallback: List<String>.of(['Menlo', 'PingFang SC']),
     );
     final secondStyle = TerminalStyle(
       fontSize: 15,
-      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamily: 'Cascadia Mono',
       fontFamilyFallback: List<String>.of(['Menlo', 'PingFang SC']),
     );
     expect(identical(firstStyle, secondStyle), isFalse);
@@ -158,6 +158,18 @@ void main() {
     ParagraphCache.release(firstStyle, TextScaler.noScaling);
     ParagraphCache.release(secondStyle, TextScaler.noScaling);
     expect(glyph.debugDisposed, isTrue);
+  });
+
+  test('字体粗细使用独立字形缓存，终端粗体始终使用 700', () {
+    const regular = TerminalStyle();
+    final medium = regular.copyWith(fontWeight: FontWeight.w500);
+    final regularCache = ParagraphCache.acquire(regular, TextScaler.noScaling);
+    final mediumCache = ParagraphCache.acquire(medium, TextScaler.noScaling);
+    addTearDown(() => ParagraphCache.release(regular, TextScaler.noScaling));
+    addTearDown(() => ParagraphCache.release(medium, TextScaler.noScaling));
+    expect(mediumCache, isNot(same(regularCache)));
+    expect(medium.toTextStyle().fontWeight, FontWeight.w500);
+    expect(medium.toTextStyle(bold: true).fontWeight, FontWeight.w700);
   });
 
   test('TerminalTheme 支持值相等与哈希一致', () {

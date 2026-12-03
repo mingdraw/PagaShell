@@ -25,12 +25,18 @@ Future<(int, int)> _paintedRows(
   WidgetTester tester,
   GlobalKey key, {
   int column = 40,
+  bool selection = false,
 }) async {
   final boundary =
       key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
   final render = tester
       .state<TerminalViewState>(find.byType(TerminalView))
       .renderTerminal;
+  final theme = tester.widget<TerminalView>(find.byType(TerminalView)).theme;
+  final color = Color.alphaBlend(
+    selection ? theme.selection : theme.cursor,
+    theme.background,
+  ).toARGB32();
   final x = boundary
       .globalToLocal(
         render.localToGlobal(Offset(render.cellSize.width * column, 0)),
@@ -47,9 +53,9 @@ Future<(int, int)> _paintedRows(
       var last = 0;
       for (var y = 0; y < image.height; y++) {
         final i = (y * image.width + x) * 4;
-        if (pixels.getUint8(i) > 60 &&
-            pixels.getUint8(i + 1) > 60 &&
-            pixels.getUint8(i + 2) > 60) {
+        if (pixels.getUint8(i) == (color >> 16) & 0xFF &&
+            pixels.getUint8(i + 1) == (color >> 8) & 0xFF &&
+            pixels.getUint8(i + 2) == color & 0xFF) {
           first ??= y;
           last = y;
         }
@@ -193,15 +199,15 @@ void main() {
         .widget<TerminalView>(find.byType(TerminalView))
         .controller!;
     final text = terminal.buffer.getText(selection.selection!);
-    final before = await _paintedRows(tester, capture);
+    final before = await _paintedRows(tester, capture, selection: true);
     scroll.jumpTo(scroll.pixels + state.renderTerminal.lineHeight * 2);
     await tester.pumpAndSettle();
-    final scrolled = await _paintedRows(tester, capture);
+    final scrolled = await _paintedRows(tester, capture, selection: true);
     expect(scrolled.$1, lessThan(before.$1));
     expect(terminal.buffer.getText(selection.selection!), text);
     terminal.applyFrame(frames[1]);
     await tester.pumpAndSettle();
-    final updated = await _paintedRows(tester, capture);
+    final updated = await _paintedRows(tester, capture, selection: true);
     expect(updated.$1, lessThan(scrolled.$1));
     expect(terminal.buffer.getText(selection.selection!), text);
     expect(tester.takeException(), isNull);

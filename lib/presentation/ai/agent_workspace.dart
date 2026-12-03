@@ -201,8 +201,10 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
                               children: [
                                 const Expanded(child: WindowDragArea()),
                                 if (!isMac)
-                                  const SizedBox(
-                                    width: AppTheme.windowButtonWidth * 3,
+                                  SizedBox(
+                                    width:
+                                        AppTheme.captionButtonWidth(context) *
+                                        3,
                                   ),
                               ],
                             ),
@@ -250,7 +252,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
     final headerControlSize = AppTheme.windowHeaderControlSize(context);
     final left = isMac ? AppTheme.macWindowControlsWidth : 0.0;
-    final captionWidth = isMac ? 0.0 : AppTheme.windowButtonWidth * 3;
+    final captionWidth = isMac ? 0.0 : AppTheme.captionButtonWidth(context) * 3;
     final leadingWidth =
         left + headerControlSize + WorkspaceHeaderActions.width(context);
     final hasGlobalForward = Get.isRegistered<GlobalPortForwardController>();

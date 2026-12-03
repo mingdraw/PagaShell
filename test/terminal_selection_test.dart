@@ -89,7 +89,12 @@ Future<(int, int)?> _highlightRows(WidgetTester tester, GlobalKey key) async {
   final render = tester
       .state<TerminalViewState>(find.byType(TerminalView))
       .renderTerminal;
-  // 在每行文本末尾之后的空白处取样，直接检查实际绘制的灰色选区。
+  final theme = tester.widget<TerminalView>(find.byType(TerminalView)).theme;
+  final selection = Color.alphaBlend(
+    theme.selection,
+    theme.background,
+  ).toARGB32();
+  // 在每行文本末尾之后的空白处取样，检查当前配色的选区颜色。
   final sampleX = boundary
       .globalToLocal(
         render.localToGlobal(
@@ -108,9 +113,9 @@ Future<(int, int)?> _highlightRows(WidgetTester tester, GlobalKey key) async {
       var last = 0;
       for (var y = 0; y < image.height; y++) {
         final offset = (y * image.width + sampleX) * 4;
-        if (pixels.getUint8(offset) > 60 &&
-            pixels.getUint8(offset + 1) > 60 &&
-            pixels.getUint8(offset + 2) > 60) {
+        if (pixels.getUint8(offset) == (selection >> 16) & 0xFF &&
+            pixels.getUint8(offset + 1) == (selection >> 8) & 0xFF &&
+            pixels.getUint8(offset + 2) == selection & 0xFF) {
           first ??= y;
           last = y;
         }

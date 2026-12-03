@@ -6,6 +6,7 @@ import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/global_port_forward_config.dart';
 import '../../domain/entities/sidebar_state.dart';
+import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
 import 'app_database.dart';
@@ -20,6 +21,7 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _themeModeKey = 'theme_mode';
   static const _languageCodeKey = 'language_code';
   static const _sidebarStateKey = 'sidebar_state';
+  static const _terminalAppearanceKey = 'terminal_appearance';
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
@@ -170,11 +172,12 @@ class DriftSettingsRepository implements SettingsRepository {
       final width = decoded['width'];
       final terminalFontSize = decoded['terminalFontSize'];
       final terminalFontSizeUnit = decoded['terminalFontSizeUnit'];
-      final resolvedTerminalFontSize = terminalFontSize is num
+      final resolvedTerminalFontSize =
+          terminalFontSize is num && terminalFontSize.isFinite
           ? (terminalFontSizeUnit == _terminalFontSizeUnitPt || _isMacOS
                 ? terminalFontSize.toDouble()
                 : (terminalFontSize.toDouble() * 72.0 / 96.0).roundToDouble())
-          : SidebarState.defaultTerminalFontSize;
+          : null;
       return SidebarState(
         visible: decoded['visible'] is bool ? decoded['visible'] as bool : true,
         width: width is num ? width.toDouble() : SidebarState.defaultWidth,
@@ -211,8 +214,10 @@ class DriftSettingsRepository implements SettingsRepository {
           value: jsonEncode({
             'visible': state.visible,
             'width': state.width,
-            'terminalFontSize': state.terminalFontSize,
-            'terminalFontSizeUnit': _terminalFontSizeUnitPt,
+            if (state.savedTerminalFontSize case final size?) ...{
+              'terminalFontSize': size,
+              'terminalFontSizeUnit': _terminalFontSizeUnitPt,
+            },
             'sections': {
               for (final entry in state.sections.entries)
                 entry.key.name: entry.value,
@@ -222,6 +227,65 @@ class DriftSettingsRepository implements SettingsRepository {
                 entry.key.name: entry.value.toList(),
             },
             'recentHosts': state.recentHostIds,
+          }),
+        ),
+      );
+
+  @override
+  Future<TerminalAppearance?> readTerminalAppearance() async {
+    final row = await (_db.select(
+      _db.appSettings,
+    )..where((s) => s.key.equals(_terminalAppearanceKey))).getSingleOrNull();
+    if (row == null) return null;
+    try {
+      final Object? decoded = jsonDecode(row.value);
+      if (decoded is! Map<String, Object?>) return null;
+      final family = decoded['fontFamily'];
+      final lineHeight = decoded['lineHeight'];
+      return TerminalAppearance(
+        fontFamily: family is String && family.trim().isNotEmpty
+            ? family.trim()
+            : (_isMacOS
+                  ? TerminalAppearance.jetBrainsMono
+                  : TerminalAppearance.cascadiaMono),
+        fontWeight:
+            TerminalFontWeight.values
+                .where((weight) => weight.value == decoded['fontWeight'])
+                .firstOrNull ??
+            TerminalFontWeight.regular,
+        lineHeight:
+            lineHeight is num &&
+                TerminalAppearance.lineHeights.contains(lineHeight)
+            ? lineHeight.toDouble()
+            : TerminalAppearance.defaultLineHeight,
+        colorSchemeId:
+            TerminalColorSchemeId.values
+                .where((scheme) => scheme.name == decoded['colorSchemeId'])
+                .firstOrNull ??
+            TerminalColorSchemeId.pagaDark,
+        cursorStyle:
+            TerminalCursorStyle.values
+                .where((style) => style.name == decoded['cursorStyle'])
+                .firstOrNull ??
+            TerminalCursorStyle.block,
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> saveTerminalAppearance(TerminalAppearance appearance) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _terminalAppearanceKey,
+          value: jsonEncode({
+            'fontFamily': appearance.fontFamily,
+            'fontWeight': appearance.fontWeight.value,
+            'lineHeight': appearance.lineHeight,
+            'colorSchemeId': appearance.colorSchemeId.name,
+            'cursorStyle': appearance.cursorStyle.name,
           }),
         ),
       );

@@ -84,13 +84,13 @@ class _ProxyRulesBatchDialogState extends State<ProxyRulesBatchDialog> {
               placeholder: Text(
                 '10.0.0.0/16\napi.example.com\n*.example.com\ninternal.*',
                 style: TextStyle(
-                  fontFamily: 'FiraCode Nerd Font Mono',
+                  fontFamily: 'Cascadia Mono',
                   fontSize: 12,
                   color: colors.mutedForeground,
                 ),
               ),
               style: const TextStyle(
-                fontFamily: 'FiraCode Nerd Font Mono',
+                fontFamily: 'Cascadia Mono',
                 fontSize: 12,
                 height: 1.5,
               ),

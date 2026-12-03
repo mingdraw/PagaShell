@@ -172,7 +172,7 @@ void main() {
             focusNode: focus,
             textStyle: TerminalStyle(
               fontSize: fontSize,
-              fontFamily: 'FiraCode Nerd Font Mono',
+              fontFamily: 'Cascadia Mono',
               fontFamilyFallback: List<String>.of(['Menlo', 'monospace']),
             ),
           ),

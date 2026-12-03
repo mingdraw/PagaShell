@@ -55,7 +55,10 @@ class TerminalPainter {
   /// 背景矩形关闭抗锯齿并共享取整列边界，消除相邻色块发丝缝且不再向外多画 1px。
   final _backgroundPaint = Paint()..isAntiAlias = false;
   late final _decorationPaint = Paint()..strokeWidth = snapStrokeWidth(1);
-  final _customGlyphs = TerminalCustomGlyphs();
+  final _cursorPaint = Paint()..isAntiAlias = false;
+  late final _customGlyphs = TerminalCustomGlyphs(
+    devicePixelRatio: _devicePixelRatio,
+  );
 
   double get devicePixelRatio => _devicePixelRatio;
   double _devicePixelRatio;
@@ -63,6 +66,7 @@ class TerminalPainter {
     final normalized = _normalizeDevicePixelRatio(value);
     if (normalized == _devicePixelRatio) return;
     _devicePixelRatio = normalized;
+    _customGlyphs.devicePixelRatio = normalized;
     _decorationPaint.strokeWidth = snapStrokeWidth(1);
     _cellSize = _measureCharSize();
     _generation++;
@@ -156,29 +160,40 @@ class TerminalPainter {
     required TerminalCursorType cursorType,
     bool hasFocus = true,
   }) {
-    final paint = _decorationPaint..color = _theme.cursor;
+    final pixel = 1 / _devicePixelRatio;
+    final rect = Rect.fromLTRB(
+      snapToPhysicalPixel(offset.dx),
+      snapToPhysicalPixel(offset.dy),
+      snapToPhysicalPixel(offset.dx + _cellSize.width),
+      snapToPhysicalPixel(offset.dy + _cellSize.height),
+    );
+    final paint = _cursorPaint..color = _theme.cursor;
 
     if (!hasFocus) {
-      paint.style = PaintingStyle.stroke;
-      canvas.drawRect(offset & _cellSize, paint);
+      paint
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = pixel;
+      canvas.drawRect(rect.deflate(paint.strokeWidth * 0.5), paint);
       return;
     }
 
+    paint.style = PaintingStyle.fill;
     switch (cursorType) {
       case TerminalCursorType.block:
-        paint.style = PaintingStyle.fill;
-        canvas.drawRect(offset & _cellSize, paint);
-        return;
+        canvas.drawRect(rect, paint);
       case TerminalCursorType.underline:
-        return canvas.drawLine(
-          Offset(offset.dx, _cellSize.height - 1),
-          Offset(offset.dx + _cellSize.width, _cellSize.height - 1),
+        canvas.drawRect(
+          Rect.fromLTRB(
+            rect.left,
+            rect.bottom - pixel,
+            rect.right,
+            rect.bottom,
+          ),
           paint,
         );
       case TerminalCursorType.verticalBar:
-        return canvas.drawLine(
-          Offset(offset.dx, 0),
-          Offset(offset.dx, _cellSize.height),
+        canvas.drawRect(
+          Rect.fromLTWH(rect.left, rect.top, pixel, rect.height),
           paint,
         );
     }
@@ -246,10 +261,21 @@ class TerminalPainter {
           cellData,
         );
       } else {
+        final isNerdGlyph = cellData.text == null && _isNerdGlyph(charCode);
+        final cellEnd = isNerdGlyph
+            ? math.min(i + span, line.length)
+            : i + span;
+        final glyphEnd =
+            isNerdGlyph &&
+                span == 1 &&
+                i + 1 < line.length &&
+                line.isBlankCell(i + 1)
+            ? i + 2
+            : cellEnd;
         final cellRect = Rect.fromLTRB(
           _colX(offset.dx, i),
           offset.dy,
-          _colX(offset.dx, i + span),
+          _colX(offset.dx, cellEnd),
           offset.dy + cellHeight,
         );
         _paintCellForeground(
@@ -257,6 +283,7 @@ class TerminalPainter {
           Offset(cellRect.left, offset.dy),
           cellRect,
           cellData,
+          nerdGlyphRight: isNerdGlyph ? _colX(offset.dx, glyphEnd) : null,
         );
       }
 
@@ -413,11 +440,17 @@ class TerminalPainter {
     final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
     final left = snapToPhysicalPixel(offset.dx);
     final right = snapToPhysicalPixel(offset.dx + _cellSize.width * span);
+    final top = snapToPhysicalPixel(offset.dy);
     _paintCellForeground(
       canvas,
-      Offset(left, offset.dy),
-      Rect.fromLTRB(left, offset.dy, right, offset.dy + _cellSize.height),
+      Offset(left, top),
+      Rect.fromLTRB(left, top, right, top + _cellSize.height),
       cellData,
+      nerdGlyphRight:
+          cellData.text == null &&
+              _isNerdGlyph(cellData.content & CellContent.codepointMask)
+          ? right
+          : null,
     );
   }
 
@@ -460,12 +493,21 @@ class TerminalPainter {
     }
   }
 
+  @pragma('vm:prefer-inline')
+  static bool _isNerdGlyph(int codepoint) =>
+      (codepoint >= 0xE000 &&
+          codepoint <= 0xF8FF &&
+          (codepoint < 0xE0A0 || codepoint > 0xE0D7)) ||
+      (codepoint >= 0xF0000 && codepoint <= 0xFFFFD) ||
+      (codepoint >= 0x100000 && codepoint <= 0x10FFFD);
+
   void _paintCellForeground(
     Canvas canvas,
     Offset offset,
     Rect cellRect,
-    CellData cellData,
-  ) {
+    CellData cellData, {
+    double? nerdGlyphRight,
+  }) {
     final charCode = cellData.content & CellContent.codepointMask;
     if (charCode == 0) return;
 
@@ -502,13 +544,26 @@ class TerminalPainter {
         : _paragraphCache.cluster(cluster, clusterStyle);
 
     if (paragraph == null) {
-      final style = _textStyle.toTextStyle(
+      var style = _textStyle.toTextStyle(
         color: Color(color),
         bold: styleFlags & ParagraphCache.bold != 0,
         italic: styleFlags & ParagraphCache.italic != 0,
         underline: styleFlags & ParagraphCache.underline != 0,
         strikethrough: styleFlags & ParagraphCache.strikethrough != 0,
       );
+      if (nerdGlyphRight != null) {
+        // Prefer the proportional symbols even when the selected system font
+        // bundles its own narrow Nerd glyphs. Keep the selected font as fallback.
+        style = style.copyWith(
+          fontFamily: TerminalStyle.symbolsFontFamily,
+          fontFamilyFallback: [
+            _textStyle.fontFamily,
+            ..._textStyle.fontFamilyFallback,
+          ],
+          fontWeight: FontWeight.w400,
+          fontStyle: FontStyle.normal,
+        );
+      }
 
       // Flutter does not draw an underline below a space which is not between
       // other regular characters. As only single characters are drawn, this
@@ -535,6 +590,11 @@ class TerminalPainter {
           : _paragraphCache.putCluster(cluster, clusterStyle, laidOut);
     }
 
+    if (nerdGlyphRight != null) {
+      _paintNerdGlyph(canvas, paragraph, cellRect, nerdGlyphRight);
+      return;
+    }
+
     final dy = snapToPhysicalPixel(
       ((_cellSize.height - paragraph.height) * 0.5).clamp(
         0.0,
@@ -548,6 +608,33 @@ class TerminalPainter {
         snapToPhysicalPixel(offset.dy + dy),
       ),
     );
+  }
+
+  void _paintNerdGlyph(
+    Canvas canvas,
+    Paragraph paragraph,
+    Rect cell,
+    double right,
+  ) {
+    final width = paragraph.maxIntrinsicWidth;
+    if (width <= 0 || right <= cell.left) return;
+    final scale = math.min(1.0, (right - cell.left) / width);
+    final x = snapToPhysicalPixel(
+      cell.left + math.max(0.0, (cell.width - width * scale) / 2),
+    );
+    final y = snapToPhysicalPixel(
+      cell.top + (cell.height - paragraph.height * scale) / 2,
+    );
+    canvas
+      ..save()
+      ..clipRect(
+        Rect.fromLTRB(cell.left, cell.top, right, cell.bottom),
+        doAntiAlias: false,
+      )
+      ..translate(x, y)
+      ..scale(scale)
+      ..drawParagraph(paragraph, Offset.zero)
+      ..restore();
   }
 
   /// Paints the background of a cell represented by [cellData] to [canvas] at

@@ -362,7 +362,7 @@ class _MarkdownRenderer {
             'em' => const TextStyle(fontStyle: FontStyle.italic),
             'del' => const TextStyle(decoration: TextDecoration.lineThrough),
             'code' => TextStyle(
-              fontFamily: 'FiraCode Nerd Font Mono',
+              fontFamily: 'Cascadia Mono',
               fontFamilyFallback: _codeFallback,
               fontSize: 12,
               backgroundColor: AppTheme.surface(context),
@@ -393,7 +393,7 @@ class AppMarkdownCodeBlock extends StatelessWidget {
     final content = Text(
       code,
       style: const TextStyle(
-        fontFamily: 'FiraCode Nerd Font Mono',
+        fontFamily: 'Cascadia Mono',
         fontFamilyFallback: _codeFallback,
         fontSize: 12,
         height: 1.6,

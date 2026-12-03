@@ -112,6 +112,7 @@ private final class MacClipboardOffer: NSObject, NSPasteboardItemDataProvider {
 class MainFlutterWindow: NSWindow {
   private var customTitleBarHeight: CGFloat?
   private var windowChannel: FlutterMethodChannel?
+  private var fontsChannel: FlutterMethodChannel?
   private var filesChannel: FlutterMethodChannel?
   private var clipboardChannel: FlutterMethodChannel?
   private var clipboardOffer: MacClipboardOffer?
@@ -133,6 +134,21 @@ class MainFlutterWindow: NSWindow {
     rdpTextures = MacRdpTextureRegistry(controller: flutterViewController)
 
     super.awakeFromNib()
+
+    let fonts = FlutterMethodChannel(
+      name: "pagashell/fonts",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    fontsChannel = fonts
+    fonts.setMethodCallHandler { call, result in
+      guard call.method == "listSystemFonts" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let names = NSFontManager.shared.availableFontNames(with: .fixedPitchFontMask) ?? []
+      let families = Set(names.compactMap { NSFont(name: $0, size: 12)?.familyName })
+      result(families.sorted())
+    }
 
     let proxy = FlutterMethodChannel(
       name: "pagashell/system_proxy",

@@ -3,6 +3,7 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/terminal/quick_command.dart';
 
@@ -19,6 +20,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.customQuickCommandGroups = const [],
     this.globalDynamicProxyConfig,
     this.globalPortForwardConfig,
+    this.terminalAppearance,
     SidebarState? sidebarState,
   }) : sidebarState = sidebarState ?? SidebarState();
 
@@ -41,6 +43,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveAutomaticUpdates(bool enabled) async =>
       automaticUpdates = enabled;
   SidebarState sidebarState;
+  TerminalAppearance? terminalAppearance;
 
   @override
   Future<AppThemeMode> readThemeMode() async => themeMode;
@@ -60,6 +63,14 @@ class InMemorySettingsRepository implements SettingsRepository {
   @override
   Future<void> saveSidebarState(SidebarState state) async =>
       sidebarState = state;
+
+  @override
+  Future<TerminalAppearance?> readTerminalAppearance() async =>
+      terminalAppearance;
+
+  @override
+  Future<void> saveTerminalAppearance(TerminalAppearance appearance) async =>
+      terminalAppearance = appearance;
 
   @override
   Future<bool> readCloseTerminalOnDisconnect() async =>

@@ -9,18 +9,19 @@ class SidebarState {
 
   /// 终端字号（单位：pt）。
   static const double defaultTerminalFontSize = 13;
+  static const double windowsDefaultTerminalFontSize = 12;
   static const double minTerminalFontSize = 8;
   static const double maxTerminalFontSize = 24;
 
   SidebarState({
     this.visible = true,
     double width = defaultWidth,
-    double terminalFontSize = defaultTerminalFontSize,
+    double? terminalFontSize,
     Map<SidebarSection, bool> sections = const {},
     Map<SidebarSection, Set<String>> folders = const {},
     List<String> recentHostIds = const [],
   }) : width = width.clamp(minWidth, maxWidth),
-       terminalFontSize = terminalFontSize.clamp(
+       savedTerminalFontSize = terminalFontSize?.clamp(
          minTerminalFontSize,
          maxTerminalFontSize,
        ),
@@ -36,12 +37,16 @@ class SidebarState {
   final List<String> recentHostIds;
   final bool visible;
   final double width;
-  final double terminalFontSize;
+
+  /// 未选择过字号时，保留空值，由应用使用当前平台的默认值。
+  final double? savedTerminalFontSize;
+  double get terminalFontSize =>
+      savedTerminalFontSize ?? defaultTerminalFontSize;
 
   SidebarState withVisibility(bool visible) => SidebarState(
     visible: visible,
     width: width,
-    terminalFontSize: terminalFontSize,
+    terminalFontSize: savedTerminalFontSize,
     sections: sections,
     folders: folders,
     recentHostIds: recentHostIds,
@@ -50,7 +55,7 @@ class SidebarState {
   SidebarState withWidth(double width) => SidebarState(
     visible: visible,
     width: width,
-    terminalFontSize: terminalFontSize,
+    terminalFontSize: savedTerminalFontSize,
     sections: sections,
     folders: folders,
     recentHostIds: recentHostIds,
@@ -73,7 +78,7 @@ class SidebarState {
       SidebarState(
         visible: visible,
         width: width,
-        terminalFontSize: terminalFontSize,
+        terminalFontSize: savedTerminalFontSize,
         sections: {...sections, section: expanded},
         folders: folders,
         recentHostIds: recentHostIds,
@@ -83,7 +88,7 @@ class SidebarState {
       SidebarState(
         visible: visible,
         width: width,
-        terminalFontSize: terminalFontSize,
+        terminalFontSize: savedTerminalFontSize,
         sections: sections,
         folders: {...folders, section: expanded},
         recentHostIds: recentHostIds,
@@ -101,7 +106,7 @@ class SidebarState {
     return SidebarState(
       visible: visible,
       width: width,
-      terminalFontSize: terminalFontSize,
+      terminalFontSize: savedTerminalFontSize,
       sections: sections,
       folders: folders,
       recentHostIds: next,

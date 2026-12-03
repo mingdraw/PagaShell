@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/sidebar_state.dart';
+import '../../domain/entities/terminal_appearance.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -18,6 +19,7 @@ import '../components/app_menu.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
+import 'terminal_appearance_style.dart';
 import 'terminal_pane_zoom_intent.dart';
 
 enum _MultilinePasteMode { raw, trimTrailingNewline }
@@ -86,70 +88,6 @@ class AppTerminalViewState extends State<AppTerminalView> {
   bool _newOutput = false;
   late int _outputRevision;
   late bool _usingAltBuffer;
-  double? _cachedFontSize;
-  TerminalStyle? _cachedTextStyle;
-
-  static const _terminalFontFamilyFallback = [
-    'MesloLGS NF',
-    'Menlo',
-    'PingFang SC',
-    'Microsoft YaHei UI',
-    'Microsoft YaHei',
-    'Noto Sans Mono CJK SC',
-    'Apple Color Emoji',
-    'Segoe UI Emoji',
-    'Noto Color Emoji',
-    'monospace',
-  ];
-
-  static final _terminalTheme = TerminalTheme(
-    cursor: TerminalThemes.defaultTheme.cursor,
-    selection: TerminalThemes.defaultTheme.selection,
-    foreground: TerminalThemes.defaultTheme.foreground,
-    background: AppTheme.terminalBackground,
-    black: TerminalThemes.defaultTheme.black,
-    red: TerminalThemes.defaultTheme.red,
-    green: TerminalThemes.defaultTheme.green,
-    yellow: TerminalThemes.defaultTheme.yellow,
-    blue: TerminalThemes.defaultTheme.blue,
-    magenta: TerminalThemes.defaultTheme.magenta,
-    cyan: TerminalThemes.defaultTheme.cyan,
-    white: TerminalThemes.defaultTheme.white,
-    brightBlack: TerminalThemes.defaultTheme.brightBlack,
-    brightRed: TerminalThemes.defaultTheme.brightRed,
-    brightGreen: TerminalThemes.defaultTheme.brightGreen,
-    brightYellow: TerminalThemes.defaultTheme.brightYellow,
-    brightBlue: TerminalThemes.defaultTheme.brightBlue,
-    brightMagenta: TerminalThemes.defaultTheme.brightMagenta,
-    brightCyan: TerminalThemes.defaultTheme.brightCyan,
-    brightWhite: TerminalThemes.defaultTheme.brightWhite,
-    searchHitBackground: TerminalThemes.defaultTheme.searchHitBackground,
-    searchHitBackgroundCurrent:
-        TerminalThemes.defaultTheme.searchHitBackgroundCurrent,
-    searchHitForeground: TerminalThemes.defaultTheme.searchHitForeground,
-  );
-
-  TerminalStyle _styleFor(
-    double fontSizePt,
-    TargetPlatform platform,
-    double devicePixelRatio,
-  ) {
-    final logicalFontSize = terminalFontSizeToLogicalPixels(
-      fontSizePt,
-      platform,
-      devicePixelRatio: devicePixelRatio,
-    );
-    if (_cachedFontSize == logicalFontSize && _cachedTextStyle != null) {
-      return _cachedTextStyle!;
-    }
-    _cachedFontSize = logicalFontSize;
-    return _cachedTextStyle = TerminalStyle(
-      fontSize: logicalFontSize,
-      fontFamily: 'FiraCode Nerd Font Mono',
-      fontFamilyFallback: _terminalFontFamilyFallback,
-    );
-  }
-
   @override
   void initState() {
     super.initState();
@@ -444,7 +382,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
   void _adjustFontSize(double delta) {
     final settings = Get.find<SettingsController>();
     final next = delta == 0
-        ? SidebarState.defaultTerminalFontSize
+        ? settings.defaultTerminalFontSize
         : (settings.terminalFontSize.value + delta).clamp(
             SidebarState.minTerminalFontSize,
             SidebarState.maxTerminalFontSize,
@@ -650,16 +588,17 @@ class AppTerminalViewState extends State<AppTerminalView> {
     );
   }
 
-  Widget _pane(double fontSizePt) {
+  Widget _pane(double fontSizePt, TerminalAppearance appearance) {
     final terminal = widget.terminal;
-    final platform = shadcn.Theme.of(context).platform;
+    final theme = appearance.colorSchemeId.theme;
     final pane = TerminalPane(
       terminal,
       key: _paneKey,
       focusNode: widget.focusNode,
       active: widget.active,
-      backgroundColor: AppTheme.terminalBackground,
-      theme: _terminalTheme,
+      backgroundColor: theme.background,
+      theme: theme,
+      cursorType: appearance.cursorType,
       selectionEdgeExtent: AppTheme.terminalSelectionEdgeExtent,
       selectionScrollInterval: AppTheme.terminalSelectionScrollInterval,
       onPaste: (text) => _handlePaste(terminal, text),
@@ -669,9 +608,9 @@ class AppTerminalViewState extends State<AppTerminalView> {
       onUserInput: widget.active && widget.canInput ? widget.onUserInput : null,
       onScrollPositionChanged: _onScrollChanged,
       showScrollbar: true,
-      textStyle: _styleFor(
+      textStyle: appearance.textStyle(
         fontSizePt,
-        platform,
+        shadcn.Theme.of(context).platform,
         MediaQuery.devicePixelRatioOf(context),
       ),
     );
@@ -867,10 +806,26 @@ class AppTerminalViewState extends State<AppTerminalView> {
   @override
   Widget build(BuildContext context) {
     if (!Get.isRegistered<SettingsController>()) {
-      return _pane(SidebarState.defaultTerminalFontSize);
+      final windows =
+          shadcn.Theme.of(context).platform == TargetPlatform.windows;
+      return _pane(
+        windows
+            ? SidebarState.windowsDefaultTerminalFontSize
+            : SidebarState.defaultTerminalFontSize,
+        TerminalAppearance(
+          fontFamily: windows
+              ? TerminalAppearance.cascadiaMono
+              : TerminalAppearance.jetBrainsMono,
+        ),
+      );
     }
     final settings = Get.find<SettingsController>();
-    return Obx(() => _pane(settings.terminalFontSize.value));
+    return Obx(
+      () => _pane(
+        settings.terminalFontSize.value,
+        settings.terminalAppearance.value,
+      ),
+    );
   }
 }
 
@@ -951,11 +906,11 @@ class _MultilinePasteDialogState extends State<_MultilinePasteDialog> {
               child: shadcn.SelectableText(
                 _preview,
                 key: const ValueKey('terminal-paste-preview'),
-                style: const TextStyle(
-                  fontFamily: 'FiraCode Nerd Font Mono',
+                style: const TerminalStyle(
+                  fontFamily: TerminalAppearance.cascadiaMono,
                   fontSize: 12,
                   height: 1.5,
-                ),
+                ).toTextStyle(),
               ),
             ),
           ),

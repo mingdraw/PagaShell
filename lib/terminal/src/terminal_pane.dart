@@ -18,6 +18,7 @@ class TerminalPane extends StatefulWidget {
     this.backgroundColor = const Color(0xff000000),
     this.theme = TerminalThemes.defaultTheme,
     this.textStyle = const TerminalStyle(fontSize: 13, fontFamily: 'monospace'),
+    this.cursorType = TerminalCursorType.block,
     this.selectionEdgeExtent = 24,
     this.selectionScrollInterval = const Duration(milliseconds: 40),
     this.onPaste,
@@ -36,6 +37,8 @@ class TerminalPane extends StatefulWidget {
   final Color backgroundColor;
   final TerminalTheme theme;
   final TerminalStyle textStyle;
+  final TerminalCursorType cursorType;
+  static const viewportPadding = EdgeInsets.fromLTRB(10, 8, 8, 8);
   final double selectionEdgeExtent;
   final Duration selectionScrollInterval;
   final Future<bool> Function(String text)? onPaste;
@@ -387,8 +390,8 @@ class TerminalPaneState extends State<TerminalPane> {
       autofocus: widget.active,
       theme: widget.theme,
       backgroundOpacity: 0,
-      padding: const EdgeInsets.all(4),
       textStyle: widget.textStyle,
+      cursorType: widget.cursorType,
       onPaste: widget.onPaste,
       onKeyEvent: widget.onKeyEvent,
       onUserInput: widget.onUserInput,
@@ -423,7 +426,7 @@ class TerminalPaneState extends State<TerminalPane> {
     return ColoredBox(
       color: widget.backgroundColor,
       child: Padding(
-        padding: const EdgeInsets.all(4),
+        padding: TerminalPane.viewportPadding,
         // xterm 在非整行回滚时会绘制越过视口的行，需在宿主裁剪。
         child: ClipRect(
           child: Listener(

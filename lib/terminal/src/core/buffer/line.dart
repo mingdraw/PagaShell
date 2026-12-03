@@ -41,6 +41,12 @@ class BufferLine with IndexedItem {
   int getCodePoint(int index) => getContent(index) & CellContent.codepointMask;
   int getWidth(int index) => getContent(index) >> CellContent.widthShift;
 
+  bool isBlankCell(int index) {
+    final codepoint = getCodePoint(index);
+    return (codepoint == 0 || codepoint == 0x20) &&
+        !_clusters.containsKey(index);
+  }
+
   void update(TerminalLine update, int columns) {
     _length = columns;
     // 帧数据只读且每帧新分配，直接持有，不再复制一份。

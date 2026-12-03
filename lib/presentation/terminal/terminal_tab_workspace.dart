@@ -10,8 +10,10 @@ import '../../application/hosts/host_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/session/session_layout.dart';
+import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
+import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -26,6 +28,7 @@ import 'network_ports_panel.dart';
 import 'process_manager_panel.dart';
 import 'quick_commands_panel.dart';
 import 'server_status_panel.dart';
+import 'terminal_appearance_style.dart';
 import 'terminal_bottom_panel.dart';
 import 'terminal_pane_zoom_intent.dart';
 import 'terminal_side_panel.dart';
@@ -308,30 +311,46 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   }
 
   @override
-  Widget build(BuildContext context) => Actions(
-    actions: {
-      TerminalPaneZoomIntent: CallbackAction<TerminalPaneZoomIntent>(
-        onInvoke: (_) => _toggleZoom(widget.tab.selectedSessionId),
+  Widget build(BuildContext context) {
+    if (!Get.isRegistered<SettingsController>()) {
+      return _buildSurface(context, TerminalColorSchemeId.pagaDark);
+    }
+    final settings = Get.find<SettingsController>();
+    return Obx(
+      () => _buildSurface(
+        context,
+        settings.terminalAppearance.value.colorSchemeId,
       ),
-      TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
-        onInvoke: (intent) => _cyclePane(intent.direction),
-      ),
-    },
-    child: shadcn.Theme(
-      data: AppTheme.terminalTheme(context),
-      child: DefaultTextStyle.merge(
-        style: const TextStyle(color: AppTheme.terminalForeground),
-        child: IconTheme.merge(
-          data: const IconThemeData(color: AppTheme.terminalForeground),
-          child: ColoredBox(
-            key: const ValueKey('terminal-surface'),
-            color: AppTheme.terminalBackground,
-            child: Builder(builder: _buildWorkspace),
+    );
+  }
+
+  Widget _buildSurface(BuildContext context, TerminalColorSchemeId palette) =>
+      Actions(
+        actions: {
+          TerminalPaneZoomIntent: CallbackAction<TerminalPaneZoomIntent>(
+            onInvoke: (_) => _toggleZoom(widget.tab.selectedSessionId),
+          ),
+          TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
+            onInvoke: (intent) => _cyclePane(intent.direction),
+          ),
+        },
+        child: shadcn.Theme(
+          data: AppTheme.terminalTheme(context),
+          child: DefaultTextStyle.merge(
+            style: const TextStyle(color: AppTheme.terminalForeground),
+            child: IconTheme.merge(
+              data: const IconThemeData(color: AppTheme.terminalForeground),
+              child: ColoredBox(
+                key: const ValueKey('terminal-surface'),
+                color: palette.theme.background,
+                child: Builder(
+                  builder: (context) => _buildWorkspace(context, palette),
+                ),
+              ),
+            ),
           ),
         ),
-      ),
-    ),
-  );
+      );
 
   void _toggleQuickCommands(String selectedSessionId) {
     final next = !_quickCommandsExpanded;
@@ -396,7 +415,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     ),
   );
 
-  Widget _buildWorkspace(BuildContext context) {
+  Widget _buildWorkspace(BuildContext context, TerminalColorSchemeId palette) {
     final sessions = {
       for (final session in widget.sessions) session.id: session,
     };
@@ -414,9 +433,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           );
           return Column(
             children: [
-              _toolbar(selected, [
+              _toolbar(selected, palette, [
                 ..._splitButtons(controller, selected),
-                _toolbarDivider(),
+                _toolbarDivider(palette),
                 _quickCommandsButton(
                   canExpand: canExpandBottom,
                   selectedSessionId: selected.id,
@@ -455,9 +474,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           panelBuilder: (context, panel, visible) =>
               _monitoringPanels(controller, selected, panel, visible),
           toolbarBuilder: (context, panel, canExpand, toggle) =>
-              _toolbar(selected, [
+              _toolbar(selected, palette, [
                 ..._splitButtons(controller, selected),
-                _toolbarDivider(),
+                _toolbarDivider(palette),
                 _toolbarButton(
                   name: 'open-sftp',
                   label: '文件传输'.tr,
@@ -472,7 +491,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                   canExpand: canExpandBottom,
                   selectedSessionId: selected.id,
                 ),
-                _toolbarDivider(),
+                _toolbarDivider(palette),
                 _toolbarButton(
                   name: 'toolbar-docker',
                   label:
@@ -716,15 +735,19 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     );
   }
 
-  Widget _toolbar(Session selected, List<Widget> actions) {
+  Widget _toolbar(
+    Session selected,
+    TerminalColorSchemeId palette,
+    List<Widget> actions,
+  ) {
     final split = widget.sessions.length > 1;
     return Container(
       key: const ValueKey('terminal-toolbar'),
       height: AppTheme.terminalToolbarHeight,
       padding: const EdgeInsets.symmetric(horizontal: 6),
-      decoration: const BoxDecoration(
-        color: AppTheme.terminalBackground,
-        border: Border(bottom: BorderSide(color: AppTheme.terminalBorder)),
+      decoration: BoxDecoration(
+        color: palette.toolbarBackground,
+        border: Border(bottom: BorderSide(color: palette.toolbarBorder)),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -880,11 +903,11 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     );
   }
 
-  Widget _toolbarDivider() => Container(
+  Widget _toolbarDivider(TerminalColorSchemeId palette) => Container(
     width: 1,
     height: 14,
     margin: const EdgeInsets.symmetric(horizontal: 4),
-    color: AppTheme.terminalBorder,
+    color: palette.toolbarBorder,
   );
 
   List<Widget> _splitButtons(SessionController controller, Session selected) {

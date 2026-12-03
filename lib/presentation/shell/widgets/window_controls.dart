@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show Rectangle;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -230,27 +231,32 @@ class WindowButtons extends StatelessWidget {
   const WindowButtons({super.key});
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      _CaptionButton(
-        icon: AppIcons.minus,
-        semanticLabel: '最小化'.tr,
-        onPressed: () => Get.find<AppWindow>().minimize(),
-      ),
-      _CaptionButton(
-        icon: AppIcons.windowMaximize,
-        semanticLabel: '最大化 / 还原'.tr,
-        onPressed: _toggleWindowMaximize,
-      ),
-      _CaptionButton(
-        icon: AppIcons.x,
-        semanticLabel: '关闭'.tr,
-        hoverColor: const Color(0xFFE81123),
-        onPressed: () => Get.find<AppWindow>().close(),
-      ),
-    ],
-  );
+  Widget build(BuildContext context) {
+    if (shadcn.Theme.of(context).platform == TargetPlatform.windows) {
+      return _WindowsWindowButtons(window: Get.find<AppWindow>());
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _CaptionButton(
+          icon: AppIcons.minus,
+          semanticLabel: '最小化'.tr,
+          onPressed: () => Get.find<AppWindow>().minimize(),
+        ),
+        _CaptionButton(
+          icon: AppIcons.windowMaximize,
+          semanticLabel: '最大化 / 还原'.tr,
+          onPressed: _toggleWindowMaximize,
+        ),
+        _CaptionButton(
+          icon: AppIcons.x,
+          semanticLabel: '关闭'.tr,
+          hoverColor: const Color(0xFFE81123),
+          onPressed: () => Get.find<AppWindow>().close(),
+        ),
+      ],
+    );
+  }
 }
 
 class _CaptionButton extends StatelessWidget {
@@ -275,10 +281,318 @@ class _CaptionButton extends StatelessWidget {
       hoverIconColor: hoverColor == null ? null : const Color(0xFFFFFFFF),
       onTap: onPressed,
       child: SizedBox(
-        width: AppTheme.windowButtonWidth,
+        width: AppTheme.captionButtonWidth(context),
         height: double.infinity,
         child: AppIcon(icon, size: 15),
       ),
     ),
   );
+}
+
+enum _CaptionGlyph { minimize, maximize, restore, close }
+
+class _WindowsWindowButtons extends StatefulWidget {
+  const _WindowsWindowButtons({required this.window});
+
+  final AppWindow window;
+
+  @override
+  State<_WindowsWindowButtons> createState() => _WindowsWindowButtonsState();
+}
+
+class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
+    with AppWindowListener {
+  bool _maximized = false;
+  int _stateVersion = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _listen();
+  }
+
+  @override
+  void didUpdateWidget(covariant _WindowsWindowButtons oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.window == widget.window) return;
+    oldWidget.window.removeListener(this);
+    _listen();
+  }
+
+  void _listen() {
+    widget.window.addListener(this);
+    final version = ++_stateVersion;
+    unawaited(
+      widget.window.isMaximized().then((value) {
+        if (mounted && version == _stateVersion) _updateMaximized(value);
+      }),
+    );
+  }
+
+  @override
+  void dispose() {
+    widget.window.removeListener(this);
+    super.dispose();
+  }
+
+  void _updateMaximized(bool value) {
+    _stateVersion++;
+    if (_maximized != value) setState(() => _maximized = value);
+  }
+
+  @override
+  void onWindowMaximized() => _updateMaximized(true);
+
+  @override
+  void onWindowUnmaximized() => _updateMaximized(false);
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      _WindowsCaptionButton(
+        glyph: _CaptionGlyph.minimize,
+        label: '最小化'.tr,
+        onPressed: widget.window.minimize,
+      ),
+      _MaximizeButtonArea(
+        window: widget.window,
+        child: _WindowsCaptionButton(
+          glyph: _maximized ? _CaptionGlyph.restore : _CaptionGlyph.maximize,
+          label: (_maximized ? '还原' : '最大化').tr,
+          onPressed: _toggleWindowMaximize,
+        ),
+      ),
+      _WindowsCaptionButton(
+        glyph: _CaptionGlyph.close,
+        label: '关闭'.tr,
+        onPressed: widget.window.close,
+      ),
+    ],
+  );
+}
+
+class _WindowsCaptionButton extends StatelessWidget {
+  const _WindowsCaptionButton({
+    required this.glyph,
+    required this.label,
+    required this.onPressed,
+  });
+
+  final _CaptionGlyph glyph;
+  final String label;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    final closes = glyph == _CaptionGlyph.close;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return Semantics(
+      label: label,
+      button: true,
+      child: shadcn.Clickable(
+        onPressed: onPressed,
+        disableTransition: true,
+        decoration: WidgetStateProperty.resolveWith((states) {
+          final hovered = states.contains(WidgetState.hovered);
+          final pressed = states.contains(WidgetState.pressed);
+          return BoxDecoration(
+            color: switch ((closes, pressed, hovered)) {
+              (true, true, _) => const Color(0xFFB42D20),
+              (true, false, true) => const Color(0xFFC42B1C),
+              (false, true, _) =>
+                dark ? const Color(0x1FFFFFFF) : const Color(0x14000000),
+              (false, false, true) =>
+                dark ? const Color(0x14FFFFFF) : const Color(0x0D000000),
+              _ => const Color(0x00000000),
+            },
+          );
+        }),
+        iconTheme: WidgetStateProperty.resolveWith(
+          (states) => IconThemeData(
+            color:
+                closes &&
+                    (states.contains(WidgetState.hovered) ||
+                        states.contains(WidgetState.pressed))
+                ? const Color(0xFFFFFFFF)
+                : colors.foreground,
+          ),
+        ),
+        child: SizedBox(
+          width: AppTheme.windowButtonWidth,
+          height: double.infinity,
+          child: Builder(
+            builder: (context) => CustomPaint(
+              painter: _CaptionGlyphPainter(
+                glyph: glyph,
+                color: IconTheme.of(context).color ?? colors.foreground,
+                dpr: dpr,
+                origin: () => (context.findRenderObject() as RenderBox)
+                    .localToGlobal(Offset.zero),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CaptionGlyphPainter extends CustomPainter {
+  const _CaptionGlyphPainter({
+    required this.glyph,
+    required this.color,
+    required this.dpr,
+    required this.origin,
+  });
+
+  final _CaptionGlyph glyph;
+  final Color color;
+  final double dpr;
+  final Offset Function() origin;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final position = origin();
+    final pixels = (10 * dpr).round();
+    final extent = pixels / dpr;
+    final pixel = 1 / dpr;
+    final left =
+        ((position.dx + (size.width - extent) / 2) * dpr).round() / dpr -
+        position.dx;
+    final top =
+        ((position.dy + (size.height - extent) / 2) * dpr).round() / dpr -
+        position.dy;
+    final rect = Rect.fromLTWH(left, top, extent, extent);
+    final paint = Paint()
+      ..color = color
+      ..isAntiAlias = false;
+    switch (glyph) {
+      case _CaptionGlyph.minimize:
+        final y = top + ((pixels - 1) ~/ 2) * pixel;
+        canvas.drawRect(Rect.fromLTWH(left, y, extent, pixel), paint);
+      case _CaptionGlyph.maximize:
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = pixel;
+        canvas.drawRect(rect.deflate(pixel / 2), paint);
+      case _CaptionGlyph.restore:
+        final offset = (2 * dpr).round() / dpr;
+        canvas.drawRect(
+          Rect.fromLTRB(left + offset, top, rect.right, top + pixel),
+          paint,
+        );
+        canvas.drawRect(
+          Rect.fromLTRB(
+            rect.right - pixel,
+            top + pixel,
+            rect.right,
+            rect.bottom - offset,
+          ),
+          paint,
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(left + offset, top + pixel, pixel, offset - pixel),
+          paint,
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(
+            rect.right - offset,
+            rect.bottom - offset - pixel,
+            offset,
+            pixel,
+          ),
+          paint,
+        );
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = pixel;
+        canvas.drawRect(
+          Rect.fromLTRB(
+            left,
+            top + offset,
+            rect.right - offset,
+            rect.bottom,
+          ).deflate(pixel / 2),
+          paint,
+        );
+      case _CaptionGlyph.close:
+        final inset = rect.deflate(pixel / 2);
+        paint
+          ..strokeWidth = pixel
+          ..strokeCap = StrokeCap.square;
+        canvas.drawLine(inset.topLeft, inset.bottomRight, paint);
+        canvas.drawLine(inset.topRight, inset.bottomLeft, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CaptionGlyphPainter oldDelegate) =>
+      oldDelegate.glyph != glyph ||
+      oldDelegate.color != color ||
+      oldDelegate.dpr != dpr;
+}
+
+class _MaximizeButtonArea extends SingleChildRenderObjectWidget {
+  const _MaximizeButtonArea({required this.window, required super.child});
+
+  final AppWindow window;
+
+  @override
+  _RenderMaximizeButtonArea createRenderObject(BuildContext context) =>
+      _RenderMaximizeButtonArea(window);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderMaximizeButtonArea renderObject,
+  ) {
+    renderObject.window = window;
+  }
+}
+
+class _RenderMaximizeButtonArea extends RenderProxyBox {
+  _RenderMaximizeButtonArea(this._window);
+
+  AppWindow _window;
+  Rectangle<double>? _reported;
+  bool _pendingReport = false;
+
+  set window(AppWindow value) {
+    if (_window == value) return;
+    _clear();
+    _window = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    if (_pendingReport) return;
+    _pendingReport = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingReport = false;
+      if (!attached || !hasSize) return;
+      final origin = localToGlobal(Offset.zero);
+      if (!origin.isFinite) return;
+      final bounds = Rectangle(origin.dx, origin.dy, size.width, size.height);
+      if (bounds == _reported) return;
+      _window.setMaximizeButtonBounds(bounds);
+      _reported = bounds;
+    });
+  }
+
+  void _clear() {
+    if (_reported == null) return;
+    _window.setMaximizeButtonBounds(null);
+    _reported = null;
+  }
+
+  @override
+  void detach() {
+    _clear();
+    super.detach();
+  }
 }

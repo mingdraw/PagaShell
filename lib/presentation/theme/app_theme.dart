@@ -99,7 +99,15 @@ abstract final class AppTheme {
 
   static const double windowHeaderHeight = 32 + sessionPaneTopMargin * 2;
   static const double macWindowControlsWidth = 76;
-  static const double windowButtonWidth = 44;
+  static const double windowButtonWidth = 46;
+
+  static double captionButtonWidth(BuildContext context) =>
+      shadcn.Theme.of(context).platform == TargetPlatform.windows
+      ? windowButtonWidth
+      : 44;
+
+  static double sidebarDetailFontSize(BuildContext context) =>
+      shadcn.Theme.of(context).platform == TargetPlatform.windows ? 12 : 11;
   static const double windowDragWidth = 64;
   static const double toolbarIconSize = 15;
   static const double terminalToolbarHeight = 36;
@@ -266,19 +274,19 @@ abstract final class AppTheme {
 
   // Windows 下 Flutter 使用灰度抗锯齿，shadcn 内置 Geist OTF(CFF) 在 125%/150%
   // 非整数缩放的小字号下较易发虚；改用带 TrueType Hinting 的系统静态 UI 字体
-  // Segoe UI + Microsoft YaHei UI，等宽字体使用内置 TrueType FiraCode。
+  // Segoe UI + Microsoft YaHei UI，等宽字体使用内置 Cascadia Mono。
   static const shadcn.Typography _windowsTypography = shadcn.Typography.geist(
     sans: TextStyle(
       fontFamily: 'Segoe UI',
       fontFamilyFallback: _windowsUiFallback,
     ),
     mono: TextStyle(
-      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamily: 'Cascadia Mono',
       fontFamilyFallback: _windowsMonoFallback,
     ),
     base: TextStyle(fontSize: 14, fontFamilyFallback: _windowsUiFallback),
     inlineCode: TextStyle(
-      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamily: 'Cascadia Mono',
       fontFamilyFallback: _windowsMonoFallback,
       fontSize: 14,
       fontWeight: FontWeight.w600,
@@ -315,7 +323,12 @@ abstract final class AppTheme {
     bool overridePlatform = false,
   }) {
     final base = platform == TargetPlatform.windows
-        ? shadcnLight.copyWith(typography: () => _windowsTypography)
+        ? shadcnLight.copyWith(
+            typography: () => _windowsTypography,
+            colorScheme: () => shadcnLight.colorScheme.copyWith(
+              mutedForeground: () => const Color(0xFF52525B),
+            ),
+          )
         : shadcnLight;
     return overridePlatform ? base.copyWith(platform: () => platform) : base;
   }

@@ -283,10 +283,7 @@ class _RdpCertificateDialogState extends State<RdpCertificateDialog> {
         Expanded(
           child: shadcn.SelectableText(
             text,
-            style: const TextStyle(
-              fontFamily: 'FiraCode Nerd Font Mono',
-              fontSize: 12,
-            ),
+            style: const TextStyle(fontFamily: 'Cascadia Mono', fontSize: 12),
           ),
         ),
         const SizedBox(width: 8),

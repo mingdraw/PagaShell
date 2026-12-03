@@ -1,3 +1,5 @@
+import 'dart:math' show Rectangle;
+
 import 'package:flutter/foundation.dart' show ObserverList;
 import 'package:pagashell/domain/window/app_window.dart';
 
@@ -16,6 +18,7 @@ class FakeAppWindow implements AppWindow {
 
   final calls = <String>[];
   final fullscreenRequests = <bool>[];
+  Rectangle<double>? maximizeButtonBounds;
   bool maximized = false;
   bool fullscreen = false;
   bool visible = true;
@@ -66,6 +69,18 @@ class FakeAppWindow implements AppWindow {
     }
   }
 
+  void emitMaximized(bool value) {
+    maximized = value;
+    for (final listener in _listeners.toList()) {
+      if (!_listeners.contains(listener)) continue;
+      if (value) {
+        listener.onWindowMaximized();
+      } else {
+        listener.onWindowUnmaximized();
+      }
+    }
+  }
+
   @override
   Future<bool> isFullScreen() async {
     calls.add('isFullScreen');
@@ -92,18 +107,23 @@ class FakeAppWindow implements AppWindow {
   @override
   Future<void> maximize() async {
     calls.add('maximize');
-    maximized = true;
+    emitMaximized(true);
   }
 
   @override
   Future<void> unmaximize() async {
     calls.add('unmaximize');
-    maximized = false;
+    emitMaximized(false);
   }
 
   @override
   Future<void> minimize() async {
     calls.add('minimize');
+  }
+
+  @override
+  void setMaximizeButtonBounds(Rectangle<double>? bounds) {
+    maximizeButtonBounds = bounds;
   }
 
   @override

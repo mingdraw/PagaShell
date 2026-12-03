@@ -3,6 +3,7 @@ import '../entities/app_theme_mode.dart';
 import '../entities/global_dynamic_proxy_config.dart';
 import '../entities/global_port_forward_config.dart';
 import '../entities/sidebar_state.dart';
+import '../entities/terminal_appearance.dart';
 import '../terminal/quick_command.dart';
 
 abstract interface class SettingsRepository {
@@ -17,6 +18,10 @@ abstract interface class SettingsRepository {
   Future<SidebarState> readSidebarState();
 
   Future<void> saveSidebarState(SidebarState state);
+
+  Future<TerminalAppearance?> readTerminalAppearance();
+
+  Future<void> saveTerminalAppearance(TerminalAppearance appearance);
 
   Future<bool> readCloseTerminalOnDisconnect();
 

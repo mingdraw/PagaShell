@@ -148,8 +148,7 @@ void main() {
     for (final entry in {
       'packages/shadcn_flutter/GeistSans':
           'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'FiraCode Nerd Font Mono':
-          'assets/fonts/FiraCodeNerdFontMono-Regular.ttf',
+      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
     }.entries) {
       await (FontLoader(
         entry.key,
@@ -487,6 +486,7 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await pump(tester, binding);
+      appWindow.calls.clear();
       final result = await binding.updates.exitForUpdate!(() async {
         events.add('commit');
       });

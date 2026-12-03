@@ -152,8 +152,7 @@ void main() {
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
       'packages/shadcn_flutter/RadixIcons':
           'packages/shadcn_flutter/lib/icons/RadixIcons.otf',
-      'FiraCode Nerd Font Mono':
-          'assets/fonts/FiraCodeNerdFontMono-Regular.ttf',
+      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
     }.entries) {
       await (FontLoader(
         entry.key,

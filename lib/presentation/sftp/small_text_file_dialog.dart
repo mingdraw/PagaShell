@@ -234,7 +234,7 @@ class _SmallTextFileDialogState extends State<SmallTextFileDialog> {
                       smartDashesType: SmartDashesType.disabled,
                       smartQuotesType: SmartQuotesType.disabled,
                       style: const TextStyle(
-                        fontFamily: 'FiraCode Nerd Font Mono',
+                        fontFamily: 'Cascadia Mono',
                         fontFamilyFallback: [
                           'Menlo',
                           'PingFang SC',

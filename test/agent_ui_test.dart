@@ -130,8 +130,7 @@ void main() {
       'Segoe UI': 'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
       'packages/shadcn_flutter/LucideIcons':
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      'FiraCode Nerd Font Mono':
-          'assets/fonts/FiraCodeNerdFontMono-Regular.ttf',
+      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
     }.entries) {
       await (FontLoader(
         entry.key,
@@ -2481,7 +2480,7 @@ ss -lntp
         );
         expect(editable.smartDashesType, SmartDashesType.disabled);
         expect(editable.smartQuotesType, SmartQuotesType.disabled);
-        expect(editable.style.fontFamily, 'FiraCode Nerd Font Mono');
+        expect(editable.style.fontFamily, 'Cascadia Mono');
         await tester.enterText(input, edited);
         await tester.pumpAndSettle();
       }

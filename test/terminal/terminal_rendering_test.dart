@@ -1,12 +1,16 @@
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/entities/terminal_appearance.dart';
+import 'package:pagashell/domain/terminal/system_font_provider.dart';
+import 'package:pagashell/presentation/settings/terminal_appearance_preview.dart';
 import 'package:pagashell/presentation/settings/terminal_settings_section.dart';
 import 'package:pagashell/presentation/terminal/app_terminal_view.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
@@ -45,14 +49,24 @@ Future<({Uint8List rgba, int width, int height})> _renderLineToRgba(
   required Offset offset,
   required int width,
   required int height,
-}) async {
+}) => _rasterize(
+  width,
+  height,
+  (canvas) => painter.paintLine(canvas, offset, line),
+);
+
+Future<({Uint8List rgba, int width, int height})> _rasterize(
+  int width,
+  int height,
+  void Function(Canvas) draw,
+) async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
   canvas.drawRect(
     Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
     Paint()..color = const Color(0xFF000000),
   );
-  painter.paintLine(canvas, offset, line);
+  draw(canvas);
   final picture = recorder.endRecording();
   final image = await picture.toImage(width, height);
   try {
@@ -74,6 +88,7 @@ Future<({Uint8List rgba, int width, int height})> _renderLineToRgba(
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(Get.reset);
 
   test('Powerline 矢量字形严格对齐单元格高度且背景不向外溢出 1px', () async {
@@ -201,7 +216,7 @@ void main() {
     expect(_pixelAt(img, hiddenX, top + cellH ~/ 2), (0, 0, 0));
   });
 
-  test('终端字号 pt 按平台 DPI 换算逻辑像素并在非整数缩放下对齐物理像素', () {
+  test('终端字号 pt 在 Windows 100% 和 125% 下都取整物理像素', () {
     expect(terminalFontSizeToLogicalPixels(13, TargetPlatform.macOS), 13);
     expect(
       terminalFontSizeToLogicalPixels(12, TargetPlatform.windows),
@@ -211,6 +226,7 @@ void main() {
       terminalFontSizeToLogicalPixels(12, TargetPlatform.linux),
       closeTo(16, 1e-6),
     );
+    expect(terminalFontSizeToLogicalPixels(13, TargetPlatform.windows), 17);
     final win13At125 = terminalFontSizeToLogicalPixels(
       13,
       TargetPlatform.windows,
@@ -219,6 +235,107 @@ void main() {
     // 13 * 96 / 72 * 1.25 = 21.666... -> 22 物理像素 (17.6 逻辑像素)
     expect(win13At125, closeTo(17.6, 1e-6));
     expect((win13At125 * 1.25) % 1, closeTo(0, 1e-6));
+  });
+
+  test('Nerd 时钟跨过空邻格，紧挨文字或在末列时不越界', () async {
+    await Future.wait([
+      (FontLoader('Cascadia Mono')
+            ..addFont(rootBundle.load('assets/fonts/CascadiaMono-Regular.ttf')))
+          .load(),
+      (FontLoader(TerminalStyle.symbolsFontFamily)..addFont(
+            rootBundle.load('assets/fonts/SymbolsNerdFont-Regular.ttf'),
+          ))
+          .load(),
+    ]);
+    const glyph = (0xF017, CellColor.rgb | 0xFFFFFF, 0, 0);
+    final painter = TerminalPainter(
+      theme: TerminalThemes.pagaDark,
+      textStyle: const TerminalStyle(fontSize: 16, fontFamily: 'Cascadia Mono'),
+      textScaler: TextScaler.noScaling,
+    );
+    addTearDown(painter.dispose);
+    final width = painter.cellSize.width.round();
+    final height = painter.cellSize.height.round();
+    for (final (label, columns, next, mayExtend) in const [
+      ('空格', 3, (0x20, 0, 0, 0), true),
+      ('空单元格', 3, (0, 0, 0, 0), true),
+      ('相邻文字', 3, (0x41, CellColor.rgb | 0x00FF00, 0, 0), false),
+      ('末列', 1, (0, 0, 0, 0), false),
+    ]) {
+      final line = BufferLine.fromFrame(
+        TerminalLine(
+          id: 1,
+          wrapped: false,
+          cells: _encodeCells(columns, [glyph, next]),
+        ),
+        columns,
+      );
+      final image = await _renderLineToRgba(
+        painter,
+        line,
+        offset: Offset.zero,
+        width: width * 3,
+        height: height,
+      );
+      bool hasGlyph(int start, int end) {
+        for (var y = 0; y < height; y++) {
+          for (var x = start; x < end; x++) {
+            if (_pixelAt(image, x, y).$1 > 32) return true;
+          }
+        }
+        return false;
+      }
+
+      expect(hasGlyph(0, width), isTrue, reason: label);
+      expect(hasGlyph(width, width * 2), mayExtend, reason: label);
+      expect(hasGlyph(width * 2, width * 3), isFalse, reason: label);
+    }
+  });
+
+  test('空心块、竖线和下划线光标贴齐单个物理像素', () async {
+    final painter = TerminalPainter(
+      theme: TerminalThemes.pagaDark,
+      textStyle: const TerminalStyle(fontSize: 16),
+      textScaler: TextScaler.noScaling,
+    );
+    addTearDown(painter.dispose);
+    for (final dpr in [1.0, 1.25]) {
+      painter.devicePixelRatio = dpr;
+      const offset = Offset(3.2, 4.2);
+      final left = (offset.dx * dpr).round();
+      final top = (offset.dy * dpr).round();
+      final right = left + (painter.cellSize.width * dpr).round();
+      final bottom = top + (painter.cellSize.height * dpr).round();
+      for (final type in TerminalCursorType.values) {
+        final image = await _rasterize(right + 1, bottom + 1, (canvas) {
+          canvas.scale(dpr);
+          painter.paintCursor(
+            canvas,
+            offset,
+            cursorType: type,
+            hasFocus: type != TerminalCursorType.block,
+          );
+        });
+        for (var y = top - 1; y <= bottom; y++) {
+          for (var x = left - 1; x <= right; x++) {
+            final inside = x >= left && x < right && y >= top && y < bottom;
+            final onStroke =
+                inside &&
+                switch (type) {
+                  TerminalCursorType.block =>
+                    x == left || x == right - 1 || y == top || y == bottom - 1,
+                  TerminalCursorType.verticalBar => x == left,
+                  TerminalCursorType.underline => y == bottom - 1,
+                };
+            expect(
+              _pixelAt(image, x, y),
+              onStroke ? (0xD2, 0xD9, 0xE4) : (0, 0, 0),
+              reason: '$dpr $type ($x, $y)',
+            );
+          }
+        }
+      }
+    }
   });
 
   test('TerminalPainter 在 125% 缩放下将单元格宽高吸附到物理像素且 DPI 变化递增版本', () {
@@ -271,6 +388,8 @@ void main() {
   });
 
   testWidgets('终端按平台换算 pt 字号并在快捷键缩放提示中展示 pt 单位', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final repo = InMemorySettingsRepository(
       sidebarState: SidebarState(terminalFontSize: 12),
     );
@@ -301,6 +420,29 @@ void main() {
       tester.widget<TerminalPane>(find.byType(TerminalPane)).textStyle.fontSize,
       closeTo(16, 1e-6),
     );
+    final paneState = tester.state<TerminalPaneState>(
+      find.byType(TerminalPane),
+    );
+    await settings.updateTerminalAppearance(
+      (value) => value.copyWith(
+        fontFamily: TerminalAppearance.jetBrainsMono,
+        fontWeight: TerminalFontWeight.medium,
+        lineHeight: 1.35,
+        cursorStyle: TerminalCursorStyle.bar,
+        colorSchemeId: TerminalColorSchemeId.campbell,
+      ),
+    );
+    await tester.pump();
+    final pane = tester.widget<TerminalPane>(find.byType(TerminalPane));
+    expect(pane.textStyle.fontFamily, TerminalAppearance.jetBrainsMono);
+    expect(pane.textStyle.fontWeight, FontWeight.w500);
+    expect(pane.textStyle.height, 1.35);
+    expect(pane.theme, TerminalThemes.campbell);
+    expect(pane.cursorType, TerminalCursorType.verticalBar);
+    expect(
+      tester.state<TerminalPaneState>(find.byType(TerminalPane)),
+      same(paneState),
+    );
 
     focus.requestFocus();
     await tester.pump();
@@ -312,6 +454,52 @@ void main() {
     expect(settings.terminalFontSize.value, 13);
     expect(find.text('终端字号：13 pt'), findsOneWidget);
 
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(settings.terminalFontSize.value, 12);
+
     await tester.pump(const Duration(seconds: 1));
   });
+
+  testWidgets('选择本机等宽字体会实时更新终端预览', (tester) async {
+    final repo = InMemorySettingsRepository();
+    final settings = Get.put(
+      SettingsController(repository: repo, systemFontProvider: const _Fonts()),
+    );
+    await settings.ready;
+    await tester.pumpWidget(
+      const ShadcnTestApp(
+        home: SizedBox(width: 420, child: TerminalSettingsSection()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(shadcn.Select<String>));
+    await tester.pumpAndSettle();
+    expect(find.text('内置字体'), findsOneWidget);
+    expect(find.text('本机等宽字体'), findsOneWidget);
+    await tester.tap(find.text('Consolas'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TerminalAppearancePreview>(
+            find.byType(TerminalAppearancePreview),
+          )
+          .textStyle
+          .fontFamily,
+      'Consolas',
+    );
+    expect(repo.terminalAppearance?.fontFamily, 'Consolas');
+  });
+}
+
+class _Fonts implements SystemFontProvider {
+  const _Fonts();
+
+  @override
+  Future<List<String>> listMonospaceFonts() async => [
+    'Consolas',
+    'Cascadia Mono',
+  ];
 }

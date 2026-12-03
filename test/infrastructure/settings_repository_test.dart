@@ -1,12 +1,14 @@
 import 'dart:io';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
@@ -373,6 +375,68 @@ void main() {
         isMacOS: false,
       ).readSidebarState()).terminalFontSize,
       14,
+    );
+  });
+
+  test('Windows 未选字号默认 12pt，写入侧栏偏好后仍只保留显式选择', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final previous = debugDefaultTargetPlatformOverride;
+    addTearDown(() => debugDefaultTargetPlatformOverride = previous);
+    final repository = DriftSettingsRepository(db, isMacOS: false);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final windows = SettingsController(repository: repository);
+    await windows.ready;
+    expect(windows.terminalFontSize.value, 12);
+    expect(
+      windows.terminalAppearance.value.fontFamily,
+      TerminalAppearance.cascadiaMono,
+    );
+    await windows.setSidebarWidth(300);
+    expect((await repository.readSidebarState()).savedTerminalFontSize, isNull);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final mac = SettingsController(repository: repository);
+    await mac.ready;
+    expect(mac.terminalFontSize.value, 13);
+
+    await windows.setTerminalFontSize(13.5);
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final restarted = SettingsController(repository: repository);
+    await restarted.ready;
+    expect(restarted.terminalFontSize.value, 13.5);
+  });
+
+  test('终端外观按独立 JSON 键保存，坏值回退且不改已存字号', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db, isMacOS: false);
+    expect(await repository.readTerminalAppearance(), isNull);
+    await repository.saveSidebarState(SidebarState(terminalFontSize: 17));
+    const appearance = TerminalAppearance(
+      fontFamily: 'Consolas',
+      fontWeight: TerminalFontWeight.semiBold,
+      lineHeight: 1.35,
+      colorSchemeId: TerminalColorSchemeId.tokyoNight,
+      cursorStyle: TerminalCursorStyle.underline,
+    );
+    await repository.saveTerminalAppearance(appearance);
+    final reopened = DriftSettingsRepository(db, isMacOS: false);
+    expect(await reopened.readTerminalAppearance(), appearance);
+    expect((await reopened.readSidebarState()).savedTerminalFontSize, 17);
+
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: 'terminal_appearance',
+            value: '{"fontFamily":"Consolas","fontWeight":51,"lineHeight":-2,"colorSchemeId":"removed","cursorStyle":true}',
+          ),
+        );
+    expect(
+      await reopened.readTerminalAppearance(),
+      const TerminalAppearance(fontFamily: 'Consolas'),
     );
   });
 }

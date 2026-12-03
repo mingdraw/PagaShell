@@ -252,7 +252,7 @@ void main() {
               matching: find.byType(ColoredBox),
             ),
           )
-          .any((box) => box.color == AppTheme.terminalBackground),
+          .any((box) => box.color == TerminalThemes.pagaDark.background),
       isTrue,
     );
     await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
@@ -306,7 +306,7 @@ void main() {
       windowsTheme.typography.sans.fontFamilyFallback,
       contains('Microsoft YaHei UI'),
     );
-    expect(windowsTheme.typography.mono.fontFamily, 'FiraCode Nerd Font Mono');
+    expect(windowsTheme.typography.mono.fontFamily, 'Cascadia Mono');
     expect(
       windowsTheme.typography.base.fontFamilyFallback,
       contains('Microsoft YaHei UI'),
@@ -328,6 +328,21 @@ void main() {
     expect(
       macTheme.typography.mono.fontFamily,
       'packages/shadcn_flutter/GeistMono',
+    );
+  });
+
+  test('仅 Windows 浅色主题加深辅助文字', () {
+    expect(
+      AppTheme.lightFor(TargetPlatform.windows).colorScheme.mutedForeground,
+      const Color(0xFF52525B),
+    );
+    expect(
+      AppTheme.lightFor(TargetPlatform.macOS).colorScheme.mutedForeground,
+      AppTheme.shadcnLight.colorScheme.mutedForeground,
+    );
+    expect(
+      AppTheme.darkFor(TargetPlatform.windows).colorScheme.mutedForeground,
+      AppTheme.shadcnDark.colorScheme.mutedForeground,
     );
   });
 }

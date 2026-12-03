@@ -269,7 +269,7 @@ class _DockerLogsDialogState extends State<DockerLogsDialog> {
                       line.text.isEmpty ? ' ' : line.text,
                       key: ValueKey(line.id),
                       style: const TextStyle(
-                        fontFamily: 'FiraCode Nerd Font Mono',
+                        fontFamily: 'Cascadia Mono',
                         fontFamilyFallback: [
                           'Menlo',
                           'PingFang SC',

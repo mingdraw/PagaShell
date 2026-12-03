@@ -7,7 +7,20 @@ import 'dart:ui';
 /// 容易在背景色块上下露出锯齿、切掉连续箭头尖端或出现行列缝隙。
 /// 直接按单元格精确矩形绘制矢量路径，可在任意字号、行高与 DPI 下严丝合缝。
 class TerminalCustomGlyphs {
-  TerminalCustomGlyphs();
+  TerminalCustomGlyphs({this.devicePixelRatio = 1.0});
+
+  double devicePixelRatio;
+
+  double get _pixel => 1 / devicePixelRatio;
+
+  double _snap(double value) =>
+      (value * devicePixelRatio).round() / devicePixelRatio;
+
+  double _strokeCenter(double start, double extent, double stroke) =>
+      start +
+      ((extent * devicePixelRatio / 2).floor() +
+              ((stroke * devicePixelRatio).round().isOdd ? 0.5 : 0)) *
+          _pixel;
 
   final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
   final Paint _strokePaint = Paint()
@@ -289,8 +302,8 @@ class TerminalCustomGlyphs {
     final b = cell.bottom;
     final w = cell.width;
     final h = cell.height;
-    final cx = ((l + r) * 0.5).roundToDouble();
-    final cy = ((t + b) * 0.5).roundToDouble();
+    final cx = _snap((l + r) * 0.5);
+    final cy = _snap((t + b) * 0.5);
 
     _fillPaint
       ..color = color
@@ -306,13 +319,13 @@ class TerminalCustomGlyphs {
     }
     if (codepoint >= 0x2581 && codepoint <= 0x2588) {
       final eighths = codepoint - 0x2580;
-      final top = eighths == 8 ? t : (b - h * eighths / 8).roundToDouble();
+      final top = eighths == 8 ? t : _snap(b - h * eighths / 8);
       fill(l, top, r, b);
       return;
     }
     if (codepoint >= 0x2589 && codepoint <= 0x258F) {
       final eighths = 0x2590 - codepoint;
-      final right = (l + w * eighths / 8).roundToDouble();
+      final right = _snap(l + w * eighths / 8);
       fill(l, t, right, b);
       return;
     }
@@ -329,9 +342,9 @@ class TerminalCustomGlyphs {
         _fillPaint.color = color.withValues(alpha: color.a * 0.75);
         fill(l, t, r, b);
       case 0x2594: // ▔ upper one eighth
-        fill(l, t, r, math.max(t + 1, (t + h / 8).roundToDouble()));
+        fill(l, t, r, math.max(t + _pixel, _snap(t + h / 8)));
       case 0x2595: // ▕ right one eighth
-        fill(math.min(r - 1, (r - w / 8).roundToDouble()), t, r, b);
+        fill(math.min(r - _pixel, _snap(r - w / 8)), t, r, b);
       default:
         final mask = _quadrantMask(codepoint);
         if (mask & 1 != 0) fill(l, t, cx, cy);
@@ -365,8 +378,8 @@ class TerminalCustomGlyphs {
     final lw = _lightStroke(w);
     final hw = lw * 2;
     // 线中心对齐像素中点或整数边界，保证单像素线不模糊且相邻格对齐。
-    final cx = l + (w * 0.5).floorToDouble() + (lw.isOddInt ? 0.5 : 0.0);
-    final cy = t + (h * 0.5).floorToDouble() + (lw.isOddInt ? 0.5 : 0.0);
+    final cx = _strokeCenter(l, w, lw);
+    final cy = _strokeCenter(t, h, lw);
 
     final mask = _boxArmTable[codepoint - 0x2500];
     if (mask != 0) {
@@ -444,12 +457,17 @@ class TerminalCustomGlyphs {
       ..isAntiAlias = false;
 
     double strokeFor(int style) => style == 2 ? hw : lw;
-    final doubleOffset = math.max(lw + 1.0, (cellWidth * 0.22).roundToDouble());
+    final doubleOffset = math.max(lw + _pixel, _snap(cellWidth * 0.22));
 
     void hBar(double x0, double x1, double centerY, double thickness) {
       final half = thickness * 0.5;
       canvas.drawRect(
-        Rect.fromLTRB(x0, centerY - half, x1, centerY + half),
+        Rect.fromLTRB(
+          _snap(x0),
+          _snap(centerY - half),
+          _snap(x1),
+          _snap(centerY + half),
+        ),
         _fillPaint,
       );
     }
@@ -457,7 +475,12 @@ class TerminalCustomGlyphs {
     void vBar(double centerX, double y0, double y1, double thickness) {
       final half = thickness * 0.5;
       canvas.drawRect(
-        Rect.fromLTRB(centerX - half, y0, centerX + half, y1),
+        Rect.fromLTRB(
+          _snap(centerX - half),
+          _snap(y0),
+          _snap(centerX + half),
+          _snap(y1),
+        ),
         _fillPaint,
       );
     }
@@ -614,32 +637,30 @@ class TerminalCustomGlyphs {
     if (horizontal) {
       final total = x1 - x0;
       final step = total / segments;
-      final dash = math.max(1.0, (step * 0.6).roundToDouble());
+      final dash = math.max(_pixel, _snap(step * 0.6));
+      final top = _snap(y0 - half);
+      final bottom = _snap(y0 + half);
       for (var i = 0; i < segments; i++) {
-        final start = (x0 + i * step).roundToDouble();
+        final start = _snap(x0 + i * step);
         final end = math.min(x1, start + dash);
-        canvas.drawRect(
-          Rect.fromLTRB(start, y0 - half, end, y0 + half),
-          _fillPaint,
-        );
+        canvas.drawRect(Rect.fromLTRB(start, top, end, bottom), _fillPaint);
       }
     } else {
       final total = y1 - y0;
       final step = total / segments;
-      final dash = math.max(1.0, (step * 0.6).roundToDouble());
+      final dash = math.max(_pixel, _snap(step * 0.6));
+      final left = _snap(x0 - half);
+      final right = _snap(x0 + half);
       for (var i = 0; i < segments; i++) {
-        final start = (y0 + i * step).roundToDouble();
+        final start = _snap(y0 + i * step);
         final end = math.min(y1, start + dash);
-        canvas.drawRect(
-          Rect.fromLTRB(x0 - half, start, x0 + half, end),
-          _fillPaint,
-        );
+        canvas.drawRect(Rect.fromLTRB(left, start, right, end), _fillPaint);
       }
     }
   }
 
-  static double _lightStroke(double cellWidth) =>
-      math.max(1.0, (cellWidth / 8).roundToDouble());
+  double _lightStroke(double cellWidth) =>
+      math.max(_pixel, _snap(cellWidth / 8));
 
   // U+2500..U+257F 每格 8 位：L(0..1), R(2..3), U(4..5), D(6..7)
   // 0=无, 1=细线, 2=粗线, 3=双线；0x00 表示虚线/圆角/对角线特殊字形。
@@ -773,8 +794,4 @@ class TerminalCustomGlyphs {
     0x06,
     0x60,
   ];
-}
-
-extension on double {
-  bool get isOddInt => round().isOdd;
 }

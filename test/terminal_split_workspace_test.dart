@@ -17,6 +17,7 @@ import 'package:pagashell/application/session/session_layout.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/network_ports.dart';
@@ -28,6 +29,7 @@ import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
 import 'package:pagashell/presentation/shell/command_palette.dart';
 import 'package:pagashell/presentation/terminal/docker_manager_panel.dart';
+import 'package:pagashell/presentation/terminal/terminal_appearance_style.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:pagashell/terminal/src/ui/render.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -429,8 +431,7 @@ void main() {
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
       'packages/shadcn_flutter/RadixIcons':
           'packages/shadcn_flutter/lib/icons/RadixIcons.otf',
-      'FiraCode Nerd Font Mono':
-          'assets/fonts/FiraCodeNerdFontMono-Regular.ttf',
+      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
     }.entries) {
       await (FontLoader(
         entry.key,
@@ -2486,13 +2487,20 @@ void main() {
     for (final mode in [AppThemeMode.light, AppThemeMode.dark]) {
       await settings.setThemeMode(mode);
       await tester.pumpAndSettle();
-      for (final area in [
-        toolbar,
-        find.byKey(const ValueKey('server-status-details')),
-      ]) {
-        final box = tester.widget<Container>(area).decoration! as BoxDecoration;
-        expect(box.color, AppTheme.terminalBackground);
-      }
+      final toolbarDecoration =
+          tester.widget<Container>(toolbar).decoration! as BoxDecoration;
+      expect(
+        toolbarDecoration.color,
+        TerminalColorSchemeId.pagaDark.toolbarBackground,
+      );
+      final statusDecoration =
+          tester
+                  .widget<Container>(
+                    find.byKey(const ValueKey('server-status-details')),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      expect(statusDecoration.color, AppTheme.terminalBackground);
       final colors = shadcn.Theme.of(tester.element(_button('toolbar-status')))
           .colorScheme;
       expect(colors.brightness, Brightness.dark);
@@ -2501,7 +2509,7 @@ void main() {
         tester
             .widget<ColoredBox>(find.byKey(const ValueKey('terminal-surface')))
             .color,
-        AppTheme.terminalBackground,
+        TerminalThemes.pagaDark.background,
       );
       final progressColors = find
           .byType(shadcn.LinearProgressIndicator)
@@ -2534,6 +2542,29 @@ void main() {
       expect(tester.takeException(), isNull);
       await _capture(tester, captureKey, 'terminal-status-${mode.name}');
     }
+    await settings.updateTerminalAppearance(
+      (value) =>
+          value.copyWith(colorSchemeId: TerminalColorSchemeId.tokyoNight),
+    );
+    await tester.pumpAndSettle();
+    final newToolbar =
+        tester.widget<Container>(toolbar).decoration! as BoxDecoration;
+    expect(
+      newToolbar.color,
+      TerminalColorSchemeId.tokyoNight.toolbarBackground,
+    );
+    expect(
+      (newToolbar.border! as Border).bottom.color,
+      TerminalColorSchemeId.tokyoNight.toolbarBorder,
+    );
+    expect(
+      tester.widget<TerminalView>(_terminal(controller, second)).theme,
+      TerminalThemes.tokyoNight,
+    );
+    expect(
+      tester.state<TerminalViewState>(_terminal(controller, second)),
+      same(state),
+    );
     expect(engine.sessions.map((session) => session.shellStarts), [1, 1, 0]);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();

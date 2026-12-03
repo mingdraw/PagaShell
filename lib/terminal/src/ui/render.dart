@@ -580,18 +580,22 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
     if (_terminal.buffer.absoluteCursorY >= effectFirstLine &&
         _terminal.buffer.absoluteCursorY <= effectLastLine) {
+      canvas
+        ..save()
+        ..translate(baseX, baseY);
       if (_isComposingText) {
-        _paintComposingText(canvas, offset + cursorOffset);
+        _paintComposingText(canvas, cursorOffset);
       }
 
       if (_shouldShowCursor) {
         _painter.paintCursor(
           canvas,
-          offset + cursorOffset,
+          cursorOffset,
           cursorType: _cursorType,
           hasFocus: _focusNode.hasFocus,
         );
       }
+      canvas.restore();
     }
 
     _paintHighlights(

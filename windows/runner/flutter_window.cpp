@@ -12,7 +12,9 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include <dwrite_1.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
@@ -47,6 +49,57 @@ std::string Utf8(const std::wstring& value) {
   std::string result(length, '\0');
   WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
       static_cast<int>(value.size()), result.data(), length, nullptr, nullptr);
+  return result;
+}
+
+List ListSystemMonospaceFonts() {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IDWriteFactory> factory;
+  ComPtr<IDWriteFontCollection> collection;
+  if (FAILED(DWriteCreateFactory(
+          DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+          reinterpret_cast<IUnknown**>(factory.GetAddressOf()))) ||
+      FAILED(factory->GetSystemFontCollection(collection.GetAddressOf(), TRUE))) {
+    return {};
+  }
+
+  std::vector<std::string> names;
+  for (UINT32 index = 0; index < collection->GetFontFamilyCount(); ++index) {
+    ComPtr<IDWriteFontFamily> family;
+    ComPtr<IDWriteFont> regular;
+    ComPtr<IDWriteFont1> font;
+    ComPtr<IDWriteLocalizedStrings> localized;
+    if (FAILED(collection->GetFontFamily(index, family.GetAddressOf())) ||
+        FAILED(family->GetFirstMatchingFont(
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, regular.GetAddressOf())) ||
+        FAILED(regular.As(&font)) || !font->IsMonospacedFont() ||
+        FAILED(family->GetFamilyNames(localized.GetAddressOf())) ||
+        localized->GetCount() == 0) {
+      continue;
+    }
+    UINT32 locale_index = 0;
+    BOOL exists = FALSE;
+    if (FAILED(localized->FindLocaleName(L"en-us", &locale_index, &exists)) ||
+        !exists) {
+      locale_index = 0;
+    }
+    UINT32 length = 0;
+    if (FAILED(localized->GetStringLength(locale_index, &length)) || length == 0) {
+      continue;
+    }
+    std::wstring name(length + 1, L'\0');
+    if (SUCCEEDED(localized->GetString(locale_index, name.data(), length + 1))) {
+      name.resize(length);
+      auto utf8 = Utf8(name);
+      if (!utf8.empty()) names.push_back(std::move(utf8));
+    }
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  List result;
+  result.reserve(names.size());
+  for (auto& name : names) result.emplace_back(std::move(name));
   return result;
 }
 
@@ -339,6 +392,17 @@ bool FlutterWindow::OnCreate() {
         }
         result->Success();
       });
+  fonts_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(), "pagashell/fonts",
+      &flutter::StandardMethodCodec::GetInstance());
+  fonts_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
+        if (call.method_name() == "listSystemFonts") {
+          result->Success(Value(ListSystemMonospaceFonts()));
+        } else {
+          result->NotImplemented();
+        }
+      });
   tray_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
       flutter_controller_->engine()->messenger(), "pagashell/tray",
       &flutter::StandardMethodCodec::GetInstance());
@@ -456,6 +520,7 @@ void FlutterWindow::OnDestroy() {
   }
   tray_channel_.reset();
   window_channel_.reset();
+  fonts_channel_.reset();
   system_proxy_channel_.reset();
   system_proxy_.reset();
   if (clipboard_offer_) clipboard_offer_->valid = false;

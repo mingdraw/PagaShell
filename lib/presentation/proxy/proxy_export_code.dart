@@ -23,7 +23,7 @@ class ProxyExportCode extends StatelessWidget {
         source,
         key: codeKey,
         style: const TextStyle(
-          fontFamily: 'FiraCode Nerd Font Mono',
+          fontFamily: 'Cascadia Mono',
           fontSize: 12,
           height: 1.6,
         ),

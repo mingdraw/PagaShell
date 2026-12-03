@@ -37,6 +37,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    appWindow?.calls.remove(
+      'isMaximized',
+    ); // Startup snapshot, before user interaction.
     addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
   }
 
@@ -94,12 +97,11 @@ void main() {
         await tester.drag(button, const Offset(40, 0));
       }
       expect(agentBounds.right, settingsBounds.left);
-      expect(
-        settingsBounds.right,
-        platform == TargetPlatform.macOS
-            ? 1280
-            : 1280 - AppTheme.windowButtonWidth * 3,
-      );
+      expect(settingsBounds.right, switch (platform) {
+        TargetPlatform.macOS => 1280,
+        TargetPlatform.windows => 1280 - 46 * 3,
+        _ => 1280 - 44 * 3,
+      });
       await tester.pumpAndSettle();
       expect(calls, isEmpty);
       expect(appWindow.calls, isEmpty);
@@ -661,9 +663,9 @@ void main() {
     await pumpApp(tester, TargetPlatform.windows, appWindow: appWindow);
     appWindow.calls.clear();
     await tester.tap(captionButton('最小化'));
-    await tester.tap(captionButton('最大化 / 还原'));
+    await tester.tap(captionButton('最大化'));
     await tester.pumpAndSettle();
-    await tester.tap(captionButton('最大化 / 还原'));
+    await tester.tap(captionButton('还原'));
     await tester.tap(captionButton('关闭'));
     await tester.pumpAndSettle();
     expect(appWindow.calls, [
@@ -689,5 +691,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(appWindow.calls, ['isMaximized', 'maximize']);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Windows 最大化按钮上报逻辑坐标，跟随系统状态和窗口尺寸', (tester) async {
+    final window = FakeAppWindow()..maximized = true;
+    await pumpApp(tester, TargetPlatform.windows, appWindow: window);
+
+    void expectBounds(Finder button) {
+      final rect = tester.getRect(button);
+      final bounds = window.maximizeButtonBounds!;
+      expect(rect.width, 46);
+      expect(
+        Rect.fromLTWH(bounds.left, bounds.top, bounds.width, bounds.height),
+        rect,
+      );
+    }
+
+    expect(captionButton('最大化'), findsNothing);
+    expectBounds(captionButton('还原'));
+    window.emitMaximized(false);
+    await tester.pump();
+    expect(captionButton('还原'), findsNothing);
+    expectBounds(captionButton('最大化'));
+
+    final previous = window.maximizeButtonBounds;
+    tester.view.devicePixelRatio = 1.25;
+    await tester.pumpAndSettle();
+    expectBounds(captionButton('最大化'));
+    expect(window.maximizeButtonBounds, isNot(previous));
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(window.maximizeButtonBounds, isNull);
   });
 }

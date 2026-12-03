@@ -222,7 +222,7 @@ class SidebarStateView extends State<Sidebar> {
               child: Text(
                 label.tr,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: AppTheme.sidebarDetailFontSize(context),
                   fontWeight: FontWeight.w600,
                   color: shadcn.Theme.of(context).colorScheme.mutedForeground,
                 ),
@@ -731,7 +731,10 @@ Widget _titleWithLabel(
               key: labelKey,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+              style: TextStyle(
+                fontSize: AppTheme.sidebarDetailFontSize(context),
+                color: colors.mutedForeground,
+              ),
             ),
           ),
         ],

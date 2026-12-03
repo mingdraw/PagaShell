@@ -47,12 +47,24 @@ dev_dependencies:
 flutter:
   assets:
     - assets/updater/
-  # 内置终端字体：FiraCode Nerd Font Mono（OFL 许可，见 assets/fonts/LICENSE）。
-  # 自带 powerline / devicons 等 Nerd Font 图标字形，SSH 下 starship、
-  # oh-my-zsh 主题等不再显示方框，且三平台渲染一致，无需用户自装字体。
+    - assets/fonts/LICENSE.CascadiaMono
+    - assets/fonts/LICENSE.JetBrainsMono
+    - assets/fonts/LICENSE.SymbolsNerdFont
   fonts:
-    - family: FiraCode Nerd Font Mono
+    - family: Cascadia Mono
       fonts:
-        - asset: assets/fonts/FiraCodeNerdFontMono-Regular.ttf
-        - asset: assets/fonts/FiraCodeNerdFontMono-Bold.ttf
+        - asset: assets/fonts/CascadiaMono-Regular.ttf
+        - asset: assets/fonts/CascadiaMono-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/CascadiaMono-Bold.ttf
           weight: 700
+    - family: JetBrains Mono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-Bold.ttf
+          weight: 700
+    - family: Symbols Nerd Font
+      fonts:
+        - asset: assets/fonts/SymbolsNerdFont-Regular.ttf
