@@ -20,10 +20,7 @@ void main() {
     addTearDown(() => directory.delete(recursive: true));
     final file = File('${directory.path}/test.sqlite');
     final db = AppDatabase.forTesting(NativeDatabase(file));
-    const defaults = RdpPreferences(
-      gpuAcceleration: true,
-      h264HardwareDecoding: true,
-    );
+    const defaults = RdpPreferences(hardwareAcceleration: true);
     final controller = SettingsController(
       repository: DriftSettingsRepository(db),
       rdpDefaults: defaults,
@@ -40,10 +37,8 @@ void main() {
           );
       final initial = await controller.readRdpPreferences();
       expect(initial.performanceMode, isTrue);
-      expect(initial.gpuAcceleration, isTrue);
-      expect(initial.h264HardwareDecoding, isTrue);
-      await controller.setRdpGpuAcceleration(false);
-      await controller.setRdpH264HardwareDecoding(false);
+      expect(initial.hardwareAcceleration, isTrue);
+      await controller.setRdpHardwareAcceleration(false);
     } finally {
       controller.onClose();
       await db.close();
@@ -58,8 +53,38 @@ void main() {
     addTearDown(restored.onClose);
     final saved = await restored.readRdpPreferences();
     expect(saved.performanceMode, isTrue);
-    expect(saved.gpuAcceleration, isFalse);
-    expect(saved.h264HardwareDecoding, isFalse);
+    expect(saved.hardwareAcceleration, isFalse);
+  });
+
+  test('RDP 硬件加速兼容读取旧版 GPU 加速与 H.264 硬解键，并在保存新键后优先新值', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+
+    expect(await repository.readRdpHardwareAcceleration(), isNull);
+
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: 'rdp_gpu_acceleration',
+            value: 'false',
+          ),
+        );
+    expect(await repository.readRdpHardwareAcceleration(), isFalse);
+
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: 'rdp_h264_hardware_decoding',
+            value: 'true',
+          ),
+        );
+    expect(await repository.readRdpHardwareAcceleration(), isTrue);
+
+    await repository.saveRdpHardwareAcceleration(false);
+    expect(await repository.readRdpHardwareAcceleration(), isFalse);
   });
 
   test('侧栏偏好缺失或损坏时使用默认布局，无效字段不影响其他分组', () async {

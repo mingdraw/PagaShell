@@ -34,6 +34,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
+  RustStreamSink<DesktopFrame> dco_decode_StreamSink_desktop_frame_Dco(
+    dynamic raw,
+  );
+
+  @protected
   RustStreamSink<Uint8List> dco_decode_StreamSink_list_prim_u_8_strict_Sse(
     dynamic raw,
   );
@@ -67,6 +72,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  DesktopBitmapCache dco_decode_box_autoadd_desktop_bitmap_cache(dynamic raw);
 
   @protected
   DesktopClipboardEvent dco_decode_box_autoadd_desktop_clipboard_event(
@@ -105,6 +113,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
+  DesktopBitmapCache dco_decode_desktop_bitmap_cache(dynamic raw);
 
   @protected
   DesktopClipboardEvent dco_decode_desktop_clipboard_event(dynamic raw);
@@ -223,6 +234,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  DesktopBitmapCache? dco_decode_opt_box_autoadd_desktop_bitmap_cache(
+    dynamic raw,
+  );
+
+  @protected
   DesktopClipboardEvent? dco_decode_opt_box_autoadd_desktop_clipboard_event(
     dynamic raw,
   );
@@ -324,6 +340,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<DesktopFrame> sse_decode_StreamSink_desktop_frame_Dco(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<Uint8List> sse_decode_StreamSink_list_prim_u_8_strict_Sse(
     SseDeserializer deserializer,
   );
@@ -359,6 +380,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   bool sse_decode_bool(SseDeserializer deserializer);
+
+  @protected
+  DesktopBitmapCache sse_decode_box_autoadd_desktop_bitmap_cache(
+    SseDeserializer deserializer,
+  );
 
   @protected
   DesktopClipboardEvent sse_decode_box_autoadd_desktop_clipboard_event(
@@ -407,6 +433,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
+  DesktopBitmapCache sse_decode_desktop_bitmap_cache(
+    SseDeserializer deserializer,
+  );
 
   @protected
   DesktopClipboardEvent sse_decode_desktop_clipboard_event(
@@ -567,6 +598,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  DesktopBitmapCache? sse_decode_opt_box_autoadd_desktop_bitmap_cache(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DesktopClipboardEvent? sse_decode_opt_box_autoadd_desktop_clipboard_event(
     SseDeserializer deserializer,
   );
@@ -687,6 +723,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_desktop_frame_Dco(
+    RustStreamSink<DesktopFrame> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_list_prim_u_8_strict_Sse(
     RustStreamSink<Uint8List> self,
     SseSerializer serializer,
@@ -727,6 +769,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_desktop_bitmap_cache(
+    DesktopBitmapCache self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_desktop_clipboard_event(
@@ -787,6 +835,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_desktop_bitmap_cache(
+    DesktopBitmapCache self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_desktop_clipboard_event(
@@ -988,6 +1042,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_desktop_bitmap_cache(
+    DesktopBitmapCache? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_desktop_clipboard_event(

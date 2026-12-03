@@ -45,6 +45,8 @@ struct Snapshot {
   HANDLE handle = nullptr;
   UINT width = 0;
   UINT height = 0;
+  UINT64 fence_value = 0;
+  std::atomic_bool exported{false};
 };
 
 class TextureState {
@@ -52,6 +54,12 @@ class TextureState {
   TextureState(HWND window, ComPtr<IDXGIAdapter> adapter)
       : window_(window), adapter_(std::move(adapter)) {}
   ~TextureState() {
+    if (upload_wait_) {
+      SetThreadpoolWait(upload_wait_, nullptr, nullptr);
+      WaitForThreadpoolWaitCallbacks(upload_wait_, TRUE);
+      CloseThreadpoolWait(upload_wait_);
+    }
+    if (upload_ready_) CloseHandle(upload_ready_);
     if (upload_done_) CloseHandle(upload_done_);
   }
 
@@ -107,25 +115,30 @@ class TextureState {
       next = std::move(opened);
     }
 
-    std::atomic_store(&latest_, std::move(next));
-    return notification_pending.exchange(true) ||
-           PostMessageW(window_, RdpTextureRegistry::kFrameMessage,
-                        static_cast<WPARAM>(id), 0) != 0;
+    // Keep worker resources away from ANGLE. The worker retains the shared
+    // source until this copy finishes and the next frame request arrives.
+    if (!ReserveUpload()) return false;
+    auto destination = AcquireCpuSlot(surface.width, surface.height, submitted_.get());
+    if (!destination) return false;
+    context_->CopyResource(destination->texture.Get(), next->texture.Get());
+    return FinishUpload(std::move(destination), true);
   }
 
   bool Update(const FrameView& frame) {
     if (closed.load()) return false;
     std::lock_guard<std::mutex> lock(upload_mutex_);
     if (closed.load()) return false;
-    if (frame.rgba_len == 0) return std::atomic_load(&latest_) != nullptr;
+    if (upload_failed_) return false;
+    if (frame.rgba_len == 0) return submitted_ != nullptr;
     if (!PagaRdpFrameHasValidPixels(&frame)) return false;
     const bool full = PagaRdpFrameIsFull(&frame);
-    auto previous = std::atomic_load(&latest_);
+    auto previous = submitted_;
     const bool resized =
         !previous || previous->width != frame.width || previous->height != frame.height;
     if (resized && !full) return false;
     if (!InitializeDevice()) return false;
 
+    if (!ReserveUpload()) return false;
     auto next = AcquireCpuSlot(frame.width, frame.height, previous.get());
     if (!next) return false;
 
@@ -134,8 +147,8 @@ class TextureState {
       context_->UpdateSubresource(next->texture.Get(), 0, nullptr, frame.rgba, pitch,
                                   0);
     } else {
-      // Raster may still be sampling the previous snapshot. Both devices
-      // only read from it, and only the new texture receives the patch.
+      // Copy the previous submission even if it is not yet visible. Both
+      // copies are ordered by the same D3D11 immediate context.
       context_->CopyResource(next->texture.Get(), previous->texture.Get());
       for (size_t i = 0; i < frame.tile_count; ++i) {
         const auto& tile = frame.tiles[i];
@@ -152,20 +165,9 @@ class TextureState {
       }
     }
 
-    ++fence_value_;
-    if (FAILED(fenced_context_->Signal(fence_.Get(), fence_value_)) ||
-        FAILED(fence_->SetEventOnCompletion(fence_value_, upload_done_))) {
-      return false;
-    }
-    context_->Flush();
-    if (WaitForSingleObject(upload_done_, 64) != WAIT_OBJECT_0 ||
-        closed.load() || FAILED(device_->GetDeviceRemovedReason())) {
-      return false;
-    }
-    std::atomic_store(&latest_, std::move(next));
-    return notification_pending.exchange(true) ||
-           PostMessageW(window_, RdpTextureRegistry::kFrameMessage,
-                        static_cast<WPARAM>(id), 0) != 0;
+    // Wait for first paint and geometry changes so the metadata cannot
+    // advertise a new size while Flutter still sees the previous size.
+    return FinishUpload(std::move(next), resized);
   }
 
   std::shared_ptr<Snapshot> SnapshotForRaster() const {
@@ -173,6 +175,86 @@ class TextureState {
   }
 
  private:
+  bool Publish(const std::shared_ptr<Snapshot>& snapshot) {
+    if (closed.load()) return false;
+    std::atomic_store(&latest_, snapshot);
+    return notification_pending.exchange(true) ||
+           PostMessageW(window_, RdpTextureRegistry::kFrameMessage,
+                        static_cast<WPARAM>(id), 0) != 0;
+  }
+
+  bool WaitForFence(UINT64 value) {
+    if (fence_->GetCompletedValue() < value) {
+      ResetEvent(upload_done_);
+      if (FAILED(fence_->SetEventOnCompletion(value, upload_done_)) ||
+          WaitForSingleObject(upload_done_, 64) != WAIT_OBJECT_0) {
+        return false;
+      }
+    }
+    const UINT64 completed = fence_->GetCompletedValue();
+    return completed >= value && completed != UINT64_MAX && !closed.load() &&
+           SUCCEEDED(device_->GetDeviceRemovedReason());
+  }
+
+  bool ReserveUpload() {
+    if (upload_failed_ || FAILED(device_->GetDeviceRemovedReason())) return false;
+    // Bound in-flight writes. Backpressure is only needed when GPU work has
+    // filled the ring, rather than for every damage update.
+    return fence_value_ < kCpuPoolSize ||
+           WaitForFence(fence_value_ - (kCpuPoolSize - 1));
+  }
+
+  bool ArmUploadWait() {
+    if (upload_waiting_) return true;
+    if (FAILED(fence_->SetEventOnCompletion(submitted_->fence_value, upload_ready_))) {
+      return false;
+    }
+    upload_waiting_ = true;
+    SetThreadpoolWait(upload_wait_, upload_ready_, nullptr);
+    return true;
+  }
+
+  static void CALLBACK OnUploadReady(PTP_CALLBACK_INSTANCE, void* data, PTP_WAIT,
+                                    TP_WAIT_RESULT) {
+    auto& state = *static_cast<TextureState*>(data);
+    std::lock_guard<std::mutex> lock(state.upload_mutex_);
+    state.upload_waiting_ = false;
+    if (state.closed.load() || !state.submitted_) return;
+    if (FAILED(state.device_->GetDeviceRemovedReason())) {
+      state.upload_failed_ = true;
+    } else if (state.fence_->GetCompletedValue() >= state.submitted_->fence_value) {
+      if (state.submitted_->fence_value > state.published_fence_) {
+        state.upload_failed_ = !state.PublishCompleted();
+      }
+    } else {
+      state.upload_failed_ = !state.ArmUploadWait();
+    }
+  }
+
+  bool PublishCompleted() {
+    if (!Publish(submitted_)) return false;
+    published_fence_ = submitted_->fence_value;
+    return true;
+  }
+
+  bool FinishUpload(std::shared_ptr<Snapshot> next, bool wait_for_copy) {
+    next->fence_value = ++fence_value_;
+    if (FAILED(fenced_context_->Signal(fence_.Get(), next->fence_value))) {
+      return false;
+    }
+    context_->Flush();
+    submitted_ = std::move(next);
+    if (wait_for_copy) {
+      return WaitForFence(submitted_->fence_value) && PublishCompleted();
+    }
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) return false;
+    if (completed >= submitted_->fence_value) {
+      return PublishCompleted();
+    }
+    return ArmUploadWait();
+  }
+
   std::shared_ptr<Snapshot> CreateSharedTexture(UINT width, UINT height) {
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -202,15 +284,19 @@ class TextureState {
       pool_height_ = height;
       cpu_pool_index_ = 0;
     }
-    // Reuse a pooled texture that neither `latest_` nor Flutter's raster thread holds.
+    // Flutter releases the descriptor after binding the EGL image, before it
+    // finishes sampling. Once exported, leave the underlying texture immutable.
+    const UINT64 completed = fence_->GetCompletedValue();
     for (size_t attempt = 0; attempt < kCpuPoolSize; ++attempt) {
       size_t index = (cpu_pool_index_ + attempt) % kCpuPoolSize;
       auto& slot = cpu_pool_[index];
-      if (!slot) {
+      if (!slot ||
+          (slot.use_count() == 1 && slot->exported.load())) {
         slot = CreateSharedTexture(width, height);
         if (!slot) return nullptr;
       }
-      if (slot.get() != previous && slot.use_count() == 1) {
+      if (slot.get() != previous && slot.use_count() == 1 &&
+          !slot->exported.load() && slot->fence_value <= completed) {
         cpu_pool_index_ = (index + 1) % kCpuPoolSize;
         return slot;
       }
@@ -219,7 +305,7 @@ class TextureState {
   }
 
   bool InitializeDevice() {
-    if (device_) return fence_ != nullptr && upload_done_ != nullptr;
+    if (device_) return fence_ && upload_done_ && upload_wait_;
     if (FAILED(D3D11CreateDevice(
             adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
@@ -233,7 +319,9 @@ class TextureState {
       return false;
     }
     upload_done_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    return upload_done_ != nullptr;
+    upload_ready_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (upload_ready_) upload_wait_ = CreateThreadpoolWait(OnUploadReady, this, nullptr);
+    return upload_done_ && upload_wait_;
   }
 
   HWND window_;
@@ -243,7 +331,12 @@ class TextureState {
   ComPtr<ID3D11DeviceContext4> fenced_context_;
   ComPtr<ID3D11Fence> fence_;
   HANDLE upload_done_ = nullptr;
+  HANDLE upload_ready_ = nullptr;
+  PTP_WAIT upload_wait_ = nullptr;
   UINT64 fence_value_ = 0;
+  UINT64 published_fence_ = 0;
+  bool upload_waiting_ = false;
+  bool upload_failed_ = false;
   std::mutex upload_mutex_;
   std::array<std::shared_ptr<Snapshot>, kCpuPoolSize> cpu_pool_;
   UINT pool_width_ = 0;
@@ -251,6 +344,7 @@ class TextureState {
   size_t cpu_pool_index_ = 0;
   std::unordered_map<uint64_t, std::shared_ptr<Snapshot>> gpu_cache_;
   uint64_t gpu_generation_ = 0;
+  std::shared_ptr<Snapshot> submitted_;
   std::shared_ptr<Snapshot> latest_;
 };
 
@@ -281,6 +375,7 @@ const FlutterDesktopGpuSurfaceDescriptor* Acquire(size_t, size_t,
   using SnapshotRef = std::shared_ptr<Snapshot>;
   auto* retained = new (std::nothrow) SnapshotRef(current);
   if (!retained) return nullptr;
+  current->exported.store(true);
   thread_local FlutterDesktopGpuSurfaceDescriptor descriptor;
   descriptor = {sizeof(descriptor),
                 current->handle,
@@ -390,7 +485,7 @@ class RdpTextureRegistry::Impl {
       return false;
     }
     rust_ref.release();
-    if (attach_gpu) {
+    if (attach_gpu && adapter_luid != 0) {
       attach_gpu(session, SubmitGpu, adapter_luid);
     }
     entries_.emplace(session, Entry{std::move(state), registered_ref});

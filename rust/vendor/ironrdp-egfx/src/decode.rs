@@ -378,6 +378,11 @@ pub trait H264Decoder: Send {
     fn reset(&mut self) {
         // Default: no-op
     }
+
+    /// Request one refresh after a decoder loses reference pictures.
+    fn take_recovery_request(&mut self) -> bool {
+        false
+    }
 }
 
 /// Creates an H.264 decoder for a new stream, or `None` when none is available.

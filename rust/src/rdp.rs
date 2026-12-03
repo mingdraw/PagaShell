@@ -128,6 +128,8 @@ pub(crate) struct ClientPreferences {
     pub h264_hardware_decoding: bool,
     #[cfg_attr(any(windows, test), serde(default))]
     pub rdp_drive_mappings: Vec<crate::api::desktop::DesktopDriveMapping>,
+    #[cfg_attr(any(windows, test), serde(default))]
+    pub bitmap_cache: Option<crate::api::desktop::DesktopBitmapCache>,
 }
 
 impl ClientPreferences {
@@ -139,6 +141,8 @@ impl ClientPreferences {
         if self.performance_mode {
             config.connection_type = pdu::gcc::ConnectionType::Wan;
             config.performance_flags |= PerformanceFlags::DISABLE_WALLPAPER
+                | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
                 | PerformanceFlags::DISABLE_THEMING
                 | PerformanceFlags::DISABLE_CURSOR_SHADOW;
         }
@@ -254,6 +258,29 @@ mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
     use std::time::Duration;
+
+    #[test]
+    fn performance_mode_requests_all_expensive_visuals_disabled() {
+        use pdu::rdp::client_info::PerformanceFlags;
+
+        let mut config = super::config();
+        // Do not let IronRDP's current defaults mask an incomplete request.
+        config.performance_flags = PerformanceFlags::ENABLE_FONT_SMOOTHING;
+        super::ClientPreferences {
+            performance_mode: true,
+            ..Default::default()
+        }
+        .apply_to(&mut config);
+        assert_eq!(
+            config.performance_flags,
+            PerformanceFlags::ENABLE_FONT_SMOOTHING
+                | PerformanceFlags::DISABLE_WALLPAPER
+                | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
+                | PerformanceFlags::DISABLE_THEMING
+                | PerformanceFlags::DISABLE_CURSOR_SHADOW
+        );
+    }
 
     #[test]
     fn certificate_validation_reports_failures_for_ui_consent() {

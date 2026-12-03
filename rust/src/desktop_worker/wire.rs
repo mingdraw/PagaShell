@@ -4,11 +4,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::api::desktop::{
-    DesktopClipboardEvent, DesktopFrame, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
+    DesktopClipboardEvent, DesktopCursor, DesktopFrame, DesktopHandshake, DesktopInputEvent,
+    DesktopNetworkStats, DesktopTile,
 };
 use crate::api::vnc::VncInputEvent;
 
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 pub(super) const MAX_IN_FLIGHT: usize = 16;
 #[cfg(windows)]
 pub(super) const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -50,6 +51,7 @@ pub(super) enum Request {
     PrepareTunnel {
         version: u32,
         host: String,
+        port: u16,
         tunnel_handle: u64,
     },
     VncConnect {
@@ -155,13 +157,17 @@ fn invalid() -> io::Error {
 pub(super) async fn read<T: DeserializeOwned>(
     source: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Packet<T>> {
+    serde_json::from_slice(&read_record(source).await?).map_err(|_| invalid())
+}
+
+async fn read_record(source: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let len = source.read_u32_le().await? as usize;
     if len == 0 || len > MAX_RECORD {
         return Err(invalid());
     }
     let mut bytes = vec![0; len];
     source.read_exact(&mut bytes).await?;
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    Ok(bytes)
 }
 
 pub(super) async fn write<T: Serialize>(
@@ -172,9 +178,229 @@ pub(super) async fn write<T: Serialize>(
     let mut bytes = BoundedRecord(Vec::new());
     serde_json::to_writer(&mut bytes, &message).map_err(|_| invalid())?;
     drop(message);
-    target.write_u32_le(bytes.0.len() as u32).await?;
-    target.write_all(&bytes.0).await?;
+    write_record(target, &bytes.0).await
+}
+
+async fn write_record(target: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    target.write_u32_le(bytes.len() as u32).await?;
+    target.write_all(bytes).await?;
     target.flush().await
+}
+
+// The length prefix is common to both formats. A zero byte distinguishes binary
+// frame replies from JSON control objects. Desktop pixels stay in the mapping.
+const BINARY_FRAME: u8 = 0;
+const MAX_FRAME_TILES: usize = 2048;
+
+fn encode_frame_reply(packet: &Packet<Reply>) -> io::Result<Option<Vec<u8>>> {
+    let (tag, frame, surface) = match &packet.body {
+        Reply::Frame(None) => (0, None, None),
+        Reply::Frame(Some(frame)) => (1, Some(frame), None),
+        Reply::GpuFrame { frame, surface } => (2, Some(frame), Some(surface)),
+        _ => return Ok(None),
+    };
+    let mut out = vec![BINARY_FRAME, tag];
+    out.extend(packet.id.to_le_bytes());
+    let Some(frame) = frame else {
+        return Ok(Some(out));
+    };
+    if frame.tiles.len() > MAX_FRAME_TILES {
+        return Err(invalid());
+    }
+    out.extend(frame.sequence.to_le_bytes());
+    for value in [
+        frame.width,
+        frame.height,
+        frame.bitmap_width,
+        frame.bitmap_height,
+    ] {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend((frame.tiles.len() as u16).to_le_bytes());
+    for tile in &frame.tiles {
+        for value in [
+            tile.x,
+            tile.y,
+            tile.width,
+            tile.height,
+            tile.source_x,
+            tile.source_y,
+        ] {
+            out.extend(value.to_le_bytes());
+        }
+    }
+    if let Some(cursor) = &frame.cursor {
+        if cursor.kind > 2 || cursor.rgba.len() > MAX_RECORD - out.len() - 32 {
+            return Err(invalid());
+        }
+        out.push(cursor.kind + 1);
+        if cursor.kind == 2 {
+            if cursor.width == 0 || cursor.height == 0 {
+                return Err(invalid());
+            }
+            for value in [
+                cursor.width,
+                cursor.height,
+                cursor.hotspot_x.min(cursor.width - 1),
+                cursor.hotspot_y.min(cursor.height - 1),
+            ] {
+                out.extend(value.to_le_bytes());
+            }
+            out.extend_from_slice(&cursor.rgba);
+        }
+    } else {
+        out.push(0);
+    }
+    if let Some(surface) = surface {
+        out.extend(surface.handle.to_le_bytes());
+        out.extend(surface.generation.to_le_bytes());
+    }
+    Ok(Some(out))
+}
+
+fn take<'a>(source: &mut &'a [u8], count: usize) -> io::Result<&'a [u8]> {
+    let (head, tail) = source.split_at_checked(count).ok_or_else(invalid)?;
+    *source = tail;
+    Ok(head)
+}
+
+fn number<const N: usize>(source: &mut &[u8]) -> io::Result<[u8; N]> {
+    take(source, N)?.try_into().map_err(|_| invalid())
+}
+
+fn short(source: &mut &[u8]) -> io::Result<u16> {
+    Ok(u16::from_le_bytes(number(source)?))
+}
+
+fn decode_frame_reply(mut input: &[u8]) -> io::Result<Packet<Reply>> {
+    let [BINARY_FRAME, tag @ 0..=2] = number(&mut input)? else {
+        return Err(invalid());
+    };
+    let id = u32::from_le_bytes(number(&mut input)?);
+    let body = if tag == 0 {
+        Reply::Frame(None)
+    } else {
+        let sequence = u32::from_le_bytes(number(&mut input)?);
+        let width = short(&mut input)?;
+        let height = short(&mut input)?;
+        let bitmap_width = short(&mut input)?;
+        let bitmap_height = short(&mut input)?;
+        let count = usize::from(short(&mut input)?);
+        if sequence == 0
+            || width == 0
+            || height == 0
+            || count > MAX_FRAME_TILES
+            || (bitmap_width == 0) != (bitmap_height == 0)
+            || (count == 0 && bitmap_width != 0 && (bitmap_width, bitmap_height) != (width, height))
+            || (tag == 2 && (count != 0 || bitmap_width != 0))
+            || input.len() < count * 12
+        {
+            return Err(invalid());
+        }
+        let mut tiles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tile = DesktopTile {
+                x: short(&mut input)?,
+                y: short(&mut input)?,
+                width: short(&mut input)?,
+                height: short(&mut input)?,
+                source_x: short(&mut input)?,
+                source_y: short(&mut input)?,
+            };
+            let fits = |start: u16, extent: u16, limit: u16| {
+                extent != 0 && start.checked_add(extent).is_some_and(|end| end <= limit)
+            };
+            if !fits(tile.x, tile.width, width)
+                || !fits(tile.y, tile.height, height)
+                || !fits(tile.source_x, tile.width, bitmap_width)
+                || !fits(tile.source_y, tile.height, bitmap_height)
+            {
+                return Err(invalid());
+            }
+            tiles.push(tile);
+        }
+        let [cursor] = number(&mut input)?;
+        let cursor = match cursor {
+            0 => None,
+            kind @ 1..=3 => {
+                let (width, height, hotspot_x, hotspot_y, rgba) = if kind == 3 {
+                    let width = short(&mut input)?;
+                    let height = short(&mut input)?;
+                    let x = short(&mut input)?;
+                    let y = short(&mut input)?;
+                    if x >= width || y >= height {
+                        return Err(invalid());
+                    }
+                    let bytes = usize::from(width)
+                        .checked_mul(usize::from(height))
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or_else(invalid)?;
+                    (width, height, x, y, take(&mut input, bytes)?.to_vec())
+                } else {
+                    (0, 0, 0, 0, Vec::new())
+                };
+                Some(DesktopCursor {
+                    kind: kind - 1,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    rgba,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        let frame = DesktopFrame {
+            sequence,
+            width,
+            height,
+            bitmap_width,
+            bitmap_height,
+            rgba: Vec::new(),
+            tiles,
+            cursor,
+            texture_id: None,
+        };
+        if tag == 2 {
+            let handle = u64::from_le_bytes(number(&mut input)?);
+            let generation = u64::from_le_bytes(number(&mut input)?);
+            if handle == 0 {
+                return Err(invalid());
+            }
+            Reply::GpuFrame {
+                frame,
+                surface: GpuSurfaceOffer { handle, generation },
+            }
+        } else {
+            Reply::Frame(Some(frame))
+        }
+    };
+    if !input.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Packet { id, body })
+}
+
+pub(super) async fn read_reply(source: &mut (impl AsyncRead + Unpin)) -> io::Result<Packet<Reply>> {
+    let bytes = read_record(source).await?;
+    if bytes.first() == Some(&BINARY_FRAME) {
+        decode_frame_reply(&bytes)
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) async fn write_reply(
+    target: &mut (impl AsyncWrite + Unpin),
+    packet: Packet<Reply>,
+) -> io::Result<()> {
+    if let Some(bytes) = encode_frame_reply(&packet)? {
+        drop(packet);
+        write_record(target, &bytes).await
+    } else {
+        write(target, packet).await
+    }
 }
 
 struct BoundedRecord(Vec<u8>);
@@ -208,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn frame_records_keep_sequence_and_size_without_large_pixel_data() {
         let (mut writer, mut reader) = tokio::io::duplex(512);
-        write(
+        write_reply(
             &mut writer,
             Packet {
                 id: 42,
@@ -216,25 +442,43 @@ mod tests {
                     sequence: 2,
                     width: 1280,
                     height: 800,
-                    bitmap_width: 1280,
-                    bitmap_height: 800,
+                    bitmap_width: 2,
+                    bitmap_height: 2,
                     rgba: vec![32; 1280 * 800 * 4],
-                    tiles: vec![],
-                    cursor: None,
+                    tiles: vec![DesktopTile {
+                        x: 21,
+                        y: 34,
+                        width: 2,
+                        height: 2,
+                        source_x: 0,
+                        source_y: 0,
+                    }],
+                    cursor: Some(DesktopCursor {
+                        kind: 2,
+                        width: 2,
+                        height: 1,
+                        hotspot_x: 1,
+                        hotspot_y: 0,
+                        rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+                    }),
                     texture_id: Some(99),
                 })),
             },
         )
         .await
         .unwrap();
-        let packet = read::<Reply>(&mut reader).await.unwrap();
+        let bytes = read_record(&mut reader).await.unwrap();
+        assert!(bytes.len() < 64);
+        assert!(decode_frame_reply(&bytes[..bytes.len() - 1]).is_err());
+        let packet = decode_frame_reply(&bytes).unwrap();
         let Reply::Frame(Some(frame)) = packet.body else {
             panic!("expected frame record")
         };
         assert_eq!((packet.id, frame.sequence, frame.width), (42, 2, 1280));
         assert!(frame.rgba.is_empty());
         assert!(frame.texture_id.is_none());
-        assert_eq!(VERSION, 1);
+        assert_eq!((frame.tiles[0].x, frame.tiles[0].y), (21, 34));
+        assert_eq!(frame.cursor.unwrap().rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[tokio::test]
@@ -263,6 +507,7 @@ mod tests {
                                 local_path: r"C:\Temp\Exchange".into(),
                             },
                         ],
+                        bitmap_cache: None,
                     },
                     gpu_adapter_luid: None,
                 },
@@ -303,6 +548,7 @@ mod tests {
             Request::PrepareTunnel {
                 version: VERSION,
                 host: "rdp.internal".into(),
+                port: 3389,
                 tunnel_handle: 0x1234,
             },
             Request::VncConnect {
@@ -402,7 +648,7 @@ mod tests {
             Request::DisableGpu
         ));
 
-        write(
+        write_reply(
             &mut writer,
             Packet {
                 id: 8,
@@ -427,8 +673,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let Reply::GpuFrame { frame, surface } = read::<Reply>(&mut reader).await.unwrap().body
-        else {
+        let Reply::GpuFrame { frame, surface } = read_reply(&mut reader).await.unwrap().body else {
             panic!("expected GpuFrame reply");
         };
         assert_eq!((frame.sequence, frame.width, frame.height), (5, 1920, 1080));

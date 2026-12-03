@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/rdp_drive_mapping.dart';
+import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
@@ -12,10 +15,16 @@ class _RdpApi extends RustLibApi {
   String? username;
   String? domain;
   bool? performanceMode;
+  bool? gpuCompositing;
   bool? h264HardwareDecoding;
   List<DesktopDriveMapping> rdpDriveMappings = const [];
   int authentications = 0;
   int disconnects = 0;
+  int streams = 0;
+  final consumed = <int>[];
+  int stopped = 0;
+  final visibility = <bool>[];
+  final firstCredit = Completer<void>();
 
   @override
   Future<DesktopHandshake> crateApiDesktopDesktopHandshake({
@@ -44,32 +53,70 @@ class _RdpApi extends RustLibApi {
     required String domain,
     int? keyboardLayout,
     required bool performanceMode,
+    required bool gpuCompositing,
     required bool h264HardwareDecoding,
     required List<DesktopDriveMapping> rdpDriveMappings,
+    DesktopBitmapCache? bitmapCache,
   }) async {
     authentications++;
     this.username = username;
     this.domain = domain;
     this.performanceMode = performanceMode;
+    this.gpuCompositing = gpuCompositing;
     this.h264HardwareDecoding = h264HardwareDecoding;
     this.rdpDriveMappings = rdpDriveMappings;
   }
 
   @override
-  Future<Stream<DesktopFrame?>> crateApiDesktopDesktopFrame({
+  int crateApiDesktopDesktopFrameStreamOpen({required int sessionId}) =>
+      ++streams;
+
+  @override
+  Stream<DesktopFrame> crateApiDesktopDesktopFrameStream({
     required int sessionId,
-    required int afterSequence,
-  }) async => Stream.value(
-    DesktopFrame(
-      sequence: afterSequence + 1,
-      width: 1,
-      height: 1,
-      bitmapWidth: 1,
-      bitmapHeight: 1,
-      rgba: Uint8List.fromList([0, 0, 0, 255]),
-      tiles: const [],
-    ),
-  );
+    required int token,
+  }) {
+    final stream = StreamController<DesktopFrame>();
+    stream.add(
+      DesktopFrame(
+        sequence: 1,
+        width: 1,
+        height: 1,
+        bitmapWidth: 1,
+        bitmapHeight: 1,
+        rgba: Uint8List.fromList([0, 0, 0, 255]),
+        tiles: const [],
+      ),
+    );
+    stream.onCancel = () {
+      unawaited(stream.close());
+    };
+    return stream.stream;
+  }
+
+  @override
+  void crateApiDesktopDesktopFrameConsume({
+    required int sessionId,
+    required int token,
+    required int sequence,
+  }) {
+    if (sequence == 0) return;
+    consumed.add(sequence);
+    if (!firstCredit.isCompleted) firstCredit.complete();
+  }
+
+  @override
+  void crateApiDesktopDesktopFrameStreamStop({
+    required int sessionId,
+    required int token,
+  }) => stopped++;
+
+  @override
+  void crateApiDesktopDesktopFrameStreamSetVisible({
+    required int sessionId,
+    required int token,
+    required bool visible,
+  }) => visibility.add(visible);
 
   @override
   Future<void> crateApiDesktopDesktopDisconnect({
@@ -141,22 +188,19 @@ void main() {
     }
   });
 
-  test('GPU 与硬解独立，取帧沿用证书确认后读取的连接设置', () async {
+  test('默认请求外部纹理，硬件开关独立控制 GPU 合成和 H.264 硬解', () async {
     const textureChannel = MethodChannel('pagashell/rdpTexture');
     final messenger = binding.defaultBinaryMessenger;
     final textureAttaches = <int>[];
     messenger.setMockMethodCallHandler(textureChannel, (call) async {
       if (call.method != 'attach') return null;
       textureAttaches.add(api.authentications);
-      // Force a retry in the frame stream after the initial attach fails.
+      // The first session exercises Dart fallback; the second has a presenter.
       return textureAttaches.length > 1;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(textureChannel, null));
     const credentials = SshCredentials.password('test-password');
-    var options = const RdpPreferences(
-      performanceMode: true,
-      h264HardwareDecoding: true,
-    );
+    var options = const RdpPreferences(performanceMode: true);
     var reads = 0;
     final engine = RustRdpEngine(
       preferences: () async {
@@ -174,10 +218,11 @@ void main() {
       },
     );
     expect(api.performanceMode, isTrue);
-    expect(api.h264HardwareDecoding, isTrue);
-    options = const RdpPreferences(gpuAcceleration: true);
+    expect(api.gpuCompositing, isFalse);
+    expect(api.h264HardwareDecoding, isFalse);
+    options = const RdpPreferences(hardwareAcceleration: true);
     expect((await session.frames.first).rgba, [0, 0, 0, 255]);
-    expect(textureAttaches, isEmpty);
+    expect(textureAttaches, [0]);
     await session.close();
 
     final next = await engine.connectDesktop(
@@ -186,13 +231,48 @@ void main() {
       verifyHostKey: (_) async => true,
     );
     expect(api.performanceMode, isFalse);
-    expect(api.h264HardwareDecoding, isFalse);
-    expect(textureAttaches, [1]);
+    expect(api.gpuCompositing, isTrue);
+    expect(api.h264HardwareDecoding, isTrue);
+    expect(textureAttaches, [0, 1]);
     options = const RdpPreferences();
     await next.frames.first;
-    expect(textureAttaches, [1, 2]);
+    expect(textureAttaches, [0, 1]);
     expect(reads, 2);
     await next.close();
+  });
+
+  test('解码期间和标签隐藏时不发下一帧许可，恢复后继续同一条流', () async {
+    final session = await const RustRdpEngine().connectDesktop(
+      host,
+      const SshCredentials.password('test-password'),
+      verifyHostKey: (_) async => true,
+    );
+    addTearDown(session.close);
+    final enteredDecode = Completer<void>();
+    final finishDecode = Completer<void>();
+    final sub = session.frames
+        .asyncMap((frame) async {
+          enteredDecode.complete();
+          await finishDecode.future;
+        })
+        .listen((_) {});
+    await enteredDecode.future;
+    expect(api.streams, 1);
+    expect(api.consumed, isEmpty);
+    final viewer = session as RdpFrameVisibilitySession;
+    viewer.setFramesVisible(false);
+    sub.pause();
+    finishDecode.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.consumed, isEmpty);
+    viewer.setFramesVisible(true);
+    sub.resume();
+    await api.firstCredit.future;
+    expect(api.consumed, [1]);
+    expect(api.streams, 1);
+    expect(api.visibility, [false, true]);
+    await sub.cancel();
+    expect(api.stopped, 1);
   });
 
   test('拒绝证书时不提交 RDP 登录和磁盘映射设置', () async {

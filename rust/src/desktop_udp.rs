@@ -24,7 +24,38 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error, SignatureScheme};
 use tokio_rustls::rustls;
 
-const UDP_TIMEOUT: Duration = Duration::from_secs(3);
+const UDP_TIMEOUT: Duration = Duration::from_millis(1800);
+const STALLED_SEND_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct TrafficWatch {
+    received: u64,
+    retransmitted: u64,
+    loss: Option<(tokio::time::Instant, u64)>,
+}
+
+impl TrafficWatch {
+    fn stalled(
+        &mut self,
+        stats: UdpTransportStats,
+        now: tokio::time::Instant,
+        can_read: bool,
+    ) -> bool {
+        if !can_read || stats.packets_received != self.received {
+            self.loss = None;
+        } else if stats.packets_retransmitted > self.retransmitted {
+            self.loss.get_or_insert((now, self.retransmitted));
+        }
+        self.received = stats.packets_received;
+        self.retransmitted = stats.packets_retransmitted;
+        // A quiet peer remains governed by RDPEUDP's keep-alive timer. Only
+        // repeated unacknowledged data retransmits signal an active stall.
+        self.loss.is_some_and(|(since, initial)| {
+            now.duration_since(since) >= STALLED_SEND_TIMEOUT
+                && self.retransmitted.saturating_sub(initial) >= 3
+        })
+    }
+}
 
 pub(crate) fn advertised_flags() -> MultiTransportFlags {
     MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP
@@ -41,6 +72,7 @@ pub(crate) struct Sideband {
     candidate: Option<Candidate>,
     pub transport: Option<UdpTransport>,
     bw_window: Option<(std::time::Instant, u32)>,
+    traffic: TrafficWatch,
 }
 
 impl Sideband {
@@ -66,6 +98,7 @@ impl Sideband {
             candidate: Some(Candidate { peer, host, tls }),
             transport: None,
             bw_window: None,
+            traffic: TrafficWatch::default(),
         })
     }
 
@@ -74,29 +107,43 @@ impl Sideband {
         request: MultitransportRequestPdu,
         soft_sync: bool,
     ) -> MultitransportResult {
-        let abort = MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT);
+        let Some(attempt) = self.begin_connect(request, soft_sync) else {
+            return refused();
+        };
+        self.transport = attempt.await;
+        if self.transport.is_some() {
+            MultitransportResult::Success
+        } else {
+            refused()
+        }
+    }
+
+    pub fn begin_connect(
+        &mut self,
+        request: MultitransportRequestPdu,
+        soft_sync: bool,
+    ) -> Option<impl std::future::Future<Output = Option<UdpTransport>> + Send + 'static> {
         if !soft_sync || request.requested_protocol != RequestedProtocol::UdpFecR {
-            return abort;
+            return None;
         }
         // At most one reliable attempt per primary connection. Duplicate
         // requests must not replace a tunnel on which channels already run.
-        let Some(config) = self.candidate.take() else {
-            return abort;
-        };
-        let mut bootstrap = MultitransportBootstrap::new(request);
-        if let Ok(Ok(())) = tokio::time::timeout(
-            UDP_TIMEOUT,
-            bootstrap.connect(config.peer, config.host, Default::default(), config.tls),
-        )
-        .await
-        {
-            self.transport = bootstrap.take_transport();
-            if self.transport.is_some() {
-                return MultitransportResult::Success;
+        let config = self.candidate.take()?;
+        Some(async move {
+            let mut bootstrap = MultitransportBootstrap::new(request);
+            if let Ok(Ok(())) = tokio::time::timeout(
+                UDP_TIMEOUT,
+                bootstrap.connect(config.peer, config.host, Default::default(), config.tls),
+            )
+            .await
+            {
+                if let Some(transport) = bootstrap.take_transport() {
+                    return Some(transport);
+                }
             }
-        }
-        tracing::debug!("RDP reliable UDP unavailable; continuing on TCP");
-        abort
+            tracing::debug!("RDP reliable UDP unavailable; continuing on TCP");
+            None
+        })
     }
 
     pub async fn recv(&mut self) -> Option<TunnelMessage> {
@@ -108,6 +155,15 @@ impl Sideband {
 
     pub fn stats(&self) -> Option<UdpTransportStats> {
         self.transport.as_ref().map(UdpTransport::stats)
+    }
+
+    pub fn stalled(
+        &mut self,
+        stats: UdpTransportStats,
+        now: tokio::time::Instant,
+        can_read: bool,
+    ) -> bool {
+        self.traffic.stalled(stats, now, can_read)
     }
 
     /// Processes MS-RDPEMT continuous Auto-Detect sub-headers riding on a reliable
@@ -194,6 +250,10 @@ impl Sideband {
         }
         characteristics
     }
+}
+
+pub(crate) fn refused() -> MultitransportResult {
+    MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT)
 }
 
 #[derive(Debug)]
@@ -322,18 +382,19 @@ mod tests {
             requested_protocol: RequestedProtocol::UdpFecR,
             security_cookie: [42; 16],
         };
-        let server = accept_udp(
-            socket,
-            UdpAcceptConfig {
-                tls_config: server_config(&approved),
-                tunnel_config: ironrdp_rdpemt::TunnelConfig {
-                    request_id: request.request_id,
-                    security_cookie: request.security_cookie,
-                },
-                connection_config: Default::default(),
-                accept_timeout: UDP_TIMEOUT,
+        let mut server_config = UdpAcceptConfig {
+            tls_config: server_config(&approved),
+            tunnel_config: ironrdp_rdpemt::TunnelConfig {
+                request_id: request.request_id,
+                security_cookie: request.security_cookie,
             },
-        );
+            connection_config: Default::default(),
+            accept_timeout: UDP_TIMEOUT,
+        };
+        // Exercise the driver's real EOF path with a short peer-only idle timer.
+        // A UDP shutdown does not send a TCP-style FIN to the other endpoint.
+        server_config.connection_config.idle_timeout = Duration::from_millis(500);
+        let server = accept_udp(socket, server_config);
         assert!(matches!(
             client.connect(request.clone(), false).await,
             MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT)
@@ -359,5 +420,61 @@ mod tests {
         })
         .await
         .unwrap();
+        tokio::time::timeout(UDP_TIMEOUT, async {
+            let (_, received) =
+                tokio::join!(client.transport.take().unwrap().shutdown(), server.recv());
+            assert!(
+                received.is_none(),
+                "the idle timer must close the lost transport"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn udp_watch_disconnects_repeatedly_unacknowledged_traffic_but_keeps_idle_peers() {
+        let mut watch = TrafficWatch::default();
+        let now = tokio::time::Instant::now();
+        let mut stats = UdpTransportStats::default();
+        assert!(!watch.stalled(stats, now, true));
+        assert!(!watch.stalled(stats, now + Duration::from_secs(60), true));
+        stats.packets_retransmitted = 1;
+        let start = now + Duration::from_secs(61);
+        assert!(!watch.stalled(stats, start, true));
+        stats.packets_retransmitted = 3;
+        assert!(!watch.stalled(stats, start + Duration::from_secs(1), true));
+        assert!(watch.stalled(stats, start + STALLED_SEND_TIMEOUT, true));
+        stats.packets_received = 1;
+        assert!(!watch.stalled(stats, start + STALLED_SEND_TIMEOUT, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_probe_timeout_does_not_create_a_tunnel() {
+        use ironrdp::pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+        let leaf = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        // Bind a peer that silently ignores the handshake, as a firewall would.
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut sideband = Sideband::direct(
+            peer.local_addr().unwrap(),
+            "localhost".into(),
+            leaf.cert.der().clone(),
+        )
+        .unwrap();
+        let request = MultitransportRequestPdu {
+            security_header: BasicSecurityHeader {
+                flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+            },
+            request_id: 8,
+            requested_protocol: RequestedProtocol::UdpFecR,
+            security_cookie: [1; 16],
+        };
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            sideband.connect(request, true).await,
+            MultitransportResult::Failure(_)
+        ));
+        assert!(start.elapsed() >= UDP_TIMEOUT);
+        assert!(sideband.transport.is_none());
     }
 }

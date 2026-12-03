@@ -9,6 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'page.dart';
 
+// These functions are ignored because they are not marked as `pub`: `frame_once`, `frame_stream_end`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`
 
 Future<void> desktopClipboardActive({
@@ -122,8 +123,10 @@ Future<void> desktopAuthenticate({
   required String domain,
   int? keyboardLayout,
   required bool performanceMode,
+  required bool gpuCompositing,
   required bool h264HardwareDecoding,
   required List<DesktopDriveMapping> rdpDriveMappings,
+  DesktopBitmapCache? bitmapCache,
 }) => RustLib.instance.api.crateApiDesktopDesktopAuthenticate(
   sessionId: sessionId,
   expectedFingerprint: expectedFingerprint,
@@ -132,8 +135,10 @@ Future<void> desktopAuthenticate({
   domain: domain,
   keyboardLayout: keyboardLayout,
   performanceMode: performanceMode,
+  gpuCompositing: gpuCompositing,
   h264HardwareDecoding: h264HardwareDecoding,
   rdpDriveMappings: rdpDriveMappings,
+  bitmapCache: bitmapCache,
 );
 
 /// Long poll coalesced damage. Pixels are copied only when a consumer is ready.
@@ -144,6 +149,46 @@ Future<Stream<DesktopFrame?>> desktopFrame({
 }) => RustLib.instance.api.crateApiDesktopDesktopFrame(
   sessionId: sessionId,
   afterSequence: afterSequence,
+);
+
+int desktopFrameStreamOpen({required int sessionId}) => RustLib.instance.api
+    .crateApiDesktopDesktopFrameStreamOpen(sessionId: sessionId);
+
+/// Push coalesced damage through one stream for the lifetime of the viewer.
+/// Sequence zero grants the first frame. Later credits acknowledge the
+/// previous frame and allow one more delivery.
+Stream<DesktopFrame> desktopFrameStream({
+  required int sessionId,
+  required int token,
+}) => RustLib.instance.api.crateApiDesktopDesktopFrameStream(
+  sessionId: sessionId,
+  token: token,
+);
+
+void desktopFrameConsume({
+  required int sessionId,
+  required int token,
+  required int sequence,
+}) => RustLib.instance.api.crateApiDesktopDesktopFrameConsume(
+  sessionId: sessionId,
+  token: token,
+  sequence: sequence,
+);
+
+void desktopFrameStreamStop({required int sessionId, required int token}) =>
+    RustLib.instance.api.crateApiDesktopDesktopFrameStreamStop(
+      sessionId: sessionId,
+      token: token,
+    );
+
+void desktopFrameStreamSetVisible({
+  required int sessionId,
+  required int token,
+  required bool visible,
+}) => RustLib.instance.api.crateApiDesktopDesktopFrameStreamSetVisible(
+  sessionId: sessionId,
+  token: token,
+  visible: visible,
 );
 
 /// kind: 0 scan code, 1 pointer, 2 Unicode text, 3 synchronize keyboard locks.
@@ -202,6 +247,24 @@ Future<void> desktopSetQualityMode({
 
 Future<void> desktopDisconnect({required int sessionId}) =>
     RustLib.instance.api.crateApiDesktopDesktopDisconnect(sessionId: sessionId);
+
+class DesktopBitmapCache {
+  final String directory;
+  final Uint8List key;
+
+  const DesktopBitmapCache({required this.directory, required this.key});
+
+  @override
+  int get hashCode => directory.hashCode ^ key.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopBitmapCache &&
+          runtimeType == other.runtimeType &&
+          directory == other.directory &&
+          key == other.key;
+}
 
 class DesktopClipboardEvent {
   final int sequence;

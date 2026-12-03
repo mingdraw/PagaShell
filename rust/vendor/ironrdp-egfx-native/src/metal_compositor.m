@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 
 typedef struct {
@@ -19,6 +20,8 @@ typedef struct {
 
 static const size_t kMaxBudgetBytes = 256u * 1024u * 1024u;
 static const uint32_t kMaxOutputPixels = 16777216u;
+static const size_t kUploadPageBytes = 4u * 1024u * 1024u;
+static const size_t kMaxPendingUploadBytes = 64u * 1024u * 1024u;
 
 static NSString* const kMetalShaderSource = @
 "#include <metal_stdlib>\n"
@@ -247,7 +250,7 @@ static NSString* const kMetalShaderSource = @
 "}\n"
 "\n"
 "kernel void copy_opaque(\n"
-"    texture2d<float, access::read> src_tex [[texture(0)]],\n"
+"    device const uchar4* src [[buffer(1)]],\n"
 "    texture2d<float, access::write> dst_tex [[texture(1)]],\n"
 "    constant RectParams& p [[buffer(0)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
@@ -255,12 +258,12 @@ static NSString* const kMetalShaderSource = @
 "  uint dx = p.x + gid.x;\n"
 "  uint dy = p.y + gid.y;\n"
 "  if (dx >= dst_tex.get_width() || dy >= dst_tex.get_height()) return;\n"
-"  float4 c = src_tex.read(gid);\n"
-"  dst_tex.write(float4(c.rgb, 1.0f), uint2(dx, dy));\n"
+"  uchar4 c = src[gid.y * p.width + gid.x];\n"
+"  dst_tex.write(float4(float3(c.xyz) / 255.0f, 1.0f), uint2(dx, dy));\n"
 "}\n"
 "\n"
 "kernel void clearcodec_composite(\n"
-"    texture2d<float, access::read> src_tex [[texture(0)]],\n"
+"    device const uchar4* src [[buffer(1)]],\n"
 "    texture2d<float, access::write> dst_tex [[texture(1)]],\n"
 "    constant RectParams& p [[buffer(0)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
@@ -268,9 +271,9 @@ static NSString* const kMetalShaderSource = @
 "  uint dx = p.x + gid.x;\n"
 "  uint dy = p.y + gid.y;\n"
 "  if (dx >= dst_tex.get_width() || dy >= dst_tex.get_height()) return;\n"
-"  float4 c = src_tex.read(gid);\n"
-"  if (c.a > 0.0f) {\n"
-"    dst_tex.write(float4(c.rgb, 1.0f), uint2(dx, dy));\n"
+"  uchar4 c = src[gid.y * p.width + gid.x];\n"
+"  if (c.w != 0) {\n"
+"    dst_tex.write(float4(float3(c.zyx) / 255.0f, 1.0f), uint2(dx, dy));\n"
 "  }\n"
 "}\n"
 "\n"
@@ -331,6 +334,43 @@ static NSString* const kMetalShaderSource = @
 @implementation PagaMetalCacheEntry
 @end
 
+@interface PagaMetalFrame : NSObject {
+ @public
+  CVPixelBufferRef pixels;
+  dispatch_group_t completion;
+  bool ready;
+}
+@end
+
+@implementation PagaMetalFrame
+- (void)dealloc {
+  if (pixels) CVPixelBufferRelease(pixels);
+}
+@end
+
+// Kept by submitted commands independently of the session or frame lease.
+@interface PagaMetalQueue : NSObject {
+ @public
+  dispatch_semaphore_t slots;
+  NSLock* pagesLock;
+  NSMutableArray<id<MTLBuffer>>* freePages;
+  atomic_bool failed;
+}
+@end
+
+@implementation PagaMetalQueue
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    slots = dispatch_semaphore_create(3);
+    pagesLock = [[NSLock alloc] init];
+    freePages = [NSMutableArray array];
+    atomic_init(&failed, false);
+  }
+  return self;
+}
+@end
+
 @interface PagaMetalState : NSObject {
  @public
   id<MTLDevice> device;
@@ -353,17 +393,53 @@ static NSString* const kMetalShaderSource = @
   uint16_t outputHeight;
   CVPixelBufferPoolRef outputPool;
   id<MTLCommandBuffer> pendingCmd;
+  PagaMetalQueue* inFlight;
+  NSMutableArray<id<MTLBuffer>>* pendingPages;
+  size_t pageOffset;
+  size_t pendingUploadBytes;
   BOOL dirty;
+  BOOL outputValid;
 }
 @end
 
+static void commit_pending(PagaMetalState* s, PagaMetalFrame* frame, CVMetalTextureRef output) {
+  id<MTLCommandBuffer> cmd = s->pendingCmd;
+  if (!cmd) return;
+  PagaMetalQueue* work = s->inFlight;
+  NSArray<id<MTLBuffer>>* pages = s->pendingPages;
+  CVMetalTextureCacheRef textureCache = s->textureCache;
+  if (output) CFRetain(textureCache);
+  s->pendingCmd = nil;
+  s->pendingPages = nil;
+  s->pageOffset = 0;
+  s->pendingUploadBytes = 0;
+  [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    bool good = done.status == MTLCommandBufferStatusCompleted;
+    if (!good) atomic_store(&work->failed, true);
+    if (output) {
+      CFRelease(output);
+      CVMetalTextureCacheFlush(textureCache, 0);
+      CFRelease(textureCache);
+    }
+    [work->pagesLock lock];
+    for (id<MTLBuffer> page in pages) {
+      if (page.length == kUploadPageBytes && work->freePages.count < 4) {
+        [work->freePages addObject:page];
+      }
+    }
+    [work->pagesLock unlock];
+    if (frame) {
+      frame->ready = good && !atomic_load(&work->failed);
+      dispatch_group_leave(frame->completion);
+    }
+    dispatch_semaphore_signal(work->slots);
+  }];
+  [cmd commit];
+}
+
 @implementation PagaMetalState
 - (void)dealloc {
-  if (pendingCmd) {
-    [pendingCmd commit];
-    [pendingCmd waitUntilCompleted];
-    pendingCmd = nil;
-  }
+  commit_pending(self, nil, NULL);
   if (outputPool) {
     CVPixelBufferPoolRelease(outputPool);
     outputPool = NULL;
@@ -420,8 +496,14 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
 }
 
 static id<MTLCommandBuffer> ensure_cmd(PagaMetalState* s) {
+  if (atomic_load(&s->inFlight->failed)) return nil;
   if (!s->pendingCmd) {
+    if (dispatch_semaphore_wait(s->inFlight->slots, dispatch_time(DISPATCH_TIME_NOW, 64 * NSEC_PER_MSEC))) {
+      atomic_store(&s->inFlight->failed, true);
+      return nil;
+    }
     s->pendingCmd = [s->queue commandBuffer];
+    if (!s->pendingCmd) dispatch_semaphore_signal(s->inFlight->slots);
   }
   return s->pendingCmd;
 }
@@ -552,6 +634,7 @@ void* paga_metal_compositor_new(void) {
     s->outputHeight = 0;
     s->outputPool = NULL;
     s->pendingCmd = nil;
+    s->inFlight = [[PagaMetalQueue alloc] init];
     s->dirty = NO;
     return (void*)CFBridgingRetain(s);
   }
@@ -572,17 +655,14 @@ bool paga_metal_compositor_reset(void* handle, uint32_t width, uint32_t height) 
   }
   @autoreleasepool {
     PagaMetalState* s = (__bridge PagaMetalState*)handle;
-    if (s->pendingCmd) {
-      [s->pendingCmd commit];
-      [s->pendingCmd waitUntilCompleted];
-      s->pendingCmd = nil;
-    }
+    commit_pending(s, nil, NULL);
     for (PagaMetalSurface* surf in [s->surfaces allValues]) {
       if (s->budgetUsed >= surf.bytes) s->budgetUsed -= surf.bytes;
     }
     [s->surfaces removeAllObjects];
     [s->mapOrder removeAllObjects];
     s->dirty = NO;
+    s->outputValid = NO;
     if (s->outputWidth != (uint16_t)width || s->outputHeight != (uint16_t)height || !s->outputPool) {
       if (s->outputPool) {
         CVPixelBufferPoolRelease(s->outputPool);
@@ -886,27 +966,51 @@ bool paga_metal_compositor_apply_avc444(void* handle, uint16_t surface_id, bool 
 
 static bool upload_patch_with_pipe(PagaMetalState* s, PagaMetalSurface* surf, PagaMetalRect dest,
                                    const uint8_t* pixels, size_t pitch, uint16_t src_x,
-                                   uint16_t src_y, MTLPixelFormat src_fmt,
+                                   uint16_t src_y,
                                    id<MTLComputePipelineState> pipe) {
   uint32_t right = dest.right < surf.width ? dest.right : surf.width;
   uint32_t bottom = dest.bottom < surf.height ? dest.bottom : surf.height;
   if (dest.left >= right || dest.top >= bottom) return true;
   uint32_t w = right - dest.left;
   uint32_t h = bottom - dest.top;
-  id<MTLTexture> staging = make_texture(s->device, src_fmt, w, h, MTLTextureUsageShaderRead,
-                                        MTLStorageModeShared);
-  if (!staging) return false;
+  size_t rowBytes = w * 4u;
+  size_t bytes = rowBytes * h;
+  if (bytes > kMaxPendingUploadBytes) return false;
+  id<MTLBuffer> staging = s->pendingPages.lastObject;
+  size_t offset = (s->pageOffset + 255u) & ~(size_t)255u;
+  if (!staging || offset + bytes > staging.length) {
+    size_t pageBytes = MAX(bytes, kUploadPageBytes);
+    if (pageBytes + s->pendingUploadBytes > kMaxPendingUploadBytes) {
+      // A large frame can span batches; all commands share the same queue.
+      commit_pending(s, nil, NULL);
+    }
+    if (!ensure_cmd(s)) return false;
+    staging = nil;
+    if (pageBytes == kUploadPageBytes) {
+      [s->inFlight->pagesLock lock];
+      staging = s->inFlight->freePages.lastObject;
+      if (staging) [s->inFlight->freePages removeLastObject];
+      [s->inFlight->pagesLock unlock];
+    }
+    if (!staging) staging = [s->device newBufferWithLength:pageBytes options:MTLResourceStorageModeShared];
+    if (!staging) return false;
+    if (!s->pendingPages) s->pendingPages = [NSMutableArray array];
+    [s->pendingPages addObject:staging];
+    s->pendingUploadBytes += pageBytes;
+    offset = 0;
+  }
+  s->pageOffset = offset + bytes;
   const uint8_t* origin = pixels + (size_t)src_y * pitch + (size_t)src_x * 4u;
-  [staging replaceRegion:MTLRegionMake2D(0, 0, w, h)
-             mipmapLevel:0
-               withBytes:origin
-             bytesPerRow:pitch];
+  uint8_t* target = (uint8_t*)staging.contents + offset;
+  for (uint32_t y = 0; y < h; ++y) {
+    memcpy(target + y * rowBytes, origin + y * pitch, rowBytes);
+  }
   id<MTLCommandBuffer> cmd = ensure_cmd(s);
   if (!cmd) return false;
   id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
   if (!enc) return false;
   RectParams p = {dest.left, dest.top, w, h};
-  [enc setTexture:staging atIndex:0];
+  [enc setBuffer:staging offset:offset atIndex:1];
   [enc setTexture:surf.color atIndex:1];
   [enc setBytes:&p length:sizeof(p) atIndex:0];
   dispatch_2d(enc, pipe, w, h);
@@ -923,8 +1027,7 @@ bool paga_metal_compositor_apply_rgba(void* handle, uint16_t surface_id, PagaMet
     PagaMetalState* s = (__bridge PagaMetalState*)handle;
     PagaMetalSurface* surf = s->surfaces[@(surface_id)];
     if (!surf) return false;
-    return upload_patch_with_pipe(s, surf, dest, rgba, pitch, src_x, src_y,
-                                  MTLPixelFormatRGBA8Unorm, s->copyOpaquePipe);
+    return upload_patch_with_pipe(s, surf, dest, rgba, pitch, src_x, src_y, s->copyOpaquePipe);
   }
 }
 
@@ -937,8 +1040,7 @@ bool paga_metal_compositor_apply_clearcodec(void* handle, uint16_t surface_id, P
     if (!surf) return false;
     if (dest.left >= dest.right || dest.top >= dest.bottom) return true;
     size_t pitch = (size_t)(dest.right - dest.left) * 4u;
-    return upload_patch_with_pipe(s, surf, dest, bgra_coverage, pitch, 0, 0,
-                                  MTLPixelFormatBGRA8Unorm, s->clearCodecPipe);
+    return upload_patch_with_pipe(s, surf, dest, bgra_coverage, pitch, 0, 0, s->clearCodecPipe);
   }
 }
 
@@ -1131,25 +1233,54 @@ void paga_metal_compositor_evict_cache(void* handle, uint16_t slot) {
   }
 }
 
-CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_width,
-                                                 uint16_t* out_height) {
+bool paga_metal_compositor_failed(void* handle) {
+  if (!handle) return true;
+  PagaMetalState* s = (__bridge PagaMetalState*)handle;
+  return atomic_load(&s->inFlight->failed);
+}
+
+bool paga_metal_frame_wait(void* handle) {
+  if (!handle) return false;
+  PagaMetalFrame* frame = (__bridge PagaMetalFrame*)handle;
+  return dispatch_group_wait(frame->completion, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) == 0
+      && frame->ready;
+}
+
+CVPixelBufferRef paga_metal_frame_pixels(void* handle) {
+  PagaMetalFrame* frame = (__bridge PagaMetalFrame*)handle;
+  return frame->pixels;
+}
+
+void paga_metal_frame_release(void* handle) {
+  @autoreleasepool {
+    PagaMetalFrame* frame = (__bridge_transfer PagaMetalFrame*)handle;
+    (void)frame;
+  }
+}
+
+void* paga_metal_compositor_end_frame(void* handle, uint16_t* out_width, uint16_t* out_height) {
   if (!handle) return NULL;
   @autoreleasepool {
     PagaMetalState* s = (__bridge PagaMetalState*)handle;
-    if (!s->dirty || !s->outputPool || s->outputWidth == 0 || s->outputHeight == 0) {
-      if (s->pendingCmd) {
-        [s->pendingCmd commit];
-        [s->pendingCmd waitUntilCompleted];
-        s->pendingCmd = nil;
+    if (!s->outputValid) {
+      for (NSNumber* key in s->mapOrder) {
+        if (s->surfaces[key].painted) {
+          s->outputValid = YES;
+          break;
+        }
       }
+    }
+    if (!s->dirty || !s->outputValid || !s->outputPool || atomic_load(&s->inFlight->failed)) {
+      commit_pending(s, nil, NULL);
       return NULL;
     }
-    NSDictionary* aux = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(5)};
+    NSDictionary* aux = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(6)};
     CVPixelBufferRef pb = NULL;
-    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-            kCFAllocatorDefault, s->outputPool, (__bridge CFDictionaryRef)aux, &pb) !=
-            kCVReturnSuccess ||
-        !pb) {
+    CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+        kCFAllocatorDefault, s->outputPool, (__bridge CFDictionaryRef)aux, &pb);
+    if (allocation != kCVReturnSuccess || !pb) {
+      if (allocation != kCVReturnWouldExceedAllocationThreshold) atomic_store(&s->inFlight->failed, true);
+      commit_pending(s, nil, NULL);
       return NULL;
     }
     CVMetalTextureRef outTexRef = NULL;
@@ -1158,6 +1289,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
             s->outputWidth, s->outputHeight, 0, &outTexRef) != kCVReturnSuccess ||
         !outTexRef) {
       CVPixelBufferRelease(pb);
+      atomic_store(&s->inFlight->failed, true);
       return NULL;
     }
     id<MTLTexture> outTex = CVMetalTextureGetTexture(outTexRef);
@@ -1165,6 +1297,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
     if (!outTex || !cmd) {
       CFRelease(outTexRef);
       CVPixelBufferRelease(pb);
+      atomic_store(&s->inFlight->failed, true);
       return NULL;
     }
 
@@ -1172,7 +1305,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
     BOOL fastCovered = NO;
     if (s->mapOrder.count == 1) {
       PagaMetalSurface* only = s->surfaces[s->mapOrder[0]];
-      if (only && only.mapped && only.originX == 0 && only.originY == 0 &&
+      if (only && only.mapped && only.painted && only.originX == 0 && only.originY == 0 &&
           only.width == s->outputWidth && only.height == s->outputHeight &&
           only.targetW == s->outputWidth && only.targetH == s->outputHeight) {
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
@@ -1194,7 +1327,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
       fill_texture_solid(s, outTex, 0, 0, s->outputWidth, s->outputHeight, 0.0f, 0.0f, 0.0f);
       for (NSNumber* key in s->mapOrder) {
         PagaMetalSurface* surf = s->surfaces[key];
-        if (!surf || !surf.mapped) continue;
+        if (!surf || !surf.mapped || !surf.painted) continue;
         if (surf.originX >= s->outputWidth || surf.originY >= s->outputHeight) continue;
         if (surf.targetW == surf.width && surf.targetH == surf.height) {
           uint32_t cw = surf.width < (s->outputWidth - surf.originX)
@@ -1229,19 +1362,14 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
       }
     }
 
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    BOOL failed = (cmd.status == MTLCommandBufferStatusError);
-    s->pendingCmd = nil;
-    CFRelease(outTexRef);
-    CVMetalTextureCacheFlush(s->textureCache, 0);
-    if (failed) {
-      CVPixelBufferRelease(pb);
-      return NULL;
-    }
+    PagaMetalFrame* frame = [[PagaMetalFrame alloc] init];
+    frame->pixels = pb;
+    frame->completion = dispatch_group_create();
+    dispatch_group_enter(frame->completion);
+    commit_pending(s, frame, outTexRef);
     s->dirty = NO;
     *out_width = s->outputWidth;
     *out_height = s->outputHeight;
-    return pb;
+    return (void*)CFBridgingRetain(frame);
   }
 }

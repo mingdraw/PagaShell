@@ -94,6 +94,11 @@ abstract interface class RdpEngineSession {
   Future<void> close();
 }
 
+/// Lets a viewer distinguish tab visibility from a transient decoding pause.
+abstract interface class RdpFrameVisibilitySession {
+  void setFramesVisible(bool visible);
+}
+
 sealed class RdpInputEvent {
   const RdpInputEvent();
 }

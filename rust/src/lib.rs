@@ -1,11 +1,14 @@
 pub mod api;
 mod desktop;
+mod desktop_bitmap_cache;
 mod desktop_clipboard;
 mod desktop_diagnostics;
 mod desktop_display;
 mod desktop_drive;
 mod desktop_frame;
 mod desktop_frame_flow;
+mod desktop_frame_stream;
+mod desktop_graphics;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod desktop_h264;
 mod desktop_input;

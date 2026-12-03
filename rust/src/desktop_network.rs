@@ -68,10 +68,7 @@ impl QualityTier {
     /// Frame ACK pacing for this quality tier.
     pub(crate) fn flow_config(self) -> FrameFlowConfig {
         match self {
-            Self::High => FrameFlowConfig {
-                ack_wait: Duration::from_millis(24),
-                ack_limit: 8,
-            },
+            Self::High => FrameFlowConfig::default(),
             Self::Balanced => FrameFlowConfig {
                 ack_wait: Duration::from_millis(33),
                 ack_limit: 4,

@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show InternetAddress, NetworkInterface, Platform;
+import 'dart:io' show InternetAddress, NetworkInterface, Platform, stderr;
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -46,6 +46,7 @@ import 'docker_parser.dart';
 import 'firewall_parser.dart';
 import 'network_ports_parser.dart';
 import 'process_parser.dart';
+import 'rdp_bitmap_cache.dart';
 import 'rdp_connection_error.dart';
 import 'rust_transfer_stream.dart';
 import 'server_profile_parser.dart';
@@ -381,15 +382,21 @@ bool get _startupDesktopTextureEnabled =>
     const bool.fromEnvironment('PAGASHELL_RDP_GPU') ||
     Platform.environment['PAGASHELL_RDP_GPU'] == '1';
 
+bool get _startupHardwareAccelerationEnabled =>
+    _startupDesktopTextureEnabled ||
+    Platform.environment['PAGASHELL_RDP_HWDEC'] == '1';
+
+bool _allowsDesktopFeature(String? value) => value != '0' && value != 'false';
+
 class RustRdpEngine implements RdpEngine {
-  const RustRdpEngine({this.preferences});
+  const RustRdpEngine({this.preferences, this.bitmapCache});
 
   final Future<RdpPreferences> Function()? preferences;
+  final RdpBitmapCache? bitmapCache;
 
   static RdpPreferences get startupPreferences => RdpPreferences(
     performanceMode: const bool.fromEnvironment('PAGASHELL_RDP_PERFORMANCE'),
-    gpuAcceleration: _startupDesktopTextureEnabled,
-    h264HardwareDecoding: Platform.environment['PAGASHELL_RDP_HWDEC'] == '1',
+    hardwareAcceleration: _startupHardwareAccelerationEnabled,
   );
 
   @override
@@ -510,11 +517,23 @@ class RustRdpEngine implements RdpEngine {
       checkCancelled();
       final keyboardState = await _windowsRdpKeyboardState();
       final options = await preferences?.call() ?? startupPreferences;
-      final useTexture = options.gpuAcceleration && _desktopTextureSupported;
+      final useTexture =
+          _desktopTextureSupported &&
+          _allowsDesktopFeature(
+            Platform.environment['PAGASHELL_RDP_TEXTURE'] ??
+                const String.fromEnvironment('PAGASHELL_RDP_TEXTURE'),
+          );
+      final useGpuCompositing =
+          options.hardwareAcceleration &&
+          _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_GPU']);
+      final useH264HardwareDecoding =
+          options.hardwareAcceleration &&
+          _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_HWDEC']);
       checkCancelled();
       if (useTexture) {
         textureAttached = await _RustDesktopSession.attachTextureForSession(id);
       }
+      final cache = await bitmapCache?.config();
       checkCancelled();
       await desktop.desktopAuthenticate(
         sessionId: id,
@@ -524,7 +543,9 @@ class RustRdpEngine implements RdpEngine {
         domain: credentials.rdpDomain ?? host.rdpDomain,
         keyboardLayout: keyboardState?['layout'],
         performanceMode: options.performanceMode,
-        h264HardwareDecoding: options.h264HardwareDecoding,
+        gpuCompositing: textureAttached && useGpuCompositing,
+        h264HardwareDecoding: useH264HardwareDecoding,
+        bitmapCache: cache,
         rdpDriveMappings: [
           for (final mapping in host.rdpDriveMappings)
             desktop.DesktopDriveMapping(
@@ -538,7 +559,6 @@ class RustRdpEngine implements RdpEngine {
       return _RustRdpDesktopSession(
         id,
         sshGateway,
-        useTexture: useTexture,
         preAttachedTexture: textureAttached,
       );
     } on AnyhowException catch (e) {
@@ -676,13 +696,18 @@ Future<Map<String, int>?> _windowsRdpKeyboardState() async {
 }
 
 class _RustRdpDesktopSession extends _RustDesktopSession
-    implements RdpBatchInputSession, RdpKeyboardSyncSession {
+    implements
+        RdpBatchInputSession,
+        RdpKeyboardSyncSession,
+        RdpFrameVisibilitySession {
   _RustRdpDesktopSession(
     super.id,
     super.gateway, {
-    required super.useTexture,
     super.preAttachedTexture = false,
-  });
+  }) : super(useTexture: false);
+
+  @override
+  void setFramesVisible(bool visible) => _setFramesVisible(visible);
 
   @override
   Future<void> synchronizeKeyboard(int toggleFlags) async {
@@ -809,6 +834,24 @@ class _RustDesktopSession
   bool _closed = false;
   Future<void>? _closing;
   Future<bool>? _textureRegistration;
+  _RdpPresentationIntervals? _presentationTimings;
+  int? _rdpStreamToken;
+  bool _framesVisible = true;
+  bool get _traceFrames =>
+      Platform.environment['PAGASHELL_RDP_TRACE_FRAMES'] == '1';
+
+  void _setFramesVisible(bool visible) {
+    _framesVisible = visible;
+    if (!visible) _presentationTimings?.pause();
+    if (_rdpStreamToken case final token?) {
+      desktop.desktopFrameStreamSetVisible(
+        sessionId: id,
+        token: token,
+        visible: visible,
+      );
+    }
+  }
+
   RdpNetworkStats? _latestNetworkStats;
   StreamController<RdpNetworkStats>? _networkController;
   Timer? _networkTimer;
@@ -908,6 +951,7 @@ class _RustDesktopSession
 
   @override
   Stream<RdpFrame> get frames {
+    if (!isVnc) return _rdpFrames();
     var sequence = 0;
     var pumping = false;
     late final StreamController<RdpFrame> controller;
@@ -921,7 +965,7 @@ class _RustDesktopSession
         // An async* stream only suspends at yield. When the frame RPC times
         // out with no update, it would keep polling even with a paused viewer.
         while (!_closed && controller.hasListener && !controller.isPaused) {
-          final reply = await (isVnc ? vnc.vncFrame : desktop.desktopFrame)(
+          final reply = await vnc.vncFrame(
             sessionId: id,
             afterSequence: sequence,
           );
@@ -929,46 +973,7 @@ class _RustDesktopSession
           if (_closed || !controller.hasListener) return;
           if (frame == null) continue;
           sequence = frame.sequence;
-          controller.add(
-            RdpFrame(
-              width: frame.width,
-              height: frame.height,
-              rgba: frame.rgba,
-              patchWidth: frame.bitmapWidth,
-              patchHeight: frame.bitmapHeight,
-              textureId: frame.textureId?.toInt(),
-              tiles: [
-                for (final tile in frame.tiles)
-                  RdpTile(
-                    x: tile.x,
-                    y: tile.y,
-                    width: tile.width,
-                    height: tile.height,
-                    sourceX: tile.sourceX,
-                    sourceY: tile.sourceY,
-                  ),
-              ],
-              cursor: frame.cursor == null
-                  ? null
-                  : RdpCursor(
-                      kind: switch (frame.cursor!.kind) {
-                        1 => RdpCursorKind.hidden,
-                        2 => RdpCursorKind.bitmap,
-                        _ => RdpCursorKind.system,
-                      },
-                      width: frame.cursor!.width,
-                      height: frame.cursor!.height,
-                      hotspotX: frame.cursor!.hotspotX,
-                      hotspotY: frame.cursor!.hotspotY,
-                      rgba: frame.cursor!.rgba,
-                    ),
-            ),
-          );
-          if (frame.textureId == null) {
-            // Native upload already failed and Rust sent a fresh CPU frame.
-            // The old backing textures can be released after this delivery.
-            unawaited(_detachTexture());
-          }
+          _publishFrame(controller, frame);
         }
       } on Object catch (error, stack) {
         if (!_closed && controller.hasListener) {
@@ -990,6 +995,130 @@ class _RustDesktopSession
       onResume: () => unawaited(pump()),
     );
     return controller.stream;
+  }
+
+  Stream<RdpFrame> _rdpFrames() {
+    int? token;
+    int? consumed;
+    StreamSubscription<desktop.DesktopFrame>? source;
+    late final StreamController<RdpFrame> controller;
+    if (_traceFrames) {
+      _presentationTimings = _RdpPresentationIntervals();
+    }
+
+    void resume() {
+      if (_closed ||
+          !_framesVisible ||
+          controller.isClosed ||
+          !controller.hasListener ||
+          controller.isPaused) {
+        return;
+      }
+      final sequence = consumed;
+      if (sequence != null && source != null) {
+        consumed = null;
+        desktop.desktopFrameConsume(
+          sessionId: id,
+          token: token!,
+          sequence: sequence,
+        );
+        return;
+      }
+      if (source != null) return;
+      try {
+        token = desktop.desktopFrameStreamOpen(sessionId: id);
+        _rdpStreamToken = token;
+        source = desktop
+            .desktopFrameStream(sessionId: id, token: token!)
+            .listen(
+              (frame) {
+                if (_closed || !controller.hasListener) return;
+                if (_framesVisible) _presentationTimings?.delivered();
+                consumed = frame.sequence;
+                _publishFrame(controller, frame);
+                // asyncMap pauses this controller for the duration of decoding.
+                // The same pause also covers a hidden tab or a minimized window.
+                resume();
+              },
+              onError: (Object error, StackTrace stack) {
+                if (!_closed && controller.hasListener) {
+                  controller.addError(
+                    error is AnyhowException ? _runtimeError(error) : error,
+                    stack,
+                  );
+                }
+              },
+              onDone: () => unawaited(controller.close()),
+            );
+        resume();
+      } on Object catch (error, stack) {
+        controller.addError(error, stack);
+        unawaited(controller.close());
+      }
+    }
+
+    controller = StreamController<RdpFrame>(
+      sync: true,
+      onListen: () {
+        consumed = 0;
+        scheduleMicrotask(resume);
+      },
+      onResume: resume,
+      onCancel: () async {
+        if (token case final current?) {
+          if (_rdpStreamToken == current) _rdpStreamToken = null;
+          desktop.desktopFrameStreamStop(sessionId: id, token: current);
+        }
+        await source?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
+  void _publishFrame(
+    StreamController<RdpFrame> controller,
+    desktop.DesktopFrame frame,
+  ) {
+    final cursor = frame.cursor;
+    controller.add(
+      RdpFrame(
+        width: frame.width,
+        height: frame.height,
+        rgba: frame.rgba,
+        patchWidth: frame.bitmapWidth,
+        patchHeight: frame.bitmapHeight,
+        textureId: frame.textureId?.toInt(),
+        tiles: [
+          for (final tile in frame.tiles)
+            RdpTile(
+              x: tile.x,
+              y: tile.y,
+              width: tile.width,
+              height: tile.height,
+              sourceX: tile.sourceX,
+              sourceY: tile.sourceY,
+            ),
+        ],
+        cursor: cursor == null
+            ? null
+            : RdpCursor(
+                kind: switch (cursor.kind) {
+                  1 => RdpCursorKind.hidden,
+                  2 => RdpCursorKind.bitmap,
+                  _ => RdpCursorKind.system,
+                },
+                width: cursor.width,
+                height: cursor.height,
+                hotspotX: cursor.hotspotX,
+                hotspotY: cursor.hotspotY,
+                rgba: cursor.rgba,
+              ),
+      ),
+    );
+    if (frame.textureId == null) {
+      // Native upload already failed and Rust sent a fresh CPU frame.
+      unawaited(_detachTexture());
+    }
   }
 
   Future<void> _input({
@@ -1164,6 +1293,37 @@ class _RustDesktopSession
       }
     }
   }();
+}
+
+class _RdpPresentationIntervals {
+  final _clock = Stopwatch()..start();
+  final _samples = <int>[];
+  int? _last;
+
+  void pause() {
+    _last = null;
+    _samples.clear();
+  }
+
+  void delivered() {
+    final now = _clock.elapsedMicroseconds;
+    final last = _last;
+    _last = now;
+    if (last == null) return;
+    _samples.add(now - last);
+    if (_samples.length == 120) {
+      _samples.sort();
+      final p95 = _samples[113] / 1000;
+      try {
+        stderr.writeln(
+          'PagaShell RDP present_interval_p95_ms=${p95.toStringAsFixed(2)}',
+        );
+      } on Object {
+        // A GUI process may have no stderr attached.
+      }
+      _samples.clear();
+    }
+  }
 }
 
 class _RustSshExecHandle implements SshExecHandle {

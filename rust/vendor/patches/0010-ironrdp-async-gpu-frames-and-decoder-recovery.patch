@@ -1,0 +1,1304 @@
+diff --git a/crates/ironrdp-egfx-native/src/d3d11_compositor.rs b/crates/ironrdp-egfx-native/src/d3d11_compositor.rs
+index 1c18125..018c65d 100644
+--- a/crates/ironrdp-egfx-native/src/d3d11_compositor.rs
++++ b/crates/ironrdp-egfx-native/src/d3d11_compositor.rs
+@@ -8,14 +8,14 @@
+ use core::any::Any;
+ use core::ffi::c_void;
+ use std::collections::BTreeMap;
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+
+ use ironrdp_egfx::avc444::Avc444Layout;
+ use ironrdp_egfx::decode::{DecoderResult, H264Decoder, YuvMatrix};
+ use ironrdp_egfx::gpu::{ExclusiveRectangle, GpuCompositor, GpuPresentedFrame, HwVideoFrame};
+ use ironrdp_egfx::pdu::{Color, Point};
+-use tracing::warn;
+-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
++use tracing::{debug, warn};
++use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+ use windows::Win32::Graphics::Direct3D::{
+     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+ };
+@@ -445,11 +445,27 @@ struct CacheEntry {
+     bytes: usize,
+ }
+
+-struct OutputSlot {
++struct OutputTexture {
+     texture: ID3D11Texture2D,
+     uav: ID3D11UnorderedAccessView,
+     shared_handle: u64,
+-    generation: u64,
++}
++
++// Resources belong to the compositor's multithread-protected device. The
++// presentation lease only keeps the resource alive and exposes its handle.
++unsafe impl Send for OutputTexture {}
++unsafe impl Sync for OutputTexture {}
++
++struct OutputSlot {
++    image: Arc<OutputTexture>,
++    fence_value: u64,
++}
++
++struct PatchStaging {
++    width: u32,
++    height: u32,
++    texture: ID3D11Texture2D,
++    srv: ID3D11ShaderResourceView,
+ }
+
+ /// Thread-safe handle to a compositor's `ID3D11Device` for opening shared-device
+@@ -476,13 +492,18 @@ impl D3D11DecoderOpener {
+ pub struct D3D11PresentedFrame {
+     width: u16,
+     height: u16,
+-    handle: u64,
++    image: Arc<OutputTexture>,
+     generation: u64,
++    fence: ID3D11Fence,
++    fence_value: u64,
+ }
+
++// Fence methods are free-threaded on the protected shared device.
++unsafe impl Send for D3D11PresentedFrame {}
++
+ impl D3D11PresentedFrame {
+     pub fn shared_handle(&self) -> u64 {
+-        self.handle
++        self.image.shared_handle
+     }
+
+     pub fn generation(&self) -> u64 {
+@@ -490,6 +511,23 @@ impl D3D11PresentedFrame {
+     }
+ }
+
++fn wait_for_fence(fence: &ID3D11Fence, value: u64) -> bool {
++    let completed = unsafe { fence.GetCompletedValue() };
++    if completed >= value {
++        return completed != u64::MAX;
++    }
++    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
++        return false;
++    };
++    unsafe {
++        let ready = fence.SetEventOnCompletion(value, event).is_ok()
++            && WaitForSingleObject(event, 64) == WAIT_OBJECT_0
++            && fence.GetCompletedValue() != u64::MAX;
++        let _ = CloseHandle(event);
++        ready
++    }
++}
++
+ impl GpuPresentedFrame for D3D11PresentedFrame {
+     fn width(&self) -> u16 {
+         self.width
+@@ -506,6 +544,10 @@ impl GpuPresentedFrame for D3D11PresentedFrame {
+     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+         self
+     }
++
++    fn wait_ready(&self) -> bool {
++        wait_for_fence(&self.fence, self.fence_value)
++    }
+ }
+
+ struct Pipelines {
+@@ -526,7 +568,6 @@ pub struct D3D11GpuCompositor {
+     context: ID3D11DeviceContext,
+     fenced_context: ID3D11DeviceContext4,
+     fence: ID3D11Fence,
+-    fence_event: HANDLE,
+     fence_value: u64,
+     cbuffer: ID3D11Buffer,
+     sampler: ID3D11SamplerState,
+@@ -541,21 +582,15 @@ pub struct D3D11GpuCompositor {
+     ring_index: usize,
+     pool_generation: u64,
+     dirty: bool,
++    failed: bool,
++    output_valid: bool,
++    rgba_staging: Option<PatchStaging>,
++    clear_staging: Option<PatchStaging>,
+ }
+
+ // D3D11 device has SetMultithreadProtected(true) and compositor methods require &mut self.
+ unsafe impl Send for D3D11GpuCompositor {}
+
+-impl Drop for D3D11GpuCompositor {
+-    fn drop(&mut self) {
+-        if !self.fence_event.is_invalid() {
+-            unsafe {
+-                let _ = CloseHandle(self.fence_event);
+-            }
+-        }
+-    }
+-}
+-
+ impl D3D11GpuCompositor {
+     /// Creates a GPU compositor on the adapter matching `adapter_luid` (or default HW adapter if `None`/`Some(0)`).
+     pub fn new(adapter_luid: Option<u64>) -> Result<Self> {
+@@ -567,23 +602,35 @@ impl D3D11GpuCompositor {
+         };
+         let mut device = None;
+         let mut context = None;
+-        unsafe {
++        let mut create = |flags| unsafe {
+             D3D11CreateDevice(
+                 adapter.as_ref(),
+                 driver_type,
+                 Default::default(),
+-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
++                flags,
+                 None,
+                 D3D11_SDK_VERSION,
+                 Some(&mut device),
+                 None,
+                 Some(&mut context),
+-            )?;
++            )
++        };
++        if let Err(error) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
++            debug!(%error, ?adapter_luid, "D3D11 video device unavailable; trying compositor without video support");
++            create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
+         }
+         let device = device.ok_or_else(Error::empty)?;
+         let context = context.ok_or_else(Error::empty)?;
+-        // Verify hardware video support on this shared device.
+-        let _video = device.cast::<ID3D11VideoDevice>()?;
++        let adapter_desc = device
++            .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
++            .ok()
++            .and_then(|device| unsafe { device.GetAdapter().ok()?.GetDesc().ok() });
++        if let Some(desc) = adapter_desc {
++            let name = desc.Description.split(|&c| c == 0).next().unwrap_or_default();
++            let luid = ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | u64::from(desc.AdapterLuid.LowPart);
++            debug!(adapter = %String::from_utf16_lossy(name), luid,
++                video_device = device.cast::<ID3D11VideoDevice>().is_ok(), "RDP D3D11 adapter");
++        }
+         let multithread = device.cast::<ID3D10Multithread>()?;
+         let _ = unsafe { multithread.SetMultithreadProtected(true) };
+
+@@ -592,7 +639,6 @@ impl D3D11GpuCompositor {
+         let mut fence: Option<ID3D11Fence> = None;
+         unsafe { fence_device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }?;
+         let fence = fence.ok_or_else(Error::empty)?;
+-        let fence_event = unsafe { CreateEventW(None, false, false, None) }?;
+
+         let cb_desc = D3D11_BUFFER_DESC {
+             ByteWidth: core::mem::size_of::<ShaderParams>() as u32,
+@@ -639,7 +685,6 @@ impl D3D11GpuCompositor {
+             context,
+             fenced_context,
+             fence,
+-            fence_event,
+             fence_value: 0,
+             cbuffer,
+             sampler,
+@@ -654,6 +699,10 @@ impl D3D11GpuCompositor {
+             ring_index: 0,
+             pool_generation: 0,
+             dirty: false,
++            failed: false,
++            output_valid: false,
++            rgba_staging: None,
++            clear_staging: None,
+         })
+     }
+
+@@ -672,7 +721,12 @@ impl D3D11GpuCompositor {
+
+     fn write_params(&self, params: ShaderParams) -> bool {
+         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+-        if unsafe { self.context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) }.is_err() {
++        if unsafe {
++            self.context
++                .Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
++        }
++        .is_err()
++        {
+             return false;
+         }
+         unsafe {
+@@ -687,7 +741,8 @@ impl D3D11GpuCompositor {
+         let empty_uavs: [Option<ID3D11UnorderedAccessView>; 3] = [None, None, None];
+         unsafe {
+             self.context.CSSetShaderResources(0, Some(&empty_srvs));
+-            self.context.CSSetUnorderedAccessViews(0, 3, Some(empty_uavs.as_ptr()), None);
++            self.context
++                .CSSetUnorderedAccessViews(0, 3, Some(empty_uavs.as_ptr()), None);
+         }
+     }
+
+@@ -757,10 +812,13 @@ impl D3D11GpuCompositor {
+             return false;
+         };
+         unsafe {
+-            self.context.ClearUnorderedAccessViewFloat(&y_uav, &[0.0, 0.0, 0.0, 0.0]);
++            self.context
++                .ClearUnorderedAccessViewFloat(&y_uav, &[0.0, 0.0, 0.0, 0.0]);
+             let mid = 128.0 / 255.0;
+-            self.context.ClearUnorderedAccessViewFloat(&u_uav, &[mid, 0.0, 0.0, 0.0]);
+-            self.context.ClearUnorderedAccessViewFloat(&v_uav, &[mid, 0.0, 0.0, 0.0]);
++            self.context
++                .ClearUnorderedAccessViewFloat(&u_uav, &[mid, 0.0, 0.0, 0.0]);
++            self.context
++                .ClearUnorderedAccessViewFloat(&v_uav, &[mid, 0.0, 0.0, 0.0]);
+         }
+         if let Some(surf) = self.surfaces.get_mut(&surface_id) {
+             surf.avc444 = Some(Avc444Planes {
+@@ -792,10 +850,10 @@ impl D3D11GpuCompositor {
+         format: DXGI_FORMAT,
+         clearcodec: bool,
+     ) -> bool {
+-        let Some((surf_w, surf_h, dst_uav, mapped)) = self
++        let Some((surf_w, surf_h, dst_tex, dst_uav, mapped)) = self
+             .surfaces
+             .get(&surface_id)
+-            .map(|s| (s.width, s.height, s.color_uav.clone(), s.mapped))
++            .map(|s| (s.width, s.height, s.color.clone(), s.color_uav.clone(), s.mapped))
+         else {
+             return false;
+         };
+@@ -816,36 +874,86 @@ impl D3D11GpuCompositor {
+         if pitch < row_bytes || needed > pixels.len() {
+             return false;
+         }
+-        let Ok(staging) = create_tex_2d(&self.device, w, h, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0) else {
+-            return false;
+-        };
+-        let Ok(srv) = create_srv(&self.device, &staging, format) else {
+-            return false;
+-        };
+-        unsafe {
+-            self.context
+-                .UpdateSubresource(&staging, 0, None, pixels.as_ptr().add(start).cast(), pitch as u32, 0);
+-        }
+-        if !self.write_params(ShaderParams {
+-            p0: [u32::from(dest.left), u32::from(dest.top), w, h],
+-            p1: [0; 4],
+-            f0: [0.0; 4],
+-        }) {
+-            return false;
+-        }
+-        let srvs = [Some(srv)];
+-        let uavs = [Some(dst_uav)];
+-        unsafe {
+-            self.context.CSSetShaderResources(0, Some(&srvs));
+-            self.context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+-        }
+-        let pipe = if clearcodec {
+-            &self.pipes.clearcodec
++        let opaque_tile = !clearcodec
++            && format == DXGI_FORMAT_R8G8B8A8_UNORM
++            && w * h <= 16_384
++            && (0..h as usize).all(|y| {
++                pixels[start + y * pitch..][..row_bytes]
++                    .as_chunks::<4>()
++                    .0
++                    .iter()
++                    .all(|p| p[3] == 255)
++            });
++        if opaque_tile {
++            let region = D3D11_BOX {
++                left: u32::from(dest.left),
++                top: u32::from(dest.top),
++                front: 0,
++                right: u32::from(right),
++                bottom: u32::from(bottom),
++                back: 1,
++            };
++            unsafe {
++                self.context.UpdateSubresource(
++                    &dst_tex,
++                    0,
++                    Some(&region),
++                    pixels.as_ptr().add(start).cast(),
++                    pitch as u32,
++                    0,
++                );
++            }
+         } else {
+-            &self.pipes.copy_opaque
+-        };
+-        self.dispatch(pipe, w, h);
+-        self.clear_cs_bindings();
++            let cache = if clearcodec {
++                &mut self.clear_staging
++            } else {
++                &mut self.rgba_staging
++            };
++            // UpdateSubresource and shader reads are ordered on this immediate
++            // context. Unlike CPU replaceRegion, a later upload cannot change
++            // the data seen by an earlier dispatch.
++            let Some((staging, srv)) = patch_staging(&self.device, cache, w, h, format) else {
++                return false;
++            };
++            let region = D3D11_BOX {
++                left: 0,
++                top: 0,
++                front: 0,
++                right: w,
++                bottom: h,
++                back: 1,
++            };
++            unsafe {
++                self.context.UpdateSubresource(
++                    &staging,
++                    0,
++                    Some(&region),
++                    pixels.as_ptr().add(start).cast(),
++                    pitch as u32,
++                    0,
++                );
++            }
++            if !self.write_params(ShaderParams {
++                p0: [u32::from(dest.left), u32::from(dest.top), w, h],
++                p1: [0; 4],
++                f0: [0.0; 4],
++            }) {
++                return false;
++            }
++            let srvs = [Some(srv)];
++            let uavs = [Some(dst_uav)];
++            unsafe {
++                self.context.CSSetShaderResources(0, Some(&srvs));
++                self.context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
++            }
++            let pipe = if clearcodec {
++                &self.pipes.clearcodec
++            } else {
++                &self.pipes.copy_opaque
++            };
++            self.dispatch(pipe, w, h);
++            self.clear_cs_bindings();
++        }
+         if let Some(surf) = self.surfaces.get_mut(&surface_id) {
+             surf.painted = true;
+         }
+@@ -856,6 +964,32 @@ impl D3D11GpuCompositor {
+     }
+ }
+
++fn patch_staging(
++    device: &ID3D11Device,
++    cached: &mut Option<PatchStaging>,
++    width: u32,
++    height: u32,
++    format: DXGI_FORMAT,
++) -> Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
++    if let Some(slot) = cached.as_ref().filter(|s| s.width >= width && s.height >= height) {
++        return Some((slot.texture.clone(), slot.srv.clone()));
++    }
++    let rounded = (width.next_multiple_of(64), height.next_multiple_of(64));
++    let keep = u64::from(rounded.0) * u64::from(rounded.1) * 4 <= 8 * 1024 * 1024;
++    let (width, height) = if keep { rounded } else { (width, height) };
++    let texture = create_tex_2d(device, width, height, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0).ok()?;
++    let srv = create_srv(device, &texture, format).ok()?;
++    if keep {
++        *cached = Some(PatchStaging {
++            width,
++            height,
++            texture: texture.clone(),
++            srv: srv.clone(),
++        });
++    }
++    Some((texture, srv))
++}
++
+ impl GpuCompositor for D3D11GpuCompositor {
+     fn reset(&mut self, width: u32, height: u32) -> bool {
+         if width == 0
+@@ -872,11 +1006,12 @@ impl GpuCompositor for D3D11GpuCompositor {
+         self.surfaces.clear();
+         self.map_order.clear();
+         self.dirty = false;
++        self.output_valid = false;
++        self.pool_generation = self.pool_generation.wrapping_add(1).max(1);
+
+         let (w, h) = (width as u16, height as u16);
+         if self.output_width != w || self.output_height != h || self.output_ring.len() != RING_SLOTS {
+             self.output_ring.clear();
+-            self.pool_generation = self.pool_generation.wrapping_add(1).max(1);
+             let bind = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS).0 as u32;
+             for _ in 0..RING_SLOTS {
+                 let Ok(texture) = create_tex_2d(
+@@ -907,10 +1042,12 @@ impl GpuCompositor for D3D11GpuCompositor {
+                     return false;
+                 }
+                 self.output_ring.push(OutputSlot {
+-                    texture,
+-                    uav,
+-                    shared_handle: handle.0 as usize as u64,
+-                    generation: self.pool_generation,
++                    image: Arc::new(OutputTexture {
++                        texture,
++                        uav,
++                        shared_handle: handle.0 as usize as u64,
++                    }),
++                    fence_value: 0,
+                 });
+             }
+             self.output_width = w;
+@@ -993,7 +1130,11 @@ impl GpuCompositor for D3D11GpuCompositor {
+         surf.origin_x = origin.0;
+         surf.origin_y = origin.1;
+         surf.target_w = if target.0 == 0 { u32::from(surf.width) } else { target.0 };
+-        surf.target_h = if target.1 == 0 { u32::from(surf.height) } else { target.1 };
++        surf.target_h = if target.1 == 0 {
++            u32::from(surf.height)
++        } else {
++            target.1
++        };
+         let painted = surf.painted;
+         self.map_order.retain(|&mapped_id| mapped_id != id);
+         self.map_order.push(id);
+@@ -1514,21 +1655,38 @@ impl GpuCompositor for D3D11GpuCompositor {
+         }
+         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+             warn!("D3D11 GPU compositor device removed");
++            self.failed = true;
++            return None;
++        }
++        if !self.output_valid && !self.surfaces.values().any(|surface| surface.mapped && surface.painted) {
+             return None;
+         }
+
+-        let slot = &self.output_ring[self.ring_index];
+-        let out_tex = slot.texture.clone();
+-        let out_uav = slot.uav.clone();
+-        let out_handle = slot.shared_handle;
+-        let out_generation = slot.generation;
+-        self.ring_index = (self.ring_index + 1) % self.output_ring.len();
++        let len = self.output_ring.len();
++        let completed = unsafe { self.fence.GetCompletedValue() };
++        let free = (0..len)
++            .map(|step| (self.ring_index + step) % len)
++            .filter(|&index| Arc::strong_count(&self.output_ring[index].image) == 1);
++        let index = free
++            .clone()
++            .find(|&index| self.output_ring[index].fence_value <= completed)
++            .or_else(|| free.min_by_key(|&index| self.output_ring[index].fence_value))?;
++        let slot = &self.output_ring[index];
++        if !wait_for_fence(&self.fence, slot.fence_value) {
++            self.failed = true;
++            return None;
++        }
++        let output = slot.image.clone();
++        let out_tex = &output.texture;
++        let out_uav = &output.uav;
++        self.ring_index = (index + 1) % len;
+
+         let (out_w, out_h) = (u32::from(self.output_width), u32::from(self.output_height));
+         let mut fast_covered = false;
+         if self.map_order.len() == 1
+             && let Some(only) = self.surfaces.get(&self.map_order[0])
+             && only.mapped
++            && only.painted
+             && only.origin_x == 0
+             && only.origin_y == 0
+             && u32::from(only.width) == out_w
+@@ -1537,7 +1695,7 @@ impl GpuCompositor for D3D11GpuCompositor {
+             && only.target_h == out_h
+         {
+             unsafe {
+-                self.context.CopyResource(&out_tex, &only.color);
++                self.context.CopyResource(out_tex, &only.color);
+             }
+             fast_covered = true;
+         }
+@@ -1545,14 +1703,14 @@ impl GpuCompositor for D3D11GpuCompositor {
+         if !fast_covered {
+             unsafe {
+                 self.context
+-                    .ClearUnorderedAccessViewFloat(&out_uav, &[0.0, 0.0, 0.0, 1.0]);
++                    .ClearUnorderedAccessViewFloat(out_uav, &[0.0, 0.0, 0.0, 1.0]);
+             }
+             let mapped_ids = self.map_order.clone();
+             for id in mapped_ids {
+                 let Some(surf) = self.surfaces.get(&id) else {
+                     continue;
+                 };
+-                if !surf.mapped || surf.origin_x >= out_w || surf.origin_y >= out_h {
++                if !surf.mapped || !surf.painted || surf.origin_x >= out_w || surf.origin_y >= out_h {
+                     continue;
+                 }
+                 if surf.target_w == u32::from(surf.width) && surf.target_h == u32::from(surf.height) {
+@@ -1571,7 +1729,7 @@ impl GpuCompositor for D3D11GpuCompositor {
+                     };
+                     unsafe {
+                         self.context.CopySubresourceRegion(
+-                            &out_tex,
++                            out_tex,
+                             0,
+                             surf.origin_x,
+                             surf.origin_y,
+@@ -1590,6 +1748,7 @@ impl GpuCompositor for D3D11GpuCompositor {
+                         p1: [u32::from(surf.width), u32::from(surf.height), 0, 0],
+                         f0: [0.0; 4],
+                     }) {
++                        self.failed = true;
+                         return None;
+                     }
+                     unsafe {
+@@ -1604,25 +1763,25 @@ impl GpuCompositor for D3D11GpuCompositor {
+         }
+
+         self.fence_value = self.fence_value.wrapping_add(1);
+-        if unsafe { self.fenced_context.Signal(&self.fence, self.fence_value) }.is_err()
+-            || unsafe { self.fence.SetEventOnCompletion(self.fence_value, self.fence_event) }.is_err()
+-        {
++        if unsafe { self.fenced_context.Signal(&self.fence, self.fence_value) }.is_err() {
++            self.failed = true;
+             return None;
+         }
+-        unsafe {
+-            self.context.Flush();
+-            if WaitForSingleObject(self.fence_event, 64) != WAIT_OBJECT_0
+-                || self.device.GetDeviceRemovedReason().is_err()
+-            {
+-                return None;
+-            }
+-        }
++        unsafe { self.context.Flush() };
++        self.output_ring[index].fence_value = self.fence_value;
++        self.output_valid = true;
+         self.dirty = false;
+         Some(Box::new(D3D11PresentedFrame {
+             width: self.output_width,
+             height: self.output_height,
+-            handle: out_handle,
+-            generation: out_generation,
++            image: output,
++            generation: self.pool_generation,
++            fence: self.fence.clone(),
++            fence_value: self.fence_value,
+         }))
+     }
++
++    fn failed(&self) -> bool {
++        self.failed
++    }
+ }
+diff --git a/crates/ironrdp-egfx-native/src/media_foundation.rs b/crates/ironrdp-egfx-native/src/media_foundation.rs
+index e2e0894..e966746 100644
+--- a/crates/ironrdp-egfx-native/src/media_foundation.rs
++++ b/crates/ironrdp-egfx-native/src/media_foundation.rs
+@@ -12,9 +12,9 @@ use tracing::{debug, warn};
+ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+ use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+ use windows::Win32::Graphics::Direct3D11::{
+-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+-    ID3D11VideoDevice,
++    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_FGT,
++    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
++    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+ };
+ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+ use windows::Win32::Media::MediaFoundation::{
+@@ -37,7 +37,7 @@ use mfplat::{
+
+ /// Longest time a decode waits for the worker thread. Pictures normally decode in milliseconds,
+ /// and the caller is blocked meanwhile.
+-const DECODE_TIMEOUT: Duration = Duration::from_secs(1);
++const DECODE_TIMEOUT: Duration = Duration::from_millis(250);
+ /// Longest time creating the decoder waits for Media Foundation to start.
+ ///
+ /// Starting COM, Media Foundation and the transform cold can take seconds on a loaded machine.
+@@ -346,6 +346,7 @@ struct Transform {
+     hw_pool_index: usize,
+     output: Option<OutputFormat>,
+     sample_time: i64,
++    pending_samples: usize,
+     annex_b: Vec<u8>,
+ }
+
+@@ -384,6 +385,7 @@ impl Transform {
+             hw_pool_index: 0,
+             output,
+             sample_time: 0,
++            pending_samples: 0,
+             annex_b: Vec::new(),
+         })
+     }
+@@ -410,14 +412,15 @@ impl Transform {
+             Ok(()) => {}
+             Err(error) if error.code() == MF_E_NOTACCEPTING => {
+                 // Collect the pending pictures, then retry.
+-                let _ = self.drain(timestamp)?;
++                let _ = self.drain(timestamp, false)?;
+                 // SAFETY: as above.
+                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                     .map_err(|error| DecoderError::new("the H.264 decoder rejected the sample", error))?;
+             }
+             Err(error) => return Err(DecoderError::new("the H.264 decoder rejected the sample", error)),
+         }
+-        self.drain(timestamp)?
++        self.pending_samples = self.pending_samples.saturating_add(1);
++        self.drain(timestamp, true)?
+             .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
+     }
+
+@@ -500,6 +503,7 @@ impl Transform {
+             warn!(%error, "Failed to flush the H.264 decoder");
+         }
+         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
++        self.pending_samples = 0;
+     }
+
+     fn input_sample(&mut self, data: &[u8]) -> windows::core::Result<IMFSample> {
+@@ -530,8 +534,9 @@ impl Transform {
+     }
+
+     /// Returns the pictures the transform has ready.
+-    fn drain(&mut self, timestamp: i64) -> DecoderResult<Option<(IMFSample, OutputFormat)>> {
++    fn drain(&mut self, timestamp: i64, submitted_current: bool) -> DecoderResult<Option<(IMFSample, OutputFormat)>> {
+         let mut frame = None;
++        let started_with_single_sample = submitted_current && self.pending_samples == 1;
+         for _ in 0..32 {
+             // SAFETY: valid transform.
+             let info = unsafe { self.transform.GetOutputStreamInfo(0) }
+@@ -573,9 +578,13 @@ impl Transform {
+             let Some(picture) = picture else {
+                 continue;
+             };
+-            // AVC444 uses two consecutive pictures with distinct roles.
+-            // Never pair the current metadata with a delayed decoded picture.
+-            if unsafe { picture.GetSampleTime() }.ok() != Some(timestamp) {
++            // Some transforms omit or adjust the timestamp. Only accept this
++            // when exactly the current sample could have produced the output.
++            // AVC444 must never use a delayed main picture as auxiliary chroma.
++            let picture_time = unsafe { picture.GetSampleTime() }.ok();
++            let single_current = started_with_single_sample && self.pending_samples == 1 && frame.is_none();
++            self.pending_samples = self.pending_samples.saturating_sub(1);
++            if !submitted_current || !picture_matches(picture_time, timestamp, single_current) {
+                 continue;
+             }
+             let format = match self.output {
+@@ -592,6 +601,11 @@ impl Transform {
+     }
+ }
+
++fn picture_matches(actual: Option<i64>, expected: i64, single_current: bool) -> bool {
++    actual == Some(expected)
++        || (single_current && actual.is_none_or(|time| time.abs_diff(expected) < SAMPLE_DURATION as u64 / 2))
++}
++
+ fn create_device_manager(
+     shared_device: Option<ID3D11Device>,
+ ) -> windows::core::Result<(IMFDXGIDeviceManager, Option<(ID3D11Device, ID3D11DeviceContext)>)> {
+@@ -619,7 +633,18 @@ fn create_device_manager(
+             (device.ok_or_else(windows::core::Error::empty)?, None)
+         }
+     };
+-    let _video = device.cast::<ID3D11VideoDevice>()?;
++    let video = device.cast::<ID3D11VideoDevice>()?;
++    let video_flag = unsafe { device.GetCreationFlags() } & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 as u32 != 0;
++    let nv12_h264 = [D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_H264_VLD_FGT]
++        .iter()
++        .any(|profile| {
++            unsafe { video.CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12) }
++                .is_ok_and(|supported| supported.as_bool())
++        });
++    if !video_flag || !nv12_h264 {
++        debug!(video_flag, nv12_h264, "RDP H.264 DXVA unavailable on selected device");
++        return Err(windows::core::Error::empty());
++    }
+     let multithread = device.cast::<ID3D10Multithread>()?;
+     let _ = unsafe { multithread.SetMultithreadProtected(true) };
+     let (token, manager) = MFCreateDXGIDeviceManager()?;
+diff --git a/crates/ironrdp-egfx-native/src/metal_compositor.m b/crates/ironrdp-egfx-native/src/metal_compositor.m
+index b108e3a..59e7dda 100644
+--- a/crates/ironrdp-egfx-native/src/metal_compositor.m
++++ b/crates/ironrdp-egfx-native/src/metal_compositor.m
+@@ -3,6 +3,7 @@
+ #import <Metal/Metal.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdatomic.h>
+ #include <string.h>
+
+ typedef struct {
+@@ -19,6 +20,8 @@
+
+ static const size_t kMaxBudgetBytes = 256u * 1024u * 1024u;
+ static const uint32_t kMaxOutputPixels = 16777216u;
++static const size_t kUploadPageBytes = 4u * 1024u * 1024u;
++static const size_t kMaxPendingUploadBytes = 64u * 1024u * 1024u;
+
+ static NSString* const kMetalShaderSource = @
+ "#include <metal_stdlib>\n"
+@@ -247,7 +250,7 @@
+ "}\n"
+ "\n"
+ "kernel void copy_opaque(\n"
+-"    texture2d<float, access::read> src_tex [[texture(0)]],\n"
++"    device const uchar4* src [[buffer(1)]],\n"
+ "    texture2d<float, access::write> dst_tex [[texture(1)]],\n"
+ "    constant RectParams& p [[buffer(0)]],\n"
+ "    uint2 gid [[thread_position_in_grid]]) {\n"
+@@ -255,12 +258,12 @@
+ "  uint dx = p.x + gid.x;\n"
+ "  uint dy = p.y + gid.y;\n"
+ "  if (dx >= dst_tex.get_width() || dy >= dst_tex.get_height()) return;\n"
+-"  float4 c = src_tex.read(gid);\n"
+-"  dst_tex.write(float4(c.rgb, 1.0f), uint2(dx, dy));\n"
++"  uchar4 c = src[gid.y * p.width + gid.x];\n"
++"  dst_tex.write(float4(float3(c.xyz) / 255.0f, 1.0f), uint2(dx, dy));\n"
+ "}\n"
+ "\n"
+ "kernel void clearcodec_composite(\n"
+-"    texture2d<float, access::read> src_tex [[texture(0)]],\n"
++"    device const uchar4* src [[buffer(1)]],\n"
+ "    texture2d<float, access::write> dst_tex [[texture(1)]],\n"
+ "    constant RectParams& p [[buffer(0)]],\n"
+ "    uint2 gid [[thread_position_in_grid]]) {\n"
+@@ -268,9 +271,9 @@
+ "  uint dx = p.x + gid.x;\n"
+ "  uint dy = p.y + gid.y;\n"
+ "  if (dx >= dst_tex.get_width() || dy >= dst_tex.get_height()) return;\n"
+-"  float4 c = src_tex.read(gid);\n"
+-"  if (c.a > 0.0f) {\n"
+-"    dst_tex.write(float4(c.rgb, 1.0f), uint2(dx, dy));\n"
++"  uchar4 c = src[gid.y * p.width + gid.x];\n"
++"  if (c.w != 0) {\n"
++"    dst_tex.write(float4(float3(c.zyx) / 255.0f, 1.0f), uint2(dx, dy));\n"
+ "  }\n"
+ "}\n"
+ "\n"
+@@ -331,6 +334,43 @@ @interface PagaMetalCacheEntry : NSObject
+ @implementation PagaMetalCacheEntry
+ @end
+
++@interface PagaMetalFrame : NSObject {
++ @public
++  CVPixelBufferRef pixels;
++  dispatch_group_t completion;
++  bool ready;
++}
++@end
++
++@implementation PagaMetalFrame
++- (void)dealloc {
++  if (pixels) CVPixelBufferRelease(pixels);
++}
++@end
++
++// Kept by submitted commands independently of the session or frame lease.
++@interface PagaMetalQueue : NSObject {
++ @public
++  dispatch_semaphore_t slots;
++  NSLock* pagesLock;
++  NSMutableArray<id<MTLBuffer>>* freePages;
++  atomic_bool failed;
++}
++@end
++
++@implementation PagaMetalQueue
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    slots = dispatch_semaphore_create(3);
++    pagesLock = [[NSLock alloc] init];
++    freePages = [NSMutableArray array];
++    atomic_init(&failed, false);
++  }
++  return self;
++}
++@end
++
+ @interface PagaMetalState : NSObject {
+  @public
+   id<MTLDevice> device;
+@@ -353,17 +393,53 @@ @interface PagaMetalState : NSObject {
+   uint16_t outputHeight;
+   CVPixelBufferPoolRef outputPool;
+   id<MTLCommandBuffer> pendingCmd;
++  PagaMetalQueue* inFlight;
++  NSMutableArray<id<MTLBuffer>>* pendingPages;
++  size_t pageOffset;
++  size_t pendingUploadBytes;
+   BOOL dirty;
++  BOOL outputValid;
+ }
+ @end
+
++static void commit_pending(PagaMetalState* s, PagaMetalFrame* frame, CVMetalTextureRef output) {
++  id<MTLCommandBuffer> cmd = s->pendingCmd;
++  if (!cmd) return;
++  PagaMetalQueue* work = s->inFlight;
++  NSArray<id<MTLBuffer>>* pages = s->pendingPages;
++  CVMetalTextureCacheRef textureCache = s->textureCache;
++  if (output) CFRetain(textureCache);
++  s->pendingCmd = nil;
++  s->pendingPages = nil;
++  s->pageOffset = 0;
++  s->pendingUploadBytes = 0;
++  [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
++    bool good = done.status == MTLCommandBufferStatusCompleted;
++    if (!good) atomic_store(&work->failed, true);
++    if (output) {
++      CFRelease(output);
++      CVMetalTextureCacheFlush(textureCache, 0);
++      CFRelease(textureCache);
++    }
++    [work->pagesLock lock];
++    for (id<MTLBuffer> page in pages) {
++      if (page.length == kUploadPageBytes && work->freePages.count < 4) {
++        [work->freePages addObject:page];
++      }
++    }
++    [work->pagesLock unlock];
++    if (frame) {
++      frame->ready = good && !atomic_load(&work->failed);
++      dispatch_group_leave(frame->completion);
++    }
++    dispatch_semaphore_signal(work->slots);
++  }];
++  [cmd commit];
++}
++
+ @implementation PagaMetalState
+ - (void)dealloc {
+-  if (pendingCmd) {
+-    [pendingCmd commit];
+-    [pendingCmd waitUntilCompleted];
+-    pendingCmd = nil;
+-  }
++  commit_pending(self, nil, NULL);
+   if (outputPool) {
+     CVPixelBufferPoolRelease(outputPool);
+     outputPool = NULL;
+@@ -420,8 +496,14 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
+ }
+
+ static id<MTLCommandBuffer> ensure_cmd(PagaMetalState* s) {
++  if (atomic_load(&s->inFlight->failed)) return nil;
+   if (!s->pendingCmd) {
++    if (dispatch_semaphore_wait(s->inFlight->slots, dispatch_time(DISPATCH_TIME_NOW, 64 * NSEC_PER_MSEC))) {
++      atomic_store(&s->inFlight->failed, true);
++      return nil;
++    }
+     s->pendingCmd = [s->queue commandBuffer];
++    if (!s->pendingCmd) dispatch_semaphore_signal(s->inFlight->slots);
+   }
+   return s->pendingCmd;
+ }
+@@ -552,6 +634,7 @@ static void mark_painted(PagaMetalState* s, PagaMetalSurface* surf) {
+     s->outputHeight = 0;
+     s->outputPool = NULL;
+     s->pendingCmd = nil;
++    s->inFlight = [[PagaMetalQueue alloc] init];
+     s->dirty = NO;
+     return (void*)CFBridgingRetain(s);
+   }
+@@ -572,17 +655,14 @@ bool paga_metal_compositor_reset(void* handle, uint32_t width, uint32_t height)
+   }
+   @autoreleasepool {
+     PagaMetalState* s = (__bridge PagaMetalState*)handle;
+-    if (s->pendingCmd) {
+-      [s->pendingCmd commit];
+-      [s->pendingCmd waitUntilCompleted];
+-      s->pendingCmd = nil;
+-    }
++    commit_pending(s, nil, NULL);
+     for (PagaMetalSurface* surf in [s->surfaces allValues]) {
+       if (s->budgetUsed >= surf.bytes) s->budgetUsed -= surf.bytes;
+     }
+     [s->surfaces removeAllObjects];
+     [s->mapOrder removeAllObjects];
+     s->dirty = NO;
++    s->outputValid = NO;
+     if (s->outputWidth != (uint16_t)width || s->outputHeight != (uint16_t)height || !s->outputPool) {
+       if (s->outputPool) {
+         CVPixelBufferPoolRelease(s->outputPool);
+@@ -886,27 +966,51 @@ bool paga_metal_compositor_apply_avc444(void* handle, uint16_t surface_id, bool
+
+ static bool upload_patch_with_pipe(PagaMetalState* s, PagaMetalSurface* surf, PagaMetalRect dest,
+                                    const uint8_t* pixels, size_t pitch, uint16_t src_x,
+-                                   uint16_t src_y, MTLPixelFormat src_fmt,
++                                   uint16_t src_y,
+                                    id<MTLComputePipelineState> pipe) {
+   uint32_t right = dest.right < surf.width ? dest.right : surf.width;
+   uint32_t bottom = dest.bottom < surf.height ? dest.bottom : surf.height;
+   if (dest.left >= right || dest.top >= bottom) return true;
+   uint32_t w = right - dest.left;
+   uint32_t h = bottom - dest.top;
+-  id<MTLTexture> staging = make_texture(s->device, src_fmt, w, h, MTLTextureUsageShaderRead,
+-                                        MTLStorageModeShared);
+-  if (!staging) return false;
++  size_t rowBytes = w * 4u;
++  size_t bytes = rowBytes * h;
++  if (bytes > kMaxPendingUploadBytes) return false;
++  id<MTLBuffer> staging = s->pendingPages.lastObject;
++  size_t offset = (s->pageOffset + 255u) & ~(size_t)255u;
++  if (!staging || offset + bytes > staging.length) {
++    size_t pageBytes = MAX(bytes, kUploadPageBytes);
++    if (pageBytes + s->pendingUploadBytes > kMaxPendingUploadBytes) {
++      // A large frame can span batches; all commands share the same queue.
++      commit_pending(s, nil, NULL);
++    }
++    if (!ensure_cmd(s)) return false;
++    staging = nil;
++    if (pageBytes == kUploadPageBytes) {
++      [s->inFlight->pagesLock lock];
++      staging = s->inFlight->freePages.lastObject;
++      if (staging) [s->inFlight->freePages removeLastObject];
++      [s->inFlight->pagesLock unlock];
++    }
++    if (!staging) staging = [s->device newBufferWithLength:pageBytes options:MTLResourceStorageModeShared];
++    if (!staging) return false;
++    if (!s->pendingPages) s->pendingPages = [NSMutableArray array];
++    [s->pendingPages addObject:staging];
++    s->pendingUploadBytes += pageBytes;
++    offset = 0;
++  }
++  s->pageOffset = offset + bytes;
+   const uint8_t* origin = pixels + (size_t)src_y * pitch + (size_t)src_x * 4u;
+-  [staging replaceRegion:MTLRegionMake2D(0, 0, w, h)
+-             mipmapLevel:0
+-               withBytes:origin
+-             bytesPerRow:pitch];
++  uint8_t* target = (uint8_t*)staging.contents + offset;
++  for (uint32_t y = 0; y < h; ++y) {
++    memcpy(target + y * rowBytes, origin + y * pitch, rowBytes);
++  }
+   id<MTLCommandBuffer> cmd = ensure_cmd(s);
+   if (!cmd) return false;
+   id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+   if (!enc) return false;
+   RectParams p = {dest.left, dest.top, w, h};
+-  [enc setTexture:staging atIndex:0];
++  [enc setBuffer:staging offset:offset atIndex:1];
+   [enc setTexture:surf.color atIndex:1];
+   [enc setBytes:&p length:sizeof(p) atIndex:0];
+   dispatch_2d(enc, pipe, w, h);
+@@ -923,8 +1027,7 @@ bool paga_metal_compositor_apply_rgba(void* handle, uint16_t surface_id, PagaMet
+     PagaMetalState* s = (__bridge PagaMetalState*)handle;
+     PagaMetalSurface* surf = s->surfaces[@(surface_id)];
+     if (!surf) return false;
+-    return upload_patch_with_pipe(s, surf, dest, rgba, pitch, src_x, src_y,
+-                                  MTLPixelFormatRGBA8Unorm, s->copyOpaquePipe);
++    return upload_patch_with_pipe(s, surf, dest, rgba, pitch, src_x, src_y, s->copyOpaquePipe);
+   }
+ }
+
+@@ -937,8 +1040,7 @@ bool paga_metal_compositor_apply_clearcodec(void* handle, uint16_t surface_id, P
+     if (!surf) return false;
+     if (dest.left >= dest.right || dest.top >= dest.bottom) return true;
+     size_t pitch = (size_t)(dest.right - dest.left) * 4u;
+-    return upload_patch_with_pipe(s, surf, dest, bgra_coverage, pitch, 0, 0,
+-                                  MTLPixelFormatBGRA8Unorm, s->clearCodecPipe);
++    return upload_patch_with_pipe(s, surf, dest, bgra_coverage, pitch, 0, 0, s->clearCodecPipe);
+   }
+ }
+
+@@ -1131,25 +1233,54 @@ void paga_metal_compositor_evict_cache(void* handle, uint16_t slot) {
+   }
+ }
+
+-CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_width,
+-                                                 uint16_t* out_height) {
++bool paga_metal_compositor_failed(void* handle) {
++  if (!handle) return true;
++  PagaMetalState* s = (__bridge PagaMetalState*)handle;
++  return atomic_load(&s->inFlight->failed);
++}
++
++bool paga_metal_frame_wait(void* handle) {
++  if (!handle) return false;
++  PagaMetalFrame* frame = (__bridge PagaMetalFrame*)handle;
++  return dispatch_group_wait(frame->completion, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) == 0
++      && frame->ready;
++}
++
++CVPixelBufferRef paga_metal_frame_pixels(void* handle) {
++  PagaMetalFrame* frame = (__bridge PagaMetalFrame*)handle;
++  return frame->pixels;
++}
++
++void paga_metal_frame_release(void* handle) {
++  @autoreleasepool {
++    PagaMetalFrame* frame = (__bridge_transfer PagaMetalFrame*)handle;
++    (void)frame;
++  }
++}
++
++void* paga_metal_compositor_end_frame(void* handle, uint16_t* out_width, uint16_t* out_height) {
+   if (!handle) return NULL;
+   @autoreleasepool {
+     PagaMetalState* s = (__bridge PagaMetalState*)handle;
+-    if (!s->dirty || !s->outputPool || s->outputWidth == 0 || s->outputHeight == 0) {
+-      if (s->pendingCmd) {
+-        [s->pendingCmd commit];
+-        [s->pendingCmd waitUntilCompleted];
+-        s->pendingCmd = nil;
++    if (!s->outputValid) {
++      for (NSNumber* key in s->mapOrder) {
++        if (s->surfaces[key].painted) {
++          s->outputValid = YES;
++          break;
++        }
+       }
++    }
++    if (!s->dirty || !s->outputValid || !s->outputPool || atomic_load(&s->inFlight->failed)) {
++      commit_pending(s, nil, NULL);
+       return NULL;
+     }
+-    NSDictionary* aux = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(5)};
++    NSDictionary* aux = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @(6)};
+     CVPixelBufferRef pb = NULL;
+-    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+-            kCFAllocatorDefault, s->outputPool, (__bridge CFDictionaryRef)aux, &pb) !=
+-            kCVReturnSuccess ||
+-        !pb) {
++    CVReturn allocation = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
++        kCFAllocatorDefault, s->outputPool, (__bridge CFDictionaryRef)aux, &pb);
++    if (allocation != kCVReturnSuccess || !pb) {
++      if (allocation != kCVReturnWouldExceedAllocationThreshold) atomic_store(&s->inFlight->failed, true);
++      commit_pending(s, nil, NULL);
+       return NULL;
+     }
+     CVMetalTextureRef outTexRef = NULL;
+@@ -1158,6 +1289,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
+             s->outputWidth, s->outputHeight, 0, &outTexRef) != kCVReturnSuccess ||
+         !outTexRef) {
+       CVPixelBufferRelease(pb);
++      atomic_store(&s->inFlight->failed, true);
+       return NULL;
+     }
+     id<MTLTexture> outTex = CVMetalTextureGetTexture(outTexRef);
+@@ -1165,6 +1297,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
+     if (!outTex || !cmd) {
+       CFRelease(outTexRef);
+       CVPixelBufferRelease(pb);
++      atomic_store(&s->inFlight->failed, true);
+       return NULL;
+     }
+
+@@ -1172,7 +1305,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
+     BOOL fastCovered = NO;
+     if (s->mapOrder.count == 1) {
+       PagaMetalSurface* only = s->surfaces[s->mapOrder[0]];
+-      if (only && only.mapped && only.originX == 0 && only.originY == 0 &&
++      if (only && only.mapped && only.painted && only.originX == 0 && only.originY == 0 &&
+           only.width == s->outputWidth && only.height == s->outputHeight &&
+           only.targetW == s->outputWidth && only.targetH == s->outputHeight) {
+         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+@@ -1194,7 +1327,7 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
+       fill_texture_solid(s, outTex, 0, 0, s->outputWidth, s->outputHeight, 0.0f, 0.0f, 0.0f);
+       for (NSNumber* key in s->mapOrder) {
+         PagaMetalSurface* surf = s->surfaces[key];
+-        if (!surf || !surf.mapped) continue;
++        if (!surf || !surf.mapped || !surf.painted) continue;
+         if (surf.originX >= s->outputWidth || surf.originY >= s->outputHeight) continue;
+         if (surf.targetW == surf.width && surf.targetH == surf.height) {
+           uint32_t cw = surf.width < (s->outputWidth - surf.originX)
+@@ -1229,19 +1362,14 @@ CVPixelBufferRef paga_metal_compositor_end_frame(void* handle, uint16_t* out_wid
+       }
+     }
+
+-    [cmd commit];
+-    [cmd waitUntilCompleted];
+-    BOOL failed = (cmd.status == MTLCommandBufferStatusError);
+-    s->pendingCmd = nil;
+-    CFRelease(outTexRef);
+-    CVMetalTextureCacheFlush(s->textureCache, 0);
+-    if (failed) {
+-      CVPixelBufferRelease(pb);
+-      return NULL;
+-    }
++    PagaMetalFrame* frame = [[PagaMetalFrame alloc] init];
++    frame->pixels = pb;
++    frame->completion = dispatch_group_create();
++    dispatch_group_enter(frame->completion);
++    commit_pending(s, frame, outTexRef);
+     s->dirty = NO;
+     *out_width = s->outputWidth;
+     *out_height = s->outputHeight;
+-    return pb;
++    return (void*)CFBridgingRetain(frame);
+   }
+ }
+diff --git a/crates/ironrdp-egfx-native/src/video_toolbox.rs b/crates/ironrdp-egfx-native/src/video_toolbox.rs
+index 5fcf648..5fd5676 100644
+--- a/crates/ironrdp-egfx-native/src/video_toolbox.rs
++++ b/crates/ironrdp-egfx-native/src/video_toolbox.rs
+@@ -149,6 +149,10 @@ unsafe extern "C" {
+     ) -> bool;
+     fn paga_metal_compositor_evict_cache(handle: *mut c_void, slot: u16);
+     fn paga_metal_compositor_end_frame(handle: *mut c_void, width: *mut u16, height: *mut u16) -> *mut c_void;
++    fn paga_metal_compositor_failed(handle: *mut c_void) -> bool;
++    fn paga_metal_frame_wait(handle: *mut c_void) -> bool;
++    fn paga_metal_frame_pixels(handle: *mut c_void) -> *mut c_void;
++    fn paga_metal_frame_release(handle: *mut c_void);
+ }
+
+ /// GPU-resident VideoToolbox NV12 `CVPixelBuffer` (IOSurface-backed).
+@@ -190,7 +194,7 @@ impl HwVideoFrame for VtHwFrame {
+ /// Metal-composited `CVPixelBuffer` (`kCVPixelFormatType_32BGRA`, IOSurface-backed)
+ /// ready for direct zero-copy presentation into Flutter's `FlutterTexture`.
+ pub struct MetalPresentedFrame {
+-    pixel_buffer: NonNull<c_void>,
++    handle: NonNull<c_void>,
+     width: u16,
+     height: u16,
+ }
+@@ -199,15 +203,16 @@ unsafe impl Send for MetalPresentedFrame {}
+
+ impl MetalPresentedFrame {
+     /// Raw `CVPixelBufferRef` pointer as `u64` for passing across the runner FFI.
+-    /// Valid while `self` is alive; the receiver must `CFRetain` if storing beyond the call.
++    /// Call `wait_ready` before presenting the buffer. The receiver must
++    /// retain it if storing it longer than this frame.
+     pub fn raw_pixel_buffer(&self) -> u64 {
+-        self.pixel_buffer.as_ptr() as usize as u64
++        (unsafe { paga_metal_frame_pixels(self.handle.as_ptr()) }) as usize as u64
+     }
+ }
+
+ impl Drop for MetalPresentedFrame {
+     fn drop(&mut self) {
+-        unsafe { paga_rdp_vt_release_pixel_buffer(self.pixel_buffer.as_ptr()) };
++        unsafe { paga_metal_frame_release(self.handle.as_ptr()) };
+     }
+ }
+
+@@ -227,6 +232,10 @@ impl GpuPresentedFrame for MetalPresentedFrame {
+     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+         self
+     }
++
++    fn wait_ready(&self) -> bool {
++        unsafe { paga_metal_frame_wait(self.handle.as_ptr()) }
++    }
+ }
+
+ /// Metal GPU-resident EGFX surface compositor for macOS.
+@@ -263,9 +272,7 @@ impl GpuCompositor for MetalGpuCompositor {
+     }
+
+     fn map_surface_scaled(&mut self, id: u16, origin: (u32, u32), target: (u32, u32)) -> bool {
+-        unsafe {
+-            paga_metal_compositor_map_surface(self.handle.as_ptr(), id, origin.0, origin.1, target.0, target.1)
+-        }
++        unsafe { paga_metal_compositor_map_surface(self.handle.as_ptr(), id, origin.0, origin.1, target.0, target.1) }
+     }
+
+     fn unmap_surface(&mut self, id: u16) {
+@@ -462,12 +469,12 @@ impl GpuCompositor for MetalGpuCompositor {
+         let mut width = 0u16;
+         let mut height = 0u16;
+         let ptr = unsafe { paga_metal_compositor_end_frame(self.handle.as_ptr(), &mut width, &mut height) };
+-        let pixel_buffer = NonNull::new(ptr)?;
+-        Some(Box::new(MetalPresentedFrame {
+-            pixel_buffer,
+-            width,
+-            height,
+-        }))
++        let handle = NonNull::new(ptr)?;
++        Some(Box::new(MetalPresentedFrame { handle, width, height }))
++    }
++
++    fn failed(&self) -> bool {
++        unsafe { paga_metal_compositor_failed(self.handle.as_ptr()) }
+     }
+ }
+
+@@ -669,6 +676,7 @@ mod tests {
+     }
+
+     fn read_bgra_pixel(frame: &MetalPresentedFrame, x: usize, y: usize) -> [u8; 4] {
++        assert!(frame.wait_ready(), "Metal output command did not complete");
+         let pb = frame.raw_pixel_buffer() as usize as *mut c_void;
+         assert_eq!(unsafe { CVPixelBufferLockBaseAddress(pb, 1) }, 0);
+         let base = unsafe { CVPixelBufferGetBaseAddress(pb) };
+diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
+index 10c3949..9b4552e 100644
+--- a/crates/ironrdp-egfx/src/client.rs
++++ b/crates/ironrdp-egfx/src/client.rs
+@@ -655,6 +655,18 @@ impl GraphicsPipelineClient {
+         core::mem::take(&mut self.gpu_failed)
+     }
+
++    /// Poll each active H.264 stream for a refresh request after decoder loss.
++    pub fn take_decoder_recovery_request(&mut self) -> bool {
++        let mut requested = self
++            .h264_decoder
++            .as_mut()
++            .is_some_and(|decoder| decoder.take_recovery_request());
++        for decoder in self.surface_h264_decoders.values_mut().flatten() {
++            requested |= decoder.take_recovery_request();
++        }
++        requested
++    }
++
+     fn disable_gpu(&mut self) {
+         if self.gpu_compositor.take().is_some() {
+             self.pending_gpu_frame = None;
+@@ -2370,6 +2382,11 @@ impl GraphicsPipelineClient {
+     /// [3.3.5.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/adf5cc51-d0b1-4533-987f-16296bbe6966
+     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
+     fn cache_import_offer(&mut self) -> Option<DvcMessage> {
++        // The persistent store restores CPU cache entries. GPU CacheToSurface
++        // uses a separate cache and must never reference an imported CPU slot.
++        if self.gpu_compositor.is_some() {
++            return None;
++        }
+         let store = self.persistent_cache.as_mut()?;
+         // The cache limits depend on the confirmed flags, so without them nothing is offered.
+         self.negotiated_caps.as_ref()?;
+@@ -2589,6 +2606,9 @@ impl GraphicsPipelineClient {
+             if let Some(frame) = gpu.end_frame() {
+                 self.pending_gpu_frame = Some(frame);
+             }
++            if gpu.failed() {
++                self.disable_gpu();
++            }
+         } else if self.direct_output && pending_graphics_bytes == 0 {
+             self.compositor.end_frame_direct();
+         } else {
+diff --git a/crates/ironrdp-egfx/src/decode.rs b/crates/ironrdp-egfx/src/decode.rs
+index 02406de..f46a225 100644
+--- a/crates/ironrdp-egfx/src/decode.rs
++++ b/crates/ironrdp-egfx/src/decode.rs
+@@ -378,6 +378,11 @@ pub trait H264Decoder: Send {
+     fn reset(&mut self) {
+         // Default: no-op
+     }
++
++    /// Request one refresh after a decoder loses reference pictures.
++    fn take_recovery_request(&mut self) -> bool {
++        false
++    }
+ }
+
+ /// Creates an H.264 decoder for a new stream, or `None` when none is available.
+diff --git a/crates/ironrdp-egfx/src/gpu.rs b/crates/ironrdp-egfx/src/gpu.rs
+index 6a27621..0cf2d8d 100644
+--- a/crates/ironrdp-egfx/src/gpu.rs
++++ b/crates/ironrdp-egfx/src/gpu.rs
+@@ -27,6 +27,11 @@ pub trait GpuPresentedFrame: Any + Send {
+     fn height(&self) -> u16;
+     fn as_any(&self) -> &dyn Any;
+     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
++    /// Called on a presentation worker before the surface is exposed to a
++    /// different device. Synchronous backends have nothing to wait for.
++    fn wait_ready(&self) -> bool {
++        true
++    }
+ }
+
+ /// Optional GPU-resident EGFX surface compositor.
+@@ -77,4 +82,8 @@ pub trait GpuCompositor: Send {
+     fn cache_to_surface(&mut self, cache_slot: u16, surface_id: u16, dst_points: &[Point]) -> bool;
+     fn evict_cache_entry(&mut self, cache_slot: u16);
+     fn end_frame(&mut self) -> Option<Box<dyn GpuPresentedFrame>>;
++    /// Distinguish a device failure from a frame with no publishable damage.
++    fn failed(&self) -> bool {
++        false
++    }
+ }

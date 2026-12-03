@@ -23,8 +23,9 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
-  static const _rdpGpuAccelerationKey = 'rdp_gpu_acceleration';
-  static const _rdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
+  static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
+  static const _legacyRdpGpuAccelerationKey = 'rdp_gpu_acceleration';
+  static const _legacyRdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
   static const _automaticUpdatesKey = 'automatic_updates';
   static const _proxySettingsKey = 'proxy_settings';
   static const _customQuickCommandsKey = 'custom_quick_commands';
@@ -85,20 +86,18 @@ class DriftSettingsRepository implements SettingsRepository {
       _saveRdpFlag(_rdpPerformanceModeKey, enabled);
 
   @override
-  Future<bool?> readRdpGpuAcceleration() =>
-      _readRdpFlag(_rdpGpuAccelerationKey);
+  Future<bool?> readRdpHardwareAcceleration() async {
+    final saved = await _readRdpFlag(_rdpHardwareAccelerationKey);
+    if (saved != null) return saved;
+    final legacyGpu = await _readRdpFlag(_legacyRdpGpuAccelerationKey);
+    final legacyH264 = await _readRdpFlag(_legacyRdpH264HardwareDecodingKey);
+    if (legacyGpu == null && legacyH264 == null) return null;
+    return legacyGpu == true || legacyH264 == true;
+  }
 
   @override
-  Future<void> saveRdpGpuAcceleration(bool enabled) =>
-      _saveRdpFlag(_rdpGpuAccelerationKey, enabled);
-
-  @override
-  Future<bool?> readRdpH264HardwareDecoding() =>
-      _readRdpFlag(_rdpH264HardwareDecodingKey);
-
-  @override
-  Future<void> saveRdpH264HardwareDecoding(bool enabled) =>
-      _saveRdpFlag(_rdpH264HardwareDecodingKey, enabled);
+  Future<void> saveRdpHardwareAcceleration(bool enabled) =>
+      _saveRdpFlag(_rdpHardwareAccelerationKey, enabled);
 
   Future<bool?> _readRdpFlag(String key) async {
     final row = await (_db.select(

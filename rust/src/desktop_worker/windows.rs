@@ -61,7 +61,11 @@ async fn spawn_worker(
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if crate::desktop_diagnostics::frame_metrics_enabled() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true)
         .spawn()
         .context("无法启动 Windows 远程桌面会话进程")?;
@@ -252,6 +256,7 @@ impl Worker {
             Request::PrepareTunnel {
                 version: VERSION,
                 host,
+                port,
                 tunnel_handle,
             },
         )
@@ -337,6 +342,12 @@ impl Worker {
         self.frame_inner(Some(session), false, after).await
     }
 
+    pub(crate) async fn frame_stream_end(&self) -> anyhow::Error {
+        let mut exited = self.exited.clone();
+        let _ = exited.wait_for(|exited| *exited).await;
+        anyhow!(self.messages.closed)
+    }
+
     async fn frame_inner(
         &self,
         texture_session: Option<u32>,
@@ -417,7 +428,7 @@ impl Worker {
                         if let Some(presenter) =
                             crate::desktop_texture::Presenter::for_session(session)
                         {
-                            crate::desktop_texture::run_upload(session, move || {
+                            crate::desktop_texture::run_gpu_upload(session, move || {
                                 presenter.submit_gpu(
                                     &mut frame,
                                     crate::desktop_texture::GPU_SURFACE_DXGI_SHARED_HANDLE,

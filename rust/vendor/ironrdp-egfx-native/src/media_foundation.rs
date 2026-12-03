@@ -12,9 +12,9 @@ use tracing::{debug, warn};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoDevice,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_FGT,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
@@ -37,7 +37,7 @@ use mfplat::{
 
 /// Longest time a decode waits for the worker thread. Pictures normally decode in milliseconds,
 /// and the caller is blocked meanwhile.
-const DECODE_TIMEOUT: Duration = Duration::from_secs(1);
+const DECODE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Longest time creating the decoder waits for Media Foundation to start.
 ///
 /// Starting COM, Media Foundation and the transform cold can take seconds on a loaded machine.
@@ -346,6 +346,7 @@ struct Transform {
     hw_pool_index: usize,
     output: Option<OutputFormat>,
     sample_time: i64,
+    pending_samples: usize,
     annex_b: Vec<u8>,
 }
 
@@ -384,6 +385,7 @@ impl Transform {
             hw_pool_index: 0,
             output,
             sample_time: 0,
+            pending_samples: 0,
             annex_b: Vec::new(),
         })
     }
@@ -410,14 +412,15 @@ impl Transform {
             Ok(()) => {}
             Err(error) if error.code() == MF_E_NOTACCEPTING => {
                 // Collect the pending pictures, then retry.
-                let _ = self.drain(timestamp)?;
+                let _ = self.drain(timestamp, false)?;
                 // SAFETY: as above.
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
                     .map_err(|error| DecoderError::new("the H.264 decoder rejected the sample", error))?;
             }
             Err(error) => return Err(DecoderError::new("the H.264 decoder rejected the sample", error)),
         }
-        self.drain(timestamp)?
+        self.pending_samples = self.pending_samples.saturating_add(1);
+        self.drain(timestamp, true)?
             .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
     }
 
@@ -500,6 +503,7 @@ impl Transform {
             warn!(%error, "Failed to flush the H.264 decoder");
         }
         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+        self.pending_samples = 0;
     }
 
     fn input_sample(&mut self, data: &[u8]) -> windows::core::Result<IMFSample> {
@@ -530,8 +534,9 @@ impl Transform {
     }
 
     /// Returns the pictures the transform has ready.
-    fn drain(&mut self, timestamp: i64) -> DecoderResult<Option<(IMFSample, OutputFormat)>> {
+    fn drain(&mut self, timestamp: i64, submitted_current: bool) -> DecoderResult<Option<(IMFSample, OutputFormat)>> {
         let mut frame = None;
+        let started_with_single_sample = submitted_current && self.pending_samples == 1;
         for _ in 0..32 {
             // SAFETY: valid transform.
             let info = unsafe { self.transform.GetOutputStreamInfo(0) }
@@ -573,9 +578,13 @@ impl Transform {
             let Some(picture) = picture else {
                 continue;
             };
-            // AVC444 uses two consecutive pictures with distinct roles.
-            // Never pair the current metadata with a delayed decoded picture.
-            if unsafe { picture.GetSampleTime() }.ok() != Some(timestamp) {
+            // Some transforms omit or adjust the timestamp. Only accept this
+            // when exactly the current sample could have produced the output.
+            // AVC444 must never use a delayed main picture as auxiliary chroma.
+            let picture_time = unsafe { picture.GetSampleTime() }.ok();
+            let single_current = started_with_single_sample && self.pending_samples == 1 && frame.is_none();
+            self.pending_samples = self.pending_samples.saturating_sub(1);
+            if !submitted_current || !picture_matches(picture_time, timestamp, single_current) {
                 continue;
             }
             let format = match self.output {
@@ -590,6 +599,11 @@ impl Transform {
         }
         Err(DecoderError::msg("the H.264 decoder did not complete its output"))
     }
+}
+
+fn picture_matches(actual: Option<i64>, expected: i64, single_current: bool) -> bool {
+    actual == Some(expected)
+        || (single_current && actual.is_none_or(|time| time.abs_diff(expected) < SAMPLE_DURATION as u64 / 2))
 }
 
 fn create_device_manager(
@@ -619,7 +633,18 @@ fn create_device_manager(
             (device.ok_or_else(windows::core::Error::empty)?, None)
         }
     };
-    let _video = device.cast::<ID3D11VideoDevice>()?;
+    let video = device.cast::<ID3D11VideoDevice>()?;
+    let video_flag = unsafe { device.GetCreationFlags() } & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 as u32 != 0;
+    let nv12_h264 = [D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_H264_VLD_FGT]
+        .iter()
+        .any(|profile| {
+            unsafe { video.CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12) }
+                .is_ok_and(|supported| supported.as_bool())
+        });
+    if !video_flag || !nv12_h264 {
+        debug!(video_flag, nv12_h264, "RDP H.264 DXVA unavailable on selected device");
+        return Err(windows::core::Error::empty());
+    }
     let multithread = device.cast::<ID3D10Multithread>()?;
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
     let (token, manager) = MFCreateDXGIDeviceManager()?;

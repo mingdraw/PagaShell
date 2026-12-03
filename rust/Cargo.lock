@@ -3516,6 +3516,7 @@ dependencies = [
  "num-bigint",
  "openh264",
  "rcgen",
+ "ring",
  "russh",
  "russh-sftp",
  "rustls-native-certs",

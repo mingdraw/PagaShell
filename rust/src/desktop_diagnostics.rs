@@ -2,12 +2,31 @@
 //! This scoped subscriber retains one error field, never packet or image data.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
+
+pub(crate) fn frame_metrics_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("PAGASHELL_RDP_TRACE_FRAMES").as_deref() == Some("1".as_ref())
+    });
+    *ENABLED
+}
+
+pub(crate) fn frame_timing(name: &str, elapsed: Duration) {
+    if frame_metrics_enabled() {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "PagaShell RDP {name}={:.2}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
 
 pub(crate) struct GraphicsDiagnostics {
     dispatch: Dispatch,

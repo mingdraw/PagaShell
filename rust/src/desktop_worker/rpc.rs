@@ -96,7 +96,7 @@ impl Client {
                 _ = wait_stopped(&reader_terminal) => {}
                 _ = async {
                     loop {
-                        let response = wire::read(&mut reader).await;
+                        let response = wire::read_reply(&mut reader).await;
                         let finished = response.is_err();
                         if replies.send(response).await.is_err() || finished {
                             break;

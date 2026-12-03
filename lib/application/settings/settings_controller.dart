@@ -33,8 +33,7 @@ class SettingsController extends GetxController {
     this._secretStore,
     RdpPreferences rdpDefaults = const RdpPreferences(),
   }) : rdpPerformanceMode = rdpDefaults.performanceMode.obs,
-       rdpGpuAcceleration = rdpDefaults.gpuAcceleration.obs,
-       rdpH264HardwareDecoding = rdpDefaults.h264HardwareDecoding.obs;
+       rdpHardwareAcceleration = rdpDefaults.hardwareAcceleration.obs;
 
   final SettingsRepository _repository;
   final SecretStore? _secretStore;
@@ -62,11 +61,9 @@ class SettingsController extends GetxController {
   final minimizeToTrayOnClose = false.obs;
   final savingMinimizeToTrayOnClose = false.obs;
   final RxBool rdpPerformanceMode;
-  final RxBool rdpGpuAcceleration;
-  final RxBool rdpH264HardwareDecoding;
+  final RxBool rdpHardwareAcceleration;
   final savingRdpPerformanceMode = false.obs;
-  final savingRdpGpuAcceleration = false.obs;
-  final savingRdpH264HardwareDecoding = false.obs;
+  final savingRdpHardwareAcceleration = false.obs;
   final isLoaded = false.obs;
   final automaticUpdates = true.obs;
   final savingAutomaticUpdates = false.obs;
@@ -135,11 +132,8 @@ class SettingsController extends GetxController {
       _repository.readRdpPerformanceMode().then<void>((saved) {
         if (!isClosed && saved != null) rdpPerformanceMode.value = saved;
       }, onError: (Object _) {}),
-      _repository.readRdpGpuAcceleration().then<void>((saved) {
-        if (!isClosed && saved != null) rdpGpuAcceleration.value = saved;
-      }, onError: (Object _) {}),
-      _repository.readRdpH264HardwareDecoding().then<void>((saved) {
-        if (!isClosed && saved != null) rdpH264HardwareDecoding.value = saved;
+      _repository.readRdpHardwareAcceleration().then<void>((saved) {
+        if (!isClosed && saved != null) rdpHardwareAcceleration.value = saved;
       }, onError: (Object _) {}),
       _repository.readAutomaticUpdates().then<void>(
         (saved) {
@@ -312,8 +306,7 @@ class SettingsController extends GetxController {
     await ready;
     return RdpPreferences(
       performanceMode: rdpPerformanceMode.value,
-      gpuAcceleration: rdpGpuAcceleration.value,
-      h264HardwareDecoding: rdpH264HardwareDecoding.value,
+      hardwareAcceleration: rdpHardwareAcceleration.value,
     );
   }
 
@@ -324,18 +317,11 @@ class SettingsController extends GetxController {
     _repository.saveRdpPerformanceMode,
   );
 
-  Future<void> setRdpGpuAcceleration(bool enabled) => _setRdpFlag(
+  Future<void> setRdpHardwareAcceleration(bool enabled) => _setRdpFlag(
     enabled,
-    rdpGpuAcceleration,
-    savingRdpGpuAcceleration,
-    _repository.saveRdpGpuAcceleration,
-  );
-
-  Future<void> setRdpH264HardwareDecoding(bool enabled) => _setRdpFlag(
-    enabled,
-    rdpH264HardwareDecoding,
-    savingRdpH264HardwareDecoding,
-    _repository.saveRdpH264HardwareDecoding,
+    rdpHardwareAcceleration,
+    savingRdpHardwareAcceleration,
+    _repository.saveRdpHardwareAcceleration,
   );
 
   /// 保存成功后再应用开关；写入期间禁用重复操作。

@@ -20,6 +20,14 @@ enum SessionKind {
     Vnc(u32),
 }
 
+#[derive(Default)]
+struct FrameResources {
+    mapping: Option<FrameWriter>,
+    // The parent completes its consumer-owned GPU copy before polling again.
+    // Keeping this lease prevents the compositor from writing that slot early.
+    gpu: Option<(u32, Box<dyn ironrdp_egfx::gpu::GpuPresentedFrame>)>,
+}
+
 impl SessionKind {
     async fn disconnect(self) {
         match self {
@@ -78,13 +86,14 @@ where
         Request::PrepareTunnel {
             version,
             host,
+            port,
             tunnel_handle,
         } if version == VERSION => match accept_tunnel(tunnel_handle) {
             Ok(pipe) => {
                 prepare_rdp(
                     &mut output,
                     first.id,
-                    desktop::prepare_transport(host, desktop::Transport::Pipe(pipe)),
+                    desktop::prepare_transport(host, port, desktop::Transport::Pipe(pipe)),
                 )
                 .await?
             }
@@ -168,7 +177,7 @@ where
         return Ok(());
     };
     let output = Arc::new(Mutex::new(output));
-    let framebuffer = Arc::new(Mutex::new(None));
+    let framebuffer = Arc::new(Mutex::new(FrameResources::default()));
     let limit = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let result: Result<()> = async {
         loop {
@@ -198,7 +207,7 @@ where
                     .await
                     .unwrap_or_else(error_reply);
                 // Take the output lock only after the native call has completed.
-                let _ = wire::write(
+                let _ = wire::write_reply(
                     &mut *output.lock().await,
                     Packet {
                         id: packet.id,
@@ -287,7 +296,7 @@ fn error_reply(error: anyhow::Error) -> Reply {
 async fn invoke(
     session: SessionKind,
     command: Request,
-    target: &Mutex<Option<FrameWriter>>,
+    target: &Mutex<FrameResources>,
 ) -> Result<Reply> {
     match (session, command) {
         (
@@ -317,12 +326,18 @@ async fn invoke(
         }
         (session, Request::Frame { after, mapping }) => {
             let mut target = target.lock().await;
-            if let Some(offer) = mapping {
-                *target = Some(FrameWriter::accept(offer)?);
+            // A retry with after=0 can follow a failed or timed out copy.
+            // Only the acknowledged frame permits the writer to reuse its slot.
+            if target
+                .gpu
+                .as_ref()
+                .is_some_and(|(sequence, _)| *sequence == after)
+            {
+                target.gpu = None;
             }
-            let target = target
-                .as_mut()
-                .ok_or_else(|| anyhow!("桌面会话进程缺少帧缓冲"))?;
+            if let Some(offer) = mapping {
+                target.mapping = Some(FrameWriter::accept(offer)?);
+            }
             let (mut frame, gpu) = match session {
                 SessionKind::Rdp(session_id) => {
                     let Some(delivery) = desktop::frame_delivery(session_id, after).await? else {
@@ -338,19 +353,37 @@ async fn invoke(
                 }
             };
             if let Some(gpu_frame) = gpu {
-                if let Some(d3d) = gpu_frame
-                    .as_any()
-                    .downcast_ref::<ironrdp_egfx_native::D3D11PresentedFrame>()
-                {
-                    return Ok(Reply::GpuFrame {
-                        frame,
-                        surface: GpuSurfaceOffer {
-                            handle: d3d.shared_handle(),
-                            generation: d3d.generation(),
-                        },
-                    });
+                let surface = tokio::task::spawn_blocking(move || {
+                    if !gpu_frame.wait_ready() {
+                        return None;
+                    }
+                    let d3d = gpu_frame
+                        .as_any()
+                        .downcast_ref::<ironrdp_egfx_native::D3D11PresentedFrame>()?;
+                    let offer = GpuSurfaceOffer {
+                        handle: d3d.shared_handle(),
+                        generation: d3d.generation(),
+                    };
+                    Some((gpu_frame, offer))
+                })
+                .await?;
+                if let Some((lease, surface)) = surface {
+                    target.gpu = Some((frame.sequence, lease));
+                    return Ok(Reply::GpuFrame { frame, surface });
                 }
+                if let SessionKind::Rdp(id) = session {
+                    desktop::disable_gpu(id).await;
+                }
+                return Ok(Reply::Frame(None));
             }
+            if !frame.rgba.is_empty() {
+                // A fresh CPU frame after fallback no longer uses the GPU ring.
+                target.gpu = None;
+            }
+            let target = target
+                .mapping
+                .as_mut()
+                .ok_or_else(|| anyhow!("桌面会话进程缺少帧缓冲"))?;
             if frame.rgba.len() > target.capacity() {
                 if frame.rgba.len() > MAX_FRAME_BYTES {
                     bail!("桌面会话进程画面超限");

@@ -30,6 +30,9 @@ struct GlProcs {
   using BindTextureFn = void (*)(uint32_t, uint32_t);
   using TexParameteriFn = void (*)(uint32_t, uint32_t, int32_t);
   using PixelStoreiFn = void (*)(uint32_t, int32_t);
+  using GetErrorFn = uint32_t (*)();
+  using GetIntegerFn = void (*)(uint32_t, int32_t*);
+  using GetContextFn = void* (*)();
   using TexImage2DFn = void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t,
                                 int32_t, uint32_t, uint32_t, const void*);
   using TexSubImage2DFn = void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t,
@@ -40,32 +43,51 @@ struct GlProcs {
   BindTextureFn bind_texture = nullptr;
   TexParameteriFn tex_parameteri = nullptr;
   PixelStoreiFn pixel_storei = nullptr;
+  GetErrorFn get_error = nullptr;
+  GetIntegerFn get_integer = nullptr;
+  GetContextFn current_context = nullptr;
   TexImage2DFn tex_image_2d = nullptr;
   TexSubImage2DFn tex_sub_image_2d = nullptr;
 
   bool valid() const {
     return gen_textures && delete_textures && bind_texture && tex_parameteri &&
-           pixel_storei && tex_image_2d && tex_sub_image_2d;
+           pixel_storei && get_error && get_integer && current_context &&
+           tex_image_2d && tex_sub_image_2d;
   }
 };
 
 const GlProcs& LoadGlProcs() {
   static const GlProcs procs = [] {
     GlProcs p{};
+    // Flutter can load GL through libepoxy without exposing GL symbols to
+    // the runner. Resolve from the same EGL dispatcher in that case.
+    const auto egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    using EglProc = void (*)();
+    using EglLoader = EglProc (*)(const char*);
+    const auto egl_load = egl ? reinterpret_cast<EglLoader>(
+        dlsym(egl, "eglGetProcAddress")) : nullptr;
+    const auto find = [&](const char* name) -> EglProc {
+      if (auto proc = dlsym(RTLD_DEFAULT, name)) return reinterpret_cast<EglProc>(proc);
+      return egl_load ? egl_load(name) : nullptr;
+    };
     p.gen_textures =
-        reinterpret_cast<GlProcs::GenTexturesFn>(dlsym(RTLD_DEFAULT, "glGenTextures"));
+        reinterpret_cast<GlProcs::GenTexturesFn>(find("glGenTextures"));
     p.delete_textures = reinterpret_cast<GlProcs::DeleteTexturesFn>(
-        dlsym(RTLD_DEFAULT, "glDeleteTextures"));
+        find("glDeleteTextures"));
     p.bind_texture =
-        reinterpret_cast<GlProcs::BindTextureFn>(dlsym(RTLD_DEFAULT, "glBindTexture"));
+        reinterpret_cast<GlProcs::BindTextureFn>(find("glBindTexture"));
     p.tex_parameteri = reinterpret_cast<GlProcs::TexParameteriFn>(
-        dlsym(RTLD_DEFAULT, "glTexParameteri"));
+        find("glTexParameteri"));
     p.pixel_storei =
-        reinterpret_cast<GlProcs::PixelStoreiFn>(dlsym(RTLD_DEFAULT, "glPixelStorei"));
+        reinterpret_cast<GlProcs::PixelStoreiFn>(find("glPixelStorei"));
     p.tex_image_2d =
-        reinterpret_cast<GlProcs::TexImage2DFn>(dlsym(RTLD_DEFAULT, "glTexImage2D"));
+        reinterpret_cast<GlProcs::TexImage2DFn>(find("glTexImage2D"));
     p.tex_sub_image_2d = reinterpret_cast<GlProcs::TexSubImage2DFn>(
-        dlsym(RTLD_DEFAULT, "glTexSubImage2D"));
+        find("glTexSubImage2D"));
+    p.get_error = reinterpret_cast<GlProcs::GetErrorFn>(find("glGetError"));
+    p.get_integer = reinterpret_cast<GlProcs::GetIntegerFn>(find("glGetIntegerv"));
+    p.current_context = reinterpret_cast<GlProcs::GetContextFn>(
+        egl ? dlsym(egl, "eglGetCurrentContext") : dlsym(RTLD_DEFAULT, "eglGetCurrentContext"));
     return p;
   }();
   return procs;
@@ -91,16 +113,47 @@ struct GlFramePatch {
   std::vector<TilePatch> tiles;
 };
 
+// The GTK thread unregisters the texture, but only the raster context can
+// delete this GL name. Drain retired names on the next populate in that
+// context; destroying the engine also destroys its remaining GL resources.
+struct GlRetirements {
+  std::mutex mutex;
+  std::unordered_multimap<void*, uint32_t> names;
+
+  void Retire(void* context, uint32_t name) {
+    const auto& gl = LoadGlProcs();
+    if (gl.current_context() == context) {
+      gl.delete_textures(1, &name);
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    names.emplace(context, name);
+  }
+
+  void Drain(void* context) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto range = names.equal_range(context);
+    for (auto item = range.first; item != range.second; ++item) {
+      LoadGlProcs().delete_textures(1, &item->second);
+    }
+    names.erase(range.first, range.second);
+  }
+};
+
 struct GlTextureState {
   std::mutex mutex;
+  uint32_t session = 0;
   std::deque<GlFramePatch> pending;
   uint16_t logical_width = 0;
   uint16_t logical_height = 0;
   uint32_t gl_texture = 0;
+  void* gl_context = nullptr;
+  std::shared_ptr<GlRetirements> retired;
   uint16_t gl_width = 0;
   uint16_t gl_height = 0;
   FlTextureRegistrar* registrar = nullptr;
   bool closed = false;
+  bool failed = false;
   bool notification_pending = false;
 };
 
@@ -111,20 +164,31 @@ struct PagaRdpGlTexture {
 using PagaRdpGlTextureClass = FlTextureGLClass;
 G_DEFINE_TYPE(PagaRdpGlTexture, paga_rdp_gl_texture, fl_texture_gl_get_type())
 
+void FailGl(GlTextureState& state) {
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.failed = true;
+  }
+  pagashell_rdp_texture_detach(state.session);
+}
+
 gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
                     uint32_t* width, uint32_t* height, GError** error) {
   auto& state = *reinterpret_cast<PagaRdpGlTexture*>(texture)->state;
   const auto& gl = LoadGlProcs();
-  if (!gl.valid()) {
+  const auto context = gl.valid() ? gl.current_context() : nullptr;
+  if (!context || (state.gl_context && state.gl_context != context)) {
+    FailGl(state);
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                         "OpenGL symbols unavailable");
     return FALSE;
   }
+  state.retired->Drain(context);
 
   std::deque<GlFramePatch> batch;
   {
     std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.closed || (state.gl_texture == 0 && state.pending.empty())) {
+    if (state.closed || state.failed || (state.gl_texture == 0 && state.pending.empty())) {
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED,
                           "RDP GL texture unavailable");
       return FALSE;
@@ -133,8 +197,10 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
   }
 
   if (state.gl_texture == 0) {
+    state.gl_context = context;
     gl.gen_textures(1, &state.gl_texture);
     if (state.gl_texture == 0) {
+      FailGl(state);
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                           "Failed to create GL texture");
       return FALSE;
@@ -149,6 +215,8 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
   }
 
   if (!batch.empty()) {
+    int32_t alignment = 4;
+    gl.get_integer(kGlUnpackAlignment, &alignment);
     gl.pixel_storei(kGlUnpackAlignment, 1);
     for (const auto& patch : batch) {
       if (patch.full) {
@@ -169,6 +237,12 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
         }
       }
     }
+    gl.pixel_storei(kGlUnpackAlignment, alignment);
+    if (gl.get_error() != 0) {
+      FailGl(state);
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "RDP GL upload failed");
+      return FALSE;
+    }
   }
 
   if (state.gl_width == 0 || state.gl_height == 0) {
@@ -187,7 +261,15 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
 void paga_rdp_gl_texture_class_init(PagaRdpGlTextureClass* klass) {
   FL_TEXTURE_GL_CLASS(klass)->populate = PopulateGl;
   G_OBJECT_CLASS(klass)->finalize = [](GObject* object) {
-    delete reinterpret_cast<PagaRdpGlTexture*>(object)->state;
+    auto* state = reinterpret_cast<PagaRdpGlTexture*>(object)->state;
+    if (state->gl_texture != 0 && state->gl_context) {
+      try {
+        state->retired->Retire(state->gl_context, state->gl_texture);
+      } catch (const std::bad_alloc&) {
+        // The engine will reclaim the name with the GL context.
+      }
+    }
+    delete state;
     G_OBJECT_CLASS(paga_rdp_gl_texture_parent_class)->finalize(object);
   };
 }
@@ -215,7 +297,7 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
   auto* texture = static_cast<PagaRdpGlTexture*>(context);
   auto& state = *texture->state;
   std::lock_guard<std::mutex> lock(state.mutex);
-  if (state.closed) return false;
+  if (state.closed || state.failed) return false;
   if (frame->rgba_len == 0) return state.logical_width != 0;
   if (!PagaRdpFrameHasValidPixels(frame)) return false;
   const bool full = PagaRdpFrameIsFull(frame);
@@ -223,7 +305,8 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
       state.logical_width != frame->width || state.logical_height != frame->height;
   if (resized && !full) return false;
   if (!full && state.pending.size() >= kMaxPendingGlPatches) {
-    // Request a fresh full base if the raster thread falls far behind.
+    // Stop accumulating patches if raster falls behind. The Rust presenter
+    // will switch to Flutter's atlas with a fresh full frame.
     return false;
   }
   try {
@@ -409,6 +492,8 @@ class Registry {
     if (LoadGlProcs().valid()) {
       auto* texture = static_cast<PagaRdpGlTexture*>(
           g_object_new(paga_rdp_gl_texture_get_type(), nullptr));
+      texture->state->session = session;
+      texture->state->retired = retired_;
       texture->state->registrar = registrar_;
       if (fl_texture_registrar_register_texture(registrar_, FL_TEXTURE(texture))) {
         int64_t id = fl_texture_get_id(FL_TEXTURE(texture));
@@ -486,6 +571,7 @@ class Registry {
   }
 
   FlMethodChannel* channel_ = nullptr;
+  std::shared_ptr<GlRetirements> retired_ = std::make_shared<GlRetirements>();
   FlTextureRegistrar* registrar_;
   std::unordered_map<uint32_t, Entry> textures_;
 };

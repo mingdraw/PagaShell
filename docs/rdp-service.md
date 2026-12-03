@@ -33,7 +33,7 @@ PagaShell 会检查证书链、有效期和连接地址。首次连接、证书�
 
 单击画面后可以使用键盘、鼠标和滚轮。`Esc` 会发给远端；切换标签或窗口失焦时，应用释放已按下的按键。
 
-画面卡顿时可在「设置 → RDP」开启「RDP 性能模式」，然后重新连接。该选项请求远端关闭壁纸、主题特效和光标阴影。
+画面卡顿时可在「设置 → RDP」开启「RDP 性能模式」，然后重新连接。该选项请求远端关闭壁纸、主题特效、光标阴影和菜单动画，并在拖动时仅显示窗口轮廓。
 
 ## 网关与会话
 
@@ -168,29 +168,32 @@ flutter test integration_test/rdp_rendering_performance_test.dart -d macos
 
 ### RDP 设置与图形加速
 
-打开「设置 → RDP」（在「终端」之后），可以独立选择性能模式、GPU 加速和 H.264 硬件解码。设置保存后在下次连接时生效。性能模式请求远端关掉壁纸、主题特效和光标阴影；GPU 加速控制 RDP 原生纹理路径；硬件解码仅在远端发送 H.264 时使用。
+打开「设置 → RDP」（在「终端」之后），可以独立选择「RDP 性能模式」和「硬件加速」。设置保存后在下次连接时生效。性能模式减少远端视觉特效；硬件加速尝试启用 GPU 端 EGFX 合成和 H.264 硬件解码。两者默认关闭。
 
-三个选项默认关闭。没有保存的选择时，仍接受 `--dart-define=PAGASHELL_RDP_PERFORMANCE=true`、`PAGASHELL_RDP_GPU=1`（或 `--dart-define=PAGASHELL_RDP_GPU=true`）和 `PAGASHELL_RDP_HWDEC=1` 作为各自的初始值。保存值优先于启动参数。
+没有保存的选择时，仍接受 `--dart-define=PAGASHELL_RDP_PERFORMANCE=true` 作为性能模式初始值，接受 `PAGASHELL_RDP_GPU=1`（或 `--dart-define=PAGASHELL_RDP_GPU=true`）或 `PAGASHELL_RDP_HWDEC=1` 作为硬件加速初始值；保存值优先于启动参数。排查驱动兼容问题时，可通过 `PAGASHELL_RDP_GPU=0` 或 `PAGASHELL_RDP_HWDEC=0` 单独关闭 GPU 合成或 H.264 硬解。旧版两项硬件设置中任一开启会映射到新的「硬件加速」。
 
-- 目标 Flutter SDK 已默认启用 Windows [Impeller](https://docs.flutter.dev/perf/impeller)。`drawImage` 和 `drawRawAtlas` 已走引擎渲染；定位渲染后端时可以用 `flutter run -d windows --profile --no-enable-impeller` 做对照。
-- 开启「GPU 加速」会尝试使用外部纹理和 GPU 端 EGFX 合成：
-  - **Windows**：主进程通过 [Texture Registrar](https://api.flutter.dev/windows-embedder/flutter__texture__registrar_8h.html) 导出 Flutter 所在显卡的 `IDXGIAdapter` LUID；子进程在相同适配器创建 `ID3D11Device` 执行 HLSL Compute 着色器（AVC420 / AVC444 / AVC444v2、ClearCodec、SolidFill、SurfaceToSurface、SurfaceCache），输出到三缓冲 `D3D11_RESOURCE_MISC_SHARED` DXGI 纹理环并以 `ID3D11Fence` 同步；主进程通过 `OpenSharedResource` 按代际号缓存句柄直接交给 Flutter 呈现，无需 CPU 回读和共享内存拷贝。CPU 上传回退路径也升级为三槽纹理池复用。
-  - **macOS**：`MetalGpuCompositor` 在 Metal Compute 管线中合成 EGFX 表面并直接输出到 `IOSurface` 支持的池化 `CVPixelBuffer`（`kCVPixelFormatType_32BGRA`），直接交由 [FlutterTexture](https://api.flutter.dev/macos-embedder/protocol_flutter_texture-p.html) 呈现，零 CPU 通道重排和整帧拷贝。
-  - **Linux**：运行期通过 `dlsym` 解析 OpenGL 符号并优先使用 `FlTextureGL`，仅用 `glTexSubImage2D` 增量上传脏分块；符号不可用时自动回退到 [FlPixelBufferTexture](https://api.flutter.dev/linux-embedder/fl__pixel__buffer__texture_8h.html)。
-  - GPU 合成或共享纹理提交失败时，自动关闭 GPU 合成器、发送 EGFX 协议重置或重绘恢复请求，并平滑回退到 CPU 合成与图集路径。
-- 开启「H.264 硬件解码」时，Windows 尝试 [Media Foundation 和 D3D11](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)，macOS 尝试 [VideoToolbox](https://developer.apple.com/documentation/videotoolbox/kvtvideodecoderspecification_requirehardwareacceleratedvideodecoder)，Linux 尝试运行期加载的 FFmpeg VA-API。同时开启 GPU 加速且原生合成器可用时，Windows Media Foundation 与合成器共享同一个 `ID3D11Device`，macOS VideoToolbox 可将 `IOSurface` 支持的 NV12 `CVPixelBuffer` 直接交给 Metal。硬解失败后在下一个关键帧切回 OpenH264。
+- **默认呈现**：Windows、macOS 和 Linux 都尝试使用原生外部纹理。CPU 解码的像素由 Rust 提交给宿主，Flutter 只接收画面尺寸、纹理 ID 和光标；设置 `PAGASHELL_RDP_TEXTURE=0` 可回退 Flutter 图集。
+- **帧交付**：每个 RDP 页签使用一条持久流，消费当前帧后发下一帧许可；隐藏或最小化时暂缓申请，Rust 保留合并后的脏块。Windows 工作进程使用二进制帧头和共享内存，控制消息沿用 JSON。
+- **Windows**：CPU 上传提交 D3D11 fence 后可以继续处理后续帧，纹理完成后才通知 Flutter。硬件模式的工作进程在相同适配器上合成，通过 DXGI 共享表面传给主进程；主进程在 GPU 上拷贝到自己的呈现纹理，在读完共享表面前保留工作进程槽位。Flutter 的描述符释放发生在绑定后，已经交给 Flutter 的底层纹理不会被覆写。
+- **macOS**：CPU 路径用 Metal 将上一张 `CVPixelBuffer` 拷到新的池槽位，CPU 只转换脏块；Metal 拷贝不可用时使用 CPU 拷贝。硬件模式的 Metal 合成器复用上传页，最多允许三个命令批次在途，完成时才允许提交 `IOSurface` 画面。
+- **Linux**：优先通过 `FlTextureGL` 用 `glTexSubImage2D` 上传脏块；不可用时尝试 `FlPixelBufferTexture`。GL 名字在所属上下文删除，关闭引擎也会释放剩余资源。
+- **硬解与回退**：远端使用 H.264 时，Windows 探测 Media Foundation/DXVA 与 NV12 支持，macOS 尝试 VideoToolbox，Linux 尝试 FFmpeg VA-API。硬解中断时请求重绘并尝试用 OpenH264 恢复。GPU 合成或提交失败时，优先回到 CPU 解码与外部纹理；外部纹理也失败时才使用 Flutter 图集。
 
 ### GDI 缓存和传输选项
 
 - 非 EGFX 服务端默认启用传统 MS-RDPEGDI 绘图指令与客户端缓存：协商 `Order`、`BitmapCacheRev2`（32 MiB 上限）、`GlyphCache` + 片段缓存（8 MiB 上限）与 `OffscreenBitmapCache`（7.5 MiB / 100 项声明，16 MiB 上限），支持 `DstBlt` / `PatBlt` / `ScrBlt` / `OpaqueRect` / `MultiOpaqueRect` / `MemBlt` / `FastIndex` / `FastGlyph` / `GlyphIndex` / `SwitchSurface` / `CreateOffscreenBitmap`，重激活时自动清空缓存。如需排查兼容问题，可设置 `PAGASHELL_RDP_GDI_CACHE=0` 关闭声明。
-- 设置 `PAGASHELL_RDP_UDP=1` 为直连会话启用可靠 UDP Multitransport。辅助通道要求与已核验的 TCP 证书一致；服务端不支持 Soft-Sync、UDP 建立失败或虚拟通道迁移前断开时继续用 TCP。迁移后断开需要重连。SSH/Page 网关继续走 TCP。
-- `PAGASHELL_RDP_NATIVE_CURSOR=1`（或 `--dart-define=PAGASHELL_RDP_NATIVE_CURSOR=true`）可单独启用 Windows 原生光标。创建失败时使用 Flutter 位图；光标随视口命中区域启停。
+- 直连默认协商可靠 UDP Multitransport，探测限时 1.8 秒，辅助通道须使用与 TCP 相同的已核验证书。协商失败或迁移前掉线时继续走 TCP；[Soft-Sync 迁移](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/b64bcbe9-569f-4cec-906d-b02659aee043)后若通道关闭或连续重传无响应，应用提示重新连接。空闲连接仍由协议保活判定。SSH 和 Page 网关走 TCP；可用 `PAGASHELL_RDP_UDP=0` 强制直连走 TCP。
+- Windows 默认启用原生光标，创建失败时使用 Flutter 位图，可用 `PAGASHELL_RDP_NATIVE_CURSOR=0` 关闭。指针移动按 8 毫秒合并，键鼠边沿仍保持原有顺序。
+- EGFX 图形消息默认在每个会话的单个解码任务中依序处理。读取和输入独立推进，解码积压时限制网络读入量；分辨率重激活前会处理完旧图形消息。`PAGASHELL_RDP_ASYNC_DECODE=0` 可切回会话循环内解码。
+- 显式设置 `PAGASHELL_RDP_BITMAP_CACHE=1` 后，CPU 合成路径可在重连时向支持 EGFX 持久缓存的远端提供位图索引。缓存以 AES-GCM 写入应用缓存目录 `rdp_bitmap_cache`，密钥由系统安全存储保护。按地址、端口、证书和账户隔离，同一地址和端口最多 32 MiB，总计最多 128 MiB。密钥或磁盘不可用时跳过缓存；关闭应用后可删除该目录。
 - 本地 IronRDP 补丁（含 ClearCodec 覆盖率修复、EGFX GPU 合成挂钩、原生解码与 GPU 合成器、传统 GDI 缓存与绘图指令、UDP 固定证书配置）均基于上游 `85e88c2` 整理并导出为统一补丁文件，见 [`rust/vendor/README.md`](../rust/vendor/README.md) 与 `rust/vendor/patches/`。
 
-### 现场验收与未完成项
+### 性能对照与现场验收
 
-- 上述 Windows 网关/VNC 子进程隔离、GPU 直通硬解合成、传统 GDI 缓存及本地补丁整理已完成实现，并通过本机 macOS Rust 回归（含真实 Metal GPU 合成输出 `CVPixelBuffer` 像素校验、经典 GDI 缓存与指令回归）、`ironrdp-egfx-native` 的 `x86_64-pc-windows-gnu` 交叉编译检查、以及 Flutter 静态分析与单元/组件测试。
-- 仍需在同一台真实 Windows 机器和同一远端主机上，用 Profile/Release 在 1080p / 1440p 对照实测。每次只修改一个选项，重新连接后对比首帧速度、黑块、偏色、滚动帧率和键鼠延迟。还需验证 `PAGASHELL_RDP_UDP=1`、双显卡适配器 LUID `OpenSharedResource` 兼容性、网关/VNC 子进程崩溃隔离、Win+Space / Alt+Tab / 失焦 / 剪贴板及断开重连；Linux 还需在真实 OpenGL / VA-API 环境中验证 `FlTextureGL` 增量上传与硬解。
+- 2026-12-03 本机 macOS 合成缓冲测试（各 80 个样本）：4K 拷贝阶段 P95 的上传线程 CPU 时间从约 616 µs 降到 31 µs，墙钟时间从 616 µs 降到 474 µs；1440p 的线程 CPU 时间从约 220 µs 降到 44 µs，墙钟时间从 221 µs 增到 793 µs。该测试只测复制旧缓冲，未包含脏块转换、网络、解码或显示。
+- 在同一客户端、远端和分辨率下使用 Profile 或 Release。保持目标页签可见，逐项比较默认路径与 `PAGASHELL_RDP_TEXTURE=0`、硬件加速开关和 `PAGASHELL_RDP_UDP=0`。每次更改设置后重连。
+- 设置 `PAGASHELL_RDP_TRACE_FRAMES=1` 并采集应用的 stderr，可查看 `decode_ms`、`upload_ms` 和每 120 个交付间隔的 `present_interval_p95_ms`。后者测量 Flutter 收到帧元数据的间隔；实际屏幕帧率与输入到呈现延迟需结合系统工具测量。记录主进程和 Windows 工作进程的 CPU、GPU、内存与 `DesktopNetworkStats.fps`。
+- 场景覆盖静态桌面光标闪烁、窗口拖拽、快速滚屏、1080p/60 视频、调整分辨率、锁屏重连及 50 ms RTT/1% 丢包。Windows 在 125%/150% 缩放、Intel/AMD/NVIDIA 和虚拟机上核验光标热点、焦点恢复和黑块；Linux 核验 GL 增量上传、关闭和重连。加密缓存需用同一账户二次连接确认导入与命中。这些现场场景与自动回归分开记录。
 
 ### 仅探测握手
 

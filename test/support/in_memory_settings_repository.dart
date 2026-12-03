@@ -14,8 +14,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.closeTerminalOnDisconnect = false,
     this.minimizeToTrayOnClose = false,
     this.rdpPerformanceMode,
-    this.rdpGpuAcceleration,
-    this.rdpH264HardwareDecoding,
+    this.rdpHardwareAcceleration,
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
     this.globalDynamicProxyConfig,
@@ -29,8 +28,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
   bool? rdpPerformanceMode;
-  bool? rdpGpuAcceleration;
-  bool? rdpH264HardwareDecoding;
+  bool? rdpHardwareAcceleration;
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
   GlobalDynamicProxyConfig? globalDynamicProxyConfig;
@@ -86,18 +84,11 @@ class InMemorySettingsRepository implements SettingsRepository {
       rdpPerformanceMode = enabled;
 
   @override
-  Future<bool?> readRdpGpuAcceleration() async => rdpGpuAcceleration;
+  Future<bool?> readRdpHardwareAcceleration() async => rdpHardwareAcceleration;
 
   @override
-  Future<void> saveRdpGpuAcceleration(bool enabled) async =>
-      rdpGpuAcceleration = enabled;
-
-  @override
-  Future<bool?> readRdpH264HardwareDecoding() async => rdpH264HardwareDecoding;
-
-  @override
-  Future<void> saveRdpH264HardwareDecoding(bool enabled) async =>
-      rdpH264HardwareDecoding = enabled;
+  Future<void> saveRdpHardwareAcceleration(bool enabled) async =>
+      rdpHardwareAcceleration = enabled;
 
   @override
   Future<AppProxySettings> readProxySettings() async => proxySettings;

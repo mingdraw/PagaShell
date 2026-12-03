@@ -655,6 +655,18 @@ impl GraphicsPipelineClient {
         core::mem::take(&mut self.gpu_failed)
     }
 
+    /// Poll each active H.264 stream for a refresh request after decoder loss.
+    pub fn take_decoder_recovery_request(&mut self) -> bool {
+        let mut requested = self
+            .h264_decoder
+            .as_mut()
+            .is_some_and(|decoder| decoder.take_recovery_request());
+        for decoder in self.surface_h264_decoders.values_mut().flatten() {
+            requested |= decoder.take_recovery_request();
+        }
+        requested
+    }
+
     fn disable_gpu(&mut self) {
         if self.gpu_compositor.take().is_some() {
             self.pending_gpu_frame = None;
@@ -2370,6 +2382,11 @@ impl GraphicsPipelineClient {
     /// [3.3.5.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/adf5cc51-d0b1-4533-987f-16296bbe6966
     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
     fn cache_import_offer(&mut self) -> Option<DvcMessage> {
+        // The persistent store restores CPU cache entries. GPU CacheToSurface
+        // uses a separate cache and must never reference an imported CPU slot.
+        if self.gpu_compositor.is_some() {
+            return None;
+        }
         let store = self.persistent_cache.as_mut()?;
         // The cache limits depend on the confirmed flags, so without them nothing is offered.
         self.negotiated_caps.as_ref()?;
@@ -2588,6 +2605,9 @@ impl GraphicsPipelineClient {
         if let Some(gpu) = self.gpu_compositor.as_mut() {
             if let Some(frame) = gpu.end_frame() {
                 self.pending_gpu_frame = Some(frame);
+            }
+            if gpu.failed() {
+                self.disable_gpu();
             }
         } else if self.direct_output && pending_graphics_bytes == 0 {
             self.compositor.end_frame_direct();

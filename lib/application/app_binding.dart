@@ -36,6 +36,7 @@ import '../infrastructure/mcp/local_mcp_http_server.dart';
 import '../infrastructure/proxy/desktop_proxy_tun.dart';
 import '../infrastructure/proxy/desktop_system_proxy.dart';
 import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
+import '../infrastructure/ssh/rdp_bitmap_cache.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
 import '../infrastructure/tray/native_system_tray.dart';
 import '../infrastructure/updates/desktop_update_installer.dart';
@@ -119,7 +120,10 @@ class AppBinding extends Bindings {
     final sessions = Get.put<SessionController>(
       SessionController(
         engine: sshEngine,
-        rdpEngine: RustRdpEngine(preferences: settings.readRdpPreferences),
+        rdpEngine: RustRdpEngine(
+          preferences: settings.readRdpPreferences,
+          bitmapCache: RdpBitmapCache(secretStore),
+        ),
         savedServices: hostRepository,
         vncEngine: const RustVncEngine(),
         knownHosts: knownHosts,

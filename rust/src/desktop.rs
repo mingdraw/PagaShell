@@ -14,6 +14,7 @@ use crate::desktop_clipboard::{Clipboard, Command as ClipboardCommand};
 use crate::desktop_display::{DisplayControl, PreparedResize, ResizeRequest};
 use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest};
 use crate::desktop_frame_flow::FrameFlow;
+use crate::desktop_graphics::{GraphicsChannel, GraphicsDecode};
 use crate::desktop_network::{
     DesktopNetworkTracker, QualityTier, TcpInfoSampler, QUALITY_MODE_AUTO, QUALITY_MODE_LOW,
     TRANSPORT_TCP, TRANSPORT_TUNNEL, TRANSPORT_UDP,
@@ -24,7 +25,9 @@ use crate::rdp::ServerDisconnect;
 use anyhow::{anyhow, bail, Context, Result};
 use ironrdp::connector::{self, ClientConnector, Credentials};
 use ironrdp::core::WriteBuf;
-use ironrdp::dvc::{pdu::SoftSyncTunnelType, DrdynvcClient, DvcMessageBatch};
+use ironrdp::dvc::{
+    pdu::SoftSyncTunnelType, DrdynvcClient, DvcClientProcessor, DvcMessage, DvcMessageBatch,
+};
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::autodetect::AutoDetectRequest;
@@ -110,6 +113,8 @@ impl AsyncWrite for Transport {
 type SessionStream = TlsStream<Transport>;
 type Framed = TokioFramed<SessionStream>;
 type Writer = TokioFramed<WriteHalf<SessionStream>>;
+type UdpAttempt =
+    Pin<Box<dyn std::future::Future<Output = Option<ironrdp_rdpeudp_tokio::UdpTransport>> + Send>>;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const REDRAW_INTERVAL: Duration = Duration::from_secs(2);
 const DISPLAY_CHANGE_WINDOW: Duration = Duration::from_secs(3);
@@ -125,6 +130,7 @@ struct Pending {
     framed: Framed,
     public_key: Vec<u8>,
     host: String,
+    port: u16,
     display: DisplayControl,
     clipboard: Clipboard,
     graphics: GraphicsEvents,
@@ -138,12 +144,11 @@ struct SessionChannels {
     display: DisplayControl,
     clipboard: Clipboard,
     graphics: GraphicsEvents,
+    decode: GraphicsDecode,
     udp: Sideband,
     tcp_probe: Option<Arc<TcpInfoSampler>>,
     transport_kind: u8,
     handshake_rtt: Option<Duration>,
-    gpu_adapter_luid: Option<u64>,
-    h264_hardware_decoding: bool,
 }
 struct Desktop {
     fingerprint: String,
@@ -174,7 +179,7 @@ struct GraphicsEvents {
 
 impl GraphicsEvents {
     fn take_transitions(&self) -> u8 {
-        // Callbacks run inline in stage.process; only the session drains them.
+        // The session drains callbacks only after a graphics job has returned.
         let clear = GRAPHICS_RESET | GRAPHICS_CLOSED;
         let state = self.state.load(Ordering::Relaxed);
         if state & clear != 0 {
@@ -187,30 +192,6 @@ impl GraphicsEvents {
         if self.state.load(Ordering::Relaxed) & GRAPHICS_CONTENT == 0 {
             self.state.fetch_or(GRAPHICS_CONTENT, Ordering::Relaxed);
         }
-    }
-
-    fn track(
-        &self,
-        stage: &mut ActiveStage,
-        flow: &mut FrameFlow,
-        recovery: &mut RedrawRecovery,
-        started: Instant,
-    ) -> u8 {
-        let transitions = self.take_transitions();
-        if transitions & GRAPHICS_CLOSED != 0 {
-            // The old DVC no longer exists, so its queued ACKs cannot be sent.
-            *flow = FrameFlow::default();
-        }
-        let drops = stage
-            .get_dvc_mut::<GraphicsPipelineClient>()
-            .map_or(0, |mut channel| {
-                let id = channel.channel_id();
-                let client = channel.processor_mut();
-                flow.enqueue(id, client.take_frame_acks(), started);
-                client.dropped_updates()
-            });
-        recovery.observe(transitions, stage.take_bitmap_recovery_request(), drops);
-        transitions
     }
 }
 
@@ -367,22 +348,33 @@ fn graphics_pipeline(
         .with_h264_decoder_factory(Box::new(new_decoder))
 }
 
+fn attach_graphics_channel(
+    connector: &mut ClientConnector,
+    display: &DisplayControl,
+    channel: impl DvcClientProcessor + 'static,
+) {
+    connector.config.support_dyn_vc_gfx_protocol = true;
+    connector.attach_static_channel(
+        DrdynvcClient::new()
+            .with_dynamic_channel(channel)
+            .with_dynamic_channel(display.client()),
+    );
+}
+
+#[cfg(test)]
 fn configure_graphics(
     connector: &mut ClientConnector,
     display: &DisplayControl,
     graphics: &GraphicsEvents,
     h264_hardware_decoding: bool,
 ) {
-    connector.config.support_dyn_vc_gfx_protocol = true;
-    connector.attach_static_channel(
-        DrdynvcClient::new()
-            .with_dynamic_channel(
-                graphics_pipeline(graphics.clone(), h264_hardware_decoding)
-                    .with_deferred_frame_acks()
-                    .with_direct_output()
-                    .with_opaque_surface_base(),
-            )
-            .with_dynamic_channel(display.client()),
+    attach_graphics_channel(
+        connector,
+        display,
+        graphics_pipeline(graphics.clone(), h264_hardware_decoding)
+            .with_deferred_frame_acks()
+            .with_direct_output()
+            .with_opaque_surface_base(),
     );
 }
 
@@ -418,26 +410,30 @@ pub(crate) async fn prepare_with_page(
                 probe: Arc::new(TcpInfoSampler::default()),
             }
         };
-        Ok((host, stream))
+        Ok((host, port, stream))
     })
     .await
 }
 
 #[cfg(windows)]
-pub(crate) async fn prepare_transport(host: String, stream: Transport) -> Result<DesktopHandshake> {
+pub(crate) async fn prepare_transport(
+    host: String,
+    port: u16,
+    stream: Transport,
+) -> Result<DesktopHandshake> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    prepare_inner(deadline, async move { Ok((host, stream)) }).await
+    prepare_inner(deadline, async move { Ok((host, port, stream)) }).await
 }
 
 async fn prepare_inner(
     deadline: tokio::time::Instant,
-    open_stream: impl std::future::Future<Output = Result<(String, Transport)>>,
+    open_stream: impl std::future::Future<Output = Result<(String, u16, Transport)>>,
 ) -> Result<DesktopHandshake> {
     let pending = tokio::time::timeout_at(deadline, async {
-        let (host, stream) = open_stream.await?;
+        let (host, port, stream) = open_stream.await?;
         let (udp_peer, tcp_probe, transport_kind) = match &stream {
             Transport::Direct { stream: tcp, probe } => (
-                (std::env::var_os("PAGASHELL_RDP_UDP").as_deref() == Some("1".as_ref()))
+                (std::env::var_os("PAGASHELL_RDP_UDP").as_deref() != Some("0".as_ref()))
                     .then(|| tcp.peer_addr().ok())
                     .flatten(),
                 Some(Arc::clone(probe)),
@@ -525,6 +521,7 @@ async fn prepare_inner(
                 framed: TokioFramed::new(tls),
                 public_key,
                 host,
+                port,
                 display,
                 clipboard,
                 graphics,
@@ -635,6 +632,7 @@ pub(crate) async fn authenticate_with_gpu(
             mut framed,
             public_key,
             host,
+            port,
             display,
             clipboard,
             graphics,
@@ -643,15 +641,41 @@ pub(crate) async fn authenticate_with_gpu(
             transport_kind,
             handshake_rtt,
         } = pending;
+        let cache = if let Some(config) = &preferences.bitmap_cache {
+            crate::desktop_bitmap_cache::BitmapCache::open(
+                config,
+                &host,
+                port,
+                &entry.fingerprint,
+                &domain,
+                &username,
+            )
+            .await
+        } else {
+            None
+        };
         connector.config.credentials = Credentials::UsernamePassword { username, password };
         connector.config.domain = (!domain.is_empty()).then_some(domain);
         preferences.apply_to(&mut connector.config);
         crate::desktop_drive::attach(&mut connector, &preferences.rdp_drive_mappings)?;
-        configure_graphics(
-            &mut connector,
-            &display,
-            &graphics,
+        let ingress = GraphicsChannel::default();
+        let mut pipeline = graphics_pipeline(graphics.clone(), preferences.h264_hardware_decoding)
+            .with_deferred_frame_acks()
+            .with_direct_output()
+            .with_opaque_surface_base();
+        if let Some(cache) = cache {
+            pipeline = pipeline.with_persistent_cache(Box::new(cache));
+        }
+        attach_gpu_compositor(
+            &mut pipeline,
+            gpu_adapter_luid,
             preferences.h264_hardware_decoding,
+        );
+        attach_graphics_channel(&mut connector, &display, ingress.clone());
+        let decode = GraphicsDecode::new(
+            ingress,
+            pipeline,
+            std::env::var_os("PAGASHELL_RDP_ASYNC_DECODE").as_deref() != Some("0".as_ref()),
         );
         let result = crate::rdp_connection::finalize(
             upgraded,
@@ -668,6 +692,7 @@ pub(crate) async fn authenticate_with_gpu(
             display,
             clipboard,
             graphics,
+            decode,
             udp,
             tcp_probe,
             transport_kind,
@@ -684,6 +709,7 @@ pub(crate) async fn authenticate_with_gpu(
         display,
         clipboard,
         graphics,
+        decode,
         udp,
         tcp_probe,
         transport_kind,
@@ -730,12 +756,11 @@ pub(crate) async fn authenticate_with_gpu(
                 display,
                 clipboard,
                 graphics,
+                decode,
                 udp,
                 tcp_probe,
                 transport_kind,
                 handshake_rtt,
-                gpu_adapter_luid,
-                h264_hardware_decoding: preferences.h264_hardware_decoding,
             },
             resizes,
         ),
@@ -800,6 +825,13 @@ async fn session_end(entry: &Desktop) -> anyhow::Error {
                 }
             }
         }
+    }
+}
+
+pub(crate) async fn frame_stream_end(id: u32) -> anyhow::Error {
+    match session(id).await {
+        Ok(entry) => session_end(&entry).await,
+        Err(error) => error,
     }
 }
 
@@ -995,6 +1027,7 @@ pub(crate) async fn disconnect_worker(id: u32) {
             finished.wait_for(Option::is_some),
         )
         .await;
+        crate::desktop_bitmap_cache::finish_writes().await;
     }
 }
 
@@ -1098,7 +1131,7 @@ async fn run(
 }
 
 fn attach_gpu_compositor(
-    stage: &mut ActiveStage,
+    gfx: &mut GraphicsPipelineClient,
     gpu_adapter_luid: Option<u64>,
     h264_hardware_decoding: bool,
 ) {
@@ -1107,10 +1140,6 @@ fn attach_gpu_compositor(
     let Some(luid) = gpu_adapter_luid else {
         return;
     };
-    let Some(mut channel) = stage.get_dvc_mut::<GraphicsPipelineClient>() else {
-        return;
-    };
-    let gfx = channel.processor_mut();
     #[cfg(target_os = "macos")]
     {
         let _ = luid;
@@ -1171,8 +1200,10 @@ async fn flush_egfx_acks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_gpu_fallback(
     stage: &mut ActiveStage,
+    gfx: &mut GraphicsPipelineClient,
     writer: &Mutex<Writer>,
     udp: &Sideband,
     flow: &mut FrameFlow,
@@ -1182,21 +1213,14 @@ async fn request_gpu_fallback(
 ) -> Result<bool> {
     // Client-initiated CAPS_ADVERTISE restarts the decoded frame count.
     flush_egfx_acks(stage, writer, udp, flow).await?;
-    let reset_batch = stage
-        .get_dvc_mut::<GraphicsPipelineClient>()
-        .and_then(|mut channel| {
-            let channel_id = channel.channel_id();
-            let gfx = channel.processor_mut();
-            gfx.set_gpu_compositor(None);
-            let pdu = gfx.request_protocol_reset()?;
-            let messages = ironrdp::dvc::encode_dvc_messages(
-                channel_id,
-                vec![Box::new(pdu) as ironrdp::dvc::DvcMessage],
-                ironrdp::svc::ChannelFlags::empty(),
-            )
-            .ok()?;
-            DvcMessageBatch::try_new(channel_id, messages).ok()
-        });
+    gfx.set_gpu_compositor(None);
+    let reset_batch = if let Some(id) = graphics_channel_id(stage) {
+        gfx.request_protocol_reset()
+            .map(|pdu| graphics_batch(id, vec![Box::new(pdu)]))
+            .transpose()?
+    } else {
+        None
+    };
     let sent_reset = reset_batch.is_some();
     if let Some(batch) = reset_batch {
         send_dvc(stage, writer, udp, batch, false)
@@ -1209,8 +1233,10 @@ async fn request_gpu_fallback(
     Ok(sent_reset)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_egfx_quality_reset(
     stage: &mut ActiveStage,
+    gfx: &mut GraphicsPipelineClient,
     writer: &Mutex<Writer>,
     udp: &Sideband,
     flow: &mut FrameFlow,
@@ -1220,29 +1246,30 @@ async fn apply_egfx_quality_reset(
 ) -> Result<bool> {
     flush_egfx_acks(stage, writer, udp, flow).await?;
     let (thin_client, small_cache) = tier.egfx_flags();
-    let reset_batch = stage
-        .get_dvc_mut::<GraphicsPipelineClient>()
-        .and_then(|mut channel| {
-            let channel_id = channel.channel_id();
-            let pdu = channel
-                .processor_mut()
-                .request_quality_reset(thin_client, small_cache)?;
-            let messages = ironrdp::dvc::encode_dvc_messages(
-                channel_id,
-                vec![Box::new(pdu) as ironrdp::dvc::DvcMessage],
-                ironrdp::svc::ChannelFlags::empty(),
-            )
-            .ok()?;
-            DvcMessageBatch::try_new(channel_id, messages).ok()
-        });
-    let Some(batch) = reset_batch else {
+    let Some(id) = graphics_channel_id(stage) else {
         return Ok(false);
     };
+    let Some(pdu) = gfx.request_quality_reset(thin_client, small_cache) else {
+        return Ok(false);
+    };
+    let batch = graphics_batch(id, vec![Box::new(pdu)])?;
     send_dvc(stage, writer, udp, batch, false)
         .await
         .context("RDP 画质自适应协商发送失败")?;
     encoder.invalidate(image.width(), image.height());
     Ok(true)
+}
+
+fn graphics_channel_id(stage: &ActiveStage) -> Option<u32> {
+    stage
+        .get_dvc::<GraphicsChannel>()
+        .map(|channel| channel.channel_id())
+}
+
+fn graphics_batch(channel: u32, replies: Vec<DvcMessage>) -> Result<DvcMessageBatch> {
+    let messages =
+        ironrdp::dvc::encode_dvc_messages(channel, replies, ironrdp::svc::ChannelFlags::empty())?;
+    Ok(DvcMessageBatch::try_new(channel, messages)?)
 }
 
 #[cfg(windows)]
@@ -1402,12 +1429,11 @@ async fn run_stage(
         display,
         clipboard,
         graphics,
+        mut decode,
         mut udp,
         tcp_probe,
         transport_kind,
         handshake_rtt,
-        gpu_adapter_luid,
-        h264_hardware_decoding,
     } = channels;
     let mut clipboard_commands = clipboard.receiver();
     let mut clipboard_tick = tokio::time::interval(Duration::from_secs(5));
@@ -1440,7 +1466,6 @@ async fn run_stage(
         pointer_software_rendering: false,
     }
     .build();
-    attach_gpu_compositor(&mut stage, gpu_adapter_luid, h264_hardware_decoding);
     if udp.transport.is_some() {
         stage.enable_reliable_udp_dvc_tunnel()?;
     }
@@ -1469,11 +1494,25 @@ async fn run_stage(
     let mut graphics_timeline = GraphicsTimeline::default();
     let mut pending_gpu_frame: Option<Box<dyn ironrdp_egfx::gpu::GpuPresentedFrame>> = None;
     let mut gpu_disabled = false;
+    // A local GPU does not mean the server will negotiate EGFX. Legacy
+    // bitmap updates must still be deliverable before/without that channel.
+    let mut gpu_compositing = false;
+    let mut gpu_base_delivered = false;
+    let mut reactivation_pending = false;
+    let mut graphics_resetting = false;
+    let mut flow_channel = None;
+    let mut udp_attempt: Option<(u32, UdpAttempt)> = None;
+    let mut frame_decode_time = Duration::ZERO;
     loop {
         if *cancel.borrow() {
             break;
         }
         let now = Instant::now();
+        let wire_channel = graphics_channel_id(&stage);
+        if flow_channel != wire_channel {
+            flow = FrameFlow::default();
+            flow_channel = wire_channel;
+        }
         // ACK promptly while the server applies a new layout.
         let immediate_ack = recent_display_change(graphics_timeline.layout_sent_at(), now);
         if let Some(batch) = flow.take_ready(now, immediate_ack)? {
@@ -1485,13 +1524,7 @@ async fn run_stage(
         if let Some(request) = pending_resize.as_ref() {
             if request.reply.is_closed() {
                 pending_resize = None;
-            } else if !stage
-                .get_dvc::<GraphicsPipelineClient>()
-                .is_some_and(|channel| {
-                    let gfx = channel.processor();
-                    gfx.negotiated_capabilities().is_some() && !gfx.is_active()
-                })
-            {
+            } else if !graphics_resetting && !reactivation_pending {
                 match display.prepare_resize(&mut stage, request.width, request.height, now) {
                     PreparedResize::WaitingForCaps => {}
                     PreparedResize::WaitUntil(ready_at) => resize_ready_at = Some(ready_at),
@@ -1518,11 +1551,19 @@ async fn run_stage(
             }
         }
         waiting.retain(|request| !request.reply.is_closed());
+        let waiting_for_gpu_fallback = !gpu_disabled && *gpu_disable.borrow();
         let can_render = availability.ready
-            && waiting
-                .front()
-                .is_some_and(|request| pending_gpu_frame.is_some() || encoder.ready(request.after));
+            && !graphics_resetting
+            && !reactivation_pending
+            && !waiting_for_gpu_fallback
+            && waiting.front().is_some_and(|request| {
+                pending_gpu_frame.is_some()
+                    || ((!gpu_compositing || gpu_base_delivered) && encoder.ready(request.after))
+            });
         let mut transitions = 0;
+        let mut gpu_failed = false;
+        let mut decoded_gpu_frame = None;
+        let mut decoded_damage = Vec::new();
         let ack_deadline = flow.deadline();
         // Defer recovery redraws while the server applies a new layout.
         let layout_changing = display_layout_changing(
@@ -1530,16 +1571,37 @@ async fn run_stage(
             graphics_timeline.layout_sent_at(),
             Instant::now(),
         );
-        let egfx_reset_ready =
-            graphics_timeline.allows_quality_reset(availability.ready, pending_resize.is_some());
+        let decoding = decode.start_next();
+        let decoder_idle = !decoding && decode.idle();
+        let can_read = !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
+        let egfx_reset_ready = decoder_idle
+            && !reactivation_pending
+            && graphics_timeline.allows_quality_reset(availability.ready, pending_resize.is_some());
         let outputs = tokio::select! {
                 _ = cancel.changed() => break,
-                _ = gpu_disable.changed(), if !gpu_disabled => {
-                    if *gpu_disable.borrow() {
+                transport = async { udp_attempt.as_mut().unwrap().1.as_mut().await }, if udp_attempt.is_some() => {
+                    let (id, _) = udp_attempt.take().unwrap();
+                    udp.transport = transport;
+                    let outcome = if udp.transport.is_some() {
+                        connector::MultitransportResult::Success
+                    } else {
+                        crate::desktop_udp::refused()
+                    };
+                    reply_multitransport(&mut stage, writer, id, soft_sync, outcome).await?;
+                    if udp.transport.is_some() {
+                        stage.enable_reliable_udp_dvc_tunnel()?;
+                    }
+                    continue;
+                }
+                disable = async { gpu_disable.wait_for(|disable| *disable).await.is_ok() }, if !gpu_disabled && decoder_idle => {
+                    if disable {
                         gpu_disabled = true;
+                        gpu_compositing = false;
                         pending_gpu_frame = None;
-                        if request_gpu_fallback(&mut stage, writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
+                        availability.ready = false;
+                        if request_gpu_fallback(&mut stage, decode.client_mut(), writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
                             graphics_timeline.client_reset = Some(("gpu", Instant::now()));
+                            graphics_resetting = true;
                         }
                     }
                     continue;
@@ -1564,6 +1626,7 @@ async fn run_stage(
                     if let Some(target_tier) = outcome.egfx_reset_target {
                         if apply_egfx_quality_reset(
                             &mut stage,
+                            decode.client_mut(),
                             writer,
                             &udp,
                             &mut flow,
@@ -1574,6 +1637,7 @@ async fn run_stage(
                         .await?
                         {
                             pending_gpu_frame = None;
+                            graphics_resetting = true;
                             graphics_timeline.client_reset = Some(("quality", Instant::now()));
                         }
                         tracker.mark_egfx_applied(target_tier, now);
@@ -1591,6 +1655,13 @@ async fn run_stage(
                         tracker.observe_tcp_sample(sample);
                     }
                     if let Some(udp_stats) = udp.stats() {
+                        if udp.stalled(udp_stats, now, decode.can_read()) {
+                            if stage.reliable_udp_dvc_tunnel_in_use() {
+                                bail!("RDP UDP 通道已断开，请重新连接");
+                            }
+                            udp.transport = None;
+                            stage.disable_reliable_udp_dvc_tunnel()?;
+                        }
                         tracker.observe_udp_stats(udp_stats);
                     }
                     tracker.observe_egfx_drops(recovery.egfx_drops);
@@ -1600,6 +1671,7 @@ async fn run_stage(
                     if let Some(target_tier) = outcome.egfx_reset_target {
                         if apply_egfx_quality_reset(
                             &mut stage,
+                            decode.client_mut(),
                             writer,
                             &udp,
                             &mut flow,
@@ -1610,6 +1682,7 @@ async fn run_stage(
                         .await?
                         {
                             pending_gpu_frame = None;
+                            graphics_resetting = true;
                             graphics_timeline.client_reset = Some(("quality", Instant::now()));
                         }
                         tracker.mark_egfx_applied(target_tier, now);
@@ -1641,6 +1714,14 @@ async fn run_stage(
                                 frame,
                                 gpu: Some(gpu_frame),
                             }
+                        } else if gpu_compositing {
+                            // A cursor-only frame or a restarted viewer can still
+                            // use the texture's last completed GPU snapshot.
+                            // The CPU image does not contain those pixels.
+                            FrameDelivery {
+                                frame: encoder.snapshot_gpu(image.width(), image.height(), request.after),
+                                gpu: None,
+                            }
                         } else {
                             FrameDelivery {
                                 frame: encoder.snapshot(&image, request.after),
@@ -1648,7 +1729,9 @@ async fn run_stage(
                             }
                         };
                         let sequence = delivery.frame.sequence;
+                        let delivered_gpu = delivery.gpu.is_some();
                         if request.reply.send(delivery).is_ok() {
+                            gpu_base_delivered |= delivered_gpu;
                             flow.delivered(sequence);
                             tracker.record_frame_delivered();
                             if !published_first_frame {
@@ -1684,15 +1767,64 @@ async fn run_stage(
                     recovery.sent();
                     continue;
                 }
-                packet = reader.read() => {
+                _ = std::future::ready(()), if reactivation_pending && decoder_idle => {
+                    vec![ActiveStageOutput::DeactivateAll]
+                }
+                result = decode.complete(), if decoding => {
+                    let decoded = result?;
+                    let gfx = decode.client_mut();
+                    let was_gpu = gpu_compositing;
+                    let composited = ironrdp::session::composite_graphics_pipeline(gfx, &mut image)?;
+                    transitions = graphics.take_transitions();
+                    let current_channel = graphics_channel_id(&stage) == Some(decoded.channel);
+                    gpu_compositing = current_channel && gfx.is_active() && gfx.has_gpu_compositor();
+                    if transitions & GRAPHICS_CLOSED != 0 {
+                        flow = FrameFlow::default();
+                        frame_decode_time = Duration::ZERO;
+                        pending_gpu_frame = None;
+                        gpu_base_delivered = false;
+                        if was_gpu {
+                            availability.ready = false;
+                            encoder.invalidate(image.width(), image.height());
+                        }
+                    }
+                    let acks = gfx.take_frame_acks();
+                    if current_channel {
+                        frame_decode_time += decoded.elapsed;
+                        if !acks.is_empty() {
+                            crate::desktop_diagnostics::frame_timing(
+                                "decode_ms",
+                                std::mem::take(&mut frame_decode_time) / (acks.len() as u32),
+                            );
+                        }
+                        if !decoded.replies.is_empty() {
+                            let batch = graphics_batch(decoded.channel, decoded.replies)?;
+                            send_dvc(&mut stage, writer, &udp, batch, false).await?;
+                        }
+                        flow.enqueue(decoded.channel, acks, decoded.started);
+                        egfx_used = true;
+                    }
+                    graphics_timeline.observe_wire(gfx);
+                    graphics_resetting = current_channel && gfx.negotiated_capabilities().is_some() && !gfx.is_active();
+                    recovery.observe(transitions, false, gfx.dropped_updates());
+                    if gfx.take_decoder_recovery_request() {
+                        recovery.schedule();
+                    }
+                    gpu_failed = gfx.take_gpu_failed();
+                    decoded_gpu_frame = gfx.take_gpu_frame().filter(|_| current_channel);
+                    decoded_damage = composited.regions;
+                    Vec::new()
+                }
+                packet = reader.read(), if can_read => {
                     let Packet { action, bytes, received_at } = packet.context("RDP 数据接收失败")?;
                     tracker.record_rx_bytes(bytes.len());
-                    let ack_started = Instant::now();
                     let outputs = diagnostics.process(|| stage.process(&mut image, action, &bytes, received_at))?;
-                    transitions = graphics.track(&mut stage, &mut flow, &mut recovery, ack_started);
+                    if stage.take_bitmap_recovery_request() {
+                        recovery.schedule();
+                    }
                     outputs
                 }
-                packet = udp.recv() => {
+                packet = udp.recv(), if can_read => {
                     let Some(message) = packet else {
                         if stage.reliable_udp_dvc_tunnel_in_use() {
                             bail!("RDP UDP 通道已断开，请重新连接");
@@ -1716,12 +1848,10 @@ async fn run_stage(
                     if message.data.is_empty() {
                         continue;
                     }
-                    let ack_started = Instant::now();
                     let (batch, outputs) = diagnostics.process(|| {
                         stage.process_dvc_tunnel(&mut image, SoftSyncTunnelType::RELIABLE_UDP, &message.data)
                     })?;
                     send_dvc(&mut stage, writer, &udp, batch, true).await?;
-                    transitions = graphics.track(&mut stage, &mut flow, &mut recovery, ack_started);
                     outputs
                 }
         };
@@ -1731,23 +1861,19 @@ async fn run_stage(
         if transitions & GRAPHICS_RESET != 0 {
             graphics_timeline.server_reset_at = Some(Instant::now());
             pending_gpu_frame = None;
+            gpu_base_delivered = false;
             encoder.invalidate(image.width(), image.height());
         }
-        let mut gpu_failed = false;
-        if let Some(mut channel) = stage.get_dvc_mut::<GraphicsPipelineClient>() {
-            egfx_used = true;
-            let gfx = channel.processor_mut();
-            graphics_timeline.observe_wire(gfx);
-            gpu_failed = gfx.take_gpu_failed();
-            if let Some(gpu_frame) = gfx.take_gpu_frame() {
-                pending_gpu_frame = Some(gpu_frame);
-            }
+        if let Some(frame) = decoded_gpu_frame {
+            pending_gpu_frame = Some(frame);
         }
         if gpu_failed {
             gpu_disabled = true;
+            gpu_compositing = false;
             pending_gpu_frame = None;
             if request_gpu_fallback(
                 &mut stage,
+                decode.client_mut(),
                 writer,
                 &udp,
                 &mut flow,
@@ -1758,11 +1884,15 @@ async fn run_stage(
             .await?
             {
                 graphics_timeline.client_reset = Some(("gpu", Instant::now()));
+                graphics_resetting = true;
             }
+            availability.ready = false;
+            decoded_damage.clear();
         }
         // EGFX reports a bounding rectangle in GraphicsUpdate and preserves the
         // exact regions separately. Keep those regions separate through to Dart.
-        let damage = stage.take_damage_regions();
+        let mut damage = stage.take_damage_regions();
+        damage.append(&mut decoded_damage);
         let exact_damage = !damage.is_empty();
         let has_damage = pending_gpu_frame.is_some()
             || exact_damage
@@ -1830,6 +1960,11 @@ async fn run_stage(
                 }
                 ActiveStageOutput::Terminate(reason) => bail!("RDP 服务器结束了会话：{reason}"),
                 ActiveStageOutput::DeactivateAll => {
+                    if !decode.idle() {
+                        reactivation_pending = true;
+                        continue;
+                    }
+                    reactivation_pending = false;
                     flush_egfx_acks(&mut stage, writer, &udp, &mut flow).await?;
                     let mut activation = activation_factory.create();
                     let io_channel_id = activation.io_channel_id();
@@ -1881,8 +2016,8 @@ async fn run_stage(
                                 // Avoid SuppressOutput here because xrdp blocks DisplayControl
                                 // resizes while client-requested output suppression is active, and
                                 // skip RefreshRectangle on Windows RDP 8+/10+/EGFX sessions.
-                                let egfx_active = egfx_used
-                                    || stage.get_dvc::<GraphicsPipelineClient>().is_some();
+                                let egfx_active =
+                                    egfx_used || graphics_channel_id(&stage).is_some();
                                 if should_request_reactivation_refresh(
                                     server_rdp_version,
                                     has_message_channel,
@@ -1903,6 +2038,7 @@ async fn run_stage(
                                 }
                                 encoder.invalidate(image.width(), image.height());
                                 pending_gpu_frame = None;
+                                gpu_base_delivered = false;
                                 availability = FrameAvailability::default();
                                 recovery.method = RedrawMethod::select(
                                     refresh_rect_support,
@@ -1928,23 +2064,17 @@ async fn run_stage(
                 }
                 ActiveStageOutput::MultitransportRequest(request) => {
                     let id = request.request_id;
-                    let outcome = tokio::select! {
-                        _ = cancel.changed() => break,
-                        outcome = udp.connect(request, soft_sync) => outcome,
-                    };
-                    if let Some(response) = outcome.response_pdu(id, soft_sync) {
-                        let frame = stage.encode_multitransport_response(&response)?;
-                        tokio::time::timeout(TIMEOUT, async {
-                            writer.lock().await.write_all(&frame).await
-                        })
-                        .await
-                        .context("RDP 多通道应答超时")?
-                        .context("RDP 多通道应答失败")?;
-                    }
-                    if matches!(outcome, connector::MultitransportResult::Success) {
-                        stage.enable_reliable_udp_dvc_tunnel()?;
-                        tracker.set_transport_kind(TRANSPORT_UDP);
-                        network_stats.send_replace(tracker.snapshot());
+                    if let Some(attempt) = udp.begin_connect(request, soft_sync) {
+                        udp_attempt = Some((id, Box::pin(attempt)));
+                    } else {
+                        reply_multitransport(
+                            &mut stage,
+                            writer,
+                            id,
+                            soft_sync,
+                            crate::desktop_udp::refused(),
+                        )
+                        .await?;
                     }
                 }
                 ActiveStageOutput::AutoDetect(
@@ -1965,6 +2095,25 @@ async fn run_stage(
     Ok(())
 }
 
+async fn reply_multitransport(
+    stage: &mut ActiveStage,
+    writer: &Mutex<Writer>,
+    id: u32,
+    soft_sync: bool,
+    outcome: connector::MultitransportResult,
+) -> Result<()> {
+    if let Some(response) = outcome.response_pdu(id, soft_sync) {
+        let frame = stage.encode_multitransport_response(&response)?;
+        tokio::time::timeout(TIMEOUT, async {
+            writer.lock().await.write_all(&frame).await
+        })
+        .await
+        .context("RDP 多通道应答超时")?
+        .context("RDP 多通道应答失败")?;
+    }
+    Ok(())
+}
+
 async fn send_dvc(
     stage: &mut ActiveStage,
     writer: &Mutex<Writer>,
@@ -1981,9 +2130,15 @@ async fn send_dvc(
     let messages = batch.into_messages();
     tokio::time::timeout(TIMEOUT, async {
         if over_udp {
-            let transport = udp.transport.as_ref().context("RDP UDP 通道不可用")?;
+            let transport = udp
+                .transport
+                .as_ref()
+                .context("RDP UDP 通道已断开，请重新连接")?;
             for message in messages {
-                transport.send(message.encode_unframed_pdu()?).await?;
+                transport
+                    .send(message.encode_unframed_pdu()?)
+                    .await
+                    .context("RDP UDP 通道已断开，请重新连接")?;
             }
         } else {
             let bytes = stage.encode_dvc_messages(messages)?;

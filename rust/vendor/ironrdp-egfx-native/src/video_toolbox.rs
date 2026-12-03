@@ -149,6 +149,10 @@ unsafe extern "C" {
     ) -> bool;
     fn paga_metal_compositor_evict_cache(handle: *mut c_void, slot: u16);
     fn paga_metal_compositor_end_frame(handle: *mut c_void, width: *mut u16, height: *mut u16) -> *mut c_void;
+    fn paga_metal_compositor_failed(handle: *mut c_void) -> bool;
+    fn paga_metal_frame_wait(handle: *mut c_void) -> bool;
+    fn paga_metal_frame_pixels(handle: *mut c_void) -> *mut c_void;
+    fn paga_metal_frame_release(handle: *mut c_void);
 }
 
 /// GPU-resident VideoToolbox NV12 `CVPixelBuffer` (IOSurface-backed).
@@ -190,7 +194,7 @@ impl HwVideoFrame for VtHwFrame {
 /// Metal-composited `CVPixelBuffer` (`kCVPixelFormatType_32BGRA`, IOSurface-backed)
 /// ready for direct zero-copy presentation into Flutter's `FlutterTexture`.
 pub struct MetalPresentedFrame {
-    pixel_buffer: NonNull<c_void>,
+    handle: NonNull<c_void>,
     width: u16,
     height: u16,
 }
@@ -199,15 +203,16 @@ unsafe impl Send for MetalPresentedFrame {}
 
 impl MetalPresentedFrame {
     /// Raw `CVPixelBufferRef` pointer as `u64` for passing across the runner FFI.
-    /// Valid while `self` is alive; the receiver must `CFRetain` if storing beyond the call.
+    /// Call `wait_ready` before presenting the buffer. The receiver must
+    /// retain it if storing it longer than this frame.
     pub fn raw_pixel_buffer(&self) -> u64 {
-        self.pixel_buffer.as_ptr() as usize as u64
+        (unsafe { paga_metal_frame_pixels(self.handle.as_ptr()) }) as usize as u64
     }
 }
 
 impl Drop for MetalPresentedFrame {
     fn drop(&mut self) {
-        unsafe { paga_rdp_vt_release_pixel_buffer(self.pixel_buffer.as_ptr()) };
+        unsafe { paga_metal_frame_release(self.handle.as_ptr()) };
     }
 }
 
@@ -226,6 +231,10 @@ impl GpuPresentedFrame for MetalPresentedFrame {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
+    }
+
+    fn wait_ready(&self) -> bool {
+        unsafe { paga_metal_frame_wait(self.handle.as_ptr()) }
     }
 }
 
@@ -263,9 +272,7 @@ impl GpuCompositor for MetalGpuCompositor {
     }
 
     fn map_surface_scaled(&mut self, id: u16, origin: (u32, u32), target: (u32, u32)) -> bool {
-        unsafe {
-            paga_metal_compositor_map_surface(self.handle.as_ptr(), id, origin.0, origin.1, target.0, target.1)
-        }
+        unsafe { paga_metal_compositor_map_surface(self.handle.as_ptr(), id, origin.0, origin.1, target.0, target.1) }
     }
 
     fn unmap_surface(&mut self, id: u16) {
@@ -462,12 +469,12 @@ impl GpuCompositor for MetalGpuCompositor {
         let mut width = 0u16;
         let mut height = 0u16;
         let ptr = unsafe { paga_metal_compositor_end_frame(self.handle.as_ptr(), &mut width, &mut height) };
-        let pixel_buffer = NonNull::new(ptr)?;
-        Some(Box::new(MetalPresentedFrame {
-            pixel_buffer,
-            width,
-            height,
-        }))
+        let handle = NonNull::new(ptr)?;
+        Some(Box::new(MetalPresentedFrame { handle, width, height }))
+    }
+
+    fn failed(&self) -> bool {
+        unsafe { paga_metal_compositor_failed(self.handle.as_ptr()) }
     }
 }
 
@@ -669,6 +676,7 @@ mod tests {
     }
 
     fn read_bgra_pixel(frame: &MetalPresentedFrame, x: usize, y: usize) -> [u8; 4] {
+        assert!(frame.wait_ready(), "Metal output command did not complete");
         let pb = frame.raw_pixel_buffer() as usize as *mut c_void;
         assert_eq!(unsafe { CVPixelBufferLockBaseAddress(pb, 1) }, 0);
         let base = unsafe { CVPixelBufferGetBaseAddress(pb) };

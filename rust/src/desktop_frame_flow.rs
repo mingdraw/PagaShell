@@ -9,7 +9,7 @@ use tokio::time::Instant;
 // Let the viewer pace delivery, while making progress on a hidden tab, a static
 // desktop and a server that pauses sending until it receives an ACK.
 const ACK_LIMIT: usize = 8;
-const ACK_WAIT: Duration = Duration::from_millis(24);
+const ACK_WAIT: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameFlowConfig {

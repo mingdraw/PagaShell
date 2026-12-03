@@ -27,6 +27,11 @@ pub trait GpuPresentedFrame: Any + Send {
     fn height(&self) -> u16;
     fn as_any(&self) -> &dyn Any;
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+    /// Called on a presentation worker before the surface is exposed to a
+    /// different device. Synchronous backends have nothing to wait for.
+    fn wait_ready(&self) -> bool {
+        true
+    }
 }
 
 /// Optional GPU-resident EGFX surface compositor.
@@ -77,4 +82,8 @@ pub trait GpuCompositor: Send {
     fn cache_to_surface(&mut self, cache_slot: u16, surface_id: u16, dst_points: &[Point]) -> bool;
     fn evict_cache_entry(&mut self, cache_slot: u16);
     fn end_frame(&mut self) -> Option<Box<dyn GpuPresentedFrame>>;
+    /// Distinguish a device failure from a frame with no publishable damage.
+    fn failed(&self) -> bool {
+        false
+    }
 }

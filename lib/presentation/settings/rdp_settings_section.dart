@@ -25,7 +25,7 @@ class RdpSettingsSection extends StatelessWidget {
           _RdpSwitch(
             id: 'rdp-performance-mode',
             label: 'RDP 性能模式'.tr,
-            description: '请求远端关闭壁纸、主题特效和光标阴影。'.tr,
+            description: '请求远端关闭壁纸、主题特效、光标阴影和菜单动画，并在拖动时仅显示窗口轮廓。'.tr,
             value: settings.rdpPerformanceMode.value,
             onChanged: loading || settings.savingRdpPerformanceMode.value
                 ? null
@@ -33,23 +33,13 @@ class RdpSettingsSection extends StatelessWidget {
           ),
           const SizedBox(height: 20),
           _RdpSwitch(
-            id: 'rdp-gpu-acceleration',
-            label: 'GPU 加速'.tr,
-            description: '尝试使用本机 GPU 合成或显示远程桌面。不可用时沿用常规渲染。'.tr,
-            value: settings.rdpGpuAcceleration.value,
-            onChanged: loading || settings.savingRdpGpuAcceleration.value
+            id: 'rdp-hardware-acceleration',
+            label: '硬件加速'.tr,
+            description: '尝试使用本机 GPU 渲染和 H.264 硬件解码。不可用时自动切回常规渲染。'.tr,
+            value: settings.rdpHardwareAcceleration.value,
+            onChanged: loading || settings.savingRdpHardwareAcceleration.value
                 ? null
-                : settings.setRdpGpuAcceleration,
-          ),
-          const SizedBox(height: 20),
-          _RdpSwitch(
-            id: 'rdp-h264-hardware-decoding',
-            label: 'H.264 硬件解码'.tr,
-            description: '远端使用 H.264 时尝试硬件解码。不可用时切回软件解码。'.tr,
-            value: settings.rdpH264HardwareDecoding.value,
-            onChanged: loading || settings.savingRdpH264HardwareDecoding.value
-                ? null
-                : settings.setRdpH264HardwareDecoding,
+                : settings.setRdpHardwareAcceleration,
           ),
         ],
       );

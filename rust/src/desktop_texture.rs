@@ -240,8 +240,10 @@ pub(crate) async fn present_gpu(
     let Some((kind, handle, generation)) = info else {
         return Err(());
     };
-    run_upload(session, move || {
-        let _keep_alive = gpu;
+    run_gpu_upload(session, move || {
+        if !gpu.wait_ready() {
+            return Err(());
+        }
         let mut frame = frame;
         presenter.submit_gpu(&mut frame, kind, handle, generation)?;
         Ok(frame)
@@ -253,11 +255,34 @@ pub(crate) async fn run_upload<T: Send + 'static>(
     session: u32,
     submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    let upload = tokio::task::spawn_blocking(submit);
+    run_upload_inner(session, true, submit).await
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) async fn run_gpu_upload<T: Send + 'static>(
+    session: u32,
+    submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
+) -> Result<T, ()> {
+    run_upload_inner(session, false, submit).await
+}
+
+async fn run_upload_inner<T: Send + 'static>(
+    session: u32,
+    detach_on_failure: bool,
+    submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
+) -> Result<T, ()> {
+    let upload = tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let result = submit();
+        crate::desktop_diagnostics::frame_timing("upload_ms", start.elapsed());
+        result
+    });
     match tokio::time::timeout(Duration::from_millis(500), upload).await {
         Ok(Ok(Ok(frame))) => Ok(frame),
         _ => {
-            pagashell_rdp_texture_detach(session);
+            if detach_on_failure {
+                pagashell_rdp_texture_detach(session);
+            }
             Err(())
         }
     }
@@ -383,5 +408,64 @@ mod tests {
         pagashell_rdp_texture_detach(session);
         drop(presenter);
         assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_frames_preserve_queued_patches_and_the_previous_snapshot() {
+        use ironrdp_egfx::gpu::{ExclusiveRectangle, GpuCompositor};
+        use ironrdp_egfx_native::{MetalGpuCompositor, MetalPresentedFrame};
+
+        unsafe extern "C" {
+            fn MTLCreateSystemDefaultDevice() -> *mut c_void;
+            fn CFRelease(object: *mut c_void);
+            fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+            fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+            fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *const u8;
+        }
+
+        let device = unsafe { MTLCreateSystemDefaultDevice() };
+        if device.is_null() {
+            eprintln!("Metal device unavailable; skipping native pixel validation");
+            return;
+        }
+        unsafe { CFRelease(device) };
+        let mut metal = MetalGpuCompositor::new().expect("pipelines on the available Metal device");
+        assert!(metal.reset(16, 16));
+        assert!(metal.create_surface(1, 16, 16));
+        assert!(metal.map_surface_scaled(1, (0, 0), (16, 16)));
+        assert!(
+            metal.end_frame().is_none(),
+            "a newly mapped surface has no content"
+        );
+
+        let patch = |left| ExclusiveRectangle {
+            left,
+            top: 0,
+            right: left + 1,
+            bottom: 1,
+        };
+        assert!(metal.apply_rgba_region(1, &patch(0), &[10, 20, 30, 0], 4, (0, 0)));
+        assert!(metal.apply_rgba_region(1, &patch(1), &[40, 50, 60, 0], 4, (0, 0)));
+        let first = metal.end_frame().expect("first submitted texture");
+        assert!(metal.apply_clearcodec(1, &patch(0), &[70, 80, 90, 255]));
+        let next = metal.end_frame().expect("second submitted texture");
+        let read = |frame: &dyn ironrdp_egfx::gpu::GpuPresentedFrame| {
+            assert!(frame.wait_ready());
+            let buffer = frame
+                .as_any()
+                .downcast_ref::<MetalPresentedFrame>()
+                .unwrap()
+                .raw_pixel_buffer() as usize as *mut c_void;
+            assert_eq!(unsafe { CVPixelBufferLockBaseAddress(buffer, 1) }, 0);
+            let mut first_row = [0; 8];
+            let base = unsafe { CVPixelBufferGetBaseAddress(buffer) };
+            assert!(!base.is_null());
+            first_row.copy_from_slice(unsafe { std::slice::from_raw_parts(base, 8) });
+            assert_eq!(unsafe { CVPixelBufferUnlockBaseAddress(buffer, 1) }, 0);
+            first_row
+        };
+        assert_eq!(read(&*next), [70, 80, 90, 255, 60, 50, 40, 255]);
+        assert_eq!(read(&*first), [30, 20, 10, 255, 60, 50, 40, 255]);
     }
 }

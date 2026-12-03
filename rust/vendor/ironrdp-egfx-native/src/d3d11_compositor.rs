@@ -8,14 +8,14 @@
 use core::any::Any;
 use core::ffi::c_void;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ironrdp_egfx::avc444::Avc444Layout;
 use ironrdp_egfx::decode::{DecoderResult, H264Decoder, YuvMatrix};
 use ironrdp_egfx::gpu::{ExclusiveRectangle, GpuCompositor, GpuPresentedFrame, HwVideoFrame};
 use ironrdp_egfx::pdu::{Color, Point};
-use tracing::warn;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use tracing::{debug, warn};
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
@@ -445,11 +445,27 @@ struct CacheEntry {
     bytes: usize,
 }
 
-struct OutputSlot {
+struct OutputTexture {
     texture: ID3D11Texture2D,
     uav: ID3D11UnorderedAccessView,
     shared_handle: u64,
-    generation: u64,
+}
+
+// Resources belong to the compositor's multithread-protected device. The
+// presentation lease only keeps the resource alive and exposes its handle.
+unsafe impl Send for OutputTexture {}
+unsafe impl Sync for OutputTexture {}
+
+struct OutputSlot {
+    image: Arc<OutputTexture>,
+    fence_value: u64,
+}
+
+struct PatchStaging {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
 }
 
 /// Thread-safe handle to a compositor's `ID3D11Device` for opening shared-device
@@ -476,17 +492,39 @@ impl D3D11DecoderOpener {
 pub struct D3D11PresentedFrame {
     width: u16,
     height: u16,
-    handle: u64,
+    image: Arc<OutputTexture>,
     generation: u64,
+    fence: ID3D11Fence,
+    fence_value: u64,
 }
+
+// Fence methods are free-threaded on the protected shared device.
+unsafe impl Send for D3D11PresentedFrame {}
 
 impl D3D11PresentedFrame {
     pub fn shared_handle(&self) -> u64 {
-        self.handle
+        self.image.shared_handle
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+}
+
+fn wait_for_fence(fence: &ID3D11Fence, value: u64) -> bool {
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed >= value {
+        return completed != u64::MAX;
+    }
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return false;
+    };
+    unsafe {
+        let ready = fence.SetEventOnCompletion(value, event).is_ok()
+            && WaitForSingleObject(event, 64) == WAIT_OBJECT_0
+            && fence.GetCompletedValue() != u64::MAX;
+        let _ = CloseHandle(event);
+        ready
     }
 }
 
@@ -505,6 +543,10 @@ impl GpuPresentedFrame for D3D11PresentedFrame {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
+    }
+
+    fn wait_ready(&self) -> bool {
+        wait_for_fence(&self.fence, self.fence_value)
     }
 }
 
@@ -526,7 +568,6 @@ pub struct D3D11GpuCompositor {
     context: ID3D11DeviceContext,
     fenced_context: ID3D11DeviceContext4,
     fence: ID3D11Fence,
-    fence_event: HANDLE,
     fence_value: u64,
     cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
@@ -541,20 +582,14 @@ pub struct D3D11GpuCompositor {
     ring_index: usize,
     pool_generation: u64,
     dirty: bool,
+    failed: bool,
+    output_valid: bool,
+    rgba_staging: Option<PatchStaging>,
+    clear_staging: Option<PatchStaging>,
 }
 
 // D3D11 device has SetMultithreadProtected(true) and compositor methods require &mut self.
 unsafe impl Send for D3D11GpuCompositor {}
-
-impl Drop for D3D11GpuCompositor {
-    fn drop(&mut self) {
-        if !self.fence_event.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.fence_event);
-            }
-        }
-    }
-}
 
 impl D3D11GpuCompositor {
     /// Creates a GPU compositor on the adapter matching `adapter_luid` (or default HW adapter if `None`/`Some(0)`).
@@ -567,23 +602,35 @@ impl D3D11GpuCompositor {
         };
         let mut device = None;
         let mut context = None;
-        unsafe {
+        let mut create = |flags| unsafe {
             D3D11CreateDevice(
                 adapter.as_ref(),
                 driver_type,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )?;
+            )
+        };
+        if let Err(error) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
+            debug!(%error, ?adapter_luid, "D3D11 video device unavailable; trying compositor without video support");
+            create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
         }
         let device = device.ok_or_else(Error::empty)?;
         let context = context.ok_or_else(Error::empty)?;
-        // Verify hardware video support on this shared device.
-        let _video = device.cast::<ID3D11VideoDevice>()?;
+        let adapter_desc = device
+            .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+            .ok()
+            .and_then(|device| unsafe { device.GetAdapter().ok()?.GetDesc().ok() });
+        if let Some(desc) = adapter_desc {
+            let name = desc.Description.split(|&c| c == 0).next().unwrap_or_default();
+            let luid = ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | u64::from(desc.AdapterLuid.LowPart);
+            debug!(adapter = %String::from_utf16_lossy(name), luid,
+                video_device = device.cast::<ID3D11VideoDevice>().is_ok(), "RDP D3D11 adapter");
+        }
         let multithread = device.cast::<ID3D10Multithread>()?;
         let _ = unsafe { multithread.SetMultithreadProtected(true) };
 
@@ -592,7 +639,6 @@ impl D3D11GpuCompositor {
         let mut fence: Option<ID3D11Fence> = None;
         unsafe { fence_device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }?;
         let fence = fence.ok_or_else(Error::empty)?;
-        let fence_event = unsafe { CreateEventW(None, false, false, None) }?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: core::mem::size_of::<ShaderParams>() as u32,
@@ -639,7 +685,6 @@ impl D3D11GpuCompositor {
             context,
             fenced_context,
             fence,
-            fence_event,
             fence_value: 0,
             cbuffer,
             sampler,
@@ -654,6 +699,10 @@ impl D3D11GpuCompositor {
             ring_index: 0,
             pool_generation: 0,
             dirty: false,
+            failed: false,
+            output_valid: false,
+            rgba_staging: None,
+            clear_staging: None,
         })
     }
 
@@ -672,7 +721,12 @@ impl D3D11GpuCompositor {
 
     fn write_params(&self, params: ShaderParams) -> bool {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        if unsafe { self.context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) }.is_err() {
+        if unsafe {
+            self.context
+                .Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
             return false;
         }
         unsafe {
@@ -687,7 +741,8 @@ impl D3D11GpuCompositor {
         let empty_uavs: [Option<ID3D11UnorderedAccessView>; 3] = [None, None, None];
         unsafe {
             self.context.CSSetShaderResources(0, Some(&empty_srvs));
-            self.context.CSSetUnorderedAccessViews(0, 3, Some(empty_uavs.as_ptr()), None);
+            self.context
+                .CSSetUnorderedAccessViews(0, 3, Some(empty_uavs.as_ptr()), None);
         }
     }
 
@@ -757,10 +812,13 @@ impl D3D11GpuCompositor {
             return false;
         };
         unsafe {
-            self.context.ClearUnorderedAccessViewFloat(&y_uav, &[0.0, 0.0, 0.0, 0.0]);
+            self.context
+                .ClearUnorderedAccessViewFloat(&y_uav, &[0.0, 0.0, 0.0, 0.0]);
             let mid = 128.0 / 255.0;
-            self.context.ClearUnorderedAccessViewFloat(&u_uav, &[mid, 0.0, 0.0, 0.0]);
-            self.context.ClearUnorderedAccessViewFloat(&v_uav, &[mid, 0.0, 0.0, 0.0]);
+            self.context
+                .ClearUnorderedAccessViewFloat(&u_uav, &[mid, 0.0, 0.0, 0.0]);
+            self.context
+                .ClearUnorderedAccessViewFloat(&v_uav, &[mid, 0.0, 0.0, 0.0]);
         }
         if let Some(surf) = self.surfaces.get_mut(&surface_id) {
             surf.avc444 = Some(Avc444Planes {
@@ -792,10 +850,10 @@ impl D3D11GpuCompositor {
         format: DXGI_FORMAT,
         clearcodec: bool,
     ) -> bool {
-        let Some((surf_w, surf_h, dst_uav, mapped)) = self
+        let Some((surf_w, surf_h, dst_tex, dst_uav, mapped)) = self
             .surfaces
             .get(&surface_id)
-            .map(|s| (s.width, s.height, s.color_uav.clone(), s.mapped))
+            .map(|s| (s.width, s.height, s.color.clone(), s.color_uav.clone(), s.mapped))
         else {
             return false;
         };
@@ -816,36 +874,86 @@ impl D3D11GpuCompositor {
         if pitch < row_bytes || needed > pixels.len() {
             return false;
         }
-        let Ok(staging) = create_tex_2d(&self.device, w, h, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0) else {
-            return false;
-        };
-        let Ok(srv) = create_srv(&self.device, &staging, format) else {
-            return false;
-        };
-        unsafe {
-            self.context
-                .UpdateSubresource(&staging, 0, None, pixels.as_ptr().add(start).cast(), pitch as u32, 0);
-        }
-        if !self.write_params(ShaderParams {
-            p0: [u32::from(dest.left), u32::from(dest.top), w, h],
-            p1: [0; 4],
-            f0: [0.0; 4],
-        }) {
-            return false;
-        }
-        let srvs = [Some(srv)];
-        let uavs = [Some(dst_uav)];
-        unsafe {
-            self.context.CSSetShaderResources(0, Some(&srvs));
-            self.context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
-        }
-        let pipe = if clearcodec {
-            &self.pipes.clearcodec
+        let opaque_tile = !clearcodec
+            && format == DXGI_FORMAT_R8G8B8A8_UNORM
+            && w * h <= 16_384
+            && (0..h as usize).all(|y| {
+                pixels[start + y * pitch..][..row_bytes]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| p[3] == 255)
+            });
+        if opaque_tile {
+            let region = D3D11_BOX {
+                left: u32::from(dest.left),
+                top: u32::from(dest.top),
+                front: 0,
+                right: u32::from(right),
+                bottom: u32::from(bottom),
+                back: 1,
+            };
+            unsafe {
+                self.context.UpdateSubresource(
+                    &dst_tex,
+                    0,
+                    Some(&region),
+                    pixels.as_ptr().add(start).cast(),
+                    pitch as u32,
+                    0,
+                );
+            }
         } else {
-            &self.pipes.copy_opaque
-        };
-        self.dispatch(pipe, w, h);
-        self.clear_cs_bindings();
+            let cache = if clearcodec {
+                &mut self.clear_staging
+            } else {
+                &mut self.rgba_staging
+            };
+            // UpdateSubresource and shader reads are ordered on this immediate
+            // context. Unlike CPU replaceRegion, a later upload cannot change
+            // the data seen by an earlier dispatch.
+            let Some((staging, srv)) = patch_staging(&self.device, cache, w, h, format) else {
+                return false;
+            };
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: w,
+                bottom: h,
+                back: 1,
+            };
+            unsafe {
+                self.context.UpdateSubresource(
+                    &staging,
+                    0,
+                    Some(&region),
+                    pixels.as_ptr().add(start).cast(),
+                    pitch as u32,
+                    0,
+                );
+            }
+            if !self.write_params(ShaderParams {
+                p0: [u32::from(dest.left), u32::from(dest.top), w, h],
+                p1: [0; 4],
+                f0: [0.0; 4],
+            }) {
+                return false;
+            }
+            let srvs = [Some(srv)];
+            let uavs = [Some(dst_uav)];
+            unsafe {
+                self.context.CSSetShaderResources(0, Some(&srvs));
+                self.context.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            }
+            let pipe = if clearcodec {
+                &self.pipes.clearcodec
+            } else {
+                &self.pipes.copy_opaque
+            };
+            self.dispatch(pipe, w, h);
+            self.clear_cs_bindings();
+        }
         if let Some(surf) = self.surfaces.get_mut(&surface_id) {
             surf.painted = true;
         }
@@ -854,6 +962,32 @@ impl D3D11GpuCompositor {
         }
         true
     }
+}
+
+fn patch_staging(
+    device: &ID3D11Device,
+    cached: &mut Option<PatchStaging>,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Option<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    if let Some(slot) = cached.as_ref().filter(|s| s.width >= width && s.height >= height) {
+        return Some((slot.texture.clone(), slot.srv.clone()));
+    }
+    let rounded = (width.next_multiple_of(64), height.next_multiple_of(64));
+    let keep = u64::from(rounded.0) * u64::from(rounded.1) * 4 <= 8 * 1024 * 1024;
+    let (width, height) = if keep { rounded } else { (width, height) };
+    let texture = create_tex_2d(device, width, height, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0).ok()?;
+    let srv = create_srv(device, &texture, format).ok()?;
+    if keep {
+        *cached = Some(PatchStaging {
+            width,
+            height,
+            texture: texture.clone(),
+            srv: srv.clone(),
+        });
+    }
+    Some((texture, srv))
 }
 
 impl GpuCompositor for D3D11GpuCompositor {
@@ -872,11 +1006,12 @@ impl GpuCompositor for D3D11GpuCompositor {
         self.surfaces.clear();
         self.map_order.clear();
         self.dirty = false;
+        self.output_valid = false;
+        self.pool_generation = self.pool_generation.wrapping_add(1).max(1);
 
         let (w, h) = (width as u16, height as u16);
         if self.output_width != w || self.output_height != h || self.output_ring.len() != RING_SLOTS {
             self.output_ring.clear();
-            self.pool_generation = self.pool_generation.wrapping_add(1).max(1);
             let bind = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS).0 as u32;
             for _ in 0..RING_SLOTS {
                 let Ok(texture) = create_tex_2d(
@@ -907,10 +1042,12 @@ impl GpuCompositor for D3D11GpuCompositor {
                     return false;
                 }
                 self.output_ring.push(OutputSlot {
-                    texture,
-                    uav,
-                    shared_handle: handle.0 as usize as u64,
-                    generation: self.pool_generation,
+                    image: Arc::new(OutputTexture {
+                        texture,
+                        uav,
+                        shared_handle: handle.0 as usize as u64,
+                    }),
+                    fence_value: 0,
                 });
             }
             self.output_width = w;
@@ -993,7 +1130,11 @@ impl GpuCompositor for D3D11GpuCompositor {
         surf.origin_x = origin.0;
         surf.origin_y = origin.1;
         surf.target_w = if target.0 == 0 { u32::from(surf.width) } else { target.0 };
-        surf.target_h = if target.1 == 0 { u32::from(surf.height) } else { target.1 };
+        surf.target_h = if target.1 == 0 {
+            u32::from(surf.height)
+        } else {
+            target.1
+        };
         let painted = surf.painted;
         self.map_order.retain(|&mapped_id| mapped_id != id);
         self.map_order.push(id);
@@ -1514,21 +1655,38 @@ impl GpuCompositor for D3D11GpuCompositor {
         }
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
             warn!("D3D11 GPU compositor device removed");
+            self.failed = true;
+            return None;
+        }
+        if !self.output_valid && !self.surfaces.values().any(|surface| surface.mapped && surface.painted) {
             return None;
         }
 
-        let slot = &self.output_ring[self.ring_index];
-        let out_tex = slot.texture.clone();
-        let out_uav = slot.uav.clone();
-        let out_handle = slot.shared_handle;
-        let out_generation = slot.generation;
-        self.ring_index = (self.ring_index + 1) % self.output_ring.len();
+        let len = self.output_ring.len();
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let free = (0..len)
+            .map(|step| (self.ring_index + step) % len)
+            .filter(|&index| Arc::strong_count(&self.output_ring[index].image) == 1);
+        let index = free
+            .clone()
+            .find(|&index| self.output_ring[index].fence_value <= completed)
+            .or_else(|| free.min_by_key(|&index| self.output_ring[index].fence_value))?;
+        let slot = &self.output_ring[index];
+        if !wait_for_fence(&self.fence, slot.fence_value) {
+            self.failed = true;
+            return None;
+        }
+        let output = slot.image.clone();
+        let out_tex = &output.texture;
+        let out_uav = &output.uav;
+        self.ring_index = (index + 1) % len;
 
         let (out_w, out_h) = (u32::from(self.output_width), u32::from(self.output_height));
         let mut fast_covered = false;
         if self.map_order.len() == 1
             && let Some(only) = self.surfaces.get(&self.map_order[0])
             && only.mapped
+            && only.painted
             && only.origin_x == 0
             && only.origin_y == 0
             && u32::from(only.width) == out_w
@@ -1537,7 +1695,7 @@ impl GpuCompositor for D3D11GpuCompositor {
             && only.target_h == out_h
         {
             unsafe {
-                self.context.CopyResource(&out_tex, &only.color);
+                self.context.CopyResource(out_tex, &only.color);
             }
             fast_covered = true;
         }
@@ -1545,14 +1703,14 @@ impl GpuCompositor for D3D11GpuCompositor {
         if !fast_covered {
             unsafe {
                 self.context
-                    .ClearUnorderedAccessViewFloat(&out_uav, &[0.0, 0.0, 0.0, 1.0]);
+                    .ClearUnorderedAccessViewFloat(out_uav, &[0.0, 0.0, 0.0, 1.0]);
             }
             let mapped_ids = self.map_order.clone();
             for id in mapped_ids {
                 let Some(surf) = self.surfaces.get(&id) else {
                     continue;
                 };
-                if !surf.mapped || surf.origin_x >= out_w || surf.origin_y >= out_h {
+                if !surf.mapped || !surf.painted || surf.origin_x >= out_w || surf.origin_y >= out_h {
                     continue;
                 }
                 if surf.target_w == u32::from(surf.width) && surf.target_h == u32::from(surf.height) {
@@ -1571,7 +1729,7 @@ impl GpuCompositor for D3D11GpuCompositor {
                     };
                     unsafe {
                         self.context.CopySubresourceRegion(
-                            &out_tex,
+                            out_tex,
                             0,
                             surf.origin_x,
                             surf.origin_y,
@@ -1590,6 +1748,7 @@ impl GpuCompositor for D3D11GpuCompositor {
                         p1: [u32::from(surf.width), u32::from(surf.height), 0, 0],
                         f0: [0.0; 4],
                     }) {
+                        self.failed = true;
                         return None;
                     }
                     unsafe {
@@ -1604,25 +1763,25 @@ impl GpuCompositor for D3D11GpuCompositor {
         }
 
         self.fence_value = self.fence_value.wrapping_add(1);
-        if unsafe { self.fenced_context.Signal(&self.fence, self.fence_value) }.is_err()
-            || unsafe { self.fence.SetEventOnCompletion(self.fence_value, self.fence_event) }.is_err()
-        {
+        if unsafe { self.fenced_context.Signal(&self.fence, self.fence_value) }.is_err() {
+            self.failed = true;
             return None;
         }
-        unsafe {
-            self.context.Flush();
-            if WaitForSingleObject(self.fence_event, 64) != WAIT_OBJECT_0
-                || self.device.GetDeviceRemovedReason().is_err()
-            {
-                return None;
-            }
-        }
+        unsafe { self.context.Flush() };
+        self.output_ring[index].fence_value = self.fence_value;
+        self.output_valid = true;
         self.dirty = false;
         Some(Box::new(D3D11PresentedFrame {
             width: self.output_width,
             height: self.output_height,
-            handle: out_handle,
-            generation: out_generation,
+            image: output,
+            generation: self.pool_generation,
+            fence: self.fence.clone(),
+            fence_value: self.fence_value,
         }))
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 }

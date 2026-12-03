@@ -2,6 +2,7 @@ import Accelerate
 import CoreVideo
 import FlutterMacOS
 import Foundation
+import Metal
 
 final class MacRdpTextureRegistry {
   private let registry: FlutterTextureRegistry
@@ -83,6 +84,8 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
   // The upload thread is the sole writer. The pool only recycles storage
   // after all Flutter raster and Metal references to a snapshot are gone.
   private var pool: CVPixelBufferPool?
+  private var poolSize: (width: Int, height: Int)?
+  private lazy var metalCopy = MetalPixelBufferCopy()
 
   init(_ registry: FlutterTextureRegistry) {
     self.registry = registry
@@ -115,6 +118,10 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
           CVPixelBufferGetHeight(buffer) == Int(surface.height) else {
       return false
     }
+    return publish(buffer)
+  }
+
+  private func publish(_ buffer: CVPixelBuffer) -> Bool {
     lock.lock()
     guard !closed else { lock.unlock(); return false }
     latest = buffer
@@ -150,8 +157,8 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
     let resized = previous.map {
       CVPixelBufferGetWidth($0) != width || CVPixelBufferGetHeight($0) != height
     } ?? true
-    if resized {
-      guard full else { return false }
+    guard !resized || full else { return false }
+    if poolSize?.width != width || poolSize?.height != height {
       let spec: [String: Any] = [
         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
         kCVPixelBufferWidthKey as String: width,
@@ -162,13 +169,17 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
       guard CVPixelBufferPoolCreate(nil, nil, spec as CFDictionary, &pool) == kCVReturnSuccess else {
         return false
       }
+      poolSize = (width, height)
     }
     guard let pool = pool else { return false }
     let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 5] as CFDictionary
     var pixelBuffer: CVPixelBuffer?
     guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixelBuffer)
-            == kCVReturnSuccess, let buffer = pixelBuffer,
-          CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
+            == kCVReturnSuccess, let buffer = pixelBuffer else { return false }
+    // The raster thread can still be sampling the old IOSurface. Copy to a
+    // distinct pool buffer and finish the blit before locking it for CPU writes.
+    let copiedOnGpu = !full && previous.map { metalCopy?.copy($0, to: buffer) == true } == true
+    guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
     var bufferLocked = true
     defer {
       if bufferLocked { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -192,13 +203,16 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
     if full {
       guard blit(0, 0, width, height, 0, 0) else { return false }
     } else {
-      guard let previous = previous, let tiles = frame.tiles,
-            CVPixelBufferLockBaseAddress(previous, .readOnly) == kCVReturnSuccess else { return false }
-      defer { CVPixelBufferUnlockBaseAddress(previous, .readOnly) }
-      guard let from = CVPixelBufferGetBaseAddress(previous) else { return false }
-      let fromStride = CVPixelBufferGetBytesPerRow(previous)
-      for y in 0..<height {
-        memcpy(base.advanced(by: y * stride), from.advanced(by: y * fromStride), width * 4)
+      guard let previous = previous, let tiles = frame.tiles else { return false }
+      if !copiedOnGpu {
+        guard CVPixelBufferGetPixelFormatType(previous) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(previous, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(previous, .readOnly) }
+        guard let from = CVPixelBufferGetBaseAddress(previous) else { return false }
+        let fromStride = CVPixelBufferGetBytesPerRow(previous)
+        for y in 0..<height {
+          memcpy(base.advanced(by: y * stride), from.advanced(by: y * fromStride), width * 4)
+        }
       }
       for index in 0..<frame.tile_count {
         let tile = tiles[index]
@@ -209,22 +223,48 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
     let unlocked = CVPixelBufferUnlockBaseAddress(buffer, [])
     bufferLocked = false
     guard unlocked == kCVReturnSuccess else { return false }
-    lock.lock()
-    guard !closed else { lock.unlock(); return false }
-    latest = buffer
-    let notify = !pendingNotification
-    pendingNotification = true
-    lock.unlock()
-    if notify {
-      DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
-        self.lock.lock()
-        self.pendingNotification = false
-        let active = !self.closed
-        self.lock.unlock()
-        if active { self.registry?.textureFrameAvailable(self.id) }
-      }
-    }
-    return true
+    return publish(buffer)
+  }
+}
+
+private final class MetalPixelBufferCopy {
+  private let queue: MTLCommandQueue
+  private let cache: CVMetalTextureCache
+
+  init?() {
+    guard let device = MTLCreateSystemDefaultDevice(),
+          let queue = device.makeCommandQueue() else { return nil }
+    var cache: CVMetalTextureCache?
+    guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess,
+          let cache = cache else { return nil }
+    self.queue = queue
+    self.cache = cache
+  }
+
+  private func texture(_ buffer: CVPixelBuffer) -> CVMetalTexture? {
+    guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+    var result: CVMetalTexture?
+    guard CVMetalTextureCacheCreateTextureFromImage(
+      nil, cache, buffer, nil, .bgra8Unorm, CVPixelBufferGetWidth(buffer),
+      CVPixelBufferGetHeight(buffer), 0, &result
+    ) == kCVReturnSuccess else { return nil }
+    return result
+  }
+
+  func copy(_ previous: CVPixelBuffer, to next: CVPixelBuffer) -> Bool {
+    guard let source = texture(previous), let destination = texture(next),
+          let from = CVMetalTextureGetTexture(source), let to = CVMetalTextureGetTexture(destination),
+          let command = queue.makeCommandBuffer(),
+          let blit = command.makeBlitCommandEncoder() else { return false }
+    blit.copy(
+      from: from, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+      sourceSize: MTLSize(width: from.width, height: from.height, depth: 1),
+      to: to, destinationSlice: 0, destinationLevel: 0,
+      destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+    )
+    blit.endEncoding()
+    command.commit()
+    withExtendedLifetime((source, destination)) { command.waitUntilCompleted() }
+    return command.status == .completed
   }
 }

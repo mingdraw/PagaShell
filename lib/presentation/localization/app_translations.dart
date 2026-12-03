@@ -2007,12 +2007,9 @@ class AppTranslations extends Translations {
     '设置将在下次连接 RDP 时生效。':
         'These settings apply the next time you connect via RDP.',
     'RDP 性能模式': 'RDP performance mode',
-    '请求远端关闭壁纸、主题特效和光标阴影。':
-        'Ask the server to disable wallpaper, themes, and cursor shadows.',
-    'GPU 加速': 'GPU acceleration',
-    '尝试使用本机 GPU 合成或显示远程桌面。不可用时沿用常规渲染。': 'Use the local GPU to compose or display the remote desktop when available.',
-    'H.264 硬件解码': 'H.264 hardware decoding',
-    '远端使用 H.264 时尝试硬件解码。不可用时切回软件解码。': 'Use hardware to decode H.264 when available. Otherwise use software decoding.',
+    '请求远端关闭壁纸、主题特效、光标阴影和菜单动画，并在拖动时仅显示窗口轮廓。': 'Ask the server to turn off wallpaper, themes, cursor shadows, and menu animations, and show only the window outline while dragging.',
+    '硬件加速': 'Hardware acceleration',
+    '尝试使用本机 GPU 渲染和 H.264 硬件解码。不可用时自动切回常规渲染。': 'Use the local GPU and H.264 hardware decoding when available. Falls back to software rendering otherwise.',
     'RDP 设置保存失败，请重试': 'Could not save RDP settings. Try again.',
     '防火墙': 'Firewall',
     '展开防火墙': 'Expand firewall',

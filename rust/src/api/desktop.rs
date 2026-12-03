@@ -217,6 +217,12 @@ pub struct DesktopDriveMapping {
     pub local_path: String,
 }
 
+#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+pub struct DesktopBitmapCache {
+    pub directory: String,
+    pub key: Vec<u8>,
+}
+
 // FRB maps these to named arguments in Dart.
 #[allow(clippy::too_many_arguments)]
 pub async fn desktop_authenticate(
@@ -227,14 +233,17 @@ pub async fn desktop_authenticate(
     domain: String,
     keyboard_layout: Option<u32>,
     performance_mode: bool,
+    gpu_compositing: bool,
     h264_hardware_decoding: bool,
     rdp_drive_mappings: Vec<DesktopDriveMapping>,
+    bitmap_cache: Option<DesktopBitmapCache>,
 ) -> Result<()> {
     let preferences = crate::rdp::ClientPreferences {
         keyboard_layout,
         performance_mode,
         h264_hardware_decoding,
         rdp_drive_mappings,
+        bitmap_cache,
     };
     #[cfg(windows)]
     let gpu_adapter_luid =
@@ -245,6 +254,7 @@ pub async fn desktop_authenticate(
         .map(|_| 0u64);
     #[cfg(not(any(windows, target_os = "macos")))]
     let gpu_adapter_luid: Option<u64> = None;
+    let gpu_adapter_luid = gpu_adapter_luid.filter(|_| gpu_compositing);
 
     route_worker!(
         session_id,
@@ -277,10 +287,14 @@ pub async fn desktop_frame(
     after_sequence: u32,
     sink: StreamSink<Option<DesktopFrame>, DcoCodec>,
 ) -> Result<()> {
+    let _ = sink.add(frame_once(session_id, after_sequence).await?);
+    Ok(())
+}
+
+async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<DesktopFrame>> {
     #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
-        let _ = sink.add(worker.frame(session_id, after_sequence).await?);
-        return Ok(());
+        return worker.frame(session_id, after_sequence).await;
     }
     let delivery = crate::desktop::frame_delivery(session_id, after_sequence).await?;
     let frame = match delivery {
@@ -292,7 +306,10 @@ pub async fn desktop_frame(
                     Ok(frame) => Ok(frame),
                     Err(()) => {
                         crate::desktop::disable_gpu(session_id).await;
-                        Err(())
+                        let Some(cpu) = crate::desktop::frame_delivery(session_id, 0).await? else {
+                            return Ok(None);
+                        };
+                        crate::desktop_texture::present(session_id, cpu.frame).await
                     }
                 }
             } else {
@@ -316,8 +333,105 @@ pub async fn desktop_frame(
             }
         }
     };
-    let _ = sink.add(frame);
-    Ok(())
+    Ok(frame)
+}
+
+#[frb(sync)]
+pub fn desktop_frame_stream_open(session_id: u32) -> u32 {
+    crate::desktop_frame_stream::open(session_id)
+}
+
+async fn frame_stream_end(session_id: u32) -> anyhow::Error {
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get(session_id).await {
+        return worker.frame_stream_end().await;
+    }
+    crate::desktop::frame_stream_end(session_id).await
+}
+
+/// Push coalesced damage through one stream for the lifetime of the viewer.
+/// Sequence zero grants the first frame. Later credits acknowledge the
+/// previous frame and allow one more delivery.
+pub async fn desktop_frame_stream(
+    session_id: u32,
+    token: u32,
+    sink: StreamSink<DesktopFrame, DcoCodec>,
+) {
+    let Some(stream) = crate::desktop_frame_stream::FrameStream::start(session_id, token) else {
+        return;
+    };
+    let mut after = 0;
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let mut texture_was_used = false;
+    let mut ended = Box::pin(frame_stream_end(session_id));
+    loop {
+        let ready = tokio::select! {
+            ready = stream.ready() => ready,
+            error = &mut ended => {
+                if !stream.closed() {
+                    let _ = sink.add_error(error);
+                }
+                false
+            }
+        };
+        if !ready {
+            return;
+        }
+        let frame = {
+            let _upload = stream.upload.lock().await;
+            if stream.closed() {
+                return;
+            }
+            if !stream.can_fetch() {
+                continue;
+            }
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            let after = if texture_was_used
+                && crate::desktop_texture::Presenter::for_session(session_id).is_none()
+            {
+                // Some backends first see upload errors on Flutter's raster
+                // thread. Recover a full CPU base even on a static desktop.
+                0
+            } else {
+                after
+            };
+            frame_once(session_id, after).await
+        };
+        match frame {
+            Ok(Some(frame)) => {
+                after = frame.sequence;
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                {
+                    texture_was_used = frame.texture_id.is_some();
+                }
+                if !stream.delivered(after) || sink.add(frame).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if !stream.closed() {
+                    let _ = sink.add_error(error);
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[frb(sync)]
+pub fn desktop_frame_consume(session_id: u32, token: u32, sequence: u32) {
+    crate::desktop_frame_stream::consume(session_id, token, sequence);
+}
+
+#[frb(sync)]
+pub fn desktop_frame_stream_stop(session_id: u32, token: u32) {
+    crate::desktop_frame_stream::stop(session_id, Some(token));
+}
+
+#[frb(sync)]
+pub fn desktop_frame_stream_set_visible(session_id: u32, token: u32, visible: bool) {
+    crate::desktop_frame_stream::set_visible(session_id, token, visible);
 }
 
 /// kind: 0 scan code, 1 pointer, 2 Unicode text, 3 synchronize keyboard locks.
@@ -368,6 +482,7 @@ pub async fn desktop_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
 }
 
 pub async fn desktop_disconnect(session_id: u32) -> Result<()> {
+    crate::desktop_frame_stream::stop(session_id, None);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     crate::desktop_texture::pagashell_rdp_texture_detach(session_id);
     #[cfg(windows)]

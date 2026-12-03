@@ -88,6 +88,10 @@ future IronRDP rebases:
 9. `0009-ironrdp-egfx-track-observed-codecs.patch`
    - Tracks only the codec IDs on the wire since the last graphics reset, so a
      disconnect report can distinguish received codecs from negotiated support.
+10. `0010-ironrdp-async-gpu-frames-and-decoder-recovery.patch`
+    - Pools patch uploads and separates GPU completion from frame composition.
+    - Holds D3D11 output slots until the frame consumer releases its lease.
+    - Probes DXVA support and lets hardware decode failures request fresh output.
 
 ## Local `netstack-smoltcp` patches (`rust/vendor/netstack-smoltcp/`)
 

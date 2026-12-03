@@ -72,6 +72,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   RdpNetworkStats? _networkStats;
   final _surface = RdpSurface();
   final _cursorPosition = ValueNotifier<Offset?>(null);
+  final _nativeCursors = RdpWindowsCursorCache();
   ui.Image? _cursorImage;
   RdpWindowsCursor? _nativeCursor;
   RdpCursor? _cursor;
@@ -171,7 +172,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           throw const SshEngineException('远程桌面画面无效');
         }
         if (widget.session is! VncEngineSession) {
-          nativeCursor = await RdpWindowsCursor.create(cursor);
+          nativeCursor = await _nativeCursors.acquire(cursor);
         }
         if (mounted && nativeCursor == null) {
           cursorImage = await decodeRdpPixels(
@@ -248,6 +249,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _failed = true;
       _resizeBusy = false;
     });
+    unawaited(_frames?.cancel());
     _inputs.cancel();
     _localTextInput.close();
     _windowsKeyboard.setEnabled(false);
@@ -298,6 +300,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     final paused = !widget.active || !_appResumed || !workspaceVisible;
     if (paused == _framesPaused) return;
     _framesPaused = paused;
+    if (widget.session case final RdpFrameVisibilitySession session) {
+      session.setFramesVisible(!paused);
+    }
     if (paused) {
       _frames?.pause();
     } else {
@@ -726,7 +731,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _position = event.localPosition;
     _cursorPosition.value = _position;
     _move = _position;
-    _moveTimer ??= Timer(const Duration(milliseconds: 16), _flushMove);
+    _moveTimer ??= Timer(Duration(milliseconds: _isVnc ? 16 : 8), _flushMove);
   }
 
   void _button(PointerEvent event, bool down) {
@@ -1143,6 +1148,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _surface.dispose();
     _cursorImage?.dispose();
     _nativeCursor?.release();
+    _nativeCursors.dispose();
     _cursorPosition.dispose();
     super.dispose();
   }

@@ -20,7 +20,7 @@ void main() {
     Get.clearTranslations();
   });
 
-  testWidgets('RDP 在终端之后，三个开关移出通用且独立保存', (tester) async {
+  testWidgets('RDP 在终端之后，性能模式与硬件加速开关移出通用且独立保存', (tester) async {
     tester.view.physicalSize = const Size(960, 540);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -53,34 +53,32 @@ void main() {
       'RDP',
     ]);
     final performance = find.byKey(const ValueKey('rdp-performance-mode'));
-    final gpu = find.byKey(const ValueKey('rdp-gpu-acceleration'));
-    final hardware = find.byKey(const ValueKey('rdp-h264-hardware-decoding'));
+    final hardware = find.byKey(const ValueKey('rdp-hardware-acceleration'));
     expect(performance, findsNothing);
-    expect(gpu, findsNothing);
     expect(hardware, findsNothing);
 
     await tester.tap(find.descendant(of: tabs, matching: find.text('RDP')));
     await tester.pumpAndSettle();
-    expect(find.text('GPU acceleration'), findsOneWidget);
-    expect(find.text('H.264 hardware decoding'), findsOneWidget);
+    expect(find.text('Hardware acceleration'), findsOneWidget);
+    expect(find.byKey(const ValueKey('rdp-gpu-acceleration')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('rdp-h264-hardware-decoding')),
+      findsNothing,
+    );
     expect(tester.widget<shadcn.Switch>(performance).value, isTrue);
-    expect(tester.widget<shadcn.Switch>(gpu).value, isFalse);
     expect(tester.widget<shadcn.Switch>(hardware).value, isFalse);
 
     await tester.tap(performance);
     await tester.pumpAndSettle();
+    expect(repository.rdpPerformanceMode, isFalse);
+    expect(repository.rdpHardwareAcceleration, isNull);
     await tester.tap(hardware);
     await tester.pumpAndSettle();
-    expect(repository.rdpPerformanceMode, isFalse);
-    expect(repository.rdpH264HardwareDecoding, isTrue);
-    expect(repository.rdpGpuAcceleration, isNull);
-    await tester.tap(gpu);
+    expect(repository.rdpHardwareAcceleration, isTrue);
+    await tester.tap(hardware);
     await tester.pumpAndSettle();
-    expect(repository.rdpGpuAcceleration, isTrue);
-    await tester.tap(gpu);
-    await tester.pumpAndSettle();
-    expect(repository.rdpGpuAcceleration, isFalse);
-    expect(tester.widget<shadcn.Switch>(hardware).value, isTrue);
+    expect(repository.rdpHardwareAcceleration, isFalse);
+    expect(tester.widget<shadcn.Switch>(performance).value, isFalse);
 
     AppNavigation.closeDialog<void>();
     await tester.pumpAndSettle();

@@ -14,6 +14,7 @@ pub(crate) struct NativeFallback {
     native: Option<Box<dyn H264Decoder>>,
     native_needs_parameters: bool,
     waiting_for_idr: bool,
+    refresh_requested: bool,
     parameters: [Vec<u8>; 2],
     annex_b: Vec<u8>,
     recovery: Vec<u8>,
@@ -30,6 +31,7 @@ impl NativeFallback {
             native: None,
             native_needs_parameters: true,
             waiting_for_idr: false,
+            refresh_requested: false,
             parameters: Default::default(),
             annex_b: Vec::new(),
             recovery: Vec::new(),
@@ -67,8 +69,10 @@ impl NativeFallback {
         if picture {
             if let Some(open) = self.open_native.take() {
                 if idr {
-                    self.native = open().ok();
+                    self.native = Self::try_native(open);
                     self.waiting_for_idr = self.native.is_none();
+                } else {
+                    self.open_native = Some(open);
                 }
             }
             if let Some(native) = self.native.as_mut() {
@@ -84,11 +88,12 @@ impl NativeFallback {
                 };
                 match decode(native.as_mut(), sample) {
                     Ok(frame) => return Ok(frame),
-                    Err(_) => {
-                        tracing::debug!("Native RDP H.264 failed; waiting for a software keyframe");
+                    Err(error) => {
+                        tracing::debug!(%error, "Native RDP H.264 failed; using OpenH264");
                         self.native = None;
                         self.software.reset();
                         self.waiting_for_idr = true;
+                        self.refresh_requested |= !idr;
                     }
                 }
             }
@@ -110,10 +115,30 @@ impl NativeFallback {
                 self.recovery = Vec::new();
                 self.annex_b = Vec::new();
                 self.parameters = Default::default();
+            } else {
+                self.refresh_requested = true;
             }
             return result;
         }
         decode(&mut self.software, data)
+    }
+
+    fn try_native(open: OpenNative) -> Option<Box<dyn H264Decoder>> {
+        match open() {
+            Ok(decoder) => Some(decoder),
+            Err(error) => {
+                tracing::debug!(%error, "Native RDP H.264 unavailable; using OpenH264");
+                None
+            }
+        }
+    }
+
+    fn fail_native(&mut self, idr: bool, reason: &DecoderError) {
+        tracing::debug!(%reason, "Native RDP H.264 failed; using OpenH264");
+        self.native = None;
+        self.software.reset();
+        self.waiting_for_idr = true;
+        self.refresh_requested |= !idr;
     }
 }
 
@@ -158,7 +183,7 @@ impl H264Decoder for NativeFallback {
         }
         if let Some(open) = self.open_native.take() {
             if idr {
-                self.native = open().ok();
+                self.native = Self::try_native(open);
                 self.waiting_for_idr = self.native.is_none();
             } else {
                 self.open_native = Some(open);
@@ -184,11 +209,8 @@ impl H264Decoder for NativeFallback {
         match native.decode_hw(sample) {
             Ok(Some(frame)) => Ok(Some(frame)),
             Ok(None) => Ok(None),
-            Err(_) => {
-                tracing::debug!("Native GPU RDP H.264 failed; switching to software fallback");
-                self.native = None;
-                self.software.reset();
-                self.waiting_for_idr = true;
+            Err(error) => {
+                self.fail_native(idr, &error);
                 // Returning Ok(None) lets the caller immediately try software decoding
                 // on the same sample (which succeeds immediately when it is an IDR).
                 Ok(None)
@@ -210,12 +232,17 @@ impl H264Decoder for NativeFallback {
 
     fn reset(&mut self) {
         self.waiting_for_idr = false;
+        self.refresh_requested = false;
         self.native_needs_parameters = true;
         self.parameters.iter_mut().for_each(Vec::clear);
         self.software.reset();
         if let Some(native) = self.native.as_mut() {
             native.reset();
         }
+    }
+
+    fn take_recovery_request(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_requested)
     }
 }
 
@@ -278,6 +305,34 @@ mod tests {
         assert!(decoder.decode_yuv420(&bootstrap).is_err());
         let decoded = decoder.decode_yuv420(&sample).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (128, 96));
+        assert!(!decoder.waiting_for_idr);
+    }
+
+    #[test]
+    fn a_lost_native_reference_requests_refresh_and_resumes_on_a_software_idr() {
+        struct LoseReference(OpenH264Decoder);
+        impl H264Decoder for LoseReference {
+            fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+                self.0.decode(data)
+            }
+            fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+                if annex_b_units(data).any(|nal| nal[0] & 31 == 5) {
+                    self.0.decode_yuv420(data)
+                } else {
+                    Err(DecoderError::msg("native reference lost"))
+                }
+            }
+        }
+
+        let idr = synthetic_picture();
+        let mut decoder = NativeFallback::new(OpenH264Decoder::new().unwrap(), || {
+            Ok(Box::new(LoseReference(OpenH264Decoder::new().unwrap())))
+        });
+        assert_eq!(decoder.decode_yuv420(&idr).unwrap().width(), 128);
+        assert!(decoder.decode_yuv420(&[0, 0, 0, 1, 0x41, 0x80]).is_err());
+        assert!(decoder.take_recovery_request());
+        assert!(!decoder.take_recovery_request());
+        assert_eq!(decoder.decode_yuv420(&idr).unwrap().height(), 96);
         assert!(!decoder.waiting_for_idr);
     }
 
