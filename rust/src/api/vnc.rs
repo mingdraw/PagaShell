@@ -27,9 +27,11 @@ pub async fn vnc_worker_connect(
 ) -> Result<()> {
     #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
-        return worker
+        worker
             .vnc_connect(host, port, username, password, ssh_gateway_id, page_gateway)
-            .await;
+            .await?;
+        worker.forward_vnc_visibility(session_id);
+        return Ok(());
     }
     let _ = (
         session_id,
@@ -74,21 +76,33 @@ pub async fn vnc_frame(
         let _ = sink.add(worker.vnc_frame(session_id, after_sequence).await?);
         return Ok(());
     }
-    let frame = match crate::vnc::frame(session_id, after_sequence).await? {
-        None => None,
-        Some(frame) => {
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            let presented = crate::desktop_texture::present(session_id, frame).await;
-            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-            let presented: std::result::Result<DesktopFrame, ()> = Ok(frame);
-            match presented {
-                Ok(frame) => Some(frame),
-                Err(()) => crate::vnc::frame(session_id, 0).await?,
-            }
-        }
-    };
-    let _ = sink.add(frame);
+    let _ = sink.add(frame_once(session_id, after_sequence).await?);
     Ok(())
+}
+
+pub(crate) async fn frame_once(
+    session_id: u32,
+    after_sequence: u32,
+) -> Result<Option<DesktopFrame>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return crate::vnc::request_frame(session_id, after_sequence, Some(session_id)).await;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let frame = match crate::vnc::frame(session_id, after_sequence).await? {
+            None => None,
+            Some(frame) => {
+                #[cfg(windows)]
+                let presented = crate::desktop_texture::present(session_id, frame).await;
+                #[cfg(not(windows))]
+                let presented: std::result::Result<DesktopFrame, ()> = Ok(frame);
+                match presented {
+                    Ok(frame) => Some(frame),
+                    Err(()) => crate::vnc::frame(session_id, 0).await?,
+                }
+            }
+        };
+        Ok(frame)
+    }
 }
 
 /// kind: 0 X11 keysym, 1 pointer with desktop pointer flags, 2 Unicode text.
@@ -196,6 +210,7 @@ pub async fn vnc_clipboard_cancel(session_id: u32) -> Result<()> {
 }
 
 pub async fn vnc_disconnect(session_id: u32) -> Result<()> {
+    crate::desktop_frame_stream::stop(session_id, None);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     crate::desktop_texture::pagashell_rdp_texture_detach(session_id);
     #[cfg(windows)]

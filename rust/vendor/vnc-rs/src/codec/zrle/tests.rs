@@ -2,10 +2,12 @@ use super::*;
 use std::sync::Mutex;
 
 fn compress(compressor: &mut flate2::Compress, data: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(1024);
+    let consumed = compressor.total_in();
+    let mut output = Vec::with_capacity(data.len() + data.len() / 100 + 128);
     compressor
         .compress_vec(data, &mut output, flate2::FlushCompress::Sync)
         .unwrap();
+    assert_eq!(compressor.total_in() - consumed, data.len() as u64);
     let mut packet = (output.len() as u32).to_be_bytes().to_vec();
     packet.extend(output);
     packet
@@ -135,4 +137,132 @@ async fn multi_tile_zrle_rect_coalesces_into_single_raw_image_with_exact_layout(
     assert_eq!(at(63, 69), &[70, 80, 90, 255]);
     assert_eq!(at(64, 64), &[100, 110, 120, 255]);
     assert_eq!(at(99, 69), &[100, 110, 120, 255]);
+}
+
+#[tokio::test]
+async fn direct_rows_handle_rgb565_runs_and_big_endian_padding() {
+    let mut big_endian = PixelFormat::bgra();
+    big_endian.big_endian_flag = 1;
+    for (format, data, wanted) in [
+        (
+            PixelFormat::rgb565(),
+            vec![128, 0x1f, 0x00, 5], // Six pixels, crossing the 3-pixel row.
+            vec![0x1f, 0x00].repeat(6),
+        ),
+        (
+            big_endian,
+            vec![
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ],
+            vec![
+                255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255,
+                16, 17, 18,
+            ],
+        ),
+    ] {
+        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+        let packet = compress(&mut compressor, &data);
+        Decoder::new()
+            .decode(
+                &format,
+                &Rect {
+                    x: 0,
+                    y: 0,
+                    width: 3,
+                    height: 2,
+                },
+                &mut packet.as_slice(),
+                &|event| {
+                    let VncEvent::RawImage(_, pixels) = event else {
+                        panic!("expected decoded pixels")
+                    };
+                    assert_eq!(pixels, wanted);
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+// VNC_ZRLE_BENCH_FIXTURE optionally stores/reuses the exact compressed input
+// across backends. Time only decode, including the rectangle buffer handoff.
+#[tokio::test]
+#[ignore = "synthetic 4K benchmark; run in release mode"]
+async fn benchmark_4k_zrle() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 2160,
+    };
+    let path = std::env::var_os("VNC_ZRLE_BENCH_FIXTURE").map(std::path::PathBuf::from);
+    let packet = if let Some(path) = path.as_ref().filter(|path| path.exists()) {
+        std::fs::read(path).unwrap()
+    } else {
+        let mut data = Vec::new();
+        for top in (0..usize::from(rect.height)).step_by(64) {
+            for left in (0..usize::from(rect.width)).step_by(64) {
+                let y_end = (top + 64).min(usize::from(rect.height));
+                let x_end = (left + 64).min(usize::from(rect.width));
+                if (top / 64 + left / 64) % 4 == 0 {
+                    data.extend_from_slice(&[1, 40, 70, 90]); // Solid UI tiles.
+                } else {
+                    data.push(0);
+                    for y in top..y_end {
+                        for x in left..x_end {
+                            data.extend_from_slice(&[
+                                ((x + y) / 4) as u8,
+                                ((x ^ y) / 2) as u8,
+                                (y * 3 + x * 5) as u8,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+        let packet = compress(&mut compressor, &data);
+        if let Some(path) = path {
+            std::fs::write(path, &packet).unwrap();
+        }
+        packet
+    };
+    let pool = RectanglePool::default();
+    let mut samples = Vec::with_capacity(25);
+    for index in 0..27 {
+        // The fixture begins a fresh zlib stream on each iteration.
+        let mut decoder = Decoder::with_pool(pool.clone());
+        let started = std::time::Instant::now();
+        decoder
+            .decode(
+                &PixelFormat::rgba(),
+                &rect,
+                &mut packet.as_slice(),
+                &|event| {
+                    let VncEvent::RawImage(_, pixels) = event else {
+                        panic!("expected decoded pixels")
+                    };
+                    assert_eq!(
+                        pixels.len(),
+                        usize::from(rect.width) * usize::from(rect.height) * 4
+                    );
+                    std::hint::black_box(&pixels);
+                    pool.recycle(pixels);
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+        if index >= 2 {
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "4K ZRLE bytes={} decode_p50_ms={:.2} decode_p95_ms={:.2}",
+        packet.len(),
+        samples[12],
+        samples[23]
+    );
 }

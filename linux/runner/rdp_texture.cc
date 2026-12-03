@@ -293,13 +293,28 @@ gboolean MarkGlFrame(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
+void CopyFullFrame(const PagaRdpFrameView& frame, std::vector<uint8_t>& rgba) {
+  const size_t row_bytes = size_t{frame.width} * 4;
+  const size_t stride = PagaRdpFrameSourceStride(&frame);
+  if (stride == row_bytes) {
+    rgba.assign(frame.rgba, frame.rgba + frame.rgba_len);
+  } else {
+    rgba.resize(row_bytes * frame.height);
+    for (size_t row = 0; row < frame.height; ++row) {
+      std::memcpy(rgba.data() + row * row_bytes, frame.rgba + row * stride,
+                  row_bytes);
+    }
+  }
+}
+
 bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
   auto* texture = static_cast<PagaRdpGlTexture*>(context);
   auto& state = *texture->state;
   std::lock_guard<std::mutex> lock(state.mutex);
   if (state.closed || state.failed) return false;
   if (frame->rgba_len == 0) return state.logical_width != 0;
-  if (!PagaRdpFrameHasValidPixels(frame)) return false;
+  if (!PagaRdpFrameHasValidPixels(frame) ||
+      frame->pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
   const bool full = PagaRdpFrameIsFull(frame);
   const bool resized =
       state.logical_width != frame->width || state.logical_height != frame->height;
@@ -315,11 +330,11 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
     patch.height = frame->height;
     patch.full = full;
     if (full) {
-      patch.full_rgba.assign(frame->rgba, frame->rgba + frame->rgba_len);
+      CopyFullFrame(*frame, patch.full_rgba);
       state.pending.clear();
     } else {
       patch.tiles.reserve(frame->tile_count);
-      const size_t src_stride = size_t{frame->bitmap_width} * 4;
+      const size_t src_stride = PagaRdpFrameSourceStride(frame);
       for (size_t i = 0; i < frame->tile_count; ++i) {
         const auto& tile = frame->tiles[i];
         TilePatch packed;
@@ -424,7 +439,8 @@ bool Submit(void* context, const PagaRdpFrameView* frame) {
   std::lock_guard<std::mutex> lock(state.mutex);
   if (state.closed) return false;
   if (frame->rgba_len == 0) return state.latest != nullptr;
-  if (!PagaRdpFrameHasValidPixels(frame)) return false;
+  if (!PagaRdpFrameHasValidPixels(frame) ||
+      frame->pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
   const bool full = PagaRdpFrameIsFull(frame);
   const bool resized = !state.latest || state.latest->width != frame->width ||
                        state.latest->height != frame->height;
@@ -434,14 +450,14 @@ bool Submit(void* context, const PagaRdpFrameView* frame) {
       auto pixels = std::make_shared<Pixels>();
       pixels->width = frame->width;
       pixels->height = frame->height;
-      pixels->rgba.assign(frame->rgba, frame->rgba + frame->rgba_len);
+      CopyFullFrame(*frame, pixels->rgba);
       state.latest = std::move(pixels);
     } else if (full) {
-      std::memcpy(state.latest->rgba.data(), frame->rgba, frame->rgba_len);
+      CopyFullFrame(*frame, state.latest->rgba);
     } else {
       if (!state.latest.unique()) state.latest = std::make_shared<Pixels>(*state.latest);
       size_t dst_stride = size_t{frame->width} * 4;
-      size_t src_stride = size_t{frame->bitmap_width} * 4;
+      size_t src_stride = PagaRdpFrameSourceStride(frame);
       for (size_t i = 0; i < frame->tile_count; ++i) {
         const auto& tile = frame->tiles[i];
         for (size_t row = 0; row < tile.height; ++row) {

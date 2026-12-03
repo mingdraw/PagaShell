@@ -3,7 +3,7 @@ use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::error;
 
-use super::zlib::ZlibReader;
+use super::{zlib::ZlibReader, RectanglePool};
 
 #[inline]
 fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
@@ -34,18 +34,48 @@ fn read_true_color(
 }
 
 #[inline]
-fn copy_indexed(
-    palette: &[u8],
-    pixels: &mut Vec<u8>,
-    bpp: usize,
-    index: u8,
-) -> Result<(), VncError> {
-    let start = index as usize * bpp;
-    let pixel = palette
+fn palette_color(palette: &[u8], bpp: usize, index: u8) -> Result<&[u8], VncError> {
+    let start = usize::from(index) * bpp;
+    palette
         .get(start..start + bpp)
-        .ok_or(VncError::InvalidImageData)?;
-    pixels.extend_from_slice(pixel);
-    Ok(())
+        .ok_or(VncError::InvalidImageData)
+}
+
+#[inline]
+fn fill_row(row: &mut [u8], color: &[u8]) {
+    match color {
+        &[a, b, c, d] => row.as_chunks_mut::<4>().0.fill([a, b, c, d]),
+        &[a, b] => row.as_chunks_mut::<2>().0.fill([a, b]),
+        &[a] => row.fill(a),
+        _ => unreachable!("validated pixel width"),
+    }
+}
+
+struct Tile<'a> {
+    pixels: &'a mut [u8],
+    stride: usize,
+    width: usize,
+    bpp: usize,
+}
+
+impl Tile<'_> {
+    fn rows(&mut self) -> impl Iterator<Item = &mut [u8]> {
+        let row_bytes = self.width * self.bpp;
+        self.pixels
+            .chunks_mut(self.stride)
+            .map(move |row| &mut row[..row_bytes])
+    }
+
+    fn fill_run(&mut self, mut offset: usize, mut len: usize, color: &[u8]) {
+        while len != 0 {
+            let column = offset % self.width;
+            let count = len.min(self.width - column);
+            let start = offset / self.width * self.stride + column * self.bpp;
+            fill_row(&mut self.pixels[start..start + count * self.bpp], color);
+            offset += count;
+            len -= count;
+        }
+    }
 }
 
 pub struct Decoder {
@@ -53,17 +83,22 @@ pub struct Decoder {
     zlib_data: Vec<u8>,
     zlib_buf: Vec<u8>,
     palette: Vec<u8>,
-    tile_pixels: Vec<u8>,
+    rect_buffers: RectanglePool,
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_pool(RectanglePool::default())
+    }
+
+    pub fn with_pool(rect_buffers: RectanglePool) -> Self {
         Self {
             decompressor: Some(flate2::Decompress::new(true)),
             zlib_data: Vec::new(),
             zlib_buf: Vec::new(),
             palette: Vec::with_capacity(128 * 4),
-            tile_pixels: Vec::with_capacity(64 * 64 * 4),
+            rect_buffers,
         }
     }
 
@@ -124,7 +159,8 @@ impl Decoder {
         let rect_w = usize::from(rect.width);
         let rect_h = usize::from(rect.height);
         let rect_stride = rect_w * bpp;
-        let mut rect_pixels = vec![0u8; rect_stride * rect_h];
+        let mut rect_pixels = self.rect_buffers.take(rect_stride * rect_h);
+        let mut scratch = [0u8; 64 * 3];
 
         let mut y = 0u16;
         while y < rect.height {
@@ -132,7 +168,16 @@ impl Decoder {
             let mut x = 0u16;
             while x < rect.width {
                 let width = (rect.width - x).min(64);
-                let pixel_count = usize::from(height) * usize::from(width);
+                let (w, h) = (usize::from(width), usize::from(height));
+                let pixel_count = w * h;
+                let start = usize::from(y) * rect_stride + usize::from(x) * bpp;
+                let end = start + (h - 1) * rect_stride + w * bpp;
+                let mut tile = Tile {
+                    pixels: &mut rect_pixels[start..end],
+                    stride: rect_stride,
+                    width: w,
+                    bpp,
+                };
 
                 let control = reader.read_u8()?;
                 let is_rle = control & 0x80 > 0;
@@ -144,21 +189,31 @@ impl Decoder {
                     self.palette.extend_from_slice(&px[..bpp]);
                 }
 
-                self.tile_pixels.clear();
-                self.tile_pixels.reserve(pixel_count * bpp);
                 match (is_rle, palette_size) {
                     (false, 0) => {
-                        // True Color pixels
-                        for _ in 0..pixel_count {
-                            let px = read_true_color(&mut reader, alpha_at_first, compressed_bpp)?;
-                            self.tile_pixels.extend_from_slice(&px[..bpp]);
+                        for row in tile.rows() {
+                            if compressed_bpp == bpp {
+                                reader.read_bytes(row)?;
+                            } else {
+                                let wire =
+                                    reader.read_span(&mut scratch[..w * 3])?.as_chunks::<3>().0;
+                                let output = row.as_chunks_mut::<4>().0;
+                                if alpha_at_first {
+                                    for (pixel, &[a, b, c]) in output.iter_mut().zip(wire) {
+                                        *pixel = [255, a, b, c];
+                                    }
+                                } else {
+                                    for (pixel, &[a, b, c]) in output.iter_mut().zip(wire) {
+                                        *pixel = [a, b, c, 255];
+                                    }
+                                }
+                            }
                         }
                     }
                     (false, 1) => {
-                        // Color fill
                         let color = self.palette.get(..bpp).ok_or(VncError::InvalidImageData)?;
-                        for _ in 0..pixel_count {
-                            self.tile_pixels.extend_from_slice(color);
+                        for row in tile.rows() {
+                            fill_row(row, color);
                         }
                     }
                     (false, 2..=16) => {
@@ -169,23 +224,15 @@ impl Decoder {
                             5..=16 => 4,
                             _ => unreachable!(),
                         };
-                        let mut encoded = reader.read_u8()?;
                         let mask = (1 << bits_per_index) - 1;
-
-                        for row in 0..height {
-                            let mut shift = 8 - bits_per_index;
-                            for _ in 0..width {
-                                if shift < 0 {
-                                    shift = 8 - bits_per_index;
-                                    encoded = reader.read_u8()?;
-                                }
-                                let idx = (encoded >> shift) & mask;
-
-                                copy_indexed(&self.palette, &mut self.tile_pixels, bpp, idx)?;
-                                shift -= bits_per_index;
-                            }
-                            if shift < 8 - bits_per_index && row < height - 1 {
-                                encoded = reader.read_u8()?;
+                        let row_len = (w * bits_per_index).div_ceil(8);
+                        for row in tile.rows() {
+                            let packed = reader.read_span(&mut scratch[..row_len])?;
+                            for (column, pixel) in row.chunks_exact_mut(bpp).enumerate() {
+                                let bit = column * bits_per_index;
+                                let index =
+                                    (packed[bit / 8] >> (8 - bits_per_index - bit % 8)) & mask;
+                                pixel.copy_from_slice(palette_color(&self.palette, bpp, index)?);
                             }
                         }
                     }
@@ -195,9 +242,7 @@ impl Decoder {
                         while count < pixel_count {
                             let px = read_true_color(&mut reader, alpha_at_first, compressed_bpp)?;
                             let run_length = read_run_length(&mut reader, pixel_count - count)?;
-                            for _ in 0..run_length {
-                                self.tile_pixels.extend_from_slice(&px[..bpp]);
-                            }
+                            tile.fill_run(count, run_length, &px[..bpp]);
                             count += run_length;
                         }
                     }
@@ -213,14 +258,8 @@ impl Decoder {
                             } else {
                                 1
                             };
-                            let start = usize::from(index) * bpp;
-                            let color = self
-                                .palette
-                                .get(start..start + bpp)
-                                .ok_or(VncError::InvalidImageData)?;
-                            for _ in 0..run_length {
-                                self.tile_pixels.extend_from_slice(color);
-                            }
+                            let color = palette_color(&self.palette, bpp, index)?;
+                            tile.fill_run(count, run_length, color);
                             count += run_length;
                         }
                     }
@@ -230,14 +269,6 @@ impl Decoder {
                     }
                 }
 
-                let tile_stride = usize::from(width) * bpp;
-                let dst_x_off = usize::from(x) * bpp;
-                for row in 0..usize::from(height) {
-                    let src_start = row * tile_stride;
-                    let dst_start = (usize::from(y) + row) * rect_stride + dst_x_off;
-                    rect_pixels[dst_start..dst_start + tile_stride]
-                        .copy_from_slice(&self.tile_pixels[src_start..src_start + tile_stride]);
-                }
                 x += width;
             }
             y += height;

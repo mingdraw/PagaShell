@@ -130,7 +130,8 @@ class TextureState {
     if (closed.load()) return false;
     if (upload_failed_) return false;
     if (frame.rgba_len == 0) return submitted_ != nullptr;
-    if (!PagaRdpFrameHasValidPixels(&frame)) return false;
+    if (!PagaRdpFrameHasValidPixels(&frame) ||
+        frame.pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
     const bool full = PagaRdpFrameIsFull(&frame);
     auto previous = submitted_;
     const bool resized =
@@ -142,7 +143,7 @@ class TextureState {
     auto next = AcquireCpuSlot(frame.width, frame.height, previous.get());
     if (!next) return false;
 
-    const UINT pitch = static_cast<UINT>(frame.bitmap_width) * 4;
+    const UINT pitch = static_cast<UINT>(PagaRdpFrameSourceStride(&frame));
     if (full) {
       context_->UpdateSubresource(next->texture.Get(), 0, nullptr, frame.rgba, pitch,
                                   0);

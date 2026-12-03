@@ -296,6 +296,13 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
         return worker.frame(session_id, after_sequence).await;
     }
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.vnc_frame(session_id, after_sequence).await;
+    }
+    if crate::vnc::is_session(session_id).await {
+        return super::vnc::frame_once(session_id, after_sequence).await;
+    }
     let delivery = crate::desktop::frame_delivery(session_id, after_sequence).await?;
     let frame = match delivery {
         None => None,
@@ -345,6 +352,13 @@ async fn frame_stream_end(session_id: u32) -> anyhow::Error {
     #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
         return worker.frame_stream_end().await;
+    }
+    #[cfg(windows)]
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.frame_stream_end().await;
+    }
+    if crate::vnc::is_session(session_id).await {
+        return crate::vnc::frame_stream_end(session_id).await;
     }
     crate::desktop::frame_stream_end(session_id).await
 }

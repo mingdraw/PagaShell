@@ -36,10 +36,6 @@ pub struct ZlibReader<'a> {
 }
 
 impl<'a> ZlibReader<'a> {
-    pub fn new(decompressor: flate2::Decompress, input: &'a [u8]) -> ZlibReader<'a> {
-        Self::with_buffer(decompressor, input, vec![0u8; DECOMPRESS_BUF_LEN])
-    }
-
     pub fn with_buffer(
         decompressor: flate2::Decompress,
         input: &'a [u8],
@@ -94,10 +90,6 @@ impl<'a> ZlibReader<'a> {
                 "leftover zlib byte data",
             ))
         }
-    }
-
-    pub fn into_inner(self) -> Result<flate2::Decompress> {
-        Ok(self.into_parts()?.0)
     }
 
     fn refill(&mut self) -> std::io::Result<usize> {
@@ -163,6 +155,22 @@ impl<'a> ZlibReader<'a> {
             output = &mut output[take..];
         }
         Ok(())
+    }
+
+    /// Borrow a short contiguous span in the decoded buffer. A row crossing
+    /// a refill boundary uses caller-owned scratch space instead.
+    #[inline]
+    pub fn read_span<'b>(&'b mut self, scratch: &'b mut [u8]) -> std::io::Result<&'b [u8]> {
+        if self.pos == self.len {
+            self.refill()?;
+        }
+        if scratch.len() <= self.len - self.pos {
+            let start = self.pos;
+            self.pos += scratch.len();
+            return Ok(&self.buf[start..self.pos]);
+        }
+        self.read_bytes(scratch)?;
+        Ok(scratch)
     }
 }
 

@@ -9,7 +9,8 @@ pub enum VncEncoding {
     Raw = 0,
     CopyRect = 1,
     // Rre = 2,
-    // Hextile = 5,
+    Hextile = 5,
+    Zlib = 6,
     Tight = 7,
     Trle = 15,
     Zrle = 16,
@@ -17,6 +18,8 @@ pub enum VncEncoding {
     DesktopSizePseudo = -223,
     LastRectPseudo = -224,
     ExtendedDesktopSizePseudo = -308,
+    FencePseudo = -312,
+    ContinuousUpdatesPseudo = -313,
     ExtendedClipboardPseudo = 0xc0a1_e5ce_u32 as i32,
 }
 
@@ -31,6 +34,8 @@ impl VncEncoding {
         match num as i32 {
             0 => Ok(Self::Raw),
             1 => Ok(Self::CopyRect),
+            5 => Ok(Self::Hextile),
+            6 => Ok(Self::Zlib),
             7 => Ok(Self::Tight),
             15 => Ok(Self::Trle),
             16 => Ok(Self::Zrle),
@@ -38,7 +43,11 @@ impl VncEncoding {
             -223 => Ok(Self::DesktopSizePseudo),
             -224 => Ok(Self::LastRectPseudo),
             -308 => Ok(Self::ExtendedDesktopSizePseudo),
-            value if value == Self::ExtendedClipboardPseudo as i32 => Ok(Self::ExtendedClipboardPseudo),
+            -312 => Ok(Self::FencePseudo),
+            -313 => Ok(Self::ContinuousUpdatesPseudo),
+            value if value == Self::ExtendedClipboardPseudo as i32 => {
+                Ok(Self::ExtendedClipboardPseudo)
+            }
             _ => Err(VncError::InvalidImageData),
         }
     }
@@ -47,6 +56,29 @@ impl VncEncoding {
 impl From<VncEncoding> for u32 {
     fn from(e: VncEncoding) -> Self {
         e as u32
+    }
+}
+
+/// Optional compression and JPEG quality hints in the RFB 0–9 ranges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodingHints {
+    pub compression: Option<u8>,
+    pub jpeg_quality: Option<u8>,
+}
+
+impl EncodingHints {
+    pub(crate) fn wire_values(self) -> Result<impl Iterator<Item = i32> + Clone, VncError> {
+        if self.compression.is_some_and(|level| level > 9)
+            || self.jpeg_quality.is_some_and(|level| level > 9)
+        {
+            return Err(VncError::InvalidImageData);
+        }
+        Ok([
+            self.compression.map(|level| -256 + i32::from(level)),
+            self.jpeg_quality.map(|level| -32 + i32::from(level)),
+        ]
+        .into_iter()
+        .flatten())
     }
 }
 

@@ -38,8 +38,8 @@ path = "src/lib.rs"
 [dependencies.aes]
 version = "0.9"
 
-[dependencies.async_io_stream]
-version = "0.3"
+[dependencies.bytes]
+version = "1"
 
 [dependencies.flate2]
 version = "^1"
@@ -64,7 +64,7 @@ version = "0.1"
 
 [dependencies.tokio-util]
 version = "0.7"
-features = ["compat"]
+features = ["io"]
 
 [dependencies.tracing]
 version = "^0.1"
@@ -72,6 +72,9 @@ features = ["log"]
 
 [dependencies.zeroize]
 version = "1"
+
+[dependencies.zune-jpeg]
+version = "0.5.15"
 
 [dev-dependencies.anyhow]
 version = "^1"

@@ -1,0 +1,1099 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 26fafbc..ccd086a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,8 +38,8 @@ path = "src/lib.rs"
+ [dependencies.aes]
+ version = "0.9"
+ 
+-[dependencies.async_io_stream]
+-version = "0.3"
++[dependencies.bytes]
++version = "1"
+ 
+ [dependencies.flate2]
+ version = "^1"
+@@ -64,7 +64,7 @@ version = "0.1"
+ 
+ [dependencies.tokio-util]
+ version = "0.7"
+-features = ["compat"]
++features = ["io"]
+ 
+ [dependencies.tracing]
+ version = "^0.1"
+diff --git a/src/client/connection.rs b/src/client/connection.rs
+index 2ab59b9..39f10fc 100644
+--- a/src/client/connection.rs
++++ b/src/client/connection.rs
+@@ -1,25 +1,28 @@
+-use futures::TryStreamExt;
++use bytes::{Bytes, BytesMut};
+ use tokio_stream::wrappers::ReceiverStream;
+ 
+ use std::{
+     future::Future,
++    pin::Pin,
+     sync::{
+         atomic::{AtomicBool, AtomicU32, Ordering},
+         Arc,
+     },
++    task::{Context, Poll},
+ };
+ use tokio::{
+-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
++    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+     sync::{
+         mpsc::{channel, error::TryRecvError, Receiver, Sender},
+         oneshot, Mutex,
+     },
+ };
+-use tokio_util::compat::*;
++use tokio_util::io::StreamReader;
+ use tracing::*;
+ 
+-use crate::{codec, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event};
+-const NETWORK_CHANNEL_SIZE: usize = 4096;
++use crate::{codec, FrameStats, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event};
++const READ_CHUNK_SIZE: usize = 128 * 1024;
++const NETWORK_CHANNEL_SIZE: usize = 32;
+ const INPUT_CHANNEL_SIZE: usize = 4096;
+ const OUTPUT_CHANNEL_SIZE: usize = 2;
+ 
+@@ -159,7 +162,7 @@ impl VncInner {
+         mut pixel_format: Option<PixelFormat>,
+         encodings: Vec<VncEncoding>,
+         prefer_server_true_color_32: bool,
+-        emit_frame_complete: bool,
++        options: DecodeOptions,
+         output_channel_capacity: Option<usize>,
+     ) -> Result<Self, VncError>
+     where
+@@ -216,10 +219,7 @@ impl VncInner {
+         // start the decoding thread
+         spawn(async move {
+             trace!("Decoding thread starts");
+-            let mut conn_ch_rx = {
+-                let conn_ch_rx = ReceiverStream::new(conn_ch_rx).into_async_read();
+-                FuturesAsyncReadCompatExt::compat(conn_ch_rx)
+-            };
++            let mut conn_ch_rx = StreamReader::new(ReceiverStream::new(conn_ch_rx));
+ 
+             let output_func = |e| async {
+                 output_ch_tx.send(e).await?;
+@@ -234,7 +234,7 @@ impl VncInner {
+                 &encodings,
+                 &decoder_screen,
+                 &decoder_desktop,
+-                emit_frame_complete,
++                options,
+             )
+             .await;
+             // Release the network worker and fail any pending resize before waiting
+@@ -332,6 +332,7 @@ pub struct VncClient {
+     desktop: Arc<DesktopState>,
+     input_ch: Sender<ClientMsg>,
+     is_apple_server: bool,
++    rect_buffers: codec::RectanglePool,
+ }
+ 
+ impl VncClient {
+@@ -353,6 +354,7 @@ impl VncClient {
+             false,
+             false,
+             false,
++            false,
+             None,
+         )
+         .await
+@@ -367,18 +369,24 @@ impl VncClient {
+         prefer_server_true_color_32: bool,
+         is_apple_server: bool,
+         emit_frame_complete: bool,
++        measure_frame_bytes: bool,
+         output_channel_capacity: Option<usize>,
+     ) -> Result<Self, VncError>
+     where
+         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+     {
++        let rect_buffers = codec::RectanglePool::default();
+         let inner = VncInner::new(
+             stream,
+             shared,
+             pixel_format,
+             encodings,
+             prefer_server_true_color_32,
+-            emit_frame_complete,
++            DecodeOptions {
++                emit_frame_complete,
++                measure_frame_bytes,
++                rect_buffers: rect_buffers.clone(),
++            },
+             output_channel_capacity,
+         )
+         .await?;
+@@ -391,6 +399,7 @@ impl VncClient {
+             input_ch: inner.input_ch.clone(),
+             inner: Arc::new(Mutex::new(inner)),
+             is_apple_server,
++            rect_buffers,
+         })
+     }
+ 
+@@ -399,6 +408,11 @@ impl VncClient {
+         self.is_apple_server
+     }
+ 
++    /// Return a consumed RawImage buffer for reuse by Raw and ZRLE decoding.
++    pub fn recycle_rect_pixels(&self, pixels: Vec<u8>) {
++        self.rect_buffers.recycle(pixels);
++    }
++
+     /// Currently active decoder pixel format.
+     pub fn pixel_format(&self) -> PixelFormat {
+         *self
+@@ -508,6 +522,7 @@ impl Clone for VncClient {
+             desktop: Arc::clone(&self.desktop),
+             input_ch: self.input_ch.clone(),
+             is_apple_server: self.is_apple_server,
++            rect_buffers: self.rect_buffers.clone(),
+         }
+     }
+ }
+@@ -622,7 +637,7 @@ where
+         encodings,
+         screen,
+         desktop,
+-        false,
++        DecodeOptions::default(),
+     )
+     .await
+ }
+@@ -636,7 +651,7 @@ async fn asycn_vnc_read_loop_with_options<S, F, Fut>(
+     encodings: &[VncEncoding],
+     screen: &AtomicU32,
+     desktop: &DesktopState,
+-    emit_frame_complete: bool,
++    options: DecodeOptions,
+ ) -> Result<(), VncError>
+ where
+     S: AsyncRead + Unpin,
+@@ -653,27 +668,54 @@ where
+             encodings,
+             screen,
+             desktop,
+-            emit_frame_complete,
++            options,
+         ) => result,
+     }
+ }
+ 
++#[derive(Default)]
++struct DecodeOptions {
++    emit_frame_complete: bool,
++    measure_frame_bytes: bool,
++    rect_buffers: codec::RectanglePool,
++}
++
++struct WireReader<'a, S> {
++    stream: &'a mut S,
++    bytes: Option<u64>,
++}
++
++impl<S: AsyncRead + Unpin> AsyncRead for WireReader<'_, S> {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buffer: &mut ReadBuf<'_>,
++    ) -> Poll<std::io::Result<()>> {
++        let before = buffer.filled().len();
++        let result = Pin::new(&mut *self.stream).poll_read(cx, buffer);
++        if let Some(bytes) = &mut self.bytes {
++            *bytes += (buffer.filled().len() - before) as u64;
++        }
++        result
++    }
++}
++
+ async fn read_vnc_messages<S, F, Fut>(
+-    stream: &mut S,
++    input: &mut S,
+     shared_pf: &std::sync::Mutex<PixelFormat>,
+     output_func: &F,
+     encodings: &[VncEncoding],
+     shared_screen: &AtomicU32,
+     desktop: &DesktopState,
+-    emit_frame_complete: bool,
++    options: DecodeOptions,
+ ) -> Result<(), VncError>
+ where
+     S: AsyncRead + Unpin,
+     F: Fn(VncEvent) -> Fut,
+     Fut: Future<Output = Result<(), VncError>>,
+ {
+-    let mut raw_decoder = codec::RawDecoder::new();
+-    let mut zrle_decoder = codec::ZrleDecoder::new();
++    let mut raw_decoder = codec::RawDecoder::new(options.rect_buffers.clone());
++    let mut zrle_decoder = codec::ZrleDecoder::with_pool(options.rect_buffers);
+     let mut tight_decoder = codec::TightDecoder::new();
+     let mut trle_decoder = codec::TrleDecoder::new();
+     let mut cursor = codec::CursorDecoder::new();
+@@ -682,8 +724,13 @@ where
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+ 
++    let stream = &mut WireReader {
++        stream: input,
++        bytes: options.measure_frame_bytes.then_some(0),
++    };
+     // main decoding loop
+     loop {
++        let message_start = stream.bytes.unwrap_or(0);
+         let server_msg = ServerMsg::read(stream).await?;
+         trace!("Server message got: {:?}", server_msg);
+         match server_msg {
+@@ -698,7 +745,9 @@ where
+                 let pf = &active_pf;
+                 let mut updates = crate::desktop::UpdateBatch::default();
+                 let mut framebuffer_changed = false;
++                let mut stats = FrameStats::default();
+                 for _ in 0..rect_num {
++                    let rect_start = stream.bytes.unwrap_or(0);
+                     let rect = ImageRect::read(stream).await?;
+                     if rect.encoding != VncEncoding::Raw && !encodings.contains(&rect.encoding) {
+                         return Err(VncError::InvalidImageData);
+@@ -724,6 +773,7 @@ where
+                         framebuffer_changed = true;
+                     }
+ 
++                    let last_rect = rect.encoding == VncEncoding::LastRectPseudo;
+                     match rect.encoding {
+                         VncEncoding::Raw => {
+                             raw_decoder
+@@ -778,14 +828,34 @@ where
+                             ))
+                             .await?;
+                         }
+-                        VncEncoding::LastRectPseudo => {
+-                            break;
+-                        }
++                        VncEncoding::LastRectPseudo => {}
+                         VncEncoding::ExtendedClipboardPseudo => {
+                             // Negotiation is confirmed by CutText, never a rectangle.
+                             return Err(VncError::InvalidImageData);
+                         }
+                     }
++                    if let Some(end) = stream.bytes {
++                        stats.rects += 1;
++                        let len = end - rect_start;
++                        match rect.encoding {
++                            VncEncoding::Raw => {
++                                stats.raw_rects += 1;
++                                stats.raw_bytes += len;
++                            }
++                            VncEncoding::Zrle => {
++                                stats.zrle_rects += 1;
++                                stats.zrle_bytes += len;
++                            }
++                            VncEncoding::CopyRect => {
++                                stats.copyrect_rects += 1;
++                                stats.copyrect_bytes += len;
++                            }
++                            _ => {}
++                        }
++                    }
++                    if last_rect {
++                        break;
++                    }
+                 }
+                 for update in updates.into_updates() {
+                     if let Some(layout) = &update.layout {
+@@ -795,8 +865,9 @@ where
+                     desktop.observe(&update);
+                     output_func(VncEvent::DesktopUpdate(update)).await?;
+                 }
+-                if emit_frame_complete {
+-                    output_func(VncEvent::FrameComplete).await?;
++                if options.emit_frame_complete {
++                    stats.rx_bytes = stream.bytes.unwrap_or(0) - message_start;
++                    output_func(VncEvent::FrameComplete(stats)).await?;
+                 }
+             }
+             ServerMsg::SetColorMapEntries => {}
+@@ -817,33 +888,38 @@ where
+ async fn async_connection_process_loop<S>(
+     mut stream: S,
+     mut input_ch: Receiver<ClientMsg>,
+-    conn_ch: Sender<std::io::Result<Vec<u8>>>,
++    conn_ch: Sender<std::io::Result<Bytes>>,
+     mut stop_ch: oneshot::Receiver<()>,
+ ) -> Result<(), VncError>
+ where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+-    let mut buffer = vec![0u8; 131_072];
++    let mut buffer = BytesMut::with_capacity(READ_CHUNK_SIZE);
+     let mut write_buf = Vec::with_capacity(256);
+-    let mut pending = 0;
+ 
+     loop {
+         tokio::select! {
+             _ = &mut stop_ch => break,
+             _ = conn_ch.closed() => break,
+-            permit = conn_ch.reserve(), if pending > 0 => {
++            permit = conn_ch.reserve(), if !buffer.is_empty() => {
+                 match permit {
+                     Ok(permit) => {
+-                        permit.send(Ok(buffer[..pending].to_vec()));
+-                        pending = 0;
++                        permit.send(Ok(buffer.split().freeze()));
++                        // Reuse the unsplit tail for small reads. Keep any one
++                        // queued chunk bounded even after BytesMut grows.
++                        if buffer.capacity() < READ_CHUNK_SIZE / 8 {
++                            buffer.reserve(READ_CHUNK_SIZE);
++                        }
+                     }
+                     Err(_) => break,
+                 }
+             }
+-            result = stream.read(&mut buffer), if pending == 0 => {
++            result = async {
++                (&mut stream).take(READ_CHUNK_SIZE as u64).read_buf(&mut buffer).await
++            }, if buffer.is_empty() => {
+                 match result {
+                     Ok(0) | Err(_) => break,
+-                    Ok(length) => pending = length,
++                    Ok(_) => {}
+                 }
+             }
+             message = input_ch.recv() => {
+diff --git a/src/client/connection/tests.rs b/src/client/connection/tests.rs
+index f2a93ec..13be90a 100644
+--- a/src/client/connection/tests.rs
++++ b/src/client/connection/tests.rs
+@@ -52,7 +52,9 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
+     let mut zrle = rect_header(rect, VncEncoding::Zrle.into());
+     zrle.extend(u32::MAX.to_be_bytes());
+     let mut clipboard = vec![3, 0, 0, 0];
+-    clipboard.extend(u32::MAX.to_be_bytes());
++    clipboard.extend(i32::MAX.to_be_bytes());
++    let mut extended_clipboard = vec![3, 0, 0, 0];
++    extended_clipboard.extend(i32::MIN.to_be_bytes());
+     for payload in [
+         rect_header(rect, 12345),
+         rect_header(rect, VncEncoding::Tight.into()), // not negotiated
+@@ -74,6 +76,7 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
+         copy,
+         zrle,
+         clipboard,
++        extended_clipboard,
+         vec![255],
+     ] {
+         let (mut client, mut server) = duplex(256);
+@@ -202,7 +205,7 @@ async fn full_bridge_resumes_without_unrelated_input_and_cancels_promptly() {
+         let (_input, input) = channel(INPUT_CHANNEL_SIZE);
+         let (bridge, mut packets) = channel(2);
+         for _ in 0..2 {
+-            bridge.try_send(Ok(vec![0])).unwrap();
++            bridge.try_send(Ok(Bytes::from_static(&[0]))).unwrap();
+         }
+         let (stop, stopped) = oneshot::channel();
+         server.write_all(&[7]).await.unwrap();
+@@ -213,10 +216,10 @@ async fn full_bridge_resumes_without_unrelated_input_and_cancels_promptly() {
+         assert_eq!(packets.len(), 2);
+         assert!(futures::poll!(Box::pin(server.write_all(&[8]))).is_ready());
+         if !cancel {
+-            assert_eq!(packets.recv().await.unwrap().unwrap(), [0]);
++            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[0]);
+             assert!(futures::poll!(task.as_mut()).is_pending());
+-            assert_eq!(packets.recv().await.unwrap().unwrap(), [0]);
+-            assert_eq!(packets.recv().await.unwrap().unwrap(), [7]);
++            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[0]);
++            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[7]);
+         }
+         stop.send(()).unwrap();
+         tokio::time::timeout(Duration::from_secs(1), task)
+@@ -305,6 +308,7 @@ async fn full_input_queue_does_not_hold_the_client_lock_during_close() {
+             closed,
+         })),
+         is_apple_server: false,
++        rect_buffers: codec::RectanglePool::default(),
+     };
+     let pending = client.input(X11Event::Refresh);
+     tokio::pin!(pending);
+@@ -340,6 +344,7 @@ async fn emits_frame_complete_and_coalesces_batch_inputs_without_client_lock() {
+         true,
+         false,
+         true,
++        true,
+         Some(32),
+     )
+     .await
+@@ -376,11 +381,21 @@ async fn emits_frame_complete_and_coalesces_batch_inputs_without_client_lock() {
+     ));
+     assert!(matches!(
+         client.recv_event().await.unwrap(),
+-        VncEvent::FrameComplete
++        VncEvent::FrameComplete(FrameStats {
++            rects: 1,
++            raw_rects: 1,
++            raw_bytes: 16,
++            rx_bytes: 20,
++            ..
++        })
+     ));
+     assert!(matches!(
+         client.recv_event().await.unwrap(),
+-        VncEvent::FrameComplete
++        VncEvent::FrameComplete(FrameStats {
++            rects: 0,
++            rx_bytes: 4,
++            ..
++        })
+     ));
+ 
+     // Queue input_batch while another future is actively waiting on recv_event()
+@@ -432,6 +447,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
+         true,
+         false,
+         true,
++        false,
+         Some(32),
+     )
+     .await
+@@ -467,7 +483,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
+     ));
+     assert!(matches!(
+         client.recv_event().await.unwrap(),
+-        VncEvent::FrameComplete
++        VncEvent::FrameComplete(_)
+     ));
+ 
+     // Switch to 16-bit RGB565 and request a full refresh.
+@@ -512,7 +528,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
+     ));
+     assert!(matches!(
+         client.recv_event().await.unwrap(),
+-        VncEvent::FrameComplete
++        VncEvent::FrameComplete(_)
+     ));
+     client.close().await.unwrap();
+ }
+diff --git a/src/client/connector.rs b/src/client/connector.rs
+index a9c3ce0..8c48618 100644
+--- a/src/client/connector.rs
++++ b/src/client/connector.rs
+@@ -171,6 +171,7 @@ where
+                             connector.prefer_server_true_color_32,
+                             connector.is_apple_server,
+                             connector.emit_frame_complete,
++                            connector.measure_frame_bytes,
+                             connector.output_channel_capacity,
+                         )
+                         .await?,
+@@ -205,6 +206,7 @@ where
+     prefer_server_true_color_32: bool,
+     is_apple_server: bool,
+     emit_frame_complete: bool,
++    measure_frame_bytes: bool,
+     output_channel_capacity: Option<usize>,
+     encodings: Vec<VncEncoding>,
+ }
+@@ -252,6 +254,7 @@ where
+             prefer_server_true_color_32: false,
+             is_apple_server: false,
+             emit_frame_complete: false,
++            measure_frame_bytes: false,
+             output_channel_capacity: None,
+             encodings: Vec::new(),
+         }
+@@ -280,6 +283,12 @@ where
+         self
+     }
+ 
++    /// Count wire bytes and encoding usage in FrameComplete events.
++    pub fn measure_frame_bytes(mut self, enabled: bool) -> Self {
++        self.measure_frame_bytes = enabled;
++        self
++    }
++
+     /// Override the decoder event channel capacity (clamped to at least 2).
+     pub fn output_channel_capacity(mut self, capacity: usize) -> Self {
+         self.output_channel_capacity = Some(capacity.max(2));
+diff --git a/src/codec/mod.rs b/src/codec/mod.rs
+index 6c8e384..cf8f08d 100644
+--- a/src/codec/mod.rs
++++ b/src/codec/mod.rs
+@@ -1,11 +1,13 @@
+ mod cursor;
+ mod raw;
++mod rectangle_pool;
+ mod tight;
+ mod trle;
+ mod zlib;
+ mod zrle;
+ pub(crate) use cursor::Decoder as CursorDecoder;
+ pub(crate) use raw::Decoder as RawDecoder;
++pub(crate) use rectangle_pool::RectanglePool;
+ pub(crate) use tight::Decoder as TightDecoder;
+ pub(crate) use trle::Decoder as TrleDecoder;
+ pub(crate) use zrle::Decoder as ZrleDecoder;
+diff --git a/src/codec/raw.rs b/src/codec/raw.rs
+index 3a42e2e..b792f90 100644
+--- a/src/codec/raw.rs
++++ b/src/codec/raw.rs
+@@ -2,13 +2,13 @@ use crate::{PixelFormat, Rect, VncError, VncEvent};
+ use std::future::Future;
+ use tokio::io::{AsyncRead, AsyncReadExt};
+ 
+-use super::initialized_vec;
++use super::RectanglePool;
+ 
+-pub struct Decoder {}
++pub struct Decoder(RectanglePool);
+ 
+ impl Decoder {
+-    pub fn new() -> Self {
+-        Self {}
++    pub fn new(pool: RectanglePool) -> Self {
++        Self(pool)
+     }
+ 
+     pub async fn decode<S, F, Fut>(
+@@ -32,7 +32,7 @@ impl Decoder {
+         // +----------------------------+--------------+-------------+
+         let bpp = format.bits_per_pixel / 8;
+         let buffer_size = bpp as usize * rect.height as usize * rect.width as usize;
+-        let mut pixels = initialized_vec(buffer_size);
++        let mut pixels = self.0.take(buffer_size);
+         input.read_exact(&mut pixels).await?;
+         output_func(VncEvent::RawImage(*rect, pixels)).await?;
+         Ok(())
+diff --git a/src/codec/zlib.rs b/src/codec/zlib.rs
+index 3adae4c..0ed239c 100644
+--- a/src/codec/zlib.rs
++++ b/src/codec/zlib.rs
+@@ -164,6 +164,22 @@ impl<'a> ZlibReader<'a> {
+         }
+         Ok(())
+     }
++
++    /// Borrow a short contiguous span in the decoded buffer. A row crossing
++    /// a refill boundary uses caller-owned scratch space instead.
++    #[inline]
++    pub fn read_span<'b>(&'b mut self, scratch: &'b mut [u8]) -> std::io::Result<&'b [u8]> {
++        if self.pos == self.len {
++            self.refill()?;
++        }
++        if scratch.len() <= self.len - self.pos {
++            let start = self.pos;
++            self.pos += scratch.len();
++            return Ok(&self.buf[start..self.pos]);
++        }
++        self.read_bytes(scratch)?;
++        Ok(scratch)
++    }
+ }
+ 
+ impl Read for ZlibReader<'_> {
+diff --git a/src/codec/zrle.rs b/src/codec/zrle.rs
+index f5b805c..fd2df4f 100644
+--- a/src/codec/zrle.rs
++++ b/src/codec/zrle.rs
+@@ -3,7 +3,7 @@ use std::future::Future;
+ use tokio::io::{AsyncRead, AsyncReadExt};
+ use tracing::error;
+ 
+-use super::zlib::ZlibReader;
++use super::{zlib::ZlibReader, RectanglePool};
+ 
+ #[inline]
+ fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
+@@ -34,18 +34,48 @@ fn read_true_color(
+ }
+ 
+ #[inline]
+-fn copy_indexed(
+-    palette: &[u8],
+-    pixels: &mut Vec<u8>,
+-    bpp: usize,
+-    index: u8,
+-) -> Result<(), VncError> {
+-    let start = index as usize * bpp;
+-    let pixel = palette
++fn palette_color(palette: &[u8], bpp: usize, index: u8) -> Result<&[u8], VncError> {
++    let start = usize::from(index) * bpp;
++    palette
+         .get(start..start + bpp)
+-        .ok_or(VncError::InvalidImageData)?;
+-    pixels.extend_from_slice(pixel);
+-    Ok(())
++        .ok_or(VncError::InvalidImageData)
++}
++
++#[inline]
++fn fill_row(row: &mut [u8], color: &[u8]) {
++    match color {
++        &[a, b, c, d] => row.as_chunks_mut::<4>().0.fill([a, b, c, d]),
++        &[a, b] => row.as_chunks_mut::<2>().0.fill([a, b]),
++        &[a] => row.fill(a),
++        _ => unreachable!("validated pixel width"),
++    }
++}
++
++struct Tile<'a> {
++    pixels: &'a mut [u8],
++    stride: usize,
++    width: usize,
++    bpp: usize,
++}
++
++impl Tile<'_> {
++    fn rows(&mut self) -> impl Iterator<Item = &mut [u8]> {
++        let row_bytes = self.width * self.bpp;
++        self.pixels
++            .chunks_mut(self.stride)
++            .map(move |row| &mut row[..row_bytes])
++    }
++
++    fn fill_run(&mut self, mut offset: usize, mut len: usize, color: &[u8]) {
++        while len != 0 {
++            let column = offset % self.width;
++            let count = len.min(self.width - column);
++            let start = offset / self.width * self.stride + column * self.bpp;
++            fill_row(&mut self.pixels[start..start + count * self.bpp], color);
++            offset += count;
++            len -= count;
++        }
++    }
+ }
+ 
+ pub struct Decoder {
+@@ -53,17 +83,22 @@ pub struct Decoder {
+     zlib_data: Vec<u8>,
+     zlib_buf: Vec<u8>,
+     palette: Vec<u8>,
+-    tile_pixels: Vec<u8>,
++    rect_buffers: RectanglePool,
+ }
+ 
+ impl Decoder {
++    #[cfg(test)]
+     pub fn new() -> Self {
++        Self::with_pool(RectanglePool::default())
++    }
++
++    pub fn with_pool(rect_buffers: RectanglePool) -> Self {
+         Self {
+             decompressor: Some(flate2::Decompress::new(true)),
+             zlib_data: Vec::new(),
+             zlib_buf: Vec::new(),
+             palette: Vec::with_capacity(128 * 4),
+-            tile_pixels: Vec::with_capacity(64 * 64 * 4),
++            rect_buffers,
+         }
+     }
+ 
+@@ -124,7 +159,8 @@ impl Decoder {
+         let rect_w = usize::from(rect.width);
+         let rect_h = usize::from(rect.height);
+         let rect_stride = rect_w * bpp;
+-        let mut rect_pixels = vec![0u8; rect_stride * rect_h];
++        let mut rect_pixels = self.rect_buffers.take(rect_stride * rect_h);
++        let mut scratch = [0u8; 64 * 3];
+ 
+         let mut y = 0u16;
+         while y < rect.height {
+@@ -132,7 +168,16 @@ impl Decoder {
+             let mut x = 0u16;
+             while x < rect.width {
+                 let width = (rect.width - x).min(64);
+-                let pixel_count = usize::from(height) * usize::from(width);
++                let (w, h) = (usize::from(width), usize::from(height));
++                let pixel_count = w * h;
++                let start = usize::from(y) * rect_stride + usize::from(x) * bpp;
++                let end = start + (h - 1) * rect_stride + w * bpp;
++                let mut tile = Tile {
++                    pixels: &mut rect_pixels[start..end],
++                    stride: rect_stride,
++                    width: w,
++                    bpp,
++                };
+ 
+                 let control = reader.read_u8()?;
+                 let is_rle = control & 0x80 > 0;
+@@ -144,21 +189,31 @@ impl Decoder {
+                     self.palette.extend_from_slice(&px[..bpp]);
+                 }
+ 
+-                self.tile_pixels.clear();
+-                self.tile_pixels.reserve(pixel_count * bpp);
+                 match (is_rle, palette_size) {
+                     (false, 0) => {
+-                        // True Color pixels
+-                        for _ in 0..pixel_count {
+-                            let px = read_true_color(&mut reader, alpha_at_first, compressed_bpp)?;
+-                            self.tile_pixels.extend_from_slice(&px[..bpp]);
++                        for row in tile.rows() {
++                            if compressed_bpp == bpp {
++                                reader.read_bytes(row)?;
++                            } else {
++                                let wire =
++                                    reader.read_span(&mut scratch[..w * 3])?.as_chunks::<3>().0;
++                                let output = row.as_chunks_mut::<4>().0;
++                                if alpha_at_first {
++                                    for (pixel, &[a, b, c]) in output.iter_mut().zip(wire) {
++                                        *pixel = [255, a, b, c];
++                                    }
++                                } else {
++                                    for (pixel, &[a, b, c]) in output.iter_mut().zip(wire) {
++                                        *pixel = [a, b, c, 255];
++                                    }
++                                }
++                            }
+                         }
+                     }
+                     (false, 1) => {
+-                        // Color fill
+                         let color = self.palette.get(..bpp).ok_or(VncError::InvalidImageData)?;
+-                        for _ in 0..pixel_count {
+-                            self.tile_pixels.extend_from_slice(color);
++                        for row in tile.rows() {
++                            fill_row(row, color);
+                         }
+                     }
+                     (false, 2..=16) => {
+@@ -169,23 +224,15 @@ impl Decoder {
+                             5..=16 => 4,
+                             _ => unreachable!(),
+                         };
+-                        let mut encoded = reader.read_u8()?;
+                         let mask = (1 << bits_per_index) - 1;
+-
+-                        for row in 0..height {
+-                            let mut shift = 8 - bits_per_index;
+-                            for _ in 0..width {
+-                                if shift < 0 {
+-                                    shift = 8 - bits_per_index;
+-                                    encoded = reader.read_u8()?;
+-                                }
+-                                let idx = (encoded >> shift) & mask;
+-
+-                                copy_indexed(&self.palette, &mut self.tile_pixels, bpp, idx)?;
+-                                shift -= bits_per_index;
+-                            }
+-                            if shift < 8 - bits_per_index && row < height - 1 {
+-                                encoded = reader.read_u8()?;
++                        let row_len = (w * bits_per_index).div_ceil(8);
++                        for row in tile.rows() {
++                            let packed = reader.read_span(&mut scratch[..row_len])?;
++                            for (column, pixel) in row.chunks_exact_mut(bpp).enumerate() {
++                                let bit = column * bits_per_index;
++                                let index =
++                                    (packed[bit / 8] >> (8 - bits_per_index - bit % 8)) & mask;
++                                pixel.copy_from_slice(palette_color(&self.palette, bpp, index)?);
+                             }
+                         }
+                     }
+@@ -195,9 +242,7 @@ impl Decoder {
+                         while count < pixel_count {
+                             let px = read_true_color(&mut reader, alpha_at_first, compressed_bpp)?;
+                             let run_length = read_run_length(&mut reader, pixel_count - count)?;
+-                            for _ in 0..run_length {
+-                                self.tile_pixels.extend_from_slice(&px[..bpp]);
+-                            }
++                            tile.fill_run(count, run_length, &px[..bpp]);
+                             count += run_length;
+                         }
+                     }
+@@ -213,14 +258,8 @@ impl Decoder {
+                             } else {
+                                 1
+                             };
+-                            let start = usize::from(index) * bpp;
+-                            let color = self
+-                                .palette
+-                                .get(start..start + bpp)
+-                                .ok_or(VncError::InvalidImageData)?;
+-                            for _ in 0..run_length {
+-                                self.tile_pixels.extend_from_slice(color);
+-                            }
++                            let color = palette_color(&self.palette, bpp, index)?;
++                            tile.fill_run(count, run_length, color);
+                             count += run_length;
+                         }
+                     }
+@@ -230,14 +269,6 @@ impl Decoder {
+                     }
+                 }
+ 
+-                let tile_stride = usize::from(width) * bpp;
+-                let dst_x_off = usize::from(x) * bpp;
+-                for row in 0..usize::from(height) {
+-                    let src_start = row * tile_stride;
+-                    let dst_start = (usize::from(y) + row) * rect_stride + dst_x_off;
+-                    rect_pixels[dst_start..dst_start + tile_stride]
+-                        .copy_from_slice(&self.tile_pixels[src_start..src_start + tile_stride]);
+-                }
+                 x += width;
+             }
+             y += height;
+diff --git a/src/codec/zrle/tests.rs b/src/codec/zrle/tests.rs
+index d8b1236..0c5da5c 100644
+--- a/src/codec/zrle/tests.rs
++++ b/src/codec/zrle/tests.rs
+@@ -2,10 +2,12 @@ use super::*;
+ use std::sync::Mutex;
+ 
+ fn compress(compressor: &mut flate2::Compress, data: &[u8]) -> Vec<u8> {
+-    let mut output = Vec::with_capacity(1024);
++    let consumed = compressor.total_in();
++    let mut output = Vec::with_capacity(data.len() + data.len() / 100 + 128);
+     compressor
+         .compress_vec(data, &mut output, flate2::FlushCompress::Sync)
+         .unwrap();
++    assert_eq!(compressor.total_in() - consumed, data.len() as u64);
+     let mut packet = (output.len() as u32).to_be_bytes().to_vec();
+     packet.extend(output);
+     packet
+@@ -136,3 +138,131 @@ async fn multi_tile_zrle_rect_coalesces_into_single_raw_image_with_exact_layout(
+     assert_eq!(at(64, 64), &[100, 110, 120, 255]);
+     assert_eq!(at(99, 69), &[100, 110, 120, 255]);
+ }
++
++#[tokio::test]
++async fn direct_rows_handle_rgb565_runs_and_big_endian_padding() {
++    let mut big_endian = PixelFormat::bgra();
++    big_endian.big_endian_flag = 1;
++    for (format, data, wanted) in [
++        (
++            PixelFormat::rgb565(),
++            vec![128, 0x1f, 0x00, 5], // Six pixels, crossing the 3-pixel row.
++            vec![0x1f, 0x00].repeat(6),
++        ),
++        (
++            big_endian,
++            vec![
++                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
++            ],
++            vec![
++                255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255,
++                16, 17, 18,
++            ],
++        ),
++    ] {
++        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
++        let packet = compress(&mut compressor, &data);
++        Decoder::new()
++            .decode(
++                &format,
++                &Rect {
++                    x: 0,
++                    y: 0,
++                    width: 3,
++                    height: 2,
++                },
++                &mut packet.as_slice(),
++                &|event| {
++                    let VncEvent::RawImage(_, pixels) = event else {
++                        panic!("expected decoded pixels")
++                    };
++                    assert_eq!(pixels, wanted);
++                    async { Ok(()) }
++                },
++            )
++            .await
++            .unwrap();
++    }
++}
++
++// VNC_ZRLE_BENCH_FIXTURE optionally stores/reuses the exact compressed input
++// across backends. Time only decode, including the rectangle buffer handoff.
++#[tokio::test]
++#[ignore = "synthetic 4K benchmark; run in release mode"]
++async fn benchmark_4k_zrle() {
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 3840,
++        height: 2160,
++    };
++    let path = std::env::var_os("VNC_ZRLE_BENCH_FIXTURE").map(std::path::PathBuf::from);
++    let packet = if let Some(path) = path.as_ref().filter(|path| path.exists()) {
++        std::fs::read(path).unwrap()
++    } else {
++        let mut data = Vec::new();
++        for top in (0..usize::from(rect.height)).step_by(64) {
++            for left in (0..usize::from(rect.width)).step_by(64) {
++                let y_end = (top + 64).min(usize::from(rect.height));
++                let x_end = (left + 64).min(usize::from(rect.width));
++                if (top / 64 + left / 64) % 4 == 0 {
++                    data.extend_from_slice(&[1, 40, 70, 90]); // Solid UI tiles.
++                } else {
++                    data.push(0);
++                    for y in top..y_end {
++                        for x in left..x_end {
++                            data.extend_from_slice(&[
++                                ((x + y) / 4) as u8,
++                                ((x ^ y) / 2) as u8,
++                                (y * 3 + x * 5) as u8,
++                            ]);
++                        }
++                    }
++                }
++            }
++        }
++        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
++        let packet = compress(&mut compressor, &data);
++        if let Some(path) = path {
++            std::fs::write(path, &packet).unwrap();
++        }
++        packet
++    };
++    let pool = RectanglePool::default();
++    let mut samples = Vec::with_capacity(25);
++    for index in 0..27 {
++        // The fixture begins a fresh zlib stream on each iteration.
++        let mut decoder = Decoder::with_pool(pool.clone());
++        let started = std::time::Instant::now();
++        decoder
++            .decode(
++                &PixelFormat::rgba(),
++                &rect,
++                &mut packet.as_slice(),
++                &|event| {
++                    let VncEvent::RawImage(_, pixels) = event else {
++                        panic!("expected decoded pixels")
++                    };
++                    assert_eq!(
++                        pixels.len(),
++                        usize::from(rect.width) * usize::from(rect.height) * 4
++                    );
++                    std::hint::black_box(&pixels);
++                    pool.recycle(pixels);
++                    async { Ok(()) }
++                },
++            )
++            .await
++            .unwrap();
++        if index >= 2 {
++            samples.push(started.elapsed().as_secs_f64() * 1000.0);
++        }
++    }
++    samples.sort_by(f64::total_cmp);
++    eprintln!(
++        "4K ZRLE bytes={} decode_p50_ms={:.2} decode_p95_ms={:.2}",
++        packet.len(),
++        samples[12],
++        samples[23]
++    );
++}
+diff --git a/src/event.rs b/src/event.rs
+index dd0a643..8c97975 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -30,6 +30,20 @@ impl From<(u16, u16)> for Screen {
+ type SrcRect = Rect;
+ type DstRect = Rect;
+ 
++/// Counters for one decoded FramebufferUpdate. Encoding byte counts include
++/// each rectangle's 12-byte header; total bytes also includes the update header.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct FrameStats {
++    pub rects: u32,
++    pub rx_bytes: u64,
++    pub raw_rects: u32,
++    pub raw_bytes: u64,
++    pub zrle_rects: u32,
++    pub zrle_bytes: u64,
++    pub copyrect_rects: u32,
++    pub copyrect_bytes: u64,
++}
++
+ /// Events generated by the [crate::VncClient]
+ ///
+ #[non_exhaustive]
+@@ -61,7 +75,7 @@ pub enum VncEvent {
+     RawImage(Rect, ImageData),
+     /// Emitted once all rectangles in a server `FramebufferUpdate` have been decoded
+     /// (when enabled via `VncConnector::emit_frame_complete`).
+-    FrameComplete,
++    FrameComplete(FrameStats),
+     /// Copy image data from the second rect to the first
+     ///
+     Copy(DstRect, SrcRect),
+diff --git a/src/codec/rectangle_pool.rs b/src/codec/rectangle_pool.rs
+new file mode 100644
+index 0000000..0d3b766
+--- /dev/null
++++ b/src/codec/rectangle_pool.rs
+@@ -0,0 +1,69 @@
++use std::sync::{Arc, Mutex};
++
++// Keep at most one full 24M-pixel/32bpp rectangle or two smaller
++// rectangles. Reusing small tiles is cheaper than taking the pool lock.
++const MIN_POOLED: usize = 64 * 1024;
++const MAX_RETAINED: usize = 96_000_000;
++
++#[derive(Clone, Default)]
++pub(crate) struct RectanglePool(Arc<Mutex<Vec<Vec<u8>>>>);
++
++impl RectanglePool {
++    pub fn take(&self, len: usize) -> Vec<u8> {
++        if len >= MIN_POOLED {
++            let mut pool = self
++                .0
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            if let Some(index) = pool.iter().position(|buffer| {
++                let capacity = buffer.capacity();
++                capacity >= len && capacity <= len.saturating_mul(2)
++            }) {
++                let mut buffer = pool.remove(index);
++                drop(pool);
++                buffer.resize(len, 0);
++                return buffer;
++            }
++        }
++        vec![0; len]
++    }
++
++    pub fn recycle(&self, buffer: Vec<u8>) {
++        if buffer.len() < MIN_POOLED || buffer.capacity() > MAX_RETAINED {
++            return;
++        }
++        let mut pool = self
++            .0
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        pool.push(buffer);
++        pool.sort_unstable_by_key(Vec::capacity);
++        while pool.len() > 2 || pool.iter().map(Vec::capacity).sum::<usize>() > MAX_RETAINED {
++            pool.remove(0);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn returns_the_same_allocation_and_bounds_cached_rectangles() {
++        let pool = RectanglePool::default();
++        let first = pool.take(2 * MIN_POOLED);
++        let address = first.as_ptr();
++        pool.recycle(first);
++        let reused = pool.take(2 * MIN_POOLED);
++        assert_eq!(reused.as_ptr(), address);
++        let second = pool.take(3 * MIN_POOLED);
++        let third = pool.take(4 * MIN_POOLED);
++        pool.recycle(reused);
++        pool.recycle(second);
++        pool.recycle(third);
++        assert_eq!(pool.0.lock().unwrap().len(), 2);
++        assert_eq!(pool.take(3 * MIN_POOLED).capacity(), 3 * MIN_POOLED);
++        pool.recycle(vec![0; MIN_POOLED / 2]);
++        assert_eq!(pool.0.lock().unwrap().len(), 1);
++    }
++}

@@ -25,6 +25,23 @@ fn opaque([r, g, b, _]: [u8; 4]) -> [u8; 4] {
     [r, g, b, 255]
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OpaquePixels {
+    Rgba,
+    #[cfg(target_os = "macos")]
+    Bgra,
+}
+
+impl OpaquePixels {
+    fn rgba(self, pixel: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Rgba => pixel,
+            #[cfg(target_os = "macos")]
+            Self::Bgra => [pixel[2], pixel[1], pixel[0], pixel[3]],
+        }
+    }
+}
+
 pub(crate) struct FrameDelivery {
     pub frame: DesktopFrame,
     pub gpu: Option<Box<dyn GpuPresentedFrame>>,
@@ -112,7 +129,7 @@ impl FrameEncoder {
             image.height(),
             image.data(),
             after,
-            image.is_opaque_rgba(),
+            image.is_opaque_rgba().then_some(OpaquePixels::Rgba),
         )
     }
 
@@ -153,14 +170,75 @@ impl FrameEncoder {
         resized
     }
 
-    pub fn snapshot_opaque_rgba(
+    pub fn snapshot_opaque(
         &mut self,
         width: u16,
         height: u16,
         pixels: &[u8],
         after: u32,
+        layout: OpaquePixels,
     ) -> DesktopFrame {
-        self.snapshot_pixels(width, height, pixels, after, true)
+        self.snapshot_pixels(width, height, pixels, after, Some(layout))
+    }
+
+    /// Metadata for an upload that reads directly from a full framebuffer.
+    /// Cursor-only updates still carry no bitmap or tile metadata.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub fn snapshot_source(&mut self, width: u16, height: u16, after: u32) -> DesktopFrame {
+        let resized = self.resize(width, height);
+        let need_base = resized || after != self.sequence;
+        let full = need_base || self.dirty.iter().all(|&dirty| dirty);
+        let tiles = if full {
+            Vec::new()
+        } else {
+            self.dirty
+                .iter()
+                .enumerate()
+                .filter(|(_, dirty)| **dirty)
+                .map(|(index, _)| {
+                    let (x, y, width, height) = self.tile_at(index);
+                    DesktopTile {
+                        x,
+                        y,
+                        width,
+                        height,
+                        source_x: x,
+                        source_y: y,
+                    }
+                })
+                .collect()
+        };
+        let has_pixels = full || !tiles.is_empty();
+        let cursor = if need_base || self.cursor_dirty {
+            self.cursor.clone()
+        } else {
+            None
+        };
+        self.dirty.fill(false);
+        self.cursor_dirty = false;
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        DesktopFrame {
+            sequence: self.sequence,
+            width,
+            height,
+            bitmap_width: if has_pixels { width } else { 0 },
+            bitmap_height: if has_pixels { height } else { 0 },
+            rgba: Vec::new(),
+            tiles,
+            cursor,
+            texture_id: None,
+        }
+    }
+
+    fn tile_at(&self, index: usize) -> (u16, u16, u16, u16) {
+        let x = (index % self.columns) as u16 * TILE_SIZE;
+        let y = (index / self.columns) as u16 * TILE_SIZE;
+        (
+            x,
+            y,
+            TILE_SIZE.min(self.width - x),
+            TILE_SIZE.min(self.height - y),
+        )
     }
 
     fn snapshot_pixels(
@@ -169,7 +247,7 @@ impl FrameEncoder {
         height: u16,
         pixels: &[u8],
         after: u32,
-        known_opaque: bool,
+        layout: Option<OpaquePixels>,
     ) -> DesktopFrame {
         let resized = self.resize(width, height);
         // A cancelled poll may have consumed an atlas. Recover every tile when
@@ -185,7 +263,7 @@ impl FrameEncoder {
 
         if full || self.dirty.iter().all(|&dirty| dirty) {
             self.dirty.fill(false);
-            let rgba = if known_opaque {
+            let rgba = if matches!(layout, Some(OpaquePixels::Rgba)) {
                 pixels.to_vec()
             } else {
                 pixels
@@ -193,7 +271,7 @@ impl FrameEncoder {
                     .0
                     .iter()
                     .copied()
-                    .map(opaque)
+                    .map(|pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel)))
                     .collect::<Vec<_>>()
                     .into_flattened()
             };
@@ -250,10 +328,7 @@ impl FrameEncoder {
         let input_stride = usize::from(self.width) * 4;
         let output_stride = usize::from(bitmap_width) * 4;
         for (slot, index) in dirty.into_iter().enumerate() {
-            let x = (index % self.columns) as u16 * TILE_SIZE;
-            let y = (index / self.columns) as u16 * TILE_SIZE;
-            let width = TILE_SIZE.min(self.width - x);
-            let height = TILE_SIZE.min(self.height - y);
+            let (x, y, width, height) = self.tile_at(index);
             let source_x = (slot % atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
             let source_y = (slot / atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
             let col = usize::from(x);
@@ -270,15 +345,17 @@ impl FrameEncoder {
                 let left = source[col.saturating_sub(1)];
                 let right = source[(col + cols).min(source.len() - 1)];
                 let row = &source[col..col + cols];
-                if known_opaque {
+                if matches!(layout, Some(OpaquePixels::Rgba)) {
                     target[0] = left;
                     target[cols + 1] = right;
                     target[1..cols + 1].copy_from_slice(row);
                 } else {
-                    target[0] = opaque(left);
-                    target[cols + 1] = opaque(right);
+                    let convert =
+                        |pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel));
+                    target[0] = convert(left);
+                    target[cols + 1] = convert(right);
                     for (to, &from) in target[1..cols + 1].iter_mut().zip(row) {
-                        *to = opaque(from);
+                        *to = convert(from);
                     }
                 }
             }
@@ -427,5 +504,24 @@ mod tests {
         assert!(cursor.tiles.is_empty());
         assert_eq!(cursor.cursor.unwrap().kind, 1);
         assert!(!encoder.ready(cursor.sequence));
+    }
+
+    #[test]
+    fn source_snapshot_keeps_tile_coordinates_and_recovers_a_missed_base() {
+        let mut encoder = FrameEncoder::new(260, 130);
+        let first = encoder.snapshot_source(260, 130, 0);
+        assert_eq!((first.bitmap_width, first.bitmap_height), (260, 130));
+        assert!(first.rgba.is_empty() && first.tiles.is_empty());
+        encoder.damage_region(256, 128, 4, 2);
+        let patch = encoder.snapshot_source(260, 130, first.sequence);
+        let [tile] = patch.tiles.as_slice() else {
+            panic!("expected one dirty tile")
+        };
+        assert_eq!((tile.x, tile.y, tile.width, tile.height), (256, 128, 4, 2));
+        assert_eq!((tile.source_x, tile.source_y), (256, 128));
+        assert!(patch.rgba.is_empty());
+        let resync = encoder.snapshot_source(260, 130, first.sequence);
+        assert_eq!((resync.bitmap_width, resync.bitmap_height), (260, 130));
+        assert!(resync.tiles.is_empty());
     }
 }

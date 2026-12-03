@@ -92,6 +92,17 @@ future IronRDP rebases:
     - Pools patch uploads and separates GPU completion from frame composition.
     - Holds D3D11 output slots until the frame consumer releases its lease.
     - Probes DXVA support and lets hardware decode failures request fresh output.
+11. `0011-vnc-rs-reuse-frame-buffers.patch` (on the PagaShell `vnc-rs 0.6.0` snapshot)
+    - Passes socket reads as `Bytes` and bounds pending chunks.
+    - Recycles Raw and ZRLE rectangles within a two-buffer memory budget and
+      decodes ZRLE tiles directly into their destination rows.
+    - Emits opt-in per-update wire and encoding counters, with regressions for
+      fragmented input, row layout, and buffer reuse.
+12. `0012-vnc-rs-extended-encodings-and-updates.patch` (after patch 0011)
+    - Adds Hextile, RFB Zlib, and 16-/32-bit Tight decoding in the negotiated
+      pixel order, including a bounded JPEG decoder based on `zune-jpeg`.
+    - Adds live encoding priorities and compression/quality hints, plus
+      ContinuousUpdates and Fence negotiation, messages, and frame counters.
 
 ## Local `netstack-smoltcp` patches (`rust/vendor/netstack-smoltcp/`)
 
@@ -113,3 +124,21 @@ classic GDI caches/orders, and capability negotiation. When rebasing onto a
 newer IronRDP commit, apply or drop merged patches from `rust/vendor/patches/`,
 update all vendored `Cargo.toml` manifests to the new commit hash together, and
 refresh `rust/Cargo.lock`.
+
+The ignored `benchmark_4k_zrle` test in `vnc-rs` measures decoding into a
+rectangle buffer using a synthetic 3840×2160 update. Run it in release mode
+with `-- --ignored --nocapture`. Set `VNC_ZRLE_BENCH_FIXTURE` to a scratch file
+to save the compressed input on the first run and feed the same bytes to later
+runs, including a run with `--features flate2/zlib-rs` on the vendor manifest.
+
+On the development Mac, 25 samples of the same 17.8 MB packet gave the
+following timings (ms). These cover decoding and the buffer handoff.
+
+| Decoder | P50 | P95 |
+|---|---:|---:|
+| Previous decoder with miniz_oxide | 73.23 | 74.35 |
+| Direct rows and buffer reuse with miniz_oxide | 37.48 | 41.28 |
+| Direct rows and buffer reuse with zlib-rs 0.6.9 | 39.50 | 40.02 |
+
+Keep the existing miniz_oxide backend: zlib-rs did not offer a clear win on
+this fixture.

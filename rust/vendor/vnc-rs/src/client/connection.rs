@@ -1,25 +1,30 @@
-use futures::TryStreamExt;
+use bytes::{Bytes, BytesMut};
 use tokio_stream::wrappers::ReceiverStream;
 
 use std::{
     future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
+    task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{
         mpsc::{channel, error::TryRecvError, Receiver, Sender},
         oneshot, Mutex,
     },
 };
-use tokio_util::compat::*;
+use tokio_util::io::StreamReader;
 use tracing::*;
 
-use crate::{codec, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event};
-const NETWORK_CHANNEL_SIZE: usize = 4096;
+use crate::{
+    codec, EncodingHints, FrameStats, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event,
+};
+const READ_CHUNK_SIZE: usize = 128 * 1024;
+const NETWORK_CHANNEL_SIZE: usize = 32;
 const INPUT_CHANNEL_SIZE: usize = 4096;
 const OUTPUT_CHANNEL_SIZE: usize = 2;
 
@@ -30,7 +35,7 @@ use tokio::spawn;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::spawn_local as spawn;
 
-use super::messages::{ClientMsg, ServerMsg};
+use super::messages::{ClientMsg, ServerMsg, FENCE_BLOCK_BEFORE, FENCE_REQUEST};
 use super::resize::DesktopState;
 
 struct ImageRect {
@@ -106,6 +111,20 @@ struct VncInner {
     closed: Arc<AtomicBool>,
 }
 
+pub(super) struct EncodingPreferences {
+    pub(super) order: Vec<VncEncoding>,
+    pub(super) hints: EncodingHints,
+}
+
+impl From<Vec<VncEncoding>> for EncodingPreferences {
+    fn from(order: Vec<VncEncoding>) -> Self {
+        Self {
+            order,
+            hints: EncodingHints::default(),
+        }
+    }
+}
+
 fn build_input_message(
     screen: &AtomicU32,
     closed: &AtomicBool,
@@ -157,9 +176,9 @@ impl VncInner {
         mut stream: S,
         shared: bool,
         mut pixel_format: Option<PixelFormat>,
-        encodings: Vec<VncEncoding>,
+        preferences: EncodingPreferences,
         prefer_server_true_color_32: bool,
-        emit_frame_complete: bool,
+        options: DecodeOptions,
         output_channel_capacity: Option<usize>,
     ) -> Result<Self, VncError>
     where
@@ -197,8 +216,14 @@ impl VncInner {
         let desktop = Arc::new(DesktopState::default());
         let decoder_desktop = Arc::clone(&desktop);
         let network_desktop = Arc::clone(&desktop);
+        let EncodingPreferences {
+            order: encodings,
+            hints,
+        } = preferences;
         trace!("client encodings: {:?}", encodings);
-        send_client_encoding(&mut stream, encodings.clone()).await?;
+        ClientMsg::SetEncodings(encodings.clone(), hints)
+            .write(&mut stream)
+            .await?;
 
         trace!("Require the first frame");
         input_ch_tx
@@ -216,10 +241,7 @@ impl VncInner {
         // start the decoding thread
         spawn(async move {
             trace!("Decoding thread starts");
-            let mut conn_ch_rx = {
-                let conn_ch_rx = ReceiverStream::new(conn_ch_rx).into_async_read();
-                FuturesAsyncReadCompatExt::compat(conn_ch_rx)
-            };
+            let mut conn_ch_rx = StreamReader::new(ReceiverStream::new(conn_ch_rx));
 
             let output_func = |e| async {
                 output_ch_tx.send(e).await?;
@@ -234,7 +256,7 @@ impl VncInner {
                 &encodings,
                 &decoder_screen,
                 &decoder_desktop,
-                emit_frame_complete,
+                options,
             )
             .await;
             // Release the network worker and fail any pending resize before waiting
@@ -332,6 +354,8 @@ pub struct VncClient {
     desktop: Arc<DesktopState>,
     input_ch: Sender<ClientMsg>,
     is_apple_server: bool,
+    rect_buffers: codec::RectanglePool,
+    encodings: Arc<[VncEncoding]>,
 }
 
 impl VncClient {
@@ -353,6 +377,7 @@ impl VncClient {
             false,
             false,
             false,
+            false,
             None,
         )
         .await
@@ -363,22 +388,30 @@ impl VncClient {
         stream: S,
         shared: bool,
         pixel_format: Option<PixelFormat>,
-        encodings: Vec<VncEncoding>,
+        preferences: impl Into<EncodingPreferences>,
         prefer_server_true_color_32: bool,
         is_apple_server: bool,
         emit_frame_complete: bool,
+        measure_frame_bytes: bool,
         output_channel_capacity: Option<usize>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let rect_buffers = codec::RectanglePool::default();
+        let preferences = preferences.into();
+        let encodings = Arc::from(preferences.order.as_slice());
         let inner = VncInner::new(
             stream,
             shared,
             pixel_format,
-            encodings,
+            preferences,
             prefer_server_true_color_32,
-            emit_frame_complete,
+            DecodeOptions {
+                emit_frame_complete,
+                measure_frame_bytes,
+                rect_buffers: rect_buffers.clone(),
+            },
             output_channel_capacity,
         )
         .await?;
@@ -391,12 +424,19 @@ impl VncClient {
             input_ch: inner.input_ch.clone(),
             inner: Arc::new(Mutex::new(inner)),
             is_apple_server,
+            rect_buffers,
+            encodings,
         })
     }
 
     /// Whether the remote VNC server identified as Apple Screen Sharing / Remote Desktop.
     pub fn is_apple_server(&self) -> bool {
         self.is_apple_server
+    }
+
+    /// Return a consumed RawImage buffer for reuse by rectangle decoders.
+    pub fn recycle_rect_pixels(&self, pixels: Vec<u8>) {
+        self.rect_buffers.recycle(pixels);
     }
 
     /// Currently active decoder pixel format.
@@ -424,6 +464,61 @@ impl VncClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = pf;
         permit.send(ClientMsg::SetPixelFormat(pf));
+        Ok(())
+    }
+
+    /// Reorder the advertised encodings and change hints without changing the
+    /// decoder's allowlist. Previously queued rectangles remain valid.
+    pub async fn set_encodings(
+        &self,
+        order: Vec<VncEncoding>,
+        hints: EncodingHints,
+    ) -> Result<(), VncError> {
+        if order.len() != self.encodings.len()
+            || !self.encodings.iter().all(|e| order.contains(e))
+            || !order.iter().all(|e| self.encodings.contains(e))
+        {
+            return Err(VncError::InvalidImageData);
+        }
+        let _ = hints.wire_values()?;
+        self.queue_message(ClientMsg::SetEncodings(order, hints))
+            .await
+    }
+
+    /// Call only after the peer has sent EndOfContinuousUpdates to advertise support.
+    pub async fn set_continuous_updates(&self, enable: bool) -> Result<(), VncError> {
+        let (width, height) = unpack_screen(self.screen.load(Ordering::Acquire));
+        self.queue_message(ClientMsg::ContinuousUpdates {
+            enable,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        })
+        .await
+    }
+
+    /// Respond after the consumer has processed events preceding the fence.
+    /// SyncNext and BlockAfter are cleared because processing is asynchronous.
+    pub async fn reply_to_fence(&self, flags: u32, payload: Vec<u8>) -> Result<(), VncError> {
+        if flags & FENCE_REQUEST == 0 {
+            return Ok(());
+        }
+        self.queue_message(ClientMsg::Fence {
+            flags: flags & FENCE_BLOCK_BEFORE,
+            payload,
+        })
+        .await
+    }
+
+    async fn queue_message(&self, message: ClientMsg) -> Result<(), VncError> {
+        let permit = self.input_ch.reserve().await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(VncError::ClientNotRunning);
+        }
+        permit.send(message);
         Ok(())
     }
 
@@ -508,6 +603,8 @@ impl Clone for VncClient {
             desktop: Arc::clone(&self.desktop),
             input_ch: self.input_ch.clone(),
             is_apple_server: self.is_apple_server,
+            rect_buffers: self.rect_buffers.clone(),
+            encodings: Arc::clone(&self.encodings),
         }
     }
 }
@@ -587,17 +684,6 @@ where
     Ok((name, (screen_width, screen_height)))
 }
 
-async fn send_client_encoding<S>(
-    stream: &mut S,
-    encodings: Vec<VncEncoding>,
-) -> Result<(), VncError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    ClientMsg::SetEncodings(encodings).write(stream).await?;
-    Ok(())
-}
-
 #[cfg(test)]
 async fn asycn_vnc_read_loop<S, F, Fut>(
     stream: &mut S,
@@ -622,7 +708,7 @@ where
         encodings,
         screen,
         desktop,
-        false,
+        DecodeOptions::default(),
     )
     .await
 }
@@ -636,7 +722,7 @@ async fn asycn_vnc_read_loop_with_options<S, F, Fut>(
     encodings: &[VncEncoding],
     screen: &AtomicU32,
     desktop: &DesktopState,
-    emit_frame_complete: bool,
+    options: DecodeOptions,
 ) -> Result<(), VncError>
 where
     S: AsyncRead + Unpin,
@@ -653,28 +739,57 @@ where
             encodings,
             screen,
             desktop,
-            emit_frame_complete,
+            options,
         ) => result,
     }
 }
 
+#[derive(Default)]
+struct DecodeOptions {
+    emit_frame_complete: bool,
+    measure_frame_bytes: bool,
+    rect_buffers: codec::RectanglePool,
+}
+
+struct WireReader<'a, S> {
+    stream: &'a mut S,
+    bytes: Option<u64>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WireReader<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut *self.stream).poll_read(cx, buffer);
+        if let Some(bytes) = &mut self.bytes {
+            *bytes += (buffer.filled().len() - before) as u64;
+        }
+        result
+    }
+}
+
 async fn read_vnc_messages<S, F, Fut>(
-    stream: &mut S,
+    input: &mut S,
     shared_pf: &std::sync::Mutex<PixelFormat>,
     output_func: &F,
     encodings: &[VncEncoding],
     shared_screen: &AtomicU32,
     desktop: &DesktopState,
-    emit_frame_complete: bool,
+    options: DecodeOptions,
 ) -> Result<(), VncError>
 where
     S: AsyncRead + Unpin,
     F: Fn(VncEvent) -> Fut,
     Fut: Future<Output = Result<(), VncError>>,
 {
-    let mut raw_decoder = codec::RawDecoder::new();
-    let mut zrle_decoder = codec::ZrleDecoder::new();
-    let mut tight_decoder = codec::TightDecoder::new();
+    let mut raw_decoder = codec::RawDecoder::new(options.rect_buffers.clone());
+    let mut zrle_decoder = codec::ZrleDecoder::with_pool(options.rect_buffers.clone());
+    let mut tight_decoder = codec::TightDecoder::with_pool(options.rect_buffers.clone());
+    let mut zlib_decoder = codec::ZlibDecoder::new(options.rect_buffers.clone());
+    let mut hextile_decoder = codec::HextileDecoder::new(options.rect_buffers);
     let mut trle_decoder = codec::TrleDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
     let mut screen = unpack_screen(shared_screen.load(Ordering::Acquire));
@@ -682,8 +797,13 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    let stream = &mut WireReader {
+        stream: input,
+        bytes: options.measure_frame_bytes.then_some(0),
+    };
     // main decoding loop
     loop {
+        let message_start = stream.bytes.unwrap_or(0);
         let server_msg = ServerMsg::read(stream).await?;
         trace!("Server message got: {:?}", server_msg);
         match server_msg {
@@ -698,7 +818,9 @@ where
                 let pf = &active_pf;
                 let mut updates = crate::desktop::UpdateBatch::default();
                 let mut framebuffer_changed = false;
+                let mut stats = FrameStats::default();
                 for _ in 0..rect_num {
+                    let rect_start = stream.bytes.unwrap_or(0);
                     let rect = ImageRect::read(stream).await?;
                     if rect.encoding != VncEncoding::Raw && !encodings.contains(&rect.encoding) {
                         return Err(VncError::InvalidImageData);
@@ -724,6 +846,7 @@ where
                         framebuffer_changed = true;
                     }
 
+                    let last_rect = rect.encoding == VncEncoding::LastRectPseudo;
                     match rect.encoding {
                         VncEncoding::Raw => {
                             raw_decoder
@@ -739,10 +862,22 @@ where
                             crate::limits::rectangle(&src_rect, screen)?;
                             output_func(VncEvent::Copy(rect.rect, src_rect)).await?;
                         }
-                        VncEncoding::Tight => {
-                            tight_decoder
+                        VncEncoding::Hextile => {
+                            hextile_decoder
                                 .decode(pf, &rect.rect, stream, output_func)
                                 .await?;
+                        }
+                        VncEncoding::Zlib => {
+                            zlib_decoder
+                                .decode(pf, &rect.rect, stream, output_func)
+                                .await?;
+                        }
+                        VncEncoding::Tight => {
+                            let jpeg = tight_decoder
+                                .decode(pf, &rect.rect, stream, output_func)
+                                .await?;
+                            stats.tight_rects += 1;
+                            stats.tight_jpeg_rects += u32::from(jpeg);
                         }
                         VncEncoding::Trle => {
                             trle_decoder
@@ -778,13 +913,56 @@ where
                             ))
                             .await?;
                         }
-                        VncEncoding::LastRectPseudo => {
-                            break;
-                        }
-                        VncEncoding::ExtendedClipboardPseudo => {
-                            // Negotiation is confirmed by CutText, never a rectangle.
+                        VncEncoding::LastRectPseudo => {}
+                        VncEncoding::ExtendedClipboardPseudo
+                        | VncEncoding::ContinuousUpdatesPseudo
+                        | VncEncoding::FencePseudo => {
+                            // Negotiation is confirmed by server messages, never a rectangle.
                             return Err(VncError::InvalidImageData);
                         }
+                    }
+                    if matches!(
+                        rect.encoding,
+                        VncEncoding::Raw
+                            | VncEncoding::CopyRect
+                            | VncEncoding::Hextile
+                            | VncEncoding::Zlib
+                            | VncEncoding::Tight
+                            | VncEncoding::Trle
+                            | VncEncoding::Zrle
+                    ) {
+                        stats.pixel_rects += 1;
+                    }
+                    if let Some(end) = stream.bytes {
+                        stats.rects += 1;
+                        let len = end - rect_start;
+                        match rect.encoding {
+                            VncEncoding::Raw => {
+                                stats.raw_rects += 1;
+                                stats.raw_bytes += len;
+                            }
+                            VncEncoding::Zrle => {
+                                stats.zrle_rects += 1;
+                                stats.zrle_bytes += len;
+                            }
+                            VncEncoding::CopyRect => {
+                                stats.copyrect_rects += 1;
+                                stats.copyrect_bytes += len;
+                            }
+                            VncEncoding::Tight => stats.tight_bytes += len,
+                            VncEncoding::Zlib => {
+                                stats.zlib_rects += 1;
+                                stats.zlib_bytes += len;
+                            }
+                            VncEncoding::Hextile => {
+                                stats.hextile_rects += 1;
+                                stats.hextile_bytes += len;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if last_rect {
+                        break;
                     }
                 }
                 for update in updates.into_updates() {
@@ -795,8 +973,9 @@ where
                     desktop.observe(&update);
                     output_func(VncEvent::DesktopUpdate(update)).await?;
                 }
-                if emit_frame_complete {
-                    output_func(VncEvent::FrameComplete).await?;
+                if options.emit_frame_complete {
+                    stats.rx_bytes = stream.bytes.unwrap_or(0) - message_start;
+                    output_func(VncEvent::FrameComplete(stats)).await?;
                 }
             }
             ServerMsg::SetColorMapEntries => {}
@@ -810,6 +989,19 @@ where
                 output_func(VncEvent::Clipboard(message)).await?;
             }
             ServerMsg::Clipboard(None) => {}
+            ServerMsg::EndOfContinuousUpdates
+                if encodings.contains(&VncEncoding::ContinuousUpdatesPseudo) =>
+            {
+                output_func(VncEvent::EndOfContinuousUpdates).await?;
+            }
+            ServerMsg::Fence { flags, payload }
+                if encodings.contains(&VncEncoding::FencePseudo) =>
+            {
+                output_func(VncEvent::Fence { flags, payload }).await?;
+            }
+            ServerMsg::EndOfContinuousUpdates | ServerMsg::Fence { .. } => {
+                return Err(VncError::WrongServerMessage)
+            }
         }
     }
 }
@@ -817,33 +1009,38 @@ where
 async fn async_connection_process_loop<S>(
     mut stream: S,
     mut input_ch: Receiver<ClientMsg>,
-    conn_ch: Sender<std::io::Result<Vec<u8>>>,
+    conn_ch: Sender<std::io::Result<Bytes>>,
     mut stop_ch: oneshot::Receiver<()>,
 ) -> Result<(), VncError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buffer = vec![0u8; 131_072];
+    let mut buffer = BytesMut::with_capacity(READ_CHUNK_SIZE);
     let mut write_buf = Vec::with_capacity(256);
-    let mut pending = 0;
 
     loop {
         tokio::select! {
             _ = &mut stop_ch => break,
             _ = conn_ch.closed() => break,
-            permit = conn_ch.reserve(), if pending > 0 => {
+            permit = conn_ch.reserve(), if !buffer.is_empty() => {
                 match permit {
                     Ok(permit) => {
-                        permit.send(Ok(buffer[..pending].to_vec()));
-                        pending = 0;
+                        permit.send(Ok(buffer.split().freeze()));
+                        // Reuse the unsplit tail for small reads. Keep any one
+                        // queued chunk bounded even after BytesMut grows.
+                        if buffer.capacity() < READ_CHUNK_SIZE / 8 {
+                            buffer.reserve(READ_CHUNK_SIZE);
+                        }
                     }
                     Err(_) => break,
                 }
             }
-            result = stream.read(&mut buffer), if pending == 0 => {
+            result = async {
+                (&mut stream).take(READ_CHUNK_SIZE as u64).read_buf(&mut buffer).await
+            }, if buffer.is_empty() => {
                 match result {
                     Ok(0) | Err(_) => break,
-                    Ok(length) => pending = length,
+                    Ok(_) => {}
                 }
             }
             message = input_ch.recv() => {

@@ -171,9 +171,6 @@
 //!             VncEvent::Copy(dst, src) => {
 //!                 self.copy(dst, src)?;
 //!             }
-//!             VncEvent::JpegImage(_rect, _data) => {
-//!                 tracing::warn!("Jpeg event got, but ignore it");
-//!             }
 //!             VncEvent::SetCursor(rect, data) => {
 //!                 if rect.width != 0 {
 //!                     self.draw(rect, data)?;

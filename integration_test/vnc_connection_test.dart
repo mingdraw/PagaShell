@@ -34,15 +34,21 @@ void main() {
     );
   });
 
-  test('原生 VNC：密码握手、RGBA 帧、键鼠及断开回路', () async {
+  test('原生 VNC：原生 BGRA 纹理或 RGBA 回退、持久帧流、键鼠及断开', () async {
     const width = 1280;
     const height = 800;
+    final textureSetting =
+        Platform.environment['PAGASHELL_RDP_TEXTURE'] ??
+        const String.fromEnvironment('PAGASHELL_RDP_TEXTURE');
+    final expectTexture = textureSetting != '0' && textureSetting != 'false';
     final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     Socket? peer;
     VncEngineSession? desktop;
     StreamIterator<RdpFrame>? frames;
     final inputReceived = Completer<List<List<int>>>();
     final disconnected = Completer<void>();
+    final prefetched = Completer<void>();
+    var incrementalRequests = 0;
     final worker = () async {
       peer = await listener.first;
       final reader = _SocketReader(peer!);
@@ -78,21 +84,19 @@ void main() {
           32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
           0, 0, 0, 4, 116, 101, 115, 116, // Desktop name "test".
         ]);
-        final format = await reader.read(20);
-        expect(format.first, 0);
-        expect(format.sublist(14, 17), [0, 8, 16]);
         expect(await reader.read(2), [2, 0]); // SetEncodings.
         final count = ByteData.sublistView(await reader.read(2)).getUint16(0);
         await reader.read(count * 4);
+        expect((await reader.read(10)).sublist(0, 2), [3, 0]);
         peer!.add([
           0, 0, 0, 1, // FramebufferUpdate: one Raw rectangle.
           0, 0, 0, 0, width >> 8, width & 255, height >> 8, height & 255,
           0, 0, 0, 0,
         ]);
         final pixels = Uint8List(width * height * 4);
-        pixels[0] = 255;
+        pixels[2] = 255;
         pixels[5] = 255;
-        pixels[pixels.length - 2] = 255;
+        pixels[pixels.length - 4] = 255;
         peer!.add(pixels);
         final inputs = <List<int>>[];
         while (true) {
@@ -104,7 +108,11 @@ void main() {
             _ => throw StateError('Unexpected RFB message $kind'),
           };
           final body = await reader.read(length);
-          if (kind != 3) {
+          if (kind == 3) {
+            expect(body.first, 1); // Incremental request.
+            incrementalRequests++;
+            if (!prefetched.isCompleted) prefetched.complete();
+          } else {
             inputs.add([kind, ...body]);
             if (inputs.length == 4 && !inputReceived.isCompleted) {
               inputReceived.complete(inputs.toList());
@@ -113,7 +121,7 @@ void main() {
         }
       } on _PeerClosed {
         if (!inputReceived.isCompleted) {
-          inputReceived.completeError(StateError('VNC closed before input'));
+          inputReceived.complete(const []);
         }
         disconnected.complete();
       } finally {
@@ -139,35 +147,50 @@ void main() {
                   .timeout(const Duration(seconds: 15))
               as VncEngineSession;
       frames = StreamIterator(desktop.frames);
-      while (true) {
-        expect(
-          await frames.moveNext().timeout(const Duration(seconds: 5)),
-          isTrue,
-        );
-        if (frames.current.rgba.isNotEmpty &&
-            frames.current.rgba.first == 255) {
-          break;
-        }
-      }
+      expect(
+        await frames.moveNext().timeout(const Duration(seconds: 5)),
+        isTrue,
+      );
       final frame = frames.current;
       expect((frame.width, frame.height), (width, height));
       expect(frame.tiles, isEmpty);
-      expect(frame.rgba.length, width * height * 4);
-      expect(frame.rgba.sublist(0, 8), [255, 0, 0, 255, 0, 255, 0, 255]);
-      final nextFrame = frames.moveNext().timeout(const Duration(seconds: 5));
-      // Let an idle frame poll time out before sending a one-pixel update.
-      await Future<void>.delayed(const Duration(milliseconds: 650));
+      if (expectTexture) {
+        expect(frame.textureId, isNotNull);
+        expect(frame.rgba, isEmpty);
+        expect((frame.patchWidth, frame.patchHeight), (0, 0));
+      } else {
+        expect(frame.textureId, isNull);
+        expect(frame.rgba.length, width * height * 4);
+        expect(frame.rgba.sublist(0, 8), [255, 0, 0, 255, 0, 255, 0, 255]);
+      }
+      // The RFB server sees a new incremental request while the viewer is
+      // still holding its first frame. A hidden viewer lets it finish only.
+      await prefetched.future.timeout(const Duration(seconds: 5));
+      final visibility = desktop as RdpFrameVisibilitySession;
+      visibility.setFramesVisible(false);
       peer!.add([
         0, 0, 0, 1, // Raw rectangle at (0, 0), 1 × 1 pixel.
         0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0,
-        17, 34, 56, 0,
+        56, 34, 17, 0,
       ]);
-      expect(await nextFrame, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(incrementalRequests, 1);
+      visibility.setFramesVisible(true);
+      expect(
+        await frames.moveNext().timeout(const Duration(seconds: 5)),
+        isTrue,
+      );
       final delta = frames.current;
-      final tile = delta.tiles.single;
-      final offset = (tile.sourceY * delta.patchWidth + tile.sourceX) * 4;
-      expect((tile.x, tile.y), (0, 0));
-      expect(delta.rgba.sublist(offset, offset + 4), [17, 34, 56, 255]);
+      if (expectTexture) {
+        expect(delta.textureId, frame.textureId);
+        expect(delta.rgba, isEmpty);
+        expect(delta.tiles, isEmpty);
+      } else {
+        final tile = delta.tiles.single;
+        final offset = (tile.sourceY * delta.patchWidth + tile.sourceX) * 4;
+        expect((tile.x, tile.y), (0, 0));
+        expect(delta.rgba.sublist(offset, offset + 4), [17, 34, 56, 255]);
+      }
       await frames.cancel();
       await desktop.keySymbol(0xff51, down: true);
       await desktop.keySymbol(0xff51, down: false);
@@ -188,7 +211,9 @@ void main() {
       await disconnected.future.timeout(const Duration(seconds: 5));
       await worker;
       // The Dart typed data keeps its pixels after the native session ends.
-      expect(frame.rgba.sublist(frame.rgba.length - 4), [0, 0, 255, 255]);
+      if (!expectTexture) {
+        expect(frame.rgba.sublist(frame.rgba.length - 4), [0, 0, 255, 255]);
+      }
     } finally {
       await frames?.cancel();
       await desktop?.close();

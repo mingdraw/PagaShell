@@ -21,7 +21,16 @@ typedef struct {
   size_t rgba_len;
   const PagaRdpTile* tiles;
   size_t tile_count;
+  // Zero for tightly packed RGBA or an atlas. A nonzero stride borrows
+  // the full framebuffer, and each tile's source matches its destination.
+  uint32_t source_stride;
+  uint8_t pixel_format;
 } PagaRdpFrameView;
+
+enum {
+  PAGA_RDP_PIXEL_RGBA8888 = 0,
+  PAGA_RDP_PIXEL_BGRA8888 = 1,
+};
 
 typedef enum {
   PAGA_RDP_GPU_SURFACE_NONE = 0,
@@ -59,12 +68,22 @@ static inline bool PagaRdpFrameIsFull(const PagaRdpFrameView* frame) {
          frame->height == frame->bitmap_height;
 }
 
+static inline size_t PagaRdpFrameSourceStride(const PagaRdpFrameView* frame) {
+  return frame->source_stride ? frame->source_stride : (size_t)frame->bitmap_width * 4;
+}
+
 // Pixel frames only. A cursor-only update is handled without touching the
 // backing image.
 static inline bool PagaRdpFrameHasValidPixels(const PagaRdpFrameView* frame) {
   if (!frame->rgba || !frame->width || !frame->height ||
       (size_t)frame->width * frame->height > 24000000 ||
-      frame->rgba_len != (size_t)frame->bitmap_width * frame->bitmap_height * 4 ||
+      frame->pixel_format > PAGA_RDP_PIXEL_BGRA8888 ||
+      (frame->source_stride &&
+       (frame->bitmap_width != frame->width || frame->bitmap_height != frame->height ||
+        frame->source_stride < (size_t)frame->width * 4)) ||
+      !frame->bitmap_height ||
+      frame->rgba_len / frame->bitmap_height != PagaRdpFrameSourceStride(frame) ||
+      frame->rgba_len % frame->bitmap_height != 0 ||
       frame->tile_count > 8192 || (frame->tile_count && !frame->tiles) ||
       (!frame->tile_count && !PagaRdpFrameIsFull(frame))) {
     return false;
@@ -75,12 +94,27 @@ static inline bool PagaRdpFrameHasValidPixels(const PagaRdpFrameView* frame) {
         tile->x + tile->width > frame->width ||
         tile->y + tile->height > frame->height ||
         tile->source_x + tile->width > frame->bitmap_width ||
-        tile->source_y + tile->height > frame->bitmap_height) {
+        tile->source_y + tile->height > frame->bitmap_height ||
+        (frame->source_stride && (tile->x != tile->source_x || tile->y != tile->source_y))) {
       return false;
     }
   }
   return true;
 }
+
+#if INTPTR_MAX == INT64_MAX
+#ifdef __cplusplus
+static_assert(sizeof(PagaRdpTile) == 12, "texture tile ABI");
+static_assert(sizeof(PagaRdpFrameView) == 48, "texture frame ABI");
+static_assert(offsetof(PagaRdpFrameView, source_stride) == 40, "texture stride ABI");
+static_assert(offsetof(PagaRdpFrameView, pixel_format) == 44, "texture format ABI");
+#else
+_Static_assert(sizeof(PagaRdpTile) == 12, "texture tile ABI");
+_Static_assert(sizeof(PagaRdpFrameView) == 48, "texture frame ABI");
+_Static_assert(offsetof(PagaRdpFrameView, source_stride) == 40, "texture stride ABI");
+_Static_assert(offsetof(PagaRdpFrameView, pixel_format) == 44, "texture format ABI");
+#endif
+#endif
 
 #ifdef __cplusplus
 }

@@ -2,6 +2,7 @@ import Accelerate
 import CoreVideo
 import FlutterMacOS
 import Foundation
+import IOSurface
 import Metal
 
 final class MacRdpTextureRegistry {
@@ -81,10 +82,17 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
   private var latest: CVPixelBuffer?
   private var pendingNotification = false
   private var closed = false
+  private static let vncPixelAttributes = [
+    kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+    kCVPixelBufferMetalCompatibilityKey as String: true,
+  ] as CFDictionary
+  private static let rgbaToBgra: [UInt8] = [2, 1, 0, 3]
   // The upload thread is the sole writer. The pool only recycles storage
   // after all Flutter raster and Metal references to a snapshot are gone.
   private var pool: CVPixelBufferPool?
   private var poolSize: (width: Int, height: Int)?
+  private var vncSurfaces: [IOSurfaceRef] = []
+  private var vncDamage = VncTextureDamage()
   private lazy var metalCopy = MetalPixelBufferCopy()
 
   init(_ registry: FlutterTextureRegistry) {
@@ -158,27 +166,41 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
       CVPixelBufferGetWidth($0) != width || CVPixelBufferGetHeight($0) != height
     } ?? true
     guard !resized || full else { return false }
-    if poolSize?.width != width || poolSize?.height != height {
-      let spec: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        kCVPixelBufferWidthKey as String: width,
-        kCVPixelBufferHeightKey as String: height,
-        kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-        kCVPixelBufferMetalCompatibilityKey as String: true,
-      ]
-      guard CVPixelBufferPoolCreate(nil, nil, spec as CFDictionary, &pool) == kCVReturnSuccess else {
-        return false
+    let borrowed = frame.source_stride != 0
+    let buffer: CVPixelBuffer
+    if borrowed {
+      if resized {
+        vncSurfaces.removeAll(keepingCapacity: true)
+        vncDamage = VncTextureDamage()
       }
-      poolSize = (width, height)
+      guard let slot = acquireVncBuffer(width: width, height: height) else { return false }
+      buffer = slot
+    } else {
+      if poolSize?.width != width || poolSize?.height != height {
+        let spec: [String: Any] = [
+          kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+          kCVPixelBufferWidthKey as String: width,
+          kCVPixelBufferHeightKey as String: height,
+          kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+          kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        guard CVPixelBufferPoolCreate(nil, nil, spec as CFDictionary, &pool) == kCVReturnSuccess else {
+          return false
+        }
+        poolSize = (width, height)
+      }
+      let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 5] as CFDictionary
+      var pixelBuffer: CVPixelBuffer?
+      guard let pool = pool,
+            CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixelBuffer)
+              == kCVReturnSuccess, let slot = pixelBuffer else { return false }
+      buffer = slot
     }
-    guard let pool = pool else { return false }
-    let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 5] as CFDictionary
-    var pixelBuffer: CVPixelBuffer?
-    guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &pixelBuffer)
-            == kCVReturnSuccess, let buffer = pixelBuffer else { return false }
-    // The raster thread can still be sampling the old IOSurface. Copy to a
-    // distinct pool buffer and finish the blit before locking it for CPU writes.
-    let copiedOnGpu = !full && previous.map { metalCopy?.copy($0, to: buffer) == true } == true
+    let surface = borrowed ? CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() : nil
+    guard !borrowed || surface != nil else { return false }
+    // Only packed RDP patches need to copy the previous IOSurface first.
+    let copiedOnGpu = !borrowed && !full &&
+      previous.map { metalCopy?.copy($0, to: buffer) == true } == true
     guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
     var bufferLocked = true
     defer {
@@ -186,21 +208,45 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
     }
     guard let base = CVPixelBufferGetBaseAddress(buffer) else { return false }
     let stride = CVPixelBufferGetBytesPerRow(buffer)
-    let sourceStride = Int(frame.bitmap_width) * 4
-    let channels: [UInt8] = [2, 1, 0, 3] // RGBA to BGRA.
+    let sourceStride = PagaRdpFrameSourceStride(pointer)
 
     func blit(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ sx: Int, _ sy: Int) -> Bool {
+      let source = rgba.advanced(by: sy * sourceStride + sx * 4)
+      let target = base.advanced(by: y * stride + x * 4)
+      if frame.pixel_format == PAGA_RDP_PIXEL_BGRA8888 {
+        for row in 0..<h {
+          memcpy(target.advanced(by: row * stride), source.advanced(by: row * sourceStride), w * 4)
+        }
+        return true
+      }
       var input = vImage_Buffer(
-        data: UnsafeMutableRawPointer(mutating: rgba.advanced(by: sy * sourceStride + sx * 4)),
+        data: UnsafeMutableRawPointer(mutating: source),
         height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: sourceStride
       )
       var output = vImage_Buffer(
-        data: base.advanced(by: y * stride + x * 4),
+        data: target,
         height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: stride
       )
-      return vImagePermuteChannels_ARGB8888(&input, &output, channels, 0) == kvImageNoError
+      return vImagePermuteChannels_ARGB8888(&input, &output, Self.rgbaToBgra, 0) == kvImageNoError
     }
-    if full {
+    var damage = Set<VncTextureDamage.Tile>()
+    if let surface = surface {
+      if let tiles = frame.tiles {
+        for index in 0..<frame.tile_count {
+          let tile = tiles[index]
+          damage.insert(.init(x: Int(tile.x), y: Int(tile.y),
+                              width: Int(tile.width), height: Int(tile.height)))
+        }
+      }
+      if let pending = vncDamage.pending(on: surface, current: damage, full: full) {
+        for tile in pending {
+          guard blit(tile.x, tile.y, tile.width, tile.height, tile.x, tile.y) else { return false }
+        }
+      } else {
+        // A new or very old slot can use the current Rust pixels as a full base.
+        guard blit(0, 0, width, height, 0, 0) else { return false }
+      }
+    } else if full {
       guard blit(0, 0, width, height, 0, 0) else { return false }
     } else {
       guard let previous = previous, let tiles = frame.tiles else { return false }
@@ -223,7 +269,72 @@ private final class MacRdpTexture: NSObject, FlutterTexture {
     let unlocked = CVPixelBufferUnlockBaseAddress(buffer, [])
     bufferLocked = false
     guard unlocked == kCVReturnSuccess else { return false }
+    if let surface = surface {
+      vncDamage.record(surface, damage: damage, full: full)
+    }
     return publish(buffer)
+  }
+
+  private func acquireVncBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+    let attributes = Self.vncPixelAttributes
+    // Own each backing IOSurface without a permanent CVPixelBuffer wrapper.
+    // Creating a wrapper marks the surface in use, so check before wrapping.
+    if let index = vncSurfaces.firstIndex(where: { !IOSurfaceIsInUse($0) }) {
+      if index < 3, vncSurfaces.count == 4, !IOSurfaceIsInUse(vncSurfaces[3]) {
+        vncDamage.forget(vncSurfaces.removeLast())
+      }
+      var wrapper: Unmanaged<CVPixelBuffer>?
+      guard CVPixelBufferCreateWithIOSurface(nil, vncSurfaces[index], attributes, &wrapper)
+              == kCVReturnSuccess else { return nil }
+      return wrapper?.takeRetainedValue()
+    }
+    // Use one extra slot when the raster thread retains all three.
+    guard vncSurfaces.count < 4 else { return nil }
+    var buffer: CVPixelBuffer?
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, attributes, &buffer)
+            == kCVReturnSuccess, let buffer = buffer,
+          let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return nil }
+    vncSurfaces.append(surface)
+    return buffer
+  }
+}
+
+struct VncTextureDamage {
+  struct Tile: Hashable {
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+  }
+
+  private var revision: UInt64 = 0
+  private var history: [(revision: UInt64, tiles: Set<Tile>)] = []
+  private var slots: [IOSurfaceID: UInt64] = [:]
+
+  func pending(on surface: IOSurfaceRef, current: Set<Tile>, full: Bool) -> Set<Tile>? {
+    guard !full, let base = slots[IOSurfaceGetID(surface)],
+          base >= (history.first.map { $0.revision - 1 } ?? revision) else { return nil }
+    var result = current
+    for change in history where change.revision > base {
+      result.formUnion(change.tiles)
+    }
+    return result
+  }
+
+  mutating func record(_ surface: IOSurfaceRef, damage: Set<Tile>, full: Bool) {
+    revision += 1
+    if full {
+      history.removeAll(keepingCapacity: true)
+      slots.removeAll(keepingCapacity: true)
+    } else {
+      history.append((revision, damage))
+      if history.count > 8 { history.removeFirst() }
+    }
+    slots[IOSurfaceGetID(surface)] = revision
+  }
+
+  mutating func forget(_ surface: IOSurfaceRef) {
+    slots.removeValue(forKey: IOSurfaceGetID(surface))
   }
 }
 

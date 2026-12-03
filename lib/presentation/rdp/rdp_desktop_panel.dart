@@ -73,9 +73,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   final _surface = RdpSurface();
   final _cursorPosition = ValueNotifier<Offset?>(null);
   final _nativeCursors = RdpWindowsCursorCache();
-  ui.Image? _cursorImage;
-  RdpWindowsCursor? _nativeCursor;
-  RdpCursor? _cursor;
+  final _cursorState = ValueNotifier(const _CursorState());
   late final RdpInputQueue _inputs;
   Timer? _moveTimer;
   Offset? _move;
@@ -187,8 +185,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         nativeCursor?.release();
         return;
       }
-      final previousCursor = _cursorImage;
-      final previousNativeCursor = _nativeCursor;
       final layoutChanged =
           previousWidth != _surface.width || previousHeight != _surface.height;
       final actual = _currentResolution;
@@ -210,24 +206,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         _resolution = actual;
       }
       if (cursor != null) {
-        _cursor = cursor;
-        _cursorImage = cursorImage;
-        _nativeCursor = nativeCursor;
+        final previous = _cursorState.value;
+        _cursorState.value = _CursorState(cursor, cursorImage, nativeCursor);
+        cursorImage = null;
+        nativeCursor = null;
+        previous.image?.dispose();
+        if (previous.nativeCursor case final old?) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => old.release());
+        }
       }
       // Surface notifications repaint pixels without rebuilding any widgets.
       if (layoutChanged ||
-          cursor != null ||
           resizeConfirmed ||
           previousTexture != _surface.textureId) {
         setState(() {});
-      }
-      if (cursor != null) {
-        previousCursor?.dispose();
-        if (previousNativeCursor != null) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            previousNativeCursor.release();
-          });
-        }
       }
       if (layoutChanged || resizeConfirmed) {
         _restoreDefaultIfNeeded();
@@ -1146,8 +1138,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     unawaited(_frames?.cancel());
     unawaited(_networkSub?.cancel());
     _surface.dispose();
-    _cursorImage?.dispose();
-    _nativeCursor?.release();
+    _cursorState.value.image?.dispose();
+    _cursorState.value.nativeCursor?.release();
+    _cursorState.dispose();
     _nativeCursors.dispose();
     _cursorPosition.dispose();
     super.dispose();
@@ -1224,78 +1217,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                                     onPointerHover: _moving,
                                     onPointerMove: _moving,
                                     onPointerSignal: _scroll,
-                                    child: MouseRegion(
-                                      cursor:
-                                          _nativeCursor ??
-                                          (_cursor?.kind ==
-                                                      RdpCursorKind.bitmap ||
-                                                  _cursor?.kind ==
-                                                      RdpCursorKind.hidden
-                                              ? SystemMouseCursors.none
-                                              : SystemMouseCursors.basic),
-                                      onEnter: (event) =>
-                                          _cursorPosition.value =
-                                              event.localPosition,
-                                      onExit: (_) =>
-                                          _cursorPosition.value = null,
-                                      child: Stack(
-                                        children: [
-                                          Positioned.fill(
-                                            child: RepaintBoundary(
-                                              child: image.textureId != null
-                                                  ? Texture(
-                                                      textureId:
-                                                          image.textureId!,
-                                                      filterQuality:
-                                                          _networkStats
-                                                                  ?.qualityTier ==
-                                                              RdpQualityTier.low
-                                                          ? ui
-                                                                .FilterQuality
-                                                                .none
-                                                          : ui
-                                                                .FilterQuality
-                                                                .low,
-                                                    )
-                                                  : CustomPaint(
-                                                      key: const ValueKey(
-                                                        'rdp-desktop-image',
-                                                      ),
-                                                      painter:
-                                                          RdpSurfacePainter(
-                                                            _surface,
-                                                          ),
-                                                      isComplex: true,
-                                                      willChange: true,
-                                                    ),
-                                            ),
-                                          ),
-                                          if (_cursorImage != null)
-                                            ValueListenableBuilder<Offset?>(
-                                              valueListenable: _cursorPosition,
-                                              builder: (_, position, _) =>
-                                                  position == null
-                                                  ? const SizedBox.shrink()
-                                                  : Positioned(
-                                                      left:
-                                                          position.dx -
-                                                          _cursor!.hotspotX,
-                                                      top:
-                                                          position.dy -
-                                                          _cursor!.hotspotY,
-                                                      child: IgnorePointer(
-                                                        child: RawImage(
-                                                          key: const ValueKey(
-                                                            'rdp-cursor-image',
-                                                          ),
-                                                          image: _cursorImage,
-                                                        ),
-                                                      ),
-                                                    ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
+                                    child: _desktopWithCursor(),
                                   ),
                                 ),
                               ),
@@ -1376,6 +1298,73 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       ],
     );
   }
+
+  Widget _desktopWithCursor() {
+    final id = _surface.textureId;
+    return ValueListenableBuilder<_CursorState>(
+      valueListenable: _cursorState,
+      child: Positioned.fill(
+        child: RepaintBoundary(
+          child: id != null
+              ? Texture(
+                  textureId: id,
+                  filterQuality:
+                      _networkStats?.qualityTier == RdpQualityTier.low
+                      ? ui.FilterQuality.none
+                      : ui.FilterQuality.low,
+                )
+              : CustomPaint(
+                  key: const ValueKey('rdp-desktop-image'),
+                  painter: RdpSurfacePainter(_surface),
+                  isComplex: true,
+                  willChange: true,
+                ),
+        ),
+      ),
+      builder: (_, state, desktop) => MouseRegion(
+        cursor: state.mouseCursor,
+        onEnter: (event) => _cursorPosition.value = event.localPosition,
+        onExit: (_) => _cursorPosition.value = null,
+        child: Stack(
+          children: [
+            desktop!,
+            if (state.image case final image?)
+              ValueListenableBuilder<Offset?>(
+                valueListenable: _cursorPosition,
+                child: IgnorePointer(
+                  child: RawImage(
+                    key: const ValueKey('rdp-cursor-image'),
+                    image: image,
+                  ),
+                ),
+                builder: (_, position, child) => position == null
+                    ? const SizedBox.shrink()
+                    : Positioned(
+                        left: position.dx - state.cursor!.hotspotX,
+                        top: position.dy - state.cursor!.hotspotY,
+                        child: child!,
+                      ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CursorState {
+  const _CursorState([this.cursor, this.image, this.nativeCursor]);
+
+  final RdpCursor? cursor;
+  final ui.Image? image;
+  final RdpWindowsCursor? nativeCursor;
+
+  MouseCursor get mouseCursor =>
+      nativeCursor ??
+      switch (cursor?.kind) {
+        RdpCursorKind.bitmap || RdpCursorKind.hidden => SystemMouseCursors.none,
+        _ => SystemMouseCursors.basic,
+      };
 }
 
 /// USB HID keyboard usages to Windows set-1 scan codes. Bit 8 marks E0.

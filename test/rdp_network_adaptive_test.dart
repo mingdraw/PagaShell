@@ -10,6 +10,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_network_stats.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_network_indicator.dart';
@@ -203,6 +204,59 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('RDP 进入或退出流畅档都保留原会话', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final desktop = _NetworkFakeRdpSession();
+    final engine = FakeRdpEngine(
+      pending: Completer<RdpEngineSession>()..complete(desktop),
+    );
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(rdpEngine: engine),
+        platform: TargetPlatform.windows,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final sessions = Get.find<SessionController>();
+    final id = await sessions.open(
+      const Host(
+        id: 'h-rdp',
+        name: 'WinServer',
+        hostname: 'win.test',
+        serviceType: ServiceType.rdp,
+        port: 3389,
+      ),
+      const SshCredentials.password('test-only'),
+    );
+    await tester.pump();
+    await _sendFrame(tester, desktop, 1280, 800);
+
+    for (final label in ['画质：流畅', '画质：高画质']) {
+      await tester.tap(find.byKey(const ValueKey('rdp-network-badge')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      final active = sessions.sessions.single;
+      expect(active.id, id);
+      expect(active.phase, SessionPhase.ready);
+      expect(active.desktopSession, same(desktop));
+    }
+    expect(desktop.qualityModes, [RdpQualityMode.low, RdpQualityMode.high]);
+    expect(engine.authentications, 1);
+    expect(desktop.closes, 0);
+
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 

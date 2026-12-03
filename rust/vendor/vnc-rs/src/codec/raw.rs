@@ -2,13 +2,13 @@ use crate::{PixelFormat, Rect, VncError, VncEvent};
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::initialized_vec;
+use super::RectanglePool;
 
-pub struct Decoder {}
+pub struct Decoder(RectanglePool);
 
 impl Decoder {
-    pub fn new() -> Self {
-        Self {}
+    pub fn new(pool: RectanglePool) -> Self {
+        Self(pool)
     }
 
     pub async fn decode<S, F, Fut>(
@@ -32,7 +32,7 @@ impl Decoder {
         // +----------------------------+--------------+-------------+
         let bpp = format.bits_per_pixel / 8;
         let buffer_size = bpp as usize * rect.height as usize * rect.width as usize;
-        let mut pixels = initialized_vec(buffer_size);
+        let mut pixels = self.0.take(buffer_size);
         input.read_exact(&mut pixels).await?;
         output_func(VncEvent::RawImage(*rect, pixels)).await?;
         Ok(())

@@ -19,6 +19,12 @@ struct State {
     visible: bool,
 }
 
+impl State {
+    fn producer_visible(self) -> bool {
+        self.visible && matches!(self.credit, Credit::Granted | Credit::Awaiting(_))
+    }
+}
+
 struct Entry {
     token: u32,
     state: watch::Sender<State>,
@@ -28,6 +34,50 @@ struct Entry {
 
 static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
 static STREAMS: LazyLock<Mutex<HashMap<u32, Entry>>> = LazyLock::new(Default::default);
+type VisibilitySenders = HashMap<u32, watch::Sender<Option<bool>>>;
+static PRODUCERS: LazyLock<Mutex<VisibilitySenders>> = LazyLock::new(Default::default);
+
+/// VNC uses viewer visibility independently of delivery credit. None allows
+/// the legacy one-shot frame API to request updates without a viewer token.
+pub(crate) struct ProducerVisibility {
+    session: u32,
+    pub receiver: watch::Receiver<Option<bool>>,
+}
+
+pub(crate) fn watch_producer_visibility(session: u32) -> ProducerVisibility {
+    let streams = STREAMS.lock().expect("frame streams");
+    let initial = streams
+        .get(&session)
+        .map(|entry| entry.state.borrow().producer_visible());
+    let (sender, receiver) = watch::channel(initial);
+    PRODUCERS
+        .lock()
+        .expect("frame producers")
+        .insert(session, sender);
+    ProducerVisibility { session, receiver }
+}
+
+impl Drop for ProducerVisibility {
+    fn drop(&mut self) {
+        PRODUCERS
+            .lock()
+            .expect("frame producers")
+            .remove(&self.session);
+    }
+}
+
+/// Also used by the Windows child, where the viewer lives in the parent.
+pub(crate) fn set_producer_visible(session: u32, visible: bool) {
+    if let Some(sender) = PRODUCERS.lock().expect("frame producers").get(&session) {
+        sender.send_if_modified(|state| {
+            if *state == Some(visible) {
+                return false;
+            }
+            *state = Some(visible);
+            true
+        });
+    }
+}
 
 pub(crate) fn open(session: u32) -> u32 {
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -51,6 +101,7 @@ pub(crate) fn open(session: u32) -> u32 {
             started: false,
         },
     );
+    set_producer_visible(session, false);
     token
 }
 
@@ -66,6 +117,7 @@ pub(crate) fn consume(session: u32, token: u32, sequence: u32) {
                 state.credit = Credit::Granted;
                 true
             });
+            set_producer_visible(session, stream.state.borrow().producer_visible());
         }
     }
 }
@@ -80,6 +132,7 @@ pub(crate) fn set_visible(session: u32, token: u32, visible: bool) {
                 state.visible = visible;
                 true
             });
+            set_producer_visible(session, stream.state.borrow().producer_visible());
         }
     }
 }
@@ -91,6 +144,7 @@ pub(crate) fn stop(session: u32, token: Option<u32>) {
             stream
                 .state
                 .send_modify(|state| state.credit = Credit::Closed);
+            set_producer_visible(session, false);
             if !stream.started {
                 streams.remove(&session);
             }
@@ -159,6 +213,7 @@ impl Drop for FrameStream {
             .is_some_and(|s| s.token == self.token)
         {
             streams.remove(&self.session);
+            set_producer_visible(self.session, false);
         }
     }
 }

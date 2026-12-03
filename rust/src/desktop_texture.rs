@@ -17,7 +17,17 @@ struct FrameView {
     rgba_len: usize,
     tiles: *const DesktopTile,
     tile_count: usize,
+    source_stride: u32,
+    pixel_format: u8,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<DesktopTile>() == 12);
+    assert!(std::mem::size_of::<FrameView>() == 48);
+    assert!(std::mem::offset_of!(FrameView, source_stride) == 40);
+    assert!(std::mem::offset_of!(FrameView, pixel_format) == 44);
+};
 
 #[repr(C)]
 struct GpuSurfaceView {
@@ -112,6 +122,16 @@ impl Presenter {
     /// Submit the borrowed pixel view synchronously. The runner must finish
     /// reading it before returning; it owns any separate raster storage.
     pub fn submit(&self, frame: &mut DesktopFrame, pixels: &[u8]) -> Result<(), ()> {
+        self.submit_pixels(frame, pixels, 0, 0)
+    }
+
+    fn submit_pixels(
+        &self,
+        frame: &mut DesktopFrame,
+        pixels: &[u8],
+        source_stride: u32,
+        pixel_format: u8,
+    ) -> Result<(), ()> {
         let consumer = &self.0;
         let view = FrameView {
             width: frame.width,
@@ -122,6 +142,8 @@ impl Presenter {
             rgba_len: pixels.len(),
             tiles: frame.tiles.as_ptr(),
             tile_count: frame.tiles.len(),
+            source_stride,
+            pixel_format,
         };
         if !unsafe { (consumer.submit)(consumer.context as *mut c_void, &view) } {
             return Err(());
@@ -203,10 +225,36 @@ pub(crate) async fn present(session: u32, frame: DesktopFrame) -> Result<Desktop
     let Some(presenter) = Presenter::for_session(session) else {
         return Ok(frame);
     };
-    run_upload(session, move || {
+    run_upload(session, false, move || {
         let mut frame = frame;
         let pixels = std::mem::take(&mut frame.rgba);
         presenter.submit(&mut frame, &pixels)?;
+        Ok(frame)
+    })
+    .await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn present_source(
+    session: u32,
+    presenter: Presenter,
+    mut frame: DesktopFrame,
+    framebuffer: Arc<Vec<u8>>,
+    layout: crate::desktop_frame::OpaquePixels,
+) -> Result<DesktopFrame, ()> {
+    let stride = u32::from(frame.bitmap_width) * 4;
+    let format = match layout {
+        crate::desktop_frame::OpaquePixels::Rgba => 0,
+        #[cfg(target_os = "macos")]
+        crate::desktop_frame::OpaquePixels::Bgra => 1,
+    };
+    run_upload(session, true, move || {
+        let pixels = if stride == 0 {
+            &[][..]
+        } else {
+            framebuffer.as_slice()
+        };
+        presenter.submit_pixels(&mut frame, pixels, stride, format)?;
         Ok(frame)
     })
     .await
@@ -253,9 +301,10 @@ pub(crate) async fn present_gpu(
 
 pub(crate) async fn run_upload<T: Send + 'static>(
     session: u32,
+    is_vnc: bool,
     submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    run_upload_inner(session, true, submit).await
+    run_upload_inner(session, true, is_vnc, submit).await
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -263,18 +312,23 @@ pub(crate) async fn run_gpu_upload<T: Send + 'static>(
     session: u32,
     submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    run_upload_inner(session, false, submit).await
+    run_upload_inner(session, false, false, submit).await
 }
 
 async fn run_upload_inner<T: Send + 'static>(
     session: u32,
     detach_on_failure: bool,
+    is_vnc: bool,
     submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
     let upload = tokio::task::spawn_blocking(move || {
-        let start = std::time::Instant::now();
+        let start =
+            crate::desktop_diagnostics::frame_metrics_enabled().then(std::time::Instant::now);
         let result = submit();
-        crate::desktop_diagnostics::frame_timing("upload_ms", start.elapsed());
+        if let Some(start) = start {
+            let protocol = if is_vnc { "VNC" } else { "RDP" };
+            crate::desktop_diagnostics::protocol_timing(protocol, "upload_ms", start.elapsed());
+        }
         result
     });
     match tokio::time::timeout(Duration::from_millis(500), upload).await {

@@ -1,6 +1,6 @@
 use super::{
     auth::{AuthHelper, AuthResult, SecurityType},
-    connection::VncClient,
+    connection::{EncodingPreferences, VncClient},
     security,
 };
 use std::future::Future;
@@ -8,7 +8,7 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::{info, trace};
 
-use crate::{PixelFormat, VncEncoding, VncError, VncVersion};
+use crate::{EncodingHints, PixelFormat, VncEncoding, VncError, VncVersion};
 
 pub enum VncState<S, F>
 where
@@ -167,10 +167,18 @@ where
                             connector.stream,
                             connector.allow_shared,
                             connector.pixel_format,
-                            connector.encodings,
+                            EncodingPreferences {
+                                order: if connector.is_apple_server {
+                                    connector.apple_encodings.unwrap_or(connector.encodings)
+                                } else {
+                                    connector.encodings
+                                },
+                                hints: connector.encoding_hints,
+                            },
                             connector.prefer_server_true_color_32,
                             connector.is_apple_server,
                             connector.emit_frame_complete,
+                            connector.measure_frame_bytes,
                             connector.output_channel_capacity,
                         )
                         .await?,
@@ -205,8 +213,11 @@ where
     prefer_server_true_color_32: bool,
     is_apple_server: bool,
     emit_frame_complete: bool,
+    measure_frame_bytes: bool,
     output_channel_capacity: Option<usize>,
     encodings: Vec<VncEncoding>,
+    apple_encodings: Option<Vec<VncEncoding>>,
+    encoding_hints: EncodingHints,
 }
 
 impl<S, F> VncConnector<S, F>
@@ -252,8 +263,11 @@ where
             prefer_server_true_color_32: false,
             is_apple_server: false,
             emit_frame_complete: false,
+            measure_frame_bytes: false,
             output_channel_capacity: None,
             encodings: Vec::new(),
+            apple_encodings: None,
+            encoding_hints: EncodingHints::default(),
         }
     }
 
@@ -277,6 +291,12 @@ where
     /// Emit [crate::VncEvent::FrameComplete] after each server FramebufferUpdate message.
     pub fn emit_frame_complete(mut self, emit: bool) -> Self {
         self.emit_frame_complete = emit;
+        self
+    }
+
+    /// Count wire bytes and encoding usage in FrameComplete events.
+    pub fn measure_frame_bytes(mut self, enabled: bool) -> Self {
+        self.measure_frame_bytes = enabled;
         self
     }
 
@@ -382,12 +402,30 @@ where
         self
     }
 
+    /// Set the advertised encodings in order of preference.
+    pub fn set_encodings(mut self, order: Vec<VncEncoding>) -> Self {
+        self.encodings = order;
+        self
+    }
+
+    /// Use a different initial order if the handshake identifies an Apple server.
+    pub fn set_apple_encodings(mut self, order: Vec<VncEncoding>) -> Self {
+        self.apple_encodings = Some(order);
+        self
+    }
+
+    pub fn set_encoding_hints(mut self, hints: EncodingHints) -> Self {
+        self.encoding_hints = hints;
+        self
+    }
+
     /// Complete the client configuration
     ///
     pub fn build(self) -> Result<VncState<S, F>, VncError> {
-        if self.encodings.is_empty() {
+        if self.encodings.is_empty() || self.apple_encodings.as_ref().is_some_and(Vec::is_empty) {
             return Err(VncError::NoEncoding);
         }
+        let _ = self.encoding_hints.wire_values()?;
         if let Some(format) = &self.pixel_format {
             format.validate()?;
         }

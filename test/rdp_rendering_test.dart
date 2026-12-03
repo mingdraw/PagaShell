@@ -10,9 +10,11 @@ import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 
 import 'support/fake_rdp_engine.dart';
+import 'support/fake_vnc_engine.dart';
 import 'support/shadcn_test_app.dart';
 
-class _TrackedSession extends FakeRdpSession {
+class _TrackedSession extends FakeVncSession
+    implements RdpFrameVisibilitySession {
   _TrackedSession() {
     updates = StreamController<RdpFrame>(
       onPause: () => pauses++,
@@ -22,6 +24,9 @@ class _TrackedSession extends FakeRdpSession {
   late final StreamController<RdpFrame> updates;
   int pauses = 0;
   int resumes = 0;
+  final visibility = <bool>[];
+  @override
+  void setFramesVisible(bool visible) => visibility.add(visible);
   @override
   Stream<RdpFrame> get frames => updates.stream;
   @override
@@ -157,7 +162,7 @@ void main() {
   });
 
   testWidgets('光标形状单独更新，移动鼠标不重新解码桌面', (tester) async {
-    final session = FakeRdpSession();
+    final session = FakeVncSession();
     final errors = <String>[];
     await tester.pumpWidget(
       ShadcnTestApp(
@@ -177,6 +182,8 @@ void main() {
     );
     await settlePixels(tester);
     final generation = current(tester).generation;
+    final canvas = find.byKey(const ValueKey('rdp-desktop-image'));
+    final viewport = tester.widget<CustomPaint>(canvas);
     session.output.add(
       RdpFrame(
         width: 64,
@@ -195,6 +202,7 @@ void main() {
       ),
     );
     await settlePixels(tester);
+    expect(tester.widget<CustomPaint>(canvas), same(viewport));
     final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
     final center = tester.getCenter(
       find.byKey(const ValueKey('rdp-desktop-image')),
@@ -284,6 +292,7 @@ void main() {
     await tester.pumpWidget(panel(false));
     await tester.pump();
     expect(session.pauses, pauses + 1);
+    expect(session.visibility, [false, true, false]);
     expect(errors, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();

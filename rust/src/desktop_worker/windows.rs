@@ -338,6 +338,36 @@ impl Worker {
         self.frame_inner(Some(session), true, after).await
     }
 
+    pub(crate) fn forward_vnc_visibility(&self, session: u32) {
+        let mut visibility = crate::desktop_frame_stream::watch_producer_visibility(session);
+        let client = self.client.clone();
+        let invalid_reply = self.messages.invalid_reply;
+        tokio::spawn(async move {
+            loop {
+                let next = *visibility.receiver.borrow_and_update();
+                if let Some(visible) = next {
+                    match client
+                        .call(Request::VncFramesVisible(visible), COMMAND_TIMEOUT)
+                        .await
+                    {
+                        Ok(Reply::Done) => {}
+                        Ok(_) => {
+                            client.stop(invalid_reply);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                tokio::select! {
+                    _ = client.stopped() => break,
+                    changed = visibility.receiver.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                }
+            }
+        });
+    }
+
     pub(crate) async fn frame(&self, session: u32, after: u32) -> Result<Option<DesktopFrame>> {
         self.frame_inner(Some(session), false, after).await
     }
@@ -395,14 +425,16 @@ impl Worker {
                             crate::desktop_texture::Presenter::for_session(session)
                         {
                             desired = current.capacity();
-                            let result = crate::desktop_texture::run_upload(session, move || {
-                                // Keep this mapping alive until the upload returns.
-                                // A failed/abandoned upload will never recycle it.
-                                let pixels = current.pixels(len, frame.sequence).map_err(|_| ())?;
-                                presenter.submit(&mut frame, pixels)?;
-                                Ok((frame, current))
-                            })
-                            .await;
+                            let result =
+                                crate::desktop_texture::run_upload(session, is_vnc, move || {
+                                    // Keep this mapping alive until the upload returns.
+                                    // A failed/abandoned upload will never recycle it.
+                                    let pixels =
+                                        current.pixels(len, frame.sequence).map_err(|_| ())?;
+                                    presenter.submit(&mut frame, pixels)?;
+                                    Ok((frame, current))
+                                })
+                                .await;
                             match result {
                                 Ok((frame, current)) => {
                                     *slot = Some(current);

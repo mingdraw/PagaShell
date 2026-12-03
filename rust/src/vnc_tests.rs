@@ -45,22 +45,59 @@ async fn initialize(stream: &mut TcpStream, minor: u8, password: bool) {
         .unwrap();
     stream.write_u32(4).await.unwrap();
     stream.write_all(b"test").await.unwrap();
+    let encodings = read_encodings(stream).await;
+    assert_eq!(&encodings[..4], &[7, 16, 6, 5]);
+    for expected in [0, 1, -312, -313, -254, -23] {
+        assert!(encodings.contains(&expected));
+    }
+}
+
+async fn read_encodings(stream: &mut TcpStream) -> Vec<i32> {
     assert_eq!(stream.read_u8().await.unwrap(), 2);
     assert_eq!(stream.read_u8().await.unwrap(), 0);
     let encodings = stream.read_u16().await.unwrap();
-    let mut bytes = vec![0; usize::from(encodings) * 4];
-    stream.read_exact(&mut bytes).await.unwrap();
+    let mut result = Vec::with_capacity(usize::from(encodings));
+    for _ in 0..encodings {
+        result.push(stream.read_i32().await.unwrap());
+    }
+    result
 }
 
 fn raw_frame(x: u16, width: u16, pixels: &[u8]) -> Vec<u8> {
+    encoded_frame(0, x, width, pixels)
+}
+
+fn encoded_frame(encoding: i32, x: u16, width: u16, pixels: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0, 0, 0, 1]; // FramebufferUpdate, one rectangle.
     bytes.extend_from_slice(&x.to_be_bytes());
     bytes.extend_from_slice(&0u16.to_be_bytes());
     bytes.extend_from_slice(&width.to_be_bytes());
     bytes.extend_from_slice(&1u16.to_be_bytes());
-    bytes.extend_from_slice(&0i32.to_be_bytes());
+    bytes.extend_from_slice(&encoding.to_be_bytes());
     bytes.extend_from_slice(pixels);
     bytes
+}
+
+async fn read_client_body(stream: &mut TcpStream, kind: u8) -> std::io::Result<Vec<u8>> {
+    let static_size = match kind {
+        0 => 19,
+        2 => 3,
+        3 | 150 => 9,
+        4 => 7,
+        5 => 5,
+        248 => 8,
+        _ => panic!("unexpected input type {kind}"),
+    };
+    let mut bytes = vec![kind; 1 + static_size];
+    stream.read_exact(&mut bytes[1..]).await?;
+    let extra = match kind {
+        2 => 4 * usize::from(u16::from_be_bytes([bytes[2], bytes[3]])),
+        248 => usize::from(bytes[8]),
+        _ => 0,
+    };
+    bytes.resize(bytes.len() + extra, 0);
+    stream.read_exact(&mut bytes[1 + static_size..]).await?;
+    Ok(bytes)
 }
 
 async fn server(
@@ -87,17 +124,20 @@ async fn server(
                 }
                 kind = stream.read_u8() => {
                     let Ok(kind) = kind else { break; };
-                    let size = match kind { 3 => 9, 4 => 7, 5 => 5, _ => panic!("unexpected input type {kind}") };
-                    let mut body = vec![0; size];
-                    if stream.read_exact(&mut body).await.is_err() { break; }
-                    let mut bytes = vec![kind];
-                    bytes.extend_from_slice(&body);
+                    let Ok(bytes) = read_client_body(&mut stream, kind).await else { break; };
                     let _ = events.send(bytes);
                 }
             }
         }
     });
     (port, commands, event_rx, worker)
+}
+
+async fn next_rfb_message(events: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn next_frame(id: u32, after: u32, expected: &[u8]) -> DesktopFrame {
@@ -183,7 +223,7 @@ async fn rfb_versions_password_frame_pointer_keyboard_and_disconnect() {
 }
 
 #[tokio::test]
-async fn refresh_is_requested_only_when_a_viewer_needs_an_update() {
+async fn legacy_frame_polls_only_request_updates_on_demand() {
     let (port, commands, mut events, worker) = server(8, false).await;
     let id = connect(
         "127.0.0.1".into(),
@@ -205,7 +245,7 @@ async fn refresh_is_requested_only_when_a_viewer_needs_an_update() {
         .unwrap();
     let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
     assert!(
-        tokio::time::timeout(REFRESH_RETRY + FRAME_INTERVAL, events.recv())
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
             .await
             .is_err()
     );
@@ -218,6 +258,252 @@ async fn refresh_is_requested_only_when_a_viewer_needs_an_update() {
     commands.send(raw_frame(1, 1, &[255, 0, 0, 0])).unwrap();
     let update = next.await.unwrap().unwrap().unwrap();
     assert_eq!(update.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn visible_stream_prefetches_two_updates_and_coalesces_damage_when_paused() {
+    use crate::desktop_frame_stream as stream;
+
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let token = stream::open(id);
+    let viewer = stream::FrameStream::start(id, token).unwrap();
+    stream::consume(id, token, 0);
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands
+        .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+        .unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+    assert!(viewer.delivered(first.sequence));
+
+    // No new viewer credit yet. The RFB pipeline can pull two responses.
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    commands.send(raw_frame(0, 1, &[255, 0, 0, 0])).unwrap();
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    commands.send(raw_frame(1, 1, &[255, 255, 255, 0])).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+
+    stream::consume(id, token, first.sequence);
+    let coalesced = next_frame(id, first.sequence, &[0, 0, 255, 255, 255, 255, 255, 255]).await;
+    assert!(viewer.delivered(coalesced.sequence));
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    stream::set_visible(id, token, false);
+    // One in-flight response is allowed to finish, with no new request.
+    commands.send(raw_frame(0, 1, &[0, 255, 255, 0])).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+    stream::consume(id, token, coalesced.sequence);
+    stream::set_visible(id, token, true);
+    let resumed = next_frame(
+        id,
+        coalesced.sequence,
+        &[255, 255, 0, 255, 255, 255, 255, 255],
+    )
+    .await;
+    assert!(viewer.delivered(resumed.sequence));
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    stream::stop(id, Some(token));
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn prefetched_update_finishes_before_a_pixel_format_change() {
+    use crate::desktop_frame_stream as stream;
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let token = stream::open(id);
+    stream::consume(id, token, 0);
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands
+        .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+        .unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    set_quality_mode(id, QUALITY_MODE_LOW).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+    commands.send(raw_frame(1, 1, &[255, 0, 0, 0])).unwrap();
+    let format = next_rfb_message(&mut events).await;
+    assert_eq!((format[0], format[4]), (0, 16));
+    assert_eq!(next_rfb_message(&mut events).await[0], 2);
+    let request = next_rfb_message(&mut events).await;
+    assert_eq!(&request[..2], &[3, 0]);
+    commands
+        .send(raw_frame(0, 2, &[0x1f, 0, 0xff, 0xff]))
+        .unwrap();
+    let _ = next_frame(id, first.sequence, &[0, 0, 255, 255, 255, 255, 255, 255]).await;
+    stream::stop(id, Some(token));
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn continuous_updates_stop_on_backpressure_hide_and_before_rgb565() {
+    use crate::desktop_frame_stream as stream;
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let token = stream::open(id);
+    let viewer = stream::FrameStream::start(id, token).unwrap();
+    stream::consume(id, token, 0);
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+
+    // Fence request with BlockBefore, BlockAfter and SyncNext. Only acknowledge
+    // flags the event consumer implements, echoing the server's payload.
+    commands
+        .send(vec![248, 0, 0, 0, 0x80, 0, 0, 7, 2, 5, 6])
+        .unwrap();
+    assert_eq!(
+        next_rfb_message(&mut events).await,
+        [248, 0, 0, 0, 0, 0, 0, 1, 2, 5, 6]
+    );
+    commands.send(vec![150]).unwrap(); // Negotiation, not a frame.
+    commands
+        .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+        .unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+    assert!(viewer.delivered(first.sequence));
+    let enable = [150, 1, 0, 0, 0, 0, 0, 2, 0, 1];
+    let disable = [150, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+    assert_eq!(next_rfb_message(&mut events).await, enable);
+
+    commands.send(raw_frame(0, 1, &[255, 0, 0, 0])).unwrap();
+    commands.send(raw_frame(1, 1, &[255, 255, 255, 0])).unwrap();
+    assert_eq!(next_rfb_message(&mut events).await, disable);
+    commands.send(vec![150]).unwrap();
+    stream::consume(id, token, first.sequence);
+    let combined = next_frame(id, first.sequence, &[0, 0, 255, 255, 255, 255, 255, 255]).await;
+    assert!(viewer.delivered(combined.sequence));
+    assert_eq!(next_rfb_message(&mut events).await, enable);
+
+    stream::set_visible(id, token, false);
+    assert_eq!(next_rfb_message(&mut events).await, disable);
+    commands.send(vec![150]).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+    stream::consume(id, token, combined.sequence);
+    stream::set_visible(id, token, true);
+    assert_eq!(next_rfb_message(&mut events).await, enable);
+
+    set_quality_mode(id, QUALITY_MODE_LOW).await.unwrap();
+    assert_eq!(next_rfb_message(&mut events).await, disable);
+    // An old-format tile can arrive after disable was sent. Format changes
+    // require the ordered EndOfContinuousUpdates message.
+    commands.send(raw_frame(1, 1, &[0, 0, 255, 0])).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+    commands.send(vec![150]).unwrap();
+    let format = next_rfb_message(&mut events).await;
+    assert_eq!((format[0], format[4]), (0, 16));
+    assert_eq!(next_rfb_message(&mut events).await[0], 2);
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands
+        .send(raw_frame(0, 2, &[0x00, 0xf8, 0xe0, 0x07]))
+        .unwrap();
+    let low = next_frame(id, combined.sequence, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+    assert!(low.sequence > combined.sequence);
+    stream::stop(id, Some(token));
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn negotiated_hextile_zlib_and_tight_render_and_accept_live_quality_hints() {
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands
+        .send(encoded_frame(5, 0, 2, &[2, 0, 0, 255, 0]))
+        .unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255, 255, 0, 0, 255]).await;
+
+    let next = tokio::spawn(frame(id, first.sequence));
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    // zlib.compressobj(1): one green BGRA pixel, then Z_SYNC_FLUSH.
+    let zlib = [0, 0, 0, 12, 120, 1, 98, 248, 207, 192, 0, 0, 0, 0, 255, 255];
+    commands.send(encoded_frame(6, 0, 1, &zlib)).unwrap();
+    let second = next.await.unwrap().unwrap().unwrap();
+    assert_eq!(second.rgba, [0, 255, 0, 255, 255, 0, 0, 255]);
+
+    let next = tokio::spawn(frame(id, second.sequence));
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    commands
+        .send(encoded_frame(7, 1, 1, &[0x80, 0, 0, 255]))
+        .unwrap();
+    let third = next.await.unwrap().unwrap().unwrap();
+    assert_eq!(third.rgba, [0, 255, 0, 255, 0, 0, 255, 255]);
+
+    set_quality_mode(id, crate::desktop_network::QUALITY_MODE_BALANCED)
+        .await
+        .unwrap();
+    let hints = next_rfb_message(&mut events).await;
+    assert_eq!(hints[0], 2);
+    assert!(hints[4..]
+        .chunks_exact(4)
+        .any(|value| value == (-26_i32).to_be_bytes()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
     disconnect(id).await;
     drop(commands);
     worker.await.unwrap();
@@ -455,11 +741,8 @@ async fn macos_screen_sharing_rfb_3889_ard_auth_xrgb_and_option_key_remapping() 
         stream.write_all(b"macOS").await.unwrap();
 
         // Client keeps native 32-bit BE xRGB without sending SetPixelFormat, so next is SetEncodings (2).
-        assert_eq!(stream.read_u8().await.unwrap(), 2);
-        assert_eq!(stream.read_u8().await.unwrap(), 0);
-        let encodings = stream.read_u16().await.unwrap();
-        let mut enc_bytes = vec![0; usize::from(encodings) * 4];
-        stream.read_exact(&mut enc_bytes).await.unwrap();
+        let encodings = read_encodings(&mut stream).await;
+        assert_eq!(&encodings[..4], &[16, 5, 6, 7]);
 
         // Send a SetColorMapEntries message (opcode 1) with 2 entries; client must skip cleanly.
         let mut colormap = vec![1u8, 0, 0, 0, 0, 2];
@@ -716,11 +999,13 @@ async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
             .await
             .unwrap();
 
-        // Expect SetPixelFormat (20 bytes) to 16-bit RGB565, followed by FullRefresh (10 bytes).
+        // Set RGB565 and lossless encoding hints before a full refresh.
         let mut set_pf = [0u8; 20];
         stream.read_exact(&mut set_pf).await.unwrap();
         assert_eq!(set_pf[0], 0);
         assert_eq!(set_pf[4], 16); // bits_per_pixel = 16
+        let encodings = read_encodings(&mut stream).await;
+        assert!(!encodings.iter().any(|value| (-32..=-23).contains(value)));
         stream.read_exact(&mut req).await.unwrap();
         assert_eq!(&req[..2], &[3, 0]);
 
@@ -733,10 +1018,11 @@ async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
             .await
             .unwrap();
 
-        // Expect SetPixelFormat back to native 32-bit LE BGRA + FullRefresh.
+        // Restore the native pixel format and high quality hints.
         stream.read_exact(&mut set_pf).await.unwrap();
         assert_eq!(set_pf[0], 0);
         assert_eq!(set_pf[4], 32);
+        assert!(read_encodings(&mut stream).await.contains(&-23));
         stream.read_exact(&mut req).await.unwrap();
         assert_eq!(&req[..2], &[3, 0]);
 

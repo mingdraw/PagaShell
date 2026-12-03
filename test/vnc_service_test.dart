@@ -518,7 +518,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('VNC 页签标题栏和工具栏展示信号、延迟并支持画质切换', (tester) async {
+  testWidgets('VNC 页签和工具栏显示网络状态，切换画质保留原会话', (tester) async {
     final engine = FakeVncEngine();
     await pumpApp(tester, engine);
     final hosts = Get.find<HostController>();
@@ -527,6 +527,8 @@ void main() {
     await connectToHost(tester.element(find.text('服务')), host);
     await tester.pump();
 
+    final controller = Get.find<SessionController>();
+    final tabId = controller.sessions.single.id;
     final desktop = engine.created.single;
     desktop.output.add(
       RdpFrame(
@@ -574,7 +576,19 @@ void main() {
     );
     expect(find.text('· 流畅'), findsOneWidget);
 
-    await Get.find<SessionController>().closeAll();
+    await tester.tap(find.byKey(const ValueKey('rdp-network-badge')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(find.text('画质：高画质').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(desktop.qualityModes, [RdpQualityMode.low, RdpQualityMode.high]);
+    expect(engine.attempts, hasLength(1));
+    expect(desktop.closes, 0);
+    expect(controller.sessions.single.id, tabId);
+    expect(controller.sessions.single.desktopSession, same(desktop));
+
+    await controller.closeAll();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });

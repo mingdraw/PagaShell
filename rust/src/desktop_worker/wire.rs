@@ -102,6 +102,7 @@ pub(super) enum Request {
         text: String,
     },
     VncInputBatch(Vec<VncInputEvent>),
+    VncFramesVisible(bool),
     InputBatch(Vec<DesktopInputEvent>),
     Resize {
         width: u16,

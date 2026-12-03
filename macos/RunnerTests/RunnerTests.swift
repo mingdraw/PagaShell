@@ -1,5 +1,7 @@
 import Cocoa
+import CoreVideo
 import FlutterMacOS
+import IOSurface
 import XCTest
 
 #if canImport(pagashell)
@@ -8,6 +10,32 @@ import XCTest
 
 @MainActor
 class RunnerTests: XCTestCase {
+
+  func testVncDamageUpdatesRecycledSurfaceAndFallsBackWhenHistoryExpires() throws {
+    func surface() throws -> IOSurfaceRef {
+      var buffer: CVPixelBuffer?
+      let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+      XCTAssertEqual(
+        CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, attributes, &buffer),
+        kCVReturnSuccess
+      )
+      return try XCTUnwrap(CVPixelBufferGetIOSurface(try XCTUnwrap(buffer))?.takeUnretainedValue())
+    }
+    let first = try surface()
+    let second = try surface()
+    let a = VncTextureDamage.Tile(x: 0, y: 0, width: 32, height: 32)
+    let b = VncTextureDamage.Tile(x: 32, y: 0, width: 32, height: 32)
+    var history = VncTextureDamage()
+    history.record(first, damage: [], full: true)
+    XCTAssertNil(history.pending(on: second, current: [a], full: false))
+    history.record(second, damage: [a], full: false)
+    XCTAssertEqual(history.pending(on: first, current: [a, b], full: false), [a, b])
+    XCTAssertEqual(history.pending(on: second, current: [b], full: false), [b])
+    for _ in 0..<8 { history.record(second, damage: [b], full: false) }
+    XCTAssertNil(history.pending(on: first, current: [a], full: false))
+    history.record(first, damage: [], full: true)
+    XCTAssertNil(history.pending(on: second, current: [a], full: false))
+  }
 
   func testTitleBarLeavesContentInteractiveAndButtonsCenteredAfterResize() throws {
     _ = NSApplication.shared

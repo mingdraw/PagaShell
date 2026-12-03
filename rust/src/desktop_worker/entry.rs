@@ -423,6 +423,9 @@ async fn invoke(
         (SessionKind::Vnc(session_id), Request::VncInputBatch(events)) => {
             vnc::input_batch(session_id, events).await?;
         }
+        (SessionKind::Vnc(session_id), Request::VncFramesVisible(visible)) => {
+            crate::desktop_frame_stream::set_producer_visible(session_id, visible);
+        }
         (SessionKind::Rdp(session_id), Request::InputBatch(events)) => {
             desktop::input_batch(session_id, events).await?;
         }

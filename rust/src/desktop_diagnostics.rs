@@ -18,14 +18,39 @@ pub(crate) fn frame_metrics_enabled() -> bool {
 }
 
 pub(crate) fn frame_timing(name: &str, elapsed: Duration) {
+    protocol_timing("RDP", name, elapsed);
+}
+
+pub(crate) fn protocol_timing(protocol: &str, name: &str, elapsed: Duration) {
     if frame_metrics_enabled() {
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr(),
-            "PagaShell RDP {name}={:.2}",
+            "PagaShell {protocol} {name}={:.2}",
             elapsed.as_secs_f64() * 1000.0
         );
     }
+}
+
+pub(crate) fn vnc_update(wait: Option<Duration>, blit: Duration, stats: ::vnc::FrameStats) {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "PagaShell VNC");
+    if let Some(wait) = wait {
+        let _ = write!(
+            stderr,
+            " vnc_server_wait_ms={:.2}",
+            wait.as_secs_f64() * 1000.0
+        );
+    }
+    let _ = writeln!(
+        stderr,
+        " vnc_frame_rects={} vnc_rx_bytes={} raw_rects={} raw_bytes={} zrle_rects={} zrle_bytes={} copyrect_rects={} copyrect_bytes={} tight_rects={} tight_jpeg_rects={} tight_bytes={} zlib_rects={} zlib_bytes={} hextile_rects={} hextile_bytes={} vnc_blit_ms={:.2}",
+        stats.rects, stats.rx_bytes, stats.raw_rects, stats.raw_bytes, stats.zrle_rects,
+        stats.zrle_bytes, stats.copyrect_rects, stats.copyrect_bytes, stats.tight_rects,
+        stats.tight_jpeg_rects, stats.tight_bytes, stats.zlib_rects, stats.zlib_bytes,
+        stats.hextile_rects, stats.hextile_bytes, blit.as_secs_f64() * 1000.0,
+    );
 }
 
 pub(crate) struct GraphicsDiagnostics {

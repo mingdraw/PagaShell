@@ -548,6 +548,27 @@ impl DesktopNetworkTracker {
         egfx_ready: bool,
         frame_backlog: usize,
     ) -> TickOutcome {
+        self.tick_with_activity(now, egfx_ready, frame_backlog, false)
+    }
+
+    /// A VNC server can spend most of the frame interval encoding even on a
+    /// fast LAN. Only the VNC producer can identify these completed updates.
+    pub(crate) fn tick_vnc(
+        &mut self,
+        now: Instant,
+        frame_backlog: usize,
+        slow_active_updates: bool,
+    ) -> TickOutcome {
+        self.tick_with_activity(now, false, frame_backlog, slow_active_updates)
+    }
+
+    fn tick_with_activity(
+        &mut self,
+        now: Instant,
+        egfx_ready: bool,
+        frame_backlog: usize,
+        vnc_slow_active_updates: bool,
+    ) -> TickOutcome {
         let dt_ms = self
             .last_tick_at
             .map(|prev| {
@@ -633,7 +654,7 @@ impl DesktopNetworkTracker {
         self.frames_current = 0;
 
         if self.quality_mode == QUALITY_MODE_AUTO {
-            self.evaluate_auto_quality(frame_backlog, live_fps);
+            self.evaluate_auto_quality(frame_backlog, live_fps, vnc_slow_active_updates);
         } else if let Some(forced) = QualityTier::from_mode(self.quality_mode) {
             self.quality_tier = forced;
         }
@@ -703,7 +724,12 @@ impl DesktopNetworkTracker {
         self.fps
     }
 
-    fn evaluate_auto_quality(&mut self, frame_backlog: usize, active_fps: u16) {
+    fn evaluate_auto_quality(
+        &mut self,
+        frame_backlog: usize,
+        active_fps: u16,
+        vnc_slow_active_updates: bool,
+    ) {
         let rtt = self.current_rtt_ms();
         let loss = self.packet_loss_permille.unwrap_or(0);
         let server_bw = self.server_bandwidth_kbps;
@@ -715,10 +741,9 @@ impl DesktopNetworkTracker {
         let severe = rtt.is_some_and(|r| r >= 220)
             || loss >= 35
             || server_bw.is_some_and(|bw| bw <= 800)
-            || (active_fps > 0
-                && active_fps <= 10
-                && frame_backlog >= 2
-                && (rtt.is_some_and(|r| r >= 140) || loss >= 20));
+            || ((1..=10).contains(&active_fps)
+                && (vnc_slow_active_updates
+                    || (frame_backlog >= 2 && (rtt.is_some_and(|r| r >= 140) || loss >= 20))));
 
         let moderate = rtt.is_some_and(|r| r >= 100)
             || loss >= 10
@@ -805,6 +830,36 @@ impl DesktopNetworkTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_slow_active_updates_at_low_rtt_are_vnc_only() {
+        let start = Instant::now();
+        let new_tracker =
+            || DesktopNetworkTracker::new(TRANSPORT_TCP, Some(Duration::from_millis(4)));
+        let (mut vnc, mut rdp, mut idle) = (new_tracker(), new_tracker(), new_tracker());
+        for second in 0..3 {
+            let now = start + Duration::from_secs(second);
+            for _ in 0..6 {
+                vnc.record_frame_delivered();
+                rdp.record_frame_delivered();
+            }
+            let vnc = vnc.tick_vnc(now, 0, true);
+            let expected = if second < 2 {
+                QualityTier::High
+            } else {
+                QualityTier::Low
+            };
+            assert_eq!(vnc.stats.quality_tier, expected.as_u8());
+            assert_eq!(
+                rdp.tick(now, true, 0).stats.quality_tier,
+                QualityTier::High.as_u8()
+            );
+            assert_eq!(
+                idle.tick_vnc(now, 0, true).stats.quality_tier,
+                QualityTier::High.as_u8()
+            );
+        }
+    }
 
     #[test]
     fn signal_level_reflects_latency_loss_and_bandwidth() {

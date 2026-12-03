@@ -52,7 +52,9 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
     let mut zrle = rect_header(rect, VncEncoding::Zrle.into());
     zrle.extend(u32::MAX.to_be_bytes());
     let mut clipboard = vec![3, 0, 0, 0];
-    clipboard.extend(u32::MAX.to_be_bytes());
+    clipboard.extend(i32::MAX.to_be_bytes());
+    let mut extended_clipboard = vec![3, 0, 0, 0];
+    extended_clipboard.extend(i32::MIN.to_be_bytes());
     for payload in [
         rect_header(rect, 12345),
         rect_header(rect, VncEncoding::Tight.into()), // not negotiated
@@ -74,6 +76,7 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
         copy,
         zrle,
         clipboard,
+        extended_clipboard,
         vec![255],
     ] {
         let (mut client, mut server) = duplex(256);
@@ -202,7 +205,7 @@ async fn full_bridge_resumes_without_unrelated_input_and_cancels_promptly() {
         let (_input, input) = channel(INPUT_CHANNEL_SIZE);
         let (bridge, mut packets) = channel(2);
         for _ in 0..2 {
-            bridge.try_send(Ok(vec![0])).unwrap();
+            bridge.try_send(Ok(Bytes::from_static(&[0]))).unwrap();
         }
         let (stop, stopped) = oneshot::channel();
         server.write_all(&[7]).await.unwrap();
@@ -213,10 +216,10 @@ async fn full_bridge_resumes_without_unrelated_input_and_cancels_promptly() {
         assert_eq!(packets.len(), 2);
         assert!(futures::poll!(Box::pin(server.write_all(&[8]))).is_ready());
         if !cancel {
-            assert_eq!(packets.recv().await.unwrap().unwrap(), [0]);
+            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[0]);
             assert!(futures::poll!(task.as_mut()).is_pending());
-            assert_eq!(packets.recv().await.unwrap().unwrap(), [0]);
-            assert_eq!(packets.recv().await.unwrap().unwrap(), [7]);
+            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[0]);
+            assert_eq!(packets.recv().await.unwrap().unwrap().as_ref(), &[7]);
         }
         stop.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), task)
@@ -305,6 +308,8 @@ async fn full_input_queue_does_not_hold_the_client_lock_during_close() {
             closed,
         })),
         is_apple_server: false,
+        rect_buffers: codec::RectanglePool::default(),
+        encodings: Arc::from([]),
     };
     let pending = client.input(X11Event::Refresh);
     tokio::pin!(pending);
@@ -339,6 +344,7 @@ async fn emits_frame_complete_and_coalesces_batch_inputs_without_client_lock() {
         vec![VncEncoding::Raw],
         true,
         false,
+        true,
         true,
         Some(32),
     )
@@ -376,11 +382,21 @@ async fn emits_frame_complete_and_coalesces_batch_inputs_without_client_lock() {
     ));
     assert!(matches!(
         client.recv_event().await.unwrap(),
-        VncEvent::FrameComplete
+        VncEvent::FrameComplete(FrameStats {
+            rects: 1,
+            raw_rects: 1,
+            raw_bytes: 16,
+            rx_bytes: 20,
+            ..
+        })
     ));
     assert!(matches!(
         client.recv_event().await.unwrap(),
-        VncEvent::FrameComplete
+        VncEvent::FrameComplete(FrameStats {
+            rects: 0,
+            rx_bytes: 4,
+            ..
+        })
     ));
 
     // Queue input_batch while another future is actively waiting on recv_event()
@@ -432,6 +448,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
         true,
         false,
         true,
+        false,
         Some(32),
     )
     .await
@@ -467,7 +484,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
     ));
     assert!(matches!(
         client.recv_event().await.unwrap(),
-        VncEvent::FrameComplete
+        VncEvent::FrameComplete(_)
     ));
 
     // Switch to 16-bit RGB565 and request a full refresh.
@@ -512,7 +529,7 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
     ));
     assert!(matches!(
         client.recv_event().await.unwrap(),
-        VncEvent::FrameComplete
+        VncEvent::FrameComplete(_)
     ));
     client.close().await.unwrap();
 }

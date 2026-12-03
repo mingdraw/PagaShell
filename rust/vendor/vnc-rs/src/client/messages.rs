@@ -1,11 +1,23 @@
-use crate::{ExtendedClipboard, PixelFormat, Rect, VncEncoding, VncError};
+use crate::{EncodingHints, ExtendedClipboard, PixelFormat, Rect, VncEncoding, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub(super) const FENCE_BLOCK_BEFORE: u32 = 1;
+pub(super) const FENCE_REQUEST: u32 = 1 << 31;
+const MAX_FENCE_PAYLOAD: usize = 64;
 
 #[derive(Debug)]
 pub(super) enum ClientMsg {
     SetPixelFormat(PixelFormat),
-    SetEncodings(Vec<VncEncoding>),
+    SetEncodings(Vec<VncEncoding>, EncodingHints),
     FramebufferUpdateRequest(Rect, u8),
+    ContinuousUpdates {
+        enable: bool,
+        rect: Rect,
+    },
+    Fence {
+        flags: u32,
+        payload: Vec<u8>,
+    },
     KeyEvent(u32, bool),
     PointerEvent(u16, u16, u8),
     ClientCutText(String),
@@ -22,11 +34,17 @@ impl ClientMsg {
                 payload.extend(<PixelFormat as Into<Vec<u8>>>::into(pf));
                 Ok(())
             }
-            ClientMsg::SetEncodings(encodings) => {
+            ClientMsg::SetEncodings(encodings, hints) => {
+                let hints = hints.wire_values()?;
+                let count = u16::try_from(encodings.len() + hints.clone().count())
+                    .map_err(|_| VncError::InvalidImageData)?;
                 payload.extend_from_slice(&[2, 0]);
-                payload.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+                payload.extend_from_slice(&count.to_be_bytes());
                 for e in encodings {
                     payload.extend_from_slice(&u32::from(e).to_be_bytes());
+                }
+                for hint in hints {
+                    payload.extend_from_slice(&hint.to_be_bytes());
                 }
                 Ok(())
             }
@@ -36,6 +54,26 @@ impl ClientMsg {
                 payload.extend_from_slice(&rect.y.to_be_bytes());
                 payload.extend_from_slice(&rect.width.to_be_bytes());
                 payload.extend_from_slice(&rect.height.to_be_bytes());
+                Ok(())
+            }
+            ClientMsg::ContinuousUpdates { enable, rect } => {
+                payload.extend_from_slice(&[150, u8::from(enable)]);
+                for value in [rect.x, rect.y, rect.width, rect.height] {
+                    payload.extend_from_slice(&value.to_be_bytes());
+                }
+                Ok(())
+            }
+            ClientMsg::Fence {
+                flags,
+                payload: data,
+            } => {
+                if data.len() > MAX_FENCE_PAYLOAD {
+                    return Err(VncError::InvalidImageData);
+                }
+                payload.extend_from_slice(&[248, 0, 0, 0]);
+                payload.extend_from_slice(&flags.to_be_bytes());
+                payload.push(data.len() as u8);
+                payload.extend_from_slice(&data);
                 Ok(())
             }
             ClientMsg::KeyEvent(keycode, down) => {
@@ -98,6 +136,8 @@ pub(super) enum ServerMsg {
     Bell,
     ServerCutText(String),
     Clipboard(Option<ExtendedClipboard>),
+    EndOfContinuousUpdates,
+    Fence { flags: u32, payload: Vec<u8> },
 }
 
 impl ServerMsg {
@@ -166,14 +206,31 @@ impl ServerMsg {
                 reader.read_exact(&mut padding).await?;
                 let length = reader.read_i32().await?;
                 if length < 0 {
-                    return Ok(Self::Clipboard(ExtendedClipboard::read(reader, length.unsigned_abs() as usize).await?));
+                    return Ok(Self::Clipboard(
+                        ExtendedClipboard::read(reader, length.unsigned_abs() as usize).await?,
+                    ));
                 }
                 if length as usize > crate::limits::MAX_TEXT {
                     return Err(VncError::InvalidImageData);
                 }
                 let mut text = vec![0; length as usize];
                 reader.read_exact(&mut text).await?;
-                Ok(Self::ServerCutText(String::from_utf8_lossy(&text).into_owned()))
+                Ok(Self::ServerCutText(
+                    String::from_utf8_lossy(&text).into_owned(),
+                ))
+            }
+            150 => Ok(Self::EndOfContinuousUpdates),
+            248 => {
+                let mut padding = [0; 3];
+                reader.read_exact(&mut padding).await?;
+                let flags = reader.read_u32().await?;
+                let len = usize::from(reader.read_u8().await?);
+                if len > MAX_FENCE_PAYLOAD {
+                    return Err(VncError::InvalidImageData);
+                }
+                let mut payload = vec![0; len];
+                reader.read_exact(&mut payload).await?;
+                Ok(Self::Fence { flags, payload })
             }
             _ => Err(VncError::WrongServerMessage),
         }
