@@ -1691,7 +1691,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                       entry.name,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 12.5,
+                        fontSize: 13,
                         color: selected
                             ? selectedForeground
                             : colors.foreground,

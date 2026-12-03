@@ -127,6 +127,7 @@ void main() {
     for (final entry in {
       'packages/shadcn_flutter/GeistSans':
           'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
+      'Segoe UI': 'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
       'packages/shadcn_flutter/LucideIcons':
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
       'FiraCode Nerd Font Mono':
@@ -138,9 +139,12 @@ void main() {
     }
     final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
     if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
+      final bytes = await cjk.readAsBytes();
+      for (final family in ['PingFang SC', 'Microsoft YaHei UI']) {
+        await (FontLoader(
+          family,
+        )..addFont(Future.value(ByteData.sublistView(bytes)))).load();
+      }
     }
   });
   tearDown(() async {

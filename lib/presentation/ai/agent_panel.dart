@@ -886,7 +886,7 @@ class AgentPanelState extends State<AgentPanel> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 10.5,
+                                fontSize: 11,
                                 color: colors.mutedForeground,
                               ),
                             ),

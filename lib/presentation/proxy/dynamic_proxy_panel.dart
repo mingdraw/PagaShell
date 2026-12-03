@@ -608,7 +608,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  fontSize: 12.5,
+                  fontSize: 13,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -1038,7 +1038,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 child: Text(
                   '匹配方式'.tr,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 12,
                     fontWeight: FontWeight.w500,
                     color: colors.mutedForeground,
                   ),
@@ -1049,7 +1049,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 child: Text(
                   '匹配内容'.tr,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 12,
                     fontWeight: FontWeight.w500,
                     color: colors.mutedForeground,
                   ),
@@ -1076,10 +1076,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 child: Text(
                   '当前无匹配规则，所有流量将直连'.tr,
                   key: const ValueKey('proxy-empty-rules-hint'),
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: colors.mutedForeground,
-                  ),
+                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
                 ),
               ),
             for (var i = 0; i < visible.length; i++) ...[
@@ -1246,7 +1243,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           const SizedBox(height: 4),
           Text(
             '监听地址：127.0.0.1；支持手动配置或自动设置系统网络代理'.tr,
-            style: TextStyle(fontSize: 11.5, color: colors.mutedForeground),
+            style: TextStyle(fontSize: 12, color: colors.mutedForeground),
           ),
           if (session.phase == SessionPhase.ready)
             Container(
@@ -1277,7 +1274,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                       }),
                       key: const ValueKey('proxy-chained-upstream-hint'),
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 12,
                         color: colors.mutedForeground,
                       ),
                     ),
@@ -1286,7 +1283,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                     Text(
                       '虚拟网卡模式已启用'.tr,
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 12,
                         color: colors.mutedForeground,
                       ),
                     ),
@@ -1297,7 +1294,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                         .tr,
                     key: const ValueKey('proxy-locked-hint'),
                     style: TextStyle(
-                      fontSize: 11.5,
+                      fontSize: 12,
                       color: colors.mutedForeground,
                     ),
                   ),

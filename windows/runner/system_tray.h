@@ -43,7 +43,7 @@ class WindowsSystemTray {
 
   bool Initialize();
   void UpdateTooltip(const std::string& tooltip);
-  void ReloadIcon();
+  void ReloadIcon(UINT dpi = 0);
   void ShowContextMenu();
   HMENU BuildPopupMenu(const std::vector<MenuItem>& items,
                        std::vector<std::string>* command_ids) const;

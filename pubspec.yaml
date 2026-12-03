@@ -20,6 +20,7 @@ dependencies:
     sdk: flutter
   flutter_rust_bridge: 2.13.0
   flutter_secure_storage: ^11.2.0
+  flutter_svg: ^2.5.0
   get: ^4.7.3
   iconify_flutter: ^0.0.7
   markdown: ^7.3.1

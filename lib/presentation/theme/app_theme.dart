@@ -227,23 +227,98 @@ abstract final class AppTheme {
     vertical: 12,
   );
 
+  static const List<String> _defaultUiFallback = [
+    'PingFang SC',
+    'Microsoft YaHei',
+  ];
+
+  static const List<String> _windowsUiFallback = [
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'packages/shadcn_flutter/GeistSans',
+  ];
+
+  static const List<String> _windowsMonoFallback = [
+    'Consolas',
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'monospace',
+  ];
+
+  static const shadcn.Typography _defaultTypography = shadcn.Typography.geist(
+    // 使用完整字体名，避免 package 属性给系统中文回退字体也加上包名前缀。
+    sans: TextStyle(
+      fontFamily: 'packages/shadcn_flutter/GeistSans',
+      fontFamilyFallback: _defaultUiFallback,
+    ),
+    mono: TextStyle(
+      fontFamily: 'packages/shadcn_flutter/GeistMono',
+      fontFamilyFallback: _defaultUiFallback,
+    ),
+    base: TextStyle(fontSize: 14, fontFamilyFallback: _defaultUiFallback),
+    inlineCode: TextStyle(
+      fontFamily: 'packages/shadcn_flutter/GeistMono',
+      fontFamilyFallback: _defaultUiFallback,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    ),
+  );
+
+  // Windows 下 Flutter 使用灰度抗锯齿，shadcn 内置 Geist OTF(CFF) 在 125%/150%
+  // 非整数缩放的小字号下较易发虚；改用带 TrueType Hinting 的系统静态 UI 字体
+  // Segoe UI + Microsoft YaHei UI，等宽字体使用内置 TrueType FiraCode。
+  static const shadcn.Typography _windowsTypography = shadcn.Typography.geist(
+    sans: TextStyle(
+      fontFamily: 'Segoe UI',
+      fontFamilyFallback: _windowsUiFallback,
+    ),
+    mono: TextStyle(
+      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamilyFallback: _windowsMonoFallback,
+    ),
+    base: TextStyle(fontSize: 14, fontFamilyFallback: _windowsUiFallback),
+    inlineCode: TextStyle(
+      fontFamily: 'FiraCode Nerd Font Mono',
+      fontFamilyFallback: _windowsMonoFallback,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    ),
+  );
+
+  static shadcn.Typography typographyFor(TargetPlatform platform) =>
+      platform == TargetPlatform.windows
+      ? _windowsTypography
+      : _defaultTypography;
+
   static final shadcn.ThemeData shadcnDark = shadcn.ThemeData(
     colorScheme: shadcn.ColorSchemes.darkNeutral.neutral,
     radius: 0.5,
-    typography: const shadcn.Typography.geist(
-      // 使用完整字体名，避免 package 属性给系统中文回退字体也加上包名前缀。
-      sans: TextStyle(fontFamily: 'packages/shadcn_flutter/GeistSans'),
-      mono: TextStyle(fontFamily: 'packages/shadcn_flutter/GeistMono'),
-      base: TextStyle(
-        fontSize: 14,
-        fontFamilyFallback: ['PingFang SC', 'Microsoft YaHei'],
-      ),
-    ),
+    typography: _defaultTypography,
   );
 
   static final shadcn.ThemeData shadcnLight = shadcnDark.copyWith(
     colorScheme: () => shadcn.ColorSchemes.lightNeutral.neutral,
   );
+
+  static shadcn.ThemeData darkFor(
+    TargetPlatform platform, {
+    bool overridePlatform = false,
+  }) {
+    final base = platform == TargetPlatform.windows
+        ? shadcnDark.copyWith(typography: () => _windowsTypography)
+        : shadcnDark;
+    return overridePlatform ? base.copyWith(platform: () => platform) : base;
+  }
+
+  static shadcn.ThemeData lightFor(
+    TargetPlatform platform, {
+    bool overridePlatform = false,
+  }) {
+    final base = platform == TargetPlatform.windows
+        ? shadcnLight.copyWith(typography: () => _windowsTypography)
+        : shadcnLight;
+    return overridePlatform ? base.copyWith(platform: () => platform) : base;
+  }
 }
 
 abstract final class StatusColors {

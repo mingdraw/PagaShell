@@ -32,6 +32,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     this._resizeSuspended = false,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
+    double devicePixelRatio = 1.0,
     required TerminalTheme theme,
     required this._focusNode,
     required this._cursorType,
@@ -42,6 +43,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
          theme: theme,
          textStyle: textStyle,
          textScaler: textScaler,
+         devicePixelRatio: devicePixelRatio,
        );
 
   Terminal _terminal;
@@ -114,6 +116,12 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   set textScaler(TextScaler value) {
     if (value == _painter.textScaler) return;
     _painter.textScaler = value;
+    markNeedsLayout();
+  }
+
+  set devicePixelRatio(double value) {
+    if (value == _painter.devicePixelRatio) return;
+    _painter.devicePixelRatio = value;
     markNeedsLayout();
   }
 
@@ -545,13 +553,24 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       _disposeLinePictures();
       _linePicturesGeneration = _painter.generation;
     }
+    var baseX = offset.dx;
+    var baseY = offset.dy;
+    final translation = MatrixUtils.getAsTranslation(getTransformTo(null));
+    if (translation != null) {
+      baseX += _painter.snapToPhysicalPixel(translation.dx) - translation.dx;
+      baseY += _painter.snapToPhysicalPixel(translation.dy) - translation.dy;
+    } else {
+      baseX = _painter.snapToPhysicalPixel(baseX);
+      baseY = _painter.snapToPhysicalPixel(baseY);
+    }
+
     final visible = Map<BufferLine, _LinePicture>.identity();
     for (var i = effectFirstLine; i <= effectLastLine; i++) {
       final picture = _linePicture(lines[i], visible);
-      final y = (i * charHeight + _lineOffset).truncateToDouble();
+      final y = _painter.snapToPhysicalPixel(i * charHeight + _lineOffset);
       canvas
         ..save()
-        ..translate(offset.dx, offset.dy + y)
+        ..translate(baseX, baseY + y)
         ..drawPicture(picture)
         ..restore();
     }

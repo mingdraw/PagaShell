@@ -93,6 +93,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
     'MesloLGS NF',
     'Menlo',
     'PingFang SC',
+    'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Noto Sans Mono CJK SC',
     'Apple Color Emoji',
@@ -128,10 +129,15 @@ class AppTerminalViewState extends State<AppTerminalView> {
     searchHitForeground: TerminalThemes.defaultTheme.searchHitForeground,
   );
 
-  TerminalStyle _styleFor(double fontSizePt, TargetPlatform platform) {
+  TerminalStyle _styleFor(
+    double fontSizePt,
+    TargetPlatform platform,
+    double devicePixelRatio,
+  ) {
     final logicalFontSize = terminalFontSizeToLogicalPixels(
       fontSizePt,
       platform,
+      devicePixelRatio: devicePixelRatio,
     );
     if (_cachedFontSize == logicalFontSize && _cachedTextStyle != null) {
       return _cachedTextStyle!;
@@ -663,7 +669,11 @@ class AppTerminalViewState extends State<AppTerminalView> {
       onUserInput: widget.active && widget.canInput ? widget.onUserInput : null,
       onScrollPositionChanged: _onScrollChanged,
       showScrollbar: true,
-      textStyle: _styleFor(fontSizePt, platform),
+      textStyle: _styleFor(
+        fontSizePt,
+        platform,
+        MediaQuery.devicePixelRatioOf(context),
+      ),
     );
     final body = Stack(
       fit: StackFit.expand,

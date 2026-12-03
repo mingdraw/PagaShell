@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -53,6 +54,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
           Get.find<SystemTrayController>().refreshMenu();
         }
       }
+      final targetPlatform = widget.platform ?? defaultTargetPlatform;
       return shadcn.ShadcnApp(
         title: 'PagaShell',
         debugShowCheckedModeBanner: false,
@@ -65,12 +67,14 @@ class _PagaShellAppState extends State<PagaShellApp> {
           AppThemeMode.light => shadcn.ThemeMode.light,
           AppThemeMode.dark => shadcn.ThemeMode.dark,
         },
-        theme: widget.platform == null
-            ? AppTheme.shadcnLight
-            : AppTheme.shadcnLight.copyWith(platform: () => widget.platform!),
-        darkTheme: widget.platform == null
-            ? AppTheme.shadcnDark
-            : AppTheme.shadcnDark.copyWith(platform: () => widget.platform!),
+        theme: AppTheme.lightFor(
+          targetPlatform,
+          overridePlatform: widget.platform != null,
+        ),
+        darkTheme: AppTheme.darkFor(
+          targetPlatform,
+          overridePlatform: widget.platform != null,
+        ),
         scaling: shadcn.AdaptiveScaling.desktop,
         navigatorKey: Get.key,
         navigatorObservers: [GetObserver(null, Get.routing)],

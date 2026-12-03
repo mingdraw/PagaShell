@@ -202,7 +202,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 12.5,
+                                    fontSize: 13,
                                     fontWeight: FontWeight.w500,
                                   ),
                                 ),
@@ -214,7 +214,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     color: colors.mutedForeground,
                                   ),
                                 ),
@@ -568,7 +568,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
       const SizedBox(height: 4),
       Text(
         '将 SSH 服务器上的远程端口映射到本地监听地址，关闭此页签保持后台运行'.tr,
-        style: TextStyle(fontSize: 11.5, color: colors.mutedForeground),
+        style: TextStyle(fontSize: 12, color: colors.mutedForeground),
       ),
     ],
   );
@@ -639,7 +639,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
           child: Text(
             '@count 处跨服务端口冲突'.trParams({'count': '$conflictingPortCount'}),
             style: const TextStyle(
-              fontSize: 11.5,
+              fontSize: 12,
               color: StatusColors.connecting,
               fontWeight: FontWeight.w500,
             ),
@@ -678,7 +678,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             (dropping ? '松开以加入端口转发中心' : '从左侧「服务」栏拖拽 SSH 服务到此处').tr,
             textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: 13.5,
+              fontSize: 14,
               fontWeight: FontWeight.w600,
               color: dropping ? colors.primary : colors.foreground,
             ),
@@ -961,10 +961,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
             const AppIcon(AppIcons.dragVertical, size: 13),
             Text(
               widget.host.name,
-              style: const TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-              ),
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
             ),
           ],
         ),
@@ -1137,7 +1134,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                   Text(
                                     widget.host.address,
                                     style: TextStyle(
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       color: colors.mutedForeground,
                                     ),
                                   ),
@@ -1156,7 +1153,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                       Text(
                                         statusLabel,
                                         style: TextStyle(
-                                          fontSize: 11.5,
+                                          fontSize: 12,
                                           color: statusColor,
                                         ),
                                       ),
@@ -1167,7 +1164,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                       'count': '$totalCount',
                                     }),
                                     style: TextStyle(
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       color: colors.mutedForeground,
                                     ),
                                   ),
@@ -1286,7 +1283,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                           _localError?.tr ??
                               AppTranslations.error(runtime.error!),
                           style: TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 12,
                             color: colors.destructive,
                           ),
                         ),
@@ -1311,7 +1308,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                     '目标地址由该 SSH 服务所在主机访问，127.0.0.1 指该 SSH 服务器本机'
                                         .tr,
                                     style: TextStyle(
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       color: colors.mutedForeground,
                                     ),
                                   ),
@@ -1319,7 +1316,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                     Text(
                                       '运行中配置已锁定，停止转发后可修改'.tr,
                                       style: TextStyle(
-                                        fontSize: 11.5,
+                                        fontSize: 12,
                                         color: colors.mutedForeground,
                                       ),
                                     ),
@@ -1351,7 +1348,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                     '已选择监听所有网卡（0.0.0.0），同一网络中的其他设备可能访问这些本地端口'
                                         .tr,
                                     style: TextStyle(
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       color: colors.foreground,
                                     ),
                                   ),
@@ -1422,7 +1419,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                       'total': '$totalCount',
                                     }),
                                     style: TextStyle(
-                                      fontSize: 11.5,
+                                      fontSize: 12,
                                       color: colors.mutedForeground,
                                     ),
                                   ),

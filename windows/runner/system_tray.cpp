@@ -68,9 +68,50 @@ bool IsSystemTaskbarLight() {
   return status == ERROR_SUCCESS && light_theme != 0;
 }
 
-HICON LoadTrayIcon(bool has_active_services, bool* owns_icon) {
-  const int cx = GetSystemMetrics(SM_CXSMICON);
-  const int cy = GetSystemMetrics(SM_CYSMICON);
+UINT ResolveWindowDpi(HWND hwnd, UINT requested_dpi) {
+  if (requested_dpi > 0) {
+    return requested_dpi;
+  }
+  if (hwnd != nullptr) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+      auto get_dpi = reinterpret_cast<GetDpiForWindowFn>(
+          GetProcAddress(user32, "GetDpiForWindow"));
+      if (get_dpi != nullptr) {
+        const UINT dpi = get_dpi(hwnd);
+        if (dpi > 0) {
+          return dpi;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+int ResolveSmallIconMetric(int index, UINT dpi) {
+  if (dpi > 0) {
+    using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+      auto get_metric = reinterpret_cast<GetSystemMetricsForDpiFn>(
+          GetProcAddress(user32, "GetSystemMetricsForDpi"));
+      if (get_metric != nullptr) {
+        const int value = get_metric(index, dpi);
+        if (value > 0) {
+          return value;
+        }
+      }
+    }
+  }
+  return GetSystemMetrics(index);
+}
+
+HICON LoadTrayIcon(HWND hwnd, UINT requested_dpi, bool has_active_services,
+                   bool* owns_icon) {
+  const UINT dpi = ResolveWindowDpi(hwnd, requested_dpi);
+  const int cx = ResolveSmallIconMetric(SM_CXSMICON, dpi);
+  const int cy = ResolveSmallIconMetric(SM_CYSMICON, dpi);
   const HINSTANCE instance = GetModuleHandleW(nullptr);
   const bool light_taskbar = IsSystemTaskbarLight();
   const auto load = [&](WORD resource_id) {
@@ -161,7 +202,7 @@ bool WindowsSystemTray::Initialize() {
                                 nullptr);
   }
 
-  icon_ = LoadTrayIcon(has_active_services_, &owns_icon_);
+  icon_ = LoadTrayIcon(hwnd_, 0, has_active_services_, &owns_icon_);
   ZeroMemory(&nid_, sizeof(nid_));
   nid_.cbSize = sizeof(nid_);
   nid_.hWnd = hwnd_;
@@ -196,10 +237,10 @@ void WindowsSystemTray::UpdateTooltip(const std::string& tooltip) {
   }
 }
 
-void WindowsSystemTray::ReloadIcon() {
+void WindowsSystemTray::ReloadIcon(UINT dpi) {
   if (disposed_ || !initialized_ || !hwnd_) return;
   bool next_owns = false;
-  HICON next_icon = LoadTrayIcon(has_active_services_, &next_owns);
+  HICON next_icon = LoadTrayIcon(hwnd_, dpi, has_active_services_, &next_owns);
   if (!next_icon) return;
   HICON previous = icon_;
   bool previous_owns = owns_icon_;
@@ -231,7 +272,7 @@ std::optional<LRESULT> WindowsSystemTray::HandleMessage(HWND hwnd,
   }
 
   if (message == WM_DPICHANGED && active_) {
-    ReloadIcon();
+    ReloadIcon(static_cast<UINT>(HIWORD(wparam)));
     return std::nullopt;
   }
 

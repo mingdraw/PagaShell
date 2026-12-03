@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/painting.dart';
@@ -12,7 +13,12 @@ class TerminalPainter {
     required this._theme,
     required this._textStyle,
     required this._textScaler,
-  }) : _paragraphCache = ParagraphCache.acquire(_textStyle, _textScaler);
+    double devicePixelRatio = 1.0,
+  }) : _devicePixelRatio = _normalizeDevicePixelRatio(devicePixelRatio),
+       _paragraphCache = ParagraphCache.acquire(_textStyle, _textScaler);
+
+  static double _normalizeDevicePixelRatio(double value) =>
+      value > 0 && value.isFinite ? value : 1.0;
 
   /// A lookup table from terminal colors to Flutter colors.
   late var _colorPalette = PaletteBuilder(_theme).build();
@@ -48,8 +54,33 @@ class TerminalPainter {
   /// 背景、光标与高亮绘制复用 Paint，避免逐格、逐帧分配。
   /// 背景矩形关闭抗锯齿并共享取整列边界，消除相邻色块发丝缝且不再向外多画 1px。
   final _backgroundPaint = Paint()..isAntiAlias = false;
-  final _decorationPaint = Paint()..strokeWidth = 1;
+  late final _decorationPaint = Paint()..strokeWidth = snapStrokeWidth(1);
   final _customGlyphs = TerminalCustomGlyphs();
+
+  double get devicePixelRatio => _devicePixelRatio;
+  double _devicePixelRatio;
+  set devicePixelRatio(double value) {
+    final normalized = _normalizeDevicePixelRatio(value);
+    if (normalized == _devicePixelRatio) return;
+    _devicePixelRatio = normalized;
+    _decorationPaint.strokeWidth = snapStrokeWidth(1);
+    _cellSize = _measureCharSize();
+    _generation++;
+  }
+
+  @pragma('vm:prefer-inline')
+  double snapToPhysicalPixel(double value) =>
+      (value * _devicePixelRatio).roundToDouble() / _devicePixelRatio;
+
+  @pragma('vm:prefer-inline')
+  double _ceilToPhysicalPixel(double value) =>
+      (value * _devicePixelRatio - 1e-6).ceilToDouble() / _devicePixelRatio;
+
+  @pragma('vm:prefer-inline')
+  double snapStrokeWidth(double logicalWidth) {
+    final physical = (logicalWidth * _devicePixelRatio).roundToDouble();
+    return (physical < 1 ? 1 : physical) / _devicePixelRatio;
+  }
 
   TerminalStyle get textStyle => _textStyle;
   TerminalStyle _textStyle;
@@ -96,10 +127,11 @@ class TerminalPainter {
     final paragraph = builder.build();
     paragraph.layout(const ParagraphConstraints(width: double.infinity));
 
-    final result = Size(
-      paragraph.maxIntrinsicWidth / test.length,
-      paragraph.height.ceilToDouble(),
-    );
+    final rawWidth = paragraph.maxIntrinsicWidth / test.length;
+    final snappedWidth = rawWidth > 0
+        ? math.max(1 / _devicePixelRatio, snapToPhysicalPixel(rawWidth))
+        : rawWidth;
+    final result = Size(snappedWidth, _ceilToPhysicalPixel(paragraph.height));
 
     paragraph.dispose();
     return result;
@@ -168,7 +200,7 @@ class TerminalPainter {
 
   @pragma('vm:prefer-inline')
   double _colX(double baseDx, int col) =>
-      (baseDx + col * _cellSize.width).roundToDouble();
+      snapToPhysicalPixel(baseDx + col * _cellSize.width);
 
   /// Paints [line] to [canvas] at [offset]. The x offset of [offset] is usually
   /// 0, and the y offset is the top of the line.
@@ -180,7 +212,6 @@ class TerminalPainter {
   /// 3. 普通文字、图标与制表符/块元素逐格绘制，保持严格单元格对齐。
   void paintLine(Canvas canvas, Offset offset, BufferLine line) {
     final cellData = CellData.empty();
-    final cellWidth = _cellSize.width;
     final cellHeight = _cellSize.height;
 
     final hasSolidPowerline = _paintLineBackground(
@@ -223,7 +254,7 @@ class TerminalPainter {
         );
         _paintCellForeground(
           canvas,
-          offset.translate(i * cellWidth, 0),
+          Offset(cellRect.left, offset.dy),
           cellRect,
           cellData,
         );
@@ -380,11 +411,11 @@ class TerminalPainter {
   @pragma('vm:prefer-inline')
   void paintCellForeground(Canvas canvas, Offset offset, CellData cellData) {
     final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
-    final left = offset.dx.roundToDouble();
-    final right = (offset.dx + _cellSize.width * span).roundToDouble();
+    final left = snapToPhysicalPixel(offset.dx);
+    final right = snapToPhysicalPixel(offset.dx + _cellSize.width * span);
     _paintCellForeground(
       canvas,
-      offset,
+      Offset(left, offset.dy),
       Rect.fromLTRB(left, offset.dy, right, offset.dy + _cellSize.height),
       cellData,
     );
@@ -504,11 +535,19 @@ class TerminalPainter {
           : _paragraphCache.putCluster(cluster, clusterStyle, laidOut);
     }
 
-    final dy = ((_cellSize.height - paragraph.height) * 0.5).clamp(
-      0.0,
-      _cellSize.height,
+    final dy = snapToPhysicalPixel(
+      ((_cellSize.height - paragraph.height) * 0.5).clamp(
+        0.0,
+        _cellSize.height,
+      ),
     );
-    canvas.drawParagraph(paragraph, offset.translate(0, dy));
+    canvas.drawParagraph(
+      paragraph,
+      Offset(
+        snapToPhysicalPixel(offset.dx),
+        snapToPhysicalPixel(offset.dy + dy),
+      ),
+    );
   }
 
   /// Paints the background of a cell represented by [cellData] to [canvas] at
@@ -521,8 +560,8 @@ class TerminalPainter {
     final paint = _backgroundPaint..color = color;
     final doubleWidth = cellData.content >> CellContent.widthShift == 2;
     final widthScale = doubleWidth ? 2 : 1;
-    final left = offset.dx.roundToDouble();
-    final right = (offset.dx + _cellSize.width * widthScale).roundToDouble();
+    final left = snapToPhysicalPixel(offset.dx);
+    final right = snapToPhysicalPixel(offset.dx + _cellSize.width * widthScale);
     canvas.drawRect(
       Rect.fromLTRB(left, offset.dy, right, offset.dy + _cellSize.height),
       paint,

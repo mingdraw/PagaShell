@@ -201,7 +201,7 @@ void main() {
     expect(_pixelAt(img, hiddenX, top + cellH ~/ 2), (0, 0, 0));
   });
 
-  test('终端字号 pt 按平台 DPI 换算逻辑像素', () {
+  test('终端字号 pt 按平台 DPI 换算逻辑像素并在非整数缩放下对齐物理像素', () {
     expect(terminalFontSizeToLogicalPixels(13, TargetPlatform.macOS), 13);
     expect(
       terminalFontSizeToLogicalPixels(12, TargetPlatform.windows),
@@ -211,6 +211,38 @@ void main() {
       terminalFontSizeToLogicalPixels(12, TargetPlatform.linux),
       closeTo(16, 1e-6),
     );
+    final win13At125 = terminalFontSizeToLogicalPixels(
+      13,
+      TargetPlatform.windows,
+      devicePixelRatio: 1.25,
+    );
+    // 13 * 96 / 72 * 1.25 = 21.666... -> 22 物理像素 (17.6 逻辑像素)
+    expect(win13At125, closeTo(17.6, 1e-6));
+    expect((win13At125 * 1.25) % 1, closeTo(0, 1e-6));
+  });
+
+  test('TerminalPainter 在 125% 缩放下将单元格宽高吸附到物理像素且 DPI 变化递增版本', () {
+    const dpr = 1.25;
+    final painter = TerminalPainter(
+      theme: TerminalThemes.defaultTheme,
+      textStyle: const TerminalStyle(fontSize: 17.6, fontFamily: 'monospace'),
+      textScaler: TextScaler.noScaling,
+      devicePixelRatio: dpr,
+    );
+    addTearDown(painter.dispose);
+
+    final physW = painter.cellSize.width * dpr;
+    final physH = painter.cellSize.height * dpr;
+    expect(physW, closeTo(physW.roundToDouble(), 1e-6));
+    expect(physH, closeTo(physH.roundToDouble(), 1e-6));
+
+    final before = painter.generation;
+    painter.devicePixelRatio = 1.5;
+    expect(painter.generation, before + 1);
+    final physW15 = painter.cellSize.width * 1.5;
+    final physH15 = painter.cellSize.height * 1.5;
+    expect(physW15, closeTo(physW15.roundToDouble(), 1e-6));
+    expect(physH15, closeTo(physH15.roundToDouble(), 1e-6));
   });
 
   testWidgets('终端字号设置使用 pt 单位并兼容快捷键调整出的非预设字号', (tester) async {

@@ -284,6 +284,52 @@ void main() {
     await tester.pumpAndSettle();
     expect(colors(tester).brightness, Brightness.dark);
   });
+
+  testWidgets('Windows 平台使用系统 TrueType UI 字体栈，macOS 保留 Geist 字体栈', (
+    tester,
+  ) async {
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(),
+        platform: TargetPlatform.windows,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final windowsTheme = shadcn.Theme.of(
+      tester.element(find.byType(Workspace)),
+    );
+    expect(windowsTheme.typography.sans.fontFamily, 'Segoe UI');
+    expect(
+      windowsTheme.typography.sans.fontFamilyFallback,
+      contains('Microsoft YaHei UI'),
+    );
+    expect(windowsTheme.typography.mono.fontFamily, 'FiraCode Nerd Font Mono');
+    expect(
+      windowsTheme.typography.base.fontFamilyFallback,
+      contains('Microsoft YaHei UI'),
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    Get.reset();
+    Get.locale = AppTranslations.defaultLocale;
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final macTheme = shadcn.Theme.of(tester.element(find.byType(Workspace)));
+    expect(
+      macTheme.typography.sans.fontFamily,
+      'packages/shadcn_flutter/GeistSans',
+    );
+    expect(
+      macTheme.typography.mono.fontFamily,
+      'packages/shadcn_flutter/GeistMono',
+    );
+  });
 }
 
 class _DelayedSettingsRepository extends InMemorySettingsRepository {

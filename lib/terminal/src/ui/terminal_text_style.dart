@@ -14,9 +14,22 @@ const _kDefaultFontFamily = 'monospace';
 /// 将配置中的终端字号（pt）换算为 Flutter 逻辑像素。
 ///
 /// macOS 逻辑坐标本身即 72 DPI 点（1 pt = 1 logical px）；
-/// Windows 与 Linux 以 96 DPI 为逻辑坐标基准（1 pt = 96/72 logical px）。
-double terminalFontSizeToLogicalPixels(double pt, TargetPlatform platform) =>
-    platform == TargetPlatform.macOS ? pt : pt * (96.0 / 72.0);
+/// Windows 与 Linux 以 96 DPI 为逻辑坐标基准（1 pt = 96/72 logical px），
+/// 并在非整数 [devicePixelRatio] 下将结果吸附到物理像素网格以减少字体发虚。
+double terminalFontSizeToLogicalPixels(
+  double pt,
+  TargetPlatform platform, {
+  double devicePixelRatio = 1.0,
+}) {
+  final logical = platform == TargetPlatform.macOS ? pt : pt * (96.0 / 72.0);
+  if (platform == TargetPlatform.macOS ||
+      devicePixelRatio <= 0 ||
+      !devicePixelRatio.isFinite ||
+      devicePixelRatio == 1.0) {
+    return logical;
+  }
+  return (logical * devicePixelRatio).roundToDouble() / devicePixelRatio;
+}
 
 const _kDefaultFontFamilyFallback = [
   'Menlo',

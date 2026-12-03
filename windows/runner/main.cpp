@@ -31,6 +31,19 @@ int RunRdpWorker() {
   // abandoned a stalled pipe thread during shutdown.
   return run && run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+
+void EnableProcessDpiAwareness() {
+  using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+  HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+  if (user32 == nullptr) {
+    return;
+  }
+  auto set_context = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+      ::GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+  if (set_context != nullptr) {
+    set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  }
+}
 }  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
@@ -40,6 +53,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       command_line_arguments.front() == "--pagashell-rdp-worker") {
     return RunRdpWorker();
   }
+
+  EnableProcessDpiAwareness();
 
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.

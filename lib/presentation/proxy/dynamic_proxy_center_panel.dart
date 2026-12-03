@@ -327,7 +327,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 12.5,
+                                    fontSize: 13,
                                     fontWeight: FontWeight.w500,
                                   ),
                                 ),
@@ -344,7 +344,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                                 child: Text(
                                   host.gatewayType.label,
                                   style: TextStyle(
-                                    fontSize: 10.5,
+                                    fontSize: 11,
                                     color: colors.mutedForeground,
                                   ),
                                 ),
@@ -719,7 +719,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
         const SizedBox(height: 4),
         Text(
           '监听地址：127.0.0.1；支持手动配置或自动设置系统网络代理'.tr,
-          style: TextStyle(fontSize: 11.5, color: colors.mutedForeground),
+          style: TextStyle(fontSize: 12, color: colors.mutedForeground),
         ),
       ],
     );
@@ -766,7 +766,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
       ?_controller.tunError.value,
     ];
     const optionTextStyle = TextStyle(
-      fontSize: 12.5,
+      fontSize: 13,
       fontWeight: FontWeight.w500,
     );
 
@@ -1029,7 +1029,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             : null,
         trailing: Text(
           label,
-          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
         ),
       ),
       SizedBox(
@@ -1181,7 +1181,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     children: [
       Text(
         '网关与规则'.tr,
-        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
       ),
       if (availableGateways.isNotEmpty)
         Builder(
@@ -1208,7 +1208,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
       if (cfg.mode == ProxyMode.rule && gateways.length > 1)
         Text(
           '按从上到下优先级匹配，可拖拽调整顺序'.tr,
-          style: TextStyle(fontSize: 11.5, color: colors.mutedForeground),
+          style: TextStyle(fontSize: 12, color: colors.mutedForeground),
         ),
       if (conflictsCount > 0)
         Container(
@@ -1220,7 +1220,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
           child: Text(
             '@count 条规则被更高优先级网关覆盖'.trParams({'count': '$conflictsCount'}),
             style: const TextStyle(
-              fontSize: 11.5,
+              fontSize: 12,
               color: StatusColors.connecting,
               fontWeight: FontWeight.w500,
             ),
@@ -1259,7 +1259,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             (dropping ? '松开以加入动态代理中心' : '从左侧「网关」栏拖拽网关到此处').tr,
             textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: 13.5,
+              fontSize: 14,
               fontWeight: FontWeight.w600,
               color: dropping ? colors.primary : colors.foreground,
             ),
@@ -1498,7 +1498,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     final badge = Text(
       '#${widget.index + 1}',
       style: TextStyle(
-        fontSize: 11.5,
+        fontSize: 12,
         fontWeight: FontWeight.w600,
         color: colors.mutedForeground,
         fontFeatures: const [FontFeature.tabularFigures()],
@@ -1700,7 +1700,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                                     Text(
                                       widget.host.hostname,
                                       style: TextStyle(
-                                        fontSize: 11.5,
+                                        fontSize: 12,
                                         color: colors.mutedForeground,
                                       ),
                                     ),
@@ -1719,7 +1719,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                                         Text(
                                           statusLabel,
                                           style: TextStyle(
-                                            fontSize: 11.5,
+                                            fontSize: 12,
                                             color: statusColor,
                                           ),
                                         ),
@@ -1730,7 +1730,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                                         'count': '${widget.rules.length}',
                                       }),
                                       style: TextStyle(
-                                        fontSize: 11.5,
+                                        fontSize: 12,
                                         color: colors.mutedForeground,
                                       ),
                                     ),
@@ -1814,7 +1814,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                               'error': widget.runtime.error!,
                             }),
                             style: TextStyle(
-                              fontSize: 11.5,
+                              fontSize: 12,
                               color: colors.destructive,
                             ),
                           ),
