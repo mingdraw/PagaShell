@@ -278,6 +278,7 @@ fn wire__crate__api__desktop__desktop_clipboard_request_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_session_id = <u32>::sse_decode(&mut deserializer);
             let api_offer_id = <u32>::sse_decode(&mut deserializer);
+            let api_file_list_only = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
@@ -285,6 +286,7 @@ fn wire__crate__api__desktop__desktop_clipboard_request_impl(
                         let output_ok = crate::api::desktop::desktop_clipboard_request(
                             api_session_id,
                             api_offer_id,
+                            api_file_list_only,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

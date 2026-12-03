@@ -174,7 +174,7 @@ pub async fn vnc_clipboard_event(
 pub async fn vnc_clipboard_request(session_id: u32, offer_id: u32) -> Result<()> {
     #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
-        return worker.clipboard_request(offer_id).await;
+        return worker.clipboard_request(offer_id, false).await;
     }
     crate::vnc::clipboard_request(session_id, offer_id).await
 }

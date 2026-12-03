@@ -122,6 +122,8 @@ pub(super) enum Request {
     },
     ClipboardReadOffer {
         offer_id: u32,
+        #[serde(default)]
+        file_list_only: bool,
     },
     ClipboardPreparePaste,
     ClipboardCancel,

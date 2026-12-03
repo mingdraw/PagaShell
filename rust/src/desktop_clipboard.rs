@@ -83,6 +83,7 @@ struct RemoteOffer {
     generation: u64,
     format: ClipboardFormatId,
     is_file_list: bool,
+    list_requested: bool,
     files: Option<RemoteFiles>,
     requested: bool,
 }
@@ -119,6 +120,71 @@ struct LocalFile {
 pub(crate) struct ClipboardChannel {
     inner: CliprdrClient,
     clipboard: Clipboard,
+    pending_lock: Option<(u32, SvcMessage)>,
+    sent_locks: HashSet<u32>,
+}
+
+impl ClipboardChannel {
+    fn defer_remote_lock(&mut self, messages: &mut Vec<SvcMessage>) {
+        // IronRDP allocates a lock on FormatList. Keep its bookkeeping, but
+        // don't ask the peer to retain file streams until we need the list.
+        self.pending_lock = messages
+            .iter()
+            .enumerate()
+            .find_map(|(index, message)| {
+                let bytes = message.encode_unframed_pdu().ok()?;
+                match decode::<ClipboardPdu<'_>>(&bytes).ok()? {
+                    ClipboardPdu::LockData(id) => Some((index, id.0)),
+                    _ => None,
+                }
+            })
+            .map(|(index, id)| (id, messages.remove(index)));
+    }
+
+    fn initiate_paste(
+        &mut self,
+        format: ClipboardFormatId,
+    ) -> PduResult<SvcProcessorMessages<CliprdrClient>> {
+        let mut messages: Vec<SvcMessage> = self.inner.initiate_paste(format)?.into();
+        if messages.is_empty() || self.pending_lock.is_none() {
+            return Ok(messages.into());
+        }
+        let file_list = self
+            .clipboard
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .remote_offer
+            .as_ref()
+            .is_some_and(|offer| offer.is_file_list && offer.format == format);
+        if file_list {
+            if let Some((id, lock)) = self.pending_lock.take() {
+                self.sent_locks.insert(id);
+                messages.insert(0, lock);
+            }
+        }
+        Ok(messages.into())
+    }
+
+    fn discard_unsent_unlocks(&mut self, messages: &mut Vec<SvcMessage>) {
+        messages.retain(|message| {
+            let Ok(bytes) = message.encode_unframed_pdu() else {
+                return true;
+            };
+            let Ok(ClipboardPdu::UnlockData(id)) = decode::<ClipboardPdu<'_>>(&bytes) else {
+                return true;
+            };
+            if self
+                .pending_lock
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == id.0)
+            {
+                self.pending_lock = None;
+            }
+            self.sent_locks.remove(&id.0)
+        });
+    }
 }
 impl AsAny for ClipboardChannel {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -140,14 +206,19 @@ impl SvcProcessor for ClipboardChannel {
         self.inner.start()
     }
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let file_request = match decode::<ClipboardPdu<'_>>(payload) {
+        let pdu = decode::<ClipboardPdu<'_>>(payload);
+        let remote_copy = matches!(&pdu, Ok(ClipboardPdu::FormatList(_)));
+        let file_request = match pdu {
             Ok(ClipboardPdu::FormatDataRequest(request)) => {
                 let state = self.clipboard.inner.state.lock().unwrap();
                 Some(request.format) == state.file_format
             }
             _ => false,
         };
-        let messages = self.inner.process(payload)?;
+        let mut messages = self.inner.process(payload)?;
+        if remote_copy {
+            self.defer_remote_lock(&mut messages);
+        }
         if file_request && !messages.is_empty() {
             let mut state = self.clipboard.inner.state.lock().unwrap();
             state.unlocked = Some(state.local.clone());
@@ -175,6 +246,8 @@ impl Clipboard {
         ClipboardChannel {
             inner: CliprdrClient::new(Box::new(Backend(self.clone()))),
             clipboard: self.clone(),
+            pending_lock: None,
+            sent_locks: HashSet::new(),
         }
     }
 
@@ -207,20 +280,16 @@ impl Clipboard {
     }
 
     fn announce_remote(&self, offer: &RemoteOffer) {
-        if offer.is_file_list {
-            // The native pasteboard needs one item per root. Fetch only the
-            // descriptors now; no file range can be requested before paste.
-            let _ = self.inner.messages.send(Command::DescribeFiles(offer.id));
-        } else {
-            self.event(DesktopClipboardEvent {
-                kind: 5,
-                offer_id: offer.id,
-                ..Default::default()
-            });
-        }
+        // Even rendering FileGroupDescriptorW can make Explorer enumerate a
+        // folder tree. A remote copy announces only the available format.
+        self.event(DesktopClipboardEvent {
+            kind: if offer.is_file_list { 8 } else { 5 },
+            offer_id: offer.id,
+            ..Default::default()
+        });
     }
 
-    pub(crate) fn request(&self, offer_id: u32) -> Result<()> {
+    pub(crate) fn request(&self, offer_id: u32, file_list_only: bool) -> Result<()> {
         let mut state = self.inner.state.lock().unwrap();
         if !state.active || !state.ready {
             bail!("无法读取远端剪贴板，请重新复制");
@@ -231,7 +300,18 @@ impl Clipboard {
             .as_mut()
             .filter(|offer| offer.id == offer_id && offer.generation == generation)
             .context("远端剪贴板已变更，请重新复制")?;
-        if !offer.requested {
+        if file_list_only {
+            if !offer.is_file_list {
+                bail!("远端剪贴板不包含文件");
+            }
+            if !offer.list_requested {
+                self.inner
+                    .messages
+                    .send(Command::DescribeFiles(offer_id))
+                    .map_err(|_| anyhow!("RDP 剪贴板通道已关闭"))?;
+                offer.list_requested = true;
+            }
+        } else if !offer.requested {
             if offer.is_file_list && offer.files.is_none() {
                 bail!("远端剪贴板文件清单尚未就绪");
             }
@@ -257,10 +337,7 @@ impl Clipboard {
             return None;
         }
         if state.formats.len() >= 32 {
-            self.offer_error(
-                if is_file_list { 0 } else { offer_id },
-                "远端未响应剪贴板请求，请重新复制",
-            );
+            self.offer_error(offer_id, "远端未响应剪贴板请求，请重新复制");
             return None;
         }
         let format = offer.format;
@@ -522,30 +599,32 @@ impl Clipboard {
         let Some(channel) = stage.get_svc_processor_mut::<ClipboardChannel>() else {
             return Vec::new();
         };
-        let channel = &mut channel.inner;
         let advertising = matches!(
             &message,
             ClipboardMessage::SendInitiateCopy(_) | ClipboardMessage::SendInitiateFileCopy(_)
         );
         let result = match message {
-            ClipboardMessage::SendInitiateCopy(formats) => channel.initiate_copy(&formats),
-            ClipboardMessage::SendInitiateFileCopy(files) => channel.initiate_file_copy(files),
-            ClipboardMessage::SendFormatData(data) => channel.submit_format_data(data),
+            ClipboardMessage::SendInitiateCopy(formats) => channel.inner.initiate_copy(&formats),
+            ClipboardMessage::SendInitiateFileCopy(files) => {
+                channel.inner.initiate_file_copy(files)
+            }
+            ClipboardMessage::SendFormatData(data) => channel.inner.submit_format_data(data),
             ClipboardMessage::SendInitiatePaste(format) => channel.initiate_paste(format),
             ClipboardMessage::SendFileContentsRequest(request) => {
-                channel.request_file_contents(request)
+                channel.inner.request_file_contents(request)
             }
             ClipboardMessage::SendFileContentsResponse(response) => {
-                channel.submit_file_contents(response)
+                channel.inner.submit_file_contents(response)
             }
             ClipboardMessage::Error(_) => {
                 self.error("RDP 剪贴板传输失败，请重新复制");
                 return Vec::new();
             }
         };
-        match result.map_err(|_| ()).and_then(|messages| {
-            let messages: Vec<SvcMessage> = messages.into();
+        let result = result.map(|messages| {
+            let mut messages: Vec<SvcMessage> = messages.into();
             if advertising {
+                channel.discard_unsent_unlocks(&mut messages);
                 let mut state = self.inner.state.lock().unwrap();
                 for message in &messages {
                     if let Ok(bytes) = message.encode_unframed_pdu() {
@@ -568,6 +647,9 @@ impl Clipboard {
                     }
                 }
             }
+            messages
+        });
+        match result.map_err(|_| ()).and_then(|messages| {
             stage
                 .process_svc_processor_messages(SvcProcessorMessages::<ClipboardChannel>::new(
                     messages,
@@ -603,11 +685,15 @@ impl Clipboard {
         let Some(channel) = stage.get_svc_processor_mut::<ClipboardChannel>() else {
             return Vec::new();
         };
-        let messages = channel.inner.drive_timeouts();
+        let messages = channel.inner.drive_timeouts().map(|messages| {
+            let mut messages = messages.into();
+            channel.discard_unsent_unlocks(&mut messages);
+            messages
+        });
         match messages.map_err(|_| ()).and_then(|messages| {
             stage
                 .process_svc_processor_messages(SvcProcessorMessages::<ClipboardChannel>::new(
-                    messages.into(),
+                    messages,
                 ))
                 .map_err(|_| ())
         }) {
@@ -858,10 +944,11 @@ impl CliprdrBackend for Backend {
             generation,
             format,
             is_file_list,
+            list_requested: false,
             files: None,
             requested: false,
         };
-        if had_offer && (is_file_list || !state.ready) {
+        if had_offer && !state.ready {
             self.0.event(DesktopClipboardEvent {
                 kind: 7,
                 ..Default::default()
@@ -905,7 +992,8 @@ impl CliprdrBackend for Backend {
             return;
         }
         if is_file_list {
-            self.0.error("剪贴板文件清单无效，请重新复制");
+            self.0
+                .offer_error(offer_id, "剪贴板文件清单无效，请重新复制");
             return;
         }
         if response.is_error() || response.data().len() > MAX_TEXT * 2 {
@@ -940,7 +1028,8 @@ impl CliprdrBackend for Backend {
             return;
         }
         let Ok(entries) = validate_remote(files) else {
-            self.0.error("剪贴板文件清单无效，请重新复制");
+            self.0
+                .offer_error(offer_id, "剪贴板文件清单无效，请重新复制");
             return;
         };
         let Some(offer) = state
@@ -1183,7 +1272,9 @@ mod tests {
     use ironrdp::core::encode_vec;
     use ironrdp::session::ActiveStageBuilder;
     use ironrdp::svc::StaticChannelSet;
-    use ironrdp_cliprdr::pdu::{Capabilities, ClipboardProtocolVersion, FormatListResponse};
+    use ironrdp_cliprdr::pdu::{
+        Capabilities, ClipboardFormatName, ClipboardProtocolVersion, FormatList, FormatListResponse,
+    };
 
     fn incoming(stage: &mut ActiveStage, pdu: ClipboardPdu<'_>) -> Vec<SvcMessage> {
         stage
@@ -1448,8 +1539,8 @@ mod tests {
         let offer = clipboard.next(0).await.unwrap();
         assert_eq!(offer.kind, 5);
         assert!(offer.text.is_none() && messages.try_recv().is_err());
-        clipboard.request(offer.offer_id).unwrap();
-        clipboard.request(offer.offer_id).unwrap();
+        clipboard.request(offer.offer_id, false).unwrap();
+        clipboard.request(offer.offer_id, false).unwrap();
         assert!(matches!(messages.try_recv(), Ok(Command::Request(id)) if id == offer.offer_id));
         assert!(messages.try_recv().is_err());
         assert_eq!(
@@ -1463,21 +1554,21 @@ mod tests {
 
         backend.on_remote_copy(&formats);
         let pending = clipboard.next(event.sequence).await.unwrap();
-        clipboard.request(pending.offer_id).unwrap();
+        clipboard.request(pending.offer_id, false).unwrap();
         assert!(matches!(messages.try_recv(), Ok(Command::Request(_))));
         clipboard
             .take_format_request(pending.offer_id, false)
             .unwrap();
         backend.on_remote_copy(&formats);
         let latest = clipboard.next(pending.sequence).await.unwrap();
-        clipboard.request(latest.offer_id).unwrap();
+        clipboard.request(latest.offer_id, false).unwrap();
         assert!(matches!(messages.try_recv(), Ok(Command::Request(id)) if id == latest.offer_id));
         clipboard
             .take_format_request(latest.offer_id, false)
             .unwrap();
         backend.on_format_data_response(FormatDataResponse::new_unicode_string("stale"));
         assert_eq!(clipboard.inner.events.borrow().sequence, latest.sequence);
-        assert!(clipboard.request(pending.offer_id).is_err());
+        assert!(clipboard.request(pending.offer_id, false).is_err());
         backend.on_format_data_response(FormatDataResponse::new_unicode_string("latest"));
         let response = clipboard.next(latest.sequence).await.unwrap();
         assert_eq!(response.offer_id, latest.offer_id);
@@ -1521,9 +1612,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_file_copy_reads_only_descriptors_until_paste_then_streams_files() {
-        use ironrdp_cliprdr::pdu::ClipboardFormatName;
+    async fn remote_file_copy_only_acknowledges_format_list_until_preparing_local_offer() {
+        let clipboard = Clipboard::new();
+        let mut stage = ready_stage(&clipboard);
+        clipboard.inner.state.lock().unwrap().active = true;
+        let format = ClipboardFormatId(0xC100);
+        let formats = [ClipboardFormat::new(format).with_name(ClipboardFormatName::FILE_LIST)];
+        for _ in 0..2 {
+            let messages = incoming(
+                &mut stage,
+                ClipboardPdu::FormatList(FormatList::new_unicode(&formats, true).unwrap()),
+            );
+            assert_eq!(messages.len(), 1);
+            let bytes = messages[0].encode_unframed_pdu().unwrap();
+            assert!(matches!(
+                decode::<ClipboardPdu<'_>>(&bytes).unwrap(),
+                ClipboardPdu::FormatListResponse(FormatListResponse::Ok)
+            ));
+        }
+        let offer = clipboard.next(0).await.unwrap();
+        assert_eq!(offer.kind, 8);
+        assert!(clipboard.request(offer.offer_id - 1, true).is_err());
+        assert!(clipboard.request(offer.offer_id, false).is_err());
 
+        clipboard.request(offer.offer_id, true).unwrap();
+        assert_eq!(
+            clipboard.take_format_request(offer.offer_id, true),
+            Some(format)
+        );
+        let channel = stage.get_svc_processor_mut::<ClipboardChannel>().unwrap();
+        let messages: Vec<SvcMessage> = channel.initiate_paste(format).unwrap().into();
+        assert_eq!(messages.len(), 2);
+        let lock = messages[0].encode_unframed_pdu().unwrap();
+        let request = messages[1].encode_unframed_pdu().unwrap();
+        assert!(matches!(
+            decode::<ClipboardPdu<'_>>(&lock).unwrap(),
+            ClipboardPdu::LockData(LockDataId(2))
+        ));
+        assert!(
+            matches!(decode::<ClipboardPdu<'_>>(&request).unwrap(), ClipboardPdu::FormatDataRequest(request) if request.format == format)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_file_copy_describes_then_streams_only_on_paste_request() {
         let root = tempfile::tempdir().unwrap();
         let clipboard = Clipboard::new();
         clipboard
@@ -1543,9 +1675,17 @@ mod tests {
         backend.on_remote_copy(&[
             ClipboardFormat::new(format).with_name(ClipboardFormatName::FILE_LIST)
         ]);
-        let Command::DescribeFiles(id) = messages.try_recv().unwrap() else {
-            panic!("copy should only request file descriptors");
-        };
+        let pending = clipboard.next(0).await.unwrap();
+        let id = pending.offer_id;
+        assert_eq!(pending.kind, 8);
+        assert!(pending.files.is_empty());
+        assert!(messages.try_recv().is_err());
+        clipboard.request(id, true).unwrap();
+        clipboard.request(id, true).unwrap();
+        assert!(
+            matches!(messages.try_recv(), Ok(Command::DescribeFiles(request)) if request == id)
+        );
+        assert!(messages.try_recv().is_err());
         assert_eq!(clipboard.take_format_request(id, true), Some(format));
         backend.on_remote_file_list(
             &[
@@ -1557,13 +1697,13 @@ mod tests {
             ],
             Some(3),
         );
-        let offer = clipboard.next(0).await.unwrap();
+        let offer = clipboard.next(pending.sequence).await.unwrap();
         assert_eq!((offer.kind, offer.offer_id), (6, id));
         assert_eq!(offer.files, ["folder", "empty.txt"]);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert!(messages.try_recv().is_err());
 
-        clipboard.request(id).unwrap();
+        clipboard.request(id, false).unwrap();
         assert!(matches!(messages.try_recv(), Ok(Command::Request(request)) if request == id));
         assert!(clipboard.start_file_paste(id));
         for _ in 0..2 {

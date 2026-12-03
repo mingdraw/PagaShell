@@ -42,9 +42,11 @@ Future<DesktopClipboardEvent?> desktopClipboardEvent({
 Future<void> desktopClipboardRequest({
   required int sessionId,
   required int offerId,
+  required bool fileListOnly,
 }) => RustLib.instance.api.crateApiDesktopDesktopClipboardRequest(
   sessionId: sessionId,
   offerId: offerId,
+  fileListOnly: fileListOnly,
 );
 
 Future<void> desktopClipboardCancel({required int sessionId}) => RustLib
@@ -203,14 +205,14 @@ class DesktopClipboardEvent {
   final int sequence;
 
   /// 0: ready, 1: text, 2: cached files, 3: receiving, 4: error,
-  /// 5: text offer, 6: file offer, 7: offer cleared.
+  /// 5: text offer, 6: file list ready, 7: offer cleared, 8: file offer.
   final int kind;
 
   /// Nonzero for an offer and the information returned for that offer.
   final int offerId;
   final String? text;
 
-  /// File names on an offer (kind 6), local cache paths on completion (kind 2).
+  /// File names in the list (kind 6), local cache paths on completion (kind 2).
   final List<String> files;
   final BigInt transferred;
   final BigInt total;

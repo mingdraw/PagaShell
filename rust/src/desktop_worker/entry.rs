@@ -437,10 +437,22 @@ async fn invoke(
                 vnc::clipboard_event(session_id, after).await?,
             ));
         }
-        (SessionKind::Rdp(session_id), Request::ClipboardReadOffer { offer_id }) => {
-            desktop::clipboard_request(session_id, offer_id).await?;
+        (
+            SessionKind::Rdp(session_id),
+            Request::ClipboardReadOffer {
+                offer_id,
+                file_list_only,
+            },
+        ) => {
+            desktop::clipboard_request(session_id, offer_id, file_list_only).await?;
         }
-        (SessionKind::Vnc(session_id), Request::ClipboardReadOffer { offer_id }) => {
+        (
+            SessionKind::Vnc(session_id),
+            Request::ClipboardReadOffer {
+                offer_id,
+                file_list_only: false,
+            },
+        ) => {
             vnc::clipboard_request(session_id, offer_id).await?;
         }
         (SessionKind::Vnc(session_id), Request::ClipboardPreparePaste) => {

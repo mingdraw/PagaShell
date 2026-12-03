@@ -159,55 +159,105 @@ void main() {
     controller.dispose();
     await tester.pump();
   });
-  for (final files in [false, true]) {
-    testWidgets('远端${files ? '文件' : '文字'}复制只登记，系统读取时才请求内容', (tester) async {
-      initialize();
-      controller.setActive(true);
-      await tester.pump();
-      const id = 17;
-      session.clipboardOutput.add(
-        RdpClipboardEvent(
-          kind: files
-              ? RdpClipboardEventKind.fileOffer
-              : RdpClipboardEventKind.textOffer,
-          offerId: id,
-          content: files
-              ? const ClipboardContent(files: ['中文.txt', '文件夹'])
-              : const ClipboardContent(),
-        ),
-      );
-      await tester.pump();
-      final copy = local.pendingOffer!;
-      expect(copy.fileCount, files ? 2 : 0);
-      expect(local.writes, isEmpty);
-      expect(session.clipboardRequests, isEmpty);
+  testWidgets('远端文字只登记，系统读取时才请求内容', (tester) async {
+    initialize();
+    controller.setActive(true);
+    await tester.pump();
+    const id = 17;
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.textOffer,
+        offerId: id,
+      ),
+    );
+    await tester.pump();
+    final copy = local.pendingOffer!;
+    expect(copy.fileCount, 0);
+    expect(local.writes, isEmpty);
+    expect(session.clipboardRequests, isEmpty);
 
-      controller.setForeground(false); // Paste into a different application.
-      final first = copy.read();
-      final second = copy.read();
-      expect(session.clipboardRequests, [id]);
-      final payload = files
-          ? const ClipboardContent(
-              files: ['/tmp/cache/中文.txt', '/tmp/cache/文件夹'],
-            )
-          : const ClipboardContent(text: '远端文字 😀');
+    final paste = copy.read();
+    expect(session.clipboardRequests, [id]);
+    const payload = ClipboardContent(text: '远端文字 😀');
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.text,
+        offerId: id,
+        content: payload,
+      ),
+    );
+    expect(await paste, same(payload));
+    expect(session.clipboardChanges, hasLength(1));
+    expect(errors, isEmpty);
+    controller.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('远端复制和会话内粘贴不读文件，切到本机后只在系统需要时下载', (tester) async {
+    initialize();
+    controller.setActive(true);
+    await tester.pump();
+    for (final id in [16, 17]) {
       session.clipboardOutput.add(
-        RdpClipboardEvent(
-          kind: files
-              ? RdpClipboardEventKind.files
-              : RdpClipboardEventKind.text,
-          offerId: id,
-          content: payload,
-        ),
+        RdpClipboardEvent(kind: RdpClipboardEventKind.fileOffer, offerId: id),
       );
-      expect(await first, same(payload));
-      expect(await second, same(payload));
-      expect(session.clipboardChanges, hasLength(1));
-      expect(errors, isEmpty);
-      controller.dispose();
-      await tester.pump();
-    });
-  }
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(await controller.syncBeforePaste(), isTrue);
+    expect(local.pendingOffer, isNull);
+    expect(session.clipboardFileLists, isEmpty);
+    expect(session.clipboardRequests, isEmpty);
+
+    controller.setForeground(false);
+    expect(session.clipboardFileLists, [17]);
+    // Switching back before the metadata reply must not register an offer.
+    controller.setForeground(true);
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.fileList,
+        offerId: 17,
+        content: ClipboardContent(files: ['中文.txt', '文件夹']),
+      ),
+    );
+    await tester.pump();
+    expect(local.pendingOffer, isNull);
+    controller.setForeground(false);
+    await tester.pump();
+    final registered = local.pendingOffer!;
+    final changeId = local.current.changeId;
+    expect(registered.fileCount, 2);
+    expect(session.clipboardRequests, isEmpty);
+
+    controller.setForeground(true);
+    await tester.pump();
+    expect(await registered.read(), isNull); // A native clipboard probe.
+    expect(session.clipboardRequests, isEmpty);
+    controller.setForeground(false);
+    await tester.pump();
+    expect(local.current.changeId, isNot(changeId));
+    expect(session.clipboardFileLists, [17]);
+    expect(session.clipboardRequests, isEmpty);
+
+    final first = local.pendingOffer!.read();
+    final second = local.pendingOffer!.read();
+    expect(session.clipboardRequests, [17]);
+    const payload = ClipboardContent(
+      files: ['/tmp/cache/中文.txt', '/tmp/cache/文件夹'],
+    );
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.files,
+        offerId: 17,
+        content: payload,
+      ),
+    );
+    expect(await first, same(payload));
+    expect(await second, same(payload));
+    expect(session.clipboardChanges, hasLength(1));
+    expect(errors, isEmpty);
+    controller.dispose();
+    await tester.pump();
+  });
 
   testWidgets('新远端复制可以替换仍在登记的旧项，旧回包无法满足粘贴', (tester) async {
     final clipboard = _ObservableClipboard();

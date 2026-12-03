@@ -145,21 +145,37 @@ void main() {
     await tester.pump();
     expect(local.current.content.text, 'delayed gateway text');
     expect(session.clipboardActive, [true]);
+    const offerId = 20;
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.fileOffer,
+        offerId: offerId,
+      ),
+    );
+    expect(session.clipboardFileLists, [offerId]);
+    expect(session.clipboardRequests, isEmpty);
     // Covering/minimizing the window can produce hidden after inactive.
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     await tester.pump();
     session.clipboardOutput.add(
-      const RdpClipboardEvent(kind: RdpClipboardEventKind.receiving, total: 20),
-    );
-    await tester.pump(const Duration(seconds: 2));
-    session.clipboardOutput.add(
       const RdpClipboardEvent(
-        kind: RdpClipboardEventKind.files,
-        content: ClipboardContent(files: ['/tmp/cache/delayed.txt']),
+        kind: RdpClipboardEventKind.fileList,
+        offerId: offerId,
+        content: ClipboardContent(files: ['delayed.txt']),
       ),
     );
     await tester.pump();
-    expect(local.current.content.files, ['/tmp/cache/delayed.txt']);
+    expect(session.clipboardRequests, isEmpty);
+    final paste = local.pendingOffer!.read();
+    expect(session.clipboardRequests, [offerId]);
+    session.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.files,
+        offerId: offerId,
+        content: ClipboardContent(files: ['/tmp/cache/delayed.txt']),
+      ),
+    );
+    expect((await paste)?.files, ['/tmp/cache/delayed.txt']);
     expect(session.clipboardChanges, hasLength(1));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();

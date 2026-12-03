@@ -117,6 +117,7 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateApiDesktopDesktopClipboardRequest({
     required int sessionId,
     required int offerId,
+    required bool fileListOnly,
   });
 
   Future<void> crateApiDesktopDesktopClipboardUpdate({
@@ -767,6 +768,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Future<void> crateApiDesktopDesktopClipboardRequest({
     required int sessionId,
     required int offerId,
+    required bool fileListOnly,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -774,6 +776,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_32(sessionId, serializer);
           sse_encode_u_32(offerId, serializer);
+          sse_encode_bool(fileListOnly, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -786,7 +789,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_AnyhowException,
         ),
         constMeta: kCrateApiDesktopDesktopClipboardRequestConstMeta,
-        argValues: [sessionId, offerId],
+        argValues: [sessionId, offerId, fileListOnly],
         apiImpl: this,
       ),
     );
@@ -795,7 +798,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiDesktopDesktopClipboardRequestConstMeta =>
       const TaskConstMeta(
         debugName: "desktop_clipboard_request",
-        argNames: ["sessionId", "offerId"],
+        argNames: ["sessionId", "offerId", "fileListOnly"],
       );
 
   @override

@@ -70,8 +70,9 @@ enum RdpClipboardEventKind {
   receiving,
   error,
   textOffer,
-  fileOffer,
+  fileList,
   offerCleared,
+  fileOffer,
 }
 
 class RdpClipboardEvent {
@@ -96,7 +97,7 @@ abstract interface class RdpClipboardSession implements RdpEngineSession {
   Stream<RdpClipboardEvent> get clipboardEvents;
   Future<void> setClipboardActive(bool active);
   Future<void> updateClipboard(ClipboardContent content);
-  Future<void> requestClipboard(int offerId);
+  Future<void> requestClipboard(int offerId, {bool fileListOnly = false});
   Future<void> prepareClipboardPaste();
   Future<void> cancelClipboardTransfer();
 }

@@ -6,10 +6,13 @@ import '../../domain/rdp/rdp_clipboard.dart';
 import '../../domain/ssh/ssh_engine.dart';
 
 class _RemoteCopy {
-  _RemoteCopy(this.id);
+  _RemoteCopy(this.id, {required this.files});
 
   final int id;
-  late final ClipboardOffer offer;
+  final bool files;
+  ClipboardOffer? offer;
+  bool listRequested = false;
+  bool registered = false;
   Completer<ClipboardContent?>? result;
   Timer? idle;
 
@@ -99,13 +102,16 @@ class RdpClipboardController {
   bool _current(int generation) =>
       !_disposed && _active && generation == _generation;
 
-  /// Losing application focus must not cancel a remote copy still in flight.
-  /// Pause local publishing while allowing its conditional local write to finish.
+  /// Keep remote offers alive when switching from RDP to the local paste target.
   void setForeground(bool foreground) {
     if (_disposed || foreground == _foreground) return;
     _foreground = foreground;
     _stopWatching();
-    if (foreground && _active) unawaited(_resumeLocal());
+    if (foreground && _active) {
+      unawaited(_resumeLocal());
+    } else if (_remote case final copy? when !foreground) {
+      _exposeFileOffer(copy);
+    }
   }
 
   Future<void> _resumeLocal() async {
@@ -261,7 +267,11 @@ class RdpClipboardController {
         if (event.offerId != 0) {
           final copy = _remote;
           if (copy == null || copy.id != event.offerId) return;
-          copy.finish(null);
+          if (copy.offer == null) {
+            _discardRemote();
+          } else {
+            copy.finish(null);
+          }
         }
         progress.value = null;
         onError(event.error ?? 'RDP 剪贴板传输失败，请重新复制');
@@ -272,7 +282,7 @@ class RdpClipboardController {
           if (copy == null || copy.id != event.offerId) return;
           progress.value = null;
           copy.finish(
-            copy.offer.files == (event.kind == RdpClipboardEventKind.files)
+            copy.files == (event.kind == RdpClipboardEventKind.files)
                 ? event.content
                 : null,
           );
@@ -285,18 +295,59 @@ class RdpClipboardController {
       case RdpClipboardEventKind.fileOffer:
         if (local is! DeferredLocalClipboard || event.offerId == 0) return;
         final files = event.kind == RdpClipboardEventKind.fileOffer;
-        if (files && event.content.files.isEmpty) return;
         _discardRemote();
         progress.value = null;
-        final copy = _RemoteCopy(event.offerId);
-        copy.offer = ClipboardOffer(
-          fileCount: files ? event.content.files.length : 0,
+        final copy = _remote = _RemoteCopy(event.offerId, files: files);
+        final serial = ++_remoteSerial;
+        if (files) {
+          _exposeFileOffer(copy);
+        } else {
+          final offer = copy.offer = ClipboardOffer(
+            read: () => _readOffer(copy),
+          );
+          unawaited(_applyRemote(event.content, serial, offer: offer));
+        }
+      case RdpClipboardEventKind.fileList:
+        final copy = _remote;
+        if (copy == null || copy.id != event.offerId || !copy.files) return;
+        final count = event.content.files.length;
+        if (count == 0) {
+          _discardRemote();
+          return;
+        }
+        copy.offer ??= ClipboardOffer(
+          fileCount: count,
           read: () => _readOffer(copy),
         );
-        _remote = copy;
-        unawaited(
-          _applyRemote(event.content, ++_remoteSerial, offer: copy.offer),
-        );
+        _exposeFileOffer(copy);
+    }
+  }
+
+  void _exposeFileOffer(_RemoteCopy copy) {
+    if (_foreground || !copy.files) return;
+    final offer = copy.offer;
+    if (offer == null) {
+      if (!copy.listRequested) {
+        copy.listRequested = true;
+        unawaited(_requestFileList(copy));
+      }
+    } else if (!copy.registered) {
+      copy.registered = true;
+      // Re-arm the provider if the OS probed the old one while RDP was active.
+      (local as DeferredLocalClipboard).revoke(offer);
+      unawaited(
+        _applyRemote(const ClipboardContent(), _remoteSerial, offer: offer),
+      );
+    }
+  }
+
+  Future<void> _requestFileList(_RemoteCopy copy) async {
+    try {
+      await session.requestClipboard(copy.id, fileListOnly: true);
+    } on Object catch (error) {
+      if (!identical(_remote, copy)) return;
+      _discardRemote();
+      onError(error is SshEngineException ? error.message : '无法读取远端文件清单，请重新复制');
     }
   }
 
@@ -305,7 +356,9 @@ class RdpClipboardController {
     _remote = null;
     if (copy == null) return;
     copy.finish(null);
-    (local as DeferredLocalClipboard).revoke(copy.offer);
+    if (copy.offer case final offer?) {
+      (local as DeferredLocalClipboard).revoke(offer);
+    }
   }
 
   void _renewPasteTimeout(_RemoteCopy copy) {
@@ -323,6 +376,12 @@ class RdpClipboardController {
   Future<ClipboardContent?> _readOffer(_RemoteCopy copy) async {
     if (!_active || _disposed || !identical(_remote, copy)) return null;
     if (copy.result case final existing?) return existing.future;
+    if (copy.files && _foreground) {
+      // A background clipboard reader can probe an offer after focus returns
+      // to RDP. Leave the contents on the peer and re-arm on the next switch.
+      copy.registered = false;
+      return null;
+    }
     final result = copy.result = Completer<ClipboardContent?>();
     _renewPasteTimeout(copy);
     try {
@@ -349,6 +408,11 @@ class RdpClipboardController {
       await _writingRemote;
       final current = await local.read();
       if (!_current(generation) || serial != _remoteSerial) return;
+      if (offer?.files == true && _foreground) {
+        // Focus can return while the clipboard snapshot is in flight.
+        _remote?.registered = false;
+        return;
+      }
       if (!current.isRemoteOffer &&
           _last != null &&
           current.changeId != _last!.changeId) {

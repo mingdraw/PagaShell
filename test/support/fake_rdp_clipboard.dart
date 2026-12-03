@@ -13,6 +13,7 @@ class FakeClipboardSession extends FakeRdpSession
   final clipboardActive = <bool>[];
   final operations = <String>[];
   final clipboardRequests = <int>[];
+  final clipboardFileLists = <int>[];
   Future<void> Function(ClipboardContent)? onClipboardUpdate;
   Future<void> Function(bool)? onClipboardActive;
   int cancelledTransfers = 0;
@@ -42,8 +43,11 @@ class FakeClipboardSession extends FakeRdpSession
   }
 
   @override
-  Future<void> requestClipboard(int offerId) async {
-    clipboardRequests.add(offerId);
+  Future<void> requestClipboard(
+    int offerId, {
+    bool fileListOnly = false,
+  }) async {
+    (fileListOnly ? clipboardFileLists : clipboardRequests).add(offerId);
   }
 
   @override

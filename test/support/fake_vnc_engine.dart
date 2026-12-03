@@ -53,7 +53,10 @@ class FakeVncSession extends FakeRdpSession
   }
 
   @override
-  Future<void> requestClipboard(int offerId) async {}
+  Future<void> requestClipboard(
+    int offerId, {
+    bool fileListOnly = false,
+  }) async {}
 
   @override
   Future<void> prepareClipboardPaste() async {}

@@ -1040,8 +1040,11 @@ pub(crate) async fn clipboard_cancel(id: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn clipboard_request(id: u32, offer_id: u32) -> Result<()> {
-    session(id).await?.clipboard.request(offer_id)
+pub(crate) async fn clipboard_request(id: u32, offer_id: u32, file_list_only: bool) -> Result<()> {
+    session(id)
+        .await?
+        .clipboard
+        .request(offer_id, file_list_only)
 }
 
 #[allow(clippy::too_many_arguments)]

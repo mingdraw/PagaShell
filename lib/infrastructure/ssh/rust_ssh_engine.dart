@@ -1101,13 +1101,20 @@ class _RustDesktopSession
   }
 
   @override
-  Future<void> requestClipboard(int offerId) async {
+  Future<void> requestClipboard(
+    int offerId, {
+    bool fileListOnly = false,
+  }) async {
     if (_closed) return;
     try {
       if (isVnc) {
         await vnc.vncClipboardRequest(sessionId: id, offerId: offerId);
       } else {
-        await desktop.desktopClipboardRequest(sessionId: id, offerId: offerId);
+        await desktop.desktopClipboardRequest(
+          sessionId: id,
+          offerId: offerId,
+          fileListOnly: fileListOnly,
+        );
       }
     } on AnyhowException catch (error) {
       throw SshEngineException(error.message.split('\n').first);
