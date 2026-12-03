@@ -253,6 +253,16 @@ mod tests {
                         keyboard_layout: Some(0x0804),
                         performance_mode: true,
                         h264_hardware_decoding: true,
+                        rdp_drive_mappings: vec![
+                            crate::api::desktop::DesktopDriveMapping {
+                                name: "Exchange".into(),
+                                local_path: r"C:\Users\test\Exchange".into(),
+                            },
+                            crate::api::desktop::DesktopDriveMapping {
+                                name: "Exchange(2)".into(),
+                                local_path: r"C:\Temp\Exchange".into(),
+                            },
+                        ],
                     },
                     gpu_adapter_luid: None,
                 },
@@ -265,6 +275,11 @@ mod tests {
             Request::Authenticate { preferences, gpu_adapter_luid: None, .. }
                 if preferences.keyboard_layout == Some(0x0804)
                     && preferences.performance_mode && preferences.h264_hardware_decoding
+                    && matches!(preferences.rdp_drive_mappings.as_slice(), [first, second]
+                        if first.name == "Exchange"
+                            && first.local_path == r"C:\Users\test\Exchange"
+                            && second.name == "Exchange(2)"
+                            && second.local_path == r"C:\Temp\Exchange")
         ));
     }
 

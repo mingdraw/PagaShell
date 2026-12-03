@@ -725,6 +725,18 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     requiredDuringInsert: false,
     defaultValue: const Constant(''),
   );
+  static const VerificationMeta _rdpDriveMappingsJsonMeta =
+      const VerificationMeta('rdpDriveMappingsJson');
+  @override
+  late final GeneratedColumn<String> rdpDriveMappingsJson =
+      GeneratedColumn<String>(
+        'rdp_drive_mappings_json',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+        defaultValue: const Constant('[]'),
+      );
   static const VerificationMeta _pageClientIdMeta = const VerificationMeta(
     'pageClientId',
   );
@@ -883,6 +895,7 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     gatewayId,
     gatewayType,
     rdpDomain,
+    rdpDriveMappingsJson,
     pageClientId,
     pageServerFingerprint,
     id,
@@ -935,6 +948,15 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
       context.handle(
         _rdpDomainMeta,
         rdpDomain.isAcceptableOrUnknown(data['rdp_domain']!, _rdpDomainMeta),
+      );
+    }
+    if (data.containsKey('rdp_drive_mappings_json')) {
+      context.handle(
+        _rdpDriveMappingsJsonMeta,
+        rdpDriveMappingsJson.isAcceptableOrUnknown(
+          data['rdp_drive_mappings_json']!,
+          _rdpDriveMappingsJsonMeta,
+        ),
       );
     }
     if (data.containsKey('page_client_id')) {
@@ -1058,6 +1080,10 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         DriftSqlType.string,
         data['${effectivePrefix}rdp_domain'],
       )!,
+      rdpDriveMappingsJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}rdp_drive_mappings_json'],
+      )!,
       pageClientId: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}page_client_id'],
@@ -1128,6 +1154,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
   final String? gatewayId;
   final String gatewayType;
   final String rdpDomain;
+  final String rdpDriveMappingsJson;
   final String pageClientId;
   final String pageServerFingerprint;
   final String id;
@@ -1147,6 +1174,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     this.gatewayId,
     required this.gatewayType,
     required this.rdpDomain,
+    required this.rdpDriveMappingsJson,
     required this.pageClientId,
     required this.pageServerFingerprint,
     required this.id,
@@ -1171,6 +1199,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     }
     map['gateway_type'] = Variable<String>(gatewayType);
     map['rdp_domain'] = Variable<String>(rdpDomain);
+    map['rdp_drive_mappings_json'] = Variable<String>(rdpDriveMappingsJson);
     map['page_client_id'] = Variable<String>(pageClientId);
     map['page_server_fingerprint'] = Variable<String>(pageServerFingerprint);
     map['id'] = Variable<String>(id);
@@ -1202,6 +1231,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           : Value(gatewayId),
       gatewayType: Value(gatewayType),
       rdpDomain: Value(rdpDomain),
+      rdpDriveMappingsJson: Value(rdpDriveMappingsJson),
       pageClientId: Value(pageClientId),
       pageServerFingerprint: Value(pageServerFingerprint),
       id: Value(id),
@@ -1235,6 +1265,9 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       gatewayId: serializer.fromJson<String?>(json['gatewayId']),
       gatewayType: serializer.fromJson<String>(json['gatewayType']),
       rdpDomain: serializer.fromJson<String>(json['rdpDomain']),
+      rdpDriveMappingsJson: serializer.fromJson<String>(
+        json['rdpDriveMappingsJson'],
+      ),
       pageClientId: serializer.fromJson<String>(json['pageClientId']),
       pageServerFingerprint: serializer.fromJson<String>(
         json['pageServerFingerprint'],
@@ -1261,6 +1294,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       'gatewayId': serializer.toJson<String?>(gatewayId),
       'gatewayType': serializer.toJson<String>(gatewayType),
       'rdpDomain': serializer.toJson<String>(rdpDomain),
+      'rdpDriveMappingsJson': serializer.toJson<String>(rdpDriveMappingsJson),
       'pageClientId': serializer.toJson<String>(pageClientId),
       'pageServerFingerprint': serializer.toJson<String>(pageServerFingerprint),
       'id': serializer.toJson<String>(id),
@@ -1283,6 +1317,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     Value<String?> gatewayId = const Value.absent(),
     String? gatewayType,
     String? rdpDomain,
+    String? rdpDriveMappingsJson,
     String? pageClientId,
     String? pageServerFingerprint,
     String? id,
@@ -1302,6 +1337,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     gatewayId: gatewayId.present ? gatewayId.value : this.gatewayId,
     gatewayType: gatewayType ?? this.gatewayType,
     rdpDomain: rdpDomain ?? this.rdpDomain,
+    rdpDriveMappingsJson: rdpDriveMappingsJson ?? this.rdpDriveMappingsJson,
     pageClientId: pageClientId ?? this.pageClientId,
     pageServerFingerprint: pageServerFingerprint ?? this.pageServerFingerprint,
     id: id ?? this.id,
@@ -1325,6 +1361,9 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ? data.gatewayType.value
           : this.gatewayType,
       rdpDomain: data.rdpDomain.present ? data.rdpDomain.value : this.rdpDomain,
+      rdpDriveMappingsJson: data.rdpDriveMappingsJson.present
+          ? data.rdpDriveMappingsJson.value
+          : this.rdpDriveMappingsJson,
       pageClientId: data.pageClientId.present
           ? data.pageClientId.value
           : this.pageClientId,
@@ -1359,6 +1398,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ..write('gatewayId: $gatewayId, ')
           ..write('gatewayType: $gatewayType, ')
           ..write('rdpDomain: $rdpDomain, ')
+          ..write('rdpDriveMappingsJson: $rdpDriveMappingsJson, ')
           ..write('pageClientId: $pageClientId, ')
           ..write('pageServerFingerprint: $pageServerFingerprint, ')
           ..write('id: $id, ')
@@ -1383,6 +1423,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     gatewayId,
     gatewayType,
     rdpDomain,
+    rdpDriveMappingsJson,
     pageClientId,
     pageServerFingerprint,
     id,
@@ -1406,6 +1447,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           other.gatewayId == this.gatewayId &&
           other.gatewayType == this.gatewayType &&
           other.rdpDomain == this.rdpDomain &&
+          other.rdpDriveMappingsJson == this.rdpDriveMappingsJson &&
           other.pageClientId == this.pageClientId &&
           other.pageServerFingerprint == this.pageServerFingerprint &&
           other.id == this.id &&
@@ -1427,6 +1469,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
   final Value<String?> gatewayId;
   final Value<String> gatewayType;
   final Value<String> rdpDomain;
+  final Value<String> rdpDriveMappingsJson;
   final Value<String> pageClientId;
   final Value<String> pageServerFingerprint;
   final Value<String> id;
@@ -1447,6 +1490,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.gatewayId = const Value.absent(),
     this.gatewayType = const Value.absent(),
     this.rdpDomain = const Value.absent(),
+    this.rdpDriveMappingsJson = const Value.absent(),
     this.pageClientId = const Value.absent(),
     this.pageServerFingerprint = const Value.absent(),
     this.id = const Value.absent(),
@@ -1468,6 +1512,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.gatewayId = const Value.absent(),
     this.gatewayType = const Value.absent(),
     this.rdpDomain = const Value.absent(),
+    this.rdpDriveMappingsJson = const Value.absent(),
     this.pageClientId = const Value.absent(),
     this.pageServerFingerprint = const Value.absent(),
     required String id,
@@ -1491,6 +1536,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Expression<String>? gatewayId,
     Expression<String>? gatewayType,
     Expression<String>? rdpDomain,
+    Expression<String>? rdpDriveMappingsJson,
     Expression<String>? pageClientId,
     Expression<String>? pageServerFingerprint,
     Expression<String>? id,
@@ -1512,6 +1558,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       if (gatewayId != null) 'gateway_id': gatewayId,
       if (gatewayType != null) 'gateway_type': gatewayType,
       if (rdpDomain != null) 'rdp_domain': rdpDomain,
+      if (rdpDriveMappingsJson != null)
+        'rdp_drive_mappings_json': rdpDriveMappingsJson,
       if (pageClientId != null) 'page_client_id': pageClientId,
       if (pageServerFingerprint != null)
         'page_server_fingerprint': pageServerFingerprint,
@@ -1536,6 +1584,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Value<String?>? gatewayId,
     Value<String>? gatewayType,
     Value<String>? rdpDomain,
+    Value<String>? rdpDriveMappingsJson,
     Value<String>? pageClientId,
     Value<String>? pageServerFingerprint,
     Value<String>? id,
@@ -1557,6 +1606,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       gatewayId: gatewayId ?? this.gatewayId,
       gatewayType: gatewayType ?? this.gatewayType,
       rdpDomain: rdpDomain ?? this.rdpDomain,
+      rdpDriveMappingsJson: rdpDriveMappingsJson ?? this.rdpDriveMappingsJson,
       pageClientId: pageClientId ?? this.pageClientId,
       pageServerFingerprint:
           pageServerFingerprint ?? this.pageServerFingerprint,
@@ -1590,6 +1640,11 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     }
     if (rdpDomain.present) {
       map['rdp_domain'] = Variable<String>(rdpDomain.value);
+    }
+    if (rdpDriveMappingsJson.present) {
+      map['rdp_drive_mappings_json'] = Variable<String>(
+        rdpDriveMappingsJson.value,
+      );
     }
     if (pageClientId.present) {
       map['page_client_id'] = Variable<String>(pageClientId.value);
@@ -1648,6 +1703,7 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
           ..write('gatewayId: $gatewayId, ')
           ..write('gatewayType: $gatewayType, ')
           ..write('rdpDomain: $rdpDomain, ')
+          ..write('rdpDriveMappingsJson: $rdpDriveMappingsJson, ')
           ..write('pageClientId: $pageClientId, ')
           ..write('pageServerFingerprint: $pageServerFingerprint, ')
           ..write('id: $id, ')
@@ -3232,6 +3288,7 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<String?> gatewayId,
   Value<String> gatewayType,
   Value<String> rdpDomain,
+  Value<String> rdpDriveMappingsJson,
   Value<String> pageClientId,
   Value<String> pageServerFingerprint,
   required String id,
@@ -3253,6 +3310,7 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<String?> gatewayId,
   Value<String> gatewayType,
   Value<String> rdpDomain,
+  Value<String> rdpDriveMappingsJson,
   Value<String> pageClientId,
   Value<String> pageServerFingerprint,
   Value<String> id,
@@ -3295,6 +3353,11 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<String> get rdpDomain => $composableBuilder(
     column: $table.rdpDomain,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get rdpDriveMappingsJson => $composableBuilder(
+    column: $table.rdpDriveMappingsJson,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3398,6 +3461,11 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get rdpDriveMappingsJson => $composableBuilder(
+    column: $table.rdpDriveMappingsJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get pageClientId => $composableBuilder(
     column: $table.pageClientId,
     builder: (column) => ColumnOrderings(column),
@@ -3492,6 +3560,11 @@ class $$HostsTableAnnotationComposer
   GeneratedColumn<String> get rdpDomain =>
       $composableBuilder(column: $table.rdpDomain, builder: (column) => column);
 
+  GeneratedColumn<String> get rdpDriveMappingsJson => $composableBuilder(
+    column: $table.rdpDriveMappingsJson,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<String> get pageClientId => $composableBuilder(
     column: $table.pageClientId,
     builder: (column) => column,
@@ -3577,6 +3650,7 @@ class $$HostsTableTableManager
                 Value<String?> gatewayId = const Value.absent(),
                 Value<String> gatewayType = const Value.absent(),
                 Value<String> rdpDomain = const Value.absent(),
+                Value<String> rdpDriveMappingsJson = const Value.absent(),
                 Value<String> pageClientId = const Value.absent(),
                 Value<String> pageServerFingerprint = const Value.absent(),
                 Value<String> id = const Value.absent(),
@@ -3597,6 +3671,7 @@ class $$HostsTableTableManager
                 gatewayId: gatewayId,
                 gatewayType: gatewayType,
                 rdpDomain: rdpDomain,
+                rdpDriveMappingsJson: rdpDriveMappingsJson,
                 pageClientId: pageClientId,
                 pageServerFingerprint: pageServerFingerprint,
                 id: id,
@@ -3619,6 +3694,7 @@ class $$HostsTableTableManager
                 Value<String?> gatewayId = const Value.absent(),
                 Value<String> gatewayType = const Value.absent(),
                 Value<String> rdpDomain = const Value.absent(),
+                Value<String> rdpDriveMappingsJson = const Value.absent(),
                 Value<String> pageClientId = const Value.absent(),
                 Value<String> pageServerFingerprint = const Value.absent(),
                 required String id,
@@ -3639,6 +3715,7 @@ class $$HostsTableTableManager
                 gatewayId: gatewayId,
                 gatewayType: gatewayType,
                 rdpDomain: rdpDomain,
+                rdpDriveMappingsJson: rdpDriveMappingsJson,
                 pageClientId: pageClientId,
                 pageServerFingerprint: pageServerFingerprint,
                 id: id,

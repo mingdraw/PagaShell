@@ -120,6 +120,7 @@ class AppBinding extends Bindings {
       SessionController(
         engine: sshEngine,
         rdpEngine: RustRdpEngine(preferences: settings.readRdpPreferences),
+        savedServices: hostRepository,
         vncEngine: const RustVncEngine(),
         knownHosts: knownHosts,
         transfers: transfers,

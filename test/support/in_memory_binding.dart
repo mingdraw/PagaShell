@@ -122,6 +122,7 @@ class InMemoryBinding extends Bindings {
         engine: sshEngine,
         transfers: transfers,
         rdpEngine: rdpEngine,
+        savedServices: hostRepository,
         vncEngine: vncEngine,
         knownHosts: knownHosts,
         systemProxy: systemProxy,

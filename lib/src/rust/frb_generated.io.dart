@@ -113,6 +113,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopCursor dco_decode_desktop_cursor(dynamic raw);
 
   @protected
+  DesktopDriveMapping dco_decode_desktop_drive_mapping(dynamic raw);
+
+  @protected
   DesktopFrame dco_decode_desktop_frame(dynamic raw);
 
   @protected
@@ -173,6 +176,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<DesktopDriveMapping> dco_decode_list_desktop_drive_mapping(dynamic raw);
 
   @protected
   List<DesktopInputEvent> dco_decode_list_desktop_input_event(dynamic raw);
@@ -411,6 +417,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopCursor sse_decode_desktop_cursor(SseDeserializer deserializer);
 
   @protected
+  DesktopDriveMapping sse_decode_desktop_drive_mapping(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DesktopFrame sse_decode_desktop_frame(SseDeserializer deserializer);
 
   @protected
@@ -491,6 +502,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<DesktopDriveMapping> sse_decode_list_desktop_drive_mapping(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<DesktopInputEvent> sse_decode_list_desktop_input_event(
@@ -782,6 +798,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_desktop_cursor(DesktopCursor self, SseSerializer serializer);
 
   @protected
+  void sse_encode_desktop_drive_mapping(
+    DesktopDriveMapping self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_desktop_frame(DesktopFrame self, SseSerializer serializer);
 
   @protected
@@ -882,6 +904,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_desktop_drive_mapping(
+    List<DesktopDriveMapping> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_desktop_input_event(

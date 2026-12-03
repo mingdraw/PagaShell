@@ -211,6 +211,12 @@ pub async fn desktop_handshake_via_page(
     crate::desktop::prepare_with_page(host, port, None, Some(gateway)).await
 }
 
+#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+pub struct DesktopDriveMapping {
+    pub name: String,
+    pub local_path: String,
+}
+
 // FRB maps these to named arguments in Dart.
 #[allow(clippy::too_many_arguments)]
 pub async fn desktop_authenticate(
@@ -222,11 +228,13 @@ pub async fn desktop_authenticate(
     keyboard_layout: Option<u32>,
     performance_mode: bool,
     h264_hardware_decoding: bool,
+    rdp_drive_mappings: Vec<DesktopDriveMapping>,
 ) -> Result<()> {
     let preferences = crate::rdp::ClientPreferences {
         keyboard_layout,
         performance_mode,
         h264_hardware_decoding,
+        rdp_drive_mappings,
     };
     #[cfg(windows)]
     let gpu_adapter_luid =

@@ -525,6 +525,13 @@ class RustRdpEngine implements RdpEngine {
         keyboardLayout: keyboardState?['layout'],
         performanceMode: options.performanceMode,
         h264HardwareDecoding: options.h264HardwareDecoding,
+        rdpDriveMappings: [
+          for (final mapping in host.rdpDriveMappings)
+            desktop.DesktopDriveMapping(
+              name: mapping.name,
+              localPath: mapping.localPath,
+            ),
+        ],
       );
       checkCancelled();
       success = true;

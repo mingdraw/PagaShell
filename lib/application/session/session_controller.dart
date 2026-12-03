@@ -9,6 +9,7 @@ import '../../domain/proxy/dynamic_proxy_engine.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/rdp/rdp_engine.dart';
+import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/firewall.dart';
@@ -60,6 +61,7 @@ class SessionController extends GetxController {
     this._knownHosts,
     this._transfers,
     this._rdpEngine,
+    this._savedServices,
     this._vncEngine,
     this._systemProxy,
     this._proxyTun,
@@ -76,6 +78,7 @@ class SessionController extends GetxController {
 
   final SshEngine _engine;
   final RdpEngine? _rdpEngine;
+  final HostRepository? _savedServices;
   final VncEngine? _vncEngine;
   final SystemProxy? _systemProxy;
   final ProxyTun? _proxyTun;
@@ -1570,8 +1573,26 @@ class SessionController extends GetxController {
       if (host.isDesktop) {
         final engine = host.isVnc ? _vncEngine : _rdpEngine;
         if (engine == null) throw const SshEngineException('当前引擎不支持远程桌面');
+        var desktopHost = host;
+        if (host.isRdp && _savedServices != null) {
+          // Reconnect and duplicate may use an older host snapshot. A folder
+          // can be shared only while it is still selected for this endpoint.
+          final saved = isTemporarySession(id)
+              ? null
+              : (await _savedServices.getAll()).firstWhereOrNull(
+                  (item) => item.id == host.id,
+                );
+          if (_disposed || _find(id) == null || cancellation.isCompleted) {
+            return null;
+          }
+          desktopHost = host.copyWith(
+            rdpDriveMappings: saved != null && saved.hasSameRdpEndpoint(host)
+                ? saved.rdpDriveMappings
+                : const [],
+          );
+        }
         final desktop = await engine.connectDesktop(
-          host,
+          desktopHost,
           credentials,
           verifyHostKey: (key) => _verifyHostKey(
             id,

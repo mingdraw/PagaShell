@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io' show Platform;
 
 import 'package:drift/drift.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/entities/rdp_drive_mapping.dart';
 import '../../domain/services/identity_protocol_migration.dart';
 import '../storage/application_directories.dart';
 
@@ -43,6 +45,8 @@ class Hosts extends Table {
   TextColumn get gatewayId => text().nullable()();
   TextColumn get gatewayType => text().withDefault(const Constant('ssh'))();
   TextColumn get rdpDomain => text().withDefault(const Constant(''))();
+  TextColumn get rdpDriveMappingsJson =>
+      text().withDefault(const Constant('[]'))();
   TextColumn get pageClientId => text().withDefault(const Constant(''))();
   TextColumn get pageServerFingerprint =>
       text().withDefault(const Constant(''))();
@@ -121,12 +125,39 @@ class AppDatabase extends _$AppDatabase {
     : super(_open(directory: () async => directory, tempDirectory: directory));
 
   @override
-  int get schemaVersion => 18;
+  int get schemaVersion => 21;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onUpgrade: (m, from, to) async {
       // 先补齐新列（均按实际 schema 幂等检查），后面的历史迁移会使用生成的整行查询。
+      if (from < 20) {
+        await _addColumnIfMissing(m, hosts, hosts.rdpDriveMappingsJson);
+        const legacyDriveColumn = 'rdp_drive_path';
+        if (await _hasColumn(hosts.actualTableName, legacyDriveColumn)) {
+          final rows = await customSelect(
+            'SELECT id, rdp_drive_path FROM hosts '
+            "WHERE is_gateway = 0 AND gateway_type = 'rdp' "
+            "AND rdp_drive_path <> '' AND rdp_drive_mappings_json = '[]'",
+          ).get();
+          for (final row in rows) {
+            final mapping = RdpDriveMapping.forFolder(
+              row.read<String>(legacyDriveColumn),
+              const [],
+            );
+            await (update(
+              hosts,
+            )..where((h) => h.id.equals(row.read<String>('id')))).write(
+              HostsCompanion(
+                rdpDriveMappingsJson: Value(jsonEncode([mapping.toJson()])),
+              ),
+            );
+          }
+          await m.dropColumn(hosts, legacyDriveColumn);
+        }
+      } else if (from == 20) {
+        await _renameRdpDriveMappings();
+      }
       if (from < 14) {
         await _addColumnIfMissing(m, identities, identities.rdpDomain);
       }
@@ -238,6 +269,48 @@ class AppDatabase extends _$AppDatabase {
       }
     },
   );
+
+  Future<void> _renameRdpDriveMappings() => transaction(() async {
+    final rows =
+        await (select(hosts)..where(
+              (h) =>
+                  h.isGateway.equals(false) &
+                  h.gatewayType.equals('rdp') &
+                  h.rdpDriveMappingsJson.equals('[]').not(),
+            ))
+            .get();
+    const prefix = 'Paga-';
+    for (final row in rows) {
+      final stored = jsonDecode(row.rdpDriveMappingsJson) as List<Object?>;
+      final renamed = stored
+          .map((item) {
+            final mapping = RdpDriveMapping.fromJson(
+              item! as Map<String, Object?>,
+            );
+            final base = RdpDriveMapping.forFolder(
+              mapping.localPath,
+              const [],
+            ).name;
+            final oldBase = '$prefix$base';
+            // Strip only the generated prefix. A folder name may itself start with it.
+            final hasPrefix =
+                mapping.name == oldBase ||
+                (mapping.name.startsWith('$oldBase(') &&
+                    mapping.name.endsWith(')'));
+            return {
+              ...mapping.toJson(),
+              if (hasPrefix) 'name': mapping.name.substring(prefix.length),
+            };
+          })
+          .toList(growable: false);
+      final encoded = jsonEncode(renamed);
+      if (encoded != row.rdpDriveMappingsJson) {
+        await (update(hosts)..where((h) => h.id.equals(row.id))).write(
+          HostsCompanion(rdpDriveMappingsJson: Value(encoded)),
+        );
+      }
+    }
+  });
 
   static ServiceType _parseLegacyServiceType(String raw) =>
       ServiceType.values.where((type) => type.name == raw).firstOrNull ??

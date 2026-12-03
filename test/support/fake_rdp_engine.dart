@@ -54,6 +54,7 @@ class FakeRdpEngine implements RdpEngine {
   final Object? Function(SshCredentials, SshGateway?)? authenticationError;
   final created = <FakeRdpSession>[];
   final gateways = <SshGateway?>[];
+  final connectedHosts = <Host>[];
   final attempts = <SshCredentials>[];
   int authentications = 0;
   Future<void>? cancellation;
@@ -66,6 +67,7 @@ class FakeRdpEngine implements RdpEngine {
     SshGateway? gateway,
   }) async {
     gateways.add(gateway);
+    connectedHosts.add(host);
     cancellation = cancelled;
     if (identity != null && !await verifyHostKey(identity!)) {
       throw const SshEngineException('RDP 证书未获信任，已取消连接');

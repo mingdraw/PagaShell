@@ -3,6 +3,7 @@ mod desktop;
 mod desktop_clipboard;
 mod desktop_diagnostics;
 mod desktop_display;
+mod desktop_drive;
 mod desktop_frame;
 mod desktop_frame_flow;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

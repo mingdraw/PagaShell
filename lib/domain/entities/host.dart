@@ -1,4 +1,5 @@
 import 'proxy_config.dart';
+import 'rdp_drive_mapping.dart';
 
 enum GatewayType {
   ssh,
@@ -46,6 +47,7 @@ class Host {
     this.gatewayType = GatewayType.ssh,
     this.serviceType = ServiceType.ssh,
     this.rdpDomain = '',
+    this.rdpDriveMappings = const [],
     this.pageClientId = '',
     this.pageServerFingerprint = '',
     this.proxyConfig = const ProxyConfig(),
@@ -73,6 +75,17 @@ class Host {
   bool get isVnc => serviceType == ServiceType.vnc;
   bool get isDesktop => serviceType != ServiceType.ssh;
   final String rdpDomain;
+
+  /// Local folders shared with only this RDP service.
+  final List<RdpDriveMapping> rdpDriveMappings;
+
+  bool hasSameRdpEndpoint(Host other) =>
+      isRdp &&
+      other.isRdp &&
+      hostname == other.hostname &&
+      port == other.port &&
+      gatewayId == other.gatewayId;
+
   final String pageClientId;
   final String pageServerFingerprint;
 
@@ -109,6 +122,7 @@ class Host {
     GatewayType? gatewayType,
     ServiceType? serviceType,
     String? rdpDomain,
+    List<RdpDriveMapping>? rdpDriveMappings,
     String? pageClientId,
     String? pageServerFingerprint,
     int? colorValue,
@@ -135,6 +149,7 @@ class Host {
       gatewayType: gatewayType ?? this.gatewayType,
       serviceType: serviceType ?? this.serviceType,
       rdpDomain: rdpDomain ?? this.rdpDomain,
+      rdpDriveMappings: rdpDriveMappings ?? this.rdpDriveMappings,
       pageClientId: pageClientId ?? this.pageClientId,
       pageServerFingerprint:
           pageServerFingerprint ?? this.pageServerFingerprint,

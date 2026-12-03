@@ -14,11 +14,13 @@ import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/rdp_drive_mapping.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/identities/identity_edit_dialog.dart';
+import 'package:pagashell/presentation/navigation/app_navigation.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -82,9 +84,15 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('服务选择 RDP 默认 3389，保存复制保留域和密码且无需 helper', (tester) async {
+  testWidgets('RDP 高级选项保存多个同名文件夹，复制服务不携带映射', (tester) async {
+    const paths = ['/local/one/交换文件', '/local/two/交换文件', '/local/three/交换文件'];
+    var picked = 0;
     await pumpApp(tester, FakeRdpEngine());
-    unawaited(showHostEditDialog(tester.element(find.text('服务'))));
+    unawaited(
+      AppNavigation.dialog<Host>(
+        HostEditDialog(pickRdpDriveFolder: () async => paths[picked++]),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('服务类型'), findsOneWidget);
     await tester.tap(find.widgetWithText(shadcn.RadioCard<ServiceType>, 'RDP'));
@@ -112,13 +120,30 @@ void main() {
       find.widgetWithText(AppTextFormField, '服务地址'),
       'windows.test',
     );
-    await tester.ensureVisible(find.byKey(const ValueKey('rdp-domain')));
-    await tester.enterText(find.byKey(const ValueKey('rdp-domain')), 'CORP');
     await tester.ensureVisible(find.byKey(const ValueKey('host-password')));
     await tester.enterText(
       find.byKey(const ValueKey('host-password')),
       'secret',
     );
+    final domain = find.byKey(const ValueKey('rdp-domain'));
+    final pick = find.byKey(const ValueKey('rdp-drive-pick'));
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    expect(domain, findsNothing);
+    expect(pick, findsNothing);
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(domain);
+    await tester.enterText(domain, 'CORP');
+    for (final path in paths) {
+      await tester.ensureVisible(pick);
+      await tester.tap(pick);
+      await tester.pumpAndSettle();
+      expect(find.text(path), findsOneWidget);
+    }
+    expect(find.text('交换文件'), findsOneWidget);
+    expect(find.text('交换文件(2)'), findsOneWidget);
+    expect(find.text('交换文件(3)'), findsOneWidget);
     expect(find.text('保存').hitTestable(), findsOneWidget);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -126,6 +151,12 @@ void main() {
     final original = hosts.hosts.single;
     expect(original.serviceType, ServiceType.rdp);
     expect(original.rdpDomain, 'CORP');
+    expect(
+      original.rdpDriveMappings.map(
+        (mapping) => (mapping.name, mapping.localPath),
+      ),
+      [('交换文件', paths[0]), ('交换文件(2)', paths[1]), ('交换文件(3)', paths[2])],
+    );
     expect(original.username, 'administrator');
     unawaited(
       showHostEditDialog(
@@ -134,11 +165,13 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('交换文件(2)'), findsNothing);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     final copy = hosts.hosts.firstWhere((h) => h.id != original.id);
     expect(copy.serviceType, ServiceType.rdp);
     expect(copy.rdpDomain, 'CORP');
+    expect(copy.rdpDriveMappings, isEmpty);
     expect(copy.username, 'administrator');
     expect(await hosts.passwordOf(copy.id), 'secret');
     await tester.tap(find.text('Windows'), buttons: kSecondaryMouseButton);
@@ -147,6 +180,49 @@ void main() {
     expect(find.text('文件传输'), findsNothing);
     expect(find.text('端口转发'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('移除一个映射后重连，只保留另一个映射及原来的名称', (tester) async {
+    final engine = FakeRdpEngine();
+    await pumpApp(tester, engine);
+    const first = RdpDriveMapping(name: 'exchange', localPath: '/one/exchange');
+    const second = RdpDriveMapping(
+      name: 'exchange(2)',
+      localPath: '/two/exchange',
+    );
+    const host = Host(
+      id: 'windows',
+      name: 'Windows',
+      hostname: 'windows.test',
+      port: 3389,
+      serviceType: ServiceType.rdp,
+      rdpDriveMappings: [first, second],
+    );
+    final hosts = Get.find<HostController>();
+    await hosts.save(host);
+    final sessions = Get.find<SessionController>();
+    final id = await sessions.open(host, const SshCredentials.password('pw'));
+    await tester.pump();
+    expect(engine.connectedHosts.single.rdpDriveMappings, [first, second]);
+
+    unawaited(showHostEditDialog(tester.element(find.text('服务')), host: host));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final remove = find.byKey(const ValueKey('rdp-drive-remove-exchange'));
+    await tester.ensureVisible(remove);
+    await tester.tap(remove);
+    await tester.pump();
+    expect(find.text(first.localPath), findsNothing);
+    expect(find.text(second.name), findsOneWidget);
+    await tester.tap(find.text('保存'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect((await hosts.findSaved(host.id))?.rdpDriveMappings, [second]);
+    await sessions.reconnect(id);
+    await tester.pump();
+    expect(engine.connectedHosts.last.rdpDriveMappings, [second]);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('服务和凭证切换协议只替换默认用户名，保留自定义值', (tester) async {

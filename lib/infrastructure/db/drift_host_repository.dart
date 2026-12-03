@@ -4,6 +4,7 @@ import 'package:drift/drift.dart';
 
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/entities/rdp_drive_mapping.dart';
 import '../../domain/repositories/host_repository.dart';
 import 'app_database.dart';
 
@@ -43,6 +44,13 @@ class DriftHostRepository implements HostRepository {
         ? ServiceType.ssh
         : ServiceType.values.byName(row.gatewayType),
     rdpDomain: gateways ? '' : row.rdpDomain,
+    rdpDriveMappings: !gateways && row.gatewayType == 'rdp'
+        ? List.unmodifiable([
+            for (final item
+                in jsonDecode(row.rdpDriveMappingsJson) as List<Object?>)
+              RdpDriveMapping.fromJson(item! as Map<String, Object?>),
+          ])
+        : const [],
     colorValue: row.colorValue,
     sortOrder: row.sortOrder,
     proxyConfig: row.proxyConfigJson == '{}'
@@ -107,6 +115,14 @@ class DriftHostRepository implements HostRepository {
               gateways ? host.gatewayType.name : host.serviceType.name,
             ),
             rdpDomain: Value(gateways ? '' : host.rdpDomain),
+            rdpDriveMappingsJson: Value(
+              !gateways && host.isRdp
+                  ? jsonEncode([
+                      for (final mapping in host.rdpDriveMappings)
+                        mapping.toJson(),
+                    ])
+                  : '[]',
+            ),
             pageClientId: Value(host.pageClientId),
             pageServerFingerprint: Value(host.pageServerFingerprint),
             isGateway: Value(gateways),

@@ -10,6 +10,7 @@ import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/identity.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/entities/rdp_drive_mapping.dart';
 import 'package:pagashell/domain/services/host_tree.dart';
 import 'package:pagashell/domain/services/identity_tree.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
@@ -292,6 +293,45 @@ void main() {
     await target.transfer.importFile(archive);
     expect((await target.repository.read()).toJson(), exported.toJson());
     expect(target.vault.values, before);
+  });
+
+  test('磁盘映射仅留在本机，与当前 RDP 连接目标绑定', () async {
+    final store = _Store();
+    addTearDown(store.db.close);
+    const path = '/local/Exchange';
+    const host = Host(
+      id: 'rdp',
+      name: 'Windows',
+      hostname: 'rdp.example',
+      port: 3389,
+      serviceType: ServiceType.rdp,
+      rdpDriveMappings: [RdpDriveMapping(name: 'Exchange', localPath: path)],
+    );
+    await store.repository.services.upsert(host);
+    final archive = await store.transfer.exportFile();
+    expect(utf8.decode(archive), isNot(contains(path)));
+    final incoming = await store.transfer.readFile(archive);
+    final service = incoming.services.single;
+    expect(service.rdpDriveMappings, isEmpty);
+
+    await store.repository.merge(incoming);
+    expect(
+      (await store.repository.services.getAll())
+          .single
+          .rdpDriveMappings
+          .single
+          .localPath,
+      path,
+    );
+    await store.repository.merge(
+      ConnectionConfiguration(
+        services: [service.copyWith(hostname: 'other.example')],
+      ),
+    );
+    expect(
+      (await store.repository.services.getAll()).single.rdpDriveMappings,
+      isEmpty,
+    );
   });
 
   test('无效或混合格式的未加密文件在写入前拒绝', () async {

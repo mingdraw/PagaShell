@@ -646,6 +646,7 @@ pub(crate) async fn authenticate_with_gpu(
         connector.config.credentials = Credentials::UsernamePassword { username, password };
         connector.config.domain = (!domain.is_empty()).then_some(domain);
         preferences.apply_to(&mut connector.config);
+        crate::desktop_drive::attach(&mut connector, &preferences.rdp_drive_mappings)?;
         configure_graphics(
             &mut connector,
             &display,

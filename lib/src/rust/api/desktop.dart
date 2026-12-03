@@ -123,6 +123,7 @@ Future<void> desktopAuthenticate({
   int? keyboardLayout,
   required bool performanceMode,
   required bool h264HardwareDecoding,
+  required List<DesktopDriveMapping> rdpDriveMappings,
 }) => RustLib.instance.api.crateApiDesktopDesktopAuthenticate(
   sessionId: sessionId,
   expectedFingerprint: expectedFingerprint,
@@ -132,6 +133,7 @@ Future<void> desktopAuthenticate({
   keyboardLayout: keyboardLayout,
   performanceMode: performanceMode,
   h264HardwareDecoding: h264HardwareDecoding,
+  rdpDriveMappings: rdpDriveMappings,
 );
 
 /// Long poll coalesced damage. Pixels are copied only when a consumer is ready.
@@ -296,6 +298,24 @@ class DesktopCursor {
           hotspotX == other.hotspotX &&
           hotspotY == other.hotspotY &&
           rgba == other.rgba;
+}
+
+class DesktopDriveMapping {
+  final String name;
+  final String localPath;
+
+  const DesktopDriveMapping({required this.name, required this.localPath});
+
+  @override
+  int get hashCode => name.hashCode ^ localPath.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DesktopDriveMapping &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          localPath == other.localPath;
 }
 
 class DesktopFrame {

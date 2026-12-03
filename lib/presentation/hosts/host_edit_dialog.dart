@@ -1,6 +1,8 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
+import 'package:path/path.dart' as p;
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/gateways/gateway_controller.dart';
@@ -8,6 +10,7 @@ import '../../application/hosts/host_controller.dart';
 import '../../application/session/session.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/entities/rdp_drive_mapping.dart';
 import '../../domain/ssh/ssh_endpoint.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
@@ -139,6 +142,7 @@ class HostEditDialog extends StatefulWidget {
     this.initialFolderId,
     this.gateway = false,
     this.allowConnectOnEdit = false,
+    this.pickRdpDriveFolder = getDirectoryPath,
   }) : assert(host == null || copyFrom == null);
 
   final Host? host;
@@ -146,6 +150,7 @@ class HostEditDialog extends StatefulWidget {
   final String? initialFolderId;
   final bool gateway;
   final bool allowConnectOnEdit;
+  final Future<String?> Function() pickRdpDriveFolder;
 
   @override
   State<HostEditDialog> createState() => _HostEditDialogState();
@@ -165,6 +170,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late final TextEditingController _tags;
   int? _colorValue;
   late final TextEditingController _rdpDomain;
+  final _rdpDriveMappings = <RdpDriveMapping>[];
+  bool _pickingRdpDrive = false;
   late final TextEditingController _pageClientId;
   late final TextEditingController _pageFingerprint;
   late GatewayType _gatewayType;
@@ -212,6 +219,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
         ? ServiceType.ssh
         : h?.serviceType ?? ServiceType.ssh;
     _rdpDomain = TextEditingController(text: h?.rdpDomain ?? '');
+    if (widget.host case final host? when _isRdp) {
+      _rdpDriveMappings.addAll(host.rdpDriveMappings);
+    }
     _name = TextEditingController(
       text: widget.copyFrom == null
           ? h?.name ?? ''
@@ -234,7 +244,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _folderId = h?.folderId ?? widget.initialFolderId;
     _gatewayId = h?.gatewayId;
     _advancedExpanded =
-        _gatewayId != null || _tags.text.isNotEmpty || (_colorValue ?? 0) != 0;
+        _gatewayId != null ||
+        _tags.text.isNotEmpty ||
+        (_colorValue ?? 0) != 0 ||
+        (_isRdp &&
+            (_rdpDomain.text.isNotEmpty || _rdpDriveMappings.isNotEmpty));
     _mode = h?.identityId != null ? _AuthMode.identity : _AuthMode.password;
     if (widget.copyFrom != null && h?.identityId == null) {
       _loadCopyPassword();
@@ -288,7 +302,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   Future<void> _save({bool connect = false}) async {
-    if (_saving || !_copyReady) return;
+    if (_saving || !_copyReady || _pickingRdpDrive) return;
     setState(() {
       _saving = true;
       _error = null;
@@ -345,6 +359,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
         gatewayType: _gatewayType,
         serviceType: _serviceType,
         rdpDomain: _isRdp ? _rdpDomain.text.trim() : '',
+        rdpDriveMappings: _isRdp
+            ? List.unmodifiable(_rdpDriveMappings)
+            : const [],
         pageClientId: _isPage ? _pageClientId.text.trim() : '',
         pageServerFingerprint: _isPage ? _pageFingerprint.text.trim() : '',
         colorValue: _colorValue,
@@ -647,17 +664,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
                           },
                   ),
                 const SizedBox(height: 12),
-                if (_isRdp) ...[
-                  AppTextFormField(
-                    key: const ValueKey('rdp-domain'),
-                    controller: _rdpDomain,
-                    smartPunctuation: false,
-                    decoration: AppInputDecoration(
-                      labelText: 'Windows 域（可选）'.tr,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                ],
                 if (_isPage || _mode == _AuthMode.password) ...[
                   if (!_isPage) ...[
                     AppTextFormField(
@@ -735,6 +741,19 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     child: Text('高级选项'.tr),
                   ),
                   if (_advancedExpanded) ...[
+                    if (_isRdp) ...[
+                      AppTextFormField(
+                        key: const ValueKey('rdp-domain'),
+                        controller: _rdpDomain,
+                        smartPunctuation: false,
+                        decoration: AppInputDecoration(
+                          labelText: 'Windows 域（可选）'.tr,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _rdpDriveField(),
+                      const SizedBox(height: 12),
+                    ],
                     AppTextFormField(
                       key: const ValueKey('host-tags'),
                       controller: _tags,
@@ -793,19 +812,128 @@ class _HostEditDialogState extends State<HostEditDialog> {
           if (!widget.gateway && (!_isEdit || widget.allowConnectOnEdit))
             shadcn.OutlineButton(
               key: const ValueKey('host-save-connect'),
-              onPressed: _saving || !_copyReady
+              onPressed: _saving || !_copyReady || _pickingRdpDrive
                   ? null
                   : () => _save(connect: true),
               child: Text('保存并连接'.tr),
             ),
           shadcn.PrimaryButton(
-            onPressed: _saving || !_copyReady ? null : _save,
+            onPressed: _saving || !_copyReady || _pickingRdpDrive
+                ? null
+                : _save,
             child: Text(
               _loadingCopy ? '读取中…'.tr : (_saving ? '保存中…'.tr : '保存'.tr),
             ),
           ),
         ],
       ),
+    );
+  }
+
+  Future<void> _pickRdpDriveFolder({RdpDriveMapping? replacing}) async {
+    setState(() => _pickingRdpDrive = true);
+    try {
+      final path = await widget.pickRdpDriveFolder();
+      if (!mounted || !_isRdp || path == null || path.isEmpty) return;
+      if (replacing != null && p.equals(replacing.localPath, path)) return;
+      final otherMappings = _rdpDriveMappings.where(
+        (mapping) => !identical(mapping, replacing),
+      );
+      if (otherMappings.any((mapping) => p.equals(mapping.localPath, path))) {
+        AppNotice.error('该文件夹已添加到磁盘映射');
+        return;
+      }
+      final mapping = RdpDriveMapping.forFolder(path, otherMappings);
+      setState(() {
+        if (replacing == null) {
+          _rdpDriveMappings.add(mapping);
+        } else {
+          _rdpDriveMappings[_rdpDriveMappings.indexOf(replacing)] = mapping;
+        }
+      });
+    } on Object {
+      if (mounted) AppNotice.error('无法选择本地文件夹，请重试');
+    } finally {
+      if (mounted) setState(() => _pickingRdpDrive = false);
+    }
+  }
+
+  Widget _rdpDriveField() {
+    final disabled = _saving || _pickingRdpDrive;
+    final atLimit = _rdpDriveMappings.length >= RdpDriveMapping.maxCount;
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '磁盘映射'.tr,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        ),
+        const SizedBox(height: 6),
+        for (final mapping in _rdpDriveMappings) ...[
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      mapping.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      mapping.localPath,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              AppIconButton.ghost(
+                tooltip: '更换文件夹'.tr,
+                semanticLabel: '更换文件夹'.tr,
+                onPressed: disabled
+                    ? null
+                    : () => _pickRdpDriveFolder(replacing: mapping),
+                icon: const AppIcon(AppIcons.folderOpen, size: 16),
+              ),
+              AppIconButton.ghost(
+                key: ValueKey('rdp-drive-remove-${mapping.name}'),
+                tooltip: '移除映射'.tr,
+                semanticLabel: '移除映射'.tr,
+                onPressed: disabled
+                    ? null
+                    : () => setState(() => _rdpDriveMappings.remove(mapping)),
+                icon: const AppIcon(AppIcons.x, size: 16),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+        ],
+        Align(
+          alignment: Alignment.centerLeft,
+          child: shadcn.OutlineButton(
+            key: const ValueKey('rdp-drive-pick'),
+            onPressed: disabled || atLimit ? null : _pickRdpDriveFolder,
+            leading: const AppIcon(AppIcons.folderOpen, size: 16),
+            child: Text('添加文件夹'.tr),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          atLimit
+              ? '每个服务最多映射 @count 个文件夹'.trParams({
+                  'count': '${RdpDriveMapping.maxCount}',
+                })
+              : '重新连接后，可在远程 Windows 的「此电脑」中读写所选文件夹。'.tr,
+          style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+        ),
+      ],
     );
   }
 

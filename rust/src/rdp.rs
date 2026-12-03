@@ -126,6 +126,8 @@ pub(crate) struct ClientPreferences {
     pub performance_mode: bool,
     #[cfg_attr(any(windows, test), serde(default))]
     pub h264_hardware_decoding: bool,
+    #[cfg_attr(any(windows, test), serde(default))]
+    pub rdp_drive_mappings: Vec<crate::api::desktop::DesktopDriveMapping>,
 }
 
 impl ClientPreferences {

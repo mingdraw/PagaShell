@@ -77,6 +77,8 @@ fn wire__crate__api__desktop__desktop_authenticate_impl(
             let api_keyboard_layout = <Option<u32>>::sse_decode(&mut deserializer);
             let api_performance_mode = <bool>::sse_decode(&mut deserializer);
             let api_h264_hardware_decoding = <bool>::sse_decode(&mut deserializer);
+            let api_rdp_drive_mappings =
+                <Vec<crate::api::desktop::DesktopDriveMapping>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
@@ -90,6 +92,7 @@ fn wire__crate__api__desktop__desktop_authenticate_impl(
                             api_keyboard_layout,
                             api_performance_mode,
                             api_h264_hardware_decoding,
+                            api_rdp_drive_mappings,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -3966,6 +3969,18 @@ impl SseDecode for crate::api::desktop::DesktopCursor {
     }
 }
 
+impl SseDecode for crate::api::desktop::DesktopDriveMapping {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_localPath = <String>::sse_decode(deserializer);
+        return crate::api::desktop::DesktopDriveMapping {
+            name: var_name,
+            local_path: var_localPath,
+        };
+    }
+}
+
 impl SseDecode for crate::api::desktop::DesktopFrame {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4255,6 +4270,20 @@ impl SseDecode for Vec<String> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<String>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::desktop::DesktopDriveMapping> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::desktop::DesktopDriveMapping>::sse_decode(
+                deserializer,
+            ));
         }
         return ans_;
     }
@@ -5198,6 +5227,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::desktop::DesktopCursor>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::desktop::DesktopDriveMapping {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.name.into_into_dart().into_dart(),
+            self.local_path.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::desktop::DesktopDriveMapping
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::desktop::DesktopDriveMapping>
+    for crate::api::desktop::DesktopDriveMapping
+{
+    fn into_into_dart(self) -> crate::api::desktop::DesktopDriveMapping {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::desktop::DesktopFrame {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -6067,6 +6117,14 @@ impl SseEncode for crate::api::desktop::DesktopCursor {
     }
 }
 
+impl SseEncode for crate::api::desktop::DesktopDriveMapping {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.name, serializer);
+        <String>::sse_encode(self.local_path, serializer);
+    }
+}
+
 impl SseEncode for crate::api::desktop::DesktopFrame {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6326,6 +6384,16 @@ impl SseEncode for Vec<String> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <String>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::desktop::DesktopDriveMapping> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::desktop::DesktopDriveMapping>::sse_encode(item, serializer);
         }
     }
 }

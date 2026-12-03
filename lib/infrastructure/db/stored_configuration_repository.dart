@@ -128,6 +128,9 @@ abstract class StoredConfigurationRepository
         final oldIdentities = {
           for (final item in current.identities) item.id: item,
         };
+        final oldServices = {
+          for (final item in current.services) item.id: item,
+        };
         final importedIds = incoming.identities.map((v) => v.id).toSet();
         final finalIdentities = <Identity>[
           for (final item in identityTree.items.cast<Identity>())
@@ -155,7 +158,16 @@ abstract class StoredConfigurationRepository
         ];
         final merged = ConnectionConfiguration(
           serviceFolders: serviceTree.folders,
-          services: serviceTree.items.cast<Host>(),
+          services: [
+            for (final item in serviceTree.items.cast<Host>())
+              item.copyWith(
+                rdpDriveMappings: switch (oldServices[item.id]) {
+                  final old? when old.hasSameRdpEndpoint(item) =>
+                    old.rdpDriveMappings,
+                  _ => const [],
+                },
+              ),
+          ],
           gatewayFolders: gatewayTree.folders,
           gateways: gatewayTree.items.cast<Host>(),
           identityFolders: identityTree.folders,

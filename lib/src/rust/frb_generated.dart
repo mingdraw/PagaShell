@@ -97,6 +97,7 @@ abstract class RustLibApi extends BaseApi {
     int? keyboardLayout,
     required bool performanceMode,
     required bool h264HardwareDecoding,
+    required List<DesktopDriveMapping> rdpDriveMappings,
   });
 
   Future<void> crateApiDesktopDesktopClipboardActive({
@@ -576,6 +577,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     int? keyboardLayout,
     required bool performanceMode,
     required bool h264HardwareDecoding,
+    required List<DesktopDriveMapping> rdpDriveMappings,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -589,6 +591,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_opt_box_autoadd_u_32(keyboardLayout, serializer);
           sse_encode_bool(performanceMode, serializer);
           sse_encode_bool(h264HardwareDecoding, serializer);
+          sse_encode_list_desktop_drive_mapping(rdpDriveMappings, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -610,6 +613,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           keyboardLayout,
           performanceMode,
           h264HardwareDecoding,
+          rdpDriveMappings,
         ],
         apiImpl: this,
       ),
@@ -628,6 +632,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           "keyboardLayout",
           "performanceMode",
           "h264HardwareDecoding",
+          "rdpDriveMappings",
         ],
       );
 
@@ -4102,6 +4107,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DesktopDriveMapping dco_decode_desktop_drive_mapping(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return DesktopDriveMapping(
+      name: dco_decode_String(arr[0]),
+      localPath: dco_decode_String(arr[1]),
+    );
+  }
+
+  @protected
   DesktopFrame dco_decode_desktop_frame(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -4297,6 +4314,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<String> dco_decode_list_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_String).toList();
+  }
+
+  @protected
+  List<DesktopDriveMapping> dco_decode_list_desktop_drive_mapping(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_desktop_drive_mapping)
+        .toList();
   }
 
   @protected
@@ -4927,6 +4952,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DesktopDriveMapping sse_decode_desktop_drive_mapping(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_name = sse_decode_String(deserializer);
+    var var_localPath = sse_decode_String(deserializer);
+    return DesktopDriveMapping(name: var_name, localPath: var_localPath);
+  }
+
+  @protected
   DesktopFrame sse_decode_desktop_frame(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_sequence = sse_decode_u_32(deserializer);
@@ -5174,6 +5209,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <String>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_String(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<DesktopDriveMapping> sse_decode_list_desktop_drive_mapping(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <DesktopDriveMapping>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_desktop_drive_mapping(deserializer));
     }
     return ans_;
   }
@@ -6015,6 +6064,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_desktop_drive_mapping(
+    DesktopDriveMapping self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.name, serializer);
+    sse_encode_String(self.localPath, serializer);
+  }
+
+  @protected
   void sse_encode_desktop_frame(DesktopFrame self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self.sequence, serializer);
@@ -6212,6 +6271,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_String(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_desktop_drive_mapping(
+    List<DesktopDriveMapping> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_desktop_drive_mapping(item, serializer);
     }
   }
 

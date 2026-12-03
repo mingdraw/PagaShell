@@ -687,6 +687,7 @@ class ConnectionConfiguration {
     sortOrder: json['sortOrder'] as int,
   );
 
+  // Local drive access is selected on this device and is not transferable.
   static Map<String, Object?> _hostJson(Host value) => {
     'id': value.id,
     'name': value.name,

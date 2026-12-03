@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/rdp_drive_mapping.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
@@ -12,6 +13,7 @@ class _RdpApi extends RustLibApi {
   String? domain;
   bool? performanceMode;
   bool? h264HardwareDecoding;
+  List<DesktopDriveMapping> rdpDriveMappings = const [];
   int authentications = 0;
   int disconnects = 0;
 
@@ -43,12 +45,14 @@ class _RdpApi extends RustLibApi {
     int? keyboardLayout,
     required bool performanceMode,
     required bool h264HardwareDecoding,
+    required List<DesktopDriveMapping> rdpDriveMappings,
   }) async {
     authentications++;
     this.username = username;
     this.domain = domain;
     this.performanceMode = performanceMode;
     this.h264HardwareDecoding = h264HardwareDecoding;
+    this.rdpDriveMappings = rdpDriveMappings;
   }
 
   @override
@@ -98,9 +102,11 @@ void main() {
     rdpDomain: 'HOST-CORP',
   );
 
-  test('RDP 原生认证采用凭证的用户名和域', () async {
+  test('RDP 原生认证采用凭证的用户名和域及服务设置的映射目录', () async {
+    const first = RdpDriveMapping(name: '交换文件', localPath: '/one/交换文件');
+    const second = RdpDriveMapping(name: '交换文件(2)', localPath: '/two/交换文件');
     final session = await const RustRdpEngine().connectDesktop(
-      host,
+      host.copyWith(rdpDriveMappings: [first, second]),
       const SshCredentials.password(
         'test-password',
         username: 'administrator',
@@ -110,6 +116,10 @@ void main() {
     );
     expect(api.username, 'administrator');
     expect(api.domain, 'CREDENTIAL-CORP');
+    expect(api.rdpDriveMappings.map((item) => (item.name, item.localPath)), [
+      (first.name, first.localPath),
+      (second.name, second.localPath),
+    ]);
     await session.close();
     expect(api.disconnects, 1);
   });
@@ -126,6 +136,7 @@ void main() {
       );
       expect(api.domain, 'HOST-CORP');
       expect(api.username, credentials.username ?? 'host-user');
+      expect(api.rdpDriveMappings, isEmpty);
       await session.close();
     }
   });
@@ -184,10 +195,14 @@ void main() {
     await next.close();
   });
 
-  test('拒绝证书时不发送 RDP 凭证和域', () async {
+  test('拒绝证书时不提交 RDP 登录和磁盘映射设置', () async {
     await expectLater(
       const RustRdpEngine().connectDesktop(
-        host,
+        host.copyWith(
+          rdpDriveMappings: const [
+            RdpDriveMapping(name: 'Exchange', localPath: '/local/Exchange'),
+          ],
+        ),
         const SshCredentials.password('test-password', rdpDomain: 'CORP'),
         verifyHostKey: (_) async => false,
       ),
