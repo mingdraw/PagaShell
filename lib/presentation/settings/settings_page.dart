@@ -73,6 +73,7 @@ class _SettingsPageState extends State<SettingsPage> {
   String? _proxySuccess;
 
   AiApiFormat _format = AiApiFormat.openai;
+  GeminiApiKeyHeader _geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey;
   String _lastModelText = '';
   bool _updating = false;
   bool _saving = false;
@@ -137,6 +138,8 @@ class _SettingsPageState extends State<SettingsPage> {
   void _syncAiFields(AiModelConfig? config) {
     _updating = true;
     _format = config?.format ?? AiApiFormat.openai;
+    _geminiApiKeyHeader =
+        config?.geminiApiKeyHeader ?? GeminiApiKeyHeader.xGoogApiKey;
     _url.text = config?.baseUrl ?? '';
     _model.text = config?.model ?? '';
     _lastModelText = _model.text;
@@ -276,6 +279,7 @@ class _SettingsPageState extends State<SettingsPage> {
         baseUrl: _url.text,
         defaultModel: _model.text,
         apiKey: _key.text,
+        geminiApiKeyHeader: _geminiApiKeyHeader,
         cachedModels: _models,
       );
       if (!mounted) return;
@@ -294,7 +298,8 @@ class _SettingsPageState extends State<SettingsPage> {
   String? _required(String? value) =>
       value == null || value.trim().isEmpty ? '必填'.tr : null;
 
-  bool get _canReuseAiKey => _config != null;
+  bool get _canReuseAiKey =>
+      _config?.allowsSavedKey(_format, _url.text) ?? false;
 
   Future<void> _test() async {
     if (_busy) return;
@@ -315,6 +320,7 @@ class _SettingsPageState extends State<SettingsPage> {
           baseUrl: _url.text.trim(),
           model: _model.text.trim(),
           secretRef: _config?.secretRef ?? '',
+          geminiApiKeyHeader: _geminiApiKeyHeader,
         ),
         apiKey: _key.text,
       );
@@ -342,6 +348,7 @@ class _SettingsPageState extends State<SettingsPage> {
         baseUrl: _url.text,
         apiKey: _key.text,
         modelConfigId: _config?.id,
+        geminiApiKeyHeader: _geminiApiKeyHeader,
       );
       final ids = models.map((model) => model.id).toList();
       if (!mounted || generation != _refreshGeneration) return;
@@ -349,8 +356,9 @@ class _SettingsPageState extends State<SettingsPage> {
       if (saved != null &&
           _key.text.trim().isEmpty &&
           saved.format == _format &&
-          AiModelConfig.modelsEndpoint(saved.baseUrl) ==
-              AiModelConfig.modelsEndpoint(_url.text.trim())) {
+          saved.geminiApiKeyHeader == _geminiApiKeyHeader &&
+          saved.modelsUri ==
+              AiModelConfig.modelsEndpoint(_url.text, format: _format)) {
         try {
           await _settings.updateCachedModels(saved.id, ids);
           if (mounted && generation == _refreshGeneration) {
@@ -763,14 +771,39 @@ class _SettingsPageState extends State<SettingsPage> {
           autocorrect: false,
           decoration: AppInputDecoration(
             labelText: 'API 地址'.tr,
-            hintText: _format == AiApiFormat.anthropic
-                ? 'https://api.anthropic.com/v1'
-                : 'https://api.openai.com/v1',
-            helperText: '支持根地址、/v1 或完整接口地址；本机代理可使用 HTTP。'.tr,
+            hintText: switch (_format) {
+              AiApiFormat.anthropic => 'https://api.anthropic.com/v1',
+              AiApiFormat.gemini => 'https://api.example.com/gemini/v1beta',
+              _ => 'https://api.openai.com/v1',
+            },
+            helperText:
+                (_format == AiApiFormat.gemini
+                        ? '填写服务商的 Gemini 兼容地址，保留其版本和路径前缀。'
+                        : '支持根地址、/v1 或完整接口地址；本机代理可使用 HTTP。')
+                    .tr,
           ),
           validator: (value) => AiModelConfig.validateEndpoint(value ?? '')?.tr,
         ),
         const SizedBox(height: 16),
+        if (_format == AiApiFormat.gemini) ...[
+          AppSelectField<GeminiApiKeyHeader>(
+            key: const ValueKey('ai-gemini-key-header'),
+            label: '鉴权请求头'.tr,
+            initialValue: _geminiApiKeyHeader,
+            items: [
+              for (final header in GeminiApiKeyHeader.values)
+                AppSelectOption(value: header, child: Text(header.label)),
+            ],
+            onChanged: busy
+                ? null
+                : (header) {
+                    if (header == null || header == _geminiApiKeyHeader) return;
+                    _invalidateModels();
+                    setState(() => _geminiApiKeyHeader = header);
+                  },
+          ),
+          const SizedBox(height: 16),
+        ],
         AppTextFormField(
           key: const ValueKey('ai-model-key'),
           controller: _key,
@@ -856,7 +889,10 @@ class _SettingsPageState extends State<SettingsPage> {
                       },
               ),
             ),
-            validator: _required,
+            validator: (value) =>
+                AiModelConfig.normalizeModelId(_format, value ?? '').isEmpty
+                ? '必填'.tr
+                : null,
           ),
         ),
         if (_modelsError != null) ...[

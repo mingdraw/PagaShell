@@ -240,7 +240,7 @@ class AgentController extends GetxController {
   }
 
   String _providerScope(AiModelConfig api) =>
-      '${api.format.name}#${AiModelConfig.modelsEndpoint(api.baseUrl)}#${api.secretRef}#${api.id}';
+      '${api.format.name}#${api.modelsUri}#${api.geminiApiKeyHeader.name}#${api.secretRef}#${api.id}';
 
   List<AiReasoningEffort> get reasoningOptions {
     _api.capabilityRevision.value;
@@ -251,6 +251,11 @@ class AgentController extends GetxController {
         AiAvailableModel(model.model);
     return detail.reasoningOptions(model.format);
   }
+
+  AiReasoningEffort get activeReasoningEffort =>
+      currentModel?.format == AiApiFormat.gemini
+      ? AiReasoningEffort.auto
+      : reasoningEffort.value;
 
   void selectReasoningEffort(AiReasoningEffort value) {
     if (modesLoaded && reasoningOptions.contains(value)) {
@@ -393,11 +398,13 @@ class AgentController extends GetxController {
     required String baseUrl,
     String? apiKey,
     String? modelConfigId,
+    GeminiApiKeyHeader? geminiApiKeyHeader,
   }) => _fetchModels(
     format: format,
     baseUrl: baseUrl,
     apiKey: apiKey,
     modelConfigId: modelConfigId,
+    geminiApiKeyHeader: geminiApiKeyHeader,
   );
 
   Future<void> testConnection(AiModelConfig model, {String? apiKey}) =>
@@ -464,7 +471,9 @@ class AgentController extends GetxController {
       if (model == null) throw const AgentApiException('请先在设置中配置 AI API');
       final mode = request.accessMode ?? accessMode.value;
       _conversationModel = model.model;
-      final effort = request.reasoningEffort ?? reasoningEffort.value;
+      final effort = model.format == AiApiFormat.gemini
+          ? AiReasoningEffort.auto
+          : request.reasoningEffort ?? reasoningEffort.value;
       request.resolvedModel = model;
       request.resolvedMode = mode;
       request.resolvedEffort = effort;

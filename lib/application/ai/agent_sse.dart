@@ -25,6 +25,7 @@ class AgentStreamReader {
     Stream<List<int>> bytes, {
     required String responsesScope,
     required String? anthropicScope,
+    String? geminiScope,
     required void Function(String text, bool reasoning) onDelta,
   }) async {
     final iterator = StreamIterator(_events(bytes));
@@ -48,6 +49,7 @@ class AgentStreamReader {
         decoder.result(),
         responsesScope: responsesScope,
         anthropicScope: anthropicScope,
+        geminiScope: geminiScope,
       );
       return AgentReply(
         reply.turn,
@@ -132,6 +134,7 @@ class _Decoder {
   final _blockSignature = <int, StringBuffer>{};
   final _toolJson = <int, StringBuffer>{};
   final _openBlocks = <int>{};
+  final _geminiParts = <Map<String, dynamic>>[];
   String? _finishReason;
   Map<String, dynamic>? _response;
   bool done = false;
@@ -141,7 +144,8 @@ class _Decoder {
     if (value is! String || value.isEmpty) return;
     if (reasoning) {
       thought.write(value);
-    } else if (format != AiApiFormat.anthropic) {
+    } else if (format != AiApiFormat.anthropic &&
+        format != AiApiFormat.gemini) {
       text.write(value);
     }
     onDelta(value, reasoning);
@@ -179,6 +183,32 @@ class _Decoder {
         }
       case AiApiFormat.anthropic:
         _anthropic(type, message);
+      case AiApiFormat.gemini:
+        _gemini(message);
+    }
+  }
+
+  void _gemini(Map<String, dynamic> message) {
+    final feedback = message['promptFeedback'];
+    if (feedback is Map && feedback['blockReason'] != null) throw _invalid;
+    final candidates = message['candidates'] as List<dynamic>?;
+    final candidate = candidates
+        ?.cast<Map<String, dynamic>>()
+        .where((candidate) => (candidate['index'] ?? 0) == 0)
+        .firstOrNull;
+    if (candidate == null) return;
+    final content = candidate['content'] as Map<String, dynamic>?;
+    final parts = content?['parts'] as List<dynamic>?;
+    if (parts != null) {
+      for (final part in parts.cast<Map<String, dynamic>>()) {
+        _geminiParts.add(part);
+        _emit(part['text'], reasoning: part['thought'] == true);
+      }
+    }
+    if (candidate['finishReason'] case final String reason
+        when reason.isNotEmpty && reason != 'FINISH_REASON_UNSPECIFIED') {
+      _finishReason = reason;
+      done = true;
     }
   }
 
@@ -312,6 +342,14 @@ class _Decoder {
       'stop_reason': _finishReason,
       'content': [
         for (final index in (_blocks.keys.toList()..sort())) _blocks[index]!,
+      ],
+    },
+    AiApiFormat.gemini => {
+      'candidates': [
+        {
+          'finishReason': _finishReason,
+          'content': {'role': 'model', 'parts': _geminiParts},
+        },
       ],
     },
     AiApiFormat.openai => {

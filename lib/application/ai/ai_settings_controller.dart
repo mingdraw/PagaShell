@@ -97,6 +97,7 @@ class AiSettingsController extends GetxController {
     required String baseUrl,
     required String model,
     String? apiKey,
+    GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
   }) => _queue(
     () => _saveModel(
@@ -106,6 +107,7 @@ class AiSettingsController extends GetxController {
       baseUrl: baseUrl,
       model: model,
       apiKey: apiKey,
+      geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
     ),
   );
@@ -115,6 +117,7 @@ class AiSettingsController extends GetxController {
     required String baseUrl,
     required String defaultModel,
     String? apiKey,
+    GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
   }) => _queue(
     () => _saveModel(
@@ -124,6 +127,7 @@ class AiSettingsController extends GetxController {
       baseUrl: baseUrl,
       model: defaultModel,
       apiKey: apiKey,
+      geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
     ),
   );
@@ -135,27 +139,35 @@ class AiSettingsController extends GetxController {
     required String baseUrl,
     required String model,
     String? apiKey,
+    GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
   }) async {
     final old = state.value.models.where((m) => m.id == id).firstOrNull;
     final endpointError = AiModelConfig.validateEndpoint(baseUrl);
     if (endpointError != null) throw AiSettingsException(endpointError);
-    if (name.trim().isEmpty || model.trim().isEmpty) {
+    final modelId = AiModelConfig.normalizeModelId(format, model);
+    if (name.trim().isEmpty || modelId.isEmpty) {
       throw const AiSettingsException('请填写有效的模型配置');
     }
     if (id != null && old == null) throw const AiSettingsException('模型配置已不存在');
     final key = apiKey?.trim();
-    if (old == null && (key == null || key.isEmpty)) {
+    if ((key == null || key.isEmpty) &&
+        (old == null || !old.allowsSavedKey(format, baseUrl))) {
       throw const AiSettingsException('请输入 API Key');
     }
     final replacingKey = key != null && key.isNotEmpty;
     final ref = replacingKey ? 'ai-api-${_id()}' : old!.secretRef;
+    final keyHeader = format == AiApiFormat.gemini
+        ? geminiApiKeyHeader ??
+              old?.geminiApiKeyHeader ??
+              GeminiApiKeyHeader.xGoogApiKey
+        : GeminiApiKeyHeader.xGoogApiKey;
     final sameProvider =
         old != null &&
         !replacingKey &&
         old.format == format &&
-        AiModelConfig.modelsEndpoint(old.baseUrl) ==
-            AiModelConfig.modelsEndpoint(baseUrl);
+        old.geminiApiKeyHeader == keyHeader &&
+        old.modelsUri == AiModelConfig.modelsEndpoint(baseUrl, format: format);
     final effectiveCachedModels = cachedModels != null
         ? AiModelConfig.normalizeModelIds(cachedModels)
         : sameProvider
@@ -166,8 +178,9 @@ class AiSettingsController extends GetxController {
       name: name.trim(),
       format: format,
       baseUrl: baseUrl.trim(),
-      model: model.trim(),
+      model: modelId,
       secretRef: ref,
+      geminiApiKeyHeader: keyHeader,
       cachedModels: effectiveCachedModels,
     );
     if (replacingKey) {
@@ -234,13 +247,14 @@ class AiSettingsController extends GetxController {
 
   /// 切换当前 API 配置所使用的模型 ID，并保留原有密钥与缓存模型目录。
   Future<void> setActiveModelId(String modelId) => _queue(() async {
-    final trimmed = modelId.trim();
     final current = state.value.apiConfig;
-    if (trimmed.isEmpty || current == null || current.model == trimmed) return;
+    if (current == null) return;
+    final normalized = AiModelConfig.normalizeModelId(current.format, modelId);
+    if (normalized.isEmpty || current.model == normalized) return;
     final models = [...state.value.models];
     final index = models.indexOf(current);
     if (index < 0) return;
-    models[index] = current.withModel(trimmed);
+    models[index] = current.withModel(normalized);
     await _commit(state.value.copyWith(models: List.unmodifiable(models)));
   });
 

@@ -3,13 +3,23 @@ import '../mcp/mcp_models.dart';
 enum AiApiFormat {
   openai,
   openaiResponses,
-  anthropic;
+  anthropic,
+  gemini;
 
   String get label => switch (this) {
     openai => 'OpenAI Chat Completions',
     openaiResponses => 'OpenAI Responses',
     anthropic => 'Anthropic Messages',
+    gemini => 'Gemini',
   };
+}
+
+enum GeminiApiKeyHeader {
+  xGoogApiKey('x-goog-api-key'),
+  bearer('Authorization: Bearer');
+
+  const GeminiApiKeyHeader(this.label);
+  final String label;
 }
 
 enum AiReasoningEffort {
@@ -63,6 +73,7 @@ class AiAvailableModel {
       adaptiveThinking == false && budgetThinking == true;
 
   List<AiReasoningEffort> reasoningOptions(AiApiFormat format) {
+    if (format == AiApiFormat.gemini) return const [AiReasoningEffort.auto];
     final options = format == AiApiFormat.anthropic
         ? [
             AiReasoningEffort.low,
@@ -94,6 +105,7 @@ class AiModelConfig {
     required this.baseUrl,
     required this.model,
     required this.secretRef,
+    this.geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey,
     this.cachedModels = const [],
   });
 
@@ -103,6 +115,7 @@ class AiModelConfig {
   final String baseUrl;
   final String model;
   final String secretRef;
+  final GeminiApiKeyHeader geminiApiKeyHeader;
 
   /// 最近一次从服务商拉取并缓存的可用模型 ID 列表（仅非敏感名称）。
   final List<String> cachedModels;
@@ -127,6 +140,7 @@ class AiModelConfig {
     baseUrl: baseUrl,
     model: value,
     secretRef: secretRef,
+    geminiApiKeyHeader: geminiApiKeyHeader,
     cachedModels: cachedModels,
   );
 
@@ -137,21 +151,61 @@ class AiModelConfig {
     baseUrl: baseUrl,
     model: model,
     secretRef: secretRef,
+    geminiApiKeyHeader: geminiApiKeyHeader,
     cachedModels: normalizeModelIds(models),
   );
 
-  /// 接受服务根地址、带 /v1 的地址或完整接口地址。
-  Uri get endpoint => _endpoint(baseUrl, switch (format) {
-    AiApiFormat.openai => '/chat/completions',
-    AiApiFormat.openaiResponses => '/responses',
-    AiApiFormat.anthropic => '/messages',
-  });
+  /// 接受服务根地址、带版本的地址或完整接口地址。
+  Uri get endpoint => requestEndpoint();
 
-  static Uri modelsEndpoint(String baseUrl) => _endpoint(baseUrl, '/models');
+  Uri requestEndpoint({bool stream = false}) => switch (format) {
+    AiApiFormat.openai => _endpoint(baseUrl, format, '/chat/completions'),
+    AiApiFormat.openaiResponses => _endpoint(baseUrl, format, '/responses'),
+    AiApiFormat.anthropic => _endpoint(baseUrl, format, '/messages'),
+    AiApiFormat.gemini => _geminiEndpoint(stream),
+  };
 
-  static Uri _endpoint(String baseUrl, String suffix) {
+  Uri _geminiEndpoint(bool stream) {
+    final directory = modelsUri;
+    final id = normalizeModelId(format, model);
+    final method = stream ? 'streamGenerateContent' : 'generateContent';
+    return directory.replace(
+      pathSegments: [...directory.pathSegments, '$id:$method'],
+      queryParameters: stream ? const {'alt': 'sse'} : null,
+    );
+  }
+
+  Uri get modelsUri => modelsEndpoint(baseUrl, format: format);
+
+  static Uri modelsEndpoint(String baseUrl, {required AiApiFormat format}) =>
+      _endpoint(baseUrl, format, '/models');
+
+  static String normalizeModelId(AiApiFormat format, String value) {
+    final id = value.trim();
+    return format == AiApiFormat.gemini && id.startsWith('models/')
+        ? id.substring('models/'.length)
+        : id;
+  }
+
+  /// Gemini 使用独立的 Key。切换到其他协议或地址时不转发已保存的 Key。
+  bool allowsSavedKey(AiApiFormat draftFormat, String draftUrl) {
+    if (format != AiApiFormat.gemini && draftFormat != AiApiFormat.gemini) {
+      return true;
+    }
+    return format == draftFormat &&
+        validateEndpoint(draftUrl) == null &&
+        modelsUri == modelsEndpoint(draftUrl, format: draftFormat);
+  }
+
+  static Uri _endpoint(String baseUrl, AiApiFormat format, String suffix) {
     final uri = Uri.parse(baseUrl.trim());
     var path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    if (format == AiApiFormat.gemini) {
+      path = path.replaceFirst(
+        RegExp(r'/models/[^/]+:(?:generateContent|streamGenerateContent)$'),
+        '',
+      );
+    }
     for (final known in [
       '/chat/completions',
       '/responses',
@@ -163,7 +217,8 @@ class AiModelConfig {
         break;
       }
     }
-    return uri.replace(path: '${path.isEmpty ? '/v1' : path}$suffix');
+    final version = format == AiApiFormat.gemini ? '/v1beta' : '/v1';
+    return uri.replace(path: '${path.isEmpty ? version : path}$suffix');
   }
 
   static String? validateEndpoint(String value) {
@@ -192,6 +247,8 @@ class AiModelConfig {
     'baseUrl': baseUrl,
     'model': model,
     'secretRef': secretRef,
+    if (format == AiApiFormat.gemini)
+      'geminiApiKeyHeader': geminiApiKeyHeader.name,
     if (cachedModels.isNotEmpty) 'cachedModels': cachedModels,
   };
 
@@ -209,6 +266,8 @@ class AiModelConfig {
         validateEndpoint(value['baseUrl'] as String) != null) {
       return null;
     }
+    final model = normalizeModelId(format, value['model'] as String);
+    if (model.isEmpty) return null;
     final rawCached = value['cachedModels'];
     final cached = rawCached is List
         ? normalizeModelIds(rawCached.whereType<String>())
@@ -218,8 +277,13 @@ class AiModelConfig {
       name: value['name'] as String,
       format: format,
       baseUrl: value['baseUrl'] as String,
-      model: value['model'] as String,
+      model: model,
       secretRef: value['secretRef'] as String,
+      geminiApiKeyHeader:
+          GeminiApiKeyHeader.values
+              .where((header) => header.name == value['geminiApiKeyHeader'])
+              .firstOrNull ??
+          GeminiApiKeyHeader.xGoogApiKey,
       cachedModels: cached,
     );
   }

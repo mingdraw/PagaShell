@@ -140,6 +140,7 @@ void main() {
           AiApiFormat.anthropic => anthropicReply([
             {'type': 'text', 'text': 'answer-${i + 1}'},
           ]),
+          AiApiFormat.gemini => geminiReply('answer-${i + 1}'),
         });
         await futures[i];
         if (i < 2) await _until(() => requestCount == i + 2);

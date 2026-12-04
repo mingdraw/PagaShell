@@ -1,7 +1,10 @@
 import 'dart:convert';
+import 'dart:math';
 
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/ai_model.dart';
+
+part 'agent_gemini_codec.dart';
 
 class AgentApiException implements Exception {
   const AgentApiException(this.message);
@@ -31,6 +34,8 @@ class AgentTurn {
     this.responsesScope,
     this.anthropicContent = const [],
     this.anthropicScope,
+    this.geminiParts = const [],
+    this.geminiScope,
   });
   final String role;
   final String text;
@@ -42,6 +47,9 @@ class AgentTurn {
   // Anthropic 工具往返必须完整回传 thinking/signature 和 redacted_thinking。
   final List<Map<String, dynamic>> anthropicContent;
   final String? anthropicScope;
+  // Gemini 签名随原始 part 回传，不能移动到其他 part 或模型。
+  final List<Map<String, dynamic>> geminiParts;
+  final String? geminiScope;
 
   Map<String, dynamic> toJson() => {
     'role': role,
@@ -55,6 +63,8 @@ class AgentTurn {
     'responsesScope': responsesScope,
     'anthropicContent': anthropicContent,
     'anthropicScope': anthropicScope,
+    if (geminiParts.isNotEmpty) 'geminiParts': geminiParts,
+    if (geminiScope != null) 'geminiScope': geminiScope,
   };
 
   factory AgentTurn.fromJson(Map<String, dynamic> json) => AgentTurn(
@@ -75,6 +85,10 @@ class AgentTurn {
     anthropicContent: (json['anthropicContent'] as List<dynamic>)
         .cast<Map<String, dynamic>>(),
     anthropicScope: json['anthropicScope'] as String?,
+    geminiParts:
+        (json['geminiParts'] as List<dynamic>?)?.cast<Map<String, dynamic>>() ??
+        const [],
+    geminiScope: json['geminiScope'] as String?,
   );
 }
 
@@ -270,6 +284,9 @@ abstract final class AgentApiCodec {
     String? anthropicScope,
     bool stream = false,
   }) {
+    if (model.format == AiApiFormat.gemini) {
+      return _GeminiCodec.request(system, turns, geminiScope(model));
+    }
     if (model.format == AiApiFormat.openaiResponses) {
       return {
         'model': model.model,
@@ -428,15 +445,22 @@ abstract final class AgentApiCodec {
   static String responsesScope(AiModelConfig model) =>
       '${model.endpoint}#${model.model}#${model.secretRef}';
 
+  static String geminiScope(AiModelConfig model) =>
+      '${model.endpoint}#${model.geminiApiKeyHeader.name}#${model.secretRef}';
+
   static AgentReply parse(
     AiApiFormat format,
     Object? body, {
     String? responsesScope,
     String? anthropicScope,
+    String? geminiScope,
   }) {
     try {
       final data =
           (body is String ? jsonDecode(body) : body) as Map<String, dynamic>;
+      if (format == AiApiFormat.gemini) {
+        return _GeminiCodec.parse(data, geminiScope);
+      }
       final calls = <AgentToolCall>[];
       final text = StringBuffer();
       final reasoning = StringBuffer();
@@ -544,14 +568,7 @@ abstract final class AgentApiCodec {
         }
         truncated = data['stop_reason'] == 'max_tokens';
       }
-      if (text.isEmpty && calls.isEmpty) throw const FormatException();
-      if (calls.length > 8 ||
-          calls.any(
-            (c) => c.id.isEmpty || c.id.length > 512 || c.name.length > 128,
-          ) ||
-          calls.map((c) => c.id).toSet().length != calls.length) {
-        throw const FormatException();
-      }
+      _validateReply(text, calls);
       return AgentReply(
         AgentTurn(
           'assistant',
@@ -567,6 +584,17 @@ abstract final class AgentApiCodec {
       );
     } on Object {
       throw const AgentApiException('AI 响应格式无效，请检查接口协议与模型');
+    }
+  }
+
+  static void _validateReply(StringBuffer text, List<AgentToolCall> calls) {
+    if (text.isEmpty && calls.isEmpty) throw const FormatException();
+    if (calls.length > 8 ||
+        calls.any(
+          (c) => c.id.isEmpty || c.id.length > 512 || c.name.length > 128,
+        ) ||
+        calls.map((c) => c.id).toSet().length != calls.length) {
+      throw const FormatException();
     }
   }
 }

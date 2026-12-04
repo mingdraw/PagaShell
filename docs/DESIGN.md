@@ -128,9 +128,9 @@
 - 形成左侧服务树、中间完整会话卡片、右侧独立 Agent 栏的布局；Agent 位于会话卡片外侧，与左栏使用相同的滑动宽度过渡，收起零占宽，聊天可拖宽。窄窗口展开 Agent 时临时收起左栏，中间与右栏保持并排；关闭 Agent 或加宽窗口后恢复左栏，保留原显隐偏好、聊天与输入。
 - 设置是工作区内的单例标签。宽窗口使用左侧分类导航，空间不足时改为顶部滚动导航。切去其他工作区标签仍保留当前分类、滚动位置和未保存的草稿；齿轮、快捷键和命令面板都聚焦同一设置标签。
 - 通用页包含主题、语言和窗口行为。「快捷键」页支持搜索、录入新的组合键、检查同一使用范围内的冲突，以及恢复单项或全部默认值。自定义键位保存到本机并立即生效。AI 页将外部模型 API（协议、地址、Key、默认模型 ID）和本地 MCP 服务分为独立卡片，模型刷新、测试与保存均在模型卡片内完成。Agent 标题旁显示默认模型 ID；历史对话在 Agent 栏内浏览，删除仍需确认。
-- 使用 GetConnect 直接访问 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 兼容 API，内置 PagaShell、SSH 运维、RDP 运维三种按需技能和有界工具循环。模型地址默认为空，模型 ID 支持刷新下拉与手动输入；无需配置输出 Token 上限。
+- 使用 GetConnect 直接访问 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 或 Gemini 兼容 API，内置 PagaShell、SSH 运维、RDP 运维三种按需技能和有界工具循环。模型地址默认为空，模型 ID 支持刷新下拉与手动输入；无需配置输出 Token 上限。
 - 输入 `@` 使用独立宽度、按来源分组的 Popover，当前提供会话分组，命名与页签列表一致（名称 · 终端/远程桌面）。选择已连接会话后绑定该连接，自动读取近期 SSH 终端输出；切换页签不改变目标，关闭或重连后需重新选择。默认请求批准后才向该终端发送输入，可切换完全访问直接发送；两种模式均将随后观察到的输出返回模型继续分析，RDP 无自动操作。
-- 输入框内提供思考强度，默认自动；按 OpenAI Chat Completions、Responses 或 Anthropic 的能力映射参数。工具往返保留原始思考块与签名。Enter 发送，Shift+Enter 换行，候选打开时 Enter/Tab 先选择；输入法组词确认不发送。
+- 输入框内提供思考强度，默认自动；按 OpenAI Chat Completions、Responses 或 Anthropic 的能力映射参数，Gemini 使用服务商默认强度。工具往返保留原始思考块与签名。Enter 发送，Shift+Enter 换行，候选打开时 Enter/Tab 先选择；输入法组词确认不发送。
 - API Key 进入 SecretStore，非敏感 API 配置、面板宽度/显隐、思考强度与审核模式存现有 app_settings，不增加 schema。两项模式为全局偏好，新建、恢复、切换目标和重启均沿用。历史摘要与正文分别加密保存，数据密钥进入 SecretStore；历史列表只读取摘要，打开对话时按 ID 读取正文。已有对话首次读取时补写摘要，保留正文密文。恢复对话不恢复会话绑定或待批准命令句柄，命令卡片只读。详见 [AI Agent](ai-agent.md)。
 
 ### 2.2 v1.0

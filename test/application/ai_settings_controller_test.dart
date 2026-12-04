@@ -318,7 +318,7 @@ void main() {
     expect((await db.select(db.appSettings).get()).single.value, '{broken');
   });
 
-  test('三种协议正确规范根地址、/v1、路径前缀和完整接口及模型列表地址', () {
+  test('协议正确规范根地址、版本、路径前缀和完整接口及模型列表地址', () {
     AiModelConfig config(AiApiFormat format, String url) => AiModelConfig(
       id: 'm',
       name: 'm',
@@ -332,10 +332,12 @@ void main() {
         AiApiFormat.openai => '/chat/completions',
         AiApiFormat.openaiResponses => '/responses',
         AiApiFormat.anthropic => '/messages',
+        AiApiFormat.gemini => '/models/m:generateContent',
       };
+      final defaultVersion = format == AiApiFormat.gemini ? 'v1beta' : 'v1';
       expect(
         config(format, 'https://p.test').endpoint.toString(),
-        'https://p.test/v1$suffix',
+        'https://p.test/$defaultVersion$suffix',
       );
       expect(
         config(format, 'https://p.test/v1/').endpoint.toString(),
@@ -346,8 +348,10 @@ void main() {
         'https://p.test/custom/v1$suffix',
       );
       expect(
-        AiModelConfig.modelsEndpoint('https://p.test/custom/v1$suffix/')
-            .toString(),
+        AiModelConfig.modelsEndpoint(
+          'https://p.test/custom/v1$suffix/',
+          format: format,
+        ).toString(),
         'https://p.test/custom/v1/models',
       );
       for (final oldSuffix in [
@@ -364,6 +368,18 @@ void main() {
         );
       }
     }
+    final gateway = config(
+      AiApiFormat.gemini,
+      'https://p.test/gemini/v1beta/models/previous:streamGenerateContent/',
+    ).withModel('models/shared-model:free');
+    expect(
+      gateway.endpoint.toString(),
+      'https://p.test/gemini/v1beta/models/shared-model:free:generateContent',
+    );
+    expect(
+      gateway.requestEndpoint(stream: true).toString(),
+      'https://p.test/gemini/v1beta/models/shared-model:free:streamGenerateContent?alt=sse',
+    );
     expect(AiModelConfig.validateEndpoint('http://localhost:3000/v1'), isNull);
     for (final url in [
       'file:///tmp/key',
@@ -392,6 +408,44 @@ void main() {
       expect(model.toJson(), isNot(contains('maxTokens')));
       expect(AiModelConfig.fromJson(model.toJson())!.format, format);
     }
+  });
+
+  test('Gemini 兼容网关保存鉴权方式，切换服务时不复用旧 Key', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = DriftAiSettingsRepository(db);
+    final controller = AiSettingsController(
+      repository: repo,
+      secretStore: _Store(),
+    );
+    addTearDown(controller.onClose);
+    await controller.saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://old.test/v1',
+      defaultModel: 'old-model',
+      apiKey: 'old-key',
+    );
+    Future<void> saveGemini(String url, {String? key}) => controller.saveApi(
+      format: AiApiFormat.gemini,
+      baseUrl: url,
+      defaultModel: 'models/relay-model',
+      apiKey: key,
+      geminiApiKeyHeader: GeminiApiKeyHeader.bearer,
+    );
+    const url = 'https://relay.test/gemini/v1beta';
+    await expectLater(saveGemini(url), throwsA(isA<AiSettingsException>()));
+    await saveGemini(url, key: 'relay-key');
+    final stored = (await repo.read()).apiConfig!;
+    expect(stored.format, AiApiFormat.gemini);
+    expect(stored.model, 'relay-model');
+    expect(stored.geminiApiKeyHeader, GeminiApiKeyHeader.bearer);
+    expect(stored.toJson().values, isNot(contains('relay-key')));
+    await saveGemini('$url/models');
+    expect((await repo.read()).apiConfig!.secretRef, stored.secretRef);
+    await expectLater(
+      saveGemini('https://other.test/v1beta'),
+      throwsA(isA<AiSettingsException>()),
+    );
   });
 
   test('缓存模型列表可持久往返，切换模型保留缓存，更换服务商清空旧缓存', () async {

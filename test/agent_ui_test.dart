@@ -496,6 +496,59 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Gemini 选项使用填写的网关地址和鉴权，保存后恢复设置', (tester) async {
+    final connect = FakeAiConnect((_) => geminiReply('OK'));
+    await pump(tester, connect: connect);
+    await openModelEditor(tester);
+    final url = find.byKey(const ValueKey('ai-model-url'));
+    await tester.tap(find.byType(shadcn.Select<AiApiFormat>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Gemini').last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppTextFormField>(url).controller.text, isEmpty);
+
+    await tester.enterText(url, 'https://relay.test/gemini/v1beta');
+    await tester.tap(find.byType(shadcn.Select<GeminiApiKeyHeader>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Authorization: Bearer').last);
+    await tester.pumpAndSettle();
+    final key = find.byKey(const ValueKey('ai-model-key'));
+    await tester.ensureVisible(key);
+    await tester.enterText(key, 'relay-key');
+    final model = find.byKey(const ValueKey('ai-model-id'));
+    await tester.ensureVisible(model);
+    await tester.enterText(model, 'models/provider-model');
+    final testButton = find.byKey(const ValueKey('ai-model-test'));
+    await tester.ensureVisible(testButton);
+    await tester.tap(testButton);
+    await tester.pumpAndSettle();
+    expect(
+      connect.requests.single.url,
+      'https://relay.test/gemini/v1beta/models/provider-model:generateContent',
+    );
+    expect(
+      connect.requests.single.headers!['Authorization'],
+      'Bearer relay-key',
+    );
+    expect(connect.requests.single.headers, isNot(contains('x-goog-api-key')));
+    expect(Get.find<AiSettingsController>().state.value.models, isEmpty);
+
+    await tester.tap(find.byKey(const ValueKey('ai-model-save')));
+    await tester.pumpAndSettle();
+    final saved = Get.find<AiSettingsController>().state.value.apiConfig!;
+    expect(saved.format, AiApiFormat.gemini);
+    expect(saved.baseUrl, 'https://relay.test/gemini/v1beta');
+    expect(saved.model, 'provider-model');
+    expect(saved.geminiApiKeyHeader, GeminiApiKeyHeader.bearer);
+    await closeSettingsTab(tester);
+    await openModelEditor(tester);
+    expect(tester.widget<AppTextFormField>(url).controller.text, saved.baseUrl);
+    expect(find.text('Authorization: Bearer'), findsOneWidget);
+    expect(tester.widget<AppTextFormField>(key).controller.text, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('底部测试使用未保存配置，显示结果且不保存模型，可在测试中取消', (tester) async {
     final pending = Completer<Response<dynamic>>();
     final lateReply = Completer<Response<dynamic>>();

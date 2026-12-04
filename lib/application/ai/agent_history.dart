@@ -310,6 +310,7 @@ extension _AgentHistoryOperations on AgentController {
     const budget = 120000;
     final weightCache = _storage.turnWeights;
     int weight(AgentTurn turn) => weightCache[turn] ??= switch (turn) {
+      _ when turn.geminiParts.isNotEmpty => jsonEncode(turn.geminiParts).length,
       _ when turn.anthropicContent.isNotEmpty => jsonEncode(
         turn.anthropicContent,
       ).length,
@@ -375,7 +376,10 @@ extension _AgentHistoryOperations on AgentController {
     // fields, keeping tool IDs and the operation's main arguments.
     for (var i = 0; i < turns.length && size > budget; i++) {
       final turn = turns[i];
-      if (turn.role != 'assistant') continue;
+      if (turn.role != 'assistant' ||
+          (turn.geminiParts.isNotEmpty && turn.calls.isNotEmpty)) {
+        continue;
+      }
       compact(
         i,
         AgentTurn(

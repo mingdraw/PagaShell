@@ -7,9 +7,11 @@ Agent 位于主窗口右侧，可以巡检已连接的 SSH 服务器、后台执
 ## 配置模型
 
 1. 点击主窗口顶部的 **Agent** 展开右栏，再点击右栏的「AI 设置」。也可打开工作区的「设置」标签，选择「AI」。
-2. 选择「API 协议」：OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages。填写「API 地址」和 API Key；远程地址使用 HTTPS，本机接口可使用 HTTP。
+2. 选择「API 协议」：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 或 Gemini。填写服务商的「API 地址」和 API Key；远程地址使用 HTTPS，本机接口可使用 HTTP。
 3. 填写「默认模型 ID」，或点击模型字段旁的刷新按钮获取列表、再选择模型。获取列表失败时仍可手动填写。
-4. 点击「测试连接」，成功后保存。测试只用当前填写的配置，不保存配置或聊天记录。以后修改其他字段时，可将 API Key 留空以继续使用已保存的 Key。
+4. 点击「测试连接」，成功后保存。测试只用当前填写的配置，不保存配置或聊天记录。编辑同一 Gemini 服务时，可将 API Key 留空以继续使用已保存的 Key；切换协议或 Gemini 地址时请填写该服务的 Key。
+
+使用 Gemini 兼容网关时，填写网关给出的版本路径，例如 `https://gateway.example.com/gemini/v1beta`，并按网关要求选择 `x-goog-api-key` 或 `Authorization: Bearer`。应用通过填写的地址访问网关，不预填任何官方地址或模型。模型 ID 使用网关提供的名称。
 
 ## 引用会话和发送消息
 
@@ -93,22 +95,24 @@ http_headers = { "Authorization" = "Bearer <token>" }
 | OpenAI Chat Completions | `POST /v1/chat/completions`；`messages` 含 system | `Authorization: Bearer` | assistant `tool_calls` 与 tool `tool_call_id` |
 | OpenAI Responses | `POST /v1/responses`；`instructions`、`input`、`store: false` | `Authorization: Bearer` | `function_call` 与 `function_call_output` 通过 `call_id` 关联；保留并回放 reasoning 和原始 output 项目 |
 | Anthropic Messages | `POST /v1/messages`；顶层 `system`、自动读取的 `max_tokens` | `x-api-key`、`anthropic-version: 2023-06-01` | assistant `tool_use` 与 user `tool_result` |
+| Gemini | `POST /v1beta/models/{id}:generateContent` 或 `:streamGenerateContent?alt=sse`；`systemInstruction` 和 `contents` | `x-goog-api-key` 或 `Authorization: Bearer` | model `functionCall` 与 user `functionResponse`；保留原始 part 和思考签名 |
 
-地址可为根路径、版本路径或完整接口，切换协议或获取模型时归一化已知接口后缀，保留自定义路径前缀。新建地址为空，示例只作 placeholder，切换协议不改写输入值。API Key 位于模型 ID 上方。模型 ID 可手动填写，也可点击刷新，通过当前地址、协议和 Key 获取 `GET /v1/models` 目录后下拉选择；支持游标分页、去重和输入过滤。编辑时 Key 留空从保险库复用，目录仅存在表单内存，修改地址、协议或 Key 会清除旧候选并忽略迟到结果。目录失败不阻止手动保存。
+地址可为根路径、版本路径或完整接口，归一化已知接口后缀时保留自定义路径前缀。新建地址为空，切换协议不改写输入值。模型 ID 可手动填写，也可按当前地址和鉴权获取 `/models` 目录。Gemini 的根地址默认使用 `/v1beta`，支持 `pageToken` 分页，过滤明确不支持 `generateContent` 的模型。修改地址、协议、鉴权方式或 Key 会清除旧候选并忽略迟到结果。目录失败不阻止手动保存。
 
-刷新按钮位于默认模型 ID 标签行最右侧，输入框与其他字段等高。设置页的「测试连接」使用尚未保存的配置发起模型请求；Key 留空时复用已保存的保险库引用。测试不保存配置或 Key、不写入聊天记录，也不执行返回的工具调用。测试期间显示进行状态并禁用重复测试与保存，仍可关闭设置标签；修改连接字段后清除旧测试结果。保存后保留表单，显示结果并清空 Key 输入。旧多配置数据以原先选中项作为当前 API，其他配置和密钥引用保留，继续使用原有密钥提交和清理事务。
+刷新按钮位于默认模型 ID 标签行最右侧，输入框与其他字段等高。设置页的「测试连接」使用尚未保存的配置发起模型请求；符合复用条件时，Key 留空会使用保险库中已保存的 Key。测试不保存配置或 Key、不写入聊天记录，也不执行返回的工具调用。测试期间显示进行状态并禁用重复测试与保存，仍可关闭设置标签；修改连接字段后清除旧测试结果。保存后保留表单，显示结果并清空 Key 输入。旧多配置数据以原先选中项作为当前 API，其他配置和密钥引用保留，继续使用原有密钥提交和清理事务。
 
 Agent 输入框底栏显示当前模型并支持直接切换。首次拉取服务商的模型目录后会持久化缓存在本机配置中，后续打开面板或切换模型直接读取缓存、不重复请求；如需更新目录，可在「设置 → AI」点击默认模型旁的刷新按钮重新拉取。保存新的 API 地址、协议或 Key 后，旧服务商的缓存目录与能力缓存随之失效，迟到目录结果不污染新配置。
 
-输入框内可选择思考强度，默认「自动」省略所有思考控制参数。OpenAI Chat Completions 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`。Anthropic 根据模型目录的 `capabilities.effort` 和 `capabilities.thinking.types` 限定档位，自适应模式发送 `thinking.type: adaptive` 与 `output_config.effort`；仅支持旧式 `enabled` 的模型将低/中/高映射为内部预算 1024/8192/32768，且始终小于服务商返回的输出上限，不要求用户配置 Token。未报告能力的兼容服务提供协议档位，由服务商校验；不支持时提示改用自动或其他档位，不猜测模型名称。
+输入框内可选择思考强度，默认「自动」省略所有思考控制参数，Gemini 使用服务商的默认强度。OpenAI Chat Completions 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`。Anthropic 根据模型目录的 `capabilities.effort` 和 `capabilities.thinking.types` 限定档位，自适应模式发送 `thinking.type: adaptive` 与 `output_config.effort`；仅支持旧式 `enabled` 的模型将低/中/高映射为内部预算 1024/8192/32768，且始终小于服务商返回的输出上限，不要求用户配置 Token。未报告能力的兼容服务提供协议档位，由服务商校验；不支持时提示改用自动或其他档位，不猜测模型名称。
 
 没有用户可配的输出上限，存量 `maxTokens` 字段读取时忽略，下次保存不再写入。OpenAI 两种格式均省略输出 Token 上限参数；Anthropic Messages 要求 `max_tokens`，自动使用模型目录返回的正整数最大值，未缓存时先从 `GET /v1/models/{model_id}` 读取，再尝试列表。该能力信息只在运行内存缓存；第三方兼容服务未提供能力时省略参数，允许采用服务端默认值。若该服务同时强制要求 `max_tokens`，会明确提示模型接口缺少能力信息，不使用固定 4096 截断。模型与服务商自身的长度限制仍然有效。
 
-三种协议的聊天请求都支持 SSE，收到文字即增量显示。兼容接口可直接返回完整 JSON，明确拒绝流式请求时会以普通 JSON 重试。工具调用在收到完整回复、校验参数后开始。流出错或手动停止时保留已接收的文字，并标记「已中断」。服务商返回的思考文本或摘要可在「思考与工具调用」中展开；工具记录显示目标、耗时、输出字数或取消状态，签名、加密数据和原始工具输出不在此处展示。
+四种协议的聊天请求都支持 SSE，收到文字即增量显示。兼容接口可直接返回完整 JSON，明确拒绝流式请求时会以普通 JSON 重试。工具调用在收到完整回复、校验参数后开始。流出错或手动停止时保留已接收的文字，并标记「已中断」。服务商返回的思考文本或摘要可在「思考与工具调用」中展开；工具记录显示目标、耗时、输出字数或取消状态，签名、加密数据和原始工具输出不在此处展示。
 
-每段执行最多 24 批工具调用，单次模型响应最多接受 8 个工具。每批工具结果与调用 ID 完整配对后写入历史。模型上下文保留最多 20 个用户轮次，按 120,000 字符预算优先移除完整较早轮次，再裁剪超长的旧工具结果；可见聊天仍保留。单个工具输出上限为 24,000 字符，缩略保留首尾。Responses 原始 output 和加密 reasoning、Anthropic 思考签名只在兼容的协议范围内重放，切换模型或密钥后回退为通用工具表示。错误提示不回显请求头或服务端原文。
+每段执行最多 24 批工具调用，单次模型响应最多接受 8 个工具。每批工具结果与调用 ID 完整配对后写入历史。模型上下文保留最多 20 个用户轮次，按 120,000 字符预算优先移除完整较早轮次，再裁剪超长的旧工具结果；可见聊天仍保留。单个工具输出上限为 24,000 字符，缩略保留首尾。Responses 原始 output 和加密 reasoning、Anthropic 思考签名、Gemini 原始 parts 只在匹配的配置下回传。切换到其他 Gemini 模型或网关后，将过去的工具结果作为文本提供。错误提示不回显请求头或服务端原文。
 
 参考 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[OpenAI 思考参数](https://developers.openai.com/api/docs/guides/reasoning)、[Responses 迁移与无状态工具往返](https://developers.openai.com/api/docs/guides/migrate-to-responses)、[Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort)、[思考与工具往返](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows) 与 [Anthropic 模型能力](https://platform.claude.com/docs/en/api/models/list)。
+Gemini 格式参考 [内容生成接口](https://ai.google.dev/gemini-api/docs/generate-content/text-generation) 和 [思考签名](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures)。
 
 ## 数据与操作
 
@@ -165,6 +169,6 @@ flutter analyze --no-pub
 flutter test --no-pub test/application/ai_settings_controller_test.dart test/application/agent_controller_test.dart test/application/agent_queue_test.dart test/infrastructure/agent_http_test.dart test/infrastructure/agent_stream_http_test.dart test/infrastructure/agent_conversation_repository_test.dart test/agent_input_controller_test.dart test/agent_message_body_test.dart test/agent_ui_test.dart test/theme_mode_test.dart
 ```
 
-本机 HTTP 契约测试真实经过 GetConnect，覆盖三种协议的模型目录、设置默认模型、思考参数、技能往返及后续聊天。队列控制器与组件测试覆盖三协议连续发送、完整轮次顺序、上下文隔离、每条配置和会话快照、审批等待期间排队、单条失败后继续、取消整队、同步状态通知取消、同 ID 重连、迟到响应隔离及历史恢复不重发。控制器和组件测试还覆盖 `@` 分组 Popover 的独立宽度、会话命名、同名会话引用与目标 ID 映射、输入框内多引用高亮、删改解除关联、整段删除、输入法组词和重连失效、中英文长列表键盘定位、反复开关、模式持久化及保存失败重试、Enter/Shift+Enter 和输入法组词、审核模式切换、目标固定、批准/拒绝/停止、完全访问与输出返回模型、输出限额、重连失效，以及直接设置表单、复用 Key、迟到目录结果、思考签名回传、聊天、折叠保留输入、拖宽、800×600 macOS/Windows/Linux 主题布局及语言切换。历史测试覆盖新建保留、恢复续聊、删除当前和旧对话、保存失败重试、迟到响应隔离、只读命令恢复、数据库关闭重开及密文/密钥异常。它们不代表真实第三方服务商、Windows/Linux 原生运行或真实远程命令执行验收。实际服务商需在设置中提供用户自己的 URL、模型 ID 和 API Key 后测试连接。
+本机 HTTP 契约测试真实经过 GetConnect，覆盖四种协议的模型目录、设置默认模型、思考参数、技能往返及后续聊天。队列控制器与组件测试覆盖四种协议连续发送、完整轮次顺序、上下文隔离、每条配置和会话快照、审批等待期间排队、单条失败后继续、取消整队、同步状态通知取消、同 ID 重连、迟到响应隔离及历史恢复不重发。控制器和组件测试还覆盖 `@` 分组 Popover 的独立宽度、会话命名、同名会话引用与目标 ID 映射、输入框内多引用高亮、删改解除关联、整段删除、输入法组词和重连失效、中英文长列表键盘定位、反复开关、模式持久化及保存失败重试、Enter/Shift+Enter 和输入法组词、审核模式切换、目标固定、批准/拒绝/停止、完全访问与输出返回模型、输出限额、重连失效，以及直接设置表单、复用 Key、迟到目录结果、思考签名回传、聊天、折叠保留输入、拖宽、800×600 macOS/Windows/Linux 主题布局及语言切换。历史测试覆盖新建保留、恢复续聊、删除当前和旧对话、保存失败重试、迟到响应隔离、只读命令恢复、数据库关闭重开及密文/密钥异常。它们不代表真实第三方服务商、Windows/Linux 原生运行或真实远程命令执行验收。实际服务商需在设置中提供用户自己的 URL、模型 ID 和 API Key 后测试连接。
 
 </details>

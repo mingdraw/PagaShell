@@ -35,7 +35,14 @@ extension _AgentApiOperations on AgentController {
       stream: stream,
     );
     final endpoint = model.endpoint.toString();
-    final headers = _headers(model.format, key);
+    final headers = _headers(
+      model.format,
+      key,
+      geminiApiKeyHeader: model.geminiApiKeyHeader,
+    );
+    final geminiScope = model.format == AiApiFormat.gemini
+        ? AgentApiCodec.geminiScope(model)
+        : null;
     Future<Response<dynamic>> buffered() => _connect
         .post<dynamic>(
           endpoint,
@@ -52,7 +59,7 @@ extension _AgentApiOperations on AgentController {
       var response = reader == null
           ? await buffered()
           : await _connect.httpClient.post<dynamic>(
-              endpoint,
+              model.requestEndpoint(stream: true).toString(),
               body: body(stream: true),
               contentType: 'application/json',
               headers: {
@@ -82,15 +89,20 @@ extension _AgentApiOperations on AgentController {
                 );
               },
             );
-      if (reader != null &&
-          !reader.cancelled &&
-          (response.statusCode == 400 || response.statusCode == 422) &&
-          RegExp(
-            r'\bstream(?:ing)?\b',
-            caseSensitive: false,
-          ).hasMatch(jsonEncode(response.body))) {
-        // Older compatible providers may reject the stream flag entirely.
-        response = await buffered();
+      if (reader != null && !reader.cancelled) {
+        final status = response.statusCode;
+        final noStream =
+            (status == 400 || status == 422) &&
+            RegExp(
+              r'\bstream(?:ing)?\b',
+              caseSensitive: false,
+            ).hasMatch(jsonEncode(response.body));
+        // Some gateways expose only the buffered Gemini route.
+        if (noStream ||
+            (model.format == AiApiFormat.gemini &&
+                (status == 404 || status == 405 || status == 501))) {
+          response = await buffered();
+        }
       }
       _checkReplyStatus(model, response, anthropicMaxTokens, effort);
       final bytes = response.bodyBytes;
@@ -102,6 +114,7 @@ extension _AgentApiOperations on AgentController {
           bytes,
           responsesScope: AgentApiCodec.responsesScope(model),
           anthropicScope: anthropicScope,
+          geminiScope: geminiScope,
           onDelta: onDelta!,
         );
       }
@@ -110,6 +123,7 @@ extension _AgentApiOperations on AgentController {
         response.body,
         responsesScope: AgentApiCodec.responsesScope(model),
         anthropicScope: anthropicScope,
+        geminiScope: geminiScope,
       );
     } finally {
       if (identical(_api.activeStream, reader)) _api.activeStream = null;
@@ -149,15 +163,23 @@ extension _AgentApiOperations on AgentController {
     }
   }
 
-  Map<String, String> _headers(AiApiFormat format, String key) =>
-      format == AiApiFormat.anthropic
-      ? {'x-api-key': key, 'anthropic-version': '2023-06-01'}
-      : {'Authorization': 'Bearer $key'};
+  Map<String, String> _headers(
+    AiApiFormat format,
+    String key, {
+    required GeminiApiKeyHeader geminiApiKeyHeader,
+  }) => switch (format) {
+    AiApiFormat.anthropic => {
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+    },
+    AiApiFormat.gemini
+        when geminiApiKeyHeader == GeminiApiKeyHeader.xGoogApiKey =>
+      {'x-goog-api-key': key},
+    _ => {'Authorization': 'Bearer $key'},
+  };
 
-  (String, String) _capabilityScope(AiModelConfig model) => (
-    '${AiModelConfig.modelsEndpoint(model.baseUrl)}#${model.secretRef}',
-    model.model,
-  );
+  (String, String) _capabilityScope(AiModelConfig model) =>
+      (_providerScope(model), model.model);
 
   void _rememberModels(AiModelConfig api, Iterable<AiAvailableModel> models) {
     final namespace = _capabilityScope(api).$1;
@@ -176,11 +198,19 @@ extension _AgentApiOperations on AgentController {
   Future<Map<String, dynamic>> _getModelData(
     Uri uri,
     AiApiFormat format,
-    String key,
-  ) async {
+    String key, {
+    GeminiApiKeyHeader geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey,
+  }) async {
     try {
       final response = await _connect
-          .get<dynamic>(uri.toString(), headers: _headers(format, key))
+          .get<dynamic>(
+            uri.toString(),
+            headers: _headers(
+              format,
+              key,
+              geminiApiKeyHeader: geminiApiKeyHeader,
+            ),
+          )
           .timeout(const Duration(seconds: 30));
       if (!response.isOk ||
           response.statusCode == null ||
@@ -207,6 +237,7 @@ extension _AgentApiOperations on AgentController {
     required String baseUrl,
     String? apiKey,
     String? modelConfigId,
+    GeminiApiKeyHeader? geminiApiKeyHeader,
   }) async {
     final invalid = AiModelConfig.validateEndpoint(baseUrl);
     if (invalid != null) throw AgentApiException(invalid);
@@ -219,46 +250,74 @@ extension _AgentApiOperations on AgentController {
         saved = _settings.state.value.models
             .where((model) => model.id == modelConfigId)
             .firstOrNull;
-        if ((key == null || key.isEmpty) && saved != null) {
+        if ((key == null || key.isEmpty) &&
+            saved != null &&
+            saved.allowsSavedKey(format, baseUrl)) {
           key = await _secretStore.read(saved.secretRef);
         }
       }
       if (key == null || key.trim().isEmpty) {
         throw const AgentApiException('请输入 API Key');
       }
-      final endpoint = AiModelConfig.modelsEndpoint(baseUrl);
+      final endpoint = AiModelConfig.modelsEndpoint(baseUrl, format: format);
+      final gemini = format == AiApiFormat.gemini;
+      final keyHeader =
+          geminiApiKeyHeader ??
+          saved?.geminiApiKeyHeader ??
+          GeminiApiKeyHeader.xGoogApiKey;
       final models = <String, AiAvailableModel>{};
       final cursors = <String>{};
       String? after;
       for (var page = 0; page < 100; page++) {
+        final query = {
+          if (format == AiApiFormat.anthropic) 'limit': '1000',
+          (gemini ? 'pageToken' : 'after_id'): ?after,
+        };
         final data = await _getModelData(
-          endpoint.replace(
-            queryParameters: {
-              if (format == AiApiFormat.anthropic) 'limit': '1000',
-              'after_id': ?after,
-            },
-          ),
+          query.isEmpty ? endpoint : endpoint.replace(queryParameters: query),
           format,
           key,
+          geminiApiKeyHeader: keyHeader,
         );
-        final items = data['data'];
+        final items = gemini
+            ? data['models'] ?? const <Object>[]
+            : data['data'];
         if (items is! List) throw const FormatException();
         for (final item in items) {
-          if (item is! Map<String, dynamic> ||
-              item['id'] is! String ||
-              (item['id'] as String).trim().isEmpty) {
-            throw const FormatException();
+          if (item is! Map<String, dynamic>) throw const FormatException();
+          if (gemini) {
+            final methods = item['supportedGenerationMethods'];
+            if (methods is List && !methods.contains('generateContent')) {
+              continue;
+            }
+            final id = AiModelConfig.normalizeModelId(
+              format,
+              item['name'] as String,
+            );
+            if (id.isEmpty) throw const FormatException();
+            final limit = item['outputTokenLimit'];
+            models[id] = AiAvailableModel(
+              id,
+              maxOutputTokens: limit is int && limit > 0 ? limit : null,
+            );
+          } else {
+            final id = item['id'] as String;
+            if (id.trim().isEmpty) throw const FormatException();
+            models[id] = _modelInfo(item);
           }
-          final id = item['id'] as String;
-          models[id] = _modelInfo(item);
         }
-        if (data['has_more'] != true) {
+        final cursor = data[gemini ? 'nextPageToken' : 'last_id'];
+        final hasMore = gemini
+            ? cursor != null && cursor != ''
+            : data['has_more'] == true;
+        if (!hasMore) {
           // 未保存表单的目录不污染运行配置；替换 Key 后缓存也相互隔离。
           if (!isClosed &&
               saved != null &&
               (enteredKey == null || enteredKey.isEmpty) &&
               saved.format == format &&
-              AiModelConfig.modelsEndpoint(saved.baseUrl) == endpoint &&
+              saved.modelsUri == endpoint &&
+              (!gemini || saved.geminiApiKeyHeader == keyHeader) &&
               _settings.state.value.models.any(
                 (model) => identical(model, saved),
               )) {
@@ -266,7 +325,6 @@ extension _AgentApiOperations on AgentController {
           }
           return models.values.toList()..sort((a, b) => a.id.compareTo(b.id));
         }
-        final cursor = data['last_id'];
         if (cursor is! String || cursor.isEmpty || !cursors.add(cursor)) {
           throw const FormatException();
         }
@@ -318,7 +376,7 @@ extension _AgentApiOperations on AgentController {
     bool cache = true,
   }) async {
     if (model.format != AiApiFormat.anthropic) return null;
-    final endpoint = AiModelConfig.modelsEndpoint(model.baseUrl);
+    final endpoint = model.modelsUri;
     final scope = _capabilityScope(model);
     if (cache && _api.modelLimits.containsKey(scope)) {
       return _api.modelLimits[scope];
@@ -369,19 +427,23 @@ extension _AgentApiOperations on AgentController {
     try {
       final endpointError = AiModelConfig.validateEndpoint(model.baseUrl);
       if (endpointError != null) throw AgentApiException(endpointError);
-      if (model.model.trim().isEmpty) {
+      if (AiModelConfig.normalizeModelId(model.format, model.model).isEmpty) {
         throw const AgentApiException('请输入模型 ID');
       }
-      final enteredKey = apiKey?.trim();
-      final key = enteredKey != null && enteredKey.isNotEmpty
-          ? enteredKey
-          : model.secretRef.isEmpty
-          ? null
-          : await _secretStore.read(model.secretRef);
-      if (key == null || key.trim().isEmpty) {
-        throw AgentApiException(
-          model.secretRef.isEmpty ? '请输入 API Key' : 'API Key 不可用，请在设置中重新保存',
-        );
+      var key = apiKey?.trim();
+      if (key == null || key.isEmpty) {
+        await _settings.ready;
+        final saved = _settings.state.value.models
+            .where((config) => config.secretRef == model.secretRef)
+            .firstOrNull;
+        if (saved == null ||
+            !saved.allowsSavedKey(model.format, model.baseUrl)) {
+          throw const AgentApiException('请输入 API Key');
+        }
+        key = await _secretStore.read(saved.secretRef);
+        if (key == null || key.trim().isEmpty) {
+          throw const AgentApiException('API Key 不可用，请在设置中重新保存');
+        }
       }
       final limit = await _anthropicMaxTokens(model, key, cache: false);
       await _request(model, key, 'Reply briefly with OK. Do not call tools.', [

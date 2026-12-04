@@ -10,6 +10,7 @@ import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/fake_ai_connect.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 
@@ -18,6 +19,8 @@ class _Engine extends Fake implements SshEngine {}
 void main() {
   for (final format in AiApiFormat.values) {
     test('$format 通过真实 GetConnect HTTP 完成技能调用与后续聊天', () async {
+      final gemini = format == AiApiFormat.gemini;
+      final modelPath = gemini ? '/relay/v1beta/models' : '/v1/models';
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final connect = AppConnect(timeout: const Duration(seconds: 5));
       final store = InMemorySecretStore();
@@ -43,9 +46,11 @@ void main() {
       await settings.saveModel(
         name: 'Local contract',
         format: format,
-        baseUrl: 'http://127.0.0.1:${server.port}',
+        baseUrl:
+            'http://127.0.0.1:${server.port}${gemini ? '/relay/v1beta' : ''}',
         model: 'contract-model',
         apiKey: 'fixture-key',
+        geminiApiKeyHeader: gemini ? GeminiApiKeyHeader.bearer : null,
       );
       final bodies = <Map<String, dynamic>>[];
       final headers = <HttpHeaders>[];
@@ -54,7 +59,7 @@ void main() {
       server.listen((request) async {
         if (request.method == 'GET') {
           modelPaths.add(request.uri.path);
-          expect(request.uri.path, '/v1/models');
+          expect(request.uri.path, modelPath);
           expect(
             request.headers.value(
               format == AiApiFormat.anthropic ? 'x-api-key' : 'authorization',
@@ -64,6 +69,32 @@ void main() {
                 : 'Bearer fixture-key',
           );
           request.response.headers.contentType = ContentType.json;
+          if (gemini) {
+            final first = modelPaths.length == 1;
+            expect(
+              request.uri.queryParameters['pageToken'],
+              first ? null : 'relay+2',
+            );
+            request.response.write(
+              jsonEncode({
+                'models': [
+                  {
+                    'name':
+                        'models/${first ? 'contract-model' : 'alternate-model'}',
+                    'supportedGenerationMethods': ['generateContent'],
+                    'outputTokenLimit': 2000,
+                  },
+                  {
+                    'name': 'models/embedding-only',
+                    'supportedGenerationMethods': ['embedContent'],
+                  },
+                ],
+                if (first) 'nextPageToken': 'relay+2',
+              }),
+            );
+            await request.response.close();
+            return;
+          }
           request.response.write(
             jsonEncode({
               'data': [
@@ -93,6 +124,7 @@ void main() {
         }
         headers.add(request.headers);
         paths.add(request.uri.path);
+        if (gemini) expect(request.uri.queryParameters, {'alt': 'sse'});
         final body = jsonDecode(
           await utf8.decoder.bind(request).join(),
         ) as Map<String, dynamic>;
@@ -172,18 +204,35 @@ void main() {
                 {'type': 'text', 'text': 'SFTP uses its own tab.'},
             ],
           },
+          AiApiFormat.gemini => geminiChunk([
+            if (first)
+              {
+                'functionCall': {
+                  'id': 'http-tool',
+                  'name': 'read_skill',
+                  'args': {'id': 'pagashell'},
+                },
+                'thoughtSignature': 'http-gemini-signature',
+              }
+            else
+              {'text': 'SFTP uses its own tab.'},
+          ], finishReason: 'STOP'),
         };
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode(reply));
         await request.response.close();
       });
-      await agent.fetchModels(
+      final models = await agent.fetchModels(
         format: format,
         baseUrl: settings.state.value.apiConfig!.baseUrl,
         modelConfigId: settings.state.value.apiConfig!.id,
       );
       expect(agent.currentModel!.model, 'contract-model');
-      expect(modelPaths, ['/v1/models']);
+      expect(modelPaths, [modelPath, if (gemini) modelPath]);
+      expect(models.map((model) => model.id), [
+        'alternate-model',
+        'contract-model',
+      ]);
       agent.selectReasoningEffort(AiReasoningEffort.high);
       await agent.send('Explain file transfer');
       await agent.send('Can I open two tabs?');
@@ -193,22 +242,31 @@ void main() {
         AiApiFormat.openai => '/v1/chat/completions',
         AiApiFormat.openaiResponses => '/v1/responses',
         AiApiFormat.anthropic => '/v1/messages',
+        AiApiFormat.gemini => '$modelPath/contract-model:streamGenerateContent',
       };
       expect(paths, everyElement(path));
       expect(headers.first.contentType!.mimeType, 'application/json');
-      expect(bodies.first['model'], 'contract-model');
+      expect(bodies.first['model'], gemini ? isNull : 'contract-model');
       expect(settings.state.value.apiConfig!.model, 'contract-model');
       // Compatible providers may respond with JSON even when asked for SSE.
-      expect(bodies.map((body) => body['stream']), everyElement(isTrue));
-      final tools = (bodies.first['tools'] as List<dynamic>)
-          .map(
-            (dynamic value) =>
-                (format == AiApiFormat.openai
-                        ? (value as Map)['function']
-                        : value)
-                    as Map,
-          )
-          .toList();
+      expect(
+        bodies.map((body) => body['stream']),
+        everyElement(gemini ? isNull : isTrue),
+      );
+      final rawTools = bodies.first['tools'] as List<dynamic>;
+      final tools =
+          (gemini
+                  ? (rawTools.single as Map)['functionDeclarations']
+                        as List<dynamic>
+                  : rawTools)
+              .map(
+                (dynamic value) =>
+                    (format == AiApiFormat.openai
+                            ? (value as Map)['function']
+                            : value)
+                        as Map,
+              )
+              .toList();
       expect(
         tools.map((tool) => tool['name']),
         unorderedEquals([
@@ -259,6 +317,23 @@ void main() {
         expect((input.last as Map)['call_id'], 'http-tool');
         expect((input.last as Map)['output'], contains('PagaShell'));
         expect(jsonEncode(bodies[2]['input']), contains('encrypted-http'));
+      } else if (gemini) {
+        expect(headers.first.value('authorization'), 'Bearer fixture-key');
+        expect(headers.first.value('x-goog-api-key'), isNull);
+        expect(bodies.first['systemInstruction'], isA<Map<String, dynamic>>());
+        final history = bodies[1]['contents'] as List<dynamic>;
+        expect((history[1] as Map)['role'], 'model');
+        expect(jsonEncode(history[1]), contains('http-gemini-signature'));
+        final result = ((history[2] as Map)['parts'] as List).single as Map;
+        expect(result['functionResponse'], {
+          'name': 'read_skill',
+          'id': 'http-tool',
+          'response': {'output': contains('PagaShell')},
+        });
+        expect(
+          jsonEncode(bodies[2]['contents']),
+          contains('http-gemini-signature'),
+        );
       } else {
         expect(headers.first.value('x-api-key'), 'fixture-key');
         expect(headers.first.value('anthropic-version'), '2023-06-01');

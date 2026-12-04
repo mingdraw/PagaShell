@@ -477,6 +477,8 @@ class AppTranslations extends Translations {
     'API 协议': 'API format',
     'API 地址': 'API URL',
     '支持根地址、/v1 或完整接口地址；本机代理可使用 HTTP。': 'Accepts a base URL, /v1, or a full endpoint. Local proxies may use HTTP.',
+    '填写服务商的 Gemini 兼容地址，保留其版本和路径前缀。': 'Enter your provider’s Gemini compatible URL, including its version and path prefix.',
+    '鉴权请求头': 'Authentication header',
     '模型 ID': 'Model ID',
     '请输入模型 ID': 'Enter a model ID',
     '从下拉列表选择，或手动填写模型 ID': 'Select from the list or enter a model ID',

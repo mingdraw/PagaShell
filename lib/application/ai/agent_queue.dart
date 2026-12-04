@@ -149,6 +149,7 @@ extension _AgentQueueOperations on AgentController {
         current == null ||
         current.id != model.id ||
         current.format != model.format ||
+        current.geminiApiKeyHeader != model.geminiApiKeyHeader ||
         AgentApiCodec.responsesScope(current) !=
             AgentApiCodec.responsesScope(model) ||
         previous.targets.any((target) => _boundSession(target) == null)) {

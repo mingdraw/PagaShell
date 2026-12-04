@@ -618,7 +618,7 @@ class AgentPanelState extends State<AgentPanel> {
   Widget _reasoningSelector() => Builder(
     builder: (context) => Obx(() {
       final options = _agent.reasoningOptions;
-      final selected = _agent.reasoningEffort.value;
+      final selected = _agent.activeReasoningEffort;
       final label = '${'思考强度'.tr} · ${selected.label.tr}';
       return AppIconButton.text(
         key: const ValueKey('agent-reasoning-select'),

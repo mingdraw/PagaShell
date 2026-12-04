@@ -11,6 +11,7 @@ import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/fake_ai_connect.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 
@@ -110,6 +111,20 @@ Iterable<Map<String, Object>> _openingEvents(AiApiFormat format) =>
           'partial_json': '{"id":',
         }),
       ],
+      AiApiFormat.gemini => [
+        geminiChunk([
+          {'text': _summary, 'thought': true},
+          {'text': _opening},
+          {
+            'functionCall': {
+              'id': _toolId,
+              'name': 'read_skill',
+              'args': {'id': 'pagashell'},
+            },
+            'thoughtSignature': 'fixture-gemini-signature',
+          },
+        ]),
+      ],
     };
 
 Iterable<Map<String, Object>> _finishToolTurn(AiApiFormat format) =>
@@ -138,6 +153,17 @@ Iterable<Map<String, Object>> _finishToolTurn(AiApiFormat format) =>
         },
         {'type': 'message_stop'},
       ],
+      AiApiFormat.gemini => [
+        geminiChunk([
+          {
+            'functionCall': {
+              'name': 'read_skill',
+              'args': {'id': 'ssh'},
+            },
+          },
+        ]),
+        geminiChunk([], finishReason: 'STOP'),
+      ],
     };
 
 Iterable<Map<String, Object>> _answerEvents(AiApiFormat format) =>
@@ -157,6 +183,17 @@ Iterable<Map<String, Object>> _answerEvents(AiApiFormat format) =>
           'delta': {'stop_reason': 'end_turn'},
         },
         {'type': 'message_stop'},
+      ],
+      AiApiFormat.gemini => [
+        geminiChunk([
+          {'text': _answer.substring(0, 7)},
+        ]),
+        geminiChunk([
+          {'text': _answer.substring(7)},
+        ]),
+        geminiChunk([
+          {'text': '', 'thoughtSignature': 'fixture-text-signature'},
+        ], finishReason: 'STOP'),
       ],
     };
 
@@ -211,6 +248,7 @@ Future<void> _waitForPreview(AgentController agent) async {
 void main() {
   for (final format in AiApiFormat.values) {
     test('$format 通过真实 HTTP 逐步显示文字，完成后使用工具并继续回复', () async {
+      final gemini = format == AiApiFormat.gemini;
       final (agent, server) = await _fixture(format);
       final finish = Completer<void>();
       final bodies = <Map<String, dynamic>>[];
@@ -220,6 +258,15 @@ void main() {
           response.headers.contentType = ContentType.json;
           response.write('{"id":"fixture-model","max_tokens":256}');
         } else {
+          if (gemini) {
+            expect(
+              request.uri.path,
+              '/v1beta/models/fixture-model:streamGenerateContent',
+            );
+            expect(request.uri.queryParameters, {'alt': 'sse'});
+            expect(request.headers.value('x-goog-api-key'), 'fixture-key');
+            expect(request.headers.value('authorization'), isNull);
+          }
           bodies.add(
             jsonDecode(await utf8.decoder.bind(request).join())
                 as Map<String, dynamic>,
@@ -256,10 +303,13 @@ void main() {
         await sending.timeout(const Duration(seconds: 5));
       }
       expect(agent.error.value, isNull);
-      expect(bodies.map((body) => body['stream']), [true, true]);
+      expect(
+        bodies.map((body) => body['stream']),
+        gemini ? [null, null] : [true, true],
+      );
       expect(
         agent.entries.where((e) => e.kind == AgentEntryKind.tool),
-        hasLength(1),
+        hasLength(gemini ? 2 : 1),
       );
       expect(agent.entries.last.text, _answer);
       final continuation = jsonEncode(bodies.last);
@@ -269,35 +319,75 @@ void main() {
         expect(continuation, contains('fixture-signature'));
       } else if (format == AiApiFormat.openaiResponses) {
         expect(continuation, contains('fixture-encrypted'));
+      } else if (gemini) {
+        final contents = bodies.last['contents'] as List<dynamic>;
+        final calls = (contents[1] as Map)['parts'] as List;
+        expect(
+          (calls[2] as Map)['thoughtSignature'],
+          'fixture-gemini-signature',
+        );
+        expect((calls[3] as Map)['thoughtSignature'], isNull);
+        final responseTurn = contents.last as Map;
+        expect(responseTurn['role'], 'user');
+        final outputs = (responseTurn['parts'] as List<dynamic>)
+            .map((dynamic part) => (part as Map)['functionResponse'] as Map)
+            .toList();
+        expect(outputs.map((output) => output['name']), [
+          'read_skill',
+          'read_skill',
+        ]);
+        expect(outputs.map((output) => output['id']), [_toolId, null]);
+        expect(
+          jsonEncode(outputs[0]),
+          contains('PagaShell is a local desktop'),
+        );
+        expect(
+          jsonEncode(outputs[1]),
+          contains('Work from the current SSH context'),
+        );
+        final id = agent.currentConversationId.value!;
+        await agent.historySaved;
+        agent.clear();
+        expect(await agent.openConversation(id), isTrue);
+        await agent.send('Follow up');
+        expect(agent.error.value, isNull);
+        expect(
+          jsonEncode(bodies.last['contents']),
+          contains('fixture-text-signature'),
+        );
       }
     });
   }
 
-  test('关闭未完成的 SSE 后保留已显示文字，不触发工具调用', () async {
-    const format = AiApiFormat.openai;
-    final (agent, server) = await _fixture(format);
-    server.listen((request) async {
-      await request.drain<void>();
-      request.response.headers.contentType = ContentType(
-        'text',
-        'event-stream',
-        charset: 'utf-8',
-      );
-      _write(request.response, _openingEvents(format));
-      await request.response.close();
-    });
+  for (final format in [AiApiFormat.openai, AiApiFormat.gemini]) {
+    test('$format 关闭未完成的 SSE 后保留已显示文字，不触发工具调用', () async {
+      final (agent, server) = await _fixture(format);
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+          charset: 'utf-8',
+        );
+        _write(request.response, _openingEvents(format));
+        await request.response.close();
+      });
 
-    await agent
-        .send('Explain file transfer')
-        .timeout(const Duration(seconds: 5));
-    expect(agent.error.value, 'AI 回复流意外中断，请重试');
-    final partial = agent.entries.singleWhere(
-      (entry) => entry.kind == AgentEntryKind.assistant,
-    );
-    expect(partial.text, _opening);
-    expect(partial.requestState.value, AgentRequestState.failed);
-    expect(agent.entries.where((e) => e.kind == AgentEntryKind.tool), isEmpty);
-  });
+      await agent
+          .send('Explain file transfer')
+          .timeout(const Duration(seconds: 5));
+      expect(agent.error.value, 'AI 回复流意外中断，请重试');
+      final partial = agent.entries.singleWhere(
+        (entry) => entry.kind == AgentEntryKind.assistant,
+      );
+      expect(partial.text, _opening);
+      expect(partial.requestState.value, AgentRequestState.failed);
+      expect(
+        agent.entries.where((e) => e.kind == AgentEntryKind.tool),
+        isEmpty,
+      );
+    });
+  }
 
   test('停止回复后，迟到的流不会使用工具或影响下一次请求', () async {
     const format = AiApiFormat.openai;
@@ -389,6 +479,35 @@ void main() {
     expect(agent.error.value, isNull);
     expect(modes, [true, false]);
     expect(agent.entries.last.text, _answer);
+  });
+
+  test('Gemini 网关只提供 generateContent 时使用普通 JSON', () async {
+    final (agent, server) = await _fixture(AiApiFormat.gemini);
+    final routes = <String>[];
+    server.listen((request) async {
+      await request.drain<void>();
+      routes.add(request.uri.toString());
+      final response = request.response..headers.contentType = ContentType.json;
+      if (routes.length == 1) {
+        response.statusCode = 404;
+      } else {
+        response.write(
+          jsonEncode(
+            geminiChunk([
+              {'text': _answer},
+            ], finishReason: 'STOP'),
+          ),
+        );
+      }
+      await response.close();
+    });
+    await agent.send('Explain file transfer');
+    expect(agent.error.value, isNull);
+    expect(agent.entries.last.text, _answer);
+    expect(routes, [
+      '/v1beta/models/fixture-model:streamGenerateContent?alt=sse',
+      '/v1beta/models/fixture-model:generateContent',
+    ]);
   });
 
   test(

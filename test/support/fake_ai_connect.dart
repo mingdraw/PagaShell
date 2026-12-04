@@ -100,3 +100,27 @@ Map<String, Object> responsesText(String text) => {
     {'type': 'output_text', 'text': text, 'annotations': <Object>[]},
   ],
 };
+
+Map<String, Object> geminiChunk(
+  List<Map<String, Object>> parts, {
+  String? finishReason,
+}) => {
+  'candidates': [
+    {
+      'index': 0,
+      if (parts.isNotEmpty) 'content': {'role': 'model', 'parts': parts},
+      'finishReason': ?finishReason,
+    },
+  ],
+};
+
+Response<dynamic> geminiReply(
+  String text, {
+  List<Map<String, Object>> calls = const [],
+}) => Response<dynamic>(
+  statusCode: 200,
+  body: geminiChunk([
+    if (text.isNotEmpty) {'text': text},
+    ...calls,
+  ], finishReason: 'STOP'),
+);

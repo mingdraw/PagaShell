@@ -344,6 +344,7 @@ void main() {
           AiApiFormat.anthropic => anthropicReply([
             {'type': 'text', 'text': 'OK'},
           ]),
+          AiApiFormat.gemini => geminiReply('OK'),
         },
       );
       final app = await setup(connect, format: format);
@@ -369,6 +370,9 @@ void main() {
         case AiApiFormat.anthropic:
           expect(request['thinking'], {'type': 'adaptive'});
           expect(request['output_config'], {'effort': 'high'});
+        case AiApiFormat.gemini:
+          expect(app.agent.activeReasoningEffort, AiReasoningEffort.auto);
+          expect(request, isNot(contains('generationConfig')));
       }
       expect(app.agent.error.value, isNull);
     });
@@ -1243,6 +1247,23 @@ void main() {
                 },
               },
             ]),
+            AiApiFormat.gemini => geminiReply(
+              '',
+              calls: [
+                {
+                  'functionCall': {
+                    'id': 'input-1',
+                    'name': 'propose_ssh_command',
+                    'args': {
+                      'session_id': 'one',
+                      'command': 'ss -lntp',
+                      'purpose': 'Check listeners',
+                    },
+                  },
+                  'thoughtSignature': 'fixture-signature',
+                },
+              ],
+            ),
           };
         }
         return switch (format) {
@@ -1253,6 +1274,7 @@ void main() {
           AiApiFormat.anthropic => anthropicReply([
             {'type': 'text', 'text': 'nginx owns port 80.'},
           ]),
+          AiApiFormat.gemini => geminiReply('nginx owns port 80.'),
         };
       });
       final app = await setup(connect, format: format);
@@ -1598,6 +1620,7 @@ void main() {
           AiApiFormat.anthropic => anthropicReply([
             {'type': 'text', 'text': 'OK'},
           ]),
+          AiApiFormat.gemini => geminiReply('OK'),
         },
         getHandler: (_) => const Response<dynamic>(
           statusCode: 200,
@@ -1616,22 +1639,36 @@ void main() {
       );
       await app.agent.testConnection(draft, apiKey: ' draft-key ');
       expect(connect.requests.last.url, draft.endpoint.toString());
-      expect(connect.requests.last.body['model'], 'draft-model');
       expect(
-        connect.requests.last.headers![format == AiApiFormat.anthropic
-            ? 'x-api-key'
-            : 'Authorization'],
-        format == AiApiFormat.anthropic ? 'draft-key' : 'Bearer draft-key',
+        connect.requests.last.body['model'],
+        format == AiApiFormat.gemini ? isNull : 'draft-model',
       );
-      await app.agent.testConnection(draft, apiKey: '');
-      expect(
-        connect.requests.last.headers![format == AiApiFormat.anthropic
-            ? 'x-api-key'
-            : 'Authorization'],
-        format == AiApiFormat.anthropic
-            ? 'private-test-key'
-            : 'Bearer private-test-key',
+      final header = switch (format) {
+        AiApiFormat.anthropic => 'x-api-key',
+        AiApiFormat.gemini => 'x-goog-api-key',
+        _ => 'Authorization',
+      };
+      String value(String key) =>
+          header == 'Authorization' ? 'Bearer $key' : key;
+      expect(connect.requests.last.headers![header], value('draft-key'));
+      if (format == AiApiFormat.gemini) {
+        await expectLater(
+          app.agent.testConnection(draft),
+          throwsA(
+            isA<AgentApiException>().having(
+              (error) => error.message,
+              'message',
+              '请输入 API Key',
+            ),
+          ),
+        );
+        expect(connect.requests, hasLength(1));
+      }
+      await app.agent.testConnection(
+        format == AiApiFormat.gemini ? saved.withModel('draft-model') : draft,
+        apiKey: '',
       );
+      expect(connect.requests.last.headers![header], value('private-test-key'));
       expect(app.settings.state.value.models.single, same(saved));
       expect(app.agent.entries, isEmpty);
       expect(app.agent.busy.value, isFalse);
