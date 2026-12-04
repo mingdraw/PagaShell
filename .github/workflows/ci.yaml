@@ -16,7 +16,11 @@ on:
         type: boolean
         default: false
       windows_package_only:
-        description: Only build and upload a testable Windows amd64 release ZIP
+        description: Only run the Windows amd64 test package job
+        type: boolean
+        default: false
+      skip_windows_zip:
+        description: Only check VNC texture pixels (also select windows_package_only)
         type: boolean
         default: false
 
@@ -427,8 +431,10 @@ jobs:
           cache: true
       - run: flutter pub get --enforce-lockfile
       - name: Build Windows amd64 release
+        if: inputs.skip_windows_zip != true
         run: flutter build windows --release --no-pub
       - name: Include Visual C++ runtime
+        if: inputs.skip_windows_zip != true
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -466,6 +472,7 @@ jobs:
             }
           }
       - name: Package Windows amd64 archive
+        if: inputs.skip_windows_zip != true
         shell: pwsh
         run: |
           $pubspec = Get-Content 'pubspec.yaml' -Raw
@@ -480,10 +487,13 @@ jobs:
             "$hash  $($_.Name)"
           } | Set-Content dist/checksums.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
+        if: inputs.skip_windows_zip != true
         with:
           name: pagashell-windows-amd64-test
           path: dist/*
           if-no-files-found: error
           retention-days: 7
       - name: Verify Windows VNC texture pixels
+        env:
+          PAGASHELL_BUNDLE_VIRTUAL_ADAPTER: '0'
         run: flutter test --no-pub -d windows integration_test/vnc_connection_test.dart --reporter expanded

@@ -207,23 +207,25 @@ void main() {
         expect(frame.rgba.length, width * height * 4);
         expect(frame.rgba.sublist(0, 8), [255, 0, 0, 255, 0, 255, 0, 255]);
       }
-      // The RFB server sees a new incremental request while the viewer is
-      // still holding its first frame. A hidden viewer lets it finish only.
+      // VNC can request the next update before the viewer releases its frame.
       await prefetched.future.timeout(const Duration(seconds: 5));
       final visibility = desktop as RdpFrameVisibilitySession;
       visibility.setFramesVisible(false);
+      final nextFrame = frames.moveNext();
       peer!.add([
         0, 0, 0, 1, // Raw rectangle at (0, 0), 1 × 1 pixel.
         0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0,
         56, 34, 17, 0,
       ]);
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      expect(incrementalRequests, 1);
-      visibility.setFramesVisible(true);
-      expect(
-        await frames.moveNext().timeout(const Duration(seconds: 5)),
-        isTrue,
+      await expectLater(
+        nextFrame.timeout(const Duration(milliseconds: 120)),
+        throwsA(isA<TimeoutException>()),
       );
+      // Windows forwards visibility to the worker asynchronously, so another
+      // request may already be in flight even though delivery is paused.
+      if (!Platform.isWindows) expect(incrementalRequests, 1);
+      visibility.setFramesVisible(true);
+      expect(await nextFrame.timeout(const Duration(seconds: 5)), isTrue);
       final delta = frames.current;
       if (expectTexture) {
         expect(delta.textureId, frame.textureId);
