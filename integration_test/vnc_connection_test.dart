@@ -2,7 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/widgets.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
     show AnyhowException;
 import 'package:flutter_test/flutter_test.dart';
@@ -34,13 +38,15 @@ void main() {
     );
   });
 
-  test('原生 VNC：原生 BGRA 纹理或 RGBA 回退、持久帧流、键鼠及断开', () async {
+  testWidgets('原生 VNC 首帧、局部更新、键鼠及断开', (tester) async {
     const width = 1280;
     const height = 800;
     final textureSetting =
         Platform.environment['PAGASHELL_RDP_TEXTURE'] ??
         const String.fromEnvironment('PAGASHELL_RDP_TEXTURE');
     final expectTexture = textureSetting != '0' && textureSetting != 'false';
+    final checkWindowsTexture = Platform.isWindows && expectTexture;
+    final textureKey = GlobalKey();
     final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     Socket? peer;
     VncEngineSession? desktop;
@@ -158,6 +164,44 @@ void main() {
         expect(frame.textureId, isNotNull);
         expect(frame.rgba, isEmpty);
         expect((frame.patchWidth, frame.patchHeight), (0, 0));
+        if (checkWindowsTexture) {
+          // Crop two pixels from the real external texture at its source scale.
+          // A registered texture may still be black if ANGLE rejects the handle.
+          await tester.pumpWidget(
+            Center(
+              child: RepaintBoundary(
+                key: textureKey,
+                child: SizedBox(
+                  width: 2,
+                  height: 1,
+                  child: ClipRect(
+                    child: OverflowBox(
+                      alignment: Alignment.topLeft,
+                      minWidth: width.toDouble(),
+                      maxWidth: width.toDouble(),
+                      minHeight: height.toDouble(),
+                      maxHeight: height.toDouble(),
+                      child: Texture(
+                        textureId: frame.textureId!,
+                        filterQuality: ui.FilterQuality.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _expectTexturePixels(tester, textureKey, [
+            255,
+            0,
+            0,
+            255,
+            0,
+            255,
+            0,
+            255,
+          ]);
+        }
       } else {
         expect(frame.textureId, isNull);
         expect(frame.rgba.length, width * height * 4);
@@ -185,6 +229,19 @@ void main() {
         expect(delta.textureId, frame.textureId);
         expect(delta.rgba, isEmpty);
         expect(delta.tiles, isEmpty);
+        if (checkWindowsTexture) {
+          await _expectTexturePixels(tester, textureKey, [
+            17,
+            34,
+            56,
+            255,
+            0,
+            255,
+            0,
+            255,
+          ]);
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
       } else {
         final tile = delta.tiles.single;
         final offset = (tile.sourceY * delta.patchWidth + tile.sourceX) * 4;
@@ -221,6 +278,30 @@ void main() {
       await listener.close();
     }
   }, timeout: const Timeout(Duration(minutes: 1)));
+}
+
+Future<void> _expectTexturePixels(
+  WidgetTester tester,
+  GlobalKey key,
+  List<int> expected,
+) async {
+  final boundary =
+      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  final deadline = Stopwatch()..start();
+  Uint8List? pixels;
+  do {
+    await tester.pump();
+    final image = await boundary.toImage();
+    try {
+      pixels = (await image.toByteData())?.buffer.asUint8List();
+      if (listEquals(pixels, expected)) return;
+    } finally {
+      image.dispose();
+    }
+    // The D3D upload may complete after Rust returns the frame metadata.
+    await Future<void>.delayed(const Duration(milliseconds: 16));
+  } while (deadline.elapsed < const Duration(seconds: 2));
+  expect(pixels, orderedEquals(expected));
 }
 
 class _PeerClosed implements Exception {}

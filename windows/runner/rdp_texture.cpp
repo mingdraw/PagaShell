@@ -3,6 +3,7 @@
 
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
@@ -16,6 +17,7 @@
 #include <new>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -30,6 +32,24 @@ using Detach = PagaRdpTextureDetach;
 
 constexpr size_t kCpuPoolSize = 3;
 constexpr size_t kMaxGpuCacheEntries = 8;
+// ANGLE validates the DXGI shared handle against Flutter's EGL config, which
+// selects BGRA8 on D3D11. The format in the Flutter descriptor alone can't
+// make an RGBA8 resource compatible with that config.
+constexpr auto kSharedFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+// The RDP worker composites into an RGBA UAV. Draw into a BGRA render target
+// to preserve the color channels; CopyResource cannot convert these formats.
+constexpr char kPresentShader[] = R"(
+Texture2D<float4> source : register(t0);
+
+float4 Vertex(uint id : SV_VertexID) : SV_Position {
+  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0);
+}
+
+float4 Pixel(float4 position : SV_Position) : SV_Target {
+  return source.Load(int3(int2(position.xy), 0));
+}
+)";
 
 template <typename Function>
 Function LoadFunction(HMODULE module, const char* name) {
@@ -42,11 +62,18 @@ Function LoadFunction(HMODULE module, const char* name) {
 
 struct Snapshot {
   ComPtr<ID3D11Texture2D> texture;
+  ComPtr<ID3D11RenderTargetView> target;
   HANDLE handle = nullptr;
   UINT width = 0;
   UINT height = 0;
   UINT64 fence_value = 0;
   std::atomic_bool exported{false};
+};
+
+struct GpuSource {
+  ComPtr<ID3D11ShaderResourceView> view;
+  UINT width;
+  UINT height;
 };
 
 class TextureState {
@@ -84,35 +111,34 @@ class TextureState {
       gpu_generation_ = surface.generation;
     }
 
-    auto cached = gpu_cache_.find(surface.handle);
-    std::shared_ptr<Snapshot> next;
-    if (cached != gpu_cache_.end() &&
-        cached->second->width == surface.width &&
-        cached->second->height == surface.height) {
-      next = cached->second;
-    } else {
-      auto opened = std::make_shared<Snapshot>();
+    auto source = gpu_cache_.find(surface.handle);
+    if (source == gpu_cache_.end()) {
+      ComPtr<ID3D11Texture2D> opened;
       HANDLE shared_handle =
           reinterpret_cast<HANDLE>(static_cast<uintptr_t>(surface.handle));
       if (FAILED(device_->OpenSharedResource(
-              shared_handle, IID_PPV_ARGS(opened->texture.GetAddressOf()))) ||
-          !opened->texture) {
+              shared_handle, IID_PPV_ARGS(opened.GetAddressOf()))) || !opened) {
         return false;
       }
       D3D11_TEXTURE2D_DESC desc{};
-      opened->texture->GetDesc(&desc);
+      opened->GetDesc(&desc);
       if (desc.Width != surface.width || desc.Height != surface.height ||
           desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
         return false;
       }
-      opened->handle = shared_handle;
-      opened->width = desc.Width;
-      opened->height = desc.Height;
+      GpuSource input{{}, desc.Width, desc.Height};
+      if (FAILED(device_->CreateShaderResourceView(
+              opened.Get(), nullptr, input.view.GetAddressOf()))) {
+        return false;
+      }
       if (gpu_cache_.size() >= kMaxGpuCacheEntries) {
         gpu_cache_.clear();
       }
-      gpu_cache_.emplace(surface.handle, opened);
-      next = std::move(opened);
+      source = gpu_cache_.emplace(surface.handle, std::move(input)).first;
+    }
+    if (source->second.width != surface.width ||
+        source->second.height != surface.height || !InitializePresentShaders()) {
+      return false;
     }
 
     // Keep worker resources away from ANGLE. The worker retains the shared
@@ -120,7 +146,23 @@ class TextureState {
     if (!ReserveUpload()) return false;
     auto destination = AcquireCpuSlot(surface.width, surface.height, submitted_.get());
     if (!destination) return false;
-    context_->CopyResource(destination->texture.Get(), next->texture.Get());
+    if (!destination->target &&
+        FAILED(device_->CreateRenderTargetView(destination->texture.Get(), nullptr,
+                                               destination->target.GetAddressOf()))) {
+      return false;
+    }
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(surface.width),
+                                 static_cast<float>(surface.height), 0.0f, 1.0f};
+    context_->RSSetViewports(1, &viewport);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(present_vertex_.Get(), nullptr, 0);
+    context_->PSSetShader(present_pixel_.Get(), nullptr, 0);
+    context_->PSSetShaderResources(0, 1, source->second.view.GetAddressOf());
+    context_->OMSetRenderTargets(1, destination->target.GetAddressOf(), nullptr);
+    context_->Draw(3, 0);
+    ID3D11ShaderResourceView* unbound = nullptr;
+    context_->PSSetShaderResources(0, 1, &unbound);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
     return FinishUpload(std::move(destination), true);
   }
 
@@ -130,8 +172,7 @@ class TextureState {
     if (closed.load()) return false;
     if (upload_failed_) return false;
     if (frame.rgba_len == 0) return submitted_ != nullptr;
-    if (!PagaRdpFrameHasValidPixels(&frame) ||
-        frame.pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
+    if (!PagaRdpFrameHasValidPixels(&frame)) return false;
     const bool full = PagaRdpFrameIsFull(&frame);
     auto previous = submitted_;
     const bool resized =
@@ -143,10 +184,9 @@ class TextureState {
     auto next = AcquireCpuSlot(frame.width, frame.height, previous.get());
     if (!next) return false;
 
-    const UINT pitch = static_cast<UINT>(PagaRdpFrameSourceStride(&frame));
     if (full) {
-      context_->UpdateSubresource(next->texture.Get(), 0, nullptr, frame.rgba, pitch,
-                                  0);
+      UploadPixels(next->texture.Get(), frame, nullptr, 0, 0, frame.width,
+                   frame.height);
     } else {
       // Copy the previous submission even if it is not yet visible. Both
       // copies are ordered by the same D3D11 immediate context.
@@ -159,10 +199,8 @@ class TextureState {
                             static_cast<UINT>(tile.x) + tile.width,
                             static_cast<UINT>(tile.y) + tile.height,
                             1};
-        const auto* pixels = frame.rgba +
-                             static_cast<size_t>(tile.source_y) * pitch +
-                             tile.source_x * 4u;
-        context_->UpdateSubresource(next->texture.Get(), 0, &box, pixels, pitch, 0);
+        UploadPixels(next->texture.Get(), frame, &box, tile.source_x,
+                     tile.source_y, tile.width, tile.height);
       }
     }
 
@@ -176,6 +214,51 @@ class TextureState {
   }
 
  private:
+  void UploadPixels(ID3D11Texture2D* texture, const FrameView& frame,
+                    const D3D11_BOX* box, UINT source_x, UINT source_y,
+                    UINT width, UINT height) {
+    const auto source_stride = static_cast<UINT>(PagaRdpFrameSourceStride(&frame));
+    const auto* pixels = frame.rgba + static_cast<size_t>(source_y) * source_stride +
+                         source_x * 4u;
+    if (frame.pixel_format == PAGA_RDP_PIXEL_BGRA8888) {
+      context_->UpdateSubresource(texture, 0, box, pixels, source_stride, 0);
+      return;
+    }
+    const UINT pitch = width * 4u;
+    const size_t bytes = static_cast<size_t>(pitch) * height;
+    if (bgra_.size() < bytes) bgra_.resize(bytes);
+    // Pack just the dirty rectangle. In particular, a tile need not start
+    // at (0, 0) in the worker's RGBA atlas.
+    for (UINT y = 0; y < height; ++y) {
+      const auto* input = pixels + static_cast<size_t>(y) * source_stride;
+      auto* output = bgra_.data() + static_cast<size_t>(y) * pitch;
+      for (UINT i = 0; i < pitch; i += 4) {
+        output[i] = input[i + 2];
+        output[i + 1] = input[i + 1];
+        output[i + 2] = input[i];
+        output[i + 3] = input[i + 3];
+      }
+    }
+    context_->UpdateSubresource(texture, 0, box, bgra_.data(), pitch, 0);
+  }
+
+  bool InitializePresentShaders() {
+    if (present_vertex_ && present_pixel_) return true;
+    ComPtr<ID3DBlob> vertex, pixel;
+    return SUCCEEDED(D3DCompile(kPresentShader, sizeof(kPresentShader) - 1,
+                               nullptr, nullptr, nullptr, "Vertex", "vs_4_0",
+                               0, 0, vertex.GetAddressOf(), nullptr)) &&
+           SUCCEEDED(D3DCompile(kPresentShader, sizeof(kPresentShader) - 1,
+                               nullptr, nullptr, nullptr, "Pixel", "ps_4_0",
+                               0, 0, pixel.GetAddressOf(), nullptr)) &&
+           SUCCEEDED(device_->CreateVertexShader(
+               vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr,
+               present_vertex_.ReleaseAndGetAddressOf())) &&
+           SUCCEEDED(device_->CreatePixelShader(
+               pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr,
+               present_pixel_.ReleaseAndGetAddressOf()));
+  }
+
   bool Publish(const std::shared_ptr<Snapshot>& snapshot) {
     if (closed.load()) return false;
     std::atomic_store(&latest_, snapshot);
@@ -261,7 +344,7 @@ class TextureState {
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = kSharedFormat;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
@@ -343,7 +426,10 @@ class TextureState {
   UINT pool_width_ = 0;
   UINT pool_height_ = 0;
   size_t cpu_pool_index_ = 0;
-  std::unordered_map<uint64_t, std::shared_ptr<Snapshot>> gpu_cache_;
+  std::vector<uint8_t> bgra_;
+  ComPtr<ID3D11VertexShader> present_vertex_;
+  ComPtr<ID3D11PixelShader> present_pixel_;
+  std::unordered_map<uint64_t, GpuSource> gpu_cache_;
   uint64_t gpu_generation_ = 0;
   std::shared_ptr<Snapshot> submitted_;
   std::shared_ptr<Snapshot> latest_;
@@ -384,7 +470,7 @@ const FlutterDesktopGpuSurfaceDescriptor* Acquire(size_t, size_t,
                 current->height,
                 current->width,
                 current->height,
-                kFlutterDesktopPixelFormatRGBA8888,
+                kFlutterDesktopPixelFormatBGRA8888,
                 [](void* value) { delete static_cast<SnapshotRef*>(value); },
                 retained};
   return &descriptor;

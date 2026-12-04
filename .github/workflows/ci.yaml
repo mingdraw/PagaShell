@@ -485,3 +485,5 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+      - name: Verify Windows VNC texture pixels
+        run: flutter test --no-pub -d windows integration_test/vnc_connection_test.dart --reporter expanded
