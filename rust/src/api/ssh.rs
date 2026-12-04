@@ -2116,29 +2116,37 @@ async fn download_inner(
     tokio::pin!(reads);
     let mut last_emit = transferred;
     let mut last_emit_at = tokio::time::Instant::now();
-    loop {
-        if cancel.is_cancelled() {
-            return Err(anyhow!("传输已取消"));
+    let transfer_result: Result<()> = async {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("传输已取消"));
+            }
+            let Some(bytes) = reads.next().await else {
+                break;
+            };
+            let bytes = bytes.context("读取远程文件失败")?;
+            local.write_all(&bytes).await.context("写入本地文件失败")?;
+            transferred += bytes.len() as u64;
+            if transferred - last_emit >= PROGRESS_EMIT_EVERY
+                || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+            {
+                last_emit = transferred;
+                last_emit_at = tokio::time::Instant::now();
+                progress(TransferProgress {
+                    transferred,
+                    total,
+                    completed: false,
+                });
+            }
         }
-        let Some(bytes) = reads.next().await else {
-            break;
-        };
-        let bytes = bytes.context("读取远程文件失败")?;
-        local.write_all(&bytes).await.context("写入本地文件失败")?;
-        transferred += bytes.len() as u64;
-        if transferred - last_emit >= PROGRESS_EMIT_EVERY
-            || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-        {
-            last_emit = transferred;
-            last_emit_at = tokio::time::Instant::now();
-            progress(TransferProgress {
-                transferred,
-                total,
-                completed: false,
-            });
-        }
+        Ok(())
     }
-    local.flush().await.context("写入本地文件失败")?;
+    .await;
+    // Tokio can still have a local write pending when a remote read fails or
+    // the transfer is canceled. Finish it before exposing the file for retry.
+    let flush_result = local.flush().await.context("写入本地文件失败");
+    transfer_result?;
+    flush_result?;
     let source_after = transfer_io(cancel, sftp.session.stat(remote_path))
         .await
         .context("读取远程文件信息失败")?
