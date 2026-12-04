@@ -2,6 +2,7 @@ pub mod agent_ops;
 pub mod desktop;
 pub mod docker;
 pub mod firewall;
+pub mod local_terminal;
 pub mod network_ports;
 pub mod page;
 pub mod proxy;

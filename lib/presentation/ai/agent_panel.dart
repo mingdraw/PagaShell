@@ -13,18 +13,20 @@ import '../../application/ai/ai_settings_controller.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/ai_model.dart';
+import '../../domain/entities/settings_tab.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_list_row.dart';
 import '../components/app_menu.dart';
+import '../components/app_panel_drill_down.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../settings/settings_dialog.dart';
+import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'agent_action_cards.dart';
-import 'agent_history_dialog.dart';
+import 'agent_history_view.dart';
 import 'agent_input_controller.dart';
 import 'agent_message_body.dart';
 import 'agent_session_input.dart';
@@ -47,6 +49,21 @@ class AgentPanelState extends State<AgentPanel> {
   final _modelPopover = shadcn.OverlayController();
   bool _bottomScheduled = false;
   bool _confirmingFullAccess = false;
+  bool _showingHistory = false;
+
+  void _showHistory() {
+    _modelPopover.close();
+    _focus.unfocus();
+    setState(() => _showingHistory = true);
+  }
+
+  void _closeHistory({bool clearDraft = false}) {
+    if (clearDraft) _input.clear();
+    setState(() => _showingHistory = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_showingHistory) _focus.requestFocus();
+    });
+  }
 
   @override
   void initState() {
@@ -137,7 +154,11 @@ class AgentPanelState extends State<AgentPanel> {
       text: updated,
       selection: TextSelection.collapsed(offset: updated.length),
     );
-    _focus.requestFocus();
+    if (_showingHistory) {
+      _closeHistory();
+    } else {
+      _focus.requestFocus();
+    }
   }
 
   void _send() {
@@ -169,321 +190,318 @@ class AgentPanelState extends State<AgentPanel> {
     return ColoredBox(
       key: const ValueKey('agent-panel'),
       color: AppTheme.sidebar(context),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-            child: Row(
-              children: [
-                const AppIcon(AppIcons.bot, size: 17),
-                const SizedBox(width: 8),
-                Text(
-                  'AI助手'.tr,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const Spacer(),
-                AppIconButton(
-                  key: const ValueKey('agent-history'),
-                  semanticLabel: '历史对话'.tr,
-                  tooltip: '历史对话'.tr,
-                  icon: const AppIcon(
-                    AppIcons.history,
-                    size: AppTheme.toolbarIconSize,
-                  ),
-                  onPressed: () async {
-                    if (await showAgentHistory(_agent) == true && mounted) {
-                      _input.clear();
-                      _focus.requestFocus();
-                    }
-                  },
-                ),
-                AppIconButton(
-                  key: const ValueKey('agent-new-chat'),
-                  semanticLabel: '新对话'.tr,
-                  tooltip: '新对话'.tr,
-                  icon: const AppIcon(
-                    AppIcons.squarePen,
-                    size: AppTheme.toolbarIconSize,
-                  ),
-                  onPressed: () {
-                    _agent.clear();
-                    _input.clear();
-                  },
-                ),
-                AppIconButton(
-                  semanticLabel: 'AI 设置'.tr,
-                  tooltip: 'AI 设置'.tr,
-                  icon: const AppIcon(
-                    AppIcons.settings2,
-                    size: AppTheme.toolbarIconSize,
-                  ),
-                  onPressed: () => unawaited(showSettingsDialog(ai: true)),
-                ),
-              ],
-            ),
-          ),
-          Obx(
-            () => _agent.historyError.value == null
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: shadcn.GhostButton(
-                      onPressed: () => showAgentHistory(_agent),
-                      child: Text(
-                        _agent.historyError.value!.tr,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: colors.destructive,
-                        ),
-                      ),
-                    ),
-                  ),
-          ),
-          const SizedBox(height: 6),
-          Obx(
-            () => !_agent.historyTrimmed.value
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 4,
-                    ),
-                    child: Text(
-                      '较早的对话已移出模型上下文，聊天内容仍可查看'.tr,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colors.mutedForeground,
-                      ),
-                    ),
-                  ),
-          ),
-          Expanded(
-            child: Obx(() {
-              final entries = _agent.entries.toList();
-              if (entries.isEmpty) return _welcome();
-              final rows = <List<AgentEntry>>[];
-              for (final entry in entries) {
-                if (entry.kind.isActivity &&
-                    rows.isNotEmpty &&
-                    rows.last.first.kind.isActivity) {
-                  rows.last.add(entry);
-                } else {
-                  rows.add([entry]);
-                }
-              }
-              final rowIndices = {
-                for (var i = 0; i < rows.length; i++)
-                  ObjectKey(rows[i].first): i,
-              };
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  NotificationListener<ScrollMetricsNotification>(
-                    onNotification: (notification) {
-                      if (notification.depth == 0 &&
-                          notification.metrics.extentAfter > 0) {
-                        _scheduleScrollToBottom();
-                      }
-                      return false;
-                    },
-                    child: ListView.builder(
-                      key: const ValueKey('agent-messages'),
-                      controller: _scroll,
-                      padding: const EdgeInsets.all(12),
-                      itemCount: rows.length,
-                      findChildIndexCallback: (key) => rowIndices[key],
-                      itemBuilder: (context, index) {
-                        final row = rows[index];
-                        return row.first.kind.isActivity
-                            ? _AgentActivityTimeline(
-                                key: ObjectKey(row.first),
-                                entries: row,
-                              )
-                            : KeyedSubtree(
-                                key: ObjectKey(row.first),
-                                child: _entry(row.single),
-                              );
-                      },
-                    ),
-                  ),
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 10,
-                    child: ValueListenableBuilder<bool>(
-                      valueListenable: _stickToBottom,
-                      builder: (context, sticky, child) =>
-                          sticky ? const SizedBox.shrink() : child!,
-                      child: Center(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: AppTheme.surface(context),
-                            borderRadius: BorderRadius.circular(16),
-                            boxShadow: const [
-                              BoxShadow(
-                                color: Color(0x33000000),
-                                blurRadius: 8,
-                              ),
-                            ],
-                          ),
-                          child: shadcn.OutlineButton(
-                            key: const ValueKey('agent-scroll-bottom'),
-                            size: shadcn.ButtonSize.small,
-                            onPressed: _scrollToBottom,
-                            leading: const AppIcon(
-                              AppIcons.arrowDown,
-                              size: 13,
-                            ),
-                            child: Text('回到底部'.tr),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              );
-            }),
-          ),
-          Obx(
-            () => _agent.busy.value
-                ? Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-                    child: Row(
-                      children: [
-                        _agent.waitingForApproval.value
-                            ? const AppIcon(AppIcons.shieldCheck, size: 12)
-                            : const SizedBox(
-                                width: 12,
-                                height: 12,
-                                child: shadcn.CircularProgressIndicator(),
-                              ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _agent.queuedCount == 0
-                                ? _agent.activity.value.tr
-                                : '${_agent.activity.value.tr} · ${'@count 条消息排队中'.trParams({'count': '${_agent.queuedCount}'})}',
-                            key: const ValueKey('agent-activity'),
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        shadcn.OutlineButton(
-                          key: const ValueKey('agent-stop'),
-                          onPressed: _agent.stop,
-                          size: shadcn.ButtonSize.small,
-                          child: Text('停止'.tr),
-                        ),
-                      ],
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
-          Obx(
-            () => !_agent.canContinueTurn.value
-                ? const SizedBox.shrink()
-                : Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '已达到单轮工具步数上限（24 步），已保留完成的步骤。'.tr,
-                            style: const TextStyle(fontSize: 11),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        shadcn.OutlineButton(
-                          key: const ValueKey('agent-continue'),
-                          size: shadcn.ButtonSize.small,
-                          onPressed: () => unawaited(_agent.continueLastTurn()),
-                          child: Text('继续执行'.tr),
-                        ),
-                      ],
-                    ),
-                  ),
-          ),
-          _AgentRequestNotice(agent: _agent),
-          Container(
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: AppTheme.border(context))),
-            ),
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Obx(
-                  () => _agent.modesError.value == null
-                      ? const SizedBox.shrink()
-                      : Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                _agent.modesError.value!.tr,
-                                key: const ValueKey('agent-modes-error'),
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: colors.destructive,
-                                ),
-                              ),
-                            ),
-                            shadcn.GhostButton(
-                              onPressed: _agent.retryModes,
-                              size: shadcn.ButtonSize.small,
-                              child: Text('重试'.tr),
-                            ),
-                          ],
-                        ),
-                ),
-                CallbackShortcuts(
-                  bindings: {
-                    const SingleActivator(
-                      LogicalKeyboardKey.enter,
-                      control: true,
-                    ): _send,
-                    const SingleActivator(LogicalKeyboardKey.enter, meta: true):
-                        _send,
-                  },
-                  child: Obx(() {
-                    final hasApi = settings.state.value.apiConfig != null;
-                    final queuing = _agent.busy.value;
-                    return AgentSessionInput(
-                      agent: _agent,
-                      controller: _input,
-                      focusNode: _focus,
-                      onSend: _send,
-                      modeControls: _ComposerControlsRow(
-                        spacing: 6,
-                        minModelWidth: 36,
-                        children: [
-                          _modelSelector(),
-                          _reasoningSelector(),
-                          _accessSelector(),
-                        ],
-                      ),
-                      sendButton: ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: _input,
-                        builder: (context, value, _) {
-                          final canSend =
-                              hasApi && value.text.trim().isNotEmpty;
-                          return shadcn.PrimaryButton(
-                            key: const ValueKey('agent-send'),
-                            onPressed: canSend ? _send : null,
-                            size: shadcn.ButtonSize.small,
-                            child: Text((queuing ? '加入队列' : '发送').tr),
-                          );
-                        },
-                      ),
-                    );
-                  }),
-                ),
-              ],
-            ),
-          ),
-        ],
+      child: AppPanelDrillDown(
+        panel: _conversation(settings, colors),
+        details: _showingHistory
+            ? AgentHistoryView(
+                agent: _agent,
+                onBack: _closeHistory,
+                onOpened: () => _closeHistory(clearDraft: true),
+                onNewChat: () {
+                  _agent.clear();
+                  _closeHistory(clearDraft: true);
+                },
+              )
+            : null,
       ),
     );
   }
+
+  Widget _conversation(
+    AiSettingsController settings,
+    shadcn.ColorScheme colors,
+  ) => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+        child: Row(
+          children: [
+            const AppIcon(AppIcons.bot, size: 17),
+            const SizedBox(width: 8),
+            Text(
+              'AI助手'.tr,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const Spacer(),
+            AppIconButton(
+              key: const ValueKey('agent-history'),
+              semanticLabel: '历史对话'.tr,
+              tooltip: '历史对话'.tr,
+              icon: const AppIcon(
+                AppIcons.history,
+                size: AppTheme.toolbarIconSize,
+              ),
+              onPressed: _showHistory,
+            ),
+            AppIconButton(
+              key: const ValueKey('agent-new-chat'),
+              semanticLabel: '新对话'.tr,
+              tooltip: '新对话'.tr,
+              icon: const AppIcon(
+                AppIcons.squarePen,
+                size: AppTheme.toolbarIconSize,
+              ),
+              onPressed: () {
+                _agent.clear();
+                _input.clear();
+              },
+            ),
+            AppIconButton(
+              semanticLabel: 'AI 设置'.tr,
+              tooltip: 'AI 设置'.tr,
+              icon: const AppIcon(
+                AppIcons.settings2,
+                size: AppTheme.toolbarIconSize,
+              ),
+              onPressed: () => openSettingsPage(tab: SettingsTab.ai),
+            ),
+          ],
+        ),
+      ),
+      Obx(
+        () => _agent.historyError.value == null
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: shadcn.GhostButton(
+                  onPressed: _showHistory,
+                  child: Text(
+                    _agent.historyError.value!.tr,
+                    style: TextStyle(fontSize: 11, color: colors.destructive),
+                  ),
+                ),
+              ),
+      ),
+      const SizedBox(height: 6),
+      Obx(
+        () => !_agent.historyTrimmed.value
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 4,
+                ),
+                child: Text(
+                  '较早的对话已移出模型上下文，聊天内容仍可查看'.tr,
+                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                ),
+              ),
+      ),
+      Expanded(
+        child: Obx(() {
+          final entries = _agent.entries.toList();
+          if (entries.isEmpty) return _welcome();
+          final rows = <List<AgentEntry>>[];
+          for (final entry in entries) {
+            if (entry.kind.isActivity &&
+                rows.isNotEmpty &&
+                rows.last.first.kind.isActivity) {
+              rows.last.add(entry);
+            } else {
+              rows.add([entry]);
+            }
+          }
+          final rowIndices = {
+            for (var i = 0; i < rows.length; i++) ObjectKey(rows[i].first): i,
+          };
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              NotificationListener<ScrollMetricsNotification>(
+                onNotification: (notification) {
+                  if (notification.depth == 0 &&
+                      notification.metrics.extentAfter > 0) {
+                    _scheduleScrollToBottom();
+                  }
+                  return false;
+                },
+                child: ListView.builder(
+                  key: const ValueKey('agent-messages'),
+                  controller: _scroll,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: rows.length,
+                  findChildIndexCallback: (key) => rowIndices[key],
+                  itemBuilder: (context, index) {
+                    final row = rows[index];
+                    return row.first.kind.isActivity
+                        ? _AgentActivityTimeline(
+                            key: ObjectKey(row.first),
+                            entries: row,
+                          )
+                        : KeyedSubtree(
+                            key: ObjectKey(row.first),
+                            child: _entry(row.single),
+                          );
+                  },
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 10,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _stickToBottom,
+                  builder: (context, sticky, child) =>
+                      sticky ? const SizedBox.shrink() : child!,
+                  child: Center(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: AppTheme.surface(context),
+                        borderRadius: BorderRadius.circular(16),
+                        boxShadow: const [
+                          BoxShadow(color: Color(0x33000000), blurRadius: 8),
+                        ],
+                      ),
+                      child: shadcn.OutlineButton(
+                        key: const ValueKey('agent-scroll-bottom'),
+                        size: shadcn.ButtonSize.small,
+                        onPressed: _scrollToBottom,
+                        leading: const AppIcon(AppIcons.arrowDown, size: 13),
+                        child: Text('回到底部'.tr),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }),
+      ),
+      Obx(
+        () => _agent.busy.value
+            ? Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+                child: Row(
+                  children: [
+                    _agent.waitingForApproval.value
+                        ? const AppIcon(AppIcons.shieldCheck, size: 12)
+                        : const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: shadcn.CircularProgressIndicator(),
+                          ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _agent.queuedCount == 0
+                            ? _agent.activity.value.tr
+                            : '${_agent.activity.value.tr} · ${'@count 条消息排队中'.trParams({'count': '${_agent.queuedCount}'})}',
+                        key: const ValueKey('agent-activity'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    shadcn.OutlineButton(
+                      key: const ValueKey('agent-stop'),
+                      onPressed: _agent.stop,
+                      size: shadcn.ButtonSize.small,
+                      child: Text('停止'.tr),
+                    ),
+                  ],
+                ),
+              )
+            : const SizedBox.shrink(),
+      ),
+      Obx(
+        () => !_agent.canContinueTurn.value
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '已达到单轮工具步数上限（24 步），已保留完成的步骤。'.tr,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    shadcn.OutlineButton(
+                      key: const ValueKey('agent-continue'),
+                      size: shadcn.ButtonSize.small,
+                      onPressed: () => unawaited(_agent.continueLastTurn()),
+                      child: Text('继续执行'.tr),
+                    ),
+                  ],
+                ),
+              ),
+      ),
+      _AgentRequestNotice(agent: _agent),
+      Container(
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: AppTheme.border(context))),
+        ),
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Obx(
+              () => _agent.modesError.value == null
+                  ? const SizedBox.shrink()
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _agent.modesError.value!.tr,
+                            key: const ValueKey('agent-modes-error'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.destructive,
+                            ),
+                          ),
+                        ),
+                        shadcn.GhostButton(
+                          onPressed: _agent.retryModes,
+                          size: shadcn.ButtonSize.small,
+                          child: Text('重试'.tr),
+                        ),
+                      ],
+                    ),
+            ),
+            CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.enter, control: true):
+                    _send,
+                const SingleActivator(LogicalKeyboardKey.enter, meta: true):
+                    _send,
+              },
+              child: Obx(() {
+                final hasApi = settings.state.value.apiConfig != null;
+                final queuing = _agent.busy.value;
+                return AgentSessionInput(
+                  agent: _agent,
+                  controller: _input,
+                  focusNode: _focus,
+                  onSend: _send,
+                  modeControls: _ComposerControlsRow(
+                    spacing: 6,
+                    minModelWidth: 36,
+                    children: [
+                      _modelSelector(),
+                      _reasoningSelector(),
+                      _accessSelector(),
+                    ],
+                  ),
+                  sendButton: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _input,
+                    builder: (context, value, _) {
+                      final canSend = hasApi && value.text.trim().isNotEmpty;
+                      return shadcn.PrimaryButton(
+                        key: const ValueKey('agent-send'),
+                        onPressed: canSend ? _send : null,
+                        size: shadcn.ButtonSize.small,
+                        child: Text((queuing ? '加入队列' : '发送').tr),
+                      );
+                    },
+                  ),
+                );
+              }),
+            ),
+          ],
+        ),
+      ),
+    ],
+  );
 
   Future<void> _selectActiveModel(String modelId) async {
     _modelPopover.close();
@@ -497,7 +515,7 @@ class AgentPanelState extends State<AgentPanel> {
   Future<void> _openModelPicker(BuildContext anchorContext) async {
     final current = _agent.currentModel;
     if (current == null) {
-      unawaited(showSettingsDialog(ai: true));
+      openSettingsPage(tab: SettingsTab.ai);
       return;
     }
     if (_modelPopover.hasOpenOverlay) {
@@ -536,7 +554,7 @@ class AgentPanelState extends State<AgentPanel> {
           onSelected: (id) => unawaited(_selectActiveModel(id)),
           onOpenSettings: () {
             _modelPopover.close();
-            unawaited(showSettingsDialog(ai: true));
+            openSettingsPage(tab: SettingsTab.ai);
           },
         ),
       ),
@@ -911,7 +929,7 @@ class AgentPanelState extends State<AgentPanel> {
             () => Get.find<AiSettingsController>().state.value.apiConfig == null
                 ? shadcn.OutlineButton(
                     key: const ValueKey('agent-configure-model'),
-                    onPressed: () => unawaited(showSettingsDialog(ai: true)),
+                    onPressed: () => openSettingsPage(tab: SettingsTab.ai),
                     child: Text('配置 AI 模型'.tr),
                   )
                 : const SizedBox.shrink(),

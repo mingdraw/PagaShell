@@ -20,7 +20,6 @@ import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
-import 'package:pagashell/presentation/ai/agent_history_dialog.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/identities/identity_manager_dialog.dart';
 import 'package:pagashell/presentation/navigation/app_navigation.dart';
@@ -28,7 +27,7 @@ import 'package:pagashell/presentation/navigation/app_notice.dart';
 import 'package:pagashell/presentation/rdp/rdp_certificate_prompt.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_input_queue.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
 import 'package:pagashell/presentation/terminal/docker_manager_panel.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -36,6 +35,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/fake_rdp_engine.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 class _SingleComposeSource
@@ -202,7 +202,7 @@ void main() {
 
     expect(Get.isDialogOpen, isFalse);
     expect(find.byType(HostEditDialog), findsNothing);
-    expect(find.byType(SettingsDialog), findsNothing);
+    expect(find.byType(SettingsPage), findsNothing);
 
     await sessions.closeAll();
     await tester.pumpAndSettle();
@@ -276,7 +276,7 @@ void main() {
     ]);
   });
 
-  testWidgets('AI 设置页异步同步已保存协议并保持取消在左、保存在右的按钮顺序', (tester) async {
+  testWidgets('AI 设置页回填协议，测试连接和保存位于模型卡片底部', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -296,18 +296,33 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    unawaited(showSettingsDialog(ai: true));
+    openSettingsPage(tab: SettingsTab.ai);
     await tester.pumpAndSettle();
 
     expect(find.text(AiApiFormat.anthropic.label), findsOneWidget);
-    final closeCenter = tester.getCenter(find.text('关闭'));
+    final testCenter = tester.getCenter(
+      find.byKey(const ValueKey('ai-model-test')),
+    );
     final saveCenter = tester.getCenter(
       find.byKey(const ValueKey('ai-model-save')),
     );
-    expect(closeCenter.dx, lessThan(saveCenter.dx));
+    expect(testCenter.dx, lessThan(saveCenter.dx));
+    expect(
+      saveCenter.dy,
+      greaterThan(
+        tester.getBottomLeft(find.byKey(const ValueKey('ai-model-id'))).dy,
+      ),
+    );
+    expect(
+      saveCenter.dy,
+      lessThan(
+        tester
+            .getTopLeft(find.byKey(const ValueKey('mcp-settings-section')))
+            .dy,
+      ),
+    );
 
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 
   testWidgets('侧边栏删除服务与网关需二次确认，取消保留、确认删除', (tester) async {
@@ -416,7 +431,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('540px 最小窗口高度下历史对话与凭证管理弹窗不溢出，VNC 凭证副标题不出现多余分隔符', (tester) async {
+  testWidgets('540px 最小窗口高度下历史侧栏与凭证管理弹窗不溢出，VNC 凭证副标题正确', (tester) async {
     tester.view.physicalSize = const Size(800, 540);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -444,6 +459,10 @@ void main() {
     AppNavigation.closeDialog<void>();
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-history')));
+    await tester.pumpAndSettle();
     final agent = Get.find<AgentController>();
     final now = DateTime(2026, 11, 18, 12, 0);
     agent.conversations.assignAll([
@@ -456,11 +475,10 @@ void main() {
         messageCount: 1,
       ),
     ]);
-    unawaited(showAgentHistory(agent));
     await tester.pumpAndSettle();
     expect(find.text('小窗高度测试对话'), findsOneWidget);
     expect(tester.takeException(), isNull);
-    AppNavigation.closeDialog<void>();
+    await tester.tap(find.byKey(const ValueKey('agent-history-back')));
     await tester.pumpAndSettle();
   });
 

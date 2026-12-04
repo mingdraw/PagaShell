@@ -8,12 +8,12 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
-import 'package:pagashell/presentation/navigation/app_navigation.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(() {
@@ -23,7 +23,7 @@ void main() {
     Get.clearTranslations();
   });
 
-  testWidgets('设置弹窗包含代理 Tab，支持自动、关闭和手动设置（协议/地址/可选用户名密码）', (tester) async {
+  testWidgets('设置的代理分类支持自动、关闭和手动设置（协议/地址/可选用户名密码）', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -36,16 +36,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    unawaited(showSettingsDialog());
+    openSettingsPage();
     await tester.pumpAndSettle();
 
-    expect(find.text('通用'), findsOneWidget);
-    expect(find.text('代理'), findsOneWidget);
-    expect(find.text('AI 设置'), findsOneWidget);
-    expect(find.text('关于'), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.general), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.proxy), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.ai), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.about), findsOneWidget);
 
-    await tester.tap(find.text('代理'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.proxy);
 
     expect(find.byKey(const ValueKey('proxy-settings')), findsOneWidget);
     expect(find.byKey(const ValueKey('proxy-save')), findsOneWidget);
@@ -144,13 +143,10 @@ void main() {
     expect(settingsRepo.proxySettings.mode, AppProxyMode.auto);
     expect(settingsRepo.proxySettings.address, '127.0.0.1:1080');
 
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 
-  testWidgets('showSettingsDialog(ai: true) 仍打开 AI 设置，英文界面正常翻译', (
-    tester,
-  ) async {
+  testWidgets('设置深链直达 AI 和代理分类，英文界面正常翻译', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -161,11 +157,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    unawaited(showSettingsDialog(ai: true));
+    openSettingsPage(tab: SettingsTab.ai);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('ai-model-url')), findsOneWidget);
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
 
     await tester.runAsync(() async {
       unawaited(Get.updateLocale(AppTranslations.englishLocale));
@@ -173,9 +167,14 @@ void main() {
     });
     await tester.pumpAndSettle();
 
-    unawaited(showSettingsDialog(proxy: true));
+    openSettingsPage(tab: SettingsTab.proxy);
     await tester.pumpAndSettle();
-    expect(find.text('Proxy'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('settings-page-title')))
+          .data,
+      'Proxy',
+    );
     expect(find.text('Proxy mode'), findsOneWidget);
     expect(find.text('Auto'), findsOneWidget);
     expect(find.text('Manual'), findsOneWidget);
@@ -189,11 +188,10 @@ void main() {
       AppProxyMode.auto,
     );
 
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 
-  testWidgets('短窗口滚动设置内容时页签保持可见，可直接切换到终端', (tester) async {
+  testWidgets('滚动内容时导航固定，分类保留滚动位置，窄窗改为顶部导航', (tester) async {
     tester.view.physicalSize = const Size(960, 540);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -202,13 +200,16 @@ void main() {
       PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
     );
     await tester.pumpAndSettle();
-    unawaited(showSettingsDialog(proxy: true));
+    openSettingsPage(tab: SettingsTab.proxy);
     await tester.pumpAndSettle();
     await tester.tap(find.text('手动设置'));
     await tester.pumpAndSettle();
 
     final tabs = find.byKey(const ValueKey('settings-tabs'));
-    final terminal = find.descendant(of: tabs, matching: find.text('终端'));
+    expect(
+      tester.widget<SingleChildScrollView>(tabs).scrollDirection,
+      Axis.vertical,
+    );
     final before = tester.getTopLeft(tabs);
     final content = find.ancestor(
       of: find.byKey(const ValueKey('proxy-address')),
@@ -218,11 +219,30 @@ void main() {
     expect(position.maxScrollExtent, greaterThan(0));
     position.jumpTo(position.maxScrollExtent);
     await tester.pumpAndSettle();
+    final proxyScrollOffset = position.pixels;
     expect(tester.getTopLeft(tabs), before);
-    await tester.tap(terminal);
-    await tester.pumpAndSettle();
-    expect(find.byType(SettingsDialog), findsOneWidget);
+    await tapSettingsNav(tester, SettingsTab.terminal);
+    expect(find.byType(SettingsPage), findsOneWidget);
     expect(find.byKey(const ValueKey('proxy-address')), findsNothing);
+    await tapSettingsNav(tester, SettingsTab.proxy);
+    expect(
+      tester.state<ScrollableState>(content).position.pixels,
+      proxyScrollOffset,
+    );
+
+    tester.view.physicalSize = const Size(860, 540);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<SingleChildScrollView>(tabs).scrollDirection,
+      Axis.horizontal,
+    );
+    await tapSettingsNav(tester, SettingsTab.terminal);
+    expect(
+      tester.getRect(tabs).bottom,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey('settings-page-title'))).dy,
+      ),
+    );
     expect(tester.takeException(), isNull);
   });
 }

@@ -1,6 +1,8 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/entities/sidebar_state.dart';
+
 /// 应用外壳使用 shadcn Neutral 主题；终端配色独立。
 abstract final class AppTheme {
   static const Color terminalBackground = Color(0xFF09090B);
@@ -79,6 +81,8 @@ abstract final class AppTheme {
       : const Color(0xFF1D4ED8);
 
   static const double sessionPaneTopMargin = 4;
+  static const double sessionTabBarHeight =
+      windowHeaderHeight - sessionPaneTopMargin;
   static const double sessionTabMinWidth = 150;
   static const Duration sessionTabScrollDuration = Duration(milliseconds: 180);
   static const double macSessionPaneRadius = 16;
@@ -91,16 +95,10 @@ abstract final class AppTheme {
         : theme.borderRadiusLg;
   }
 
-  // 跟随 shadcn 默认标签栏高度，随界面密度与缩放调整按钮尺寸。
-  static double windowHeaderControlSize(BuildContext context) {
-    final theme = shadcn.Theme.of(context);
-    return theme.density.baseContainerPadding * theme.scaling * 2;
-  }
-
-  static const double defaultWindowToolbarHeight = 32;
-  static const double windowHeaderHeight =
-      defaultWindowToolbarHeight + sessionPaneTopMargin * 2;
+  static const double windowHeaderHeight = 36;
+  static const double windowToolbarButtonSize = 28;
   static const double macWindowControlsWidth = 76;
+  static const double macWindowToolbarRightInset = 4;
   static const double windowButtonWidth = 46;
 
   static double captionButtonWidth(BuildContext context) =>
@@ -128,12 +126,21 @@ abstract final class AppTheme {
   );
   static const double serverStatusCoreLabelWidth = 48;
   static const double serverStatusCoreValueWidth = 44;
-  static const double serverStatusDefaultWidth = 320;
-  static const double serverStatusMinWidth = 220;
-  static const double serverStatusMaxWidth = 520;
-  static const double terminalQuickCommandsDefaultHeight = 200;
-  static const double terminalQuickCommandsMinHeight = 128;
-  static const double terminalQuickCommandsMaxHeight = 420;
+  static const double serverStatusDefaultWidth =
+      SidebarState.defaultTerminalSidePanelWidth;
+  static const double serverStatusMinWidth =
+      SidebarState.minTerminalSidePanelWidth;
+  static const double serverStatusMaxWidth =
+      SidebarState.maxTerminalSidePanelWidth;
+  static const double terminalInspectorMinWidth = 250;
+  static const double terminalInspectorWidth = 320;
+  static const double terminalInspectorStackMinHeight = 300;
+  static const double terminalQuickCommandsDefaultHeight =
+      SidebarState.defaultTerminalBottomPanelHeight;
+  static const double terminalQuickCommandsMinHeight =
+      SidebarState.minTerminalBottomPanelHeight;
+  static const double terminalQuickCommandsMaxHeight =
+      SidebarState.maxTerminalBottomPanelHeight;
   static const double terminalQuickCommandsExpandMinHeight = 240;
   static const double fileSizeColumnWidth = 64;
   static const double fileModifiedColumnWidth = 140;
@@ -143,6 +150,7 @@ abstract final class AppTheme {
   static const double fileToolbarCompactWidth = 420;
   static const double fileToolbarButtonSize = 28;
   static const double fileToolbarCompactButtonSize = 22;
+  static const double filePathRecentLabelMinWidth = 220;
   static const double fileToolbarBadgeWidth = 40;
   static const double fileBrowserMinHeight = 180;
   static const double fileSelectionGutter = 8;
@@ -168,11 +176,11 @@ abstract final class AppTheme {
   static const double sidebarMaxWidth = 420;
   static const double sidebarResizeWidth = 5;
   static const double sidebarFooterHeight = 40;
-  static const double settingsDialogMaxWidth = 660;
-  static const EdgeInsets settingsTabPadding = EdgeInsets.symmetric(
-    horizontal: 8,
-    vertical: 6,
-  );
+  static const double settingsNavWidth = 176;
+  static const double settingsCompactBreakpoint = 640;
+  static const double settingsContentMaxWidth = 720;
+  static const double settingsWideContentMaxWidth = 840;
+  static const double settingsAboutHeaderMinWidth = 400;
   static const double proxyModeCardWidth = 320;
   static const double proxyExportDialogMaxWidth = 840;
   static const double agentMinWidth = 300;

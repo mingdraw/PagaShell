@@ -20,7 +20,11 @@ class _SessionRuntime {
   Completer<({String password, String? username})?>? passwordDecision;
   StreamSubscription<Object?>? outputSubscription;
   Future<void>? shellCleanup;
+  Future<void>? localOpening;
+  LocalTerminalProcess? localTerminal;
   Future<SshEngineSession>? fileTransferReconnect;
+  Future<void>? dockerLogsOpening;
+  _DockerLogsConnection? dockerLogs;
   Future<void>? proxyCleanup;
   Completer<void>? proxyStarting;
   DynamicProxySession? proxyHandle;
@@ -57,5 +61,36 @@ class _SessionRuntime {
     final cancellation = outputSubscription?.cancel();
     outputSubscription = null;
     return cancellation;
+  }
+}
+
+/// A log tab owns both handles. A stop, a stream ending and a tab close
+/// can race, so all three share one cleanup.
+class _DockerLogsConnection {
+  _DockerLogsConnection(this.ssh, this.logs) : output = logs.output;
+
+  final SshEngineSession ssh;
+  final DockerLogSession logs;
+  final Stream<String> output;
+  Future<void>? _closing;
+
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    try {
+      await logs.close();
+    } on Object {
+      // The remote log channel may have already ended.
+    } finally {
+      await _closeDockerLogSsh(ssh);
+    }
+  }
+}
+
+Future<void> _closeDockerLogSsh(SshEngineSession ssh) async {
+  try {
+    await ssh.close();
+  } on Object {
+    // The underlying connection may have already closed.
   }
 }

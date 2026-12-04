@@ -10,6 +10,7 @@ import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
+import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
@@ -17,10 +18,10 @@ import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'docker_compose_dialog.dart';
 import 'docker_container_dialog.dart';
-import 'docker_details_dialog.dart';
+import 'docker_details_view.dart';
 import 'docker_image_dialog.dart';
-import 'docker_logs_dialog.dart';
 import 'docker_resource_labels.dart';
+import 'operations_details_scaffold.dart';
 import 'panel_refresh_pause_button.dart';
 import 'terminal_search_field.dart';
 
@@ -28,13 +29,19 @@ class DockerManagerPanel extends StatefulWidget {
   const DockerManagerPanel({
     required this.source,
     required this.active,
+    this.selectedHost = true,
     this.onOpenTerminal,
+    this.onOpenLogs,
+    this.onShowDetails,
     super.key,
   });
 
   final DockerManagerSource? source;
   final bool active;
+  final bool selectedHost;
   final Future<void> Function(DockerResource)? onOpenTerminal;
+  final Future<void> Function(DockerResource)? onOpenLogs;
+  final ShowOperationsDetails? onShowDetails;
 
   @override
   State<DockerManagerPanel> createState() => _DockerManagerPanelState();
@@ -49,9 +56,8 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
   final _scroll = {
     for (final kind in DockerResourceKind.values) kind: ScrollController(),
   };
-  bool _showingDetails = false;
+  DockerResource? _detailResource;
   bool _showingAction = false;
-  bool _showingLogs = false;
   final _opening = <String>{};
 
   @override
@@ -83,7 +89,9 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
   @override
   void didUpdateWidget(DockerManagerPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.selectedHost) _detailResource = null;
     if (!identical(oldWidget.source, widget.source)) {
+      _detailResource = null;
       _controller?.onClose();
       _createController();
     } else {
@@ -107,49 +115,87 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
   Widget build(BuildContext context) => ColoredBox(
     key: const ValueKey('docker-manager-panel'),
     color: AppTheme.terminalBackground,
-    child: Column(
-      children: [
-        SizedBox(
-          height: 44,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-            child: Row(
-              children: [
-                const AppIcon(
-                  AppIcons.container,
-                  size: 15,
-                  color: AppTheme.serverStatusCpuColor,
+    child: widget.onShowDetails != null
+        ? _list()
+        : AppPanelDrillDown(
+            panel: _list(),
+            details: switch ((_controller, _detailResource)) {
+              (final controller?, final resource?) => _detailsView(
+                controller,
+                resource,
+                () => setState(() => _detailResource = null),
+              ),
+              _ => null,
+            },
+          ),
+  );
+
+  Widget _detailsView(
+    DockerManagerController controller,
+    DockerResource resource,
+    VoidCallback onBack, {
+    bool fromInspector = false,
+  }) => DockerDetailsView(
+    key: const ValueKey('docker-details-view'),
+    resource: resource,
+    readDetails: (target) =>
+        controller.readDetails(target, fromInspector: fromInspector),
+    onBack: onBack,
+    onOpenTerminal:
+        resource.kind == DockerResourceKind.container &&
+            widget.onOpenTerminal != null
+        ? (target) =>
+              unawaited(_requestTerminal(target, fromInspector: fromInspector))
+        : null,
+    onOpenLogs:
+        resource.kind == DockerResourceKind.container &&
+            widget.onOpenLogs != null
+        ? (target) => unawaited(_showLogs(target, fromInspector: fromInspector))
+        : null,
+  );
+
+  Widget _list() => Column(
+    children: [
+      SizedBox(
+        height: 44,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+          child: Row(
+            children: [
+              const AppIcon(
+                AppIcons.container,
+                size: 15,
+                color: AppTheme.serverStatusCpuColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: _heading()),
+              if (_controller case final controller?) ...[
+                PanelRefreshPauseButton(
+                  key: const ValueKey('docker-manager-pause'),
+                  paused: controller.autoRefreshPaused,
+                  onChanged: controller.setAutoRefreshPaused,
                 ),
-                const SizedBox(width: 8),
-                Expanded(child: _heading()),
-                if (_controller case final controller?) ...[
-                  PanelRefreshPauseButton(
-                    key: const ValueKey('docker-manager-pause'),
-                    paused: controller.autoRefreshPaused,
-                    onChanged: controller.setAutoRefreshPaused,
+                Obx(
+                  () => AppIconButton(
+                    key: const ValueKey('docker-manager-refresh'),
+                    semanticLabel: '刷新 Docker 列表'.tr,
+                    tooltip: '刷新 Docker 列表'.tr,
+                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
+                    onPressed:
+                        controller.current.loading.value ||
+                            controller.busy ||
+                            !widget.active
+                        ? null
+                        : () => unawaited(controller.refreshResources()),
                   ),
-                  Obx(
-                    () => AppIconButton(
-                      key: const ValueKey('docker-manager-refresh'),
-                      semanticLabel: '刷新 Docker 列表'.tr,
-                      tooltip: '刷新 Docker 列表'.tr,
-                      icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                      onPressed:
-                          controller.current.loading.value ||
-                              controller.busy ||
-                              !widget.active
-                          ? null
-                          : () => unawaited(controller.refreshResources()),
-                    ),
-                  ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
         ),
-        Expanded(child: _body()),
-      ],
-    ),
+      ),
+      Expanded(child: _body()),
+    ],
   );
 
   Widget _heading() {
@@ -530,7 +576,7 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
                           available && !_opening.contains(resource.identity),
                       items: [
                         ('container-terminal', '终端'.tr),
-                        if (widget.source is DockerLogsSource)
+                        if (widget.onOpenLogs != null)
                           ('container-logs', '查看实时日志'.tr),
                         ('container-upgrade', '升级'.tr),
                         ('delete', '删除'.tr),
@@ -644,20 +690,11 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
     );
   }
 
-  Future<void> _showLogs(DockerResource resource) async {
-    final source = widget.source;
-    if (_showingLogs || !widget.active || source is! DockerLogsSource) return;
-    _showingLogs = true;
-    try {
-      await AppNavigation.dialog<void>(
-        DockerLogsDialog(
-          container: resource,
-          source: source as DockerLogsSource,
-        ),
-      );
-    } finally {
-      _showingLogs = false;
-    }
+  Future<void> _showLogs(
+    DockerResource resource, {
+    bool fromInspector = false,
+  }) async {
+    if (widget.active || fromInspector) await widget.onOpenLogs?.call(resource);
   }
 
   Widget _cardButton(
@@ -840,24 +877,26 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
     DockerManagerController controller,
     DockerResource resource,
   ) async {
-    if (_showingDetails || !widget.active) return;
-    _showingDetails = true;
-    try {
-      await AppNavigation.dialog<void>(
-        DockerDetailsDialog(
-          key: const ValueKey('docker-details-dialog'),
-          resource: resource,
-          readDetails: controller.readDetails,
-        ),
+    if (!widget.active || controller != _controller) return;
+    if (widget.onShowDetails case final show?) {
+      show(
+        controller.source,
+        (onBack) =>
+            _detailsView(controller, resource, onBack, fromInspector: true),
       );
-    } finally {
-      _showingDetails = false;
+      return;
     }
+    setState(() => _detailResource = resource);
   }
 
-  Future<void> _requestTerminal(DockerResource resource) async {
+  Future<void> _requestTerminal(
+    DockerResource resource, {
+    bool fromInspector = false,
+  }) async {
     final open = widget.onOpenTerminal;
-    if (open == null || !widget.active || !_opening.add(resource.identity)) {
+    if (open == null ||
+        (!widget.active && !fromInspector) ||
+        !_opening.add(resource.identity)) {
       return;
     }
     setState(() {});

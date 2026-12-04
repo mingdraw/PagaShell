@@ -53,6 +53,9 @@ class _InMemoryKnownHosts implements KnownHostRepository {
   }
 
   @override
+  Future<List<SshHostKey>> listAll() async => _store.values.toList();
+
+  @override
   Future<SshHostKey?> find(
     String hostname,
     int port, {

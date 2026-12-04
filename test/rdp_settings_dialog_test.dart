@@ -5,12 +5,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
-import 'package:pagashell/presentation/navigation/app_navigation.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(() {
@@ -38,7 +38,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     });
     await tester.pumpAndSettle();
-    unawaited(showSettingsDialog());
+    openSettingsPage();
     await tester.pumpAndSettle();
 
     final tabs = find.byKey(const ValueKey('settings-tabs'));
@@ -57,8 +57,7 @@ void main() {
     expect(performance, findsNothing);
     expect(hardware, findsNothing);
 
-    await tester.tap(find.descendant(of: tabs, matching: find.text('RDP')));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.rdp);
     expect(find.text('Hardware acceleration'), findsOneWidget);
     expect(find.byKey(const ValueKey('rdp-gpu-acceleration')), findsNothing);
     expect(
@@ -80,7 +79,6 @@ void main() {
     expect(repository.rdpHardwareAcceleration, isFalse);
     expect(tester.widget<shadcn.Switch>(performance).value, isFalse);
 
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 }

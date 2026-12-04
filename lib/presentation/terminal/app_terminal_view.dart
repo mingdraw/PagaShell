@@ -18,6 +18,7 @@ import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
+import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 import 'terminal_appearance_style.dart';
 import 'terminal_pane_zoom_intent.dart';
@@ -37,6 +38,7 @@ class AppTerminalView extends StatefulWidget {
     this.onSplitVertical,
     this.onOpenFileTransfer,
     this.onReconnect,
+    this.reconnectLabel = '重新连接',
     this.onQuoteSelection,
     this.onUserInput,
     this.inputSyncPanes,
@@ -52,6 +54,7 @@ class AppTerminalView extends StatefulWidget {
   final VoidCallback? onSplitVertical;
   final VoidCallback? onOpenFileTransfer;
   final VoidCallback? onReconnect;
+  final String reconnectLabel;
   final ValueChanged<String>? onQuoteSelection;
   final ValueChanged<void Function(Terminal)>? onUserInput;
   final List<String> Function()? inputSyncPanes;
@@ -307,37 +310,37 @@ class AppTerminalViewState extends State<AppTerminalView> {
       return KeyEventResult.handled;
     }
     if (!widget.active) return KeyEventResult.ignored;
-    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    final key = event.logicalKey;
-    bool accepts({bool shift = false, bool alt = false}) => SingleActivator(
-      key,
-      meta: isMac,
-      control: !isMac,
-      shift: shift,
-      alt: alt,
-    ).accepts(event, HardwareKeyboard.instance);
-    if (_isEnter(key) && accepts(shift: true)) {
-      // 单窗格和按键连发都必须拦截，不能把回车交给远端。
-      if (event is KeyDownEvent) {
-        Actions.maybeInvoke(context, const TerminalPaneZoomIntent());
-      }
-    } else if ((key == LogicalKeyboardKey.bracketLeft ||
-            key == LogicalKeyboardKey.bracketRight) &&
-        accepts(alt: true)) {
-      if (event is KeyDownEvent) {
-        Actions.maybeInvoke(
-          context,
-          TerminalPaneCycleIntent(
-            key == LogicalKeyboardKey.bracketLeft ? -1 : 1,
-          ),
+    final bindings = shortcutBindingsOf(context);
+    final command =
+        const [
+          AppShortcut.paneZoom,
+          AppShortcut.previousPane,
+          AppShortcut.nextPane,
+          AppShortcut.terminalSearch,
+        ].firstWhereOrNull(
+          (command) => bindings.accepts(command, event, repeats: true),
         );
+    if (command == null) return KeyEventResult.ignored;
+    // A shortcut stays local even when there is only one pane to act on.
+    if (event is KeyDownEvent) {
+      _handledKeys.add(event.physicalKey);
+      switch (command) {
+        case AppShortcut.paneZoom:
+          Actions.maybeInvoke(context, const TerminalPaneZoomIntent());
+        case AppShortcut.previousPane:
+        case AppShortcut.nextPane:
+          Actions.maybeInvoke(
+            context,
+            TerminalPaneCycleIntent(
+              command == AppShortcut.previousPane ? -1 : 1,
+            ),
+          );
+        case AppShortcut.terminalSearch:
+          _showFind();
+        default:
+          break;
       }
-    } else if (key == LogicalKeyboardKey.keyF && accepts(shift: !isMac)) {
-      if (event is KeyDownEvent) _showFind();
-    } else {
-      return KeyEventResult.ignored;
     }
-    if (event is KeyDownEvent) _handledKeys.add(event.physicalKey);
     return KeyEventResult.handled;
   }
 
@@ -347,36 +350,44 @@ class AppTerminalViewState extends State<AppTerminalView> {
   KeyEventResult _terminalKey(FocusNode node, KeyEvent event) {
     final command = _paneShortcut(event);
     if (command != KeyEventResult.ignored) return command;
-    if (!widget.active ||
-        !node.hasFocus ||
-        !Get.isRegistered<SettingsController>()) {
+    if (!widget.active || !node.hasFocus || event is KeyUpEvent) {
       return KeyEventResult.ignored;
     }
-    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    final keyboard = HardwareKeyboard.instance;
-    if (keyboard.isAltPressed ||
-        keyboard.isMetaPressed != isMac ||
-        keyboard.isControlPressed == isMac) {
-      return KeyEventResult.ignored;
+    final bindings = shortcutBindingsOf(context);
+    if (Get.isRegistered<SettingsController>()) {
+      for (final (command, delta) in const [
+        (AppShortcut.fontIncrease, 1.0),
+        (AppShortcut.fontDecrease, -1.0),
+        (AppShortcut.fontReset, 0.0),
+      ]) {
+        if (!bindings.accepts(command, event, repeats: true)) continue;
+        if (event is KeyDownEvent) {
+          _handledKeys.add(event.physicalKey);
+          _adjustFontSize(delta);
+        }
+        return KeyEventResult.handled;
+      }
     }
-    final shift = keyboard.isShiftPressed;
-    final delta = switch (event.logicalKey) {
-      LogicalKeyboardKey.equal ||
-      LogicalKeyboardKey.add ||
-      LogicalKeyboardKey.numpadAdd => 1.0,
-      LogicalKeyboardKey.minus ||
-      LogicalKeyboardKey.numpadSubtract when shift != isMac => -1.0,
-      LogicalKeyboardKey.underscore when shift && !isMac => -1.0,
-      LogicalKeyboardKey.digit0 ||
-      LogicalKeyboardKey.numpad0 when !shift => 0.0,
-      _ => null,
-    };
-    if (delta == null || event is KeyUpEvent) return KeyEventResult.ignored;
-    if (event is KeyDownEvent) {
+    final clipboard = const [
+      AppShortcut.terminalCopy,
+      AppShortcut.terminalPaste,
+      AppShortcut.terminalSelectAll,
+    ].firstWhereOrNull((command) => bindings.accepts(command, event));
+    if (clipboard != null) {
       _handledKeys.add(event.physicalKey);
-      _adjustFontSize(delta);
+      switch (clipboard) {
+        case AppShortcut.terminalCopy:
+          _copySelection();
+        case AppShortcut.terminalPaste:
+          unawaited(_pasteFromClipboard(widget.terminal));
+        case AppShortcut.terminalSelectAll:
+          _paneKey.currentState?.selectAll();
+        default:
+          break;
+      }
+      return KeyEventResult.handled;
     }
-    return KeyEventResult.handled;
+    return KeyEventResult.ignored;
   }
 
   void _adjustFontSize(double delta) {
@@ -491,6 +502,13 @@ class AppTerminalViewState extends State<AppTerminalView> {
     }
   }
 
+  void _copySelection() {
+    final text = _paneKey.currentState?.selectedText;
+    if (text != null && text.isNotEmpty) {
+      unawaited(Clipboard.setData(ClipboardData(text: text)));
+    }
+  }
+
   void _showContextMenu(TapUpDetails details, CellOffset _) {
     final terminal = widget.terminal;
     final pane = _paneKey.currentState;
@@ -502,7 +520,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
       if (widget.onSplitHorizontal != null) ('split-horizontal', '左右分屏'.tr),
       if (widget.onSplitVertical != null) ('split-vertical', '上下分屏'.tr),
       if (widget.onOpenFileTransfer != null) ('open-transfer', '文件传输'.tr),
-      if (widget.onReconnect != null) ('reconnect', '重新连接'.tr),
+      if (widget.onReconnect != null) ('reconnect', widget.reconnectLabel.tr),
     ];
     final disabled = <String>{
       if (!hasSelection) 'copy',
@@ -526,10 +544,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
       if (!mounted || !identical(widget.terminal, terminal)) return;
       switch (action) {
         case 'copy':
-          final text = _paneKey.currentState?.selectedText;
-          if (text != null && text.isNotEmpty) {
-            unawaited(Clipboard.setData(ClipboardData(text: text)));
-          }
+          _copySelection();
           widget.focusNode.requestFocus();
         case 'paste':
           unawaited(_pasteFromClipboard(terminal));
@@ -601,7 +616,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
       cursorType: appearance.cursorType,
       selectionEdgeExtent: AppTheme.terminalSelectionEdgeExtent,
       selectionScrollInterval: AppTheme.terminalSelectionScrollInterval,
-      onPaste: (text) => _handlePaste(terminal, text),
+      handleClipboard: false,
       onSecondaryTapUp: _showContextMenu,
       onOpenLink: (url) => unawaited(_openLink(url)),
       onKeyEvent: _terminalKey,

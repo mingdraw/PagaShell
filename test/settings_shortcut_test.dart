@@ -6,12 +6,12 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/presentation/navigation/app_navigation.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 
 import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(Get.reset);
@@ -71,27 +71,34 @@ void main() {
       }
 
       await openSettings();
-      expect(find.byType(SettingsDialog), findsOneWidget);
-      expect(Get.isDialogOpen, isTrue);
-      expect(find.text('通用'), findsOneWidget);
+      expect(find.byType(SettingsPage), findsOneWidget);
+      expect(Get.isDialogOpen, isFalse);
+      expect(findSettingsNav(SettingsTab.general), findsOneWidget);
       expect(find.text('主题模式'), findsOneWidget);
       expect(terminalOutput, isEmpty);
       expect(searchInput?.controller.text ?? '', isEmpty);
 
       await openSettings();
-      expect(find.byType(SettingsDialog), findsOneWidget);
-      AppNavigation.closeDialog<void>();
-      await tester.pumpAndSettle();
-      expect(find.byType(SettingsDialog), findsNothing);
+      expect(find.byType(SettingsPage), findsOneWidget);
+      final sessions = Get.find<SessionController>();
+      expect(
+        sessions.activeSessionId.value,
+        SessionController.settingsSessionId,
+      );
+      expect(
+        sessions.sessions.where((s) => s.kind == SessionKind.settings),
+        hasLength(1),
+      );
+      await closeSettingsTab(tester);
+      expect(find.byType(SettingsPage), findsNothing);
       await openSettings();
-      expect(find.byType(SettingsDialog), findsOneWidget);
+      expect(find.byType(SettingsPage), findsOneWidget);
       expect(tester.takeException(), isNull);
-      AppNavigation.closeDialog<void>();
-      await tester.pumpAndSettle();
+      await closeSettingsTab(tester);
     });
   }
 
-  testWidgets('macOS 原生设置菜单打开同一弹框，重复操作不叠加', (tester) async {
+  testWidgets('macOS 原生设置菜单聚焦同一设置标签，重复操作不叠加', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -112,17 +119,15 @@ void main() {
     }
 
     await nativeOpenSettings();
-    expect(find.byType(SettingsDialog), findsOneWidget);
+    expect(find.byType(SettingsPage), findsOneWidget);
     expect(find.text('主题模式'), findsOneWidget);
     await nativeOpenSettings();
-    expect(find.byType(SettingsDialog), findsOneWidget);
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
-    expect(find.byType(SettingsDialog), findsNothing);
+    expect(find.byType(SettingsPage), findsOneWidget);
+    await closeSettingsTab(tester);
+    expect(find.byType(SettingsPage), findsNothing);
     await nativeOpenSettings();
-    expect(find.byType(SettingsDialog), findsOneWidget);
+    expect(find.byType(SettingsPage), findsOneWidget);
     expect(tester.takeException(), isNull);
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 }

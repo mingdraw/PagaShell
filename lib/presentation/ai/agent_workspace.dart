@@ -6,14 +6,10 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
-import '../../application/forward/global_port_forward_controller.dart';
-import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
-import '../forward/port_forward_header_button.dart';
 import '../navigation/app_notice.dart';
-import '../proxy/dynamic_proxy_header_button.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../shell/agent_sidebar_scope.dart';
 import '../shell/widgets/settings_menu_button.dart';
@@ -249,24 +245,15 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     Widget? panel,
     Widget? agentButton,
   }) {
-    final platform = shadcn.Theme.of(context).platform;
-    final isMac = platform == TargetPlatform.macOS;
-    final toolbarTop = platform == TargetPlatform.windows
-        ? 0.0
-        : AppTheme.sessionPaneTopMargin;
-    final headerControlSize = AppTheme.windowHeaderControlSize(context);
+    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
+    const buttonSize = AppTheme.windowToolbarButtonSize;
     final left = isMac ? AppTheme.macWindowControlsWidth : 0.0;
-    final captionWidth = isMac ? 0.0 : AppTheme.captionButtonWidth(context) * 3;
-    final leadingWidth =
-        left + headerControlSize + WorkspaceHeaderActions.width(context);
-    final hasGlobalForward = Get.isRegistered<GlobalPortForwardController>();
-    final hasGlobalProxy = Get.isRegistered<GlobalDynamicProxyController>();
-    final trailingCount =
-        1 +
-        (hasGlobalForward ? 1 : 0) +
-        (hasGlobalProxy ? 1 : 0) +
-        (agentButton == null ? 0 : 1);
-    final trailingWidth = captionWidth + headerControlSize * trailingCount;
+    final toolbarRight = isMac
+        ? AppTheme.macWindowToolbarRightInset
+        : AppTheme.captionButtonWidth(context) * 3;
+    final leadingWidth = left + buttonSize + WorkspaceHeaderActions.width;
+    final trailingCount = agentButton == null ? 1 : 2;
+    final trailingWidth = toolbarRight + buttonSize * trailingCount;
     final workspace = KeyedSubtree(key: _workspaceKey, child: widget.child);
     return Stack(
       fit: StackFit.expand,
@@ -305,13 +292,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
             ),
           ],
         ),
-        if (!fullscreen)
+        if (!fullscreen) ...[
           Positioned(
-            top: isMac ? 0 : toolbarTop,
+            top: 0,
             left: left,
-            height: isMac
-                ? AppTheme.defaultWindowToolbarHeight
-                : headerControlSize,
+            height: AppTheme.windowHeaderHeight,
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -320,25 +305,27 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
               ],
             ),
           ),
-        if (!fullscreen)
           Positioned(
-            top: toolbarTop,
-            right: 0,
-            height: headerControlSize,
+            top: 0,
+            right: toolbarRight,
+            height: AppTheme.windowHeaderHeight,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (hasGlobalForward)
-                  const WindowHeaderButton(child: PortForwardHeaderButton()),
-                if (hasGlobalProxy)
-                  const WindowHeaderButton(child: DynamicProxyHeaderButton()),
                 if (agentButton case final button?)
                   WindowHeaderButton(child: button),
                 const WindowHeaderButton(child: SettingsMenuButton()),
-                if (!isMac) const WindowDragBlocker(child: WindowButtons()),
               ],
             ),
           ),
+          if (!isMac)
+            const Positioned(
+              top: 0,
+              right: 0,
+              height: AppTheme.windowHeaderHeight,
+              child: WindowDragBlocker(child: WindowButtons()),
+            ),
+        ],
       ],
     );
   }

@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -6,10 +5,11 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/settings/settings_controller.dart';
+import '../../domain/entities/settings_tab.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
-import '../settings/settings_dialog.dart';
+import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'terminal_search_field.dart';
 
@@ -243,8 +243,7 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
               semanticLabel: '管理常用指令'.tr,
               tooltip: '管理常用指令'.tr,
               density: shadcn.ButtonDensity.compact,
-              onPressed: () =>
-                  unawaited(showSettingsDialog(quickCommands: true)),
+              onPressed: () => openSettingsPage(tab: SettingsTab.quickCommands),
               icon: const AppIcon(AppIcons.settings, size: 14),
             ),
           ],
@@ -419,7 +418,7 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
                 shadcn.OutlineButton(
                   size: shadcn.ButtonSize.small,
                   onPressed: () =>
-                      unawaited(showSettingsDialog(quickCommands: true)),
+                      openSettingsPage(tab: SettingsTab.quickCommands),
                   child: Text('前往管理添加'.tr),
                 ),
               ],

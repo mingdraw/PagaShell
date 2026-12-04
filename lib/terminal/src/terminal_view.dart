@@ -43,6 +43,7 @@ class TerminalView extends StatefulWidget {
     this.alwaysShowCursor = false,
     this.deleteDetection = false,
     this.shortcuts,
+    this.handleClipboard = true,
     this.onKeyEvent,
     this.onPaste,
     this.onUserInput,
@@ -131,6 +132,9 @@ class TerminalView extends StatefulWidget {
   /// Optional custom paste handler. Return `true` when text was pasted.
   final Future<bool> Function(String text)? onPaste;
 
+  /// Disable the built-in clipboard actions when the host binds its own keys.
+  final bool handleClipboard;
+
   /// An already accepted user edit, encoded again for another terminal.
   /// Mouse reports and protocol-generated replies never use this callback.
   final ValueChanged<void Function(Terminal)>? onUserInput;
@@ -173,14 +177,16 @@ class TerminalViewState extends State<TerminalView> {
   RenderTerminal get renderTerminal =>
       _viewportKey.currentContext!.findRenderObject() as RenderTerminal;
 
+  Map<ShortcutActivator, Intent> get _shortcuts =>
+      widget.shortcuts ??
+      (widget.handleClipboard ? defaultTerminalShortcuts : const {});
+
   @override
   void initState() {
     _focusNode = widget.focusNode ?? FocusNode();
     _controller = widget.controller ?? TerminalController();
     _scrollController = widget.scrollController ?? ScrollController();
-    _shortcutManager = ShortcutManager(
-      shortcuts: widget.shortcuts ?? defaultTerminalShortcuts,
-    );
+    _shortcutManager = ShortcutManager(shortcuts: _shortcuts);
     super.initState();
   }
 
@@ -204,7 +210,7 @@ class TerminalViewState extends State<TerminalView> {
       }
       _scrollController = widget.scrollController ?? ScrollController();
     }
-    _shortcutManager.shortcuts = widget.shortcuts ?? defaultTerminalShortcuts;
+    _shortcutManager.shortcuts = _shortcuts;
     super.didUpdateWidget(oldWidget);
   }
 
@@ -295,12 +301,14 @@ class TerminalViewState extends State<TerminalView> {
       );
     }
 
-    child = TerminalActions(
-      terminal: widget.terminal,
-      controller: _controller,
-      onPaste: widget.onPaste,
-      child: child,
-    );
+    if (widget.handleClipboard) {
+      child = TerminalActions(
+        terminal: widget.terminal,
+        controller: _controller,
+        onPaste: widget.onPaste,
+        child: child,
+      );
+    }
 
     child = KeyboardVisibilty(onKeyboardShow: _onKeyboardShow, child: child);
 

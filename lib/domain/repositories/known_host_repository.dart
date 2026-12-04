@@ -1,6 +1,9 @@
 import '../ssh/host_key.dart';
 
 abstract interface class KnownHostRepository {
+  /// 已保存的信任记录，按协议、主机名和端口排序。
+  Future<List<SshHostKey>> listAll();
+
   Future<SshHostKey?> find(
     String hostname,
     int port, {

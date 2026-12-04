@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use russh::client::{self, Handle};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, Disconnect};
@@ -27,6 +27,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::terminal::TerminalFrame;
 use crate::frb_generated::StreamSink;
+use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
+#[cfg(test)]
+use crate::terminal::stream::{FRAME_INTERVAL, TERMINAL_DIRTY_BUDGET};
 use crate::terminal::TerminalCore;
 
 /// SFTP 目录条目（跨 FFI 的普通数据结构）。
@@ -35,6 +38,9 @@ pub struct SftpEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified_unix: u64,
+    pub permissions: Option<u32>,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
 }
 
 pub struct SftpTextFile {
@@ -189,10 +195,6 @@ const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSFER_RESPONSE_ATTEMPTS: usize = 3;
 const SSH_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 终端帧最短间隔：与旧的固定 16ms 节拍一致，ack 很快时也不超过约 60 帧/秒。
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const TERMINAL_DIRTY_BUDGET: usize = 1024 * 1024;
-const TERMINAL_INPUT_BUDGET: usize = 128 * 1024;
 
 fn sftp_client_config() -> SftpConfig {
     SftpConfig {
@@ -247,28 +249,6 @@ enum ShellCmd {
     Resize(u32, u32),
 }
 
-/// Dart 对终端帧的应用确认。独立于 [ShellCmd] 队列：输入可能正卡在 SSH
-/// 流控上，ack 不能排在按键后面。
-#[flutter_rust_bridge::frb(ignore)]
-#[derive(Default)]
-struct FrameAcks {
-    awaiting: AtomicU32,
-    notify: Notify,
-}
-
-impl FrameAcks {
-    fn ack(&self, frame_id: u32) {
-        if frame_id != 0
-            && self
-                .awaiting
-                .compare_exchange(frame_id, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.notify.notify_one();
-        }
-    }
-}
-
 static TERMINAL_ACKS: LazyLock<std::sync::RwLock<HashMap<u32, Arc<FrameAcks>>>> =
     LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
@@ -293,50 +273,6 @@ impl Drop for FrameAckRegistration {
         {
             entries.remove(&self.0);
         }
-    }
-}
-
-/// 终端帧节流：发出一帧后等待 Dart ack 再放行下一帧，期间脏行继续在
-/// [TerminalCore] 中累积，放行后合成一帧发出。
-struct FramePacer {
-    acks: Arc<FrameAcks>,
-    last_attempt: Option<tokio::time::Instant>,
-    next_id: u32,
-}
-
-impl FramePacer {
-    fn new(acks: Arc<FrameAcks>) -> Self {
-        Self {
-            acks,
-            last_attempt: None,
-            next_id: 0,
-        }
-    }
-
-    /// 下一次尝试出帧的时刻已到时返回。可随时取消，外层 select 每轮重建。
-    async fn due(&self) {
-        loop {
-            if self.acks.awaiting.load(Ordering::Acquire) != 0 {
-                self.acks.notify.notified().await;
-                continue;
-            }
-            if let Some(attempt) = self.last_attempt {
-                tokio::time::sleep_until(attempt + FRAME_INTERVAL).await;
-            }
-            return;
-        }
-    }
-
-    /// 记录一次出帧尝试；同步更新未结束时可能没有帧可发。
-    fn attempted(&mut self) {
-        self.last_attempt = Some(tokio::time::Instant::now());
-    }
-
-    /// 必须在 emit 前登记，避免 Dart 的快速 ack 被发帧后的置位覆盖。
-    fn begin_frame(&mut self) -> u32 {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.acks.awaiting.store(self.next_id, Ordering::Release);
-        self.next_id
     }
 }
 
@@ -846,61 +782,6 @@ async fn start_docker_terminal_output(
     // 所有可预期的启动失败必须通过同一错误流送达 Dart。
     if let Err(error) = result {
         report_error(error);
-    }
-}
-
-struct ShellOutput {
-    core: Box<TerminalCore>,
-    emit: Box<dyn Fn(TerminalFrame) -> bool + Send>,
-}
-
-impl ShellOutput {
-    fn feed(&mut self, data: &[u8]) -> Vec<u8> {
-        self.core.feed(data)
-    }
-
-    fn resize(&mut self, cols: u32, rows: u32) {
-        self.core.resize(cols, rows);
-    }
-
-    fn pending(&self) -> bool {
-        self.core.pending()
-    }
-
-    fn accepts_input(&self, parsed: usize) -> bool {
-        // While the VTE parser is buffering a synchronized update, allow it to
-        // see the closing sequence. VTE separately bounds that buffer and its age.
-        self.core.synchronizing()
-            || (parsed < TERMINAL_INPUT_BUDGET
-                && self.core.pending_cell_bytes() < TERMINAL_DIRTY_BUDGET)
-    }
-
-    fn parse_chunk_size(&self) -> usize {
-        // Newlines can turn a single packet into many dirty rows.
-        (TERMINAL_DIRTY_BUDGET / self.core.cell_bytes_per_row() / 4).clamp(1, 2048)
-    }
-
-    fn expire_sync(&mut self) -> Vec<u8> {
-        self.core.expire_sync()
-    }
-
-    /// 只在 pacer 放行后合成帧；在 emit 前登记对应序号。
-    fn flush(&mut self, pacer: &mut FramePacer) -> bool {
-        pacer.attempted();
-        if let Some(frame) = self.core.frame() {
-            let mut frame: TerminalFrame = frame.into();
-            let frame_id = pacer.begin_frame();
-            frame.frame_id = frame_id;
-            if !(self.emit)(frame) {
-                pacer.acks.ack(frame_id);
-                return false;
-            }
-        }
-        true
-    }
-
-    fn finish(&mut self) {
-        let _ = self.core.finish();
     }
 }
 
@@ -1880,17 +1761,59 @@ fn sftp_channel_failed(error: &anyhow::Error) -> bool {
 /// 列出远程目录，复用会话的 SFTP 元数据通道。
 pub async fn sftp_list_dir(session_id: u32, path: String) -> Result<Vec<SftpEntry>> {
     with_metadata_sftp(session_id, true, |sftp| async move {
-        let mut entries = Vec::new();
-        for entry in sftp.read_dir(&path).await.context("读取目录失败")? {
-            let meta = entry.metadata();
-            entries.push(SftpEntry {
-                name: entry.file_name(),
-                is_dir: meta.is_dir(),
-                size: meta.size.unwrap_or(0),
-                modified_unix: u64::from(meta.mtime.unwrap_or(0)),
-            });
-        }
-        Ok(entries)
+        let entries = sftp.read_dir(&path).await.context("读取目录失败")?;
+        let sftp = &sftp;
+        stream::iter(entries)
+            .map(|entry| async move {
+                let meta = entry.metadata();
+                let kind = meta.file_type();
+                let name = entry.file_name();
+                let is_symlink = kind.is_symlink();
+                let symlink_target = if is_symlink && !name.contains('/') {
+                    match sftp.read_link(entry.path()).await.context("读取软链接失败") {
+                        Ok(target) => Some(target),
+                        Err(error) if sftp_channel_failed(&error) => return Err(error),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(SftpEntry {
+                    name,
+                    is_dir: kind.is_dir(),
+                    size: meta.size.unwrap_or(0),
+                    modified_unix: u64::from(meta.mtime.unwrap_or(0)),
+                    permissions: meta.permissions.map(|mode| mode & 0o7777),
+                    is_symlink,
+                    symlink_target,
+                })
+            })
+            .buffered(16)
+            .try_collect()
+            .await
+    })
+    .await
+}
+
+/// Modify a single remote file or directory. Do not change owner, group,
+/// timestamps, or the contents of a directory.
+pub async fn sftp_chmod(session_id: u32, path: String, mode: u32) -> Result<()> {
+    anyhow::ensure!(!path.is_empty() && mode <= 0o7777, "远程文件权限值无效");
+    with_metadata_sftp(session_id, false, |sftp| async move {
+        let meta = sftp
+            .symlink_metadata(&path)
+            .await
+            .context("读取远程文件权限失败")?;
+        let kind = meta.file_type();
+        anyhow::ensure!(
+            kind.is_file() || kind.is_dir(),
+            "仅可修改普通文件或目录的权限"
+        );
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some((meta.permissions.unwrap_or(0) & !0o7777) | mode);
+        sftp.set_metadata(&path, attrs)
+            .await
+            .context("修改远程文件权限失败")
     })
     .await
 }
@@ -2551,7 +2474,7 @@ mod tests {
             }),
         };
         assert!(output.flush(&mut pacer));
-        assert_eq!(acks.awaiting.load(Ordering::Acquire), 0);
+        assert!(!acks.is_waiting());
         pacer.due().await;
 
         let (tx, mut frames) = mpsc::unbounded_channel();
@@ -3558,7 +3481,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             assert_eq!(name, "sftp");
             let channel = self.channels.remove(&id).unwrap();
             session.channel_success(id)?;
-            tokio::spawn(russh_sftp::server::run(channel.into_stream(), TestSftp));
+            tokio::spawn(russh_sftp::server::run(
+                channel.into_stream(),
+                TestSftp::default(),
+            ));
             Ok(())
         }
 
@@ -3610,7 +3536,33 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         }
     }
 
-    struct TestSftp;
+    #[derive(Default)]
+    struct TestSftp {
+        did_list: bool,
+        mode: Option<u32>,
+    }
+
+    impl TestSftp {
+        fn file_attrs(&self, name: &str) -> FileAttributes {
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some(if name == "link" {
+                0o120777
+            } else {
+                self.mode.unwrap_or(0o100644)
+            });
+            attrs
+        }
+
+        fn ok(id: u32) -> russh_sftp::protocol::Status {
+            russh_sftp::protocol::Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            }
+        }
+    }
+
     impl russh_sftp::server::Handler for TestSftp {
         type Error = russh_sftp::protocol::StatusCode;
         fn unimplemented(&self) -> Self::Error {
@@ -3626,6 +3578,91 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 id,
                 files: vec![russh_sftp::protocol::File::dummy("/gateway-test")],
             })
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            if path != "/gateway-test" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            self.did_list = false;
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: "directory".into(),
+            })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            assert_eq!(handle, "directory");
+            if self.did_list {
+                return Err(StatusCode::Eof);
+            }
+            self.did_list = true;
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: ["file", "link"]
+                    .into_iter()
+                    .map(|name| russh_sftp::protocol::File {
+                        filename: name.into(),
+                        longname: name.into(),
+                        attrs: self.file_attrs(name),
+                    })
+                    .collect(),
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: String,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            Ok(Self::ok(id))
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            match path.as_str() {
+                "/gateway-test/file" | "/gateway-test/link" => Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: self.file_attrs(path.rsplit('/').next().unwrap()),
+                }),
+                _ => Err(StatusCode::NoSuchFile),
+            }
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            assert_eq!(path, "/gateway-test/link");
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy("file")],
+            })
+        }
+
+        async fn setstat(
+            &mut self,
+            id: u32,
+            path: String,
+            attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            assert_eq!(path, "/gateway-test/file");
+            assert!(attrs.size.is_none() && attrs.uid.is_none() && attrs.gid.is_none());
+            assert!(attrs.atime.is_none() && attrs.mtime.is_none());
+            self.mode = attrs.permissions;
+            Ok(Self::ok(id))
         }
     }
 
@@ -5774,6 +5811,38 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert!(SESSIONS.lock().await.contains_key(&id));
         ssh_disconnect(id).await.unwrap();
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_modes_and_symlinks_use_single_path_metadata_requests() {
+        let (port, fingerprint, _, server) = local_server().await;
+        let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
+        let id = ssh_authenticate(
+            handshake.session_id,
+            fingerprint,
+            "test".into(),
+            "secret".into(),
+        )
+        .await
+        .unwrap();
+        let entries = sftp_list_dir(id, "/gateway-test".into()).await.unwrap();
+        assert_eq!(entries[0].permissions, Some(0o644));
+        assert!(entries[1].is_symlink && !entries[1].is_dir);
+        assert_eq!(entries[1].symlink_target.as_deref(), Some("file"));
+        assert!(sftp_chmod(id, "/gateway-test/link".into(), 0o600)
+            .await
+            .is_err());
+        assert!(sftp_chmod(id, "/gateway-test/file".into(), 0o100750)
+            .await
+            .is_err());
+        sftp_chmod(id, "/gateway-test/file".into(), 0o750)
+            .await
+            .unwrap();
+        let entries = sftp_list_dir(id, "/gateway-test".into()).await.unwrap();
+        assert_eq!(entries[0].permissions, Some(0o750));
+        assert_eq!(entries[1].permissions, Some(0o777));
+        ssh_disconnect(id).await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the PagaShell artwork to native desktop icon resources.
+"""Export the PagaShell artwork for Flutter and native desktop icons.
 
 Requires Pillow: python3 -m pip install Pillow
 Run from any directory: python3 scripts/generate_app_icons.py
@@ -42,6 +42,7 @@ def main() -> None:
             parser.error('The source must be square and at least 1024px wide.')
         image = source.convert('RGBA')
 
+    export_pngs(image, ROOT / 'assets/branding', (256,))
     export_pngs(
         image, ROOT / 'macos/Runner/Assets.xcassets/AppIcon.appiconset', MAC_SIZES
     )
@@ -51,7 +52,7 @@ def main() -> None:
         windows_icon, format='ICO', sizes=[(size, size) for size in WINDOWS_SIZES]
     )
     export_pngs(image, ROOT / 'linux/runner/resources', LINUX_SIZES)
-    print('Updated macOS AppIcon, Windows ICO and Linux PNG resources.')
+    print('Updated Flutter app icon, macOS AppIcon, Windows ICO and Linux PNG resources.')
 
 
 if __name__ == '__main__':

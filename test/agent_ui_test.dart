@@ -36,6 +36,7 @@ import 'support/agent_ssh_fixture.dart';
 import 'support/fake_ai_connect.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
@@ -182,8 +183,7 @@ void main() {
   Future<void> openModelEditor(WidgetTester tester) async {
     await tester.tap(findAppIconButton('设置'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('AI 设置'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
   }
 
   Future<void> pumpModelOptions(WidgetTester tester) async {
@@ -207,11 +207,13 @@ void main() {
       find.byKey(const ValueKey('ai-model-key')),
       'test-key',
     );
-    await tester.tap(find.byKey(const ValueKey('ai-model-save')));
+    final save = find.byKey(const ValueKey('ai-model-save'));
+    await tester.ensureVisible(save);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
     await tester.pumpAndSettle();
     expect(Get.find<AiSettingsController>().state.value.models, hasLength(1));
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   }
 
   testWidgets('Agent 重试历史消息保留阅读位置，发送新消息恢复跟随', (tester) async {
@@ -485,8 +487,7 @@ void main() {
     expect(connect.requests.last.headers!['Authorization'], 'Bearer draft-key');
     await tester.tap(find.text('provider-beta').hitTestable());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     expect(
       Get.find<AiSettingsController>().state.value.selectedModel!.model,
       'manual-model-id',
@@ -573,8 +574,7 @@ void main() {
     expect(Get.find<AiSettingsController>().state.value.models, isEmpty);
     await tester.tap(testButton);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     lateReply.complete(openAiReply('Late OK'));
     await tester.pumpAndSettle();
     expect(find.text('AI 模型连接成功'), findsNothing);
@@ -920,11 +920,10 @@ ss -lntp
     await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
     await pumpModelOptions(tester);
     expect(modelFetchCount, 2);
-    // 先关闭 AutoComplete 候选层，再关闭设置弹窗（不点击保存，保留刷新后的模型缓存）。
+    // 先关闭 AutoComplete 候选层，再关闭设置标签（不点击保存）。
     await tester.tap(find.text('api-gamma').hitTestable());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     expect(find.byKey(const ValueKey('settings-tabs')), findsNothing);
 
     // 重新打开输入框模型选择器：已看到新拉取的 api-gamma，且无额外请求。
@@ -1022,11 +1021,19 @@ ss -lntp
       await tester.tap(find.byKey(const ValueKey('agent-send')));
       await tester.pumpAndSettle();
       final second = agent.currentConversationId.value!;
+      final input = find.byKey(const ValueKey('agent-input'));
+      await tester.enterText(input, 'Unsent draft');
+      await tester.tap(find.byKey(const ValueKey('agent-history')));
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('Unsent draft').hitTestable(), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('agent-history')));
       await tester.pumpAndSettle();
       expect(find.text('First saved chat').hitTestable(), findsOneWidget);
       expect(find.text('Second saved chat').hitTestable(), findsOneWidget);
-      expect(find.text(english ? 'Close' : '关闭').hitTestable(), findsOneWidget);
+      final back = find.byKey(const ValueKey('agent-history-back'));
+      expect(back.hitTestable(), findsOneWidget);
       await _capture(tester, capture, 'agent-history-${english ? 'en' : 'zh'}');
       await tester.tap(find.byKey(ValueKey('agent-history-open-$first')));
       await tester.pumpAndSettle();
@@ -1069,9 +1076,7 @@ ss -lntp
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
-      await tester.tap(
-        find.widgetWithText(shadcn.OutlineButton, english ? 'Close' : '关闭'),
-      );
+      await tester.tap(back);
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -1233,7 +1238,9 @@ ss -lntp
       expect(agentButtonBounds.right, settingsButtonBounds.left);
       expect(
         settingsButtonBounds.right,
-        windowButtons?.left ?? tester.view.physicalSize.width,
+        windowButtons?.left ??
+            tester.view.physicalSize.width -
+                AppTheme.macWindowToolbarRightInset,
       );
 
       await tester.tap(findAppIconButton('AI Agent'));
@@ -1342,6 +1349,8 @@ ss -lntp
       await tester.tap(findAppIconButton('AI 设置'));
       await tester.pumpAndSettle();
       await _capture(tester, key, 'agent-settings-${platform.name}');
+      await tester.ensureVisible(find.byKey(const ValueKey('ai-model-save')));
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('ai-model-save')).hitTestable(),
         findsOneWidget,
@@ -1351,8 +1360,7 @@ ss -lntp
         findsOneWidget,
       );
       await _capture(tester, key, 'agent-model-form-${platform.name}');
-      await tester.tap(find.text('通用'));
-      await tester.pumpAndSettle();
+      await tapSettingsNav(tester, SettingsTab.general);
       await tester.tap(find.byType(shadcn.Select<Locale>));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -1361,10 +1369,15 @@ ss -lntp
         await Future<void>.delayed(const Duration(milliseconds: 20));
       });
       await tester.pumpAndSettle();
-      expect(find.text('General'), findsOneWidget);
-      expect(find.text('AI settings'), findsOneWidget);
-      await tester.tap(find.text('AI settings'));
-      await tester.pumpAndSettle();
+      expect(find.text('General'), findsWidgets);
+      expect(
+        find.descendant(
+          of: findSettingsNav(SettingsTab.ai),
+          matching: find.text('AI'),
+        ),
+        findsOneWidget,
+      );
+      await tapSettingsNav(tester, SettingsTab.ai);
       await tester.enterText(
         find.byKey(const ValueKey('ai-model-url')),
         'https://api.test/v1',
@@ -1390,6 +1403,8 @@ ss -lntp
         find.byKey(const ValueKey('ai-model-id')),
         'manual-small',
       );
+      await tester.ensureVisible(find.byKey(const ValueKey('ai-model-save')));
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('ai-model-save')).hitTestable(),
         findsOneWidget,
@@ -1411,8 +1426,7 @@ ss -lntp
         Get.find<AiSettingsController>().state.value.selectedModel!.model,
         'manual-small',
       );
-      await tester.tap(find.widgetWithText(shadcn.OutlineButton, 'Close'));
-      await tester.pumpAndSettle();
+      await closeSettingsTab(tester);
       expect(find.text('Your operations assistant'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('agent-reasoning-select')));
       await pumpModelOptions(tester);

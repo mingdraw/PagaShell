@@ -134,6 +134,7 @@ class AppMenuButton<T> extends StatelessWidget {
     required this.items,
     required this.onSelected,
     this.actions = const [],
+    this.emptyLabel,
     this.semanticLabel = '',
     this.selectedValue,
     this.disabledValues = const {},
@@ -148,6 +149,7 @@ class AppMenuButton<T> extends StatelessWidget {
   });
   final List<(T, String)> items;
   final List<(T, String)> actions;
+  final String? emptyLabel;
   final ValueChanged<T> onSelected;
   final T? selectedValue;
   final Set<T> disabledValues;
@@ -175,6 +177,8 @@ class AppMenuButton<T> extends StatelessWidget {
                 context: anchorContext,
                 builder: (_) => shadcn.DropdownMenu(
                   children: [
+                    if (items.isEmpty && emptyLabel != null)
+                      shadcn.MenuLabel(child: Text(emptyLabel!)),
                     ...appMenuItems(
                       items,
                       onSelected,

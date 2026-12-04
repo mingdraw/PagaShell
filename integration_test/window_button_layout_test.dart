@@ -13,14 +13,14 @@ import '../test/support/in_memory_binding.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('macOS 左侧工具栏贴顶，原生窗口按钮在调整尺寸后仍与其对齐', (tester) async {
+  testWidgets('macOS 调整窗口尺寸后，红黄绿灯仍与两侧工具栏同轴', (tester) async {
     await tester.pumpWidget(PagaShellApp(binding: InMemoryBinding()));
     final window = WindowManager.instance.getCurrent()!;
     const channel = MethodChannel('pagashell/window');
     window.titleBarStyle = TitleBarStyle.hidden;
     await channel.invokeMethod<void>('setTitleBarHeight', {
       'height': AppTheme.windowHeaderHeight,
-      'buttonCenterFromTop': AppTheme.defaultWindowToolbarHeight / 2,
+      'buttonCenterFromTop': AppTheme.windowHeaderHeight / 2,
     });
 
     final originalSize = window.size.toSize();
@@ -31,16 +31,22 @@ void main() {
         final centers = await channel.invokeListMethod<double>(
           'getWindowButtonCenters',
         );
-        final toolbarButton = tester.getRect(
-          find.byKey(const ValueKey('sidebar-toggle')),
-        );
-        expect(toolbarButton.top, 0);
-        expect(toolbarButton.center.dy, 16);
+        for (final key in [
+          'sidebar-toggle',
+          'global-forward-header-button',
+          'global-proxy-header-button',
+          'agent-toggle',
+          'app-settings-button',
+        ]) {
+          final bounds = tester.getRect(find.byKey(ValueKey(key)));
+          expect(bounds.size, const Size.square(28));
+          expect(bounds.center.dy, 18);
+        }
         expect(centers, hasLength(3));
         expect(
           centers,
-          everyElement(closeTo(toolbarButton.center.dy, 0.5)),
-          reason: '窗口大小 $size 下三个按钮的中心应与左侧工具栏对齐',
+          everyElement(closeTo(18, 0.5)),
+          reason: '窗口大小 $size 下三个按钮的中心应与两侧工具栏对齐',
         );
       }
     } finally {

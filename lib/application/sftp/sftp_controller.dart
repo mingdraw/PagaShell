@@ -15,6 +15,7 @@ class SftpController extends GetxController {
   SshEngineSession engine;
   final Future<SshEngineSession> Function()? reconnect;
   final cwd = ''.obs;
+  final recentDirectories = <String>[].obs;
   final entries = <SftpDirEntry>[].obs;
   final loading = true.obs;
   final error = RxnString();
@@ -145,10 +146,10 @@ class SftpController extends GetxController {
 
   Future<void> enter(String name) => navigate(pathOf(name));
 
-  Future<void> navigate(String path) async {
+  Future<void> navigate(String path, {bool recordRecent = false}) async {
     if (needsReconnect.value || reconnecting.value) return;
     _terminalDirectory = null;
-    await _load(path);
+    await _load(path, recordRecent: recordRecent);
   }
 
   Future<void> up() async {
@@ -158,7 +159,18 @@ class SftpController extends GetxController {
     await navigate(cut <= 0 ? '/' : path.substring(0, cut));
   }
 
-  Future<void> _load(String path) async {
+  /// 手动打开路径或成功上传后记录；一般浏览不改变最近目录。
+  void recordRecentDirectory(String path) {
+    if (_disposed || path.isEmpty || recentDirectories.firstOrNull == path) {
+      return;
+    }
+    recentDirectories.assignAll([
+      path,
+      ...recentDirectories.where((item) => item != path).take(9),
+    ]);
+  }
+
+  Future<void> _load(String path, {bool recordRecent = false}) async {
     if (_disposed) return;
     final request = ++_request;
     loading.value = true;
@@ -174,6 +186,7 @@ class SftpController extends GetxController {
       if (_disposed || request != _request) return;
       cwd.value = path;
       entries.assignAll(result);
+      if (recordRecent) recordRecentDirectory(path);
     } on Object catch (e) {
       if (_disposed || request != _request) return;
       _recordError(e, '无法读取远程目录，请重试');
@@ -187,6 +200,16 @@ class SftpController extends GetxController {
 
   Future<String?> rename(String oldName, String newName) =>
       _run(() => engine.rename(pathOf(oldName), pathOf(newName)));
+
+  Future<String?> changeMode(String absolutePath, int mode) {
+    final current = engine;
+    if (current is! SftpPermissionsSource || mode < 0 || mode > 0xfff) {
+      return Future.value('远程文件权限值无效');
+    }
+    return _run(
+      () => (current as SftpPermissionsSource).changeMode(absolutePath, mode),
+    );
+  }
 
   Future<String?> remove(SftpDirEntry entry) =>
       _run(() => engine.remove(pathOf(entry.name), isDir: entry.isDir));

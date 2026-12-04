@@ -194,6 +194,7 @@ class SystemTrayController extends GetxController {
       for (final session in allSessions)
         if (session.kind != SessionKind.portForward &&
             session.kind != SessionKind.dynamicProxy &&
+            session.kind != SessionKind.settings &&
             session.phase.isAlive)
           session,
     ];
@@ -644,10 +645,14 @@ class SystemTrayController extends GetxController {
       SessionKind.fileTransfer => 'SFTP',
       SessionKind.remoteDesktop => session.host.isVnc ? 'VNC' : 'RDP',
       SessionKind.containerTerminal => 'Docker',
+      SessionKind.containerLogs => '容器日志'.tr,
       _ => null,
     };
     final status = _phaseTag(session.phase);
-    final base = kind == null ? session.title : '${session.title} ($kind)';
+    final title = session.kind == SessionKind.localTerminal
+        ? '本地终端'.tr
+        : session.title;
+    final base = kind == null ? title : '$title ($kind)';
     return status == null ? base : '$base · $status';
   }
 

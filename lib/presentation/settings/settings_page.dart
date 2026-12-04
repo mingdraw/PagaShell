@@ -8,68 +8,46 @@ import '../../application/ai/agent_api_codec.dart';
 import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
+import '../../application/session/session_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../domain/ai/ai_model.dart';
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
-import '../components/app_dialog.dart';
+import '../../domain/entities/settings_tab.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_radio_card_field.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
 import '../localization/app_translations.dart';
-import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
+import 'data_migration_settings_section.dart';
 import 'mcp_settings_section.dart';
 import 'quick_commands_settings_section.dart';
 import 'rdp_settings_section.dart';
+import 'settings_page_layout.dart';
+import 'shortcut_settings_section.dart';
 import 'terminal_settings_section.dart';
+import 'trusted_hosts_settings_section.dart';
 
-enum SettingsTab {
-  general('通用'),
-  terminal('终端'),
-  rdp('RDP'),
-  quickCommands('常用指令'),
-  proxy('代理'),
-  ai('AI 设置'),
-  about('关于');
-
-  const SettingsTab(this.label);
-
-  final String label;
+void openSettingsPage({SettingsTab? tab}) {
+  if (Get.isRegistered<SessionController>()) {
+    Get.find<SessionController>().openSettings(tab: tab);
+  }
 }
 
-Future<void> showSettingsDialog({
-  bool ai = false,
-  bool proxy = false,
-  bool quickCommands = false,
-}) => AppNavigation.dialog<void>(
-  SettingsDialog(
-    initialTab: ai
-        ? SettingsTab.ai
-        : proxy
-        ? SettingsTab.proxy
-        : quickCommands
-        ? SettingsTab.quickCommands
-        : SettingsTab.general,
-  ),
-);
-
-class SettingsDialog extends StatefulWidget {
-  const SettingsDialog({this.initialTab = SettingsTab.general, super.key});
-
-  final SettingsTab initialTab;
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
 
   @override
-  State<SettingsDialog> createState() => _SettingsDialogState();
+  State<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsDialogState extends State<SettingsDialog> {
-  late SettingsTab _tab = widget.initialTab;
+class _SettingsPageState extends State<SettingsPage> {
+  late final _sessions = Get.find<SessionController>();
   final _form = GlobalKey<FormState>();
   final _url = TextEditingController();
   final _model = TextEditingController();
@@ -109,7 +87,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
   String? _success;
 
   bool get _busy =>
-      _saving || _testing || _appSettings.savingProxySettings.value;
+      _saving ||
+      _testing ||
+      _appSettings.savingProxySettings.value ||
+      _appSettings.savingQuickCommands.value;
 
   @override
   void initState() {
@@ -313,6 +294,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   String? _required(String? value) =>
       value == null || value.trim().isEmpty ? '必填'.tr : null;
 
+  bool get _canReuseAiKey => _config != null;
+
   Future<void> _test() async {
     if (_busy) return;
     _modelFocus.unfocus();
@@ -397,139 +380,124 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   Widget build(BuildContext context) => Obx(() {
-    final aiReady = _aiHydrated && !_settings.loadFailed.value;
-    final proxyReady = _proxyHydrated && !_appSettings.proxyLoadFailed.value;
+    final tab = _sessions.settingsTab.value;
     final savingProxy = _appSettings.savingProxySettings.value;
-    final savingQuickCommands = _appSettings.savingQuickCommands.value;
-    final busy = _saving || _testing || savingProxy || savingQuickCommands;
-    final feedback = switch (_tab) {
-      SettingsTab.proxy => _feedbackBanner(context, _proxyError, _proxySuccess),
-      SettingsTab.ai => _feedbackBanner(context, _error, _success),
-      _ => null,
-    };
-    return PopScope(
-      canPop: !_saving && !savingProxy && !savingQuickCommands,
-      child: AppDialog(
-        maxWidth: AppTheme.settingsDialogMaxWidth,
-        title: Text('设置'.tr),
-        scrollable: true,
-        feedback: feedback,
-        scrollKey: ValueKey(_tab),
-        header: shadcn.Tabs(
-          key: const ValueKey('settings-tabs'),
-          index: _tab.index,
-          expand: true,
-          padding: AppTheme.settingsTabPadding,
-          onChanged: (value) {
-            if (!busy) setState(() => _tab = SettingsTab.values[value]);
-          },
-          children: [
-            for (final tab in SettingsTab.values)
-              shadcn.TabItem(
-                child: Text(
-                  tab.label.tr,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-          ],
-        ),
-        content: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (_tab == SettingsTab.general)
-              _GeneralSettings(
-                onLocaleChanged: () {
-                  if (mounted) setState(() {});
-                },
-              )
-            else if (_tab == SettingsTab.terminal)
-              const TerminalSettingsSection()
-            else if (_tab == SettingsTab.rdp)
-              const RdpSettingsSection()
-            else if (_tab == SettingsTab.quickCommands)
-              const QuickCommandsSettingsSection()
-            else if (_tab == SettingsTab.proxy)
-              _proxySection(context, busy: busy)
-            else if (_tab == SettingsTab.about)
-              const AboutSettingsSection()
-            else if (!_aiHydrated)
-              const Center(child: shadcn.CircularProgressIndicator())
-            else if (_settings.loadFailed.value)
-              Column(
-                children: [
-                  Text('AI 设置读取失败，请重试'.tr),
-                  if (_settings.loadError.value case final failure?) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      failure.key.trParams(failure.params),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: shadcn.Theme.of(context)
-                            .colorScheme
-                            .mutedForeground,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  shadcn.OutlineButton(
-                    onPressed: () async {
-                      try {
-                        await _settings.reload();
-                        if (mounted) setState(_hydrateAi);
-                      } on Object {
-                        AppNotice.error('AI 设置读取失败，请重试');
-                      }
-                    },
-                    child: Text('重试'.tr),
-                  ),
-                ],
-              )
-            else
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _aiForm(context, busy: busy),
-                  if (Get.isRegistered<McpServerController>()) ...[
-                    const SizedBox(height: 24),
-                    Container(height: 1, color: AppTheme.border(context)),
-                    const SizedBox(height: 20),
-                    const McpSettingsSection(),
-                  ],
-                ],
-              ),
-          ],
-        ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: _saving || savingProxy || savingQuickCommands
-                ? null
-                : AppNavigation.closeDialog<void>,
-            child: Text('关闭'.tr),
+    final busy = _busy;
+    final mcp = Get.isRegistered<McpServerController>()
+        ? Get.find<McpServerController>()
+        : null;
+    final content = switch (tab) {
+      SettingsTab.general => _GeneralSettings(
+        onLocaleChanged: () {
+          if (mounted) setState(() {});
+        },
+      ),
+      SettingsTab.terminal => const SettingsSectionCard(
+        child: TerminalSettingsSection(),
+      ),
+      SettingsTab.shortcuts => ShortcutSettingsSection(settings: _appSettings),
+      SettingsTab.rdp => const SettingsSectionCard(child: RdpSettingsSection()),
+      SettingsTab.quickCommands => const QuickCommandsSettingsSection(),
+      SettingsTab.proxy => SettingsSectionCard(
+        title: '代理配置',
+        child: _proxySection(context, busy: busy, saving: savingProxy),
+      ),
+      SettingsTab.ai => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 16,
+        children: [
+          SettingsSectionCard(
+            title: 'AI 模型配置',
+            child: _aiModelSection(context, busy: busy),
           ),
-          if (_tab == SettingsTab.proxy && proxyReady)
-            shadcn.PrimaryButton(
-              key: const ValueKey('proxy-save'),
-              onPressed: busy ? null : _saveProxy,
-              child: Text((savingProxy ? '保存中' : '保存').tr),
-            ),
-          if (_tab == SettingsTab.ai && aiReady)
-            shadcn.OutlineButton(
-              key: const ValueKey('ai-model-test'),
-              onPressed: busy ? null : _test,
-              child: Text((_testing ? '正在测试' : '测试连接').tr),
-            ),
-          if (_tab == SettingsTab.ai && aiReady)
-            shadcn.PrimaryButton(
-              key: const ValueKey('ai-model-save'),
-              onPressed: busy ? null : _save,
-              child: Text((_saving ? '保存中' : '保存').tr),
-            ),
+          if (mcp != null)
+            const SettingsSectionCard(child: McpSettingsSection()),
         ],
       ),
+      SettingsTab.dataMigration => const DataMigrationSettingsSection(),
+      SettingsTab.security => const TrustedHostsSettingsSection(),
+      SettingsTab.about => const AboutSettingsSection(),
+    };
+    return SettingsPageLayout(
+      tab: tab,
+      onSelected: busy ? null : _sessions.selectSettingsTab,
+      mcpRunning: mcp?.running.value ?? false,
+      child: content,
     );
   });
+
+  Widget _aiModelSection(BuildContext context, {required bool busy}) {
+    if (!_aiHydrated) {
+      return const Center(child: shadcn.CircularProgressIndicator());
+    }
+    if (!_settings.loadFailed.value) return _aiForm(context, busy: busy);
+    return Column(
+      children: [
+        Text('AI 设置读取失败，请重试'.tr),
+        if (_settings.loadError.value case final failure?) ...[
+          const SizedBox(height: 6),
+          Text(
+            failure.key.trParams(failure.params),
+            style: TextStyle(
+              fontSize: 12,
+              color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        shadcn.OutlineButton(
+          onPressed: () async {
+            try {
+              await _settings.reload();
+              if (mounted) setState(_hydrateAi);
+            } on Object {
+              AppNotice.error('AI 设置读取失败，请重试');
+            }
+          },
+          child: Text('重试'.tr),
+        ),
+      ],
+    );
+  }
+
+  Widget _formFooter({
+    required Widget? feedback,
+    required List<Widget> actions,
+  }) => Padding(
+    padding: const EdgeInsets.only(top: 20),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 12,
+      children: [
+        const shadcn.Divider(),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final buttons = Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 8,
+              children: actions,
+            );
+            if (feedback == null) return buttons;
+            if (constraints.maxWidth < 360) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 8,
+                children: [feedback, buttons],
+              );
+            }
+            return Row(
+              spacing: 12,
+              children: [
+                Expanded(child: feedback),
+                buttons,
+              ],
+            );
+          },
+        ),
+      ],
+    ),
+  );
 
   Widget? _feedbackBanner(
     BuildContext context,
@@ -558,7 +526,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
     );
   }
 
-  Widget _proxySection(BuildContext context, {required bool busy}) {
+  Widget _proxySection(
+    BuildContext context, {
+    required bool busy,
+    required bool saving,
+  }) {
     if (!_proxyHydrated) {
       return const Center(child: shadcn.CircularProgressIndicator());
     }
@@ -737,6 +709,16 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   AppProxySettings.validateCredential(value ?? '')?.tr,
             ),
           ],
+          _formFooter(
+            feedback: _feedbackBanner(context, _proxyError, _proxySuccess),
+            actions: [
+              shadcn.PrimaryButton(
+                key: const ValueKey('proxy-save'),
+                onPressed: busy ? null : _saveProxy,
+                child: Text((saving ? '保存中' : '保存').tr),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -799,7 +781,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
           smartPunctuation: false,
           decoration: AppInputDecoration(
             labelText: 'API Key',
-            helperText: (_config == null ? '仅加密保存在本机' : '留空保留原 API Key').tr,
+            helperText: (_canReuseAiKey ? '留空保留原 API Key' : '仅加密保存在本机').tr,
             suffixIcon: AppIconButton(
               key: const ValueKey('ai-model-key-visibility'),
               density: shadcn.ButtonDensity.compact,
@@ -813,7 +795,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   : () => setState(() => _obscureKey = !_obscureKey),
             ),
           ),
-          validator: _config == null ? _required : null,
+          validator: _canReuseAiKey ? null : _required,
         ),
         const SizedBox(height: 16),
         shadcn.AutoComplete(
@@ -887,6 +869,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ),
           ),
         ],
+        _formFooter(
+          feedback: _feedbackBanner(context, _error, _success),
+          actions: [
+            shadcn.OutlineButton(
+              key: const ValueKey('ai-model-test'),
+              onPressed: busy ? null : _test,
+              child: Text((_testing ? '正在测试' : '测试连接').tr),
+            ),
+            shadcn.PrimaryButton(
+              key: const ValueKey('ai-model-save'),
+              onPressed: busy ? null : _save,
+              child: Text((_saving ? '保存中' : '保存').tr),
+            ),
+          ],
+        ),
       ],
     ),
   );
@@ -905,110 +902,126 @@ class _GeneralSettings extends StatelessWidget {
     return Obx(
       () => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 16,
         children: [
-          AppSelectField<AppThemeMode>(
-            key: ValueKey(settings.themeMode.value),
-            label: '主题模式'.tr,
-            initialValue: settings.themeMode.value,
-            items: [
-              for (final option in [
-                (AppThemeMode.system, '自动'),
-                (AppThemeMode.light, '浅色'),
-                (AppThemeMode.dark, '深色'),
-              ])
-                AppSelectOption(value: option.$1, child: Text(option.$2.tr)),
-            ],
-            onChanged: (value) async {
-              if (value == null) return;
-              try {
-                await settings.setThemeMode(value);
-              } on Object {
-                AppNotice.error('主题模式保存失败，请重试');
-              }
-            },
-          ),
-          const SizedBox(height: 20),
-          AppSelectField<Locale>(
-            label: '语言'.tr,
-            initialValue:
-                AppTranslations.supportedLocales
-                    .where(
-                      (locale) =>
-                          locale.languageCode == settings.languageCode.value,
-                    )
-                    .firstOrNull ??
-                Get.locale ??
-                AppTranslations.defaultLocale,
-            items: const [
-              AppSelectOption(
-                value: AppTranslations.defaultLocale,
-                child: Text('简体中文'),
-              ),
-              AppSelectOption(
-                value: AppTranslations.englishLocale,
-                child: Text('English'),
-              ),
-            ],
-            onChanged: settings.savingLanguage.value
-                ? null
-                : (value) async {
+          SettingsSectionCard(
+            title: '外观与语言',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AppSelectField<AppThemeMode>(
+                  key: ValueKey(settings.themeMode.value),
+                  label: '主题模式'.tr,
+                  initialValue: settings.themeMode.value,
+                  items: [
+                    for (final option in [
+                      (AppThemeMode.system, '自动'),
+                      (AppThemeMode.light, '浅色'),
+                      (AppThemeMode.dark, '深色'),
+                    ])
+                      AppSelectOption(
+                        value: option.$1,
+                        child: Text(option.$2.tr),
+                      ),
+                  ],
+                  onChanged: (value) async {
                     if (value == null) return;
                     try {
-                      await settings.setLanguageCode(value.languageCode);
-                      if (settings.languageCode.value != value.languageCode) {
-                        return;
-                      }
-                      await Get.updateLocale(value);
-                      if (Get.isRegistered<SystemTrayController>()) {
-                        Get.find<SystemTrayController>().refreshMenu();
-                      }
-                      onLocaleChanged();
+                      await settings.setThemeMode(value);
                     } on Object {
-                      AppNotice.error('语言设置保存失败，请重试');
+                      AppNotice.error('主题模式保存失败，请重试');
                     }
                   },
-          ),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      trayLabel,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
+                ),
+                const SizedBox(height: 20),
+                AppSelectField<Locale>(
+                  label: '语言'.tr,
+                  initialValue:
+                      AppTranslations.supportedLocales
+                          .where(
+                            (locale) =>
+                                locale.languageCode ==
+                                settings.languageCode.value,
+                          )
+                          .firstOrNull ??
+                      Get.locale ??
+                      AppTranslations.defaultLocale,
+                  items: const [
+                    AppSelectOption(
+                      value: AppTranslations.defaultLocale,
+                      child: Text('简体中文'),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '开启后点击关闭按钮不会退出应用，而是隐藏窗口并在系统托盘保持后台运行（端口转发、动态代理与本地 MCP 服务不受影响）。'
-                          .tr,
-                      style: TextStyle(fontSize: 12, color: muted),
+                    AppSelectOption(
+                      value: AppTranslations.englishLocale,
+                      child: Text('English'),
                     ),
                   ],
-                ),
-              ),
-              const SizedBox(width: 16),
-              Semantics(
-                label: trayLabel,
-                child: shadcn.Switch(
-                  key: const ValueKey('minimize-to-tray-on-close'),
-                  value: settings.minimizeToTrayOnClose.value,
-                  onChanged: settings.savingMinimizeToTrayOnClose.value
+                  onChanged: settings.savingLanguage.value
                       ? null
                       : (value) async {
+                          if (value == null) return;
                           try {
-                            await settings.setMinimizeToTrayOnClose(value);
+                            await settings.setLanguageCode(value.languageCode);
+                            if (settings.languageCode.value !=
+                                value.languageCode) {
+                              return;
+                            }
+                            await Get.updateLocale(value);
+                            if (Get.isRegistered<SystemTrayController>()) {
+                              Get.find<SystemTrayController>().refreshMenu();
+                            }
+                            onLocaleChanged();
                           } on Object {
-                            AppNotice.error('保存失败，请重试');
+                            AppNotice.error('语言设置保存失败，请重试');
                           }
                         },
                 ),
-              ),
-            ],
+              ],
+            ),
+          ),
+          SettingsSectionCard(
+            title: '窗口行为',
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        trayLabel,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '开启后点击关闭按钮不会退出应用，而是隐藏窗口并在系统托盘保持后台运行（端口转发、动态代理与本地 MCP 服务不受影响）。'
+                            .tr,
+                        style: TextStyle(fontSize: 12, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Semantics(
+                  label: trayLabel,
+                  child: shadcn.Switch(
+                    key: const ValueKey('minimize-to-tray-on-close'),
+                    value: settings.minimizeToTrayOnClose.value,
+                    onChanged: settings.savingMinimizeToTrayOnClose.value
+                        ? null
+                        : (value) async {
+                            try {
+                              await settings.setMinimizeToTrayOnClose(value);
+                            } on Object {
+                              AppNotice.error('保存失败，请重试');
+                            }
+                          },
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ),

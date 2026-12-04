@@ -72,6 +72,17 @@ void main() {
     await repository.trustIfAbsent(_key(hostname: 'jump.test'));
     await repository.trustIfAbsent(_key(protocol: ServerIdentityProtocol.rdp));
     expect(
+      (await repository.listAll()).map(
+        (key) => (key.protocol.name, key.hostname, key.port),
+      ),
+      [
+        ('rdp', 'example.com', 22),
+        ('ssh', 'example.com', 22),
+        ('ssh', 'example.com', 2222),
+        ('ssh', 'jump.test', 22),
+      ],
+    );
+    expect(
       await repository.removeIfMatches(_key(fingerprint: 'SHA256:stale')),
       isFalse,
     );

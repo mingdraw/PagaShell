@@ -5,6 +5,7 @@ import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/global_port_forward_config.dart';
+import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/repositories/settings_repository.dart';
@@ -20,6 +21,8 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _terminalFontSizeUnitPt = 'pt';
   static const _themeModeKey = 'theme_mode';
   static const _languageCodeKey = 'language_code';
+  static const _shortcutOverridesKey = 'shortcut_overrides';
+  static const _recentLocalDirectoriesKey = 'recent_local_directories';
   static const _sidebarStateKey = 'sidebar_state';
   static const _terminalAppearanceKey = 'terminal_appearance';
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
@@ -182,6 +185,15 @@ class DriftSettingsRepository implements SettingsRepository {
         visible: decoded['visible'] is bool ? decoded['visible'] as bool : true,
         width: width is num ? width.toDouble() : SidebarState.defaultWidth,
         terminalFontSize: resolvedTerminalFontSize,
+        terminalSidePanelWidth: switch (decoded['terminalSidePanelWidth']) {
+          final num size => size.toDouble(),
+          _ => null,
+        },
+        terminalBottomPanelHeight:
+            switch (decoded['terminalBottomPanelHeight']) {
+              final num size => size.toDouble(),
+              _ => null,
+            },
         sections: {
           for (final section in SidebarSection.values)
             if (sections is Map<String, dynamic> &&
@@ -214,6 +226,8 @@ class DriftSettingsRepository implements SettingsRepository {
           value: jsonEncode({
             'visible': state.visible,
             'width': state.width,
+            'terminalSidePanelWidth': ?state.terminalSidePanelWidth,
+            'terminalBottomPanelHeight': ?state.terminalBottomPanelHeight,
             if (state.savedTerminalFontSize case final size?) ...{
               'terminalFontSize': size,
               'terminalFontSizeUnit': _terminalFontSizeUnitPt,
@@ -228,6 +242,32 @@ class DriftSettingsRepository implements SettingsRepository {
             },
             'recentHosts': state.recentHostIds,
           }),
+        ),
+      );
+
+  @override
+  Future<List<String>> readRecentLocalDirectories() async {
+    final row =
+        await (_db.select(_db.appSettings)..where(
+              (setting) => setting.key.equals(_recentLocalDirectoriesKey),
+            ))
+            .getSingleOrNull();
+    if (row == null) return const [];
+    try {
+      final Object? decoded = jsonDecode(row.value);
+      return decoded is List ? decoded.whereType<String>().toList() : const [];
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  @override
+  Future<void> saveRecentLocalDirectories(List<String> directories) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _recentLocalDirectoriesKey,
+          value: jsonEncode(directories),
         ),
       );
 
@@ -377,6 +417,40 @@ class DriftSettingsRepository implements SettingsRepository {
           value: jsonEncode([for (final group in groups) group.toJson()]),
         ),
       );
+
+  @override
+  Future<Map<String, ShortcutChord>> readShortcutOverrides() async {
+    final row = await (_db.select(
+      _db.appSettings,
+    )..where((s) => s.key.equals(_shortcutOverridesKey))).getSingleOrNull();
+    if (row == null) return const {};
+    try {
+      final Object? decoded = jsonDecode(row.value);
+      if (decoded is Map<String, dynamic>) {
+        return Map.unmodifiable({
+          for (final entry in decoded.entries)
+            entry.key: ?ShortcutChord.fromJson(entry.value),
+        });
+      }
+    } on FormatException {
+      // Missing or invalid shortcut preferences leave the defaults available.
+    }
+    return const {};
+  }
+
+  @override
+  Future<void> saveShortcutOverrides(Map<String, ShortcutChord> overrides) =>
+      _db
+          .into(_db.appSettings)
+          .insertOnConflictUpdate(
+            AppSettingsCompanion.insert(
+              key: _shortcutOverridesKey,
+              value: jsonEncode({
+                for (final entry in overrides.entries)
+                  entry.key: entry.value.toJson(),
+              }),
+            ),
+          );
 
   @override
   Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async {

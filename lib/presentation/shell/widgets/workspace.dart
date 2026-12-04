@@ -11,6 +11,7 @@ import '../../../application/session/session_layout.dart';
 import '../../../application/settings/settings_controller.dart';
 import '../../../domain/entities/host.dart';
 import '../../../domain/repositories/local_file_repository.dart';
+import '../../components/app_brand_icon.dart';
 import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
@@ -23,9 +24,12 @@ import '../../proxy/dynamic_proxy_panel.dart';
 import '../../rdp/rdp_certificate_prompt.dart';
 import '../../rdp/rdp_desktop_panel.dart';
 import '../../rdp/rdp_fullscreen_scope.dart';
+import '../../settings/settings_page.dart';
+import '../../settings/shortcut_bindings.dart';
 import '../../sftp/sftp_panel.dart';
 import '../../ssh/host_key_confirmation.dart';
 import '../../terminal/app_terminal_view.dart';
+import '../../terminal/docker_logs_panel.dart';
 import '../../terminal/terminal_tab_workspace.dart';
 import '../../theme/app_theme.dart';
 import '../agent_sidebar_scope.dart';
@@ -38,7 +42,9 @@ import 'session_tab_pane.dart';
 ///
 /// 会话视图按 ID 常驻挂载，切换和排序均保留终端、目录与滚动状态。
 class Workspace extends StatefulWidget {
-  const Workspace({super.key});
+  const Workspace({super.key, this.onLocateService});
+
+  final void Function(String id, bool gateway)? onLocateService;
 
   @override
   State<Workspace> createState() => _WorkspaceState();
@@ -187,6 +193,7 @@ class _WorkspaceState extends State<Workspace> {
             tabs: tabs,
             activeId: activeId,
             fullscreen: fullscreen,
+            onLocateService: widget.onLocateService,
             child: KeyedSubtree(
               key: _contentKey,
               child: sessions.isEmpty
@@ -245,7 +252,6 @@ class _WelcomeView extends StatelessWidget {
     final theme = shadcn.Theme.of(context);
     final colors = theme.colorScheme;
     final hintStyle = TextStyle(fontSize: 13, color: colors.mutedForeground);
-    final isMac = theme.platform == TargetPlatform.macOS;
 
     return Center(
       child: SingleChildScrollView(
@@ -256,16 +262,7 @@ class _WelcomeView extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: AppTheme.surface(context),
-                  border: Border.all(color: AppTheme.border(context)),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const AppIcon(AppIcons.terminal, size: 26),
-              ),
+              const AppBrandIcon(size: 52),
               const SizedBox(height: 24),
               shadcn.OutlineBadge(child: Text('本地工作区'.tr)),
               const SizedBox(height: 16),
@@ -361,28 +358,24 @@ class _WelcomeView extends StatelessWidget {
                   );
                 }),
               const SizedBox(height: 24),
-              shadcn.Card(
-                theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
-                child: Column(
-                  children: [
-                    _ShortcutHint(
-                      keys: isMac ? '⌘K' : 'Ctrl + Shift + K',
-                      label: '快速连接'.tr,
-                      style: hintStyle,
-                    ),
-                    const SizedBox(height: 14),
-                    _ShortcutHint(
-                      keys: isMac ? '⌘N' : 'Ctrl + Shift + N',
-                      label: '新建服务'.tr,
-                      style: hintStyle,
-                    ),
-                    const SizedBox(height: 14),
-                    _ShortcutHint(
-                      keys: isMac ? '⌘,' : 'Ctrl + ,',
-                      label: '打开设置'.tr,
-                      style: hintStyle,
-                    ),
-                  ],
+              ShortcutBindingBuilder(
+                builder: (bindings) => shadcn.Card(
+                  theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
+                  child: Column(
+                    spacing: 14,
+                    children: [
+                      for (final (command, label) in const [
+                        (AppShortcut.palette, '快速连接'),
+                        (AppShortcut.newService, '新建服务'),
+                        (AppShortcut.settings, '打开设置'),
+                      ])
+                        _ShortcutHint(
+                          keys: bindings.label(command),
+                          label: label.tr,
+                          style: hintStyle,
+                        ),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 20),
@@ -521,6 +514,42 @@ class _SessionView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fullscreen = RdpFullscreenScope.maybeOf(context);
+    if (session.kind == SessionKind.settings) {
+      return const SettingsPage();
+    }
+    if (session.kind == SessionKind.containerLogs) {
+      final controller = Get.find<SessionController>();
+      final id = session.id;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          DockerLogsPanel(
+            session: session,
+            active: active,
+            output: controller.dockerLogOutput(id),
+            onEnded: (output, error) =>
+                controller.dockerLogEnded(id, output, error: error),
+            onReconnect: controller.canReconnect(id)
+                ? () => unawaited(controller.reconnect(id))
+                : null,
+          ),
+          if (session.hostKeyReview case final review?)
+            ColoredBox(
+              color: AppTheme.background(context),
+              child: HostKeyConfirmation(
+                review: review,
+                onDecision: (trust) =>
+                    controller.confirmHostKey(id, trust: trust),
+              ),
+            )
+          else if (session.hostKeyFailure != null)
+            ColoredBox(
+              color: AppTheme.background(context),
+              child: _FailedView(session: session),
+            ),
+        ],
+      );
+    }
     if (session.kind == SessionKind.portForward) {
       return const PortForwardCenterPanel();
     }
@@ -629,7 +658,9 @@ class _ConnectingView extends StatelessWidget {
             const shadcn.CircularProgressIndicator(),
             const SizedBox(height: 16),
             Text(
-              '正在连接到 @address…'.trParams({'address': session.address}),
+              session.kind == SessionKind.localTerminal
+                  ? '正在启动本地终端…'.tr
+                  : '正在连接到 @address…'.trParams({'address': session.address}),
               key: const ValueKey('connecting-status-text'),
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13, color: colors.mutedForeground),
@@ -640,7 +671,9 @@ class _ConnectingView extends StatelessWidget {
               onPressed: () => session.kind.isInteractiveTerminal
                   ? controller.close(session.id)
                   : requestSessionTabClose(controller, [session.id]),
-              child: Text('取消连接'.tr),
+              child: Text(
+                (session.kind == SessionKind.localTerminal ? '取消' : '取消连接').tr,
+              ),
             ),
           ],
         ),
@@ -714,6 +747,7 @@ class _TerminalHostState extends State<_TerminalHost> {
     final canSplit = controller.canSplitTerminal(session.id);
     final canTransfer = controller.canOpenFileTransfer(session.id);
     final canReconnect = controller.canReconnect(session.id);
+    final local = session.kind == SessionKind.localTerminal;
     final zoomed = widget.placement?.zoomed == true;
     final terminalView = AppTerminalView(
       session.terminal!,
@@ -744,8 +778,10 @@ class _TerminalHostState extends State<_TerminalHost> {
       onReconnect: canReconnect
           ? () => unawaited(controller.reconnect(session.id))
           : null,
-      onQuoteSelection: AgentSidebarScope.maybeOf(context)
-          ?.onQuoteTerminalSelection,
+      reconnectLabel: local ? '重新启动' : '重新连接',
+      onQuoteSelection: local
+          ? null
+          : AgentSidebarScope.maybeOf(context)?.onQuoteTerminalSelection,
     );
     return Stack(
       fit: StackFit.expand,
@@ -777,6 +813,7 @@ class _TerminalHostState extends State<_TerminalHost> {
                     ],
                   ),
                   child: _DisconnectedTerminalActions(
+                    local: local,
                     onClose: () => unawaited(controller.close(session.id)),
                     onReconnect: canReconnect
                         ? () => unawaited(controller.retry(session.id))
@@ -792,10 +829,15 @@ class _TerminalHostState extends State<_TerminalHost> {
 }
 
 class _DisconnectedTerminalActions extends StatelessWidget {
-  const _DisconnectedTerminalActions({required this.onClose, this.onReconnect});
+  const _DisconnectedTerminalActions({
+    required this.onClose,
+    this.onReconnect,
+    required this.local,
+  });
 
   final VoidCallback onClose;
   final VoidCallback? onReconnect;
+  final bool local;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -804,6 +846,7 @@ class _DisconnectedTerminalActions extends StatelessWidget {
           constraints.maxWidth < AppTheme.terminalDisconnectCompactWidth;
       const closeKey = ValueKey('terminal-disconnected-close');
       const reconnectKey = ValueKey('terminal-disconnected-reconnect');
+      final reconnectLabel = (local ? '重新启动' : '重新连接').tr;
       return Row(
         children: [
           if (!compact) ...[
@@ -816,7 +859,12 @@ class _DisconnectedTerminalActions extends StatelessWidget {
           ],
           Expanded(
             child: Text(
-              (compact ? '连接已断开' : '连接已断开，已保留历史输出').tr,
+              (local
+                      ? '本地终端已退出'
+                      : compact
+                      ? '连接已断开'
+                      : '连接已断开，已保留历史输出')
+                  .tr,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
@@ -840,8 +888,8 @@ class _DisconnectedTerminalActions extends StatelessWidget {
             if (onReconnect != null)
               AppIconButton(
                 key: reconnectKey,
-                semanticLabel: '重新连接'.tr,
-                tooltip: '重新连接'.tr,
+                semanticLabel: reconnectLabel,
+                tooltip: reconnectLabel,
                 onPressed: onReconnect,
                 icon: const AppIcon(
                   AppIcons.rotateCw,
@@ -864,7 +912,7 @@ class _DisconnectedTerminalActions extends StatelessWidget {
                 size: shadcn.ButtonSize.small,
                 onPressed: onReconnect,
                 leading: const AppIcon(AppIcons.rotateCw, size: 13),
-                child: Text('重新连接'.tr),
+                child: Text(reconnectLabel),
               ),
             ],
           ],
@@ -900,7 +948,9 @@ class _FailedView extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             Text(
-              container == null
+              session.kind == SessionKind.localTerminal
+                  ? '本地终端'.tr
+                  : container == null
                   ? '无法连接到 @address'.trParams({'address': session.address})
                   : '无法打开容器 @name 的终端'.trParams({'name': container.name}),
               textAlign: TextAlign.center,

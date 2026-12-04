@@ -12,14 +12,16 @@ import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
+import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'network_port_termination_dialog.dart';
+import 'operations_details_scaffold.dart';
 import 'panel_refresh_pause_button.dart';
-import 'process_details_dialog.dart';
+import 'process_details_view.dart';
 import 'process_termination_dialog.dart';
 import 'terminal_search_field.dart';
 
@@ -27,12 +29,16 @@ class NetworkPortsPanel extends StatefulWidget {
   const NetworkPortsPanel({
     required this.source,
     required this.active,
+    this.selectedHost = true,
     this.hostname,
+    this.onShowDetails,
     super.key,
   });
   final NetworkPortsSource? source;
   final bool active;
+  final bool selectedHost;
   final String? hostname;
+  final ShowOperationsDetails? onShowDetails;
   @override
   State<NetworkPortsPanel> createState() => _NetworkPortsPanelState();
 }
@@ -44,6 +50,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
   final _scroll = ScrollController();
   bool _showingTermination = false;
   String? _lookingUpPort;
+  RemoteProcess? _detailProcess;
 
   @override
   void initState() {
@@ -68,7 +75,9 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
   @override
   void didUpdateWidget(NetworkPortsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.selectedHost) _detailProcess = null;
     if (!identical(oldWidget.source, widget.source)) {
+      _detailProcess = null;
       _controller?.onClose();
       _createController();
     } else {
@@ -89,46 +98,61 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
   Widget build(BuildContext context) => ColoredBox(
     key: const ValueKey('network-ports-panel'),
     color: AppTheme.terminalBackground,
-    child: Column(
-      children: [
-        SizedBox(
-          height: 44,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-            child: Row(
-              children: [
-                const AppIcon(
-                  AppIcons.networkPorts,
-                  size: 15,
-                  color: AppTheme.serverStatusCpuColor,
+    child: widget.onShowDetails != null
+        ? _list()
+        : AppPanelDrillDown(
+            panel: _list(),
+            details: switch ((_controller, _detailProcess)) {
+              (final controller?, final process?) => ProcessDetailsView(
+                key: const ValueKey('process-details-view'),
+                process: process,
+                readDetails: controller.readProcessDetails,
+                onBack: () => setState(() => _detailProcess = null),
+              ),
+              _ => null,
+            },
+          ),
+  );
+
+  Widget _list() => Column(
+    children: [
+      SizedBox(
+        height: 44,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+          child: Row(
+            children: [
+              const AppIcon(
+                AppIcons.networkPorts,
+                size: 15,
+                color: AppTheme.serverStatusCpuColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: _heading()),
+              if (_controller case final controller?) ...[
+                PanelRefreshPauseButton(
+                  key: const ValueKey('network-ports-pause'),
+                  paused: controller.autoRefreshPaused,
+                  onChanged: controller.setAutoRefreshPaused,
                 ),
-                const SizedBox(width: 8),
-                Expanded(child: _heading()),
-                if (_controller case final controller?) ...[
-                  PanelRefreshPauseButton(
-                    key: const ValueKey('network-ports-pause'),
-                    paused: controller.autoRefreshPaused,
-                    onChanged: controller.setAutoRefreshPaused,
+                Obx(
+                  () => AppIconButton(
+                    key: const ValueKey('network-ports-refresh'),
+                    semanticLabel: '刷新网络端口'.tr,
+                    tooltip: '刷新网络端口'.tr,
+                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
+                    onPressed: controller.loading.value || !widget.active
+                        ? null
+                        : () => unawaited(controller.refreshPorts()),
                   ),
-                  Obx(
-                    () => AppIconButton(
-                      key: const ValueKey('network-ports-refresh'),
-                      semanticLabel: '刷新网络端口'.tr,
-                      tooltip: '刷新网络端口'.tr,
-                      icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                      onPressed: controller.loading.value || !widget.active
-                          ? null
-                          : () => unawaited(controller.refreshPorts()),
-                    ),
-                  ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
         ),
-        Expanded(child: _body()),
-      ],
-    ),
+      ),
+      Expanded(child: _body()),
+    ],
   );
 
   Widget _heading() {
@@ -548,12 +572,20 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
       if (mounted) setState(() => _lookingUpPort = null);
     }
     if (!mounted || !widget.active || _controller != controller) return;
-    await AppNavigation.dialog<void>(
-      ProcessDetailsDialog(
-        process: process,
-        readDetails: controller.readProcessDetails,
-      ),
-    );
+    if (widget.onShowDetails case final show?) {
+      show(
+        controller.source,
+        (onBack) => ProcessDetailsView(
+          key: const ValueKey('process-details-view'),
+          process: process,
+          readDetails: (target) =>
+              controller.readProcessDetails(target, fromInspector: true),
+          onBack: onBack,
+        ),
+      );
+      return;
+    }
+    setState(() => _detailProcess = process);
   }
 
   Widget _stopButton(

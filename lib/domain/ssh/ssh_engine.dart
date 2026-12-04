@@ -121,6 +121,11 @@ abstract interface class ResumableSftpSession {
   );
 }
 
+/// POSIX mode changes via SFTP SETSTAT, for a single file or directory.
+abstract interface class SftpPermissionsSource {
+  Future<void> changeMode(String path, int mode);
+}
+
 /// SSH 端口转发会话的可选能力，不要求纯终端/SFTP 测试替身实现。
 abstract interface class PortForwardSession {
   Stream<PortForwardEvent> startPortForwards(List<ForwardPort> ports);
@@ -162,12 +167,18 @@ class SftpDirEntry {
     required this.isDir,
     required this.size,
     this.modified,
+    this.permissions,
+    this.isSymlink = false,
+    this.symlinkTarget,
   });
 
   final String name;
   final bool isDir;
   final int size;
   final DateTime? modified;
+  final int? permissions;
+  final bool isSymlink;
+  final String? symlinkTarget;
 }
 
 class SshEngineException implements Exception {

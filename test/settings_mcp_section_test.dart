@@ -10,6 +10,7 @@ import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 void main() {
@@ -53,8 +54,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(findAppIconButton('设置'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('AI 设置'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
   }
 
   testWidgets('设置 → AI 设置 渲染本地 MCP 服务，支持启停、改端口、切只读、令牌显隐/重置、复制 Codex 配置及审计日志', (
@@ -158,6 +158,8 @@ void main() {
     expect(mcp.token.value, isNot(initialToken));
 
     // 7. 审计记录展开与清空
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
     mcp.auditLogs.add(
       McpAuditEntry(
         timestamp: DateTime(2026, 11, 24, 14, 0, 1),
@@ -179,6 +181,11 @@ void main() {
     expect(mcp.auditLogs, isEmpty);
     expect(find.text('暂无外部工具调用记录'), findsOneWidget);
 
+    expect(mcp.running.value, isTrue);
+    await closeSettingsTab(tester);
+    expect(Get.isDialogOpen, isFalse);
+    expect(mcp.running.value, isTrue);
+
     // 推进时钟让提示条的自动关闭定时器自然结束。
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
@@ -192,8 +199,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(findAppIconButton('Settings'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('AI settings'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
 
     expect(find.text('Local MCP Server'), findsOneWidget);
     expect(find.text('Copy Codex Config'), findsOneWidget);

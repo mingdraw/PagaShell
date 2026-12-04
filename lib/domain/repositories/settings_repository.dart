@@ -2,6 +2,7 @@ import '../entities/app_proxy_settings.dart';
 import '../entities/app_theme_mode.dart';
 import '../entities/global_dynamic_proxy_config.dart';
 import '../entities/global_port_forward_config.dart';
+import '../entities/shortcut_chord.dart';
 import '../entities/sidebar_state.dart';
 import '../entities/terminal_appearance.dart';
 import '../terminal/quick_command.dart';
@@ -14,6 +15,14 @@ abstract interface class SettingsRepository {
   Future<String?> readLanguageCode();
 
   Future<void> saveLanguageCode(String code);
+
+  Future<Map<String, ShortcutChord>> readShortcutOverrides();
+
+  Future<void> saveShortcutOverrides(Map<String, ShortcutChord> overrides);
+
+  Future<List<String>> readRecentLocalDirectories();
+
+  Future<void> saveRecentLocalDirectories(List<String> directories);
 
   Future<SidebarState> readSidebarState();
 

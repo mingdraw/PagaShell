@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 mod frame;
 #[cfg(test)]
 mod frame_tests;
+pub(crate) mod stream;
 mod tracking;
 pub use frame::{TerminalCluster, TerminalFrame, TerminalLine};
 use tracking::{Identities, TrackingHandler};

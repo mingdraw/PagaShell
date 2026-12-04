@@ -11,6 +11,26 @@ class DriftKnownHostRepository implements KnownHostRepository {
 
   static String _normalize(String hostname) => hostname.trim().toLowerCase();
 
+  static SshHostKey _toEntity(KnownHostRow row) => SshHostKey(
+    hostname: row.hostname,
+    port: row.port,
+    keyType: row.keyType,
+    fingerprint: row.fingerprint,
+    protocol: ServerIdentityProtocol.values.byName(row.protocol),
+  );
+
+  @override
+  Future<List<SshHostKey>> listAll() async {
+    final rows =
+        await (_db.select(_db.knownHosts)..orderBy([
+              (row) => OrderingTerm.asc(row.protocol),
+              (row) => OrderingTerm.asc(row.hostname),
+              (row) => OrderingTerm.asc(row.port),
+            ]))
+            .get();
+    return rows.map(_toEntity).toList(growable: false);
+  }
+
   @override
   Future<SshHostKey?> find(
     String hostname,
@@ -25,15 +45,7 @@ class DriftKnownHostRepository implements KnownHostRepository {
                   h.protocol.equals(protocol.name),
             ))
             .getSingleOrNull();
-    return row == null
-        ? null
-        : SshHostKey(
-            hostname: row.hostname,
-            port: row.port,
-            keyType: row.keyType,
-            fingerprint: row.fingerprint,
-            protocol: protocol,
-          );
+    return row == null ? null : _toEntity(row);
   }
 
   @override

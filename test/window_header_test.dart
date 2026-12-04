@@ -7,7 +7,6 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/presentation/configuration/configuration_transfer_dialog.dart';
 import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:pagashell/presentation/shell/widgets/window_controls.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace.dart';
@@ -63,7 +62,7 @@ void main() {
     TargetPlatform.windows,
     TargetPlatform.linux,
   ]) {
-    testWidgets('$platform 导入导出紧跟左侧栏开关，设置在 Agent 右边，按钮不触发拖窗', (tester) async {
+    testWidgets('$platform 转发和代理紧跟左侧栏开关，设置在 Agent 右边，按钮不触发拖窗', (tester) async {
       final calls = <String>[];
       final appWindow = FakeAppWindow();
       const nativeChannel = MethodChannel('pagashell/window');
@@ -83,20 +82,21 @@ void main() {
       await pumpApp(tester, platform, appWindow: appWindow);
       final sidebarToggle = find.byKey(const ValueKey('sidebar-toggle'));
       final settingsButton = find.byKey(const ValueKey('app-settings-button'));
-      final importButton = find.byKey(const ValueKey('import-configuration'));
-      final exportButton = find.byKey(const ValueKey('export-configuration'));
+      expect(find.byKey(const ValueKey('import-configuration')), findsNothing);
+      expect(find.byKey(const ValueKey('export-configuration')), findsNothing);
+      final forward = find.byKey(
+        const ValueKey('global-forward-header-button'),
+      );
+      final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
       final agentBounds = tester.getRect(agentButton);
       final settingsBounds = tester.getRect(settingsButton);
-      final leftButtons = [sidebarToggle, importButton, exportButton];
+      final leftButtons = [sidebarToggle, forward, proxy];
       final leftBounds = leftButtons.map(tester.getRect).toList();
-      final leftToolbarTop = platform == TargetPlatform.linux ? 4 : 0;
-      for (final bounds in leftBounds) {
-        expect(bounds.top, leftToolbarTop);
+      for (final bounds in [...leftBounds, agentBounds, settingsBounds]) {
+        expect(bounds.top, 4);
+        expect(bounds.size, const Size.square(28));
       }
-      final rightToolbarTop = platform == TargetPlatform.windows ? 0 : 4;
-      expect(agentBounds.top, rightToolbarTop);
-      expect(settingsBounds.top, rightToolbarTop);
       expect(
         leftBounds.first.left,
         platform == TargetPlatform.macOS ? AppTheme.macWindowControlsWidth : 0,
@@ -104,18 +104,13 @@ void main() {
       for (var i = 1; i < leftBounds.length; i++) {
         expect(leftBounds[i].left, leftBounds[i - 1].right);
       }
-      for (final button in [importButton, exportButton, settingsButton]) {
+      for (final button in [forward, proxy, settingsButton]) {
         expect(button, findsOneWidget);
-        expect(tester.getSize(button), agentBounds.size);
-        expect(
-          tester.getRect(button).bottom,
-          lessThanOrEqualTo(AppTheme.windowHeaderHeight),
-        );
         await tester.drag(button, const Offset(40, 0));
       }
       expect(agentBounds.right, settingsBounds.left);
       expect(settingsBounds.right, switch (platform) {
-        TargetPlatform.macOS => 1280,
+        TargetPlatform.macOS => 1280 - 4,
         TargetPlatform.windows => 1280 - 46 * 3,
         _ => 1280 - 44 * 3,
       });
@@ -131,8 +126,8 @@ void main() {
       addTearDown(mouse.removePointer);
       for (final entry in {
         settingsButton: '设置',
-        importButton: '导入配置',
-        exportButton: '导出配置',
+        forward: '端口转发：未运行',
+        proxy: '动态代理：未运行',
       }.entries) {
         final iconButton = find.descendant(
           of: entry.key,
@@ -148,11 +143,12 @@ void main() {
         await mouse.moveTo(headerBlank);
         await tester.pumpAndSettle();
       }
-      await tester.tap(exportButton);
+      await tester.tap(proxy);
       await tester.pumpAndSettle();
-      expect(find.byType(ConfigurationTransferDialog), findsOneWidget);
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
+      expect(
+        Get.find<SessionController>().activeSession?.kind,
+        SessionKind.dynamicProxy,
+      );
       await tester.tap(sidebarToggle);
       await tester.pumpAndSettle();
       for (final button in [...leftButtons, settingsButton]) {
@@ -173,7 +169,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('$platform 侧栏开关平滑渐变，连续切换不重建且配置按钮避让标签', (tester) async {
+    testWidgets('$platform 侧栏开关平滑渐变，连续切换不重建且左侧工具栏避让标签', (tester) async {
       await pumpApp(tester, platform);
       final sessions = Get.find<SessionController>();
       sessions.sessions.add(
@@ -187,7 +183,7 @@ void main() {
       sessions.activate('animated-sidebar');
       await tester.pumpAndSettle();
       final toggle = find.byKey(const ValueKey('sidebar-toggle'));
-      final exportButton = find.byKey(const ValueKey('export-configuration'));
+      final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
       final sessionList = findAppIconButton('会话列表');
       final fill = find.byKey(const ValueKey('sidebar-toggle-fill'));
       final fade = find.descendant(
@@ -210,14 +206,14 @@ void main() {
         expect(opacity(), greaterThan(0));
         expect(opacity(), lessThan(1));
         expect(tester.state(fill), same(fillState));
-        final exportRight = tester.getRect(exportButton).right;
+        final toolbarRight = tester.getRect(proxy).right;
         expect(
           tester.getRect(sessionList).left,
-          greaterThanOrEqualTo(exportRight - 0.5),
+          greaterThanOrEqualTo(toolbarRight - 0.5),
         );
         expect(
           tester.getRect(find.byType(shadcn.KeyedTabItem<String>)).left,
-          greaterThanOrEqualTo(exportRight - 0.5),
+          greaterThanOrEqualTo(toolbarRight - 0.5),
         );
         await tester.pumpAndSettle();
         expect(opacity(), expanded ? 0 : 1);
@@ -266,19 +262,16 @@ void main() {
           expect(findAppIconButton('快速连接'), findsNothing);
           final pane = find.byType(shadcn.TabPane<String>);
           expect(pane, findsOneWidget);
-          expect(tester.widget<shadcn.TabPane<String>>(pane).barHeight, isNull);
           final theme = shadcn.Theme.of(tester.element(pane));
-          final defaultHeight =
-              theme.density.baseContainerPadding * theme.scaling * 2;
-          expect(defaultHeight, lessThan(44));
           final content = tester.widget<shadcn.TabPane<String>>(pane).child;
+          final contentCard = find
+              .ancestor(
+                of: find.byWidget(content),
+                matching: find.byType(shadcn.OutlinedContainer),
+              )
+              .first;
           final contentContainer = tester.widget<shadcn.OutlinedContainer>(
-            find
-                .ancestor(
-                  of: find.byWidget(content),
-                  matching: find.byType(shadcn.OutlinedContainer),
-                )
-                .first,
+            contentCard,
           );
           expect(contentContainer.theme?.borderWidth, isNull);
           expect(contentContainer.theme?.borderStyle, isNull);
@@ -305,10 +298,7 @@ void main() {
           expect(contentBounds.left, AppTheme.sidebarWidth + theme.scaling);
           expect(contentBounds.right, width - theme.scaling);
           expect(contentBounds.bottom, 800 - theme.scaling);
-          expect(
-            tester.getTopLeft(find.byWidget(content)).dy,
-            closeTo(defaultHeight + AppTheme.sessionPaneTopMargin, 1),
-          );
+          expect(tester.getTopLeft(contentCard).dy, 36);
           expect(toggle, findsOneWidget);
           final workspace = find.byType(Workspace);
           expect(
@@ -322,9 +312,8 @@ void main() {
           final viewport = find.byKey(const ValueKey('sidebar-viewport'));
           expect(tester.getTopLeft(viewport).dy, 0);
           expect(tester.getSize(viewport).height, 800);
-          final toolbarTop = platform == TargetPlatform.linux ? 4 : 0;
-          final toolbarCenter = toolbarTop + defaultHeight / 2;
-          expect(tester.getCenter(toggle).dy, closeTo(toolbarCenter, 0.5));
+          expect(tester.getTopLeft(find.byType(Sidebar)).dy, 36);
+          expect(tester.getCenter(toggle).dy, 18);
           expect(tester.state(find.byType(Sidebar)), same(sidebarState));
           expect(
             find.ancestor(of: toggle, matching: find.byType(WindowDragArea)),
@@ -337,12 +326,11 @@ void main() {
               greaterThanOrEqualTo(AppTheme.macWindowControlsWidth),
             );
           } else {
-            expect(find.byType(WindowButtons), findsOneWidget);
-            expect(tester.getTopRight(find.byType(WindowButtons)).dx, width);
-            expect(
-              tester.getCenter(minimizeGlyph(platform)).dy,
-              closeTo(toolbarCenter, 0.5),
-            );
+            final caption = tester.getRect(find.byType(WindowButtons));
+            expect(caption.top, 0);
+            expect(caption.right, width);
+            expect(caption.bottom, tester.getTopLeft(contentCard).dy);
+            expect(tester.getCenter(minimizeGlyph(platform)).dy, 18);
           }
           if (hasSession) {
             final tab = find.byType(shadcn.KeyedTabItem<String>);
@@ -353,7 +341,7 @@ void main() {
                 tester.getTopLeft(find.byType(Workspace)).dx,
               ),
             );
-            expect(tester.getSize(tab).height, defaultHeight);
+            expect(tester.getSize(tab).height, 32);
             await sessions.closeActive();
             await tester.pumpAndSettle();
             expect(tester.state(find.byType(Sidebar)), same(sidebarState));
@@ -389,8 +377,8 @@ void main() {
         final settingsButton = tester.getRect(
           find.byKey(const ValueKey('app-settings-button')),
         );
-        final exportButton = tester.getRect(
-          find.byKey(const ValueKey('export-configuration')),
+        final proxyButton = tester.getRect(
+          find.byKey(const ValueKey('global-proxy-header-button')),
         );
         expect(
           leftToggle.left,
@@ -398,8 +386,9 @@ void main() {
               ? AppTheme.macWindowControlsWidth
               : 0,
         );
-        expect(leftToggle.top, platform == TargetPlatform.linux ? 4 : 0);
-        expect(agentToggle.top, platform == TargetPlatform.windows ? 0 : 4);
+        expect(leftToggle.top, 4);
+        expect(agentToggle.top, 4);
+        expect(settingsButton.top, 4);
         expect(
           find.descendant(
             of: agentToggleFinder,
@@ -409,7 +398,7 @@ void main() {
         );
         expect(agentToggle.right, settingsButton.left);
         if (platform == TargetPlatform.macOS) {
-          expect(settingsButton.right, width);
+          expect(settingsButton.right, width - 4);
           expect(find.byType(WindowButtons), findsNothing);
         } else {
           final windowButtons = tester.getRect(find.byType(WindowButtons));
@@ -427,7 +416,7 @@ void main() {
         );
         expect(
           tester.getRect(tab).left,
-          greaterThanOrEqualTo(exportButton.right),
+          greaterThanOrEqualTo(proxyButton.right),
         );
         expect(tester.getRect(tab).right, lessThanOrEqualTo(agentToggle.left));
         expect(findAppIconButton('显示侧边栏').hitTestable(), findsOneWidget);
@@ -685,22 +674,21 @@ void main() {
   testWidgets('Windows 窗口按钮调用原生操作，空白可拖动及双击缩放，交互按钮不触发拖动', (tester) async {
     final appWindow = FakeAppWindow();
     await pumpApp(tester, TargetPlatform.windows, appWindow: appWindow);
-    final toolbarBottom = tester
-        .getRect(find.byKey(const ValueKey('app-settings-button')))
-        .bottom;
-    Offset nearTop(String label) {
+    Offset nearEdge(String label, {bool bottom = false}) {
       final bounds = tester.getRect(captionButton(label));
       expect(bounds.top, 0);
-      expect(bounds.bottom, toolbarBottom);
-      return bounds.topCenter + const Offset(0, 1);
+      expect(bounds.bottom, 36);
+      return bottom
+          ? bounds.bottomCenter - const Offset(0, 1)
+          : bounds.topCenter + const Offset(0, 1);
     }
 
     appWindow.calls.clear();
-    await tester.tapAt(nearTop('最小化'));
-    await tester.tapAt(nearTop('最大化'));
+    await tester.tapAt(nearEdge('最小化'));
+    await tester.tapAt(nearEdge('最大化'));
     await tester.pumpAndSettle();
-    await tester.tapAt(nearTop('还原'));
-    await tester.tapAt(nearTop('关闭'));
+    await tester.tapAt(nearEdge('还原', bottom: true));
+    await tester.tapAt(nearEdge('关闭', bottom: true));
     await tester.pumpAndSettle();
     expect(appWindow.calls, [
       'minimize',
@@ -736,6 +724,7 @@ void main() {
       final bounds = window.maximizeButtonBounds!;
       expect(rect.top, 0);
       expect(rect.width, 46);
+      expect(rect.height, 36);
       expect(
         Rect.fromLTWH(bounds.left, bounds.top, bounds.width, bounds.height),
         rect,

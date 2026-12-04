@@ -38,6 +38,7 @@ import 'package:pagashell/domain/repositories/local_file_repository.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/terminal/local_terminal.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/domain/vnc/vnc_engine.dart';
@@ -63,6 +64,7 @@ class InMemoryBinding extends Bindings {
   InMemoryBinding({
     SettingsRepository? settingsRepository,
     this.sshEngine = const _StubEngine(),
+    this.localTerminalEngine,
     this.globalProxyEngine,
     this.rdpEngine,
     this.vncEngine,
@@ -81,6 +83,7 @@ class InMemoryBinding extends Bindings {
 
   final SettingsRepository settingsRepository;
   final SshEngine sshEngine;
+  final LocalTerminalEngine? localTerminalEngine;
   final GlobalDynamicProxyEngine? globalProxyEngine;
   final RdpEngine? rdpEngine;
   final VncEngine? vncEngine;
@@ -94,6 +97,9 @@ class InMemoryBinding extends Bindings {
 
   @override
   void dependencies() {
+    if (knownHosts case final repository?) {
+      Get.put<KnownHostRepository>(repository);
+    }
     final HostRepository hostRepository = InMemoryHostRepository();
     final FolderRepository folderRepository = InMemoryFolderRepository();
     final HostTreeRepository treeRepository = InMemoryHostTreeRepository(
@@ -120,6 +126,7 @@ class InMemoryBinding extends Bindings {
     final sessions = Get.put(
       SessionController(
         engine: sshEngine,
+        localTerminalEngine: localTerminalEngine,
         transfers: transfers,
         rdpEngine: rdpEngine,
         savedServices: hostRepository,
@@ -246,6 +253,9 @@ class InMemoryBinding extends Bindings {
         repository: identityRepository,
         secretStore: secretStore,
         treeRepository: identityTree,
+        privateKeyValidator: sshEngine is PrivateKeyValidator
+            ? sshEngine as PrivateKeyValidator
+            : null,
       ),
     );
     final credentialFolders = Get.put(

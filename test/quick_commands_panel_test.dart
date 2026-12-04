@@ -16,7 +16,7 @@ import 'package:pagashell/domain/terminal/quick_command.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/terminal/app_terminal_view.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -24,6 +24,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/fake_sftp_session.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 
 class _RecordingSession extends FakeSftpSession {
   final writes = <String>[];
@@ -432,7 +433,7 @@ void main() {
 
     final sessions = Get.find<SessionController>();
     final settings = Get.find<SettingsController>();
-    await sessions.open(_host, _credentials);
+    final terminalId = await sessions.open(_host, _credentials);
     await tester.pumpAndSettle();
 
     // 从终端底部面板快捷管理按钮直接打开设置「常用指令」Tab。
@@ -443,7 +444,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('quick-commands-manage')));
     await tester.pumpAndSettle();
 
-    expect(find.byType(SettingsDialog), findsOneWidget);
+    expect(find.byType(SettingsPage), findsOneWidget);
     expect(
       find.byKey(const ValueKey('settings-quick-commands-section')),
       findsOneWidget,
@@ -529,10 +530,11 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('settings-quick-cmd-save')));
     await tester.pumpAndSettle();
 
-    // 关闭设置弹窗后，终端底部面板立即显示自定义分组与指令，支持悬停提示和点击自动输入。
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
+    // 切回终端后，底部面板立即显示自定义分组与指令。
+    sessions.activate(terminalId);
     await tester.pumpAndSettle();
-    expect(find.byType(SettingsDialog), findsNothing);
+    expect(find.byType(SettingsPage), findsNothing);
+    expect(sessions.tabById(SessionController.settingsSessionId), isNotNull);
 
     final customTab = find.byKey(ValueKey('quick-commands-tab-$groupId'));
     expect(customTab, findsOneWidget);
@@ -553,15 +555,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.sessions.single.writes, ['kubectl get pods -A']);
 
-    // 再次打开设置删除指令和分组（分组默认折叠，先展开再删除指令）。
+    // 切回同一个设置标签，已展开的分组仍保留。
     await tester.tap(find.byKey(const ValueKey('quick-commands-manage')));
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.descendant(
-        of: find.byKey(ValueKey('settings-quick-group-$groupId')),
-        matching: find.text('K8s 运维'),
-      ),
-    );
     await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(ValueKey('settings-quick-cmd-delete-$commandId')),
@@ -588,8 +583,7 @@ void main() {
     );
     expect(tester.takeException(), isNull);
 
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     await tester.runAsync(sessions.closeAll);
     await tester.pumpAndSettle();
   });
@@ -608,7 +602,7 @@ void main() {
 
     final sessions = Get.find<SessionController>();
     final settings = Get.find<SettingsController>();
-    await sessions.open(_host, _credentials);
+    final terminalId = await sessions.open(_host, _credentials);
     await tester.pumpAndSettle();
 
     final groupA = await settings.addQuickCommandGroup('分组 A');
@@ -752,8 +746,8 @@ void main() {
       groupB.id,
     ]);
 
-    // 关闭设置后，底部面板的左侧 Tab 与右侧指令顺序同步更新。
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
+    // 切回终端后，底部面板的左侧 Tab 与右侧指令顺序同步更新。
+    sessions.activate(terminalId);
     await tester.pumpAndSettle();
 
     final tabEmptyRect = tester.getRect(

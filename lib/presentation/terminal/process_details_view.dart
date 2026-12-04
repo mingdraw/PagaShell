@@ -4,27 +4,26 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
-import '../components/app_copy_button.dart';
-import '../components/app_dialog.dart';
 import '../localization/app_translations.dart';
-import '../navigation/app_navigation.dart';
-import '../theme/app_theme.dart';
+import 'operations_details_scaffold.dart';
 
-class ProcessDetailsDialog extends StatefulWidget {
-  const ProcessDetailsDialog({
+class ProcessDetailsView extends StatefulWidget {
+  const ProcessDetailsView({
     required this.process,
     required this.readDetails,
+    required this.onBack,
     super.key,
   });
 
   final RemoteProcess process;
   final Future<ProcessDetails> Function(RemoteProcess) readDetails;
+  final VoidCallback onBack;
 
   @override
-  State<ProcessDetailsDialog> createState() => _ProcessDetailsDialogState();
+  State<ProcessDetailsView> createState() => _ProcessDetailsViewState();
 }
 
-class _ProcessDetailsDialogState extends State<ProcessDetailsDialog> {
+class _ProcessDetailsViewState extends State<ProcessDetailsView> {
   late Future<ProcessDetails> _details;
 
   @override
@@ -38,11 +37,18 @@ class _ProcessDetailsDialogState extends State<ProcessDetailsDialog> {
     future: _details,
     builder: (context, snapshot) {
       final loading = snapshot.connectionState != ConnectionState.done;
-      return AppDialog(
-        title: Text('进程详情'.tr),
-        maxWidth: AppTheme.processDetailsDialogMaxWidth,
-        scrollable: true,
-        content: loading
+      return OperationsDetailsScaffold(
+        title: '进程详情'.tr,
+        onBack: widget.onBack,
+        backKey: const ValueKey('process-details-close'),
+        refreshKey: const ValueKey('process-details-refresh'),
+        hasError: snapshot.hasError,
+        onRefresh: loading
+            ? null
+            : () => setState(() {
+                _details = widget.readDetails(widget.process);
+              }),
+        child: loading
             ? Padding(
                 padding: const EdgeInsets.symmetric(vertical: 24),
                 child: Row(
@@ -53,7 +59,7 @@ class _ProcessDetailsDialogState extends State<ProcessDetailsDialog> {
                       child: shadcn.CircularProgressIndicator(),
                     ),
                     const SizedBox(width: 10),
-                    Text('正在获取进程详情…'.tr),
+                    Flexible(child: Text('正在获取进程详情…'.tr)),
                   ],
                 ),
               )
@@ -70,22 +76,6 @@ class _ProcessDetailsDialogState extends State<ProcessDetailsDialog> {
                 ),
               )
             : _content(snapshot.requireData),
-        actions: [
-          shadcn.OutlineButton(
-            key: const ValueKey('process-details-refresh'),
-            onPressed: loading
-                ? null
-                : () => setState(() {
-                    _details = widget.readDetails(widget.process);
-                  }),
-            child: Text((snapshot.hasError ? '重试' : '刷新').tr),
-          ),
-          shadcn.PrimaryButton(
-            key: const ValueKey('process-details-close'),
-            onPressed: () => AppNavigation.closeDialog<void>(),
-            child: Text('关闭'.tr),
-          ),
-        ],
       );
     },
   );
@@ -133,34 +123,12 @@ class _ProcessDetailsDialogState extends State<ProcessDetailsDialog> {
     Key? valueKey,
     bool copyable = false,
     Key? copyKey,
-  }) => Padding(
-    padding: const EdgeInsets.only(bottom: 10),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 110,
-          child: Text(label, style: const TextStyle(fontSize: 12)),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: shadcn.SelectableText(
-            value,
-            key: valueKey,
-            style: const TextStyle(fontSize: 12),
-          ),
-        ),
-        if (copyable) ...[
-          const SizedBox(width: 6),
-          AppCopyButton(
-            key: copyKey,
-            text: value,
-            size: 12,
-            semanticLabel: '复制 @label'.trParams({'label': label}),
-          ),
-        ],
-      ],
-    ),
+  }) => OperationsDetailField(
+    label: label,
+    value: value,
+    valueKey: valueKey,
+    copyable: copyable,
+    copyKey: copyKey,
   );
 
   static String _bytes(int value) {

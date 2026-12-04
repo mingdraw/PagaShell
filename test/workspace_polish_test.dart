@@ -19,13 +19,14 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 
 class _FakeEngine implements SshEngine {
   @override
@@ -394,9 +395,8 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('agent-model-select')));
     await tester.pumpAndSettle();
-    expect(find.byType(SettingsDialog), findsOneWidget);
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    expect(find.byType(SettingsPage), findsOneWidget);
+    await closeSettingsTab(tester);
   });
 
   testWidgets('命令面板在组词及无结果时保持打开，小键盘回车可聚焦匹配的副窗格', (tester) async {

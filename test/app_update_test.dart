@@ -19,13 +19,13 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/updates/app_release.dart';
 import 'package:pagashell/presentation/components/app_markdown.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
-import 'package:pagashell/presentation/navigation/app_navigation.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_app_window.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 import 'support/update_fixtures.dart';
 
 const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
@@ -198,11 +198,10 @@ void main() {
     final binding = _UpdateBinding();
     await pump(tester, binding);
     expect(binding.connect.calls, 0);
-    unawaited(showSettingsDialog());
+    openSettingsPage();
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('check-for-updates')), findsNothing);
-    await tester.tap(find.text('关于'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.about);
     final toggle = find.byKey(const ValueKey('automatic-updates-switch'));
     expect(tester.widget<shadcn.Switch>(toggle).value, isFalse);
     await tester.tap(toggle);
@@ -233,9 +232,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(binding.updates.cancelCalls, 1);
     expect(find.byKey(const ValueKey('app-update-dialog')), findsNothing);
-    expect(find.byType(SettingsDialog), findsOneWidget);
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    expect(find.byType(SettingsPage), findsOneWidget);
+    await closeSettingsTab(tester);
   });
 
   testWidgets('启动检查发现新版先询问，不自动下载安装', (tester) async {
@@ -331,16 +329,13 @@ void main() {
   testWidgets('手动检查最新版会在关于页显示结果', (tester) async {
     final binding = _UpdateBinding(latest: '0.2.1');
     await pump(tester, binding);
-    unawaited(showSettingsDialog());
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('关于'));
+    openSettingsPage(tab: SettingsTab.about);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('check-for-updates')));
     await tester.pumpAndSettle();
     expect(find.text('当前已是最新版本'), findsOneWidget);
     expect(find.byKey(const ValueKey('app-update-dialog')), findsNothing);
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   });
 
   for (final locale in [const Locale('zh', 'CN'), const Locale('en', 'US')]) {
@@ -376,16 +371,15 @@ void main() {
           );
           unawaited(Get.updateLocale(locale));
           await tester.pumpAndSettle();
-          unawaited(showSettingsDialog());
+          openSettingsPage();
           await tester.pumpAndSettle();
-          expect(find.text('关于'.tr), findsOneWidget);
+          expect(findSettingsNav(SettingsTab.about), findsOneWidget);
           expect(
             find.byKey(const ValueKey('automatic-updates-switch')),
             findsNothing,
           );
           expect(find.byKey(const ValueKey('check-for-updates')), findsNothing);
-          await tester.tap(find.text('关于'.tr));
-          await tester.pumpAndSettle();
+          await tapSettingsNav(tester, SettingsTab.about);
           expect(find.byKey(const ValueKey('about-settings')), findsOneWidget);
           expect(find.text(AppInfo.name), findsOneWidget);
           expect(find.text(AppInfo.repository), findsOneWidget);
@@ -422,15 +416,14 @@ void main() {
           await tester.ensureVisible(check);
           await tester.pumpAndSettle();
           expect(check.hitTestable(), findsOneWidget);
-          expect(find.text('关闭'.tr).hitTestable(), findsOneWidget);
+          expect(Get.isDialogOpen, isFalse);
           await _capture(
             tester,
             capture,
             'about-${locale.languageCode}-${dark ? 'dark' : 'light'}-updates',
           );
           expect(tester.takeException(), isNull);
-          AppNavigation.closeDialog<void>();
-          await tester.pumpAndSettle();
+          await closeSettingsTab(tester);
         },
       );
     }
@@ -449,9 +442,7 @@ void main() {
       ),
     );
     await pump(tester, _UpdateBinding());
-    unawaited(showSettingsDialog());
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('关于'));
+    openSettingsPage(tab: SettingsTab.about);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('about-github-link')));
     await tester.pumpAndSettle();
@@ -463,8 +454,7 @@ void main() {
     );
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
-    AppNavigation.closeDialog<void>();
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     expect(tester.takeException(), isNull);
   });
 

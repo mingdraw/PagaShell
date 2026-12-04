@@ -333,10 +333,7 @@ void main() {
     expect(dragger, findsNothing);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(
-      tester.getSize(details).width,
-      closeTo(AppTheme.serverStatusDefaultWidth, 1),
-    );
+    expect(tester.getSize(details).width, closeTo(preferred, 1));
     sessions.activate(first);
     await tester.pumpAndSettle();
     expect(tester.getSize(details).width, closeTo(preferred, 1));

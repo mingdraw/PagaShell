@@ -41,19 +41,22 @@ enum SessionPhase {
 
 enum SessionKind {
   terminal,
+  localTerminal,
   containerTerminal,
+  containerLogs,
   fileTransfer,
   portForward,
   dynamicProxy,
-  remoteDesktop;
+  remoteDesktop,
+  settings;
 
   bool get isInteractiveTerminal =>
-      this == terminal || this == containerTerminal;
+      this == terminal || this == containerTerminal || this == localTerminal;
 
   bool get usesGatewayEndpoint => this == dynamicProxy;
 }
 
-/// 一个终端、文件传输或端口转发标签对应的会话快照（不可变）。
+/// 工作区标签或窗格对应的会话快照（不可变）。
 class Session {
   const Session({
     required this.id,
@@ -81,6 +84,7 @@ class Session {
   final String? loginUsername;
 
   String get address {
+    if (kind == SessionKind.localTerminal) return '';
     final username = loginUsername ?? host.username;
     final user = username.isEmpty ? '' : '$username@';
     final showPort = host.serviceType != ServiceType.ssh || host.port != 22;

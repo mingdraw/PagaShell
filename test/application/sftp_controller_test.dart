@@ -94,7 +94,7 @@ void main() {
     await controller.initialize();
     engine.pending['/home/test/slow'] = Completer();
     engine.pending['/home/test/fast'] = Completer();
-    final slow = controller.enter('slow');
+    final slow = controller.navigate('/home/test/slow', recordRecent: true);
     final fast = controller.enter('fast');
     engine.pending['/home/test/fast']!.complete([_file('new')]);
     await fast;
@@ -102,7 +102,32 @@ void main() {
     await slow;
     expect(controller.cwd.value, '/home/test/fast');
     expect(controller.entries.single.name, 'new');
+    expect(controller.recentDirectories, isEmpty);
     expect(controller.loading.value, isFalse);
+  });
+
+  test('手动打开成功才记录最近目录，重复项前移且最多保留十项', () async {
+    await controller.initialize();
+    for (var i = 0; i < 12; i++) {
+      await controller.navigate('/dir-$i', recordRecent: true);
+    }
+    await controller.navigate('/dir-7', recordRecent: true);
+    await controller.navigate('/dir-2');
+    await controller.refreshDirectory();
+    engine.error = const SshEngineException('目录不存在');
+    await controller.navigate('/missing', recordRecent: true);
+    expect(controller.recentDirectories, [
+      '/dir-7',
+      '/dir-11',
+      '/dir-10',
+      '/dir-9',
+      '/dir-8',
+      '/dir-6',
+      '/dir-5',
+      '/dir-4',
+      '/dir-3',
+      '/dir-2',
+    ]);
   });
 
   test('终端目录读取延迟时，手动导航优先且未知目录保留当前路径', () async {

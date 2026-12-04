@@ -13,6 +13,7 @@ import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
@@ -421,6 +422,14 @@ void main() {
           kind: kind,
           phase: SessionPhase.failed,
           error: 'fixture',
+          dockerTarget:
+              kind == SessionKind.containerLogs ||
+                  kind == SessionKind.containerTerminal
+              ? const DockerTerminalTarget(
+                  id: '0123456789ab',
+                  name: 'fixture-container',
+                )
+              : null,
         ),
     ]);
     controller.activate(ids.last);

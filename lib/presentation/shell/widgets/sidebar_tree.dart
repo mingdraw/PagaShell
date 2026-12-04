@@ -135,11 +135,50 @@ extension _SidebarTree on SidebarStateView {
             final host = node.host!;
             rows.add((
               key: key,
-              build: () => _HostTile(
-                host: host,
-                depth: depth,
-                gateway: gateway,
-                dragAnchor: dragAnchor,
+              build: () => ValueListenableBuilder(
+                valueListenable: _locatedHost,
+                builder: (context, target, child) {
+                  final highlight =
+                      target?.id == host.id && target?.gateway == gateway;
+                  final color = shadcn.Theme.of(context).colorScheme.primary;
+                  return Stack(
+                    children: [
+                      child!,
+                      if (highlight)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: TweenAnimationBuilder<double>(
+                              key: ValueKey(
+                                'sidebar-locate-highlight-${host.id}-${target!.request}',
+                              ),
+                              tween: Tween(begin: .26, end: 0),
+                              duration: MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 1200),
+                              curve: Curves.easeInCubic,
+                              builder: (context, opacity, _) => DecoratedBox(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(8),
+                                  color: color.withValues(
+                                    alpha:
+                                        MediaQuery.disableAnimationsOf(context)
+                                        ? .26
+                                        : opacity,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+                child: _HostTile(
+                  host: host,
+                  depth: depth,
+                  gateway: gateway,
+                  dragAnchor: dragAnchor,
+                ),
               ),
             ));
           }
@@ -155,7 +194,11 @@ extension _SidebarTree on SidebarStateView {
         ));
       }
     }
-    return _SidebarTreeSliver(source: snapshot, rows: rows);
+    return _SidebarTreeSliver(
+      key: gateway ? _gatewayRows : _serviceRows,
+      source: snapshot,
+      rows: rows,
+    );
   });
 
   Widget _identityRows(IdentityTreeController tree) => Obx(() {
@@ -249,7 +292,11 @@ class _EmptyTreeHint extends StatelessWidget {
 }
 
 class _SidebarTreeSliver extends StatefulWidget {
-  const _SidebarTreeSliver({required this.source, required this.rows});
+  const _SidebarTreeSliver({
+    required this.source,
+    required this.rows,
+    super.key,
+  });
 
   final Object source;
   final List<_TreeRow> rows;
@@ -266,6 +313,64 @@ class _SidebarTreeSliverState extends State<_SidebarTreeSliver>
   late final AnimationController _animation;
   late List<_TreeTransition> _rows = _steadyRows();
   bool _disableAnimations = false;
+
+  Future<bool> reveal(
+    Key key,
+    ScrollPosition position, {
+    required bool Function() current,
+  }) async {
+    // A virtual row has no RenderBox until it is near the viewport. Use the
+    // section's scroll extent to reach it, then center the actual row.
+    while (mounted && current() && _animation.isAnimating) {
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    for (var attempt = 0; attempt < 6; attempt++) {
+      if (!mounted || !current()) return false;
+      final index = _rows.indexWhere(
+        (row) => row.visible && row.row.key == key,
+      );
+      final render = context.findRenderObject();
+      if (index < 0 ||
+          render is! RenderSliverMultiBoxAdaptor ||
+          render.geometry == null) {
+        return false;
+      }
+      for (
+        var child = render.firstChild;
+        child != null;
+        child = render.childAfter(child)
+      ) {
+        if (render.indexOf(child) == index) {
+          await position.ensureVisible(
+            child,
+            alignment: .5,
+            duration: _disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+          );
+          return current();
+        }
+      }
+      final viewport = RenderAbstractViewport.maybeOf(render);
+      if (viewport == null) return false;
+      final start = viewport.getOffsetToReveal(render, 0).offset;
+      final average = render.geometry!.scrollExtent / _rows.length;
+      final first = render.firstChild;
+      final rowOffset = first == null
+          ? average * index
+          : (render.childScrollOffset(first) ?? 0) +
+                average * (index - render.indexOf(first));
+      final next = (start + rowOffset - position.viewportDimension / 2).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if ((next - position.pixels).abs() < 1) break;
+      position.jumpTo(next);
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    return false;
+  }
 
   @override
   void initState() {

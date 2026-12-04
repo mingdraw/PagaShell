@@ -25,6 +25,7 @@ class TerminalPane extends StatefulWidget {
     this.onSecondaryTapUp,
     this.onOpenLink,
     this.onKeyEvent,
+    this.handleClipboard = true,
     this.onUserInput,
     this.onScrollPositionChanged,
     this.showScrollbar = false,
@@ -45,6 +46,7 @@ class TerminalPane extends StatefulWidget {
   final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
   final ValueChanged<Uri>? onOpenLink;
   final FocusOnKeyEventCallback? onKeyEvent;
+  final bool handleClipboard;
   final ValueChanged<void Function(Terminal)>? onUserInput;
   final ValueChanged<bool>? onScrollPositionChanged;
   final bool showScrollbar;
@@ -394,6 +396,7 @@ class TerminalPaneState extends State<TerminalPane> {
       cursorType: widget.cursorType,
       onPaste: widget.onPaste,
       onKeyEvent: widget.onKeyEvent,
+      handleClipboard: widget.handleClipboard,
       onUserInput: widget.onUserInput,
       onSecondaryTapUp: widget.onSecondaryTapUp,
     );

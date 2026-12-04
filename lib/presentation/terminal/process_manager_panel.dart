@@ -9,12 +9,14 @@ import '../../domain/ssh/process_manager.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
+import 'operations_details_scaffold.dart';
 import 'panel_refresh_pause_button.dart';
-import 'process_details_dialog.dart';
+import 'process_details_view.dart';
 import 'process_termination_dialog.dart';
 import 'terminal_search_field.dart';
 
@@ -22,11 +24,15 @@ class ProcessManagerPanel extends StatefulWidget {
   const ProcessManagerPanel({
     required this.source,
     required this.active,
+    this.selectedHost = true,
+    this.onShowDetails,
     super.key,
   });
 
   final ProcessManagerSource? source;
   final bool active;
+  final bool selectedHost;
+  final ShowOperationsDetails? onShowDetails;
 
   @override
   State<ProcessManagerPanel> createState() => _ProcessManagerPanelState();
@@ -38,7 +44,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
   final _search = TextEditingController();
   final _scroll = ScrollController();
   final _confirming = <String>{};
-  bool _showingDetails = false;
+  RemoteProcess? _detailProcess;
 
   @override
   void initState() {
@@ -65,7 +71,9 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
   @override
   void didUpdateWidget(ProcessManagerPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.selectedHost) _detailProcess = null;
     if (!identical(oldWidget.source, widget.source)) {
+      _detailProcess = null;
       _controller?.onClose();
       _createController();
     } else {
@@ -86,46 +94,61 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
   Widget build(BuildContext context) => ColoredBox(
     key: const ValueKey('process-manager-details'),
     color: AppTheme.terminalBackground,
-    child: Column(
-      children: [
-        SizedBox(
-          height: 44,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-            child: Row(
-              children: [
-                const AppIcon(
-                  AppIcons.processes,
-                  size: 15,
-                  color: AppTheme.serverStatusCpuColor,
+    child: widget.onShowDetails != null
+        ? _list()
+        : AppPanelDrillDown(
+            panel: _list(),
+            details: switch ((_controller, _detailProcess)) {
+              (final controller?, final process?) => ProcessDetailsView(
+                key: const ValueKey('process-details-view'),
+                process: process,
+                readDetails: controller.readDetails,
+                onBack: () => setState(() => _detailProcess = null),
+              ),
+              _ => null,
+            },
+          ),
+  );
+
+  Widget _list() => Column(
+    children: [
+      SizedBox(
+        height: 44,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+          child: Row(
+            children: [
+              const AppIcon(
+                AppIcons.processes,
+                size: 15,
+                color: AppTheme.serverStatusCpuColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: _heading()),
+              if (_controller case final controller?) ...[
+                PanelRefreshPauseButton(
+                  key: const ValueKey('process-manager-pause'),
+                  paused: controller.autoRefreshPaused,
+                  onChanged: controller.setAutoRefreshPaused,
                 ),
-                const SizedBox(width: 8),
-                Expanded(child: _heading()),
-                if (_controller case final controller?) ...[
-                  PanelRefreshPauseButton(
-                    key: const ValueKey('process-manager-pause'),
-                    paused: controller.autoRefreshPaused,
-                    onChanged: controller.setAutoRefreshPaused,
+                Obx(
+                  () => AppIconButton(
+                    key: const ValueKey('process-manager-refresh'),
+                    semanticLabel: '刷新进程列表'.tr,
+                    tooltip: '刷新进程列表'.tr,
+                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
+                    onPressed: controller.loading.value || !widget.active
+                        ? null
+                        : () => unawaited(controller.refreshProcesses()),
                   ),
-                  Obx(
-                    () => AppIconButton(
-                      key: const ValueKey('process-manager-refresh'),
-                      semanticLabel: '刷新进程列表'.tr,
-                      tooltip: '刷新进程列表'.tr,
-                      icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                      onPressed: controller.loading.value || !widget.active
-                          ? null
-                          : () => unawaited(controller.refreshProcesses()),
-                    ),
-                  ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
         ),
-        Expanded(child: _body()),
-      ],
-    ),
+      ),
+      Expanded(child: _body()),
+    ],
   );
 
   Widget _heading() {
@@ -549,19 +572,21 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
     ProcessManagerController controller,
     RemoteProcess process,
   ) async {
-    if (_showingDetails || !widget.active) return;
-    _showingDetails = true;
-    try {
-      await AppNavigation.dialog<void>(
-        ProcessDetailsDialog(
-          key: const ValueKey('process-details-dialog'),
+    if (!widget.active || controller != _controller) return;
+    if (widget.onShowDetails case final show?) {
+      show(
+        controller.source,
+        (onBack) => ProcessDetailsView(
+          key: const ValueKey('process-details-view'),
           process: process,
-          readDetails: controller.readDetails,
+          readDetails: (target) =>
+              controller.readDetails(target, fromInspector: true),
+          onBack: onBack,
         ),
       );
-    } finally {
-      _showingDetails = false;
+      return;
     }
+    setState(() => _detailProcess = process);
   }
 
   Future<void> _requestTermination(

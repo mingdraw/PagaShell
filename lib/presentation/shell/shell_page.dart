@@ -19,6 +19,7 @@ import '../../application/settings/settings_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../application/updates/app_update_controller.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/entities/settings_tab.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
@@ -30,7 +31,8 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../settings/app_update_section.dart';
-import '../settings/settings_dialog.dart';
+import '../settings/settings_page.dart';
+import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'command_palette.dart';
@@ -47,12 +49,6 @@ typedef _ExitIssue = ({String? reason, String consequence});
 
 /// 应用主框架：左侧服务栏、中间会话工作区和独立 Agent 右栏。
 ///
-/// 全局快捷键：
-/// - ⌘K / Ctrl+Shift+K 命令面板（快速连接）
-/// - ⌘N / Ctrl+Shift+N 新建服务
-/// - ⌘, / Ctrl+, 打开设置
-///
-/// Windows/Linux 下 K/N 需配合 Shift，避免劫持 bash/vim 常用的 Ctrl+K / Ctrl+N；
 /// 远程桌面（RDP/VNC）全屏时放行所有全局快捷键给远端桌面。
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key});
@@ -356,9 +352,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   Future<void> _openSettingsFromTray({bool ai = false}) async {
     await _showFromTray();
     if (!mounted || _destroying) return;
-    if (_canRunWorkspaceCommand) {
-      unawaited(showSettingsDialog(ai: ai));
-    }
+    if (_fullscreenId != null) await _exitFullscreen();
+    if (!mounted || _destroying) return;
+    _openSettings(tab: ai ? SettingsTab.ai : null);
   }
 
   Future<void> _openGlobalProxyCenter({String? gatewayId}) async {
@@ -769,8 +765,8 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
-  void _openSettings() {
-    if (_canRunWorkspaceCommand) unawaited(showSettingsDialog());
+  void _openSettings({SettingsTab? tab}) {
+    if (_canRunWorkspaceCommand) openSettingsPage(tab: tab);
   }
 
   @override
@@ -835,6 +831,24 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
+  Future<void> _locateService(String id, bool gateway) async {
+    final sidebarContext = _sidebar.currentContext;
+    if (sidebarContext == null || _fullscreenId != null) return;
+    final scope = AgentSidebarScope.maybeOf(sidebarContext);
+    try {
+      if (scope?.sidebarHiddenForSpace ?? false) {
+        await scope!.showSidebar();
+      } else {
+        await Get.find<SettingsController>().setSidebarVisible(true);
+      }
+      if (mounted) {
+        await _sidebar.currentState?.locateHost(id, gateway: gateway);
+      }
+    } on Object {
+      if (mounted) AppNotice.error('无法在侧栏中定位该服务');
+    }
+  }
+
   KeyEventResult _handleShortcut(KeyEvent event) {
     // Consume the complete shortcut key sequence, including repeats and key-up,
     // so terminal/RDP input cannot intercept or forward it to the remote host.
@@ -853,68 +867,39 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (!_canRunWorkspaceCommand || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
-    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    final keyboard = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    bool matches({
-      bool control = false,
-      bool meta = false,
-      bool alt = false,
-      bool shift = false,
-    }) => SingleActivator(
-      key,
-      control: control,
-      meta: meta,
-      alt: alt,
-      shift: shift,
-      includeRepeats: false,
-    ).accepts(event, keyboard);
-
-    const numberKeys = [
-      LogicalKeyboardKey.digit1,
-      LogicalKeyboardKey.digit2,
-      LogicalKeyboardKey.digit3,
-      LogicalKeyboardKey.digit4,
-      LogicalKeyboardKey.digit5,
-      LogicalKeyboardKey.digit6,
-      LogicalKeyboardKey.digit7,
-      LogicalKeyboardKey.digit8,
-      LogicalKeyboardKey.digit9,
-    ];
-    final number = isMac ? numberKeys.indexOf(key) : -1;
-    if (key == LogicalKeyboardKey.tab &&
-        matches(control: true, shift: keyboard.isShiftPressed)) {
+    final bindings = shortcutBindingsOf(context);
+    for (final command in AppShortcut.values) {
+      if (command.scope != ShortcutScope.workspace &&
+          !(command == AppShortcut.closeSettings &&
+              _sessions.activeSessionId.value ==
+                  SessionController.settingsSessionId)) {
+        continue;
+      }
+      if (!bindings.accepts(command, event)) continue;
+      switch (command) {
+        case AppShortcut.nextTab:
+          _cycleTab(1);
+        case AppShortcut.previousTab:
+          _cycleTab(-1);
+        case AppShortcut.closeSettings:
+          _closeActiveTab();
+        case AppShortcut.sidebarSearch:
+          unawaited(_focusSidebarSearch());
+        case AppShortcut.localTerminal:
+          if (!_sessions.canOpenLocalTerminal()) continue;
+          unawaited(_sessions.openLocalTerminal());
+        case AppShortcut.palette:
+          _openQuickConnect();
+        case AppShortcut.newService:
+          _newService();
+        case AppShortcut.settings:
+          _openSettings();
+        case AppShortcut(:final tabIndex?):
+          _selectTabAt(tabIndex);
+        default:
+          continue;
+      }
       _shortcutKeys.add(event.physicalKey);
-      _cycleTab(keyboard.isShiftPressed ? -1 : 1);
-      return KeyEventResult.handled;
-    }
-    if (number >= 0 && matches(meta: true)) {
-      _shortcutKeys.add(event.physicalKey);
-      _selectTabAt(number);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.keyF &&
-        matches(meta: isMac, shift: isMac, control: !isMac, alt: !isMac)) {
-      _shortcutKeys.add(event.physicalKey);
-      unawaited(_focusSidebarSearch());
-      return KeyEventResult.handled;
-    }
-    final bindings = <LogicalKeyboardKey, ({VoidCallback run, bool shift})>{
-      LogicalKeyboardKey.keyK: (run: _openQuickConnect, shift: !isMac),
-      LogicalKeyboardKey.keyN: (run: _newService, shift: !isMac),
-      LogicalKeyboardKey.comma: (run: _openSettings, shift: false),
-    };
-    final command = bindings[event.logicalKey];
-    if (command != null &&
-        SingleActivator(
-          event.logicalKey,
-          meta: isMac,
-          control: !isMac,
-          shift: command.shift,
-          includeRepeats: false,
-        ).accepts(event, HardwareKeyboard.instance)) {
-      _shortcutKeys.add(event.physicalKey);
-      command.run();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -922,36 +907,31 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   Widget build(BuildContext context) {
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(
-          LogicalKeyboardKey.enter,
-          control: true,
-          alt: true,
-          includeRepeats: false,
-        ): _toggleFullscreen,
-        const SingleActivator(
-          LogicalKeyboardKey.numpadEnter,
-          control: true,
-          alt: true,
-          includeRepeats: false,
-        ): _toggleFullscreen,
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (_, event) {
+        final id = _sessions.activeSessionId.value;
+        if (id == null ||
+            !_isDesktopReady(id) ||
+            !shortcutBindingsOf(context)
+                .accepts(AppShortcut.desktopFullscreen, event)) {
+          return KeyEventResult.ignored;
+        }
+        _toggleFullscreen();
+        return KeyEventResult.handled;
       },
-      child: Focus(
-        autofocus: true,
-        child: RdpFullscreenScope(
-          sessionId: _fullscreenId,
-          busy: _fullscreenBusy,
-          enter: _enterFullscreen,
-          exit: _exitFullscreen,
-          closeTab: (id) => _exitFullscreen(closeSessionId: id),
-          child: shadcn.Scaffold(
-            child: AgentWorkspace(
-              sidebar: _AnimatedSidebar(sidebarKey: _sidebar),
-              child: WorkspaceVisibility(
-                notifier: _monitoringVisible,
-                child: const Workspace(),
-              ),
+      child: RdpFullscreenScope(
+        sessionId: _fullscreenId,
+        busy: _fullscreenBusy,
+        enter: _enterFullscreen,
+        exit: _exitFullscreen,
+        closeTab: (id) => _exitFullscreen(closeSessionId: id),
+        child: shadcn.Scaffold(
+          child: AgentWorkspace(
+            sidebar: _AnimatedSidebar(sidebarKey: _sidebar),
+            child: WorkspaceVisibility(
+              notifier: _monitoringVisible,
+              child: Workspace(onLocateService: _locateService),
             ),
           ),
         ),

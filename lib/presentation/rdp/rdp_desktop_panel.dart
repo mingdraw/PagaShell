@@ -10,6 +10,8 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/rdp/rdp_clipboard_controller.dart';
+import '../../application/rdp/rdp_scan_codes.dart';
+import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/rdp/rdp_clipboard.dart';
 import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/rdp/rdp_network_stats.dart';
@@ -20,6 +22,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
 import '../navigation/app_notice.dart';
+import '../settings/shortcut_bindings.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import '../vnc/vnc_keyboard.dart';
@@ -30,6 +33,8 @@ import 'rdp_network_indicator.dart';
 import 'rdp_surface.dart';
 import 'rdp_windows_cursor.dart';
 import 'rdp_windows_keyboard.dart';
+
+export '../../application/rdp/rdp_scan_codes.dart';
 
 /// Decodes one update at a time; native damage accumulates until requested.
 class RdpDesktopPanel extends StatefulWidget {
@@ -95,7 +100,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   bool _resolutionFallback = false;
   bool _mayRestoreDefault = false;
   bool _resizeBusy = false;
-  bool _fullscreenShortcutHeld = false;
+  PhysicalKeyboardKey? _fullscreenShortcutKey;
   int _resizeSerial = 0;
   Timer? _resizeDebounce;
   Timer? _resizeConfirmation;
@@ -372,12 +377,21 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   void _captureScan(int scan, bool down) {
     if (!_captureKeyboard) return;
     final control = _pressed.contains(0x1d) || _pressed.contains(0x11d);
-    final alt = _pressed.contains(0x38) || _pressed.contains(0x138);
+    final modifiers =
+        (control ? ShortcutChord.control : 0) |
+        (_pressed.contains(0x38) || _pressed.contains(0x138)
+            ? ShortcutChord.alt
+            : 0) |
+        (_pressed.contains(0x2a) || _pressed.contains(0x36)
+            ? ShortcutChord.shift
+            : 0) |
+        (_pressed.contains(0x15b) || _pressed.contains(0x15c)
+            ? ShortcutChord.meta
+            : 0);
     if (down &&
-        (scan == 0x1c || scan == 0x11c) &&
-        control &&
-        alt &&
-        widget.onToggleFullscreen != null) {
+        widget.onToggleFullscreen != null &&
+        shortcutBindingsOf(context)
+            .acceptsWindowsFullscreenScan(scan, modifiers)) {
       _windowsKeyboard.setEnabled(false);
       _release();
       widget.onToggleFullscreen!();
@@ -499,7 +513,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _release() {
-    _fullscreenShortcutHeld = false;
     _moveTimer?.cancel();
     _moveTimer = null;
     _move = null;
@@ -529,6 +542,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     if (!widget.active) return KeyEventResult.ignored;
+    if (_fullscreenShortcutKey == event.physicalKey) {
+      if (event is! KeyRepeatEvent) _fullscreenShortcutKey = null;
+      if (event is! KeyDownEvent) return KeyEventResult.handled;
+    }
+    if (widget.onToggleFullscreen != null &&
+        shortcutBindingsOf(context)
+            .accepts(AppShortcut.desktopFullscreen, event, repeats: true)) {
+      if (event is KeyDownEvent) {
+        _release();
+        _fullscreenShortcutKey = event.physicalKey;
+        if (!widget.fullscreenBusy) widget.onToggleFullscreen!();
+      }
+      return KeyEventResult.handled;
+    }
     // Defer macOS Command so Cmd+C/X/V does not send a Windows-key tap.
     // Other Command combinations retain the ordinary Windows scan-code path.
     // VNC preserves native Super/Command keysyms (important for remote macOS).
@@ -583,25 +610,6 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         if (_pressed.add(scan)) {
           _sendScan(scan, down: true);
         }
-      }
-    }
-    if (event.logicalKey == LogicalKeyboardKey.enter ||
-        event.logicalKey == LogicalKeyboardKey.numpadEnter) {
-      if (event is KeyDownEvent) _fullscreenShortcutHeld = false;
-      if (_fullscreenShortcutHeld) {
-        if (event is KeyUpEvent) _fullscreenShortcutHeld = false;
-        return KeyEventResult.handled;
-      }
-      if (widget.onToggleFullscreen != null &&
-          HardwareKeyboard.instance.isControlPressed &&
-          HardwareKeyboard.instance.isAltPressed &&
-          (event is KeyDownEvent || event is KeyRepeatEvent)) {
-        if (event is KeyDownEvent) {
-          _release();
-          _fullscreenShortcutHeld = true;
-          if (!widget.fullscreenBusy) widget.onToggleFullscreen!();
-        }
-        return KeyEventResult.handled;
       }
     }
     final vncSession = widget.session;
@@ -1092,12 +1100,21 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                 : widget.onCloseFullscreenTab,
           ),
       ] else
-        AppIconButton(
-          key: const ValueKey('rdp-enter-fullscreen'),
-          semanticLabel: '全屏（Ctrl+Alt+Enter）'.tr,
-          tooltip: '全屏（Ctrl+Alt+Enter）'.tr,
-          icon: const AppIcon(AppIcons.maximize, size: 16),
-          onPressed: widget.fullscreenBusy ? null : widget.onToggleFullscreen,
+        ShortcutBindingBuilder(
+          builder: (bindings) {
+            final label = '全屏（@keys）'.trParams({
+              'keys': bindings.label(AppShortcut.desktopFullscreen),
+            });
+            return AppIconButton(
+              key: const ValueKey('rdp-enter-fullscreen'),
+              semanticLabel: label,
+              tooltip: label,
+              icon: const AppIcon(AppIcons.maximize, size: 16),
+              onPressed: widget.fullscreenBusy
+                  ? null
+                  : widget.onToggleFullscreen,
+            );
+          },
         ),
       if (fallbackNotice != null)
         Semantics(
@@ -1365,118 +1382,4 @@ class _CursorState {
         RdpCursorKind.bitmap || RdpCursorKind.hidden => SystemMouseCursors.none,
         _ => SystemMouseCursors.basic,
       };
-}
-
-/// USB HID keyboard usages to Windows set-1 scan codes. Bit 8 marks E0.
-int? rdpScanCode(PhysicalKeyboardKey key) {
-  final usage = key.usbHidUsage;
-  if (usage >> 16 != 7) return null;
-  const codes = <int, int>{
-    4: 0x1e,
-    5: 0x30,
-    6: 0x2e,
-    7: 0x20,
-    8: 0x12,
-    9: 0x21,
-    10: 0x22,
-    11: 0x23,
-    12: 0x17,
-    13: 0x24,
-    14: 0x25,
-    15: 0x26,
-    16: 0x32,
-    17: 0x31,
-    18: 0x18,
-    19: 0x19,
-    20: 0x10,
-    21: 0x13,
-    22: 0x1f,
-    23: 0x14,
-    24: 0x16,
-    25: 0x2f,
-    26: 0x11,
-    27: 0x2d,
-    28: 0x15,
-    29: 0x2c,
-    30: 2,
-    31: 3,
-    32: 4,
-    33: 5,
-    34: 6,
-    35: 7,
-    36: 8,
-    37: 9,
-    38: 10,
-    39: 11,
-    40: 0x1c,
-    41: 1,
-    42: 0x0e,
-    43: 0x0f,
-    44: 0x39,
-    45: 0x0c,
-    46: 0x0d,
-    47: 0x1a,
-    48: 0x1b,
-    49: 0x2b,
-    50: 0x2b,
-    51: 0x27,
-    52: 0x28,
-    53: 0x29,
-    54: 0x33,
-    55: 0x34,
-    56: 0x35,
-    57: 0x3a,
-    58: 0x3b,
-    59: 0x3c,
-    60: 0x3d,
-    61: 0x3e,
-    62: 0x3f,
-    63: 0x40,
-    64: 0x41,
-    65: 0x42,
-    66: 0x43,
-    67: 0x44,
-    68: 0x57,
-    69: 0x58,
-    70: 0x137,
-    71: 0x46,
-    73: 0x152,
-    74: 0x147,
-    75: 0x149,
-    76: 0x153,
-    77: 0x14f,
-    78: 0x151,
-    79: 0x14d,
-    80: 0x14b,
-    81: 0x150,
-    82: 0x148,
-    83: 0x45,
-    84: 0x135,
-    85: 0x37,
-    86: 0x4a,
-    87: 0x4e,
-    88: 0x11c,
-    89: 0x4f,
-    90: 0x50,
-    91: 0x51,
-    92: 0x4b,
-    93: 0x4c,
-    94: 0x4d,
-    95: 0x47,
-    96: 0x48,
-    97: 0x49,
-    98: 0x52,
-    99: 0x53,
-    100: 0x56,
-    101: 0x15d,
-    224: 0x1d,
-    225: 0x2a,
-    226: 0x38,
-    227: 0x15b,
-    228: 0x11d,
-    229: 0x36,
-    230: 0x138,
-    231: 0x15c,
-  };
-  return codes[usage & 0xffff];
 }

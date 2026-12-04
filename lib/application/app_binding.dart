@@ -39,6 +39,7 @@ import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
 import '../infrastructure/ssh/rdp_bitmap_cache.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
 import '../infrastructure/terminal/native_system_font_provider.dart';
+import '../infrastructure/terminal/rust_local_terminal_engine.dart';
 import '../infrastructure/tray/native_system_tray.dart';
 import '../infrastructure/updates/desktop_update_installer.dart';
 import '../infrastructure/vault/encrypted_secret_store.dart';
@@ -122,6 +123,7 @@ class AppBinding extends Bindings {
     final sessions = Get.put<SessionController>(
       SessionController(
         engine: sshEngine,
+        localTerminalEngine: const RustLocalTerminalEngine(),
         rdpEngine: RustRdpEngine(
           preferences: settings.readRdpPreferences,
           bitmapCache: RdpBitmapCache(secretStore),

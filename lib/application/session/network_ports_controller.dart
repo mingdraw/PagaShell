@@ -78,8 +78,13 @@ class NetworkPortsController extends GetxController {
     })().timeout(timeout);
   }
 
-  Future<ProcessDetails> readProcessDetails(RemoteProcess process) async {
-    if (_disposed || !_enabled || source is! ProcessManagerSource) {
+  Future<ProcessDetails> readProcessDetails(
+    RemoteProcess process, {
+    bool fromInspector = false,
+  }) async {
+    if (_disposed ||
+        (!_enabled && !fromInspector) ||
+        source is! ProcessManagerSource) {
       throw const SshEngineException('进程管理连接已关闭');
     }
     final generation = _generation;
@@ -87,8 +92,7 @@ class NetworkPortsController extends GetxController {
         .readProcessDetails(process)
         .timeout(timeout);
     if (_disposed ||
-        !_enabled ||
-        generation != _generation ||
+        (!fromInspector && (!_enabled || generation != _generation)) ||
         details.process.identity != process.identity) {
       throw const SshEngineException('进程已变化，请刷新后重试');
     }

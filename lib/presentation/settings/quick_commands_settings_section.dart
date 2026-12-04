@@ -59,7 +59,7 @@ final class _EmptyGroupTreeData extends _QuickTreeData {
   final QuickCommandCategory group;
 }
 
-/// 设置弹窗中的「常用指令」管理页：使用 Tree 组件按分组展开/折叠，支持增删改及拖拽排序。
+/// 设置标签中的「常用指令」管理页：按分组展开，支持增删改及拖拽排序。
 class QuickCommandsSettingsSection extends StatefulWidget {
   const QuickCommandsSettingsSection({super.key});
 

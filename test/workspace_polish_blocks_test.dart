@@ -16,17 +16,16 @@ import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/process_manager.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
-import 'package:pagashell/presentation/ai/agent_history_dialog.dart';
 import 'package:pagashell/presentation/components/app_markdown.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/identities/identity_manager_dialog.dart';
 import 'package:pagashell/presentation/navigation/app_notice.dart';
 import 'package:pagashell/presentation/rdp/rdp_certificate_prompt.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/ssh/host_key_confirmation.dart';
-import 'package:pagashell/presentation/terminal/docker_details_dialog.dart';
-import 'package:pagashell/presentation/terminal/process_details_dialog.dart';
+import 'package:pagashell/presentation/terminal/docker_details_view.dart';
+import 'package:pagashell/presentation/terminal/process_details_view.dart';
 import 'package:pagashell/presentation/terminal/terminal_search_field.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
@@ -36,6 +35,7 @@ import 'support/fake_rdp_engine.dart';
 import 'support/fake_sftp_session.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 class _FakeEngine implements SshEngine {
@@ -95,11 +95,10 @@ void main() {
       13,
     );
 
-    unawaited(showSettingsDialog());
+    openSettingsPage();
     await tester.pumpAndSettle();
     expect(find.text('终端字号'), findsNothing);
-    await tester.tap(find.widgetWithText(shadcn.TabItem, '终端'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.terminal);
     await tester.tap(find.text('13 pt'));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
@@ -116,13 +115,14 @@ void main() {
       const ValueKey('close-terminal-on-disconnect'),
     );
     expect(tester.widget<shadcn.Switch>(closeOnDisconnect).value, isFalse);
+    await tester.ensureVisible(closeOnDisconnect);
+    await tester.pumpAndSettle();
     await tester.tap(closeOnDisconnect);
     await tester.pumpAndSettle();
     expect(tester.widget<shadcn.Switch>(closeOnDisconnect).value, isTrue);
     expect(settingsRepo.closeTerminalOnDisconnect, isTrue);
 
-    await tester.tap(find.text('关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
 
     expect(
       tester.widget<TerminalPane>(find.byType(TerminalPane)).textStyle.fontSize,
@@ -492,7 +492,7 @@ void main() {
     expect(sessions.sessions, isEmpty);
   });
 
-  testWidgets('Agent 历史对话弹窗支持搜索过滤与当前对话胶囊标识', (tester) async {
+  testWidgets('Agent 历史侧栏支持搜索过滤与当前对话胶囊标识', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -507,7 +507,9 @@ void main() {
     await tester.pumpAndSettle();
 
     final agent = Get.find<AgentController>();
-    unawaited(showAgentHistory(agent));
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-history')));
     await tester.pumpAndSettle();
 
     final now = DateTime(2026, 11, 18, 12, 0);
@@ -560,7 +562,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Nginx 502 排查'), findsOneWidget);
 
-    await tester.tap(find.text('关闭'));
+    await tester.tap(find.byKey(const ValueKey('agent-history-back')));
     await tester.pumpAndSettle();
   });
 
@@ -593,8 +595,9 @@ void main() {
     );
     await tester.pumpWidget(
       ShadcnTestApp(
-        home: ProcessDetailsDialog(
+        home: ProcessDetailsView(
           process: process,
+          onBack: () {},
           readDetails: (_) async => const ProcessDetails(
             process: process,
             parentPid: 1,
@@ -612,7 +615,9 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('process-details-copy-pid')));
     await tester.pump();
     expect(copied, '4242');
-    await tester.tap(find.byKey(const ValueKey('process-details-copy-path')));
+    final processPath = find.byKey(const ValueKey('process-details-copy-path'));
+    await tester.ensureVisible(processPath);
+    await tester.tap(processPath);
     await tester.pump();
     expect(copied, '/usr/sbin/nginx');
     await tester.pump(const Duration(milliseconds: 1600));
@@ -624,8 +629,9 @@ void main() {
     );
     await tester.pumpWidget(
       ShadcnTestApp(
-        home: DockerDetailsDialog(
+        home: DockerDetailsView(
           resource: container,
+          onBack: () {},
           readDetails: (_) async => DockerDetails(container),
         ),
       ),

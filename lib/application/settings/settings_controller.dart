@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
+import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/rdp/rdp_preferences.dart';
@@ -14,6 +15,7 @@ import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../../domain/terminal/system_font_provider.dart';
 import '../../domain/vault/secret_store.dart';
+import 'app_shortcuts.dart';
 import 'settings_load_error.dart';
 
 class ProxySettingsException implements Exception {
@@ -47,12 +49,18 @@ class SettingsController extends GetxController {
   final themeMode = AppThemeMode.system.obs;
   final languageCode = RxnString();
   final savingLanguage = false.obs;
+  final _shortcutOverrides = Rx<Map<String, ShortcutChord>>(const {});
+  final savingShortcuts = false.obs;
+  static const _localDirectoryHistoryLimit = 10;
+  final _recentLocalDirectories = Rx<List<String>>(const []);
   final sidebarState = SidebarState().obs;
 
   /// 侧边栏是否显示，从 [sidebarState] 派生。标题栏、标签栏、AI 工作区等
   /// 只关心显隐，单独订阅它，展开/折叠文件夹时不再跟着重建。
   final sidebarVisible = true.obs;
   final sidebarWidth = SidebarState.defaultWidth.obs;
+  final terminalSidePanelWidth = RxnDouble();
+  final terminalBottomPanelHeight = RxnDouble();
   double get defaultTerminalFontSize => _platform == TargetPlatform.windows
       ? SidebarState.windowsDefaultTerminalFontSize
       : SidebarState.defaultTerminalFontSize;
@@ -72,6 +80,7 @@ class SettingsController extends GetxController {
   bool isSidebarSectionExpanded(SidebarSection section) =>
       _sidebarSections[section]!.value;
   List<String> get sidebarRecentHostIds => _sidebarRecent.value;
+  List<String> get recentLocalDirectories => _recentLocalDirectories.value;
 
   final closeTerminalOnDisconnect = false.obs;
   final savingCloseTerminalOnDisconnect = false.obs;
@@ -98,6 +107,7 @@ class SettingsController extends GetxController {
   Future<void> _pendingTerminalAppearanceSave = Future<void>.value();
   Future<void> _pendingProxySave = Future<void>.value();
   Future<void> _pendingQuickCommandsSave = Future<void>.value();
+  Future<void> _pendingLocalDirectoryHistorySave = Future<void>.value();
   final _sidebarFolders = <SidebarSection, RxSet<String>>{};
   final _sidebarWorkers = <Worker>[];
 
@@ -126,12 +136,32 @@ class SettingsController extends GetxController {
       _repository.readLanguageCode().then<void>((saved) {
         if (!isClosed) languageCode.value = saved;
       }, onError: (Object _) {}),
+      _repository.readShortcutOverrides().then<void>((saved) {
+        if (!isClosed) {
+          _shortcutOverrides.value = AppShortcutBindings(
+            _platform,
+            saved,
+          ).validOverrides();
+        }
+      }, onError: (Object _) {}),
+      _repository.readRecentLocalDirectories().then<void>((saved) {
+        if (!isClosed) {
+          _recentLocalDirectories.value = List.unmodifiable(
+            saved
+                .where((path) => path.isNotEmpty)
+                .toSet()
+                .take(_localDirectoryHistoryLimit),
+          );
+        }
+      }, onError: (Object _) {}),
       _repository.readSidebarState().then<void>(
         (saved) {
           if (!isClosed) {
             sidebarState.value = saved;
             sidebarVisible.value = saved.visible;
             sidebarWidth.value = saved.width;
+            terminalSidePanelWidth.value = saved.terminalSidePanelWidth;
+            terminalBottomPanelHeight.value = saved.terminalBottomPanelHeight;
             terminalFontSize.value =
                 saved.savedTerminalFontSize ?? defaultTerminalFontSize;
             for (final section in SidebarSection.values) {
@@ -212,6 +242,45 @@ class SettingsController extends GetxController {
     }
   }
 
+  AppShortcutBindings shortcutBindings(TargetPlatform platform) =>
+      AppShortcutBindings(platform, _shortcutOverrides.value);
+
+  Future<void> updateShortcut(AppShortcut command, ShortcutChord? chord) =>
+      _saveShortcuts((current) {
+        final issue = AppShortcutBindings(
+          _platform,
+          current,
+        ).issueFor(command, chord);
+        if (issue != null) throw issue;
+        final next = Map<String, ShortcutChord>.of(current);
+        if (chord == null) {
+          next.remove(command.id);
+        } else {
+          next[command.id] = chord;
+        }
+        return next;
+      });
+
+  Future<void> resetShortcuts() => _saveShortcuts((_) => const {});
+
+  Future<void> _saveShortcuts(
+    Map<String, ShortcutChord> Function(Map<String, ShortcutChord>) edit,
+  ) async {
+    if (savingShortcuts.value) throw StateError('Shortcut save in progress');
+    savingShortcuts.value = true;
+    try {
+      await ready;
+      if (isClosed) return;
+      final next = Map<String, ShortcutChord>.unmodifiable(
+        edit(_shortcutOverrides.value),
+      );
+      await _repository.saveShortcutOverrides(next);
+      if (!isClosed) _shortcutOverrides.value = next;
+    } finally {
+      if (!isClosed) savingShortcuts.value = false;
+    }
+  }
+
   /// 追踪共享目录控制器的展开集合，覆盖点击、新建与拖入后的自动展开。
   /// 启动恢复完成前的赋值不会触发写入，避免默认值覆盖已保存的布局。
   void trackSidebarFolders(SidebarSection section, RxSet<String> expanded) {
@@ -250,6 +319,26 @@ class SettingsController extends GetxController {
       return _pendingSidebarSave;
     }
     return _saveSidebarState(next);
+  }
+
+  Future<void> setTerminalSidePanelWidth(double width) async {
+    await ready;
+    if (isClosed || !width.isFinite) return;
+    final state = sidebarState.value;
+    final next = state.withTerminalSidePanelWidth(width);
+    if (state.terminalSidePanelWidth != next.terminalSidePanelWidth) {
+      await _saveSidebarState(next);
+    }
+  }
+
+  Future<void> setTerminalBottomPanelHeight(double height) async {
+    await ready;
+    if (isClosed || !height.isFinite) return;
+    final state = sidebarState.value;
+    final next = state.withTerminalBottomPanelHeight(height);
+    if (state.terminalBottomPanelHeight != next.terminalBottomPanelHeight) {
+      await _saveSidebarState(next);
+    }
   }
 
   Future<void> updateTerminalAppearance(
@@ -299,6 +388,26 @@ class SettingsController extends GetxController {
     return _saveSidebarState(next);
   }
 
+  /// 本机文件传输的历史由所有标签共用；各窗格的当前目录仍独立。
+  Future<void> recordRecentLocalDirectory(String path) async {
+    await ready;
+    if (isClosed || path.isEmpty) return;
+    final current = recentLocalDirectories;
+    if (current.firstOrNull == path) return _pendingLocalDirectoryHistorySave;
+    final next = List<String>.unmodifiable([
+      path,
+      ...current
+          .where((item) => item != path)
+          .take(_localDirectoryHistoryLimit - 1),
+    ]);
+    _recentLocalDirectories.value = next;
+    // 按顺序写入，避免不同服务的下载同时结束时覆盖较新的记录。
+    _pendingLocalDirectoryHistorySave = _pendingLocalDirectoryHistorySave
+        .then((_) => _repository.saveRecentLocalDirectories(next))
+        .catchError((Object _) {});
+    await _pendingLocalDirectoryHistorySave;
+  }
+
   Future<void> _saveSidebarState(SidebarState state) {
     final previous = sidebarState.value;
     sidebarState.value = state;
@@ -307,6 +416,12 @@ class SettingsController extends GetxController {
     }
     if (previous.width != state.width) {
       sidebarWidth.value = state.width;
+    }
+    if (previous.terminalSidePanelWidth != state.terminalSidePanelWidth) {
+      terminalSidePanelWidth.value = state.terminalSidePanelWidth;
+    }
+    if (previous.terminalBottomPanelHeight != state.terminalBottomPanelHeight) {
+      terminalBottomPanelHeight.value = state.terminalBottomPanelHeight;
     }
     if (previous.savedTerminalFontSize != state.savedTerminalFontSize) {
       terminalFontSize.value =

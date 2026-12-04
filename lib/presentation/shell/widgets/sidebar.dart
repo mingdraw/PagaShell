@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -62,6 +63,13 @@ class SidebarStateView extends State<Sidebar> {
   final _searchScroll = ScrollController();
   final _treeScroll = ScrollController();
   final _treeViewport = GlobalKey();
+  final _serviceRows = GlobalKey<_SidebarTreeSliverState>();
+  final _gatewayRows = GlobalKey<_SidebarTreeSliverState>();
+  final _locatedHost = ValueNotifier<({String id, bool gateway, int request})?>(
+    null,
+  );
+  int _locateRequest = 0;
+  Timer? _highlightTimer;
   final _searchIndex = ValueNotifier(0);
   List<_SidebarSearchHit> _searchHits = const [];
   String _searchHitsQuery = '';
@@ -79,6 +87,8 @@ class SidebarStateView extends State<Sidebar> {
     _searchIndex.dispose();
     _searchScroll.dispose();
     _dragScrollTimer?.cancel();
+    _highlightTimer?.cancel();
+    _locatedHost.dispose();
     _treeScroll.dispose();
     super.dispose();
   }
@@ -90,6 +100,47 @@ class SidebarStateView extends State<Sidebar> {
   }
 
   void focusSearch() => _searchFocus.requestFocus();
+
+  Future<void> locateHost(String id, {required bool gateway}) async {
+    final request = ++_locateRequest;
+    final tree = gateway
+        ? Get.find<GatewayTreeController>()
+        : Get.find<HostTreeController>();
+    final host = tree.hosts.hosts.firstWhereOrNull((host) => host.id == id);
+    if (host == null) return;
+    _searchFocus.unfocus();
+    if (_searchController.text.isNotEmpty) {
+      _searchController.clear();
+      _updateSearch('');
+    }
+    final ancestors = <String>{};
+    var parent = host.folderId;
+    while (parent != null && ancestors.add(parent)) {
+      parent = tree.folders.byId(parent)?.parentId;
+    }
+    tree.folders.expanded.addAll(ancestors);
+    final section = gateway ? SidebarSection.gateways : SidebarSection.services;
+    await _settings.setSidebarSectionExpanded(section, true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || request != _locateRequest || !_treeScroll.hasClients) {
+      return;
+    }
+    final rows = (gateway ? _gatewayRows : _serviceRows).currentState;
+    if (rows == null) return;
+    final revealed = await rows.reveal(
+      ValueKey(HostTreeItem.host(id)),
+      _treeScroll.position,
+      current: () =>
+          mounted && request == _locateRequest && _treeScroll.hasClients,
+    );
+    if (!mounted || request != _locateRequest || !revealed) return;
+    _highlightTimer?.cancel();
+    _locatedHost.value = (id: id, gateway: gateway, request: request);
+    _highlightTimer = Timer(
+      const Duration(milliseconds: 1200),
+      () => _locatedHost.value = null,
+    );
+  }
 
   double get _searchResultHeight {
     final scale = MediaQuery.textScalerOf(context);

@@ -24,7 +24,7 @@ enum TransferStatus {
 typedef TransferSourceAccess = Future<Future<void> Function()> Function();
 
 class _TransferRequest {
-  _TransferRequest(this.engine, this.open, this.acquireSource);
+  _TransferRequest(this.engine, this.open, this.acquireSource, this.directory);
   SshEngineSession engine;
   final Stream<SftpTransferProgress> Function(
     SshEngineSession engine,
@@ -32,6 +32,7 @@ class _TransferRequest {
   )
   open;
   final TransferSourceAccess? acquireSource;
+  final DirectoryTransferState? directory;
   bool started = false;
   bool needsInitialAccess = false;
 }
@@ -68,6 +69,11 @@ class TransferTask {
   final RxDouble bytesPerSecond = 0.0.obs;
   final RxnString error = RxnString();
   final RxBool retrying = false.obs;
+
+  bool _didTransfer = false;
+
+  /// 成功写入至少一个文件或目录；目录任务全部跳过时为 false。
+  bool get didTransfer => _didTransfer;
 
   /// 完成比例（0~1）；大小未知时为 null（UI 显示不定进度条）。
   double? get fraction => total.value <= 0
@@ -230,7 +236,7 @@ class TransferController extends GetxController {
     DirectoryConflictResolver? onConflict,
     DirectoryAccessRequest? authorizeLocalDirectory,
   }) {
-    final directoryState = DirectoryTransferState();
+    final directoryState = isDirectory ? DirectoryTransferState() : null;
     Stream<SftpTransferProgress> open(SshEngineSession engine, bool resume) =>
         isDirectory
         ? transferDirectory(
@@ -261,7 +267,7 @@ class TransferController extends GetxController {
       remotePath: remotePath,
       localPath: localPath,
       isDirectory: isDirectory,
-      request: _TransferRequest(engineSession, open, null),
+      request: _TransferRequest(engineSession, open, null, directoryState),
     );
   }
 
@@ -277,7 +283,7 @@ class TransferController extends GetxController {
     DirectoryConflictResolver? onConflict,
     DirectoryAccessRequest? authorizeLocalDirectory,
   }) {
-    final directoryState = DirectoryTransferState();
+    final directoryState = isDirectory ? DirectoryTransferState() : null;
     Stream<SftpTransferProgress> open(SshEngineSession engine, bool resume) =>
         isDirectory
         ? transferDirectory(
@@ -309,7 +315,12 @@ class TransferController extends GetxController {
       localPath: localPath,
       isDirectory: isDirectory,
       releaseSource: releaseSource,
-      request: _TransferRequest(engineSession, open, acquireSource),
+      request: _TransferRequest(
+        engineSession,
+        open,
+        acquireSource,
+        directoryState,
+      ),
     );
   }
 
@@ -450,7 +461,7 @@ class TransferController extends GetxController {
               _startRate(task);
             },
           );
-    _listen(task, progress);
+    _listen(task, progress, request.directory);
   }
 
   void _startRate(TransferTask task) {
@@ -462,7 +473,11 @@ class TransferController extends GetxController {
     );
   }
 
-  void _listen(TransferTask task, Stream<SftpTransferProgress> progress) {
+  void _listen(
+    TransferTask task,
+    Stream<SftpTransferProgress> progress,
+    DirectoryTransferState? directory,
+  ) {
     if (task.isDirectory) _startRate(task);
 
     _subs[task.id] = progress.listen(
@@ -488,6 +503,7 @@ class TransferController extends GetxController {
         _flushProgress(task);
         _subs.remove(task.id);
         if (task.status.value == TransferStatus.running) {
+          task._didTransfer = directory?.hasCopiedEntries ?? true;
           task.status.value = TransferStatus.done;
         }
         _finishRate(task);

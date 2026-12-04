@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/session/session.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/sftp/local_file_controller.dart';
 import 'package:pagashell/application/sftp/sftp_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
@@ -24,6 +25,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
 import 'support/in_memory_local_file_repository.dart';
+import 'support/in_memory_settings_repository.dart';
 import 'support/native_file_drop.dart';
 import 'support/shadcn_test_app.dart';
 
@@ -80,6 +82,14 @@ class _DeniedMkdirSession extends FakeSftpSession {
       throw const SshEngineException('远程目录不可写');
 }
 
+class _PermissionSession extends FakeSftpSession
+    implements SftpPermissionsSource {
+  final changes = <(String, int)>[];
+  @override
+  Future<void> changeMode(String path, int mode) async =>
+      changes.add((path, mode));
+}
+
 void main() {
   setUpAll(DesktopDrop.instance.init);
   tearDown(Get.reset);
@@ -94,13 +104,14 @@ void main() {
     Locale? locale,
     bool active = true,
     FakeSftpSession? sshEngine,
+    Host? service,
   }) async {
     Get.put(TransferController());
     final localFiles = files ?? InMemoryLocalFileRepository();
     final engine = sshEngine ?? FakeSftpSession(localFiles: localFiles);
     final session = Session(
-      id: 's1',
-      host: host,
+      id: service == null ? 's1' : 'sftp-${service.id}',
+      host: service ?? host,
       phase: SessionPhase.ready,
       engineSession: engine,
     );
@@ -126,6 +137,25 @@ void main() {
   Finder mkdirButton(String side) =>
       find.byKey(ValueKey('sftp-$side-new-folder'));
 
+  Finder editPath(String side) => find.byKey(ValueKey('sftp-$side-edit-path'));
+  Finder pathInput(String side) =>
+      find.byKey(ValueKey('sftp-$side-path-input'));
+  Finder recentDirectories(String side) =>
+      find.byKey(ValueKey('sftp-$side-recent-directories'));
+
+  Future<void> submitPath(WidgetTester tester, String side, String path) async {
+    if (pathInput(side).evaluate().isEmpty) {
+      await tester.tap(editPath(side));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(pathInput(side), path);
+    await tester.tap(find.byKey(ValueKey('sftp-$side-path-submit')));
+    await tester.pumpAndSettle();
+  }
+
+  SettingsController registerSettings() =>
+      Get.put(SettingsController(repository: InMemorySettingsRepository()));
+
   Finder pathSegment(String side, String path) => find.descendant(
     of: pane(side),
     matching: find.byKey(ValueKey('sftp-path-segment-$path')),
@@ -133,6 +163,211 @@ void main() {
 
   Finder fileIn(String side, String name) =>
       find.descendant(of: pane(side), matching: find.text(name));
+
+  String controllerTag(WidgetTester tester) {
+    final finder = find.byType(SftpPanel);
+    final panel = tester.widget<SftpPanel>(finder);
+    return 'sftp-${panel.session.id}-${identityHashCode(tester.state(finder))}';
+  }
+
+  LocalFileController localController(WidgetTester tester) =>
+      Get.find<LocalFileController>(tag: controllerTag(tester));
+
+  SftpController remoteController(WidgetTester tester) =>
+      Get.find<SftpController>(tag: controllerTag(tester));
+
+  Future<void> openLocalDownloads(WidgetTester tester) async {
+    await tester.tap(fileIn('local', 'downloads'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(fileIn('local', 'downloads'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('远程权限八进制与复选框联动，软链接没有权限修改入口', (tester) async {
+    final engine = _PermissionSession();
+    engine.fs['/home/test'] = const [
+      SftpDirEntry(
+        name: 'script.sh',
+        isDir: false,
+        size: 42,
+        permissions: 0x1a4,
+      ),
+      SftpDirEntry(
+        name: 'shortcut',
+        isDir: false,
+        size: 42,
+        permissions: 0x1ff,
+        isSymlink: true,
+        symlinkTarget: 'script.sh',
+      ),
+    ];
+    await pumpPanel(tester, sshEngine: engine);
+    Future<void> menu(String name) async {
+      final click = await tester.startGesture(
+        tester.getCenter(fileIn('remote', name)),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await click.up();
+      await tester.pumpAndSettle();
+    }
+
+    await menu('shortcut');
+    expect(find.text('权限设置…'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await menu('script.sh');
+    await tester.tap(find.text('权限设置…'));
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('sftp-mode-input'));
+    String text() => tester.widget<AppTextFormField>(input).controller.text;
+    expect(text(), '0644');
+    await tester.tap(find.byKey(const ValueKey('sftp-permission-6-x')));
+    await tester.pumpAndSettle();
+    expect(text(), '0744');
+    await tester.enterText(input, '0750');
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<shadcn.Checkbox>(
+            find.byKey(const ValueKey('sftp-permission-3-x')),
+          )
+          .state,
+      shadcn.CheckboxState.checked,
+    );
+    await tester.tap(find.byKey(const ValueKey('sftp-save-mode')));
+    await tester.pumpAndSettle();
+    expect(engine.changes, [('/home/test/script.sh', 488)]);
+  });
+
+  testWidgets('取消路径编辑后，点击另一侧标题可以继续使用同一个路径快捷键', (tester) async {
+    await pumpPanel(tester);
+
+    Future<void> openPath(String side, String path) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      expect(pathInput(side), findsOneWidget);
+      final field = tester.widget<shadcn.TextField>(pathInput(side));
+      expect(field.focusNode!.hasFocus, isTrue);
+      final controller = field.controller!;
+      expect(controller.selection.textInside(controller.text), path);
+      expect(pathInput(side == 'local' ? 'remote' : 'local'), findsNothing);
+    }
+
+    await tester.tap(
+      fileIn('local', 'upload.txt'),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    await openPath('local', '/local');
+    await tester.tap(find.byKey(const ValueKey('sftp-local-path-cancel')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('远程文件'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    await openPath('remote', '/home/test');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('本地文件'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    await openPath('local', '/local');
+
+    await tester.tap(find.text('远程文件'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(pathInput('local'), findsNothing);
+    await openPath('remote', '/home/test');
+  });
+
+  testWidgets('远程历史只显示已记录的目录，筛选框聚焦也可用快捷键选中路径', (tester) async {
+    await pumpPanel(tester);
+    final recent = recentDirectories('remote');
+    final edit = editPath('remote');
+    expect(edit.hitTestable(), findsOneWidget);
+    expect(
+      find.descendant(of: edit, matching: findAppIcon(AppIcons.pencil)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: edit, matching: find.byType(Text)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: recent, matching: find.text('最近目录')),
+      findsOneWidget,
+    );
+    await tester.tap(recent);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('暂无最近目录'), findsOneWidget);
+    expect(find.text('输入路径'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(fileIn('remote', 'logs'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(fileIn('remote', 'logs'));
+    await tester.pumpAndSettle();
+    expect(fileIn('remote', 'app.log'), findsOneWidget);
+    expect(remoteController(tester).recentDirectories, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('sftp-remote-filter-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('sftp-remote-filter')), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    final field = tester.widget<shadcn.TextField>(pathInput('remote'));
+    expect(
+      field.controller!.selection.textInside(field.controller!.text),
+      '/home/test/logs',
+    );
+    await submitPath(tester, 'remote', '/home/test');
+    expect(remoteController(tester).recentDirectories, ['/home/test']);
+    await tester.tap(fileIn('remote', 'logs'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(fileIn('remote', 'logs'));
+    await tester.pumpAndSettle();
+    await tester.tap(recent);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.text('/home/test'));
+    await tester.pumpAndSettle();
+    expect(fileIn('remote', 'readme.txt'), findsOneWidget);
+    expect(remoteController(tester).recentDirectories, ['/home/test']);
+  });
+
+  testWidgets('手动打开的本地目录可在其他服务选用，远程历史各自独立', (tester) async {
+    final settings = registerSettings();
+    final files = InMemoryLocalFileRepository();
+    await pumpPanel(tester, files: files);
+    await openLocalDownloads(tester);
+    await tester.tap(pathSegment('local', '/local'));
+    await tester.pumpAndSettle();
+    expect(settings.recentLocalDirectories, isEmpty);
+    await submitPath(tester, 'local', '/missing');
+    expect(settings.recentLocalDirectories, isEmpty);
+    await submitPath(tester, 'local', '/local/downloads');
+    await submitPath(tester, 'remote', '/home/test/logs');
+    expect(settings.recentLocalDirectories, ['/local/downloads']);
+    expect(remoteController(tester).recentDirectories, ['/home/test/logs']);
+
+    await pumpPanel(
+      tester,
+      files: files,
+      service: const Host(id: 'other', name: 'web-02', hostname: '10.0.0.6'),
+    );
+    expect(localController(tester).cwd.value, '/local');
+    expect(remoteController(tester).recentDirectories, isEmpty);
+    await tester.tap(recentDirectories('local'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(find.text('/local/downloads'));
+    await tester.pumpAndSettle();
+    expect(localController(tester).cwd.value, '/local/downloads');
+    expect(settings.recentLocalDirectories, ['/local/downloads']);
+  });
 
   Set<String> selectedPaths(String side) => find
       .descendant(of: pane(side), matching: find.byType(AppSurfaceAction))
@@ -154,19 +389,6 @@ void main() {
     }
     expect(ready(), isTrue, reason: '等待文件夹传输异步步骤完成');
     await tester.pump();
-  }
-
-  LocalFileController localController(WidgetTester tester) =>
-      Get.find<LocalFileController>(
-        tag:
-            'sftp-s1-${identityHashCode(tester.state(find.byType(SftpPanel)))}',
-      );
-
-  Future<void> openLocalDownloads(WidgetTester tester) async {
-    await tester.tap(fileIn('local', 'downloads'));
-    await tester.pump(const Duration(milliseconds: 80));
-    await tester.tap(fileIn('local', 'downloads'));
-    await tester.pumpAndSettle();
   }
 
   Future<void> dragFile(
@@ -347,6 +569,7 @@ void main() {
     final controller = Get.find<TransferController>();
     await tester.runAsync(() => controller.cancel(controller.tasks.single.id));
     await tester.pumpAndSettle();
+    expect(remoteController(tester).recentDirectories, isEmpty);
     expect(calls, [
       'startAccessingSecurityScopedResource',
       'stopAccessingSecurityScopedResource',
@@ -389,11 +612,13 @@ void main() {
       const SftpTransferProgress(transferred: 25, total: 100),
     );
     await tester.pump();
+    expect(remoteController(tester).recentDirectories, isEmpty);
     await tester.runAsync(() async {
       engine.attempts.first.addError(const SshEngineException('写入远程文件失败'));
       await Future<void>.delayed(Duration.zero);
     });
     await tester.pumpAndSettle();
+    expect(remoteController(tester).recentDirectories, isEmpty);
     await tester.tap(findAppIconButton('展开传输进度'));
     await tester.pumpAndSettle();
     final bar = find.byKey(ValueKey('sftp-transfer-progress-${task.id}'));
@@ -519,6 +744,7 @@ void main() {
       findsOneWidget,
     );
     expect(fileIn('remote', 'retry.txt'), findsOneWidget);
+    expect(remoteController(tester).recentDirectories, ['/home/test']);
     expect(findAppIconButton('重试传输'), findsNothing);
     expect(calls.last, 'stopAccessingSecurityScopedResource');
     expect(calls, hasLength(4));
@@ -1375,6 +1601,23 @@ void main() {
       1,
     );
     expect(Get.find<TransferController>().tasks.single.transferred.value, 30);
+    expect(remoteController(tester).recentDirectories, ['/home/test']);
+  });
+
+  testWidgets('目录传输全部跳过且未写入任何目录时，不记录历史', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..putFile('/local/downloads/a.txt', 10);
+    final engine = await pumpPanel(tester, files: files);
+    await engine.createDir('/home/test/downloads');
+    engine.fs['/home/test/downloads']!.add(_file('a.txt', 1));
+    await selectFile(tester, 'local', 'downloads');
+    await tester.tap(findAppIconButton('上传所选文件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('跳过'));
+    final task = Get.find<TransferController>().tasks.single;
+    await pumpUntil(tester, () => task.status.value == TransferStatus.done);
+    expect(engine.uploads, isEmpty);
+    expect(remoteController(tester).recentDirectories, isEmpty);
   });
 
   testWidgets('多选后文件菜单的上传命令传输全部所选文件', (tester) async {
@@ -2255,12 +2498,15 @@ void main() {
   });
 
   testWidgets('拖到另一侧的文件夹行，传入该文件夹且保留当前目录', (tester) async {
+    final settings = registerSettings();
     final engine = await pumpPanel(tester);
     await dragFile(
       tester,
       fileIn('local', 'upload.txt'),
       tester.getCenter(fileIn('remote', 'logs')),
     );
+    expect(remoteController(tester).recentDirectories, ['/home/test/logs']);
+    expect(settings.recentLocalDirectories, isEmpty);
     await dragFile(
       tester,
       fileIn('remote', 'readme.txt'),
@@ -2272,6 +2518,8 @@ void main() {
     expect(engine.downloads, [
       ('/home/test/readme.txt', '/local/downloads/readme.txt'),
     ]);
+    expect(settings.recentLocalDirectories, ['/local/downloads']);
+    expect(remoteController(tester).recentDirectories, ['/home/test/logs']);
     expect(find.byKey(const ValueKey('sftp-path-/local')), findsOneWidget);
     expect(find.byKey(const ValueKey('sftp-path-/home/test')), findsOneWidget);
   });
@@ -2599,6 +2847,11 @@ void main() {
     final moreActions = find.byKey(
       const ValueKey('sftp-remote-toolbar-overflow'),
     );
+    expect(
+      find.byKey(const ValueKey('sftp-remote-edit-path')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(recentDirectories('remote').hitTestable(), findsOneWidget);
     expect(
       tester.getCenter(moreActions).dy,
       closeTo(tester.getCenter(find.text('远程文件')).dy, 0.5),

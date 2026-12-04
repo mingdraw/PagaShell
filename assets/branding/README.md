@@ -12,6 +12,7 @@ python3 scripts/generate_app_icons.py
 
 更新原图路径时可传入 `--source /path/to/icon.png`，图像须为至少 1024px 的正方形 PNG。生成的资源随源码维护，正常 Flutter 构建无需 Python 或 Pillow。
 
+- Flutter 界面：`assets/branding/app_icon_256.png`，供欢迎页和关于页使用。
 - macOS：`macos/Runner/Assets.xcassets/AppIcon.appiconset/`，16–1024px；沿用 Xcode 的 AppIcon 配置。
 - Windows：`windows/runner/resources/app_icon.ico`，含 16、24、32、48、64、128、256px；沿用 EXE 和窗口的 `IDI_APP_ICON` 资源引用。
 - Linux：`linux/runner/resources/app_icon_*.png`，16–512px。CMake 将窗口图标放入 bundle 的 `data/app_icon.png`，并将桌面入口和多尺寸图标放入 `share/applications/`、`share/icons/hicolor/`。

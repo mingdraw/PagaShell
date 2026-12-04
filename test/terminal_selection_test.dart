@@ -290,8 +290,9 @@ void main() {
         null,
       ),
     );
-    final view = tester.widget<TerminalView>(find.byType(TerminalView));
-    Actions.invoke(view.focusNode!.context!, CopySelectionTextIntent.copy);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     await tester.pump();
     expect(copied, text);
 

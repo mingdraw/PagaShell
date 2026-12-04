@@ -208,7 +208,7 @@ void main() {
     expect(find.text('进程详情'), findsOneWidget);
     expect(source.detailsRead.single.pid, 42);
     expect(source.terminated, isEmpty);
-    await tester.tap(find.text('关闭'));
+    await tester.tap(find.byKey(const ValueKey('process-details-close')));
     await tester.pumpAndSettle();
 
     source.ports = NetworkPortsSnapshot(

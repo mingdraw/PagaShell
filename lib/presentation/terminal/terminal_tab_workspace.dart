@@ -25,6 +25,7 @@ import '../theme/app_theme.dart';
 import 'docker_manager_panel.dart';
 import 'firewall_panel.dart';
 import 'network_ports_panel.dart';
+import 'operations_details_scaffold.dart';
 import 'process_manager_panel.dart';
 import 'quick_commands_panel.dart';
 import 'server_status_panel.dart';
@@ -32,6 +33,13 @@ import 'terminal_appearance_style.dart';
 import 'terminal_bottom_panel.dart';
 import 'terminal_pane_zoom_intent.dart';
 import 'terminal_side_panel.dart';
+
+typedef _InspectorSelection = ({
+  String hostId,
+  TerminalSidePanelKind panel,
+  Object source,
+  OperationsDetailsBuilder build,
+});
 
 /// 一个 SSH 标签内的工具栏、窗格树与页签独立的监控面板。
 class TerminalTabWorkspace extends StatefulWidget {
@@ -60,6 +68,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   final _mountedPanels = <(String, TerminalSidePanelKind)>{};
   String? _zoomed;
   bool _quickCommandsExpanded = false;
+  _InspectorSelection? _inspector;
 
   @override
   void didUpdateWidget(TerminalTabWorkspace oldWidget) {
@@ -82,6 +91,70 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     _splitKeys.removeWhere((id, _) => !live.contains(id));
     final hostIds = {for (final session in widget.sessions) session.host.id};
     _mountedPanels.removeWhere((entry) => !hostIds.contains(entry.$1));
+    if (_inspector case final details?) {
+      final selected = widget.sessions.firstWhere(
+        (session) => session.id == widget.tab.selectedSessionId,
+      );
+      if (selected.host.id != details.hostId ||
+          !identical(
+            details.source,
+            _detailsSource(Get.find<SessionController>(), details),
+          )) {
+        _inspector = null;
+      }
+    }
+  }
+
+  Object? _detailsSource(
+    SessionController controller,
+    _InspectorSelection details,
+  ) => switch (details.panel) {
+    TerminalSidePanelKind.docker => controller.dockerManagerSource(
+      widget.tab.id,
+      hostId: details.hostId,
+    ),
+    TerminalSidePanelKind.processes => controller.processManagerSource(
+      widget.tab.id,
+      hostId: details.hostId,
+    ),
+    TerminalSidePanelKind.networkPorts => controller.networkPortsSource(
+      widget.tab.id,
+      hostId: details.hostId,
+    ),
+    _ => null,
+  };
+
+  void _showDetails(
+    String hostId,
+    TerminalSidePanelKind panel,
+    Object source,
+    OperationsDetailsBuilder build,
+  ) {
+    if (!mounted || !widget.active) return;
+    setState(
+      () => _inspector = (
+        hostId: hostId,
+        panel: panel,
+        source: source,
+        build: build,
+      ),
+    );
+  }
+
+  Widget? _buildInspector() {
+    final details = _inspector;
+    if (details == null) return null;
+    return KeyedSubtree(
+      key: ObjectKey(details.build),
+      child: ExcludeFocus(
+        excluding: !widget.active,
+        child: details.build(_closeInspector),
+      ),
+    );
+  }
+
+  void _closeInspector() {
+    if (_inspector != null) setState(() => _inspector = null);
   }
 
   bool _toggleZoom(String id) {
@@ -320,37 +393,44 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       () => _buildSurface(
         context,
         settings.terminalAppearance.value.colorSchemeId,
+        sideWidth: settings.terminalSidePanelWidth.value,
+        bottomHeight: settings.terminalBottomPanelHeight.value,
       ),
     );
   }
 
-  Widget _buildSurface(BuildContext context, TerminalColorSchemeId palette) =>
-      Actions(
-        actions: {
-          TerminalPaneZoomIntent: CallbackAction<TerminalPaneZoomIntent>(
-            onInvoke: (_) => _toggleZoom(widget.tab.selectedSessionId),
-          ),
-          TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
-            onInvoke: (intent) => _cyclePane(intent.direction),
-          ),
-        },
-        child: shadcn.Theme(
-          data: AppTheme.terminalTheme(context),
-          child: DefaultTextStyle.merge(
-            style: const TextStyle(color: AppTheme.terminalForeground),
-            child: IconTheme.merge(
-              data: const IconThemeData(color: AppTheme.terminalForeground),
-              child: ColoredBox(
-                key: const ValueKey('terminal-surface'),
-                color: palette.theme.background,
-                child: Builder(
-                  builder: (context) => _buildWorkspace(context, palette),
-                ),
-              ),
+  Widget _buildSurface(
+    BuildContext context,
+    TerminalColorSchemeId palette, {
+    double? sideWidth,
+    double? bottomHeight,
+  }) => Actions(
+    actions: {
+      TerminalPaneZoomIntent: CallbackAction<TerminalPaneZoomIntent>(
+        onInvoke: (_) => _toggleZoom(widget.tab.selectedSessionId),
+      ),
+      TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
+        onInvoke: (intent) => _cyclePane(intent.direction),
+      ),
+    },
+    child: shadcn.Theme(
+      data: AppTheme.terminalTheme(context),
+      child: DefaultTextStyle.merge(
+        style: const TextStyle(color: AppTheme.terminalForeground),
+        child: IconTheme.merge(
+          data: const IconThemeData(color: AppTheme.terminalForeground),
+          child: ColoredBox(
+            key: const ValueKey('terminal-surface'),
+            color: palette.theme.background,
+            child: Builder(
+              builder: (context) =>
+                  _buildWorkspace(context, palette, sideWidth, bottomHeight),
             ),
           ),
         ),
-      );
+      ),
+    ),
+  );
 
   void _toggleQuickCommands(String selectedSessionId) {
     final next = !_quickCommandsExpanded;
@@ -363,7 +443,11 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     Session selected,
     QuickCommand command,
   ) {
-    final result = controller.insertTextToSession(selected.id, command.command);
+    final result = controller.insertTextToSession(
+      selected.id,
+      command.command,
+      allowLocal: true,
+    );
     switch (result) {
       case TerminalInsertResult.inserted:
         widget.onFocusSession?.call(selected.id);
@@ -398,12 +482,15 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     Session selected,
     Map<String, Session> sessions,
     double availableHeight,
+    double? preferredHeight,
   ) => TerminalBottomPanel(
     availableHeight: availableHeight,
+    preferredHeight: preferredHeight,
+    onResizeEnd: (height) => _savePanelSize(height, bottom: true),
     expanded: _quickCommandsExpanded,
     terminal: _panes(sessions),
     panelBuilder: (context, visible) => QuickCommandsPanel(
-      targetLabel: widget.sessions.length > 1 ? selected.title : null,
+      targetLabel: widget.sessions.length > 1 ? _displayTitle(selected) : null,
       onSelectCommand: (command) =>
           _insertQuickCommand(controller, selected, command),
       onClose: () {
@@ -415,13 +502,32 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     ),
   );
 
-  Widget _buildWorkspace(BuildContext context, TerminalColorSchemeId palette) {
+  void _savePanelSize(double size, {required bool bottom}) {
+    if (!Get.isRegistered<SettingsController>()) return;
+    final settings = Get.find<SettingsController>();
+    final save = bottom
+        ? settings.setTerminalBottomPanelHeight(size)
+        : settings.setTerminalSidePanelWidth(size);
+    unawaited(
+      save.catchError((Object _) {
+        if (mounted) AppNotice.error('保存失败，请重试');
+      }),
+    );
+  }
+
+  Widget _buildWorkspace(
+    BuildContext context,
+    TerminalColorSchemeId palette,
+    double? sideWidth,
+    double? bottomHeight,
+  ) {
     final sessions = {
       for (final session in widget.sessions) session.id: session,
     };
     final selected = sessions[widget.tab.selectedSessionId]!;
     final controller = Get.find<SessionController>();
-    if (selected.kind == SessionKind.containerTerminal) {
+    if (selected.kind == SessionKind.containerTerminal ||
+        selected.kind == SessionKind.localTerminal) {
       return LayoutBuilder(
         builder: (context, constraints) {
           final contentHeight = math.max(
@@ -447,6 +553,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                   selected,
                   sessions,
                   contentHeight,
+                  bottomHeight,
                 ),
               ),
             ],
@@ -471,6 +578,10 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         return TerminalSidePanel(
           availableWidth: constraints.maxWidth,
           availableHeight: contentHeight,
+          preferredWidth: sideWidth,
+          details: _buildInspector(),
+          onPanelChanged: _closeInspector,
+          onResizeEnd: (width) => _savePanelSize(width, bottom: false),
           panelBuilder: (context, panel, visible) =>
               _monitoringPanels(controller, selected, panel, visible),
           toolbarBuilder: (context, panel, canExpand, toggle) =>
@@ -587,6 +698,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             selected,
             sessions,
             contentHeight,
+            bottomHeight,
           ),
         );
       },
@@ -612,6 +724,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             host,
             panel,
             visible: visible && host.id == selected.id,
+            selectedHost: host.host.id == selected.host.id,
             showTarget: byHost.length > 1,
           ),
       ],
@@ -623,6 +736,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     Session session,
     TerminalSidePanelKind panel, {
     required bool visible,
+    required bool selectedHost,
     required bool showTarget,
   }) {
     final tabId = widget.tab.id;
@@ -678,6 +792,13 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                     : const SizedBox.shrink(),
                 mounted(TerminalSidePanelKind.processes)
                     ? ProcessManagerPanel(
+                        selectedHost: selectedHost,
+                        onShowDetails: (source, build) => _showDetails(
+                          hostId,
+                          TerminalSidePanelKind.processes,
+                          source,
+                          build,
+                        ),
                         source: controller.processManagerSource(
                           tabId,
                           hostId: hostId,
@@ -688,13 +809,29 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                     : const SizedBox.shrink(),
                 mounted(TerminalSidePanelKind.docker)
                     ? DockerManagerPanel(
+                        selectedHost: selectedHost,
+                        onShowDetails: (source, build) => _showDetails(
+                          hostId,
+                          TerminalSidePanelKind.docker,
+                          source,
+                          build,
+                        ),
                         source: controller.dockerManagerSource(
                           tabId,
                           hostId: hostId,
                         ),
+                        // The retained details view can build before this list
+                        // updates when its main tab becomes active again.
+                        onOpenLogs: controller.canOpenDockerLogs(session.id)
+                            ? (resource) async {
+                                await controller.openDockerLogs(
+                                  session.id,
+                                  resource,
+                                );
+                              }
+                            : null,
                         onOpenTerminal:
-                            active &&
-                                controller.canOpenDockerTerminal(session.id)
+                            controller.canOpenDockerTerminal(session.id)
                             ? (resource) async {
                                 await controller.openDockerTerminal(
                                   session.id,
@@ -707,6 +844,13 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                     : const SizedBox.shrink(),
                 mounted(TerminalSidePanelKind.networkPorts)
                     ? NetworkPortsPanel(
+                        selectedHost: selectedHost,
+                        onShowDetails: (source, build) => _showDetails(
+                          hostId,
+                          TerminalSidePanelKind.networkPorts,
+                          source,
+                          build,
+                        ),
                         source: controller.networkPortsSource(
                           tabId,
                           hostId: hostId,
@@ -791,7 +935,10 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     };
     final showFullTitle =
         otherServices.isNotEmpty || selected.dockerTarget != null;
-    final title = [selected.title, ...otherServices.values].join(' / ');
+    final title = [
+      _displayTitle(selected),
+      ...otherServices.values,
+    ].join(' / ');
     final address = selected.address;
     final titleText = Text(
       title,
@@ -835,7 +982,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                     : titleText,
               ),
               if (split) ...[
-                if (width >= 180) ...[
+                if (width >= 180 && address.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   Flexible(
                     child: shadcn.Tooltip(
@@ -859,6 +1006,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       },
     );
   }
+
+  static String _displayTitle(Session session) =>
+      session.kind == SessionKind.localTerminal ? '本地终端'.tr : session.title;
 
   Widget _panePicker(Session selected, {required bool compact}) {
     final panes = widget.sessions;

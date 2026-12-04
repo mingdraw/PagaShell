@@ -128,13 +128,17 @@ class ProcessManagerController extends GetxController {
     }
   }
 
-  Future<ProcessDetails> readDetails(RemoteProcess process) async {
-    if (_disposed || !_enabled) {
+  Future<ProcessDetails> readDetails(
+    RemoteProcess process, {
+    bool fromInspector = false,
+  }) async {
+    if (_disposed || (!_enabled && !fromInspector)) {
       throw const SshEngineException('进程管理连接已关闭');
     }
     final generation = _generation;
     final details = await source.readProcessDetails(process);
-    if (_disposed || !_enabled || generation != _generation) {
+    if (_disposed ||
+        (!fromInspector && (!_enabled || generation != _generation))) {
       throw const SshEngineException('进程管理连接已关闭');
     }
     if (details.process.identity != process.identity) {

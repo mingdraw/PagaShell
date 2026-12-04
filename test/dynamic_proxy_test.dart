@@ -2049,6 +2049,9 @@ class _ProxyKnownHosts implements KnownHostRepository {
   bool failToRemove = false;
 
   @override
+  Future<List<SshHostKey>> listAll() async => [?stored];
+
+  @override
   Future<SshHostKey?> find(
     String hostname,
     int port, {

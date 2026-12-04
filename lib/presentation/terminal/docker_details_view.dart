@@ -4,27 +4,33 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
-import '../components/app_copy_button.dart';
-import '../components/app_dialog.dart';
+import '../components/app_icon.dart';
+import '../components/app_icon_button.dart';
 import '../localization/app_translations.dart';
-import '../navigation/app_navigation.dart';
 import 'docker_resource_labels.dart';
+import 'operations_details_scaffold.dart';
 
-class DockerDetailsDialog extends StatefulWidget {
-  const DockerDetailsDialog({
+class DockerDetailsView extends StatefulWidget {
+  const DockerDetailsView({
     required this.resource,
     required this.readDetails,
+    required this.onBack,
+    this.onOpenTerminal,
+    this.onOpenLogs,
     super.key,
   });
 
   final DockerResource resource;
   final Future<DockerDetails> Function(DockerResource) readDetails;
+  final VoidCallback onBack;
+  final ValueChanged<DockerResource>? onOpenTerminal;
+  final ValueChanged<DockerResource>? onOpenLogs;
 
   @override
-  State<DockerDetailsDialog> createState() => _DockerDetailsDialogState();
+  State<DockerDetailsView> createState() => _DockerDetailsViewState();
 }
 
-class _DockerDetailsDialogState extends State<DockerDetailsDialog> {
+class _DockerDetailsViewState extends State<DockerDetailsView> {
   late Future<DockerDetails> _details;
 
   @override
@@ -38,11 +44,39 @@ class _DockerDetailsDialogState extends State<DockerDetailsDialog> {
     future: _details,
     builder: (context, snapshot) {
       final loading = snapshot.connectionState != ConnectionState.done;
-      return AppDialog(
-        title: Text(widget.resource.kind.detailsTitle),
-        maxWidth: 680,
-        scrollable: true,
-        content: loading
+      final resource = loading || !snapshot.hasData
+          ? widget.resource
+          : snapshot.requireData.resource;
+      return OperationsDetailsScaffold(
+        title: widget.resource.kind.detailsTitle,
+        onBack: widget.onBack,
+        backKey: const ValueKey('docker-details-close'),
+        refreshKey: const ValueKey('docker-details-refresh'),
+        hasError: snapshot.hasError,
+        onRefresh: loading
+            ? null
+            : () => setState(() {
+                _details = widget.readDetails(widget.resource);
+              }),
+        actions: [
+          if (widget.onOpenTerminal case final open?)
+            AppIconButton(
+              semanticLabel: '终端'.tr,
+              tooltip: '终端'.tr,
+              onPressed: resource.fields[DockerField.state] == 'running'
+                  ? () => open(resource)
+                  : null,
+              icon: const AppIcon(AppIcons.terminal, size: 15),
+            ),
+          if (widget.onOpenLogs case final open?)
+            AppIconButton(
+              semanticLabel: '查看实时日志'.tr,
+              tooltip: '查看实时日志'.tr,
+              onPressed: () => open(resource),
+              icon: const AppIcon(AppIcons.fileText, size: 15),
+            ),
+        ],
+        child: loading
             ? Padding(
                 padding: const EdgeInsets.symmetric(vertical: 24),
                 child: Row(
@@ -69,23 +103,7 @@ class _DockerDetailsDialogState extends State<DockerDetailsDialog> {
                   color: shadcn.Theme.of(context).colorScheme.destructive,
                 ),
               )
-            : _content(snapshot.requireData.resource),
-        actions: [
-          shadcn.OutlineButton(
-            key: const ValueKey('docker-details-refresh'),
-            onPressed: loading
-                ? null
-                : () => setState(() {
-                    _details = widget.readDetails(widget.resource);
-                  }),
-            child: Text((snapshot.hasError ? '重试' : '刷新').tr),
-          ),
-          shadcn.PrimaryButton(
-            key: const ValueKey('docker-details-close'),
-            onPressed: () => AppNavigation.closeDialog<void>(),
-            child: Text('关闭'.tr),
-          ),
-        ],
+            : _content(resource),
       );
     },
   );
@@ -112,33 +130,11 @@ class _DockerDetailsDialogState extends State<DockerDetailsDialog> {
     String value,
     String name, {
     bool copyable = false,
-  }) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 110,
-          child: Text(label, style: const TextStyle(fontSize: 12)),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: shadcn.SelectableText(
-            value,
-            key: ValueKey('docker-detail-$name'),
-            style: const TextStyle(fontSize: 12),
-          ),
-        ),
-        if (copyable) ...[
-          const SizedBox(width: 6),
-          AppCopyButton(
-            key: ValueKey('docker-detail-copy-$name'),
-            text: value,
-            size: 12,
-            semanticLabel: '复制 @label'.trParams({'label': label}),
-          ),
-        ],
-      ],
-    ),
+  }) => OperationsDetailField(
+    label: label,
+    value: value,
+    valueKey: ValueKey('docker-detail-$name'),
+    copyKey: ValueKey('docker-detail-copy-$name'),
+    copyable: copyable,
   );
 }

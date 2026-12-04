@@ -7,9 +7,10 @@ import '../../domain/repositories/local_file_repository.dart';
 
 /// 每个文件传输标签独立的本地浏览状态。
 class LocalFileController extends GetxController {
-  LocalFileController({required this.files});
+  LocalFileController({required this.files, this.onRecordDirectory});
 
   final LocalFileRepository files;
+  final void Function(String path)? onRecordDirectory;
   final cwd = ''.obs;
   final entries = <LocalFileEntry>[].obs;
   final loading = true.obs;
@@ -114,7 +115,7 @@ class LocalFileController extends GetxController {
     return null;
   }
 
-  Future<void> navigate(String path) async {
+  Future<void> navigate(String path, {bool recordRecent = false}) async {
     if (_disposed) return;
     final request = ++_request;
     loading.value = true;
@@ -129,6 +130,7 @@ class LocalFileController extends GetxController {
       if (_disposed || request != _request) return;
       cwd.value = path;
       entries.assignAll(result);
+      if (recordRecent) onRecordDirectory?.call(path);
     } on LocalDirectoryAccessDenied {
       if (!_disposed && request == _request) {
         permissionDeniedPath.value = path;

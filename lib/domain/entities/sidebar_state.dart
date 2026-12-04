@@ -12,11 +12,19 @@ class SidebarState {
   static const double windowsDefaultTerminalFontSize = 12;
   static const double minTerminalFontSize = 8;
   static const double maxTerminalFontSize = 24;
+  static const double defaultTerminalSidePanelWidth = 320;
+  static const double minTerminalSidePanelWidth = 220;
+  static const double maxTerminalSidePanelWidth = 520;
+  static const double defaultTerminalBottomPanelHeight = 200;
+  static const double minTerminalBottomPanelHeight = 128;
+  static const double maxTerminalBottomPanelHeight = 420;
 
   SidebarState({
     this.visible = true,
     double width = defaultWidth,
     double? terminalFontSize,
+    double? terminalSidePanelWidth,
+    double? terminalBottomPanelHeight,
     Map<SidebarSection, bool> sections = const {},
     Map<SidebarSection, Set<String>> folders = const {},
     List<String> recentHostIds = const [],
@@ -24,6 +32,16 @@ class SidebarState {
        savedTerminalFontSize = terminalFontSize?.clamp(
          minTerminalFontSize,
          maxTerminalFontSize,
+       ),
+       terminalSidePanelWidth = _panelSize(
+         terminalSidePanelWidth,
+         minTerminalSidePanelWidth,
+         maxTerminalSidePanelWidth,
+       ),
+       terminalBottomPanelHeight = _panelSize(
+         terminalBottomPanelHeight,
+         minTerminalBottomPanelHeight,
+         maxTerminalBottomPanelHeight,
        ),
        sections = Map.unmodifiable(sections),
        folders = Map.unmodifiable({
@@ -37,62 +55,57 @@ class SidebarState {
   final List<String> recentHostIds;
   final bool visible;
   final double width;
+  final double? terminalSidePanelWidth;
+  final double? terminalBottomPanelHeight;
+
+  static double? _panelSize(double? size, double min, double max) =>
+      size == null || !size.isFinite ? null : size.clamp(min, max);
 
   /// 未选择过字号时，保留空值，由应用使用当前平台的默认值。
   final double? savedTerminalFontSize;
   double get terminalFontSize =>
       savedTerminalFontSize ?? defaultTerminalFontSize;
 
-  SidebarState withVisibility(bool visible) => SidebarState(
-    visible: visible,
-    width: width,
-    terminalFontSize: savedTerminalFontSize,
-    sections: sections,
-    folders: folders,
-    recentHostIds: recentHostIds,
+  SidebarState _copy({
+    bool? visible,
+    double? width,
+    double? terminalFontSize,
+    double? terminalSidePanelWidth,
+    double? terminalBottomPanelHeight,
+    Map<SidebarSection, bool>? sections,
+    Map<SidebarSection, Set<String>>? folders,
+    List<String>? recentHostIds,
+  }) => SidebarState(
+    visible: visible ?? this.visible,
+    width: width ?? this.width,
+    terminalFontSize: terminalFontSize ?? savedTerminalFontSize,
+    terminalSidePanelWidth:
+        terminalSidePanelWidth ?? this.terminalSidePanelWidth,
+    terminalBottomPanelHeight:
+        terminalBottomPanelHeight ?? this.terminalBottomPanelHeight,
+    sections: sections ?? this.sections,
+    folders: folders ?? this.folders,
+    recentHostIds: recentHostIds ?? this.recentHostIds,
   );
 
-  SidebarState withWidth(double width) => SidebarState(
-    visible: visible,
-    width: width,
-    terminalFontSize: savedTerminalFontSize,
-    sections: sections,
-    folders: folders,
-    recentHostIds: recentHostIds,
-  );
-
-  SidebarState withTerminalFontSize(double fontSize) => SidebarState(
-    visible: visible,
-    width: width,
-    terminalFontSize: fontSize,
-    sections: sections,
-    folders: folders,
-    recentHostIds: recentHostIds,
-  );
+  SidebarState withVisibility(bool visible) => _copy(visible: visible);
+  SidebarState withWidth(double width) => _copy(width: width);
+  SidebarState withTerminalFontSize(double fontSize) =>
+      _copy(terminalFontSize: fontSize);
+  SidebarState withTerminalSidePanelWidth(double width) =>
+      _copy(terminalSidePanelWidth: width);
+  SidebarState withTerminalBottomPanelHeight(double height) =>
+      _copy(terminalBottomPanelHeight: height);
 
   bool isSectionExpanded(SidebarSection section) => sections[section] ?? true;
 
   Set<String> expandedFolders(SidebarSection section) => folders[section] ?? {};
 
   SidebarState withSection(SidebarSection section, bool expanded) =>
-      SidebarState(
-        visible: visible,
-        width: width,
-        terminalFontSize: savedTerminalFontSize,
-        sections: {...sections, section: expanded},
-        folders: folders,
-        recentHostIds: recentHostIds,
-      );
+      _copy(sections: {...sections, section: expanded});
 
   SidebarState withFolders(SidebarSection section, Set<String> expanded) =>
-      SidebarState(
-        visible: visible,
-        width: width,
-        terminalFontSize: savedTerminalFontSize,
-        sections: sections,
-        folders: {...folders, section: expanded},
-        recentHostIds: recentHostIds,
-      );
+      _copy(folders: {...folders, section: expanded});
 
   SidebarState withRecentHost(String hostId) {
     final next = [
@@ -103,13 +116,6 @@ class SidebarState {
     if (next.length > maxRecentHosts) {
       next.removeRange(maxRecentHosts, next.length);
     }
-    return SidebarState(
-      visible: visible,
-      width: width,
-      terminalFontSize: savedTerminalFontSize,
-      sections: sections,
-      folders: folders,
-      recentHostIds: next,
-    );
+    return _copy(recentHostIds: next);
   }
 }

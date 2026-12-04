@@ -12,12 +12,16 @@ class TerminalBottomPanel extends StatefulWidget {
     required this.expanded,
     required this.terminal,
     required this.panelBuilder,
+    this.preferredHeight,
+    this.onResizeEnd,
     super.key,
   });
 
   final double availableHeight;
   final bool expanded;
   final Widget terminal;
+  final double? preferredHeight;
+  final ValueChanged<double>? onResizeEnd;
   final Widget Function(BuildContext context, bool visible) panelBuilder;
 
   static bool canExpandForHeight(double availableHeight) =>
@@ -51,11 +55,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
     final maximum = _maxHeight;
     final minimum = math.min(AppTheme.terminalQuickCommandsMinHeight, maximum);
     final preferred =
-        _preferredHeight ??
-        math.min(
-          AppTheme.terminalQuickCommandsDefaultHeight,
-          widget.availableHeight * .36,
-        );
+        _preferredHeight ?? AppTheme.terminalQuickCommandsDefaultHeight;
     _panelHeight = preferred.clamp(minimum, maximum);
     _bottomPane.size = _panelHeight * _fraction;
   }
@@ -90,6 +90,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
       vsync: this,
       duration: AppTheme.sidebarTransitionDuration,
     )..addListener(_animateHeight);
+    _preferredHeight = widget.preferredHeight;
     _syncHeight();
   }
 
@@ -102,7 +103,13 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
   @override
   void didUpdateWidget(TerminalBottomPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.availableHeight != widget.availableHeight) _syncHeight();
+    if (oldWidget.preferredHeight != widget.preferredHeight) {
+      _preferredHeight = widget.preferredHeight;
+    }
+    if (oldWidget.availableHeight != widget.availableHeight ||
+        oldWidget.preferredHeight != widget.preferredHeight) {
+      _syncHeight();
+    }
     _syncAnimation(fromLifecycle: true);
   }
 
@@ -149,6 +156,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
         onSizeChangeEnd: (height) {
           _preferredHeight = height;
           _panelHeight = height;
+          widget.onResizeEnd?.call(height);
         },
         child: Offstage(
           offstage: _expansion.value == 0,

@@ -2,11 +2,14 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
@@ -17,6 +20,98 @@ import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 
 void main() {
+  test('快捷键保存后可从数据库重载，损坏的单项不影响有效设置', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    final settings = SettingsController(repository: repository);
+    final chord = ShortcutChord(LogicalKeyboardKey.f8.keyId, 0);
+    await settings.updateShortcut(AppShortcut.palette, chord);
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await restored.ready;
+    expect(
+      restored
+          .shortcutBindings(defaultTargetPlatform)
+          .label(AppShortcut.palette),
+      'F8',
+    );
+
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: 'shortcut_overrides',
+            value:
+                '{"palette":{"key":${chord.keyId},"modifiers":0},"sftp-path":false}',
+          ),
+        );
+    expect((await repository.readShortcutOverrides()).keys, ['palette']);
+  });
+
+  test('本地最近目录按记录顺序去重，关闭数据库后仍能读取', () async {
+    final directory = await Directory.systemTemp.createTemp('pagashell-sftp-');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/test.sqlite');
+    final database = AppDatabase.forTesting(NativeDatabase(file));
+    final settings = SettingsController(
+      repository: DriftSettingsRepository(database),
+    );
+    try {
+      await Future.wait([
+        for (var i = 0; i < 11; i++)
+          settings.recordRecentLocalDirectory('/dir-$i'),
+      ]);
+      await settings.recordRecentLocalDirectory('/dir-5');
+    } finally {
+      settings.onClose();
+      await database.close();
+    }
+
+    final reopened = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(reopened.close);
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(reopened),
+    );
+    addTearDown(restored.onClose);
+    await restored.ready;
+    expect(restored.recentLocalDirectories, [
+      '/dir-5',
+      for (var i = 10; i >= 1; i--)
+        if (i != 5) '/dir-$i',
+    ]);
+  });
+
+  test('终端面板尺寸经旧 JSON 增量保存，其他侧栏设置保留', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = DriftSettingsRepository(db);
+    await db
+        .into(db.appSettings)
+        .insert(
+          AppSettingsCompanion.insert(
+            key: 'sidebar_state',
+            value: '{"visible":false,"width":302,"recentHosts":["host-1"]}',
+          ),
+        );
+    final old = await repo.readSidebarState();
+    expect(old.terminalSidePanelWidth, isNull);
+    expect(old.terminalBottomPanelHeight, isNull);
+    await repo.saveSidebarState(
+      old
+          .withTerminalSidePanelWidth(600)
+          .withTerminalBottomPanelHeight(275)
+          .withFolders(SidebarSection.services, {'opened'}),
+    );
+    final restored = await repo.readSidebarState();
+    expect(restored.terminalSidePanelWidth, 520);
+    expect(restored.terminalBottomPanelHeight, 275);
+    expect(restored.visible, isFalse);
+    expect(restored.width, 302);
+    expect(restored.expandedFolders(SidebarSection.services), {'opened'});
+    expect(restored.recentHostIds, ['host-1']);
+  });
   test('RDP 保留旧性能模式，重开后显式关闭覆盖启动默认值', () async {
     final directory = await Directory.systemTemp.createTemp('pagashell-rdp-');
     addTearDown(() => directory.delete(recursive: true));

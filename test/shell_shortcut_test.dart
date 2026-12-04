@@ -9,11 +9,12 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/navigation/app_navigation.dart';
-import 'package:pagashell/presentation/settings/settings_dialog.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 
 import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_binding.dart';
+import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(Get.reset);
@@ -153,16 +154,19 @@ void main() {
 
         await restoreFocus();
         await shortcut(LogicalKeyboardKey.comma);
-        expect(find.byType(SettingsDialog), findsOneWidget);
-        AppNavigation.closeDialog<void>();
-        await tester.pumpAndSettle();
-
-        await restoreFocus();
+        expect(find.byType(SettingsPage), findsOneWidget);
+        expect(Get.isDialogOpen, isFalse);
         await shortcut(LogicalKeyboardKey.keyN, shift: !isMac);
         expect(find.byType(HostEditDialog), findsOneWidget);
         expect(Get.isDialogOpen, isTrue);
         AppNavigation.closeDialog<void>();
         await tester.pumpAndSettle();
+        if (isMac) {
+          await shortcut(LogicalKeyboardKey.keyW);
+          expect(find.byType(SettingsPage), findsNothing);
+        } else {
+          await closeSettingsTab(tester);
+        }
 
         if (sessions.sessions.isEmpty) {
           sessions.sessions.add(_session('active', terminal: terminal));

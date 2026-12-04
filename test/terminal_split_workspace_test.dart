@@ -632,7 +632,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('docker-details-dialog')),
+          find.byKey(const ValueKey('docker-details-view')),
           findsOneWidget,
         );
         if (kind == DockerResourceKind.container) {
@@ -2039,7 +2039,10 @@ void main() {
 
     final (opened, logs) = engine.sessions.last.dockerLogs.single;
     expect(opened.id, container.id);
-    expect(controller.tabs.single.id, id);
+    final logId = controller.activeSession!.id;
+    expect(controller.activeSession!.kind, SessionKind.containerLogs);
+    expect(controller.tabs.map((tab) => tab.id), [id, logId]);
+    expect(Get.isDialogOpen, isFalse);
     final output = find.byKey(const ValueKey('docker-live-log-output'));
     expect(output, findsOneWidget);
     logs.chunks.add('\x1b]8;;private');
@@ -2052,12 +2055,22 @@ void main() {
       (session) => session.dockerReads.isNotEmpty,
     );
     expect(polling, isNot(same(engine.sessions.last)));
-    polling.dockerGate = Completer<List<DockerResource>>();
-    await tester.pump(const Duration(seconds: 5));
-    await tester.pump(const Duration(seconds: 11));
+    expect(await controller.openDockerLogs(id, container), logId);
+    expect(controller.tabs, hasLength(2));
+    controller.activate(id);
+    await tester.pumpAndSettle();
+    expect(output, findsNothing);
+    logs.chunks.add('received in background\n');
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 110));
+    controller.activate(logId);
+    await tester.pumpAndSettle();
+    expect(find.text('received in background'), findsOneWidget);
+    await tester.runAsync(() => controller.close(id));
+    await tester.pumpAndSettle();
     expect(polling.closes, 1);
     expect(logs.chunks.isClosed, isFalse);
+    expect(controller.activeSession!.id, logId);
     await tester.tap(find.byKey(const ValueKey('docker-log-follow')));
     logs.chunks.add('second line\n');
     await tester.pump();
@@ -2074,7 +2087,7 @@ void main() {
         .singleWhere((item) => item.type == ContextMenuButtonType.copy)
         .onPressed!();
     await tester.pump();
-    expect(copied, 'first line\nsecond line');
+    expect(copied, 'first line\nreceived in background\nsecond line');
     await tester.enterText(
       find.byKey(const ValueKey('docker-log-filter')),
       'second',
@@ -2082,6 +2095,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('first line'), findsNothing);
     expect(find.text('second line'), findsOneWidget);
+    final wrap = find.byKey(const ValueKey('docker-log-wrap'));
+    await tester.tap(wrap);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.text('second line')).softWrap, isFalse);
+    await tester.tap(wrap);
+    await tester.pumpAndSettle();
     logs.chunks.add('prefix sec');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 110));
@@ -2112,12 +2131,12 @@ void main() {
     final (_, newLogs) = engine.sessions.last.dockerLogs.single;
     expect(newLogs, isNot(same(logs)));
 
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'.tr).last);
+    await tester.tap(find.byKey(ValueKey('session-tab-close-$logId')));
     await tester.pumpAndSettle();
     expect(output, findsNothing);
     expect(logs.chunks.isClosed, isTrue);
     expect(newLogs.chunks.isClosed, isTrue);
-    expect(controller.activeSession!.id, id);
+    expect(controller.tabs, isEmpty);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   });
@@ -2600,15 +2619,16 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('/usr/local/libexec/cpu-worker'), findsOneWidget);
-      final path = find.byKey(const ValueKey('process-details-path'));
+      final details = find.byKey(const ValueKey('process-details-view'));
+      final terminal = _terminal(controller, controller.activeSessionId.value!);
       expect(
-        tester.getTopLeft(find.text('执行路径'.tr)).dy,
-        closeTo(tester.getTopLeft(path).dy, 1),
+        tester.getRect(terminal).right,
+        lessThanOrEqualTo(tester.getRect(details).left),
       );
-      expect(
-        tester.getTopLeft(path).dx,
-        closeTo(tester.getTopLeft(find.text('1-02:03:04')).dx, 1),
-      );
+      await tester.tap(terminal);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(engine.sessions.first.written.last, '\r');
+      expect(details, findsOneWidget);
       expect(find.text('父进程 PID'.tr), findsOneWidget);
       expect(find.text('1-02:03:04'), findsOneWidget);
       await _capture(
@@ -2624,16 +2644,179 @@ void main() {
       expect(source.detailsRead, hasLength(2));
       await tester.tap(find.byKey(const ValueKey('process-details-close')));
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('process-details-dialog')),
-        findsNothing,
-      );
+      expect(find.byKey(const ValueKey('process-details-view')), findsNothing);
       expect(source.terminated, isEmpty);
       await tester.runAsync(controller.closeAll);
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('详情格平滑展开，切换运维面板时收起，窄窗口可切换进程', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-docker'));
+    await tester.pumpAndSettle();
+    final resource = dockerResource(kind: DockerResourceKind.container);
+    final dockerCard = find.byKey(ValueKey('docker-card-${resource.identity}'));
+    await tester.tap(
+      find.byKey(ValueKey('docker-details-${resource.identity}')),
+    );
+    final inspector = find.byKey(
+      const ValueKey('terminal-operations-inspector'),
+    );
+    await tester.pump();
+    await tester.pump(AppTheme.sidebarTransitionDuration ~/ 2);
+    final openingWidth = tester.getSize(inspector).width;
+    expect(openingWidth, greaterThan(0));
+    await tester.pumpAndSettle();
+    final fullWidth = tester.getSize(inspector).width;
+    expect(fullWidth, greaterThan(openingWidth));
+    expect(dockerCard.hitTestable(), findsOneWidget);
+    expect(
+      tester.getRect(inspector).left,
+      greaterThan(tester.getRect(dockerCard).right),
+    );
+    final dockerView = find.byKey(const ValueKey('docker-details-view'));
+    expect(dockerView, findsOneWidget);
+
+    await tester.tap(_button('toolbar-processes'));
+    await tester.pump();
+    await tester.pump(AppTheme.sidebarTransitionDuration ~/ 2);
+    expect(tester.getSize(inspector).width, lessThan(fullWidth));
+    expect(tester.getSize(inspector).width, greaterThan(0));
+    expect(
+      find.byKey(const ValueKey('docker-details-refresh')).hitTestable(),
+      findsNothing,
+    );
+    await tester.pumpAndSettle();
+    expect(inspector, findsNothing);
+    await tester.tap(_button('toolbar-docker'));
+    await tester.pumpAndSettle();
+    expect(dockerView, findsNothing);
+    await tester.tap(_button('toolbar-processes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('process-details-42')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: inspector, matching: find.text('42')),
+      findsOneWidget,
+    );
+
+    final source = engine.sessions.last;
+    tester.view.physicalSize = const Size(860, 700);
+    Get.find<SettingsController>().sidebarVisible.value = true;
+    await tester.pumpAndSettle();
+    final processes = find.byKey(const ValueKey('process-manager-details'));
+    expect(
+      tester.getRect(inspector).top,
+      closeTo(tester.getRect(processes).bottom, 1),
+    );
+    expect(source.detailsRead.map((process) => process.pid), [42]);
+    final opened = tester.element(inspector);
+    final other = find.byKey(const ValueKey('process-details-81'));
+    await tester.ensureVisible(other);
+    await tester.tap(other);
+    await tester.pumpAndSettle();
+    expect(tester.element(inspector), same(opened));
+    expect(
+      find.descendant(of: inspector, matching: find.text('81')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('process-details-close')));
+    final fullHeight = tester.getSize(inspector).height;
+    await tester.pump();
+    await tester.pump(AppTheme.sidebarTransitionDuration ~/ 2);
+    expect(tester.getSize(inspector).height, lessThan(fullHeight));
+    expect(tester.getSize(inspector).height, greaterThan(0));
+    await tester.pumpAndSettle();
+    expect(inspector, findsNothing);
+    expect(other.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('切回 SSH 主页签后容器详情仍可打开终端和日志', (tester) async {
+    final (controller, _, _) = await _mount(tester);
+    final id = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-docker'));
+    await tester.pumpAndSettle();
+    final resource = dockerResource();
+    await tester.tap(
+      find.byKey(ValueKey('docker-details-${resource.identity}')),
+    );
+    await tester.pumpAndSettle();
+    final view = find.byKey(const ValueKey('docker-details-view'));
+    final terminal = find.descendant(
+      of: view,
+      matching: findAppIconButton('终端'.tr),
+    );
+    final logs = find.descendant(
+      of: view,
+      matching: findAppIconButton('查看实时日志'.tr),
+    );
+
+    await tester.tap(logs);
+    await tester.pumpAndSettle();
+    expect(controller.activeSession?.kind, SessionKind.containerLogs);
+    expect(view, findsNothing);
+
+    controller.activate(id);
+    await tester.pump();
+    expect(logs.hitTestable(), findsOneWidget);
+    expect(terminal.hitTestable(), findsOneWidget);
+    await tester.tap(terminal);
+    await tester.pumpAndSettle();
+    expect(controller.activeSession?.kind, SessionKind.containerTerminal);
+    expect(controller.activeSession?.dockerTarget?.id, resource.id);
+
+    controller.activate(id);
+    await tester.pump();
+    expect(terminal.hitTestable(), findsOneWidget);
+    await tester.tap(logs);
+    await tester.pumpAndSettle();
+    expect(controller.activeSession?.kind, SessionKind.containerLogs);
+    expect(controller.tabs, hasLength(3));
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('进程详情折叠时保留，切换分屏主机后返回列表', (tester) async {
+    final (controller, _, _) = await _mount(tester);
+    final first = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-processes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('process-details-42')));
+    await tester.pumpAndSettle();
+    final details = find.byKey(const ValueKey('process-details-view'));
+    expect(details, findsOneWidget);
+    await tester.tap(_button('toolbar-processes'));
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-processes'));
+    await tester.pumpAndSettle();
+    expect(details, findsOneWidget);
+    await controller.splitToHost(
+      first,
+      const Host(id: 'new-target', name: 'New target', hostname: 'target.test'),
+      _credentials,
+      edge: SessionSplitEdge.right,
+    );
+    await tester.pumpAndSettle();
+    expect(details.hitTestable(), findsNothing);
+    controller.activate(first);
+    await tester.pumpAndSettle();
+    expect(details, findsNothing);
+    expect(
+      find.byKey(const ValueKey('process-details-42')).hitTestable(),
+      findsOneWidget,
+    );
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('进程详情失败可重试，关闭后迟到结果不更新界面或发起额外查询', (tester) async {
     final (controller, engine, _) = await _mount(tester);
@@ -2665,7 +2848,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(source.detailsRead.map((p) => p.pid), [81, 81, 42]);
-    expect(find.byKey(const ValueKey('process-details-dialog')), findsNothing);
+    expect(find.byKey(const ValueKey('process-details-view')), findsNothing);
     expect(find.byKey(const ValueKey('process-card-42')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.runAsync(controller.closeAll);

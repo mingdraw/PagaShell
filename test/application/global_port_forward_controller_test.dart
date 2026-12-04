@@ -100,6 +100,9 @@ class _FakeKnownHosts implements KnownHostRepository {
   SshHostKey? stored;
 
   @override
+  Future<List<SshHostKey>> listAll() async => [?stored];
+
+  @override
   Future<SshHostKey?> find(
     String hostname,
     int port, {

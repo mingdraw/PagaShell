@@ -10,10 +10,10 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'page.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `accepts_input`, `ack`, `attempted`, `authenticate_inner`, `authenticate`, `begin_frame`, `bind_forward_ports`, `check_text_bytes`, `checked_text_metadata`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `due`, `expire_sync`, `feed`, `finish`, `flush`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `load_private_key`, `local_changed`, `merge`, `new_sftp_session`, `new`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `parse_chunk_size`, `pending`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_transfer`, `remote_changed`, `remove_dir_recursive`, `resize`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `verify_resume_prefix`, `with_metadata_sftp`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `FrameAcks`, `FramePacer`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `ShellOutput`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferTimeout`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate`, `bind_forward_ports`, `check_text_bytes`, `checked_text_metadata`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `load_private_key`, `local_changed`, `merge`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_transfer`, `remote_changed`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `verify_resume_prefix`, `with_metadata_sftp`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `check_server_key`, `clone`, `clone`, `clone`, `drop`, `fmt`, `fmt`
-// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 Future<SftpTextFile> sftpReadText({
   required int sessionId,
@@ -203,6 +203,18 @@ Future<List<SftpEntry>> sftpListDir({
   path: path,
 );
 
+/// Modify a single remote file or directory. Do not change owner, group,
+/// timestamps, or the contents of a directory.
+Future<void> sftpChmod({
+  required int sessionId,
+  required String path,
+  required int mode,
+}) => RustLib.instance.api.crateApiSshSftpChmod(
+  sessionId: sessionId,
+  path: path,
+  mode: mode,
+);
+
 /// 规范化远程路径（解析 `.`/`..`/符号链接）；用「.」可取得家目录。
 Future<String> sftpCanonicalize({
   required int sessionId,
@@ -336,17 +348,29 @@ class SftpEntry {
   final bool isDir;
   final BigInt size;
   final BigInt modifiedUnix;
+  final int? permissions;
+  final bool isSymlink;
+  final String? symlinkTarget;
 
   const SftpEntry({
     required this.name,
     required this.isDir,
     required this.size,
     required this.modifiedUnix,
+    this.permissions,
+    required this.isSymlink,
+    this.symlinkTarget,
   });
 
   @override
   int get hashCode =>
-      name.hashCode ^ isDir.hashCode ^ size.hashCode ^ modifiedUnix.hashCode;
+      name.hashCode ^
+      isDir.hashCode ^
+      size.hashCode ^
+      modifiedUnix.hashCode ^
+      permissions.hashCode ^
+      isSymlink.hashCode ^
+      symlinkTarget.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -356,7 +380,10 @@ class SftpEntry {
           name == other.name &&
           isDir == other.isDir &&
           size == other.size &&
-          modifiedUnix == other.modifiedUnix;
+          modifiedUnix == other.modifiedUnix &&
+          permissions == other.permissions &&
+          isSymlink == other.isSymlink &&
+          symlinkTarget == other.symlinkTarget;
 }
 
 class SftpTextFile {

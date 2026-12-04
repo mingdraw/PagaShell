@@ -15,6 +15,7 @@ import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_select_field.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
+import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
@@ -24,6 +25,7 @@ import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 void main() {
@@ -74,11 +76,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text(label).last);
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
   }
 
-  testWidgets('右上角设置打开独立分类弹窗，通用含主题和语言，侧栏隐藏时仍可用', (tester) async {
+  testWidgets('右上角设置打开独立标签，通用含主题和语言，侧栏隐藏时仍可用', (tester) async {
     await pumpApp(tester);
     final button = findAppIconButton('设置');
     expect(button, findsOneWidget);
@@ -97,38 +98,34 @@ void main() {
     );
     await tester.tap(button);
     await tester.pumpAndSettle();
-    expect(find.byType(AppDialog), findsOneWidget);
-    expect(find.byType(shadcn.Tabs), findsOneWidget);
-    expect(find.text('通用'), findsOneWidget);
-    expect(find.text('AI 设置'), findsOneWidget);
-    expect(find.text('关于'), findsOneWidget);
+    expect(find.byType(AppDialog), findsNothing);
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.general), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.ai), findsOneWidget);
+    expect(findSettingsNav(SettingsTab.about), findsOneWidget);
     for (final label in ['主题模式', '语言']) {
       expect(find.text(label).hitTestable(), findsOneWidget);
     }
     expect(find.byType(AppSelectField<AppThemeMode>), findsOneWidget);
     expect(find.byType(AppSelectField<Locale>), findsOneWidget);
-    await tester.tap(find.text('AI 设置'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
     expect(find.byKey(const ValueKey('ai-model-url')), findsOneWidget);
     expect(find.byKey(const ValueKey('ai-model-id')), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('ai-model-test')).hitTestable(),
-      findsOneWidget,
-    );
+    final testButton = find.byKey(const ValueKey('ai-model-test'));
+    await tester.ensureVisible(testButton);
+    await tester.pumpAndSettle();
+    expect(testButton.hitTestable(), findsOneWidget);
     expect(find.text('主题模式'), findsNothing);
     await tester.enterText(
       find.byKey(const ValueKey('ai-model-url')),
       'https://api.example.test/v1',
     );
-    await tester.tap(find.text('关于'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.about);
     expect(find.byKey(const ValueKey('about-settings')), findsOneWidget);
     expect(find.byKey(const ValueKey('ai-model-save')), findsNothing);
-    await tester.tap(find.text('AI 设置'));
-    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
     expect(find.text('https://api.example.test/v1'), findsOneWidget);
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, '关闭'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
     expect(Get.find<SettingsController>().sidebarState.value.visible, isTrue);
     expect(findAppIconButton('设置'), findsOneWidget);
     await tester.tap(findAppIconButton('隐藏侧边栏'));

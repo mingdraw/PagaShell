@@ -73,13 +73,10 @@ class WindowHeaderButton extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) {
-    final size = AppTheme.windowHeaderControlSize(context);
-    return SizedBox.square(
-      dimension: size,
-      child: WindowDragBlocker(child: child),
-    );
-  }
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: AppTheme.windowToolbarButtonSize,
+    child: WindowDragBlocker(child: child),
+  );
 }
 
 /// 只覆盖空白区域，避免窗口拖拽抢占标签、关闭按钮或侧栏开关的手势。

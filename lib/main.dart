@@ -38,7 +38,7 @@ Future<void> main() async {
     await const MethodChannel('pagashell/window')
         .invokeMethod<void>('setTitleBarHeight', {
           'height': AppTheme.windowHeaderHeight,
-          'buttonCenterFromTop': AppTheme.defaultWindowToolbarHeight / 2,
+          'buttonCenterFromTop': AppTheme.windowHeaderHeight / 2,
         });
   }
   window?.show();

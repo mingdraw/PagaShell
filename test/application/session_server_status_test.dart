@@ -51,6 +51,9 @@ class _KnownHosts implements KnownHostRepository {
   int trustWrites = 0;
 
   @override
+  Future<List<SshHostKey>> listAll() async => keys.values.toList();
+
+  @override
   Future<SshHostKey?> find(
     String hostname,
     int port, {

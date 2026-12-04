@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/session/session.dart';
+import '../../application/settings/settings_controller.dart';
 import '../../application/sftp/local_file_controller.dart';
 import '../../application/sftp/sftp_controller.dart';
 import '../../application/transfer/directory_transfer.dart';
@@ -27,6 +28,7 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'file_browser_pane.dart';
+import 'sftp_permissions_dialog.dart';
 import 'small_text_file_dialog.dart';
 
 typedef LocalDirectoryPicker = Future<String?> Function({
@@ -95,6 +97,9 @@ class SftpPanel extends StatefulWidget {
 
 class _SftpPanelState extends State<SftpPanel> {
   SshEngineSession get _engine => widget.session.engineSession!;
+  late final _settings = Get.isRegistered<SettingsController>()
+      ? Get.find<SettingsController>()
+      : null;
   late SftpController _browser;
   late LocalFileController _local;
   late String _tag;
@@ -135,7 +140,13 @@ class _SftpPanelState extends State<SftpPanel> {
       ),
       tag: _tag,
     );
-    _local = Get.put(LocalFileController(files: widget.localFiles), tag: _tag);
+    _local = Get.put(
+      LocalFileController(
+        files: widget.localFiles,
+        onRecordDirectory: _recordRecentLocalDirectory,
+      ),
+      tag: _tag,
+    );
     final local = _local;
     final revision = local.navigationRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -348,26 +359,44 @@ class _SftpPanelState extends State<SftpPanel> {
   bool _isCurrentLocalNavigation(LocalFileController local, int revision) =>
       mounted && local == _local && revision == local.navigationRevision;
 
-  Future<void> _navigateLocalDirectory(String path) async {
+  void _recordRecentLocalDirectory(String path) {
+    if (_settings case final settings?) {
+      unawaited(settings.recordRecentLocalDirectory(path));
+    }
+  }
+
+  Future<void> _navigateLocalDirectory(
+    String path, {
+    bool recordRecent = false,
+  }) async {
     final local = _local;
-    final navigation = local.navigate(path);
+    final navigation = local.navigate(path, recordRecent: recordRecent);
     final revision = local.navigationRevision;
     await navigation;
     if (_isCurrentLocalNavigation(local, revision) &&
         local.permissionDeniedPath.value == path) {
-      await _authorizeLocalDirectory(local, path, revision);
+      await _authorizeLocalDirectory(
+        local,
+        path,
+        revision,
+        recordRecent: recordRecent,
+      );
     }
   }
 
   Future<void> _authorizeLocalDirectory(
     LocalFileController local,
     String path,
-    int revision,
-  ) async {
+    int revision, {
+    bool recordRecent = false,
+  }) async {
     final selected = await _requestLocalDirectoryAccess(local, path, revision);
     if (selected != null && _isCurrentLocalNavigation(local, revision)) {
       // 系统选择窗口已为所选目录授予本次进程的沙盒访问权限。
-      await local.navigate(selected);
+      await local.navigate(
+        selected,
+        recordRecent: recordRecent && selected == path,
+      );
     }
   }
 
@@ -742,7 +771,7 @@ class _SftpPanelState extends State<SftpPanel> {
               authorizeLocalDirectory: authorize,
             );
       if (upload) onUploadStarted?.call();
-      _refreshAfterTransfer(task);
+      _watchTransferResult(task, directory);
       if (data.isDirectory && task.status.value.active) {
         await task.status.stream.firstWhere((status) => !status.active);
       }
@@ -765,19 +794,27 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
-  void _refreshAfterTransfer(TransferTask task) {
-    void refresh() {
-      if (!mounted) return;
-      unawaited(
-        task.kind == TransferKind.upload
-            ? _browser.refreshDirectory(reconnectIfNeeded: false)
-            : _local.refreshDirectory(),
-      );
+  void _watchTransferResult(TransferTask task, String destination) {
+    final browser = _browser;
+    final local = _local;
+    void finish(TransferStatus status) {
+      if (!mounted || browser != _browser || local != _local) return;
+      final completed = status == TransferStatus.done && task.didTransfer;
+      if (task.kind == TransferKind.upload) {
+        if (completed) browser.recordRecentDirectory(destination);
+        if (!browser.loading.value) {
+          unawaited(browser.refreshDirectory(reconnectIfNeeded: false));
+        }
+      } else {
+        if (completed) _recordRecentLocalDirectory(destination);
+        if (!local.loading.value) unawaited(local.refreshDirectory());
+      }
     }
 
-    if (!task.status.value.active) {
-      refresh();
-      return;
+    final initialStatus = task.status.value;
+    if (!initialStatus.active) {
+      finish(initialStatus);
+      if (initialStatus != TransferStatus.failed) return;
     }
     late Worker worker;
     worker = ever(task.status, (status) {
@@ -786,7 +823,7 @@ class _SftpPanelState extends State<SftpPanel> {
         worker.dispose();
         _transferWorkers.remove(worker);
       }
-      refresh();
+      finish(status);
     });
     _transferWorkers.add(worker);
   }
@@ -955,6 +992,30 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
+  Future<void> _editPermissions(FileBrowserEntry entry) async {
+    final browser = _browser;
+    final mode = entry.permissions;
+    if (mode == null ||
+        entry.isSymlink ||
+        browser.loading.value ||
+        browser.needsReconnect.value ||
+        browser.pathOf(entry.name) != entry.path) {
+      return;
+    }
+    final revision = browser.navigationRevision;
+    final updated = await AppNavigation.dialog<int>(
+      SftpPermissionsDialog(path: entry.path, mode: mode),
+    );
+    if (!mounted ||
+        updated == null ||
+        updated == mode ||
+        _browser != browser ||
+        revision != browser.navigationRevision) {
+      return;
+    }
+    _showFileOperationError(await browser.changeMode(entry.path, updated));
+  }
+
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
@@ -1018,6 +1079,8 @@ class _SftpPanelState extends State<SftpPanel> {
                         sessionId: widget.session.id,
                         side: FileBrowserSide.local,
                         active: widget.active,
+                        recentDirectories:
+                            _settings?.recentLocalDirectories ?? const [],
                         cwd: _local.cwd.value.isEmpty
                             ? _local.files.homeDirectory
                             : _local.cwd.value,
@@ -1039,6 +1102,8 @@ class _SftpPanelState extends State<SftpPanel> {
                             ),
                         ],
                         onNavigate: _navigateLocalDirectory,
+                        onPathSubmitted: (path) =>
+                            _navigateLocalDirectory(path, recordRecent: true),
                         onUp: _local.up,
                         onRefresh: () => _navigateLocalDirectory(
                           _local.cwd.value.isEmpty
@@ -1089,6 +1154,9 @@ class _SftpPanelState extends State<SftpPanel> {
                         active: widget.active,
                         focusOnActivate: true,
                         cwd: _browser.cwd.value,
+                        recentDirectories: _browser.recentDirectories.toList(
+                          growable: false,
+                        ),
                         loading: _browser.loading.value,
                         error: _browser.error.value,
                         onDismissError:
@@ -1106,9 +1174,14 @@ class _SftpPanelState extends State<SftpPanel> {
                                 isDir: entry.isDir,
                                 size: entry.size,
                                 modified: entry.modified,
+                                permissions: entry.permissions,
+                                isSymlink: entry.isSymlink,
+                                symlinkTarget: entry.symlinkTarget,
                               ),
                         ],
                         onNavigate: _browser.navigate,
+                        onPathSubmitted: (path) =>
+                            _browser.navigate(path, recordRecent: true),
                         onUp: _browser.up,
                         onRefresh: _browser.refreshDirectory,
                         onMkdir: _mkdir,
@@ -1127,6 +1200,10 @@ class _SftpPanelState extends State<SftpPanel> {
                         onEditText: _browser.engine is SmallTextFileAccess
                             ? (entry) =>
                                   unawaited(_editText(entry, local: false))
+                            : null,
+                        onEditPermissions:
+                            _browser.engine is SftpPermissionsSource
+                            ? (entry) => unawaited(_editPermissions(entry))
                             : null,
                         onDelete: _delete,
                         showHidden: _showRemoteHidden.value,

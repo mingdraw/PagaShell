@@ -9,6 +9,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/session/session_layout.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/settings_tab.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -253,6 +254,9 @@ class _KnownHosts implements KnownHostRepository {
   SshHostKey? trustConflict;
   Completer<void>? removeGate;
   final removed = <SshHostKey>[];
+
+  @override
+  Future<List<SshHostKey>> listAll() async => [?stored];
 
   @override
   Future<SshHostKey?> find(
@@ -2101,6 +2105,47 @@ void main() {
       expect(prompted, isFalse);
       expect(controller.sessions, isEmpty);
       controller.onClose();
+    });
+
+    test('设置是单例本地标签，允许深链、关闭和重开，不发起连接', () async {
+      final controller = SessionController(engine: _FakeEngine());
+      addTearDown(controller.onClose);
+      final forwardId = controller.openGlobalPortForward();
+      final proxyId = controller.openGlobalDynamicProxy();
+      final id = controller.openSettings(tab: SettingsTab.ai);
+      expect(id, SessionController.settingsSessionId);
+      final snapshot = controller.activeSession!;
+      expect(snapshot.kind, SessionKind.settings);
+      expect(controller.settingsTab.value, SettingsTab.ai);
+      expect(controller.canRetry(id), isFalse);
+      expect(controller.canReconnect(id), isFalse);
+      expect(controller.canSplitTerminal(id), isFalse);
+      expect(controller.recentHostIds, isEmpty);
+
+      controller.activate(forwardId);
+      expect(controller.openSettings(), id);
+      expect(controller.activeSession, same(snapshot));
+      expect(controller.settingsTab.value, SettingsTab.ai);
+      expect(controller.openSettings(tab: SettingsTab.proxy), id);
+      expect(controller.settingsTab.value, SettingsTab.proxy);
+      expect(controller.sessions.where((s) => s.kind == SessionKind.settings), [
+        snapshot,
+      ]);
+      await expectLater(
+        controller.open(
+          _host,
+          const SshCredentials.password('fixture'),
+          kind: SessionKind.settings,
+        ),
+        throwsArgumentError,
+      );
+
+      await controller.requestTabClose([
+        id,
+      ], confirm: (_) async => fail('设置标签无需关闭确认'));
+      expect(controller.sessions.map((s) => s.id), [forwardId, proxyId]);
+      expect(controller.openSettings(), id);
+      expect(controller.settingsTab.value, SettingsTab.general);
     });
 
     test('关闭其他标签确认后激活保留项，保留项消失则不继续关闭', () async {

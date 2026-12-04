@@ -3,41 +3,54 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
+import '../../../application/forward/global_port_forward_controller.dart';
+import '../../../application/proxy/global_dynamic_proxy_controller.dart';
+import '../../../application/session/session_controller.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
-import '../../configuration/configuration_transfer_dialog.dart';
+import '../../forward/port_forward_header_button.dart';
+import '../../proxy/dynamic_proxy_header_button.dart';
 import '../../theme/app_theme.dart';
 import 'window_controls.dart';
 
-/// 与侧栏开关相邻的配置导入和导出按钮。
+/// 位于侧栏开关旁的工作区入口。
 class WorkspaceHeaderActions extends StatelessWidget {
   const WorkspaceHeaderActions({super.key});
 
-  static double width(BuildContext context) =>
-      AppTheme.windowHeaderControlSize(context) * 2;
+  static bool get _hasLocalTerminal =>
+      Get.isRegistered<SessionController>() &&
+      Get.find<SessionController>().canOpenLocalTerminal();
+
+  static bool get _hasForward =>
+      Get.isRegistered<GlobalPortForwardController>();
+
+  static bool get _hasProxy => Get.isRegistered<GlobalDynamicProxyController>();
+
+  static double get width =>
+      AppTheme.windowToolbarButtonSize *
+      ((_hasLocalTerminal ? 1 : 0) +
+          (_hasForward ? 1 : 0) +
+          (_hasProxy ? 1 : 0));
 
   @override
   Widget build(BuildContext context) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
-      WindowHeaderButton(
-        child: AppIconButton(
-          key: const ValueKey('import-configuration'),
-          semanticLabel: '导入配置'.tr,
-          tooltip: '导入配置'.tr,
-          icon: const AppIcon(AppIcons.fileImport, size: 16),
-          onPressed: () => unawaited(showConfigurationImportDialog()),
+      if (_hasLocalTerminal)
+        WindowHeaderButton(
+          child: AppIconButton(
+            key: const ValueKey('open-local-terminal'),
+            semanticLabel: '打开本地终端'.tr,
+            tooltip: '打开本地终端'.tr,
+            icon: const AppIcon(AppIcons.terminal, size: 16),
+            onPressed: () =>
+                unawaited(Get.find<SessionController>().openLocalTerminal()),
+          ),
         ),
-      ),
-      WindowHeaderButton(
-        child: AppIconButton(
-          key: const ValueKey('export-configuration'),
-          semanticLabel: '导出配置'.tr,
-          tooltip: '导出配置'.tr,
-          icon: const AppIcon(AppIcons.fileExport, size: 16),
-          onPressed: () => unawaited(showConfigurationExportDialog()),
-        ),
-      ),
+      if (_hasForward)
+        const WindowHeaderButton(child: PortForwardHeaderButton()),
+      if (_hasProxy)
+        const WindowHeaderButton(child: DynamicProxyHeaderButton()),
     ],
   );
 }

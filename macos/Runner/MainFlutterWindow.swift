@@ -434,10 +434,24 @@ class MainFlutterWindow: NSWindow {
   }
 
   func setTitleBarHeight(_ height: CGFloat, buttonCenterFromTop: CGFloat) {
+    if customTitleBarLayout == nil {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(refreshTitleBarAfterResize(_:)),
+        name: NSWindow.didResizeNotification, object: self
+      )
+    }
     customTitleBarLayout = (height, buttonCenterFromTop)
     // 保留原生窗口按钮，将隐藏标题栏的拖动交给 Flutter 的空白区域。
     isMovable = false
     centerWindowButtons()
+  }
+
+  @objc private func refreshTitleBarAfterResize(_ notification: Notification) {
+    // 等当前的窗口缩放完成布局，再恢复 AppKit 重置过的按钮位置。
+    DispatchQueue.main.async { [weak self] in
+      self?.layoutIfNeeded()
+      self?.centerWindowButtons()
+    }
   }
 
   private func windowButtonCentersFromTop() -> [Double] {

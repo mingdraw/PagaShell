@@ -2,6 +2,7 @@ import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
+import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
@@ -11,6 +12,8 @@ class InMemorySettingsRepository implements SettingsRepository {
   InMemorySettingsRepository({
     this.themeMode = AppThemeMode.system,
     this.languageCode,
+    this.shortcutOverrides = const {},
+    this.recentLocalDirectories = const [],
     this.automaticUpdates = true,
     this.closeTerminalOnDisconnect = false,
     this.minimizeToTrayOnClose = false,
@@ -26,6 +29,8 @@ class InMemorySettingsRepository implements SettingsRepository {
 
   AppThemeMode themeMode;
   String? languageCode;
+  Map<String, ShortcutChord> shortcutOverrides;
+  List<String> recentLocalDirectories;
   bool automaticUpdates;
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
@@ -56,6 +61,23 @@ class InMemorySettingsRepository implements SettingsRepository {
 
   @override
   Future<void> saveLanguageCode(String code) async => languageCode = code;
+
+  @override
+  Future<Map<String, ShortcutChord>> readShortcutOverrides() async =>
+      Map.unmodifiable(shortcutOverrides);
+
+  @override
+  Future<void> saveShortcutOverrides(
+    Map<String, ShortcutChord> overrides,
+  ) async => shortcutOverrides = Map.unmodifiable(overrides);
+
+  @override
+  Future<List<String>> readRecentLocalDirectories() async =>
+      recentLocalDirectories;
+
+  @override
+  Future<void> saveRecentLocalDirectories(List<String> directories) async =>
+      recentLocalDirectories = List.unmodifiable(directories);
 
   @override
   Future<SidebarState> readSidebarState() async => sidebarState;

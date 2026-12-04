@@ -22,7 +22,7 @@ import '../components/app_list_row.dart';
 import '../hosts/host_edit_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../settings/settings_dialog.dart';
+import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'connect_flow.dart';
@@ -84,11 +84,14 @@ final class _TabPaletteEntry extends _PaletteEntry {
 
   String get kindLabel => switch (session.kind) {
     SessionKind.terminal => '终端'.tr,
+    SessionKind.localTerminal => '本地终端'.tr,
     SessionKind.containerTerminal => '容器终端'.tr,
+    SessionKind.containerLogs => '容器日志'.tr,
     SessionKind.fileTransfer => '文件传输'.tr,
     SessionKind.portForward => '端口转发'.tr,
     SessionKind.dynamicProxy => '动态代理'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
+    SessionKind.settings => '设置'.tr,
   };
 }
 
@@ -225,7 +228,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
         ...tab.sessionIds.where((id) => id != tab.selectedSessionId),
       ]) {
         final session = sessionsById[id];
-        if (session == null) continue;
+        if (session == null || session.kind == SessionKind.settings) continue;
         final tabEntry = _TabPaletteEntry(tab: tab, session: session);
         final searchTarget =
             '${session.title} ${session.address} '
@@ -269,8 +272,16 @@ class _CommandPaletteState extends State<_CommandPalette> {
           icon: AppIcons.settings,
           title: '打开设置'.tr,
           keywords: 'settings preferences config 设置 偏好',
-          onRun: (_) => unawaited(showSettingsDialog()),
+          onRun: (_) => openSettingsPage(),
         ),
+        if (sessionController?.canOpenLocalTerminal() == true)
+          _ActionPaletteEntry(
+            id: 'open-local-terminal',
+            icon: AppIcons.terminal,
+            title: '打开本地终端'.tr,
+            keywords: 'local shell terminal powershell zsh bash cmd 本地终端',
+            onRun: (_) => unawaited(sessionController!.openLocalTerminal()),
+          ),
       ];
       for (final action in actions) {
         final target = '${action.title} ${action.keywords}'.toLowerCase();
@@ -839,8 +850,11 @@ class _CommandPaletteState extends State<_CommandPalette> {
               SessionKind.fileTransfer => AppIcons.folderOpen,
               SessionKind.portForward => AppIcons.arrowLeftRight,
               SessionKind.dynamicProxy => AppIcons.proxy,
-              SessionKind.terminal => AppIcons.terminal,
+              SessionKind.terminal ||
+              SessionKind.localTerminal => AppIcons.terminal,
               SessionKind.containerTerminal => AppIcons.container,
+              SessionKind.containerLogs => AppIcons.fileText,
+              SessionKind.settings => AppIcons.settings,
               SessionKind.remoteDesktop => AppIcons.forServiceType(
                 session.host.serviceType,
               ),
@@ -855,6 +869,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
                   ? '动态代理中心'.tr
                   : session.id == SessionController.globalPortForwardSessionId
                   ? '端口转发中心'.tr
+                  : session.kind == SessionKind.localTerminal
+                  ? '本地终端'.tr
                   : session.title;
               return entry.isSplit ? '$title · ${entry.paneLabel}' : title;
             }(),

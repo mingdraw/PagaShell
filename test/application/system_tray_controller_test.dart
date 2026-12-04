@@ -419,6 +419,7 @@ void main() {
     await mcp.setEnabled(true);
     mcpFactory.lastHandle!.emitClients(2);
     await Future<void>.delayed(Duration.zero);
+    sessions.openSettings();
 
     final state = controller.buildTrayState();
     expect(state.tooltip, 'PagaShell · 动态代理 1 · MCP :47321 · 会话 1');

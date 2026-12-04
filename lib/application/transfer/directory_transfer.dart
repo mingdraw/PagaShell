@@ -19,9 +19,12 @@ typedef DirectoryFileScheduler = Stream<SftpTransferProgress> Function(
   Stream<SftpTransferProgress> Function() open,
 );
 
-/// 只记录本次目录任务实际启动过的目标，避免重试时跳过其他文件的覆盖确认。
+/// 记录目录任务已启动的目标以及实际写入情况，供重试和完成处理使用。
 class DirectoryTransferState {
   final Set<String> _started = {};
+  bool _hasCopiedEntries = false;
+
+  bool get hasCopiedEntries => _hasCopiedEntries;
 }
 
 Stream<SftpTransferProgress> openSftpFile({
@@ -341,6 +344,7 @@ Stream<SftpTransferProgress> _transferDirectory({
           );
         }
       }
+      state?._hasCopiedEntries = true;
       entries[name] = true;
     }
     yield progress(sourceOf(directory));
@@ -402,6 +406,7 @@ Stream<SftpTransferProgress> _transferDirectory({
         if (last == null || last.transferred < fileSize) {
           throw const SshEngineException('传输未完成，请检查连接后重试');
         }
+        state?._hasCopiedEntries = true;
         entries[name] = false;
         emit(source);
       } on Object catch (error, stack) {

@@ -22,10 +22,8 @@ import '../../ai/agent_workspace.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_menu.dart';
-import '../../forward/port_forward_header_button.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../navigation/app_notice.dart';
-import '../../proxy/dynamic_proxy_header_button.dart';
 import '../../rdp/rdp_network_indicator.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
@@ -33,6 +31,39 @@ import '../session_close_confirmation.dart';
 import 'settings_menu_button.dart';
 import 'window_controls.dart';
 import 'workspace_header_actions.dart';
+
+String _sessionKindLabel(SessionKind kind) => switch (kind) {
+  SessionKind.terminal => '终端'.tr,
+  SessionKind.localTerminal => '本地终端'.tr,
+  SessionKind.containerTerminal => '容器终端'.tr,
+  SessionKind.containerLogs => '容器日志'.tr,
+  SessionKind.fileTransfer => '文件传输'.tr,
+  SessionKind.portForward => '端口转发'.tr,
+  SessionKind.dynamicProxy => '动态代理'.tr,
+  SessionKind.remoteDesktop => '远程桌面'.tr,
+  SessionKind.settings => '设置'.tr,
+};
+
+String? _centerTitle(Session session) => switch (session.id) {
+  SessionController.globalPortForwardSessionId => '端口转发中心'.tr,
+  SessionController.globalDynamicProxySessionId => '动态代理中心'.tr,
+  SessionController.settingsSessionId => '设置'.tr,
+  _ => null,
+};
+
+String _displayTitle(Session session) =>
+    session.kind == SessionKind.containerLogs
+    ? '日志 · @title'.trParams({'title': session.title})
+    : session.kind == SessionKind.localTerminal
+    ? '本地终端'.tr
+    : _centerTitle(session) ?? session.title;
+
+String _sessionListLabel(Session session) =>
+    session.kind == SessionKind.containerLogs ||
+        session.kind == SessionKind.localTerminal
+    ? _displayTitle(session)
+    : _centerTitle(session) ??
+          '${session.title} · ${_sessionKindLabel(session.kind)}';
 
 /// 会话标签与内容容器；内容的生命周期由工作区管理。
 class SessionTabPane extends StatefulWidget {
@@ -42,6 +73,7 @@ class SessionTabPane extends StatefulWidget {
     required this.activeId,
     required this.child,
     this.fullscreen = false,
+    this.onLocateService,
     super.key,
   });
 
@@ -50,6 +82,7 @@ class SessionTabPane extends StatefulWidget {
   final String? activeId;
   final Widget child;
   final bool fullscreen;
+  final void Function(String id, bool gateway)? onLocateService;
 
   @override
   State<SessionTabPane> createState() => _SessionTabPaneState();
@@ -184,51 +217,40 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             _sidebarVisible = sidebarVisible;
             _scheduleReveal();
           }
-          final platform = shadcn.Theme.of(context).platform;
-          if (!widget.fullscreen &&
-              headerInsets == null &&
-              (platform == TargetPlatform.windows ||
-                  platform == TargetPlatform.macOS)) {
-            return _buildStandalonePane(context, sidebarVisible, platform);
-          }
-          return _buildPane(
-            context,
-            sidebarVisible,
-            leadingInset: headerInsets?.left,
-            trailingInset: headerInsets?.right,
-          );
+          if (widget.fullscreen) return widget.child;
+          return headerInsets == null
+              ? _buildStandalonePane(context, sidebarVisible)
+              : _buildPane(context, headerInsets);
         },
       );
 
-  Widget _buildStandalonePane(
-    BuildContext context,
-    bool sidebarVisible,
-    TargetPlatform platform,
-  ) {
-    final isMac = platform == TargetPlatform.macOS;
-    final controlSize = AppTheme.windowHeaderControlSize(context);
+  Widget _buildStandalonePane(BuildContext context, bool sidebarVisible) {
+    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
+    const buttonSize = AppTheme.windowToolbarButtonSize;
     final left = isMac && !sidebarVisible
         ? AppTheme.macWindowControlsWidth
         : 0.0;
-    final actions = isMac ? null : _trailingHeaderActions();
+    final toolbarRight = isMac
+        ? AppTheme.macWindowToolbarRightInset
+        : AppTheme.captionButtonWidth(context) * 3;
+    final actions = _trailingHeaderActions();
     return Stack(
       fit: StackFit.expand,
       children: [
         _buildPane(
           context,
-          sidebarVisible,
-          leadingInset:
-              left +
-              WorkspaceHeaderActions.width(context) +
-              (sidebarVisible ? 0 : controlSize),
-          trailingInset: actions == null
-              ? null
-              : actions.length * controlSize + AppTheme.windowButtonWidth * 3,
+          EdgeInsets.only(
+            left:
+                left +
+                WorkspaceHeaderActions.width +
+                (sidebarVisible ? 0 : buttonSize),
+            right: toolbarRight + actions.length * buttonSize,
+          ),
         ),
         Positioned(
           top: 0,
           left: left,
-          height: isMac ? AppTheme.defaultWindowToolbarHeight : controlSize,
+          height: AppTheme.windowHeaderHeight,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -238,40 +260,30 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             ],
           ),
         ),
-        if (actions != null)
-          Positioned(
+        Positioned(
+          top: 0,
+          right: toolbarRight,
+          height: AppTheme.windowHeaderHeight,
+          child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+        ),
+        if (!isMac)
+          const Positioned(
             top: 0,
             right: 0,
-            height: controlSize,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ...actions,
-                const WindowDragBlocker(child: WindowButtons()),
-              ],
-            ),
+            height: AppTheme.windowHeaderHeight,
+            child: WindowDragBlocker(child: WindowButtons()),
           ),
       ],
     );
   }
 
   List<Widget> _trailingHeaderActions() => [
-    if (Get.isRegistered<GlobalPortForwardController>())
-      const WindowHeaderButton(child: PortForwardHeaderButton()),
-    if (Get.isRegistered<GlobalDynamicProxyController>())
-      const WindowHeaderButton(child: DynamicProxyHeaderButton()),
     if (Get.isRegistered<AiSettingsController>())
       const WindowHeaderButton(child: AgentToggleButton()),
     const WindowHeaderButton(child: SettingsMenuButton()),
   ];
 
-  Widget _buildPane(
-    BuildContext context,
-    bool sidebarVisible, {
-    required double? leadingInset,
-    required double? trailingInset,
-  }) {
-    if (widget.fullscreen) return widget.child;
+  Widget _buildPane(BuildContext context, EdgeInsets headerInsets) {
     final tabs = widget.tabs;
     final allSessionsById = {
       for (final session in widget.sessions) session.id: session,
@@ -280,18 +292,17 @@ class _SessionTabPaneState extends State<SessionTabPane> {
       for (final tab in tabs) tab.id: allSessionsById[tab.selectedSessionId]!,
     };
     final activeId = widget.activeId;
-    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    final headerControlSize = AppTheme.windowHeaderControlSize(context);
     final paneRadius = AppTheme.sessionPaneRadius(context);
     final controller = Get.find<SessionController>();
     final activeIndex = tabs.indexWhere((tab) => tab.id == activeId);
     return ColoredBox(
       color: AppTheme.sidebar(context),
       child: WindowDragRegion(
-        height: AppTheme.sessionPaneTopMargin + headerControlSize,
+        height: AppTheme.windowHeaderHeight,
         child: Padding(
           padding: const EdgeInsets.only(top: AppTheme.sessionPaneTopMargin),
           child: shadcn.TabPane<String>(
+            barHeight: AppTheme.sessionTabBarHeight,
             borderRadius: paneRadius,
             items: [
               for (final tab in tabs)
@@ -316,15 +327,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             },
             backgroundColor: AppTheme.background(context),
             leading: [
-              if (leadingInset != null)
-                SizedBox(
-                  width: math.max(0, leadingInset - paneRadius.bottomLeft.x),
-                )
-              else ...[
-                if (!sidebarVisible)
-                  const WindowHeaderButton(child: SidebarToggleButton()),
-                const WorkspaceHeaderActions(),
-              ],
+              SizedBox(
+                width: math.max(0, headerInsets.left - paneRadius.bottomLeft.x),
+              ),
               if (tabs.isNotEmpty)
                 WindowDragBlocker(
                   child: AppMenuButton<String>(
@@ -333,23 +338,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                     selectedValue: activeId,
                     items: [
                       for (final tab in tabs)
-                        (
-                          tab.id,
-                          sessionsById[tab.id]!.id ==
-                                  SessionController.globalDynamicProxySessionId
-                              ? '动态代理中心'.tr
-                              : sessionsById[tab.id]!.id ==
-                                    SessionController.globalPortForwardSessionId
-                              ? '端口转发中心'.tr
-                              : '${sessionsById[tab.id]!.title} · ${switch (sessionsById[tab.id]!.kind) {
-                                  SessionKind.terminal => '终端'.tr,
-                                  SessionKind.containerTerminal => '容器终端'.tr,
-                                  SessionKind.fileTransfer => '文件传输'.tr,
-                                  SessionKind.portForward => '端口转发'.tr,
-                                  SessionKind.dynamicProxy => '动态代理'.tr,
-                                  SessionKind.remoteDesktop => '远程桌面'.tr,
-                                }}',
-                        ),
+                        (tab.id, _sessionListLabel(sessionsById[tab.id]!)),
                     ],
                     onSelected: (value) {
                       controller.activateTab(value);
@@ -363,7 +352,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                 padding: EdgeInsets.only(
                   right: math.max(
                     0,
-                    (trailingInset ?? 0) - paneRadius.bottomRight.x,
+                    headerInsets.right - paneRadius.bottomRight.x,
                   ),
                 ),
                 child: const SizedBox(
@@ -371,10 +360,6 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                   child: WindowDragArea(),
                 ),
               ),
-              if (trailingInset == null) ...[
-                ..._trailingHeaderActions(),
-                if (!isMac) const WindowDragBlocker(child: WindowButtons()),
-              ],
             ],
             itemBuilder: (context, item, index) {
               final session = sessionsById[item.data]!;
@@ -384,19 +369,38 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               ];
               final canDuplicate =
                   session.kind == SessionKind.terminal ||
-                  session.kind == SessionKind.remoteDesktop;
+                  session.kind == SessionKind.remoteDesktop ||
+                  session.kind == SessionKind.localTerminal;
               final canTransfer = controller.canOpenFileTransfer(session.id);
               final canReconnect = controller.canReconnect(session.id);
-              final hosts = savedHostControllerForSession(session);
               final hasRightTabs = index < tabs.length - 1;
               final isGlobalCenterTab =
                   session.id == SessionController.globalDynamicProxySessionId ||
-                  session.id == SessionController.globalPortForwardSessionId;
+                  session.id == SessionController.globalPortForwardSessionId ||
+                  session.kind == SessionKind.settings;
+              final isLogs = session.kind == SessionKind.containerLogs;
+              final isLocal = session.kind == SessionKind.localTerminal;
+              final hosts = isGlobalCenterTab
+                  ? null
+                  : savedHostControllerForSession(
+                      session,
+                      allowContainer: true,
+                    );
               final sessionActions = <(String, String)>[
-                if (canDuplicate) ('new-session', '新建会话'.tr),
+                if (canDuplicate)
+                  ('new-session', (isLocal ? '打开本地终端' : '新建会话').tr),
                 if (canTransfer) ('open-transfer', '文件传输'.tr),
-                if (canReconnect) ('reconnect', '重新连接'.tr),
-                if (!isGlobalCenterTab && session.address.isNotEmpty)
+                if (canReconnect)
+                  (
+                    'reconnect',
+                    (isLocal
+                            ? '重新启动'
+                            : isLogs
+                            ? '重新拉流'
+                            : '重新连接')
+                        .tr,
+                  ),
+                if (!isGlobalCenterTab && !isLogs && session.address.isNotEmpty)
                   ('copy-address', '复制地址'.tr),
               ];
               final closeActions = <(String, String)>[
@@ -408,16 +412,23 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               const tabMenuIcons = <String, AppIcons>{
                 'reconnect': AppIcons.rotateCw,
                 'copy-address': AppIcons.copy,
+                'locate-service': AppIcons.folderMarker,
               };
               void onTabAction(String action) {
                 switch (action) {
                   case 'new-session':
-                    unawaited(duplicateSessionConnection(context, session));
+                    if (isLocal) {
+                      unawaited(controller.openLocalTerminal());
+                    } else {
+                      unawaited(duplicateSessionConnection(context, session));
+                    }
                   case 'open-transfer':
                     unawaited(controller.openFileTransfer(session.id));
                   case 'reconnect':
                     unawaited(
-                      session.phase == SessionPhase.failed
+                      !isLogs &&
+                              !isLocal &&
+                              session.phase == SessionPhase.failed
                           ? retryFailedSession(context, session)
                           : controller.reconnect(session.id),
                     );
@@ -428,6 +439,11 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                     AppNotice.success('已复制'.tr);
                   case 'edit':
                     unawaited(showSessionHostEditDialog(context, session));
+                  case 'locate-service':
+                    widget.onLocateService?.call(
+                      session.host.id,
+                      session.kind.usesGatewayEndpoint,
+                    );
                   case 'close-current':
                     unawaited(requestSessionTabClose(controller, [tab.id]));
                   case 'close-right':
@@ -475,14 +491,18 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                   active: index == activeIndex,
                 ),
               );
-              Widget menu({required bool canEdit}) {
+              Widget menu({required bool saved}) {
                 final actions = [
                   ...sessionActions,
-                  if (canEdit)
+                  if (saved &&
+                      !isLogs &&
+                      session.kind != SessionKind.containerTerminal)
                     (
                       'edit',
                       (session.kind.usesGatewayEndpoint ? '编辑网关' : '编辑服务').tr,
                     ),
+                  if (saved && widget.onLocateService != null)
+                    ('locate-service', '在侧栏中定位'.tr),
                 ];
                 return shadcn.ContextMenu(
                   items: [
@@ -519,10 +539,10 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                           ? null
                           : _tabKeys.putIfAbsent(tab.id, GlobalKey.new),
                       child: hosts == null
-                          ? menu(canEdit: false)
+                          ? menu(saved: false)
                           : Obx(
                               () => menu(
-                                canEdit: hosts.hosts.any(
+                                saved: hosts.hosts.any(
                                   (h) => h.id == session.host.id,
                                 ),
                               ),
@@ -590,6 +610,28 @@ class _SessionTabState extends State<_SessionTab> {
       widget.session.id == SessionController.globalPortForwardSessionId;
 
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
+    if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
+    if (widget.session.kind == SessionKind.localTerminal) {
+      final status = switch (_groupPhase) {
+        SessionPhase.ready => '运行中',
+        SessionPhase.closed => '本地终端已退出',
+        SessionPhase.failed => '无法启动本地终端',
+        _ => '正在启动本地终端…',
+      };
+      return '${'本地终端'.tr} · ${status.tr}';
+    }
+    if (widget.session.kind == SessionKind.containerLogs) {
+      final session = widget.session;
+      final id = session.dockerTarget!.id;
+      final shortId = id.substring(0, math.min(id.length, 12));
+      final status = switch (session.phase) {
+        SessionPhase.ready => '实时跟踪中',
+        SessionPhase.closed => '日志流已结束',
+        SessionPhase.failed => '已断开',
+        _ => '正在打开容器日志…',
+      };
+      return '${_displayTitle(session)}\n$shortId · ${session.address} · ${status.tr}';
+    }
     if (_isGlobalForwardTab &&
         Get.isRegistered<GlobalPortForwardController>()) {
       final global = Get.find<GlobalPortForwardController>();
@@ -630,7 +672,7 @@ class _SessionTabState extends State<_SessionTab> {
             : null);
     final title =
         '${session.title} · ${session.address} · '
-        '${'@kind（@phase）'.trParams({'kind': _kindLabel, 'phase': _phaseLabel(session.kind, _groupPhase)})}';
+        '${'@kind（@phase）'.trParams({'kind': _sessionKindLabel(session.kind), 'phase': _phaseLabel(session.kind, _groupPhase)})}';
     final networkLine =
         session.phase == SessionPhase.ready && networkStats != null
         ? rdpNetworkTooltip(networkStats)
@@ -756,15 +798,6 @@ class _SessionTabState extends State<_SessionTab> {
     };
   }
 
-  String get _kindLabel => switch (widget.session.kind) {
-    SessionKind.terminal => '终端'.tr,
-    SessionKind.containerTerminal => '容器终端'.tr,
-    SessionKind.fileTransfer => '文件传输'.tr,
-    SessionKind.portForward => '端口转发'.tr,
-    SessionKind.dynamicProxy => '动态代理'.tr,
-    SessionKind.remoteDesktop => '远程桌面'.tr,
-  };
-
   String _phaseLabel(SessionKind kind, SessionPhase phase) => switch (phase) {
     SessionPhase.ready => '已连接'.tr,
     SessionPhase.failed => '失败'.tr,
@@ -889,14 +922,21 @@ class _SessionTabState extends State<_SessionTab> {
                       SessionKind.fileTransfer => AppIcons.folderOpen,
                       SessionKind.portForward => AppIcons.arrowLeftRight,
                       SessionKind.dynamicProxy => AppIcons.proxy,
-                      SessionKind.terminal => AppIcons.terminal,
+                      SessionKind.terminal ||
+                      SessionKind.localTerminal => AppIcons.terminal,
                       SessionKind.containerTerminal => AppIcons.container,
+                      SessionKind.containerLogs => AppIcons.fileText,
+                      SessionKind.settings => AppIcons.settings,
                       SessionKind.remoteDesktop => AppIcons.forServiceType(
                         session.host.serviceType,
                       ),
                     },
                     size: 14,
-                    color: _statusColor,
+                    color: session.kind == SessionKind.settings
+                        ? (widget.active
+                              ? colors.foreground
+                              : colors.mutedForeground)
+                        : _statusColor,
                   ),
             trailing: Opacity(
               opacity: widget.active || _hovered ? 1.0 : 0.0,
@@ -924,11 +964,7 @@ class _SessionTabState extends State<_SessionTab> {
                           desktopSession is RdpNetworkSession
                       ? desktopSession
                       : null;
-                  final displayTitle = _isGlobalProxyTab
-                      ? '动态代理中心'.tr
-                      : _isGlobalForwardTab
-                      ? '端口转发中心'.tr
-                      : session.title;
+                  final displayTitle = _displayTitle(session);
                   final label = Text(
                     tab.sessionIds.length > 1
                         ? '$displayTitle · ${tab.sessionIds.length}'

@@ -56,8 +56,12 @@ Future<void> connectToHost(
   ),
 );
 
-HostController? savedHostControllerForSession(Session session) {
-  if (session.kind == SessionKind.containerTerminal ||
+HostController? savedHostControllerForSession(
+  Session session, {
+  bool allowContainer = false,
+}) {
+  if (session.kind == SessionKind.localTerminal ||
+      (!allowContainer && session.kind == SessionKind.containerTerminal) ||
       Get.find<SessionController>().isTemporarySession(session.id)) {
     return null;
   }

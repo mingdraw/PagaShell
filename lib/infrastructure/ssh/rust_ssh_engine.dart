@@ -40,8 +40,8 @@ import '../../src/rust/api/network_ports.dart' as network_ports;
 import '../../src/rust/api/page.dart' as page;
 import '../../src/rust/api/proxy.dart' as proxy;
 import '../../src/rust/api/ssh.dart' as rust;
-import '../../src/rust/api/terminal.dart' as native_terminal;
 import '../../src/rust/api/vnc.dart' as vnc;
+import '../terminal/rust_terminal_frame.dart';
 import 'docker_parser.dart';
 import 'firewall_parser.dart';
 import 'network_ports_parser.dart';
@@ -1378,6 +1378,7 @@ class _RustEngineSession
     implements
         SshEngineSession,
         ResumableSftpSession,
+        SftpPermissionsSource,
         SmallTextFileAccess,
         ServerStatusSource,
         ServerProfileSource,
@@ -1836,7 +1837,7 @@ class _RustEngineSession
           rows: rows,
           scrollback: scrollback,
         )
-        .map(_terminalFrame);
+        .map(decodeTerminalFrame);
   }
 
   @override
@@ -1872,7 +1873,7 @@ class _RustEngineSession
             if (!_writingInput && _pendingInput.isNotEmpty) {
               unawaited(_drainInput());
             }
-            return _terminalFrame(frame);
+            return decodeTerminalFrame(frame);
           })
           .handleError((Object error, StackTrace stack) {
             Error.throwWithStackTrace(
@@ -1889,38 +1890,6 @@ class _RustEngineSession
       _pendingInput.clear();
     }
   }
-
-  static TerminalFrame _terminalFrame(native_terminal.TerminalFrame frame) =>
-      TerminalFrame(
-        frameId: frame.frameId,
-        columns: frame.columns,
-        rows: frame.rows,
-        alternate: frame.alternate,
-        cursorX: frame.cursorX,
-        cursorY: frame.cursorY,
-        modes: frame.modes,
-        cursorBlink: frame.cursorBlink,
-        trimFront: frame.trimFront,
-        keepRows: frame.keepRows,
-        appendRows: frame.appendRows,
-        lines: [
-          for (final line in frame.lines)
-            TerminalLine(
-              id: line.id,
-              wrapped: line.wrapped,
-              cells: line.cells,
-              // 绝大多数行没有组合字符，避免每行分配一个空 Map。
-              clusters: line.clusters.isEmpty
-                  ? const {}
-                  : {
-                      for (final cluster in line.clusters)
-                        cluster.column: cluster.text,
-                    },
-            ),
-        ],
-        title: frame.title,
-        bell: frame.bell,
-      );
 
   @override
   Future<void> acknowledgeTerminalFrame(int frameId) => _guard(() async {
@@ -1973,6 +1942,9 @@ class _RustEngineSession
           name: e.name,
           isDir: e.isDir,
           size: e.size.toInt(),
+          permissions: e.permissions,
+          isSymlink: e.isSymlink,
+          symlinkTarget: e.symlinkTarget,
           modified: e.modifiedUnix == BigInt.zero
               ? null
               : DateTime.fromMillisecondsSinceEpoch(
@@ -2054,6 +2026,11 @@ class _RustEngineSession
   @override
   Future<void> remove(String path, {required bool isDir}) => _guard(
     () => rust.sftpRemove(sessionId: _sessionId, path: path, isDir: isDir),
+  );
+
+  @override
+  Future<void> changeMode(String path, int mode) => _guard(
+    () => rust.sftpChmod(sessionId: _sessionId, path: path, mode: mode),
   );
 
   /// 把 Rust 进度流包装为 domain 流：

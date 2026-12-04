@@ -15,6 +15,7 @@ import '../components/app_list_row.dart';
 import '../components/app_menu.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
+import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 import 'file_path_breadcrumb.dart';
 
@@ -45,6 +46,9 @@ class FileBrowserEntry {
     required this.isDir,
     required this.size,
     this.modified,
+    this.permissions,
+    this.isSymlink = false,
+    this.symlinkTarget,
   });
 
   final String name;
@@ -52,6 +56,9 @@ class FileBrowserEntry {
   final bool isDir;
   final int size;
   final DateTime? modified;
+  final int? permissions;
+  final bool isSymlink;
+  final String? symlinkTarget;
 
   static final _lowerNames = Expando<String>();
   String get lowerName => _lowerNames[this] ??= name.toLowerCase();
@@ -61,7 +68,10 @@ class FileBrowserEntry {
       name == other.name &&
       isDir == other.isDir &&
       size == other.size &&
-      modified == other.modified;
+      modified == other.modified &&
+      permissions == other.permissions &&
+      isSymlink == other.isSymlink &&
+      symlinkTarget == other.symlinkTarget;
 }
 
 /// 仅用于本标签页两侧之间的文件拖放，携带拖动开始时的绝对路径。
@@ -100,6 +110,7 @@ class FileBrowserPane extends StatefulWidget {
     required this.onOpen,
     required this.onTransfer,
     required this.onDrop,
+    this.onPathSubmitted,
     this.onDismissError,
     this.onUp,
     this.onBrowse,
@@ -110,6 +121,8 @@ class FileBrowserPane extends StatefulWidget {
     this.onRename,
     this.onDelete,
     this.onEditText,
+    this.onEditPermissions,
+    this.recentDirectories = const [],
     this.onMove,
     this.showHidden = false,
     this.onShowHiddenChanged,
@@ -126,6 +139,7 @@ class FileBrowserPane extends StatefulWidget {
   final bool loading;
   final String? error;
   final ValueChanged<String> onNavigate;
+  final ValueChanged<String>? onPathSubmitted;
   final VoidCallback onRefresh;
   final VoidCallback? onDismissError;
   final ValueChanged<FileBrowserEntry> onOpen;
@@ -140,6 +154,8 @@ class FileBrowserPane extends StatefulWidget {
   final ValueChanged<FileBrowserEntry>? onRename;
   final ValueChanged<List<FileBrowserEntry>>? onDelete;
   final ValueChanged<FileBrowserEntry>? onEditText;
+  final ValueChanged<FileBrowserEntry>? onEditPermissions;
+  final List<String> recentDirectories;
   final void Function(FileTransferDrag data, String directory)? onMove;
   final bool showHidden;
   final ValueChanged<bool>? onShowHiddenChanged;
@@ -321,7 +337,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   }
 
   void _startPathEdit() {
-    if (loading || cwd.isEmpty) return;
+    if (!widget.active || loading || cwd.isEmpty) return;
     setState(() {
       _editingPath = true;
       _pathController.value = TextEditingValue(
@@ -330,23 +346,53 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       );
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _editingPath) _pathFocus.requestFocus();
+      if (mounted && widget.active && _editingPath) _pathFocus.requestFocus();
     });
+  }
+
+  void _focusPathEditor() {
+    if (!_editingPath) {
+      _startPathEdit();
+      return;
+    }
+    _pathController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _pathController.text.length,
+    );
+    _pathFocus.requestFocus();
+  }
+
+  void _navigateFromPathBar(String path) {
+    _focus.requestFocus();
+    widget.onNavigate(path);
   }
 
   void _submitPathEdit() {
     final target = _pathController.text.trim();
     setState(() => _editingPath = false);
     _focus.requestFocus();
-    if (target.isNotEmpty && target != cwd) {
+    if (target.isEmpty) return;
+    if (widget.onPathSubmitted case final submit?) {
+      submit(target);
+    } else if (target != cwd) {
       widget.onNavigate(target);
     }
   }
 
-  void _cancelPathEdit() {
+  void _cancelPathEdit({bool restoreFocus = true}) {
     if (!_editingPath) return;
     setState(() => _editingPath = false);
-    _focus.requestFocus();
+    if (restoreFocus && widget.active) _focus.requestFocus();
+  }
+
+  void _dismissPathEditor(PointerDownEvent event) {
+    final box = context.findRenderObject();
+    final clickedHere =
+        box is RenderBox &&
+        box.hasSize &&
+        (Offset.zero & box.size).contains(box.globalToLocal(event.position));
+    // If another pane was clicked, leave its pending focus request alone.
+    _cancelPathEdit(restoreFocus: clickedHere);
   }
 
   RenderBox? get _selectionViewport {
@@ -664,13 +710,19 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _selected.contains(entry.path) ? _selectedEntries : [entry];
 
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
-    if (_editingPath || _pathFocus.hasFocus || _filterFocus.hasFocus) {
-      return KeyEventResult.ignored;
-    }
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
     if (!widget.active || loading) return KeyEventResult.ignored;
+    final bindings = shortcutBindingsOf(context);
+    if (cwd.isNotEmpty &&
+        bindings.accepts(AppShortcut.filePath, event, repeats: true)) {
+      if (event is KeyDownEvent) _focusPathEditor();
+      return KeyEventResult.handled;
+    }
+    if (_editingPath || _pathFocus.hasFocus || _filterFocus.hasFocus) {
+      return KeyEventResult.ignored;
+    }
     final key = event.logicalKey;
     final keyboard = HardwareKeyboard.instance;
     final primary = keyboard.isMetaPressed || keyboard.isControlPressed;
@@ -689,12 +741,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       onRefresh();
       return KeyEventResult.handled;
     }
-    if (primary && key == LogicalKeyboardKey.keyL) {
-      _startPathEdit();
-      return KeyEventResult.handled;
-    }
-    if (primary && key == LogicalKeyboardKey.keyF) {
-      _openFilter();
+    if (bindings.accepts(AppShortcut.fileSearch, event, repeats: true)) {
+      if (event is KeyDownEvent) _openFilter();
       return KeyEventResult.handled;
     }
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
@@ -906,12 +954,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         loading ? null : (_filtering ? _closeFilter : _openFilter),
         active: _filtering,
       ),
-      _FileToolbarAction(
-        'edit-path',
-        '输入路径'.tr,
-        AppIcons.pencil,
-        loading || cwd.isEmpty || _editingPath ? null : _startPathEdit,
-      ),
     ];
   }
 
@@ -1089,7 +1131,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: _editingPath
           ? TapRegion(
-              onTapOutside: (_) => _cancelPathEdit(),
+              enabled: widget.active,
+              onTapOutside: _dismissPathEditor,
               child: Row(
                 children: [
                   Expanded(
@@ -1108,6 +1151,9 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                           vertical: 5,
                         ),
                         style: const TextStyle(fontSize: 12),
+                        // The row dismisses the editor without clearing focus
+                        // requested by the pane that received the click.
+                        onTapOutside: (_) {},
                         onSubmitted: (_) => _submitPathEdit(),
                       ),
                     ),
@@ -1132,13 +1178,61 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                 ],
               ),
             )
-          : FilePathBreadcrumb(
+          : _pathNavigation(),
+    ),
+  );
+
+  Widget _pathNavigation() => LayoutBuilder(
+    builder: (context, constraints) {
+      final showRecentLabel =
+          constraints.maxWidth >= AppTheme.filePathRecentLabelMinWidth;
+      final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
+      final pathLabel = '输入路径'.tr;
+      final labelStyle = TextStyle(fontSize: 11, color: muted);
+      return Row(
+        spacing: 4,
+        children: [
+          Expanded(
+            child: FilePathBreadcrumb(
               path: cwd,
               remote: side == FileBrowserSide.remote,
-              onNavigate: loading ? null : widget.onNavigate,
+              onNavigate: loading ? null : _navigateFromPathBar,
               onTapEmpty: loading || cwd.isEmpty ? null : _startPathEdit,
             ),
-    ),
+          ),
+          AppIconButton(
+            key: ValueKey('sftp-${side.name}-edit-path'),
+            semanticLabel: pathLabel,
+            tooltip: pathLabel,
+            density: shadcn.ButtonDensity.compact,
+            onPressed: loading || cwd.isEmpty ? null : _startPathEdit,
+            icon: AppIcon(AppIcons.pencil, size: 14, color: muted),
+          ),
+          AppMenuButton<String>(
+            key: ValueKey('sftp-${side.name}-recent-directories'),
+            items: [
+              for (final path in widget.recentDirectories)
+                if (path != cwd) (path, path),
+            ],
+            emptyLabel: '暂无最近目录'.tr,
+            onSelected: _navigateFromPathBar,
+            enabled: !loading && cwd.isNotEmpty,
+            semanticLabel: '最近目录'.tr,
+            tooltip: '最近目录'.tr,
+            density: shadcn.ButtonDensity.compact,
+            icon: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 4,
+              children: [
+                AppIcon(AppIcons.history, size: 14, color: muted),
+                if (showRecentLabel) Text('最近目录'.tr, style: labelStyle),
+                AppIcon(AppIcons.chevronDown, size: 12, color: muted),
+              ],
+            ),
+          ),
+        ],
+      );
+    },
   );
 
   Widget _fileList(BuildContext context) => LayoutBuilder(
@@ -1247,7 +1341,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final pane = Focus(
+    final browser = Focus(
       focusNode: _focus,
       onFocusChange: (focused) {
         if (!focused && _selectionPointer != null) {
@@ -1438,6 +1532,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         ),
       ),
     );
+    final pane = Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        if (widget.active &&
+            event.buttons == kPrimaryButton &&
+            !_focus.hasFocus) {
+          _focus.requestFocus();
+        }
+      },
+      child: browser,
+    );
     if (side != FileBrowserSide.remote || widget.onExternalDrop == null) {
       return pane;
     }
@@ -1577,9 +1682,15 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       if (entry.isDir && !multi) ('open', '打开'.tr),
       if (!multi &&
           !entry.isDir &&
+          !entry.isSymlink &&
           entry.size <= smallTextFileByteLimit &&
           widget.onEditText != null)
         ('edit-text', '查看／编辑文本'.tr),
+      if (!multi &&
+          !entry.isSymlink &&
+          entry.permissions != null &&
+          widget.onEditPermissions != null)
+        ('permissions', '权限设置…'.tr),
       (
         side == FileBrowserSide.local ? 'upload' : 'download',
         (side == FileBrowserSide.local ? '上传' : '下载').tr,
@@ -1595,6 +1706,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           onOpen(entry);
         case 'edit-text':
           widget.onEditText?.call(entry);
+        case 'permissions':
+          widget.onEditPermissions?.call(entry);
         case 'upload':
         case 'download':
           onTransfer(_filesFor(entry));
@@ -1646,6 +1759,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           action,
           icons: const {
             'edit-text': AppIcons.fileText,
+            'permissions': AppIcons.shieldCheck,
             'copy-path': AppIcons.link,
             'copy-name': AppIcons.letterCase,
           },
@@ -1685,6 +1799,22 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                         ? colors.primary
                         : colors.mutedForeground,
                   ),
+                  if (entry.isSymlink)
+                    shadcn.Tooltip(
+                      tooltip: (_) => shadcn.TooltipContainer(
+                        child: Text(
+                          entry.symlinkTarget == null
+                              ? '软链接'.tr
+                              : '软链接 → @path'.trParams({
+                                  'path': entry.symlinkTarget!,
+                                }),
+                        ),
+                      ),
+                      child: const Padding(
+                        padding: EdgeInsets.only(left: 3),
+                        child: AppIcon(AppIcons.link, size: 12),
+                      ),
+                    ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(

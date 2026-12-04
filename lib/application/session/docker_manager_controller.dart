@@ -166,8 +166,11 @@ class DockerManagerController extends GetxController {
     }
   }
 
-  Future<DockerDetails> readDetails(DockerResource resource) async {
-    if (_disposed || !_enabled) {
+  Future<DockerDetails> readDetails(
+    DockerResource resource, {
+    bool fromInspector = false,
+  }) async {
+    if (_disposed || (!_enabled && !fromInspector)) {
       throw const SshEngineException('Docker 管理连接已关闭');
     }
     if (busy) throw const SshEngineException('容器正在执行操作，请稍后查看信息');
@@ -175,7 +178,7 @@ class DockerManagerController extends GetxController {
     final failureRevision = _failureRevision;
     var active = true;
     void checkCurrent() {
-      if (!active || !_isCurrent(generation)) {
+      if (!active || _disposed || (!fromInspector && !_isCurrent(generation))) {
         throw const SshEngineException('Docker 管理连接已关闭');
       }
     }
@@ -185,14 +188,16 @@ class DockerManagerController extends GetxController {
         _readCurrentDetails(resource, checkCurrent),
       );
       checkCurrent();
-      if (snapshot != null) {
-        _applyResources(
-          states[resource.kind]!,
-          snapshot.resources,
-          snapshot.revision,
-        );
+      if (_isCurrent(generation)) {
+        if (snapshot != null) {
+          _applyResources(
+            states[resource.kind]!,
+            snapshot.resources,
+            snapshot.revision,
+          );
+        }
+        _resumeAutomaticRefresh(failureRevision);
       }
-      _resumeAutomaticRefresh(failureRevision);
       return details;
     } on Object {
       if (_isCurrent(generation) && failureRevision == _failureRevision) {

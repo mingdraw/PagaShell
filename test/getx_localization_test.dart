@@ -16,6 +16,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
+import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 
 class _FailingLanguageRepository extends InMemorySettingsRepository {
@@ -37,7 +38,7 @@ void main() {
     Get.clearTranslations();
   });
 
-  testWidgets('左下角通用设置切换中英文，保留控制器和用户数据', (tester) async {
+  testWidgets('通用设置切换中英文，更新标签、分类和页头并保留用户数据', (tester) async {
     final settings = InMemorySettingsRepository();
     Future<void> mount() => tester.pumpWidget(
       PagaShellApp(
@@ -74,9 +75,24 @@ void main() {
     expect(find.text('Credentials'), findsOneWidget);
     expect(find.text('生产主机'), findsOneWidget);
     expect(Get.find<HostController>(), same(controller));
+    expect(
+      find.descendant(
+        of: find.byType(shadcn.KeyedTabItem<String>),
+        matching: find.text('Settings'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: findSettingsNav(SettingsTab.general),
+        matching: find.text('General'),
+      ),
+      findsOneWidget,
+    );
+    final heading = find.byKey(const ValueKey('settings-page-title'));
+    expect(tester.widget<Text>(heading).data, 'General');
     expect(tester.takeException(), isNull);
-    await tester.tap(find.widgetWithText(shadcn.OutlineButton, 'Close'));
-    await tester.pumpAndSettle();
+    await closeSettingsTab(tester);
 
     await tester.pumpWidget(const SizedBox.shrink());
     Get.reset();
@@ -100,6 +116,14 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('服务'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(shadcn.KeyedTabItem<String>),
+        matching: find.text('设置'),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.widget<Text>(heading).data, '通用');
     expect(settings.languageCode, 'zh');
     expect(Get.find<HostController>(), same(restartedController));
   });

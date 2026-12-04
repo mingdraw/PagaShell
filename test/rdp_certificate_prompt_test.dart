@@ -33,6 +33,9 @@ class _NoSsh implements SshEngine {
 class _KnownHosts implements KnownHostRepository {
   SshHostKey? saved;
   @override
+  Future<List<SshHostKey>> listAll() async => [?saved];
+
+  @override
   Future<SshHostKey?> find(
     String hostname,
     int port, {
