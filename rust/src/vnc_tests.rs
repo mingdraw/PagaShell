@@ -981,6 +981,20 @@ async fn vnc_input_batch_and_shared_desktop_session_ids() {
 
 #[tokio::test]
 async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
+    async fn read_pixel_format(stream: &mut TcpStream) -> u8 {
+        loop {
+            let kind = stream.read_u8().await.unwrap();
+            let message = read_client_body(stream, kind).await.unwrap();
+            if kind == 0 {
+                return message[4];
+            }
+            // A frame poll can queue an incremental request while the
+            // quality change is pending. Complete it in the old format.
+            assert_eq!(&message[..2], &[3, 1]);
+            stream.write_all(&[0, 0, 0, 0]).await.unwrap();
+        }
+    }
+
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let worker = tokio::spawn(async move {
@@ -999,10 +1013,7 @@ async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
             .unwrap();
 
         // Set RGB565 and lossless encoding hints before a full refresh.
-        let mut set_pf = [0u8; 20];
-        stream.read_exact(&mut set_pf).await.unwrap();
-        assert_eq!(set_pf[0], 0);
-        assert_eq!(set_pf[4], 16); // bits_per_pixel = 16
+        assert_eq!(read_pixel_format(&mut stream).await, 16);
         let encodings = read_encodings(&mut stream).await;
         assert!(!encodings.iter().any(|value| (-32..=-23).contains(value)));
         stream.read_exact(&mut req).await.unwrap();
@@ -1018,9 +1029,7 @@ async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
             .unwrap();
 
         // Restore the native pixel format and high quality hints.
-        stream.read_exact(&mut set_pf).await.unwrap();
-        assert_eq!(set_pf[0], 0);
-        assert_eq!(set_pf[4], 32);
+        assert_eq!(read_pixel_format(&mut stream).await, 32);
         assert!(read_encodings(&mut stream).await.contains(&-23));
         stream.read_exact(&mut req).await.unwrap();
         assert_eq!(&req[..2], &[3, 0]);
