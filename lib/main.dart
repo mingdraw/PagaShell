@@ -35,10 +35,11 @@ Future<void> main() async {
     window.title = 'PagaShell';
   }
   if (Platform.isMacOS) {
-    await const MethodChannel('pagashell/window').invokeMethod<void>(
-      'setTitleBarHeight',
-      {'height': AppTheme.windowHeaderHeight},
-    );
+    await const MethodChannel('pagashell/window')
+        .invokeMethod<void>('setTitleBarHeight', {
+          'height': AppTheme.windowHeaderHeight,
+          'buttonCenterFromTop': AppTheme.defaultWindowToolbarHeight / 2,
+        });
   }
   window?.show();
   window?.focus();

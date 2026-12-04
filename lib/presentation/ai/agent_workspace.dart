@@ -249,7 +249,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     Widget? panel,
     Widget? agentButton,
   }) {
-    final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
+    final platform = shadcn.Theme.of(context).platform;
+    final isMac = platform == TargetPlatform.macOS;
+    final toolbarTop = platform == TargetPlatform.windows
+        ? 0.0
+        : AppTheme.sessionPaneTopMargin;
     final headerControlSize = AppTheme.windowHeaderControlSize(context);
     final left = isMac ? AppTheme.macWindowControlsWidth : 0.0;
     final captionWidth = isMac ? 0.0 : AppTheme.captionButtonWidth(context) * 3;
@@ -303,9 +307,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
         ),
         if (!fullscreen)
           Positioned(
-            top: AppTheme.sessionPaneTopMargin,
+            top: isMac ? 0 : toolbarTop,
             left: left,
-            height: headerControlSize,
+            height: isMac
+                ? AppTheme.defaultWindowToolbarHeight
+                : headerControlSize,
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -316,7 +322,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
           ),
         if (!fullscreen)
           Positioned(
-            top: AppTheme.sessionPaneTopMargin,
+            top: toolbarTop,
             right: 0,
             height: headerControlSize,
             child: Row(

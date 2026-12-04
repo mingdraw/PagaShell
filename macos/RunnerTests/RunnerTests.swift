@@ -51,7 +51,7 @@ class RunnerTests: XCTestCase {
     window.titlebarAppearsTransparent = true
     let content = NSView()
     window.contentView = content
-    window.setTitleBarHeight(40)
+    window.setTitleBarHeight(40, buttonCenterFromTop: 16)
 
     for size in [NSSize(width: 1200, height: 760), NSSize(width: 1000, height: 640)] {
       window.setContentSize(size)
@@ -81,7 +81,7 @@ class RunnerTests: XCTestCase {
         let hit = frameView.hitTest(center)
         XCTAssertTrue(hit === button || hit?.isDescendant(of: button) == true)
         let contentCenter = content.convert(center, from: frameView)
-        XCTAssertEqual(content.bounds.maxY - contentCenter.y, 20, accuracy: 0.5)
+        XCTAssertEqual(content.bounds.maxY - contentCenter.y, 16, accuracy: 0.5)
       }
     }
   }
@@ -100,12 +100,12 @@ class RunnerTests: XCTestCase {
     window.titlebarAppearsTransparent = true
     let content = NSView()
     window.contentView = content
-    window.setTitleBarHeight(40)
+    window.setTitleBarHeight(40, buttonCenterFromTop: 16)
     XCTAssertFalse(window.isMovable, "Disable automatic titlebar dragging before the first mouse-down")
 
     func event(_ type: NSEvent.EventType, number: Int) throws -> NSEvent {
       let point = content.convert(
-        NSPoint(x: 300, y: content.bounds.maxY - 20), to: nil
+        NSPoint(x: 300, y: content.bounds.maxY - 36), to: nil
       )
       return try XCTUnwrap(NSEvent.mouseEvent(
         with: type,

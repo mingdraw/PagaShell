@@ -91,13 +91,15 @@ abstract final class AppTheme {
         : theme.borderRadiusLg;
   }
 
-  // 原生按钮中心与顶部留白之后的默认 32px 标签栏中心对齐。
+  // 跟随 shadcn 默认标签栏高度，随界面密度与缩放调整按钮尺寸。
   static double windowHeaderControlSize(BuildContext context) {
     final theme = shadcn.Theme.of(context);
     return theme.density.baseContainerPadding * theme.scaling * 2;
   }
 
-  static const double windowHeaderHeight = 32 + sessionPaneTopMargin * 2;
+  static const double defaultWindowToolbarHeight = 32;
+  static const double windowHeaderHeight =
+      defaultWindowToolbarHeight + sessionPaneTopMargin * 2;
   static const double macWindowControlsWidth = 76;
   static const double windowButtonWidth = 46;
 

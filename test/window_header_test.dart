@@ -47,6 +47,17 @@ void main() {
     (widget) => widget is Semantics && widget.properties.label == label,
   );
 
+  Finder minimizeGlyph(TargetPlatform platform) =>
+      platform == TargetPlatform.windows
+      ? find.descendant(
+          of: captionButton('最小化'),
+          matching: find.byType(CustomPaint),
+        )
+      : find.descendant(
+          of: find.byType(WindowButtons),
+          matching: findAppIcon(AppIcons.minus),
+        );
+
   for (final platform in [
     TargetPlatform.macOS,
     TargetPlatform.windows,
@@ -79,6 +90,13 @@ void main() {
       final settingsBounds = tester.getRect(settingsButton);
       final leftButtons = [sidebarToggle, importButton, exportButton];
       final leftBounds = leftButtons.map(tester.getRect).toList();
+      final leftToolbarTop = platform == TargetPlatform.linux ? 4 : 0;
+      for (final bounds in leftBounds) {
+        expect(bounds.top, leftToolbarTop);
+      }
+      final rightToolbarTop = platform == TargetPlatform.windows ? 0 : 4;
+      expect(agentBounds.top, rightToolbarTop);
+      expect(settingsBounds.top, rightToolbarTop);
       expect(
         leftBounds.first.left,
         platform == TargetPlatform.macOS ? AppTheme.macWindowControlsWidth : 0,
@@ -88,7 +106,6 @@ void main() {
       }
       for (final button in [importButton, exportButton, settingsButton]) {
         expect(button, findsOneWidget);
-        expect(tester.getCenter(button).dy, agentBounds.center.dy);
         expect(tester.getSize(button), agentBounds.size);
         expect(
           tester.getRect(button).bottom,
@@ -106,7 +123,11 @@ void main() {
       expect(calls, isEmpty);
       expect(appWindow.calls, isEmpty);
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      await mouse.addPointer(location: Offset.zero);
+      final headerBlank = Offset(
+        tester.getCenter(find.byType(Workspace)).dx,
+        1,
+      );
+      await mouse.addPointer(location: headerBlank);
       addTearDown(mouse.removePointer);
       for (final entry in {
         settingsButton: '设置',
@@ -124,7 +145,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 250));
         expect(find.byType(shadcn.TooltipContainer), findsOneWidget);
         expect(find.text(entry.value), findsOneWidget);
-        await mouse.moveTo(Offset.zero);
+        await mouse.moveTo(headerBlank);
         await tester.pumpAndSettle();
       }
       await tester.tap(exportButton);
@@ -301,10 +322,9 @@ void main() {
           final viewport = find.byKey(const ValueKey('sidebar-viewport'));
           expect(tester.getTopLeft(viewport).dy, 0);
           expect(tester.getSize(viewport).height, 800);
-          expect(
-            tester.getCenter(toggle).dy,
-            closeTo(AppTheme.windowHeaderHeight / 2, 0.5),
-          );
+          final toolbarTop = platform == TargetPlatform.linux ? 4 : 0;
+          final toolbarCenter = toolbarTop + defaultHeight / 2;
+          expect(tester.getCenter(toggle).dy, closeTo(toolbarCenter, 0.5));
           expect(tester.state(find.byType(Sidebar)), same(sidebarState));
           expect(
             find.ancestor(of: toggle, matching: find.byType(WindowDragArea)),
@@ -320,13 +340,13 @@ void main() {
             expect(find.byType(WindowButtons), findsOneWidget);
             expect(tester.getTopRight(find.byType(WindowButtons)).dx, width);
             expect(
-              tester.getCenter(find.byType(WindowButtons)).dy,
-              closeTo(AppTheme.windowHeaderHeight / 2, 0.5),
+              tester.getCenter(minimizeGlyph(platform)).dy,
+              closeTo(toolbarCenter, 0.5),
             );
           }
           if (hasSession) {
             final tab = find.byType(shadcn.KeyedTabItem<String>);
-            expect(tester.getTopLeft(tab).dy, AppTheme.sessionPaneTopMargin);
+            expect(tester.getTopLeft(tab).dy, 4);
             expect(
               tester.getTopLeft(tab).dx,
               greaterThanOrEqualTo(
@@ -378,7 +398,8 @@ void main() {
               ? AppTheme.macWindowControlsWidth
               : 0,
         );
-        expect(leftToggle.center.dy, agentToggle.center.dy);
+        expect(leftToggle.top, platform == TargetPlatform.linux ? 4 : 0);
+        expect(agentToggle.top, platform == TargetPlatform.windows ? 0 : 4);
         expect(
           find.descendant(
             of: agentToggleFinder,
@@ -394,7 +415,10 @@ void main() {
           final windowButtons = tester.getRect(find.byType(WindowButtons));
           expect(windowButtons.right, width);
           expect(settingsButton.right, windowButtons.left);
-          expect(agentToggle.center.dy, windowButtons.center.dy);
+          expect(
+            tester.getCenter(minimizeGlyph(platform)).dy,
+            agentToggle.center.dy,
+          );
         }
         final tab = find.byType(shadcn.KeyedTabItem<String>);
         final dragArea = find.descendant(
@@ -661,12 +685,22 @@ void main() {
   testWidgets('Windows 窗口按钮调用原生操作，空白可拖动及双击缩放，交互按钮不触发拖动', (tester) async {
     final appWindow = FakeAppWindow();
     await pumpApp(tester, TargetPlatform.windows, appWindow: appWindow);
+    final toolbarBottom = tester
+        .getRect(find.byKey(const ValueKey('app-settings-button')))
+        .bottom;
+    Offset nearTop(String label) {
+      final bounds = tester.getRect(captionButton(label));
+      expect(bounds.top, 0);
+      expect(bounds.bottom, toolbarBottom);
+      return bounds.topCenter + const Offset(0, 1);
+    }
+
     appWindow.calls.clear();
-    await tester.tap(captionButton('最小化'));
-    await tester.tap(captionButton('最大化'));
+    await tester.tapAt(nearTop('最小化'));
+    await tester.tapAt(nearTop('最大化'));
     await tester.pumpAndSettle();
-    await tester.tap(captionButton('还原'));
-    await tester.tap(captionButton('关闭'));
+    await tester.tapAt(nearTop('还原'));
+    await tester.tapAt(nearTop('关闭'));
     await tester.pumpAndSettle();
     expect(appWindow.calls, [
       'minimize',
@@ -700,6 +734,7 @@ void main() {
     void expectBounds(Finder button) {
       final rect = tester.getRect(button);
       final bounds = window.maximizeButtonBounds!;
+      expect(rect.top, 0);
       expect(rect.width, 46);
       expect(
         Rect.fromLTWH(bounds.left, bounds.top, bounds.width, bounds.height),

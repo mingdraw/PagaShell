@@ -184,15 +184,93 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             _sidebarVisible = sidebarVisible;
             _scheduleReveal();
           }
-          return _buildPane(context, sidebarVisible, headerInsets);
+          final platform = shadcn.Theme.of(context).platform;
+          if (!widget.fullscreen &&
+              headerInsets == null &&
+              (platform == TargetPlatform.windows ||
+                  platform == TargetPlatform.macOS)) {
+            return _buildStandalonePane(context, sidebarVisible, platform);
+          }
+          return _buildPane(
+            context,
+            sidebarVisible,
+            leadingInset: headerInsets?.left,
+            trailingInset: headerInsets?.right,
+          );
         },
       );
 
-  Widget _buildPane(
+  Widget _buildStandalonePane(
     BuildContext context,
     bool sidebarVisible,
-    EdgeInsets? headerInsets,
+    TargetPlatform platform,
   ) {
+    final isMac = platform == TargetPlatform.macOS;
+    final controlSize = AppTheme.windowHeaderControlSize(context);
+    final left = isMac && !sidebarVisible
+        ? AppTheme.macWindowControlsWidth
+        : 0.0;
+    final actions = isMac ? null : _trailingHeaderActions();
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _buildPane(
+          context,
+          sidebarVisible,
+          leadingInset:
+              left +
+              WorkspaceHeaderActions.width(context) +
+              (sidebarVisible ? 0 : controlSize),
+          trailingInset: actions == null
+              ? null
+              : actions.length * controlSize + AppTheme.windowButtonWidth * 3,
+        ),
+        Positioned(
+          top: 0,
+          left: left,
+          height: isMac ? AppTheme.defaultWindowToolbarHeight : controlSize,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!sidebarVisible)
+                const WindowHeaderButton(child: SidebarToggleButton()),
+              const WorkspaceHeaderActions(),
+            ],
+          ),
+        ),
+        if (actions != null)
+          Positioned(
+            top: 0,
+            right: 0,
+            height: controlSize,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ...actions,
+                const WindowDragBlocker(child: WindowButtons()),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  List<Widget> _trailingHeaderActions() => [
+    if (Get.isRegistered<GlobalPortForwardController>())
+      const WindowHeaderButton(child: PortForwardHeaderButton()),
+    if (Get.isRegistered<GlobalDynamicProxyController>())
+      const WindowHeaderButton(child: DynamicProxyHeaderButton()),
+    if (Get.isRegistered<AiSettingsController>())
+      const WindowHeaderButton(child: AgentToggleButton()),
+    const WindowHeaderButton(child: SettingsMenuButton()),
+  ];
+
+  Widget _buildPane(
+    BuildContext context,
+    bool sidebarVisible, {
+    required double? leadingInset,
+    required double? trailingInset,
+  }) {
     if (widget.fullscreen) return widget.child;
     final tabs = widget.tabs;
     final allSessionsById = {
@@ -238,19 +316,11 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             },
             backgroundColor: AppTheme.background(context),
             leading: [
-              if (headerInsets != null)
+              if (leadingInset != null)
                 SizedBox(
-                  width: math.max(
-                    0,
-                    headerInsets.left - paneRadius.bottomLeft.x,
-                  ),
+                  width: math.max(0, leadingInset - paneRadius.bottomLeft.x),
                 )
               else ...[
-                if (isMac && !sidebarVisible)
-                  const SizedBox(
-                    width: AppTheme.macWindowControlsWidth,
-                    child: WindowDragArea(),
-                  ),
                 if (!sidebarVisible)
                   const WindowHeaderButton(child: SidebarToggleButton()),
                 const WorkspaceHeaderActions(),
@@ -293,7 +363,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                 padding: EdgeInsets.only(
                   right: math.max(
                     0,
-                    (headerInsets?.right ?? 0) - paneRadius.bottomRight.x,
+                    (trailingInset ?? 0) - paneRadius.bottomRight.x,
                   ),
                 ),
                 child: const SizedBox(
@@ -301,14 +371,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                   child: WindowDragArea(),
                 ),
               ),
-              if (headerInsets == null) ...[
-                if (Get.isRegistered<GlobalPortForwardController>())
-                  const WindowHeaderButton(child: PortForwardHeaderButton()),
-                if (Get.isRegistered<GlobalDynamicProxyController>())
-                  const WindowHeaderButton(child: DynamicProxyHeaderButton()),
-                if (Get.isRegistered<AiSettingsController>())
-                  const WindowHeaderButton(child: AgentToggleButton()),
-                const WindowHeaderButton(child: SettingsMenuButton()),
+              if (trailingInset == null) ...[
+                ..._trailingHeaderActions(),
                 if (!isMac) const WindowDragBlocker(child: WindowButtons()),
               ],
             ],

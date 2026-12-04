@@ -110,7 +110,7 @@ private final class MacClipboardOffer: NSObject, NSPasteboardItemDataProvider {
 }
 
 class MainFlutterWindow: NSWindow {
-  private var customTitleBarHeight: CGFloat?
+  private var customTitleBarLayout: (height: CGFloat, buttonCenterFromTop: CGFloat)?
   private var windowChannel: FlutterMethodChannel?
   private var fontsChannel: FlutterMethodChannel?
   private var filesChannel: FlutterMethodChannel?
@@ -303,7 +303,12 @@ class MainFlutterWindow: NSWindow {
         result(FlutterError(code: "invalid_height", message: "Invalid title bar height", details: nil))
         return
       }
-      self?.setTitleBarHeight(CGFloat(height))
+      let buttonCenter = arguments["buttonCenterFromTop"] as? Double ?? height / 2
+      guard buttonCenter.isFinite, buttonCenter > 0, buttonCenter < height else {
+        result(FlutterError(code: "invalid_button_center", message: "Invalid window button center", details: nil))
+        return
+      }
+      self?.setTitleBarHeight(CGFloat(height), buttonCenterFromTop: CGFloat(buttonCenter))
       result(nil)
     }
 
@@ -412,7 +417,7 @@ class MainFlutterWindow: NSWindow {
   }
 
   private func isCustomHeaderContent(_ point: NSPoint) -> Bool {
-    guard let height = customTitleBarHeight,
+    guard let layout = customTitleBarLayout,
           styleMask.contains(.fullSizeContentView),
           !styleMask.contains(.fullScreen),
           let contentView = contentView else { return false }
@@ -421,15 +426,15 @@ class MainFlutterWindow: NSWindow {
       ? contentPoint.y - contentView.bounds.minY
       : contentView.bounds.maxY - contentPoint.y
     guard contentView.bounds.contains(contentPoint),
-          distanceFromTop >= 0, distanceFromTop < height else { return false }
+          distanceFromTop >= 0, distanceFromTop < layout.height else { return false }
     return ![NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].contains { type in
       guard let button = standardWindowButton(type) else { return false }
       return button.bounds.contains(button.convert(point, from: nil))
     }
   }
 
-  func setTitleBarHeight(_ height: CGFloat) {
-    customTitleBarHeight = height
+  func setTitleBarHeight(_ height: CGFloat, buttonCenterFromTop: CGFloat) {
+    customTitleBarLayout = (height, buttonCenterFromTop)
     // 保留原生窗口按钮，将隐藏标题栏的拖动交给 Flutter 的空白区域。
     isMovable = false
     centerWindowButtons()
@@ -447,7 +452,7 @@ class MainFlutterWindow: NSWindow {
   }
 
   private func centerWindowButtons() {
-    guard let height = customTitleBarHeight,
+    guard let layout = customTitleBarLayout,
           styleMask.contains(.fullSizeContentView),
           !styleMask.contains(.fullScreen),
           let closeButton = standardWindowButton(.closeButton),
@@ -457,6 +462,7 @@ class MainFlutterWindow: NSWindow {
       return
     }
 
+    let height = layout.height
     // 扩展原生按钮的布局；窗口拖动由 Flutter 空白区域显式发起。
     var titleBarFrame = titleBarContainer.frame
     titleBarFrame.size.height = height
@@ -474,10 +480,13 @@ class MainFlutterWindow: NSWindow {
       buttonContainer.frame = buttonContainerFrame
     }
 
+    let buttonCenterY = buttonContainer.isFlipped
+      ? buttonContainer.bounds.minY + layout.buttonCenterFromTop
+      : buttonContainer.bounds.maxY - layout.buttonCenterFromTop
     for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
       guard let button = standardWindowButton(type) else { continue }
       var buttonFrame = button.frame
-      buttonFrame.origin.y = (height - buttonFrame.height) / 2
+      buttonFrame.origin.y = buttonCenterY - buttonFrame.height / 2
       if button.frame != buttonFrame {
         button.frame = buttonFrame
       }
