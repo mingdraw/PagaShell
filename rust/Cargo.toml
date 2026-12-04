@@ -23,7 +23,7 @@ futures-util = "0.3"
 portable-pty = "0.9.0"
 russh = "0.62.4"
 russh-sftp = "2.3.0"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1"
 # The crates.io connector pins pre-release crypto conflicting with russh.
 # Pin the Windows Progressive, legacy RemoteFX, Alpha and AVC444v2 fixes together.
@@ -86,7 +86,7 @@ md5 = "0.8"
 num-bigint = "0.4"
 openh264 = "0.9.9"
 rcgen = "0.14"
-tokio = { version = "1.53.1", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [profile.release]
 opt-level = 3

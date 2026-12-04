@@ -519,9 +519,9 @@ mod tests {
 
     fn contains(frame: &TerminalFrame, needle: &str) -> bool {
         frame.lines.iter().any(|line| {
-            let row: String = line
-                .cells
-                .chunks_exact(4)
+            let (cells, _) = line.cells.as_chunks::<4>();
+            let row: String = cells
+                .iter()
                 .filter_map(|cell| char::from_u32(cell[3] & ((1 << 22) - 1)))
                 .collect();
             row.contains(needle)
