@@ -496,9 +496,8 @@ async fn negotiated_hextile_zlib_and_tight_render_and_accept_live_quality_hints(
         .unwrap();
     let hints = next_rfb_message(&mut events).await;
     assert_eq!(hints[0], 2);
-    assert!(hints[4..]
-        .chunks_exact(4)
-        .any(|value| value == (-26_i32).to_be_bytes()));
+    let (encodings, _) = hints[4..].as_chunks::<4>();
+    assert!(encodings.contains(&(-26_i32).to_be_bytes()));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), events.recv())
             .await
