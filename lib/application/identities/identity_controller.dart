@@ -30,6 +30,7 @@ class IdentityController extends GetxController {
   final RxList<Identity> identities = <Identity>[].obs;
 
   StreamSubscription<List<Identity>>? _subscription;
+  static int _idSequence = 0;
 
   @override
   void onInit() {
@@ -142,7 +143,7 @@ class IdentityController extends GetxController {
     ServiceType serviceType, {
     String? rdpDomain,
   }) async {
-    final id = 'idn-${DateTime.now().microsecondsSinceEpoch}';
+    final id = 'idn-${DateTime.now().microsecondsSinceEpoch}-${++_idSequence}';
     final secretRef = 'sec-$id';
     await _secretStore.put(secretRef, secret);
     final identity = Identity(

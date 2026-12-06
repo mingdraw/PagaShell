@@ -18,6 +18,7 @@ class TreeFolderController extends GetxController {
   final RxList<Folder> folders = <Folder>[].obs;
   final RxSet<String> expanded = <String>{}.obs;
   StreamSubscription<List<Folder>>? _subscription;
+  static int _idSequence = 0;
 
   @override
   void onInit() {
@@ -76,7 +77,7 @@ class TreeFolderController extends GetxController {
   Future<Folder> create({required String name, String? parentId}) async {
     final folder = await _saveFolder(
       Folder(
-        id: 'fld-${DateTime.now().microsecondsSinceEpoch}',
+        id: 'fld-${DateTime.now().microsecondsSinceEpoch}-${++_idSequence}',
         name: name.trim(),
         parentId: parentId,
       ),

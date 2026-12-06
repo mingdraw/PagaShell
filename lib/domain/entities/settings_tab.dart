@@ -6,7 +6,7 @@ enum SettingsTab {
   quickCommands('常用指令', '管理自定义分组、运维命令与排序'),
   proxy('代理', '配置应用内网络请求的代理方式'),
   ai('AI', '配置外部大模型 API 与本地 MCP 服务'),
-  dataMigration('数据与迁移', '备份配置和导入 OpenSSH 服务'),
+  dataMigration('数据与迁移', '备份配置和导入常见 SSH 工具的服务'),
   security('安全', '管理 SSH 主机指纹与 RDP 证书信任'),
   about('关于', '版本信息、项目主页与软件更新');
 
