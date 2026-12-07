@@ -6,7 +6,7 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   printf '%s\n' \
-    'Usage: ./script/build_and_run.sh [flutter run options]' \
+    'Usage: ./scripts/build_and_run.sh [flutter run options]' \
     'Builds and runs macOS Debug with hot reload (r) and hot restart (R).' \
     'Stops only the Debug app from this checkout before rebuilding.' \
     'Preserves external proxies and existing proxy bypass entries.'

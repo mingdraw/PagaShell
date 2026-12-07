@@ -11,7 +11,7 @@
 
 ```bash
 flutter pub get
-./script/build_and_run.sh  # macOS Debug，保留 Flutter 的 r / R 交互
+./scripts/build_and_run.sh  # macOS Debug，保留 Flutter 的 r / R 交互
 # Windows / Linux：flutter run -d windows / flutter run -d linux
 ```
 
@@ -22,7 +22,7 @@ Release 使用 `pub.dev` 和仓库中的 `pubspec.lock`。更新并提交依赖�
 需要通过 `pub.flutter-io.cn` 安装依赖时，在仓库根目录运行以下命令（Windows 使用 Git Bash）：
 
 ```bash
-bash script/setup_pub_mirror.sh
+bash scripts/setup_pub_mirror.sh
 export PUB_HOSTED_URL=https://pub.flutter-io.cn
 flutter pub get --enforce-lockfile
 ```
@@ -34,12 +34,12 @@ flutter pub get --enforce-lockfile
 启动脚本合并 `no_proxy` 和 `NO_PROXY`，补齐 `localhost`、`127.0.0.1` 和 IPv6 本机地址，避免 VM Service / DDS 的 WebSocket 被 HTTP 代理转发；外部代理和已有绕过项仍保留。它会先结束当前检出目录的旧 Debug 应用，再交给 `flutter run` 构建和启动。请先结束旧 Debug 应用中需要保留的连接。
 
 - 出现 `Flutter run key commands` 后，按 `r` 热重载、按 `R` 热重启（会清空 Dart 会话状态）、按 `q` 退出。连接 VM Service 的等待阶段尚未监听这些按键；卡在这里时先按 `Ctrl+C`，若应用仍在运行，再关闭该 Debug 窗口。
-- Flutter 参数直接透传，例如 `./script/build_and_run.sh --verbose`。使用特定 SDK 时可设置 `FLUTTER_BIN=/path/to/flutter`。
+- Flutter 参数直接透传，例如 `./scripts/build_and_run.sh --verbose`。使用特定 SDK 时可设置 `FLUTTER_BIN=/path/to/flutter`。
 - 若直接运行 `flutter run -d macos`，请确保终端的 `no_proxy` 和 `NO_PROXY` 都包含本机地址；小写变量优先，不能只补大写。把绕过项设为终端启动时自动导出，不要只放在尚未执行的代理开关函数里。修改 `~/.zshrc` 后，已经打开的终端需要先执行 `source ~/.zshrc`，或新开一个终端标签页。
 - Swift 或 Rust 原生代码、FFI 接口发生变化时，需要完整退出并重建；原生代码不能通过 Dart 热重载更新。修改 FFI 接口仍须按下面的版本生成桥接代码。
 - `Failed to foreground app; open returned 1` 是 Flutter 调用 macOS 前台化失败的提示；需结合后续 VM Service 是否连接成功判断，不能单凭这一行认定应用崩溃。
 
-代理绕过与重启范围的回归检查：`python3 -m unittest discover -s script/tests -p '*_test.py'`。实际调试验收仍需启动 Debug 应用，确认 VM Service 连接以及 `r` / `R` 的执行结果。
+代理绕过与重启范围的回归检查：`python3 -m unittest discover -s scripts/tests -p '*_test.py'`。实际调试验收仍需启动 Debug 应用，确认 VM Service 连接以及 `r` / `R` 的执行结果。
 
 ## 代码生成与检查
 

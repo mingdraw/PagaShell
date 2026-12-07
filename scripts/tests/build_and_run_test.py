@@ -14,8 +14,8 @@ class BuildAndRunTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix='pagashell-debug-')
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / 'checkout with spaces'
-        (self.root / 'script').mkdir(parents=True)
-        self.script = self.root / 'script/build_and_run.sh'
+        (self.root / 'scripts').mkdir(parents=True)
+        self.script = self.root / 'scripts/build_and_run.sh'
         shutil.copyfile(Path(__file__).parents[1] / 'build_and_run.sh', self.script)
         self.bin = self.root / 'fake-bin'
         self.bin.mkdir()
@@ -134,7 +134,7 @@ print(prefix + '/build/macos/Build/Products/' + suffix
     def test_help_does_not_start_flutter(self):
         result = self.run_script('--help')
         self.assertEqual(result.returncode, 0)
-        self.assertIn('Usage:', result.stdout)
+        self.assertIn('Usage: ./scripts/build_and_run.sh', result.stdout)
         self.assertNotIn('Starting macOS Debug', result.stdout)
 
     def test_missing_flutter_fails_before_stopping_apps(self):

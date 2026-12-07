@@ -26,8 +26,8 @@ class PubMirrorSetupTest(unittest.TestCase):
         for newline in (b'\n', b'\r\n'):
             with self.subTest(newline=newline), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / 'checkout with spaces'
-                (root / 'script').mkdir(parents=True)
-                script = root / 'script' / SCRIPT.name
+                (root / 'scripts').mkdir(parents=True)
+                script = root / 'scripts' / SCRIPT.name
                 shutil.copyfile(SCRIPT, script)
                 lockfile = root / 'pubspec.lock'
                 official = OFFICIAL.replace(b'\n', newline)
