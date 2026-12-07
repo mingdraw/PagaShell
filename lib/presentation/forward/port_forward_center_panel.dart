@@ -11,6 +11,7 @@ import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/forward/port_forward_conflict.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
@@ -248,14 +249,16 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     );
   }
 
-  String? _jumpGatewayName(Host host) {
+  String? _jumpGatewayLabel(Host host) {
     final gatewayId = host.gatewayId;
     if (gatewayId == null || !Get.isRegistered<GatewayController>()) {
       return null;
     }
-    return Get.find<GatewayController>().hosts
-        .firstWhereOrNull((g) => g.id == gatewayId)
-        ?.name;
+    final chain = describeGatewayChain(
+      gatewayId,
+      Get.find<GatewayController>().hosts,
+    );
+    return chain.error?.tr ?? '经 @gateway'.trParams({'gateway': chain.label});
   }
 
   bool _matchesDirectionFilter(ForwardPortDirection direction) =>
@@ -464,7 +467,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                 key: ValueKey('global-forward-svc-${host.id}'),
                                 cardKey: cardKey,
                                 host: host,
-                                jumpGatewayName: _jumpGatewayName(host),
+                                jumpGatewayLabel: _jumpGatewayLabel(host),
                                 ports: ports,
                                 runtime: _controller.runtimeOf(host.id),
                                 conflicts: conflictsByHost[host.id] ?? const {},
@@ -796,7 +799,7 @@ class _ServiceForwardCard extends StatefulWidget {
   const _ServiceForwardCard({
     required this.cardKey,
     required this.host,
-    required this.jumpGatewayName,
+    required this.jumpGatewayLabel,
     required this.ports,
     required this.runtime,
     required this.conflicts,
@@ -822,7 +825,7 @@ class _ServiceForwardCard extends StatefulWidget {
 
   final GlobalKey cardKey;
   final Host host;
-  final String? jumpGatewayName;
+  final String? jumpGatewayLabel;
   final List<ForwardPort> ports;
   final PortForwardServiceRuntime runtime;
   final Map<int, PortForwardConflict> conflicts;
@@ -1225,7 +1228,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                       ),
                                     ),
                                   ),
-                                  if (widget.jumpGatewayName case final gwName?)
+                                  if (widget.jumpGatewayLabel case final label?)
                                     Container(
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 6,
@@ -1236,9 +1239,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                         borderRadius: BorderRadius.circular(4),
                                       ),
                                       child: Text(
-                                        '经 @gateway'.trParams({
-                                          'gateway': gwName,
-                                        }),
+                                        label,
                                         style: TextStyle(
                                           fontSize: 11,
                                           color: colors.mutedForeground,

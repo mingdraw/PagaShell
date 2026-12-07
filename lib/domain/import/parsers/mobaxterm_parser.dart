@@ -1,3 +1,4 @@
+import '../../gateways/gateway_chain.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import 'parser_helpers.dart';
@@ -65,7 +66,7 @@ SshToolImportPreview parseMobaxtermImport(
               : const [],
         );
 
-        ImportedEndpoint? jump;
+        var jumps = const <ImportedEndpoint>[];
         ImportedServiceIssue? issue = endpoint == null
             ? ImportedServiceIssue.invalidEndpoint
             : null;
@@ -74,32 +75,57 @@ SshToolImportPreview parseMobaxtermImport(
             ? fields[8].trim()
             : '';
         if (issue == null && rawGwHost.isNotEmpty) {
-          if (rawGwHost.contains('__PIPE__')) {
+          final gwHosts = rawGwHost.split('__PIPE__');
+          if (gwHosts.length > maxGatewayChainLength) {
             issue = ImportedServiceIssue.unsupportedProxy;
           } else {
-            final gwSpec = parseHostSpec(rawGwHost);
-            final gwHost = gwSpec?.host ?? rawGwHost;
             final rawGwPort = fields.length > 9 ? fields[9].trim() : '';
-            final gwPort = rawGwPort.isNotEmpty
-                ? (int.tryParse(rawGwPort) ?? -1)
-                : (gwSpec?.port ?? 22);
+            final gwPorts = rawGwPort.isEmpty
+                ? const <String>[]
+                : rawGwPort.split('__PIPE__');
             final rawGwUser = fields.length > 10 ? fields[10].trim() : '';
-            final gwUser = rawGwUser.isEmpty || rawGwUser == '<default>'
-                ? (gwSpec?.user ?? localUsername)
-                : rawGwUser;
+            final gwUsers = rawGwUser.isEmpty
+                ? const <String>[]
+                : rawGwUser.split('__PIPE__');
             final rawGwKey = fields.length > 15 ? fields[15].trim() : '';
-            final gwKey = rawGwKey.contains('__PIPE__') ? '' : rawGwKey;
-            jump = ImportedEndpoint.tryCreate(
-              alias: gwHost,
-              hostname: gwHost,
-              username: gwUser,
-              port: gwPort,
-              identityFiles: gwKey.isNotEmpty && looksLikeFilePath(gwKey)
-                  ? [normalizeKeyFilePath(gwKey)]
-                  : const [],
-            );
-            if (jump == null) {
-              issue = ImportedServiceIssue.unsupportedProxy;
+            final gwKeys = rawGwKey.isEmpty
+                ? const <String>[]
+                : rawGwKey.split('__PIPE__');
+            final parsedJumps = <ImportedEndpoint>[];
+            for (var i = 0; i < gwHosts.length; i++) {
+              final hostItem = gwHosts[i].trim();
+              if (hostItem.isEmpty) {
+                issue = ImportedServiceIssue.unsupportedProxy;
+                break;
+              }
+              final gwSpec = parseHostSpec(hostItem);
+              final gwHost = gwSpec?.host ?? hostItem;
+              final portItem = i < gwPorts.length ? gwPorts[i].trim() : '';
+              final gwPort = portItem.isNotEmpty
+                  ? (int.tryParse(portItem) ?? -1)
+                  : (gwSpec?.port ?? 22);
+              final userItem = i < gwUsers.length ? gwUsers[i].trim() : '';
+              final gwUser = userItem.isEmpty || userItem == '<default>'
+                  ? (gwSpec?.user ?? localUsername)
+                  : userItem;
+              final keyItem = i < gwKeys.length ? gwKeys[i].trim() : '';
+              final hop = ImportedEndpoint.tryCreate(
+                alias: gwHost,
+                hostname: gwHost,
+                username: gwUser,
+                port: gwPort,
+                identityFiles: keyItem.isNotEmpty && looksLikeFilePath(keyItem)
+                    ? [normalizeKeyFilePath(keyItem)]
+                    : const [],
+              );
+              if (hop == null) {
+                issue = ImportedServiceIssue.unsupportedProxy;
+                break;
+              }
+              parsedJumps.add(hop);
+            }
+            if (issue == null) {
+              jumps = parsedJumps;
             }
           }
         }
@@ -109,7 +135,7 @@ SshToolImportPreview parseMobaxtermImport(
             name: name,
             source: SshImportSource.mobaxterm,
             endpoint: endpoint,
-            jump: jump,
+            jumps: jumps,
             folderPath: folderPath,
             issue: issue,
           ),

@@ -1,4 +1,6 @@
+import '../entities/host.dart';
 import '../entities/proxy_config.dart';
+import '../ssh/ssh_engine.dart';
 
 enum ProxyTunInstallation {
   unavailable,
@@ -38,6 +40,37 @@ String normalizeTunControlHostname(String raw) {
   return host.startsWith('[') && host.endsWith(']')
       ? host.substring(1, host.length - 1)
       : host;
+}
+
+/// 解析网关实际出本机网卡的首跳主机名（用于虚拟网卡防回环放行）。
+///
+/// 若网关配置了上级跳板链，返回最外层首跳的主机名；链路缺失或存在环路时回退至
+/// [gateway.hostname]。
+String resolveTunControlHostname(Host gateway, Iterable<Host> allGateways) {
+  if (gateway.gatewayId == null) return gateway.hostname;
+  final byId = {for (final item in allGateways) item.id: item};
+  var current = gateway;
+  final visited = <String>{gateway.id};
+  while (true) {
+    final parentId = current.gatewayId;
+    if (parentId == null) return current.hostname;
+    if (!visited.add(parentId)) return gateway.hostname;
+    final parent = byId[parentId];
+    if (parent == null) return gateway.hostname;
+    current = parent;
+  }
+}
+
+/// 从已解析的 [SshGateway] 链路中提取首跳主机名（最外层出本机连接地址）。
+String tunControlHostnameForGateway(SshGateway gateway) {
+  var current = gateway;
+  final visited = <String>{current.host.id};
+  while (true) {
+    final parent = current.gateway;
+    if (parent == null || !visited.add(parent.host.id)) break;
+    current = parent;
+  }
+  return current.host.hostname;
 }
 
 abstract interface class ProxyTun {

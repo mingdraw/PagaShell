@@ -71,9 +71,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
       : _folderId;
 
   void _syncOptIns() {
-    if (!_selected.any(
-      (entry) => _hasKeyMaterial(entry.endpoint) || _hasKeyMaterial(entry.jump),
-    )) {
+    if (!_selected.any(_entryHasKeyMaterial)) {
       _importKeys = false;
     }
     if (!_selected.any(
@@ -200,7 +198,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
     for (final entry in preview.entries) {
       if (!mounted) return;
       if (entry.issue != null) continue;
-      for (final endpoint in [entry.endpoint, entry.jump].nonNulls) {
+      for (final endpoint in [?entry.endpoint, ...entry.jumps]) {
         if (await _import.findKey(endpoint, source: entry.source)
             case final path?) {
           keyPaths[endpoint] = path;
@@ -382,9 +380,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
     final allSelected =
         selectableEntries.isNotEmpty &&
         selectableEntries.every(_selected.contains);
-    final selectedHasKeys = _selected.any(
-      (entry) => _hasKeyMaterial(entry.endpoint) || _hasKeyMaterial(entry.jump),
-    );
+    final selectedHasKeys = _selected.any(_entryHasKeyMaterial);
     final selectedHasPasswords = _selected.any(
       (entry) =>
           entry.plaintextPassword != null &&
@@ -602,6 +598,9 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
     ];
   }
 
+  bool _entryHasKeyMaterial(ImportedServiceEntry entry) =>
+      _hasKeyMaterial(entry.endpoint) || entry.jumps.any(_hasKeyMaterial);
+
   bool _hasKeyMaterial(ImportedEndpoint? endpoint) =>
       endpoint != null &&
       (_keyPaths.containsKey(endpoint) || endpoint.inlinePrivateKey != null);
@@ -614,7 +613,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
       final haystack = [
         entry.name,
         entry.endpoint?.address ?? '',
-        entry.jump?.address ?? '',
+        for (final hop in entry.jumps) hop.address,
         entry.folderPath.join('/'),
         entry.note,
         ...entry.tags,
@@ -626,10 +625,14 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
   Widget _entry(ImportedServiceEntry entry, int index, Color muted) {
     final issue = switch (entry.issue) {
       ImportedServiceIssue.invalidEndpoint => '地址、用户名或端口无效',
-      ImportedServiceIssue.unsupportedProxy => '不支持多级跳板或 ProxyCommand，此项不会导入',
+      ImportedServiceIssue.unsupportedProxy =>
+        '不支持的代理配置（ProxyCommand、循环引用或超过 5 级跳板），此项不会导入',
       null => null,
     };
-    final endpoints = [entry.endpoint, entry.jump].nonNulls;
+    final endpoints = [?entry.endpoint, ...entry.jumps];
+    final displayedKeyPaths = {
+      for (final endpoint in endpoints) ?_keyPaths[endpoint],
+    };
     final hasInlineKey = endpoints.any((e) => e.inlinePrivateKey != null);
     final hasPassword =
         entry.plaintextPassword != null && entry.plaintextPassword!.isNotEmpty;
@@ -668,8 +671,14 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
                   style: TextStyle(color: muted, fontSize: 12),
                 ),
               if (entry.endpoint case final endpoint?) Text(endpoint.address),
-              if (entry.jump case final jump?)
-                Text('跳板机：@address'.trParams({'address': jump.address})),
+              if (entry.jumps.isNotEmpty)
+                Text(
+                  '跳板机：@address'.trParams({
+                    'address': entry.jumps
+                        .map((hop) => hop.address)
+                        .join(' → '),
+                  }),
+                ),
               if (entry.note.isNotEmpty)
                 Text(
                   entry.note,
@@ -685,12 +694,11 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
               if (issue != null) Text(issue.tr, style: TextStyle(color: muted)),
               if (issue == null && _hasConflict(entry))
                 Text('目标文件夹已有同名服务'.tr, style: TextStyle(color: muted)),
-              for (final endpoint in endpoints)
-                if (_keyPaths[endpoint] case final path?)
-                  Text(
-                    '本地私钥：@path'.trParams({'path': path}),
-                    style: TextStyle(color: muted, fontSize: 12),
-                  ),
+              for (final path in displayedKeyPaths)
+                Text(
+                  '本地私钥：@path'.trParams({'path': path}),
+                  style: TextStyle(color: muted, fontSize: 12),
+                ),
               if (hasInlineKey)
                 Text(
                   '包含内联私钥，可勾选存入凭证库'.tr,

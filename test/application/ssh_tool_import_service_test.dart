@@ -14,6 +14,13 @@ import 'package:pagashell/domain/import/parsers/ssh_tool_import_dispatcher.dart'
 import 'package:pagashell/domain/import/ssh_tool_import.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_identity_folder_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_identity_tree_repository.dart';
+import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 import 'package:path/path.dart' as p;
 
 import '../support/in_memory_binding.dart';
@@ -37,6 +44,20 @@ class _KeyValidator implements PrivateKeyValidator, SshEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
   }) => throw StateError('Import must never connect');
+}
+
+class _FailingHostRepository extends InMemoryHostRepository {
+  _FailingHostRepository(this.shouldFail);
+
+  final bool Function(Host host) shouldFail;
+
+  @override
+  Future<void> upsert(Host host) async {
+    if (shouldFail(host)) {
+      throw StateError('simulated host save failure');
+    }
+    await super.upsert(host);
+  }
 }
 
 void main() {
@@ -372,5 +393,253 @@ UserKey=${keyFile.path}
       ),
       tokenKey.path,
     );
+  });
+
+  test('saves multi-hop chained gateways with parent-scoped deduplication and reverse-order rollback', () async {
+    final validator = _KeyValidator();
+    final tempDir = Directory.systemTemp.createTempSync('paga-tool-chain-');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final hop1Key = File(p.join(tempDir.path, 'hop1.key'))
+      ..writeAsStringSync('hop1-key-content');
+    final hop2Key = File(p.join(tempDir.path, 'hop2.key'))
+      ..writeAsStringSync('hop2-key-content');
+
+    final secretStore = InMemorySecretStore();
+    final serviceRepo = _FailingHostRepository(
+      (host) => host.name == 'BrokenChain',
+    );
+    final folderRepo = InMemoryFolderRepository();
+    final serviceTree = InMemoryHostTreeRepository(
+      folders: folderRepo,
+      hosts: serviceRepo,
+    );
+    final gatewayRepo = InMemoryHostRepository(gateways: true);
+    final gatewayFolders = InMemoryFolderRepository();
+    final gatewayTree = InMemoryHostTreeRepository(
+      folders: gatewayFolders,
+      hosts: gatewayRepo,
+    );
+    final identityRepo = InMemoryIdentityRepository(
+      services: serviceRepo,
+      gateways: gatewayRepo,
+    );
+    final identityFolders = InMemoryIdentityFolderRepository();
+    final identityTree = InMemoryIdentityTreeRepository(
+      folders: identityFolders,
+      identities: identityRepo,
+    );
+
+    final hosts = HostController(
+      repository: serviceRepo,
+      secretStore: secretStore,
+      treeRepository: serviceTree,
+    );
+    final folders = FolderController(
+      folderRepository: folderRepo,
+      hostRepository: serviceRepo,
+      treeRepository: serviceTree,
+    );
+    final gateways = GatewayController(
+      repository: gatewayRepo,
+      secretStore: secretStore,
+      treeRepository: gatewayTree,
+      services: serviceRepo,
+    );
+    final identities = IdentityController(
+      repository: identityRepo,
+      secretStore: secretStore,
+      treeRepository: identityTree,
+      privateKeyValidator: validator,
+    );
+
+    // Existing chained pair (pre1 -> pre2) with no keys should be reused cleanly.
+    await gateways.save(
+      const Host(
+        id: 'pre-1',
+        name: 'pre1',
+        hostname: 'pre1.test',
+        username: 'u1',
+      ),
+    );
+    await gateways.save(
+      const Host(
+        id: 'pre-2',
+        name: 'pre2',
+        hostname: 'pre2.test',
+        username: 'u2',
+        gatewayId: 'pre-1',
+      ),
+    );
+
+    final hop1A = ImportedEndpoint.tryCreate(
+      alias: 'hop1',
+      hostname: 'hop1.test',
+      username: 'u1',
+      identityFiles: [hop1Key.path],
+    )!;
+    final hop2A = ImportedEndpoint.tryCreate(
+      alias: 'hop2',
+      hostname: 'hop2.test',
+      username: 'u2',
+      identityFiles: [hop2Key.path],
+    )!;
+    final hop1B = ImportedEndpoint.tryCreate(
+      alias: 'hop1',
+      hostname: 'hop1.test',
+      username: 'u1',
+      identityFiles: [hop1Key.path],
+    )!;
+    final hop2B = ImportedEndpoint.tryCreate(
+      alias: 'hop2',
+      hostname: 'hop2.test',
+      username: 'u2',
+      identityFiles: [hop2Key.path],
+    )!;
+    final hopOther = ImportedEndpoint.tryCreate(
+      alias: 'hopOther',
+      hostname: 'other.test',
+      username: 'u3',
+    )!;
+    final hop2UnderOther = ImportedEndpoint.tryCreate(
+      alias: 'hop2',
+      hostname: 'hop2.test',
+      username: 'u2',
+      identityFiles: [hop2Key.path],
+    )!;
+    final failMid = ImportedEndpoint.tryCreate(
+      alias: 'failMid',
+      hostname: 'fail-mid.test',
+      username: 'fm',
+      inlinePrivateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nmid\n-----END OPENSSH PRIVATE KEY-----',
+    )!;
+    final failLeaf = ImportedEndpoint.tryCreate(
+      alias: 'failLeaf',
+      hostname: 'fail-leaf.test',
+      username: 'fl',
+      inlinePrivateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nleaf\n-----END OPENSSH PRIVATE KEY-----',
+    )!;
+
+    final entries = [
+      ImportedServiceEntry(
+        name: 'ReuseExisting',
+        source: SshImportSource.openSsh,
+        endpoint: ImportedEndpoint.tryCreate(
+          alias: 'ReuseExisting',
+          hostname: '10.0.0.10',
+          username: 'app',
+        ),
+        jumps: [
+          ImportedEndpoint.tryCreate(
+            alias: 'pre1',
+            hostname: 'pre1.test',
+            username: 'u1',
+          )!,
+          ImportedEndpoint.tryCreate(
+            alias: 'pre2',
+            hostname: 'pre2.test',
+            username: 'u2',
+          )!,
+        ],
+      ),
+      ImportedServiceEntry(
+        name: 'ChainA',
+        source: SshImportSource.openSsh,
+        endpoint: ImportedEndpoint.tryCreate(
+          alias: 'ChainA',
+          hostname: '10.0.0.20',
+          username: 'app',
+        ),
+        jumps: [hop1A, hop2A],
+      ),
+      ImportedServiceEntry(
+        name: 'ChainB',
+        source: SshImportSource.openSsh,
+        endpoint: ImportedEndpoint.tryCreate(
+          alias: 'ChainB',
+          hostname: '10.0.0.21',
+          username: 'app',
+        ),
+        jumps: [hop1B, hop2B],
+      ),
+      ImportedServiceEntry(
+        name: 'ChainDifferentParent',
+        source: SshImportSource.openSsh,
+        endpoint: ImportedEndpoint.tryCreate(
+          alias: 'ChainDifferentParent',
+          hostname: '10.0.0.22',
+          username: 'app',
+        ),
+        jumps: [hopOther, hop2UnderOther],
+      ),
+      ImportedServiceEntry(
+        name: 'BrokenChain',
+        source: SshImportSource.electerm,
+        endpoint: ImportedEndpoint.tryCreate(
+          alias: 'BrokenChain',
+          hostname: '10.0.0.99',
+          username: 'app',
+        ),
+        jumps: [hop1B, failMid, failLeaf],
+      ),
+    ];
+
+    final service = SshToolImportService(
+      hosts: hosts,
+      folders: folders,
+      gateways: gateways,
+      identities: identities,
+      home: tempDir.path,
+    );
+
+    final result = await service.save(
+      selected: entries,
+      baseFolderId: null,
+      preserveFolders: false,
+      conflict: SshImportConflict.skip,
+      approvedKeyPaths: {
+        hop1A: hop1Key.path,
+        hop2A: hop2Key.path,
+        hop1B: hop1Key.path,
+        hop2B: hop2Key.path,
+        hop2UnderOther: hop2Key.path,
+      },
+      importInlineKeys: true,
+      importPasswords: false,
+    );
+
+    expect(result.imported, 4);
+    expect(result.failed, 1);
+    expect(result.skipped, 0);
+
+    final savedHosts = {for (final h in await hosts.loadAll()) h.name: h};
+    final allGateways = await gateways.loadAll();
+    final gwById = {for (final g in allGateways) g.id: g};
+
+    // Existing chain reused with zero extra gateways.
+    expect(savedHosts['ReuseExisting']!.gatewayId, 'pre-2');
+
+    // ChainA and ChainB share hop1 -> hop2.
+    expect(savedHosts['ChainA']!.gatewayId, savedHosts['ChainB']!.gatewayId);
+    final hop2Gw = gwById[savedHosts['ChainA']!.gatewayId]!;
+    final hop1Gw = gwById[hop2Gw.gatewayId]!;
+    expect(hop1Gw.hostname, 'hop1.test');
+    expect(hop1Gw.gatewayId, isNull);
+    expect(hop1Gw.identityId, isNotNull);
+    expect(hop2Gw.hostname, 'hop2.test');
+    expect(hop2Gw.identityId, isNotNull);
+
+    // ChainDifferentParent gets its own hop2 under hopOther.
+    final hop2AltGw = gwById[savedHosts['ChainDifferentParent']!.gatewayId]!;
+    expect(hop2AltGw.id, isNot(hop2Gw.id));
+    expect(gwById[hop2AltGw.gatewayId]!.hostname, 'other.test');
+
+    // BrokenChain rolled back failLeaf BEFORE failMid and deleted both inline keys,
+    // while leaving reused hop1Gw intact.
+    expect(allGateways.where((g) => g.hostname.startsWith('fail-')), isEmpty);
+    expect(gwById.containsKey(hop1Gw.id), isTrue);
+    // Gateways: pre-1, pre-2, hop1, hop2(under hop1), hopOther, hop2(under hopOther) = 6.
+    expect(allGateways, hasLength(6));
+    // Identities: hop1, hop2(under hop1), hop2(under hopOther) = 3.
+    expect(await identityRepo.getAll(), hasLength(3));
   });
 }

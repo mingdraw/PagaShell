@@ -7,6 +7,7 @@ import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/repositories/known_host_repository.dart';
@@ -1013,36 +1014,59 @@ class McpToolExecutor implements McpServerDelegate {
 
     SshGateway? gateway;
     if (host.gatewayId case final gatewayId?) {
-      final endpoint = await gateways.findSaved(gatewayId);
-      if (endpoint == null) {
+      final allGateways = await gateways.loadAll();
+      if (!allGateways.any((item) => item.id == gatewayId)) {
         return (
           credentials: null,
           gateway: null,
           error: 'Configured gateway no longer exists in PagaShell.',
         );
       }
-      if (endpoint.gatewayType == GatewayType.page) {
-        final token = await gateways.passwordOf(endpoint.id);
-        if (token == null || token.isEmpty) {
-          return (
-            credentials: null,
-            gateway: null,
-            error: 'Gateway Page access token is not saved in PagaShell.',
-          );
-        }
-        gateway = SshGateway.page(host: endpoint, token: token);
-      } else {
-        final gatewayCreds = await _resolveSavedCredentials(endpoint, gateways);
-        if (gatewayCreds.error != null) {
-          return (
-            credentials: null,
-            gateway: null,
-            error:
-                'Gateway has no saved credentials in PagaShell: ${gatewayCreds.error}',
-          );
-        }
-        gateway = SshGateway(host: endpoint, credentials: gatewayCreds.value!);
+      final List<Host> chain;
+      try {
+        chain = resolveGatewayChain(gatewayId, allGateways);
+      } on SshEngineException catch (error) {
+        return (credentials: null, gateway: null, error: error.message);
       }
+      SshGateway? current;
+      for (final hop in chain) {
+        if (hop.gatewayType == GatewayType.page) {
+          final String? token;
+          try {
+            token = await gateways.passwordOf(hop.id);
+          } on SecretStoreException {
+            return (
+              credentials: null,
+              gateway: null,
+              error: 'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.',
+            );
+          }
+          if (token == null || token.isEmpty) {
+            return (
+              credentials: null,
+              gateway: null,
+              error: 'Gateway Page access token is not saved in PagaShell.',
+            );
+          }
+          current = SshGateway.page(host: hop, token: token);
+        } else {
+          final gatewayCreds = await _resolveSavedCredentials(hop, gateways);
+          if (gatewayCreds.error != null) {
+            return (
+              credentials: null,
+              gateway: null,
+              error:
+                  'Gateway has no saved credentials in PagaShell: ${gatewayCreds.error}',
+            );
+          }
+          current = SshGateway(
+            host: hop,
+            credentials: gatewayCreds.value!,
+            gateway: current,
+          );
+        }
+      }
+      gateway = current;
     }
 
     return (credentials: credentials.value, gateway: gateway, error: null);

@@ -13,6 +13,7 @@ import '../../application/session/session_layout.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
@@ -303,23 +304,50 @@ Future<SshGateway?> _prepareGateway(
   Host endpoint,
   GatewayController controller,
 ) async {
-  if (endpoint.gatewayType == GatewayType.page) {
-    final token = await controller.passwordOf(endpoint.id);
-    if (token == null || token.isEmpty) {
-      throw const SshEngineException('Page 访问令牌未保存，请编辑网关');
+  final allGateways = await controller.loadAll();
+  if (!context.mounted) return null;
+  final chain = resolveGatewayChain(endpoint.id, allGateways);
+  SshGateway? current;
+  for (var i = 0; i < chain.length; i++) {
+    final hop = chain[i];
+    if (hop.gatewayType == GatewayType.page) {
+      final token = await controller.passwordOf(hop.id);
+      if (!context.mounted) return null;
+      if (token == null || token.isEmpty) {
+        throw const SshEngineException('Page 访问令牌未保存，请编辑网关');
+      }
+      current = SshGateway.page(host: hop, token: token);
+    } else {
+      final titleOverride = chain.length > 1
+          ? '跳板网关 @step/@total：@name'.trParams({
+              'step': '${i + 1}',
+              'total': '${chain.length}',
+              'name': hop.name,
+            })
+          : null;
+      final login = await _prepareLogin(
+        context,
+        hop,
+        controller,
+        titleOverride: titleOverride,
+      );
+      if (login == null || !context.mounted) return null;
+      current = SshGateway(
+        host: login.$1,
+        credentials: login.$2,
+        gateway: current,
+      );
     }
-    return SshGateway.page(host: endpoint, token: token);
   }
-  final login = await _prepareLogin(context, endpoint, controller);
-  if (login == null || !context.mounted) return null;
-  return SshGateway(host: login.$1, credentials: login.$2);
+  return current;
 }
 
 Future<(Host, SshCredentials)?> _prepareLogin(
   BuildContext context,
   Host host,
-  HostController? hostController,
-) async {
+  HostController? hostController, {
+  String? titleOverride,
+}) async {
   final identityController = Get.find<IdentityController>();
 
   // 已绑定凭证 → 直连。凭证被删或密文缺失则回退到弹窗。
@@ -344,6 +372,7 @@ Future<(Host, SshCredentials)?> _prepareLogin(
   return AppNavigation.dialog<(Host, SshCredentials)>(
     _ConnectDialog(
       host: host,
+      title: titleOverride,
       canRemember: hostController != null,
       resolve: (choice) => _resolveConnectChoice(
         host,
@@ -419,9 +448,11 @@ class _ConnectDialog extends StatefulWidget {
     required this.host,
     required this.canRemember,
     required this.resolve,
+    this.title,
   });
 
   final Host host;
+  final String? title;
   final bool canRemember;
   final Future<(Host, SshCredentials)> Function(_ConnectChoice) resolve;
 
@@ -536,7 +567,9 @@ class _ConnectDialogState extends State<_ConnectDialog> {
       canPop: !_submitting,
       child: AppDialog(
         scrollable: true,
-        title: Text('连接到 @name'.trParams({'name': widget.host.name})),
+        title: Text(
+          widget.title ?? '连接到 @name'.trParams({'name': widget.host.name}),
+        ),
         feedback: _error == null
             ? null
             : Text(

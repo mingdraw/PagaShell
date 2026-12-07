@@ -1147,7 +1147,7 @@ class SessionController extends GetxController {
         }
       }
       final tunControlAddresses = await tun?.prepareControlHosts([
-        host.hostname,
+        gateway!.chain.first.host.hostname,
         if (previewUpstream?.http case final endpoint?) endpoint.host,
         if (previewUpstream?.https case final endpoint?) endpoint.host,
         if (previewUpstream?.socks5 case final endpoint?) endpoint.host,

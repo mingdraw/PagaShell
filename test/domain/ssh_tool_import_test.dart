@@ -325,7 +325,9 @@ SftpNode=#109#7%sftp.example.com%2222%<default>%%#
 
       final multi = preview.entries[1];
       expect(multi.folderPath, ['Prod', 'DB']);
-      expect(multi.issue, ImportedServiceIssue.unsupportedProxy);
+      expect(multi.issue, isNull);
+      expect(multi.jumps.map((h) => h.address), ['u1@hop1:22', 'u2@hop2:22']);
+      expect(multi.jump!.address, 'u2@hop2:22');
 
       final sftp = preview.entries[2];
       expect(sftp.endpoint!.address, 'local-user@sftp.example.com:2222');
@@ -1095,5 +1097,188 @@ TunnelPublicKeyFile=~/.ssh/jump_key
       ),
     ]);
     expect(() => readZipArchive(driveZip), throwsFormatException);
+  });
+
+  test('parses multi-hop jump chains across OpenSSH, MobaXterm, Tabby, Electerm, and CSV', () {
+    // 1. OpenSSH multi-hop (comma + recursive) via unified dispatcher.
+    const sshConfig = '''
+Host hop1
+  HostName 10.0.0.1
+  User u1
+  IdentityFile ~/.ssh/hop1
+Host hop2
+  HostName 10.0.0.2
+  User u2
+  Port 2202
+  ProxyJump hop1
+Host target
+  HostName 10.0.0.3
+  User app
+  ProxyJump hop2
+Host cycleA
+  HostName 10.0.0.4
+  ProxyJump cycleB
+Host cycleB
+  HostName 10.0.0.5
+  ProxyJump cycleA
+''';
+    final openSsh = parseSshToolImport(
+      source: SshImportSource.openSsh,
+      localUsername: localUser,
+      files: [_utf8File('config', sshConfig)],
+    );
+    final openSshByName = {for (final e in openSsh.entries) e.name: e};
+    expect(openSshByName['target']!.issue, isNull);
+    expect(openSshByName['target']!.jumps.map((h) => h.address), [
+      'u1@10.0.0.1:22',
+      'u2@10.0.0.2:2202',
+    ]);
+    expect(openSshByName['target']!.jumps.first.identityFiles, ['~/.ssh/hop1']);
+    expect(
+      openSshByName['cycleA']!.issue,
+      ImportedServiceIssue.unsupportedProxy,
+    );
+
+    // 2. MobaXterm multi-hop with per-hop keys and >5 hop rejection.
+    const moba = r'''
+[Bookmarks]
+TwoHop=#109#0%10.0.1.5%22%dba%%-1%-1%%hop1__PIPE__hop2%2201__PIPE__2202%u1__PIPE__u2%%0%0%~/.ssh/db%~/.ssh/k1__PIPE__~/.ssh/k2#
+SixHop=#109#0%10.0.1.6%22%dba%%-1%-1%%h1__PIPE__h2__PIPE__h3__PIPE__h4__PIPE__h5__PIPE__h6%22%u1%#
+''';
+    final mobaPreview = parseSshToolImport(
+      source: SshImportSource.mobaxterm,
+      localUsername: localUser,
+      files: [_utf8File('MobaXterm.mxtsessions', moba)],
+    );
+    expect(mobaPreview.entries[0].issue, isNull);
+    expect(mobaPreview.entries[0].jumps.map((h) => h.address), [
+      'u1@hop1:2201',
+      'u2@hop2:2202',
+    ]);
+    expect(mobaPreview.entries[0].jumps[0].identityFiles, ['~/.ssh/k1']);
+    expect(mobaPreview.entries[0].jumps[1].identityFiles, ['~/.ssh/k2']);
+    expect(mobaPreview.entries[1].issue, ImportedServiceIssue.unsupportedProxy);
+
+    // 3. Tabby chained jumpHost profiles and cycle rejection.
+    const tabby = '''
+profiles:
+  - id: b1
+    type: ssh
+    name: Outer
+    options:
+      host: outer.test
+      port: 2201
+      user: u1
+  - id: b2
+    type: ssh
+    name: Inner
+    options:
+      host: inner.test
+      port: 2202
+      user: u2
+      jumpHost: b1
+  - id: app
+    type: ssh
+    name: App
+    options:
+      host: app.test
+      user: app
+      jumpHost: b2
+  - id: cyc1
+    type: ssh
+    name: Cyc1
+    options:
+      host: c1.test
+      jumpHost: cyc2
+  - id: cyc2
+    type: ssh
+    name: Cyc2
+    options:
+      host: c2.test
+      jumpHost: cyc1
+''';
+    final tabbyPreview = parseSshToolImport(
+      source: SshImportSource.tabby,
+      localUsername: localUser,
+      files: [_utf8File('config.yaml', tabby)],
+    );
+    final tabbyByName = {for (final e in tabbyPreview.entries) e.name: e};
+    expect(tabbyByName['App']!.issue, isNull);
+    expect(tabbyByName['App']!.jumps.map((h) => h.address), [
+      'u1@outer.test:2201',
+      'u2@inner.test:2202',
+    ]);
+    expect(tabbyByName['Cyc1']!.issue, ImportedServiceIssue.unsupportedProxy);
+
+    // 4. Electerm multi-hop connectionHoppings and >5 hop rejection.
+    const electerm = '''{
+  "bookmarks": [
+    {
+      "id": "b1",
+      "type": "ssh",
+      "title": "ChainBox",
+      "host": "10.10.1.9",
+      "port": 22,
+      "username": "app",
+      "connectionHoppings": [
+        {"host": "hop1.test", "port": 2201, "username": "u1", "privateKeyPath": "~/.ssh/h1"},
+        {"host": "hop2.test", "port": 2202, "username": "u2"}
+      ]
+    },
+    {
+      "id": "b2",
+      "type": "ssh",
+      "title": "TooDeep",
+      "host": "10.10.1.10",
+      "port": 22,
+      "username": "app",
+      "connectionHoppings": [
+        {"host": "h1.test"}, {"host": "h2.test"}, {"host": "h3.test"},
+        {"host": "h4.test"}, {"host": "h5.test"}, {"host": "h6.test"}
+      ]
+    },
+    {
+      "id": "b3",
+      "type": "ssh",
+      "title": "InvalidHops",
+      "host": "10.10.1.11",
+      "connectionHoppings": "invalid jump list"
+    }
+  ]
+}''';
+    final elPreview = parseSshToolImport(
+      source: SshImportSource.electerm,
+      localUsername: localUser,
+      files: [_utf8File('electerm.json', electerm)],
+    );
+    expect(elPreview.entries[2].issue, ImportedServiceIssue.unsupportedProxy);
+    expect(elPreview.entries[0].issue, isNull);
+    expect(elPreview.entries[0].jumps.map((h) => h.address), [
+      'u1@hop1.test:2201',
+      'u2@hop2.test:2202',
+    ]);
+    expect(elPreview.entries[0].jumps.first.identityFiles, ['~/.ssh/h1']);
+    expect(elPreview.entries[1].issue, ImportedServiceIssue.unsupportedProxy);
+
+    // 5. Generic CSV comma-separated ProxyJump, none, and >5 hop rejection.
+    const csv = '''
+Label,Hostname,Port,Username,ProxyJump
+App,10.20.0.5,22,app,"u1@hop1.test:2201,u2@hop2.test:2202"
+Direct,10.20.0.6,22,app,none
+TooMany,10.20.0.7,22,app,"h1,h2,h3,h4,h5,h6"
+''';
+    final csvPreview = parseSshToolImport(
+      source: SshImportSource.genericTable,
+      localUsername: localUser,
+      files: [_utf8File('hosts.csv', csv)],
+    );
+    expect(csvPreview.entries[0].issue, isNull);
+    expect(csvPreview.entries[0].jumps.map((h) => h.address), [
+      'u1@hop1.test:2201',
+      'u2@hop2.test:2202',
+    ]);
+    expect(csvPreview.entries[1].issue, isNull);
+    expect(csvPreview.entries[1].jumps, isEmpty);
+    expect(csvPreview.entries[2].issue, ImportedServiceIssue.unsupportedProxy);
   });
 }

@@ -68,6 +68,8 @@ class _FakeWidgetGlobalProxySession implements GlobalDynamicProxySession {
 
 class _FakeWidgetGlobalProxyEngine implements GlobalDynamicProxyEngine {
   _FakeWidgetGlobalProxySession? activeSession;
+  final connectedGateways = <String, SshGateway>{};
+  final directAddressesByGateway = <String, List<String>>{};
 
   @override
   Future<ProxyGatewaySession> connectSshGateway(
@@ -75,7 +77,11 @@ class _FakeWidgetGlobalProxyEngine implements GlobalDynamicProxyEngine {
     List<String> directAddresses = const [],
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
-  }) async => _FakeWidgetGatewaySession();
+  }) async {
+    connectedGateways[gateway.host.id] = gateway;
+    directAddressesByGateway[gateway.host.id] = List.of(directAddresses);
+    return _FakeWidgetGatewaySession();
+  }
 
   @override
   Future<GlobalDynamicProxySession> startGlobalProxy(
@@ -125,6 +131,7 @@ class _FakeWidgetTun implements ProxyTun, ProxyTunLease {
   bool active = false;
   int reconfigureCount = 0;
   int restoreCount = 0;
+  List<String> latestControlHosts = const [];
 
   @override
   Future<ProxyTunInstallation> inspectInstallation() async =>
@@ -145,9 +152,12 @@ class _FakeWidgetTun implements ProxyTun, ProxyTunLease {
   @override
   Future<Map<String, List<String>>> prepareControlHosts(
     Iterable<String> hosts,
-  ) async => {
-    for (final host in hosts) host: ['192.0.2.10'],
-  };
+  ) async {
+    latestControlHosts = hosts.toList();
+    return {
+      for (final host in hosts) host: ['192.0.2.10'],
+    };
+  }
 
   @override
   Future<void> enable({required Future<void> cancelled}) async {
@@ -160,6 +170,7 @@ class _FakeWidgetTun implements ProxyTun, ProxyTunLease {
     required Iterable<String> controlHosts,
   }) async {
     reconfigureCount++;
+    latestControlHosts = controlHosts.toList();
     return {
       for (final host in controlHosts) host: ['192.0.2.10'],
     };
@@ -458,5 +469,49 @@ void main() {
     expect(env.tun.restoreCount, 1);
     expect(env.systemProxy.restoreCount, 1);
     expect(env.appWindow.calls, contains('destroy'));
+  });
+
+  testWidgets('动态代理中心为多级跳板网关展示上级链路徽章并通过最外层首跳配置虚拟网卡防回环', (tester) async {
+    final env = await pumpApp(tester);
+    final gateways = Get.find<GatewayController>();
+    const chainedGw = Host(
+      id: 'gw-chained',
+      name: '内网代理跳板',
+      hostname: '10.88.0.2',
+      username: 'jump',
+      gatewayId: 'gw-a',
+    );
+    await gateways.save(chainedGw);
+    await gateways.savePassword(chainedGw.id, 'chained-secret');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('global-proxy-header-button')));
+    await tester.pumpAndSettle();
+
+    await env.globalProxy.addGateway(chainedGw.id);
+    await env.globalProxy.setTunEnabled(true);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey('global-proxy-gw-upstream-gw-chained')),
+      findsOneWidget,
+    );
+    expect(find.text('经 研发网关'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('global-proxy-start-button')));
+    await tester.pumpAndSettle();
+
+    expect(env.globalProxy.isRunning, isTrue);
+    expect(env.tun.latestControlHosts, ['dev-gw.example.test']);
+    expect(env.tun.latestControlHosts, isNot(contains('10.88.0.2')));
+    final connected = env.engine.connectedGateways['gw-chained'];
+    expect(connected, isNotNull);
+    expect(connected!.chain.map((g) => g.host.id).toList(), [
+      'gw-a',
+      'gw-chained',
+    ]);
+    expect(env.engine.directAddressesByGateway['gw-chained'], ['192.0.2.10']);
+    await env.globalProxy.stop();
+    await tester.pumpAndSettle();
   });
 }

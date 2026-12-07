@@ -1,5 +1,6 @@
 import 'package:yaml/yaml.dart';
 
+import '../../gateways/gateway_chain.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import 'parser_helpers.dart';
@@ -102,41 +103,65 @@ SshToolImportPreview parseTabbyImport(
     byName.putIfAbsent(profile.name.toLowerCase(), () => profile);
   }
 
+  List<ImportedEndpoint>? resolveTabbyJumps(_RawTabbyProfile start) {
+    final reversed = <ImportedEndpoint>[];
+    final visited = <_RawTabbyProfile>{start};
+    var currentRef = start.jumpHost?.trim();
+    while (currentRef != null && currentRef.isNotEmpty) {
+      if (reversed.length >= maxGatewayChainLength) return null;
+      final lowerRef = currentRef.toLowerCase();
+      final target = byId[lowerRef] ?? byName[lowerRef];
+      if (target != null) {
+        if (!visited.add(target) || target.endpoint == null) {
+          return null;
+        }
+        reversed.add(target.endpoint!);
+        currentRef = target.jumpHost?.trim();
+      } else {
+        final parts = currentRef.split(',');
+        if (parts.length + reversed.length > maxGatewayChainLength) {
+          return null;
+        }
+        final inlineHops = <ImportedEndpoint>[];
+        for (final part in parts) {
+          final spec = parseHostSpec(part.trim());
+          final hop = spec == null
+              ? null
+              : ImportedEndpoint.tryCreate(
+                  alias: spec.host,
+                  hostname: spec.host,
+                  username: spec.user ?? localUsername,
+                  port: spec.port ?? 22,
+                );
+          if (hop == null) return null;
+          inlineHops.add(hop);
+        }
+        for (var i = inlineHops.length - 1; i >= 0; i--) {
+          reversed.add(inlineHops[i]);
+        }
+        break;
+      }
+    }
+    return List.unmodifiable(reversed.reversed);
+  }
+
   final entries = <ImportedServiceEntry>[];
   for (final profile in rawProfiles) {
     enforceEntryCap(entries.length);
     final folderPath = resolveGroupPath(profile.group);
 
-    ImportedEndpoint? jump;
+    var jumps = const <ImportedEndpoint>[];
     ImportedServiceIssue? issue = profile.endpoint == null
         ? ImportedServiceIssue.invalidEndpoint
         : null;
 
     final jumpRef = profile.jumpHost?.trim();
     if (issue == null && jumpRef != null && jumpRef.isNotEmpty) {
-      final target =
-          byId[jumpRef.toLowerCase()] ?? byName[jumpRef.toLowerCase()];
-      if (target != null) {
-        if (target == profile ||
-            (target.jumpHost != null && target.jumpHost!.trim().isNotEmpty) ||
-            target.endpoint == null) {
-          issue = ImportedServiceIssue.unsupportedProxy;
-        } else {
-          jump = target.endpoint;
-        }
+      final resolved = resolveTabbyJumps(profile);
+      if (resolved == null) {
+        issue = ImportedServiceIssue.unsupportedProxy;
       } else {
-        final spec = parseHostSpec(jumpRef);
-        if (spec != null) {
-          jump = ImportedEndpoint.tryCreate(
-            alias: spec.host,
-            hostname: spec.host,
-            username: spec.user ?? localUsername,
-            port: spec.port ?? 22,
-          );
-        }
-        if (jump == null) {
-          issue = ImportedServiceIssue.unsupportedProxy;
-        }
+        jumps = resolved;
       }
     }
 
@@ -145,7 +170,7 @@ SshToolImportPreview parseTabbyImport(
         name: profile.name,
         source: SshImportSource.tabby,
         endpoint: profile.endpoint,
-        jump: jump,
+        jumps: jumps,
         folderPath: folderPath,
         issue: issue,
       ),

@@ -1376,4 +1376,240 @@ void main() {
       );
     });
   });
+
+  group('多级跳板网关配置导出与导入', () {
+    test('全量导出导入保留多级网关链路（含 JSON 中子先于父与链路反转重导）', () async {
+      const chained = ConnectionConfiguration(
+        gateways: [
+          // 刻意将子网关放在父网关之前，验证导入按拓扑序恢复。
+          Host(
+            id: 'hop2',
+            name: 'Hop 2',
+            hostname: 'hop2.internal',
+            gatewayId: 'hop1',
+            sortOrder: 0,
+          ),
+          Host(
+            id: 'hop1',
+            name: 'Hop 1',
+            hostname: 'hop1.internal',
+            gatewayId: 'page',
+            sortOrder: 1,
+          ),
+          Host(
+            id: 'page',
+            name: 'Page',
+            hostname: 'page.example',
+            port: 443,
+            gatewayType: GatewayType.page,
+            pageClientId: 'site-a',
+            pageServerFingerprint: 'fp-a',
+            sortOrder: 2,
+          ),
+        ],
+        services: [
+          Host(
+            id: 'app',
+            name: 'App',
+            hostname: 'app.internal',
+            gatewayId: 'hop2',
+          ),
+        ],
+        hostSecrets: {'page': 'page-secret-token', 'hop1': 'hop1-secret'},
+      );
+
+      final source = _Store();
+      late Uint8List archive;
+      try {
+        await source.repository.merge(chained);
+        archive = await source.transfer.exportFile();
+      } finally {
+        await source.db.close();
+      }
+
+      final target = _Store();
+      addTearDown(target.db.close);
+      await target.transfer.importFile(archive);
+      final restored = await target.repository.read();
+      final byId = {for (final g in restored.gateways) g.id: g};
+      expect(byId['page']!.gatewayId, isNull);
+      expect(byId['hop1']!.gatewayId, 'page');
+      expect(byId['hop2']!.gatewayId, 'hop1');
+      expect(restored.services.single.gatewayId, 'hop2');
+      expect(restored.hostSecrets['page'], 'page-secret-token');
+      expect(restored.hostSecrets['hop1'], 'hop1-secret');
+
+      // 反转已有 SSH 网关的父子关系（hop1 -> hop2 变为 hop2 -> hop1）也能在事务中无环重导。
+      await target.repository.merge(
+        const ConnectionConfiguration(
+          gateways: [
+            Host(
+              id: 'hop1',
+              name: 'Hop 1',
+              hostname: 'hop1.internal',
+              gatewayId: 'hop2',
+            ),
+            Host(
+              id: 'hop2',
+              name: 'Hop 2',
+              hostname: 'hop2.internal',
+              gatewayId: 'page',
+            ),
+            Host(
+              id: 'page',
+              name: 'Page',
+              hostname: 'page.example',
+              port: 443,
+              gatewayType: GatewayType.page,
+              pageClientId: 'site-a',
+              pageServerFingerprint: 'fp-a',
+            ),
+          ],
+        ),
+      );
+      final reversed = {
+        for (final g in (await target.repository.read()).gateways) g.id: g,
+      };
+      expect(reversed['hop2']!.gatewayId, 'page');
+      expect(reversed['hop1']!.gatewayId, 'hop2');
+    });
+
+    test('局部导出服务、叶网关与网关文件夹自动补齐整条上级网关链路和凭据', () async {
+      final source = _Store();
+      late Uint8List serviceArchive;
+      late Uint8List gatewayArchive;
+      late Uint8List folderArchive;
+      try {
+        await source.repository.merge(
+          const ConnectionConfiguration(
+            gatewayFolders: [Folder(id: 'gf', name: 'Inner')],
+            gateways: [
+              Host(
+                id: 'page',
+                name: 'Page',
+                hostname: 'page.example',
+                port: 443,
+                gatewayType: GatewayType.page,
+                pageClientId: 'site-a',
+                pageServerFingerprint: 'fp-a',
+              ),
+              Host(
+                id: 'hop1',
+                name: 'Hop 1',
+                hostname: 'hop1.internal',
+                gatewayId: 'page',
+                identityId: 'id-hop1',
+              ),
+              Host(
+                id: 'hop2',
+                name: 'Hop 2',
+                hostname: 'hop2.internal',
+                folderId: 'gf',
+                gatewayId: 'hop1',
+              ),
+            ],
+            identities: [
+              Identity(
+                id: 'id-hop1',
+                name: 'Hop1 Auth',
+                username: 'ops',
+                authType: AuthType.password,
+              ),
+            ],
+            identitySecrets: {'id-hop1': 'hop1-id-secret'},
+            hostSecrets: {'page': 'page-secret'},
+            services: [
+              Host(
+                id: 'svc',
+                name: 'Internal App',
+                hostname: 'app.internal',
+                gatewayId: 'hop2',
+              ),
+            ],
+          ),
+        );
+        serviceArchive = await source.transfer.exportFile(
+          null,
+          const ConfigurationExportScope.service('svc'),
+        );
+        gatewayArchive = await source.transfer.exportFile(
+          null,
+          const ConfigurationExportScope.gateway('hop2'),
+        );
+        folderArchive = await source.transfer.exportFile(
+          null,
+          const ConfigurationExportScope.gatewayFolder('gf'),
+        );
+      } finally {
+        await source.db.close();
+      }
+
+      for (final archive in [serviceArchive, gatewayArchive, folderArchive]) {
+        final target = _Store();
+        try {
+          await target.transfer.importFile(archive);
+          final imported = await target.repository.read();
+          expect(
+            imported.gateways.map((g) => g.id),
+            unorderedEquals(['page', 'hop1', 'hop2']),
+          );
+          expect(
+            imported.gateways.singleWhere((g) => g.id == 'hop2').gatewayId,
+            'hop1',
+          );
+          expect(
+            imported.gateways.singleWhere((g) => g.id == 'hop1').gatewayId,
+            'page',
+          );
+          expect(imported.identitySecrets['id-hop1'], 'hop1-id-secret');
+          expect(imported.hostSecrets['page'], 'page-secret');
+        } finally {
+          await target.db.close();
+        }
+      }
+    });
+
+    test('拒绝包含环路、Page 上级、缺失上级或超过 5 级的非法网关配置', () async {
+      final store = _Store();
+      addTearDown(store.db.close);
+      for (final invalid in [
+        const ConnectionConfiguration(
+          gateways: [
+            Host(id: 'a', name: 'A', hostname: 'a.test', gatewayId: 'b'),
+            Host(id: 'b', name: 'B', hostname: 'b.test', gatewayId: 'a'),
+          ],
+        ),
+        const ConnectionConfiguration(
+          gateways: [
+            Host(id: 'a', name: 'A', hostname: 'a.test', gatewayId: 'missing'),
+          ],
+        ),
+        const ConnectionConfiguration(
+          gateways: [
+            Host(id: 'a', name: 'A', hostname: 'a.test'),
+            Host(
+              id: 'p',
+              name: 'P',
+              hostname: 'p.test',
+              gatewayType: GatewayType.page,
+              gatewayId: 'a',
+            ),
+          ],
+        ),
+        const ConnectionConfiguration(
+          gateways: [
+            Host(id: 'g1', name: '1', hostname: '1.test'),
+            Host(id: 'g2', name: '2', hostname: '2.test', gatewayId: 'g1'),
+            Host(id: 'g3', name: '3', hostname: '3.test', gatewayId: 'g2'),
+            Host(id: 'g4', name: '4', hostname: '4.test', gatewayId: 'g3'),
+            Host(id: 'g5', name: '5', hostname: '5.test', gatewayId: 'g4'),
+            Host(id: 'g6', name: '6', hostname: '6.test', gatewayId: 'g5'),
+          ],
+        ),
+      ]) {
+        await expectLater(store.repository.merge(invalid), _configurationError);
+      }
+      expect(await store.repository.gateways.getAll(), isEmpty);
+    });
+  });
 }

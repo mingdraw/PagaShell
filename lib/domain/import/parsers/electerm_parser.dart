@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../gateways/gateway_chain.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import 'parser_helpers.dart';
@@ -134,18 +135,27 @@ SshToolImportPreview parseElectermImport(
       inlinePassphrase: passphrase,
     );
 
-    ImportedEndpoint? jump;
+    var jumps = const <ImportedEndpoint>[];
     ImportedServiceIssue? issue = endpoint == null
         ? ImportedServiceIssue.invalidEndpoint
         : null;
 
-    final hoppings = asJsonList(bookmark['connectionHoppings']);
+    final rawHoppings = bookmark['connectionHoppings'];
+    final hoppings = asJsonList(rawHoppings);
+    if (issue == null && rawHoppings != null && hoppings == null) {
+      issue = ImportedServiceIssue.unsupportedProxy;
+    }
     if (issue == null && hoppings != null && hoppings.isNotEmpty) {
-      if (hoppings.length > 1) {
+      if (hoppings.length > maxGatewayChainLength) {
         issue = ImportedServiceIssue.unsupportedProxy;
       } else {
-        final hop = asJsonMap(hoppings.first);
-        if (hop != null) {
+        final parsedJumps = <ImportedEndpoint>[];
+        for (final item in hoppings) {
+          final hop = asJsonMap(item);
+          if (hop == null) {
+            issue = ImportedServiceIssue.unsupportedProxy;
+            break;
+          }
           final hopHost = readJsonString(hop, const ['host', 'hostname']) ?? '';
           final hopPort = readJsonPort(hop, const ['port']) ?? 22;
           final hopUser =
@@ -156,7 +166,7 @@ SshToolImportPreview parseElectermImport(
               hopRawKey != null && looksLikeInlinePrivateKey(hopRawKey)
               ? hopRawKey
               : null;
-          jump = ImportedEndpoint.tryCreate(
+          final hopEndpoint = ImportedEndpoint.tryCreate(
             alias: hopHost,
             hostname: hopHost,
             username: hopUser,
@@ -167,9 +177,14 @@ SshToolImportPreview parseElectermImport(
             inlinePrivateKey: hopInlineKey,
             inlinePassphrase: readJsonRawString(hop, const ['passphrase']),
           );
-          if (jump == null) {
+          if (hopEndpoint == null) {
             issue = ImportedServiceIssue.unsupportedProxy;
+            break;
           }
+          parsedJumps.add(hopEndpoint);
+        }
+        if (issue == null) {
+          jumps = parsedJumps;
         }
       }
     }
@@ -184,7 +199,7 @@ SshToolImportPreview parseElectermImport(
         name: title,
         source: SshImportSource.electerm,
         endpoint: endpoint,
-        jump: jump,
+        jumps: jumps,
         folderPath: folderPath,
         note: note,
         plaintextPassword: password != null && password.isNotEmpty

@@ -4229,6 +4229,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         requests: mpsc::UnboundedSender<(String, u32)>,
         target_port: u16,
         allow_forward: bool,
+        expected_host: &'static str,
+        expected_port: u32,
     }
 
     impl server::Handler for GatewayServer {
@@ -4249,8 +4251,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             _: &mut server::Session,
         ) -> Result<(), Self::Error> {
             self.requests.send((host.into(), port)).unwrap();
-            assert_eq!(host, "internal-service.test");
-            assert_eq!(port, 2222);
+            assert_eq!(host, self.expected_host);
+            assert_eq!(port, self.expected_port);
             if self.allow_forward {
                 let mut socket =
                     tokio::net::TcpStream::connect(("127.0.0.1", self.target_port)).await?;
@@ -4264,11 +4266,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         }
     }
 
-    async fn gateway_server(
+    async fn gateway_server_for(
         target_port: u16,
         allow_forward: bool,
+        key_seed: u8,
+        expected_host: &'static str,
+        expected_port: u32,
     ) -> (
         u16,
+        String,
         mpsc::UnboundedReceiver<(String, u32)>,
         tokio::task::JoinHandle<()>,
     ) {
@@ -4277,8 +4283,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let (requests, rx) = mpsc::unbounded_channel();
+        let key = test_key(key_seed);
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config {
-            keys: vec![test_key(43)],
+            keys: vec![key],
             ..Default::default()
         });
         let task = tokio::spawn(async move {
@@ -4290,6 +4298,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     requests,
                     target_port,
                     allow_forward,
+                    expected_host,
+                    expected_port,
                 },
             )
             .await
@@ -4297,6 +4307,25 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 let _ = session.await;
             }
         });
+        (port, fingerprint, rx, task)
+    }
+
+    async fn gateway_server(
+        target_port: u16,
+        allow_forward: bool,
+    ) -> (
+        u16,
+        mpsc::UnboundedReceiver<(String, u32)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (port, _fingerprint, rx, task) = gateway_server_for(
+            target_port,
+            allow_forward,
+            43,
+            "internal-service.test",
+            2222,
+        )
+        .await;
         (port, rx, task)
     }
 
@@ -4507,6 +4536,109 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap()
             .unwrap();
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn chained_multi_hop_ssh_gateways_tunnel_and_disconnect_all_hops() {
+        for outcome in ["success", "cancelled", "denied-at-hop2"] {
+            let (target_port, target_fp, auths, target_task) = local_server().await;
+            let (hop2_port, hop2_fp, mut hop2_requests, hop2_task) = gateway_server_for(
+                target_port,
+                outcome != "denied-at-hop2",
+                44,
+                "internal-service.test",
+                2222,
+            )
+            .await;
+            let (hop1_port, _hop1_fp, mut hop1_requests, hop1_task) =
+                gateway_server_for(hop2_port, true, 43, "hop2.internal", 2202).await;
+
+            let hop1_id = authenticated_gateway(hop1_port).await;
+            let hop2_handshake = ssh_handshake_via_gateway("hop2.internal".into(), 2202, hop1_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                hop1_requests.recv().await.unwrap(),
+                ("hop2.internal".into(), 2202)
+            );
+            assert_eq!(hop2_handshake.fingerprint, hop2_fp);
+            let hop2_id = ssh_authenticate(
+                hop2_handshake.session_id,
+                hop2_handshake.fingerprint,
+                "hop2-user".into(),
+                "test-only".into(),
+            )
+            .await
+            .unwrap();
+
+            let target_handshake =
+                ssh_handshake_via_gateway("internal-service.test".into(), 2222, hop2_id).await;
+            assert_eq!(
+                hop2_requests.recv().await.unwrap(),
+                ("internal-service.test".into(), 2222)
+            );
+
+            if outcome == "denied-at-hop2" {
+                assert!(target_handshake.is_err());
+                assert!(!SESSIONS.lock().await.contains_key(&hop2_id));
+                assert!(!SESSIONS.lock().await.contains_key(&hop1_id));
+                tokio::time::timeout(Duration::from_secs(2), hop2_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), hop1_task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                target_task.abort();
+                continue;
+            }
+
+            let target = target_handshake.unwrap();
+            assert_eq!(target.fingerprint, target_fp);
+            assert_eq!(auths.load(Ordering::SeqCst), 0);
+
+            if outcome == "cancelled" {
+                ssh_disconnect(target.session_id).await.unwrap();
+            } else {
+                let target_id = ssh_authenticate_private_key(
+                    target.session_id,
+                    target_fp,
+                    "test".into(),
+                    openssh(&test_key(7)),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(target_id, target.session_id);
+                assert!(auths.load(Ordering::SeqCst) > 0);
+                assert_eq!(
+                    sftp_canonicalize(target_id, ".".into()).await.unwrap(),
+                    "/gateway-test"
+                );
+                ssh_disconnect(target_id).await.unwrap();
+            }
+
+            assert!(!PENDING_SESSIONS
+                .lock()
+                .await
+                .contains_key(&target.session_id));
+            assert!(!SESSIONS.lock().await.contains_key(&target.session_id));
+            assert!(!SESSIONS.lock().await.contains_key(&hop2_id));
+            assert!(!SESSIONS.lock().await.contains_key(&hop1_id));
+            tokio::time::timeout(Duration::from_secs(2), hop2_task)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), hop1_task)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), target_task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     impl server::Handler for TestServer {

@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
 import '../../domain/proxy/proxy_rule_preview.dart';
 import '../../domain/proxy/proxy_tun.dart';
@@ -141,7 +142,8 @@ class GlobalDynamicProxyController extends GetxController {
   SystemProxyLease? _systemProxyLease;
   ProxyTunLease? _tunLease;
   Map<String, List<String>> _tunControlAddresses = const {};
-  final _sshSessions = <String, ProxyGatewaySession>{};
+  final _sshConnections =
+      <String, ({ProxyGatewaySession session, String controlHostname})>{};
   final _pageGateways = <String, SshGateway>{};
   final _gatewayCancels = <String, Completer<void>>{};
   Completer<void>? _startCancellation;
@@ -220,6 +222,11 @@ class GlobalDynamicProxyController extends GetxController {
 
   /// 读取单个网关在动态代理中心中保存的规则列表。
   List<ProxyRule> rulesOf(String gatewayId) => config.value.rulesFor(gatewayId);
+
+  /// 返回该网关的上级链路（最外层优先）或无效原因。
+  GatewayChainDescription? upstreamChainOf(Host host) => host.gatewayId == null
+      ? null
+      : describeGatewayChain(host.id, _gateways.hosts, upstreamOnly: true);
 
   /// 当前参与全局代理的目标网关（规则模式取已勾选网关；全局模式取指定出口网关）。
   List<Host> get activeRuleGateways => _targetsForConfig(config.value);
@@ -547,7 +554,7 @@ class GlobalDynamicProxyController extends GetxController {
         try {
           await _reconfigureTunLocked(
             configOverride: next,
-            extraControlHosts: [host.hostname],
+            extraControlHosts: [_controlHostnameFor(host)],
           );
         } on Object {
           await _setConfigPreference(current);
@@ -651,7 +658,9 @@ class GlobalDynamicProxyController extends GetxController {
       try {
         await _reconfigureTunLocked(
           configOverride: next,
-          extraControlHosts: [for (final h in targetHosts) h.hostname],
+          extraControlHosts: [
+            for (final h in targetHosts) _controlHostnameFor(h),
+          ],
         );
       } on Object {
         await _setConfigPreference(previous);
@@ -765,6 +774,20 @@ class GlobalDynamicProxyController extends GetxController {
         }
       }
       _checkCancelled(cancel);
+
+      // The parent chain may have changed while credentials were being collected.
+      // Pin the first hop actually used by every live SSH connection before enabling TUN.
+      if (preparedTun != null &&
+          _sshConnections.values.any(
+            (connection) => !_tunControlAddresses.containsKey(
+              normalizeTunControlHostname(connection.controlHostname),
+            ),
+          )) {
+        _tunControlAddresses = await preparedTun.prepareControlHosts(
+          _collectControlHosts(targets, previewUpstream),
+        );
+        _checkCancelled(cancel);
+      }
 
       startedProxy = await _engine.startGlobalProxy(
         current,
@@ -1239,13 +1262,13 @@ class GlobalDynamicProxyController extends GetxController {
     if (enabled) {
       final host = _gateways.hosts.firstWhereOrNull((h) => h.id == gatewayId);
       if (host == null) return;
-      // Anti-loop invariant: punch this gateway's server IP out of TUN routes
-      // BEFORE opening its SSH/Page control connection.
+      // Anti-loop invariant: punch this gateway's outermost hop IP out of TUN
+      // routes BEFORE opening its SSH/Page control connection.
       if (tunActive && _tunLease != null) {
         try {
           await _reconfigureTunLocked(
             configOverride: next,
-            extraControlHosts: [host.hostname],
+            extraControlHosts: [_controlHostnameFor(host)],
           );
         } on Object {
           await _setConfigPreference(current);
@@ -1284,7 +1307,9 @@ class GlobalDynamicProxyController extends GetxController {
     if (host == null) return;
     await _disconnectGatewayLocked(gatewayId);
     if (tunActive && _tunLease != null) {
-      await _reconfigureTunLocked(extraControlHosts: [host.hostname]);
+      await _reconfigureTunLocked(
+        extraControlHosts: [_controlHostnameFor(host)],
+      );
     }
     await _connectGatewayLocked(
       host,
@@ -1390,9 +1415,11 @@ class GlobalDynamicProxyController extends GetxController {
         return true;
       }
 
-      final normalizedHost = normalizeTunControlHostname(
-        resolved.host.hostname,
-      );
+      final controlHostname = tunControlHostnameForGateway(resolved);
+      final normalizedHost = normalizeTunControlHostname(controlHostname);
+      if (tunActive && !_tunControlAddresses.containsKey(normalizedHost)) {
+        await _reconfigureTunLocked(extraControlHosts: [controlHostname]);
+      }
       final directAddresses =
           _tunControlAddresses[normalizedHost] ?? const <String>[];
       HostKeyReview? lastMismatch;
@@ -1401,8 +1428,19 @@ class GlobalDynamicProxyController extends GetxController {
         directAddresses: directAddresses,
         cancelled: effectiveCancel,
         verifyHostKey: (offered) async {
+          final displayGateway =
+              resolved!.chain
+                  .where(
+                    (hop) =>
+                        hop.host.hostname == offered.hostname &&
+                        hop.host.port == offered.port,
+                  )
+                  .firstOrNull
+                  ?.host ??
+              resolved.host;
           final result = await _verifyGatewayHostKey(
-            resolved!.host,
+            host.id,
+            displayGateway,
             offered,
             reviewHostKey: reviewHostKey,
             onMismatch: (review) => lastMismatch = review,
@@ -1423,7 +1461,10 @@ class GlobalDynamicProxyController extends GetxController {
         await sshSession.close();
         return false;
       }
-      _sshSessions[host.id] = sshSession;
+      _sshConnections[host.id] = (
+        session: sshSession,
+        controlHostname: controlHostname,
+      );
       _setGatewayRuntime(
         host.id,
         ProxyGatewayRuntime(
@@ -1452,23 +1493,34 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   Future<SshGateway?> _resolveSavedCredentialsSilently(Host endpoint) async {
-    if (endpoint.gatewayType == GatewayType.page) {
-      final token = await _gateways.passwordOf(endpoint.id);
-      if (token == null || token.isEmpty) return null;
-      return SshGateway.page(host: endpoint, token: token);
+    final allGateways = _gateways.hosts.any((g) => g.id == endpoint.id)
+        ? _gateways.hosts.toList(growable: false)
+        : await _gateways.loadAll();
+    final chain = resolveGatewayChain(endpoint.id, allGateways);
+    SshGateway? current;
+    for (final hop in chain) {
+      if (hop.gatewayType == GatewayType.page) {
+        final token = await _gateways.passwordOf(hop.id);
+        if (token == null || token.isEmpty) return null;
+        current = SshGateway.page(host: hop, token: token);
+      } else {
+        if (hop.identityId != null && hop.identityId!.isNotEmpty) {
+          return null;
+        }
+        final password = await _gateways.passwordOf(hop.id);
+        if (password == null) return null;
+        current = SshGateway(
+          host: hop,
+          credentials: SshCredentials.password(password),
+          gateway: current,
+        );
+      }
     }
-    if (endpoint.identityId != null && endpoint.identityId!.isNotEmpty) {
-      return null;
-    }
-    final password = await _gateways.passwordOf(endpoint.id);
-    if (password == null) return null;
-    return SshGateway(
-      host: endpoint,
-      credentials: SshCredentials.password(password),
-    );
+    return current;
   }
 
   Future<bool> _verifyGatewayHostKey(
+    String runtimeGatewayId,
     Host gateway,
     SshHostKey offered, {
     GatewayHostKeyReviewer? reviewHostKey,
@@ -1485,8 +1537,8 @@ class GlobalDynamicProxyController extends GetxController {
     if (review.hasChanged) onMismatch?.call(review);
     if (reviewHostKey == null) return false;
     _setGatewayRuntime(
-      gateway.id,
-      runtimeOf(gateway.id).copyWith(
+      runtimeGatewayId,
+      runtimeOf(runtimeGatewayId).copyWith(
         phase: ProxyGatewayPhase.hostKeyPending,
         hostKeyReview: review,
       ),
@@ -1512,11 +1564,13 @@ class GlobalDynamicProxyController extends GetxController {
     ProxyGatewaySession session,
     Object? err,
   ) {
-    if (_disposed || !identical(_sshSessions[gatewayId], session)) return;
+    if (_disposed || !identical(_sshConnections[gatewayId]?.session, session)) {
+      return;
+    }
     unawaited(
       _enqueue(() async {
-        if (!identical(_sshSessions[gatewayId], session)) return;
-        _sshSessions.remove(gatewayId);
+        if (!identical(_sshConnections[gatewayId]?.session, session)) return;
+        _sshConnections.remove(gatewayId);
         if (!isRunning || _proxySession == null) return;
         _setGatewayRuntime(
           gatewayId,
@@ -1527,7 +1581,15 @@ class GlobalDynamicProxyController extends GetxController {
         );
         // Fail-closed: keep gateway rules in Rust without a live binding so
         // matching traffic returns 502 instead of leaking directly.
-        await _syncRustRoutesLocked();
+        try {
+          await _syncRustRoutesLocked();
+          if (tunActive && _tunLease != null) {
+            await _reconfigureTunLocked();
+            await _syncRustRoutesLocked();
+          }
+        } on Object catch (err) {
+          error.value = _messageOf(err);
+        }
       }),
     );
   }
@@ -1594,7 +1656,7 @@ class GlobalDynamicProxyController extends GetxController {
     final cancel = _gatewayCancels.remove(gatewayId);
     if (cancel != null && !cancel.isCompleted) cancel.complete();
     _pageGateways.remove(gatewayId);
-    final ssh = _sshSessions.remove(gatewayId);
+    final ssh = _sshConnections.remove(gatewayId)?.session;
     if (ssh != null) {
       try {
         await ssh.close();
@@ -1610,11 +1672,11 @@ class GlobalDynamicProxyController extends GetxController {
     }
     _gatewayCancels.clear();
     _pageGateways.clear();
-    final sessions = _sshSessions.values.toList();
-    _sshSessions.clear();
-    for (final session in sessions) {
+    final connections = _sshConnections.values.toList();
+    _sshConnections.clear();
+    for (final connection in connections) {
       try {
-        await session.close();
+        await connection.session.close();
       } on Object {
         // Ignore teardown errors during shutdown.
       }
@@ -1637,12 +1699,18 @@ class GlobalDynamicProxyController extends GetxController {
     ],
   );
 
+  String _controlHostnameFor(Host host) =>
+      resolveTunControlHostname(host, _gateways.hosts);
+
   List<String> _collectControlHosts(
     List<Host> targets,
     UpstreamProxyConfig? upstream, {
     Iterable<String> extra = const [],
   }) => <String>{
-    for (final host in targets) host.hostname,
+    for (final host in targets) _controlHostnameFor(host),
+    // Editing the parent chain doesn't move an already authenticated socket.
+    // Keep its real first hop out of the TUN until that connection closes.
+    for (final connection in _sshConnections.values) connection.controlHostname,
     if (upstream != null) ...upstream.hostnames,
     ...extra,
   }.toList(growable: false);
@@ -1655,7 +1723,7 @@ class GlobalDynamicProxyController extends GetxController {
       ProxyGatewayRoute(
         gatewayId: host.id,
         rules: cfg.rulesFor(host.id),
-        sshSession: _sshSessions[host.id],
+        sshSession: _sshConnections[host.id]?.session,
         pageGateway: _pageGateways[host.id],
       ),
   ];

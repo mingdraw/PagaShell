@@ -401,7 +401,7 @@ class SshToolImportService {
         .map((identity) => identity.name.toLowerCase())
         .toSet();
 
-    final savedGateways = <(String, String?), String>{};
+    final savedGateways = <(String, String?, String?), String>{};
     final stamp = DateTime.now().microsecondsSinceEpoch;
     var sequence = 0;
     var imported = 0;
@@ -449,7 +449,7 @@ class SshToolImportService {
       return current;
     }
 
-    Future<String?> saveKey(
+    Future<({String id, String nameLower})?> saveKey(
       ImportedEndpoint endpoint,
       String name,
       SshImportSource source,
@@ -468,13 +468,15 @@ class SshToolImportService {
             identities.isNameTaken(identityName)) {
           identityName = '$name · $suffixLabel (${suffix++})';
         }
-        takenIdentityNames.add(identityName.toLowerCase());
-        return (await identities.saveWithPrivateKey(
+        final saved = await identities.saveWithPrivateKey(
           name: identityName,
           username: endpoint.username,
           privateKey: keyContent,
           passphrase: path == null ? endpoint.inlinePassphrase : null,
-        )).id;
+        );
+        final nameLower = identityName.toLowerCase();
+        takenIdentityNames.add(nameLower);
+        return (id: saved.id, nameLower: nameLower);
       } on Object {
         // Never log key contents or decoder exceptions.
         failedKeys++;
@@ -526,27 +528,27 @@ class SshToolImportService {
 
       final hostName = _uniqueName(entry.name, folderNames);
       final hostId = 'host-import-$stamp-${sequence++}';
-      String? gatewayId;
-      String? newGatewayId;
-      String? newGatewayKeyId;
-      String? newHostKeyId;
+      String? parentGatewayId;
+      final createdGateways = <({String id, String nameLower})>[];
+      final createdIdentities = <({String id, String nameLower})>[];
+      final pendingCacheEntries = <((String, String?, String?), String)>[];
       var savedHostPassword = false;
-      (String, String?)? gatewayCacheKey;
 
       try {
-        if (entry.jump case final jump?) {
+        for (final jump in entry.jumps) {
           final keyPath = approvedKeyPaths[jump];
           final inlineHint = importInlineKeys && jump.inlinePrivateKey != null
-              ? 'inline:${jump.alias}'
+              ? 'inline:${jump.inlinePrivateKey}\u0000${jump.inlinePassphrase ?? ''}'
               : null;
           final cacheKeyPart = keyPath ?? inlineHint;
-          gatewayCacheKey = (jump.address, cacheKeyPart);
-          gatewayId = savedGateways[gatewayCacheKey];
-          if (gatewayId == null && cacheKeyPart == null) {
-            gatewayId = existingGateways
+          final cacheKey = (jump.address, cacheKeyPart, parentGatewayId);
+          var hopGatewayId = savedGateways[cacheKey];
+          if (hopGatewayId == null && cacheKeyPart == null) {
+            hopGatewayId = existingGateways
                 .where(
                   (host) =>
                       host.gatewayType == GatewayType.ssh &&
+                      host.gatewayId == parentGatewayId &&
                       host.name == jump.alias &&
                       host.hostname == jump.hostname &&
                       host.port == jump.port &&
@@ -555,24 +557,35 @@ class SshToolImportService {
                 .firstOrNull
                 ?.id;
           }
-          if (gatewayId == null) {
+          if (hopGatewayId == null) {
             final gwName = _uniqueName(jump.alias, gatewayNames);
-            newGatewayKeyId = await saveKey(jump, gwName, entry.source);
+            final newGatewayKey = await saveKey(jump, gwName, entry.source);
+            if (newGatewayKey != null) {
+              createdIdentities.add(newGatewayKey);
+            }
             final gateway = Host(
               id: 'gateway-import-$stamp-${sequence++}',
               name: gwName,
               hostname: jump.hostname,
               port: jump.port,
               username: jump.username,
-              identityId: newGatewayKeyId,
+              identityId: newGatewayKey?.id,
+              gatewayId: parentGatewayId,
             );
             await gateways.save(gateway);
-            gatewayNames.add(gwName.toLowerCase());
-            gatewayId = newGatewayId = gateway.id;
+            final nameLower = gwName.toLowerCase();
+            gatewayNames.add(nameLower);
+            createdGateways.add((id: gateway.id, nameLower: nameLower));
+            hopGatewayId = gateway.id;
           }
+          pendingCacheEntries.add((cacheKey, hopGatewayId));
+          parentGatewayId = hopGatewayId;
         }
 
-        newHostKeyId = await saveKey(endpoint, hostName, entry.source);
+        final newHostKey = await saveKey(endpoint, hostName, entry.source);
+        if (newHostKey != null) {
+          createdIdentities.add(newHostKey);
+        }
         await hosts.save(
           Host(
             id: hostId,
@@ -583,14 +596,14 @@ class SshToolImportService {
             note: entry.note,
             tags: entry.tags,
             folderId: targetFolderId,
-            identityId: newHostKeyId,
-            gatewayId: gatewayId,
+            identityId: newHostKey?.id,
+            gatewayId: parentGatewayId,
           ),
         );
 
         final password = entry.plaintextPassword;
         if (importPasswords &&
-            newHostKeyId == null &&
+            newHostKey == null &&
             password != null &&
             password.isNotEmpty) {
           try {
@@ -601,8 +614,8 @@ class SshToolImportService {
           }
         }
 
-        if (gatewayCacheKey != null && gatewayId != null) {
-          savedGateways[gatewayCacheKey] = gatewayId;
+        for (final (cacheKey, id) in pendingCacheEntries) {
+          savedGateways[cacheKey] = id;
         }
         folderNames.add(hostName.toLowerCase());
         imported++;
@@ -610,14 +623,25 @@ class SshToolImportService {
         if (savedHostPassword) {
           await removeUnused(() => hosts.clearPassword(hostId));
         }
-        if (newGatewayId case final id?) {
-          await removeUnused(() => gateways.remove(id));
+        for (final created in createdGateways.reversed) {
+          var removed = false;
+          await removeUnused(() async {
+            await gateways.remove(created.id);
+            removed = true;
+          });
+          if (removed) {
+            gatewayNames.remove(created.nameLower);
+          }
         }
-        if (newGatewayKeyId case final id?) {
-          await removeUnused(() => identities.remove(id));
-        }
-        if (newHostKeyId case final id?) {
-          await removeUnused(() => identities.remove(id));
+        for (final created in createdIdentities.reversed) {
+          var removed = false;
+          await removeUnused(() async {
+            await identities.remove(created.id);
+            removed = true;
+          });
+          if (removed) {
+            takenIdentityNames.remove(created.nameLower);
+          }
         }
         failed++;
       }

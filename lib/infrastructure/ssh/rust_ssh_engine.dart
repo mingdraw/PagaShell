@@ -80,9 +80,11 @@ class RustSshEngine
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
   }) async {
+    gateway.chain;
     final session = await _connect(
       gateway.host,
       gateway.credentials,
+      gateway: gateway.gateway,
       verifyHostKey: verifyHostKey,
       cancelled: cancelled,
       directAddresses: directAddresses,
@@ -162,14 +164,19 @@ class RustSshEngine
     try {
       checkCancelled();
       if (gateway == null) throw const SshEngineException('所选网关不可用');
+      final chain = gateway.chain;
       if (gateway.host.gatewayType == GatewayType.ssh) {
-        final hostname = normalizeTunControlHostname(gateway.host.hostname);
+        final outermost = chain.first;
+        final hostname = normalizeTunControlHostname(outermost.host.hostname);
         sshGateway = await _connect(
           gateway.host,
           gateway.credentials,
+          gateway: gateway.gateway,
           verifyHostKey: verifyHostKey,
           cancelled: cancelled,
-          directAddresses: tunControlAddresses[hostname] ?? const [],
+          directAddresses: outermost.host.gatewayType == GatewayType.ssh
+              ? (tunControlAddresses[hostname] ?? const [])
+              : const [],
         ) as _RustEngineSession;
       }
       checkCancelled();
@@ -250,8 +257,11 @@ class RustSshEngine
     if (host.isDesktop) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
-    if (gateway?.host.isDesktop ?? false) {
-      throw const SshEngineException('网关支持 SSH 或 Page 类型');
+    final hops = gateway?.chain ?? const <SshGateway>[];
+    for (final hop in hops) {
+      if (hop.host.isDesktop) {
+        throw const SshEngineException('网关支持 SSH 或 Page 类型');
+      }
     }
     final ownedIds = <int>{};
     var wasCancelled = false;
@@ -271,12 +281,18 @@ class RustSshEngine
       if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
         throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
       }
+      for (var i = 0; i < hops.length; i++) {
+        final expectedParentId = hops[i].host.gatewayId;
+        if (expectedParentId != null &&
+            (i == 0 || hops[i - 1].host.id != expectedParentId)) {
+          throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
+        }
+      }
       if (verifyHostKey == null) {
         throw const SshEngineException('未配置主机密钥校验，已拒绝连接');
       }
       Future<rust.SshHandshake> handshakeDirect(Host endpoint) async {
-        final addresses =
-            identical(endpoint, host) && directAddresses.isNotEmpty
+        final addresses = directAddresses.isNotEmpty
             ? directAddresses
             : [endpoint.hostname];
         AnyhowException? lastError;
@@ -345,19 +361,28 @@ class RustSshEngine
         return sessionId;
       }
 
-      int? gatewayId;
-      if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
-        gatewayId = await connectEndpoint(gateway.host, gateway.credentials);
+      int? prevSshId;
+      page.PageGateway? pendingPageGateway;
+      for (final hop in hops) {
+        if (hop.host.gatewayType == GatewayType.page) {
+          pendingPageGateway = _pageSettings(hop);
+        } else {
+          prevSshId = await connectEndpoint(
+            hop.host,
+            hop.credentials,
+            gatewayId: prevSshId,
+            pageGateway: pendingPageGateway,
+          );
+          pendingPageGateway = null;
+        }
       }
       final sessionId = await connectEndpoint(
         host,
         credentials,
-        gatewayId: gatewayId,
-        pageGateway: gateway?.host.gatewayType == GatewayType.page
-            ? _pageSettings(gateway!)
-            : null,
+        gatewayId: prevSshId,
+        pageGateway: pendingPageGateway,
       );
-      // Rust 目标会话接管网关的生命周期，关闭目标时一并关闭网关。
+      // Rust 目标会话接管网关链路的生命周期，关闭目标时沿上级递归关闭全部跳板。
       ownedIds.clear();
       return _RustEngineSession(sessionId);
     } on SshEngineException {
@@ -414,8 +439,17 @@ class RustRdpEngine implements RdpEngine {
     if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
       throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
     }
-    if (gateway?.host.isDesktop ?? false) {
-      throw const SshEngineException('网关支持 SSH 或 Page 类型');
+    final hops = gateway?.chain ?? const <SshGateway>[];
+    for (var i = 0; i < hops.length; i++) {
+      final hop = hops[i];
+      if (hop.host.isDesktop) {
+        throw const SshEngineException('网关支持 SSH 或 Page 类型');
+      }
+      final expectedParentId = hop.host.gatewayId;
+      if (expectedParentId != null &&
+          (i == 0 || hops[i - 1].host.id != expectedParentId)) {
+        throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
+      }
     }
     _RustEngineSession? sshGateway;
     int? id;
@@ -456,6 +490,7 @@ class RustRdpEngine implements RdpEngine {
         sshGateway = await const RustSshEngine().connect(
           gateway.host,
           gateway.credentials,
+          gateway: gateway.gateway,
           verifyHostKey: verifyHostKey,
           cancelled: cancelled,
         ) as _RustEngineSession;
@@ -583,8 +618,17 @@ class RustVncEngine implements VncEngine {
     if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
       throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
     }
-    if (gateway?.host.isDesktop ?? false) {
-      throw const SshEngineException('网关支持 SSH 或 Page 类型');
+    final hops = gateway?.chain ?? const <SshGateway>[];
+    for (var i = 0; i < hops.length; i++) {
+      final hop = hops[i];
+      if (hop.host.isDesktop) {
+        throw const SshEngineException('网关支持 SSH 或 Page 类型');
+      }
+      final expectedParentId = hop.host.gatewayId;
+      if (expectedParentId != null &&
+          (i == 0 || hops[i - 1].host.id != expectedParentId)) {
+        throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
+      }
     }
     _RustEngineSession? sshGateway;
     int? id;
@@ -623,6 +667,7 @@ class RustVncEngine implements VncEngine {
         sshGateway = await const RustSshEngine().connect(
           gateway.host,
           gateway.credentials,
+          gateway: gateway.gateway,
           verifyHostKey: verifyHostKey,
           cancelled: cancelled,
         ) as _RustEngineSession;

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../gateways/gateway_chain.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import 'parser_helpers.dart';
@@ -184,23 +185,38 @@ _TableChunk _parseHostCsv(
       inlinePrivateKey: inlineKey,
     );
 
-    ImportedEndpoint? jump;
+    var jumps = const <ImportedEndpoint>[];
     ImportedServiceIssue? issue = endpoint == null
         ? ImportedServiceIssue.invalidEndpoint
         : null;
     final jumpRaw = cell(row, jumpCol);
-    if (issue == null && jumpRaw.isNotEmpty) {
-      final gwSpec = parseHostSpec(jumpRaw);
-      if (gwSpec != null) {
-        jump = ImportedEndpoint.tryCreate(
-          alias: gwSpec.host,
-          hostname: gwSpec.host,
-          username: gwSpec.user ?? localUsername,
-          port: gwSpec.port ?? 22,
-        );
-      }
-      if (jump == null) {
+    if (issue == null &&
+        jumpRaw.isNotEmpty &&
+        jumpRaw.toLowerCase() != 'none') {
+      final parts = jumpRaw.split(',');
+      if (parts.length > maxGatewayChainLength) {
         issue = ImportedServiceIssue.unsupportedProxy;
+      } else {
+        final parsedJumps = <ImportedEndpoint>[];
+        for (final part in parts) {
+          final gwSpec = parseHostSpec(part.trim());
+          final hop = gwSpec == null
+              ? null
+              : ImportedEndpoint.tryCreate(
+                  alias: gwSpec.host,
+                  hostname: gwSpec.host,
+                  username: gwSpec.user ?? localUsername,
+                  port: gwSpec.port ?? 22,
+                );
+          if (hop == null) {
+            issue = ImportedServiceIssue.unsupportedProxy;
+            break;
+          }
+          parsedJumps.add(hop);
+        }
+        if (issue == null) {
+          jumps = parsedJumps;
+        }
       }
     }
 
@@ -209,7 +225,7 @@ _TableChunk _parseHostCsv(
         name: name,
         source: source,
         endpoint: endpoint,
-        jump: jump,
+        jumps: jumps,
         folderPath: folderPath,
         note: note,
         tags: List.unmodifiable(tags),

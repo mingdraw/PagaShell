@@ -5,6 +5,7 @@ import 'package:drift/drift.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/entities/rdp_drive_mapping.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/repositories/host_repository.dart';
 import 'app_database.dart';
 
@@ -81,11 +82,13 @@ class DriftHostRepository implements HostRepository {
             .getSingleOrNull();
     if (otherGroup != null) throw StateError('服务与网关不能使用相同标识');
     if (gateways && host.isDesktop) throw StateError('网关支持 SSH 或 Page 类型');
-    if (gateways && host.gatewayId != null) {
-      throw ArgumentError('网关不能引用其他网关');
-    }
     final gatewayId = host.gatewayId;
-    if (gatewayId != null) {
+    if (gateways) {
+      if (gatewayId != null) {
+        final existingGateways = await getAll();
+        validateGatewayParent(gateway: host, allGateways: existingGateways);
+      }
+    } else if (gatewayId != null) {
       final gateway =
           await (_db.select(_db.hosts)..where(
                 (h) =>
@@ -139,8 +142,11 @@ class DriftHostRepository implements HostRepository {
       final references = await (_db.select(
         _db.hosts,
       )..where((h) => h.gatewayId.equals(id))).get();
-      if (references.isNotEmpty) {
+      if (references.any((row) => !row.isGateway)) {
         throw StateError('网关正在被服务使用，请先修改服务的网关配置');
+      }
+      if (references.isNotEmpty) {
+        throw StateError('网关正在被其他网关引用，请先修改对应网关的上级网关配置');
       }
     }
     await (_db.delete(

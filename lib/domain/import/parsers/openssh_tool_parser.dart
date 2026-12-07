@@ -21,7 +21,7 @@ SshToolImportPreview parseOpenSshToolImport(
           name: entry.alias,
           source: SshImportSource.openSsh,
           endpoint: _mapEndpoint(entry.endpoint),
-          jump: _mapEndpoint(entry.jump),
+          jumps: [for (final hop in entry.jumps) _mapEndpoint(hop)!],
           issue: switch (entry.issue) {
             SshConfigIssue.invalidEndpoint =>
               ImportedServiceIssue.invalidEndpoint,

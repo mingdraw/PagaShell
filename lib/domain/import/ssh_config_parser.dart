@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../gateways/gateway_chain.dart';
+
 class SshConfigEndpoint {
   const SshConfigEndpoint({
     required this.alias,
@@ -19,15 +21,32 @@ class SshConfigEndpoint {
     final host = hostname.contains(':') ? '[$hostname]' : hostname;
     return '$username@$host:$port';
   }
+
+  bool _sameLoginAs(SshConfigEndpoint other) =>
+      hostname.toLowerCase() == other.hostname.toLowerCase() &&
+      username == other.username &&
+      port == other.port;
 }
 
 enum SshConfigIssue { invalidEndpoint, unsupportedProxy }
 
 class SshConfigEntry {
-  const SshConfigEntry(this.alias, {this.endpoint, this.jump, this.issue});
+  const SshConfigEntry(
+    this.alias, {
+    this.endpoint,
+    this.jumps = const [],
+    this.issue,
+  });
+
   final String alias;
   final SshConfigEndpoint? endpoint;
-  final SshConfigEndpoint? jump;
+
+  /// Ordered jump hosts from outermost (first hop) to innermost.
+  final List<SshConfigEndpoint> jumps;
+
+  /// Innermost jump host for single-hop backward compatibility.
+  SshConfigEndpoint? get jump => jumps.isEmpty ? null : jumps.last;
+
   final SshConfigIssue? issue;
 }
 
@@ -155,35 +174,86 @@ class SshConfigParser {
       );
     }
 
+    List<SshConfigEndpoint>? resolveJumps(
+      _SshOptions options,
+      Set<String> visiting,
+    ) {
+      final proxy = options.proxy;
+      if (proxy == null) return const [];
+      if (proxy.$1 != 'proxyjump') return null;
+      if (visiting.length > maxGatewayChainLength) return null;
+      final specs = _parseJumpList(proxy.$2);
+      if (specs == null ||
+          specs.isEmpty ||
+          specs.length > maxGatewayChainLength) {
+        return null;
+      }
+
+      final chain = <SshConfigEndpoint>[];
+      final seenEndpoints = <(String, String)>{};
+      for (var i = 0; i < specs.length; i++) {
+        final spec = specs[i];
+        final lowerHost = spec.host.toLowerCase();
+        if (visiting.contains(lowerHost)) return null;
+        final hopAlias = aliases[lowerHost] ?? spec.host;
+        final hopOptions = optionsFor(hopAlias);
+        final hopEndpoint = endpointFor(
+          hopAlias,
+          hopOptions,
+          username: spec.user,
+          port: spec.port,
+        );
+        if (hopEndpoint == null) return null;
+
+        if (i == 0) {
+          // OpenSSH honors ProxyJump on the outermost hop of a comma-separated
+          // ProxyJump list; subsequent hops receive -J for preceding hops,
+          // overriding their own ProxyJump directive.
+          final upstream = resolveJumps(hopOptions, {...visiting, lowerHost});
+          if (upstream == null) return null;
+          for (final item in upstream) {
+            if (!seenEndpoints.add((item.alias.toLowerCase(), item.address))) {
+              return null;
+            }
+            chain.add(item);
+          }
+        } else if (hopOptions.proxy?.$1 == 'proxycommand') {
+          return null;
+        }
+
+        if (chain.isNotEmpty && chain.last._sameLoginAs(hopEndpoint)) {
+          return null;
+        }
+        if (!seenEndpoints.add((
+          hopEndpoint.alias.toLowerCase(),
+          hopEndpoint.address,
+        ))) {
+          return null;
+        }
+        chain.add(hopEndpoint);
+        if (chain.length > maxGatewayChainLength) return null;
+      }
+      return List.unmodifiable(chain);
+    }
+
     SshConfigEntry resolve(String alias) {
       final options = optionsFor(alias);
       final endpoint = endpointFor(alias, options);
       if (endpoint == null) {
         return SshConfigEntry(alias, issue: SshConfigIssue.invalidEndpoint);
       }
-      final proxy = options.proxy;
-      if (proxy == null) return SshConfigEntry(alias, endpoint: endpoint);
-      final jumpSpec = proxy.$1 == 'proxyjump' ? _parseJump(proxy.$2) : null;
-      SshConfigEndpoint? jump;
-      if (jumpSpec != null &&
-          jumpSpec.host.toLowerCase() != alias.toLowerCase()) {
-        final jumpAlias = aliases[jumpSpec.host.toLowerCase()] ?? jumpSpec.host;
-        final jumpOptions = optionsFor(jumpAlias);
-        if (jumpOptions.proxy == null) {
-          jump = endpointFor(
-            jumpAlias,
-            jumpOptions,
-            username: jumpSpec.user,
-            port: jumpSpec.port,
-          );
-        }
+      final jumps = resolveJumps(options, {alias.toLowerCase()});
+      // Compare the resolved endpoints: distinct aliases can still refer to
+      // the same login, and OpenSSH rejects that final ProxyJump loop.
+      if (jumps == null ||
+          (jumps.isNotEmpty && jumps.last._sameLoginAs(endpoint))) {
+        return SshConfigEntry(
+          alias,
+          endpoint: endpoint,
+          issue: SshConfigIssue.unsupportedProxy,
+        );
       }
-      return SshConfigEntry(
-        alias,
-        endpoint: endpoint,
-        jump: jump,
-        issue: jump == null ? SshConfigIssue.unsupportedProxy : null,
-      );
+      return SshConfigEntry(alias, endpoint: endpoint, jumps: jumps);
     }
 
     return SshConfigPreview(
@@ -192,11 +262,26 @@ class SshConfigParser {
     );
   }
 
+  static List<({String host, String? user, int? port})>? _parseJumpList(
+    String value,
+  ) {
+    if (value.isEmpty) return null;
+    final specs = <({String host, String? user, int? port})>[];
+    for (final part in value.split(',')) {
+      final spec = _parseJump(part);
+      if (spec == null) return null;
+      specs.add(spec);
+    }
+    return specs;
+  }
+
   static ({String host, String? user, int? port})? _parseJump(String value) {
-    if (value.isEmpty || value.contains(',')) return null;
-    final uri = Uri.tryParse(
-      value.startsWith('ssh://') ? value : 'ssh://$value',
-    );
+    if (value.isEmpty || value.contains(',') || value.toLowerCase() == 'none') {
+      return null;
+    }
+    final hasScheme =
+        value.length >= 6 && value.substring(0, 6).toLowerCase() == 'ssh://';
+    final uri = Uri.tryParse(hasScheme ? value : 'ssh://$value');
     if (uri == null ||
         uri.path.isNotEmpty ||
         uri.hasQuery ||

@@ -78,16 +78,16 @@ enum SshImportSource {
     SshImportSource.putty =>
       '选择从注册表导出的 PuTTY / KiTTY .reg 文件，支持十六进制端口与 KiTTY 分组。',
     SshImportSource.mobaxterm =>
-      '选择 MobaXterm 导出的 .mxtsessions 或 MobaXterm.ini，支持目录分组与单跳网关。',
+      '选择 MobaXterm 导出的 .mxtsessions 或 MobaXterm.ini，支持目录分组与跳板网关。',
     SshImportSource.termius => '选择 Termius 导出的 CSV 或 JSON 主机清单，支持分组、标签与明文密码。',
     SshImportSource.tabby =>
-      '选择 Tabby（或旧版 Terminus）的 config.yaml，支持分组、私钥路径与单跳 jumpHost。',
+      '选择 Tabby（或旧版 Terminus）的 config.yaml，支持分组、私钥路径与 jumpHost。',
     SshImportSource.royalTsx => '选择未加密的 .rtsx、.rtsz 或 .rjson 文档，支持文件夹层级与关联凭证。',
     SshImportSource.secureCrt =>
       '选择 SecureCRT 导出的 XML、单个或多个 .ini 会话文件，或 Sessions 目录。',
     SshImportSource.windTerm =>
       '选择 WindTerm 的 user.sessions 文件，将筛选 SSH/SFTP 会话并保留分组。',
-    SshImportSource.electerm => '选择 Electerm 导出的书签 JSON，支持分组层级、单跳隧道与私钥内容。',
+    SshImportSource.electerm => '选择 Electerm 导出的书签 JSON，支持分组层级、跳板隧道与私钥内容。',
     SshImportSource.fileZilla =>
       '选择 FileZilla 的 sitemanager.xml，将导入其中 SFTP 站点并保留文件夹层级。',
     SshImportSource.winScp => '选择 WinSCP.ini 配置文件，将导入其中的 SSH/SFTP/SCP 会话与目录结构。',
@@ -267,23 +267,36 @@ class ImportedEndpoint {
 /// Intentionally relies on object identity for equality so identically named
 /// services in different folders can be independently selected.
 class ImportedServiceEntry {
-  const ImportedServiceEntry({
+  ImportedServiceEntry({
     required this.name,
     required this.source,
     this.endpoint,
-    this.jump,
+    ImportedEndpoint? jump,
+    List<ImportedEndpoint>? jumps,
     this.folderPath = const [],
     this.note = '',
     this.tags = const [],
     this.plaintextPassword,
     this.hasEncryptedCredential = false,
     this.issue,
-  });
+  }) : assert(
+         jump == null || jumps == null,
+         'Specify either jump or jumps, not both.',
+       ),
+       jumps = jumps != null
+           ? List.unmodifiable(jumps)
+           : (jump == null ? const [] : List.unmodifiable([jump]));
 
   final String name;
   final SshImportSource source;
   final ImportedEndpoint? endpoint;
-  final ImportedEndpoint? jump;
+
+  /// Ordered jump hosts from outermost (first hop) to innermost.
+  final List<ImportedEndpoint> jumps;
+
+  /// Innermost jump host for single-hop backward compatibility.
+  ImportedEndpoint? get jump => jumps.isEmpty ? null : jumps.last;
+
   final List<String> folderPath;
   final String note;
   final List<String> tags;

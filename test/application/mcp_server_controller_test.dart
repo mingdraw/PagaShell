@@ -133,6 +133,7 @@ class _ScriptedSshEngine implements SshEngine {
   final Map<String, SshHostKey> hostKeys;
   final _McpSshSession Function(Host host, SshCredentials creds) sessionFactory;
   int connectCalls = 0;
+  SshGateway? lastGateway;
 
   @override
   Future<SshEngineSession> connect(
@@ -143,6 +144,14 @@ class _ScriptedSshEngine implements SshEngine {
     SshGateway? gateway,
   }) async {
     connectCalls++;
+    lastGateway = gateway;
+    for (final hop in gateway?.chain ?? const <SshGateway>[]) {
+      final hopKey = hostKeys[hop.host.id];
+      if (hopKey != null && verifyHostKey != null) {
+        final ok = await verifyHostKey(hopKey);
+        if (!ok) throw const SshEngineException('主机指纹未通过验证');
+      }
+    }
     final key = hostKeys[host.id];
     if (key != null && verifyHostKey != null) {
       final ok = await verifyHostKey(key);
@@ -796,6 +805,131 @@ void main() {
       expect(mcp.boundPort.value, newPort);
       final pingOnNewPort = await _mcpCall(client, newPort, nextToken, 'ping');
       expect(pingOnNewPort['result'], isA<Map<String, dynamic>>());
+    });
+
+    test('connect_host 支持多级跳板网关链路（含 Page -> SSH -> SSH -> Target）', () async {
+      const pageGateway = Host(
+        id: 'gw-page',
+        name: 'Site Page',
+        hostname: 'page.example',
+        port: 443,
+        gatewayType: GatewayType.page,
+        pageClientId: 'site-a',
+        pageServerFingerprint: 'fp-page',
+      );
+      const jump1 = Host(
+        id: 'gw-jump-1',
+        name: 'Jump 1',
+        hostname: '10.1.0.1',
+        port: 22,
+        username: 'jump1',
+        gatewayId: 'gw-page',
+      );
+      const jump2 = Host(
+        id: 'gw-jump-2',
+        name: 'Jump 2',
+        hostname: '10.1.0.2',
+        port: 2222,
+        username: 'jump2',
+        gatewayId: 'gw-jump-1',
+      );
+      const chainedTarget = Host(
+        id: 'h-chained',
+        name: 'chained-app',
+        hostname: '10.1.0.10',
+        port: 22,
+        username: 'app',
+        gatewayId: 'gw-jump-2',
+      );
+
+      await gateways.save(pageGateway);
+      await gateways.savePassword(pageGateway.id, 'page-secret-token');
+      await gateways.save(jump1);
+      await gateways.savePassword(jump1.id, 'jump1-pass');
+      await gateways.save(jump2);
+      await gateways.savePassword(jump2.id, 'jump2-pass');
+      await hosts.save(chainedTarget);
+      await hosts.savePassword(chainedTarget.id, 'app-pass');
+
+      const jump1Key = SshHostKey(
+        hostname: '10.1.0.1',
+        port: 22,
+        keyType: 'ssh-ed25519',
+        fingerprint: 'SHA256:jump1-fp',
+      );
+      const jump2Key = SshHostKey(
+        hostname: '10.1.0.2',
+        port: 2222,
+        keyType: 'ssh-ed25519',
+        fingerprint: 'SHA256:jump2-fp',
+      );
+      const targetKey = SshHostKey(
+        hostname: '10.1.0.10',
+        port: 22,
+        keyType: 'ssh-ed25519',
+        fingerprint: 'SHA256:chained-app-fp',
+      );
+      hostKeys[jump1.id] = jump1Key;
+      hostKeys[jump2.id] = jump2Key;
+      hostKeys[chainedTarget.id] = targetKey;
+      knownHosts
+        ..trust(jump1Key)
+        ..trust(jump2Key)
+        ..trust(targetKey);
+
+      await mcp.setEnabled(true);
+      final port = mcp.boundPort.value!;
+      final token = mcp.token.value!;
+
+      final res = await _mcpCall(
+        client,
+        port,
+        token,
+        'tools/call',
+        params: {
+          'name': 'connect_host',
+          'arguments': {'host_id': 'h-chained'},
+        },
+      );
+      expect(_isToolError(res), isFalse, reason: _toolText(res));
+      final chain = sshEngine.lastGateway!.chain;
+      expect(chain.map((hop) => hop.host.id), [
+        'gw-page',
+        'gw-jump-1',
+        'gw-jump-2',
+      ]);
+      expect(chain[0].host.gatewayType, GatewayType.page);
+      expect(chain[0].credentials.password, 'page-secret-token');
+      expect(chain[1].credentials.password, 'jump1-pass');
+      expect(chain[2].credentials.password, 'jump2-pass');
+
+      // 缺少中间跳板凭据时直接返回错误且不发起连接。
+      final callsBefore = sshEngine.connectCalls;
+      await gateways.clearPassword(jump1.id);
+      await hosts.save(
+        const Host(
+          id: 'h-chained-2',
+          name: 'chained-app-2',
+          hostname: '10.1.0.11',
+          port: 22,
+          username: 'app',
+          gatewayId: 'gw-jump-2',
+        ),
+      );
+      await hosts.savePassword('h-chained-2', 'app-pass');
+      final errRes = await _mcpCall(
+        client,
+        port,
+        token,
+        'tools/call',
+        params: {
+          'name': 'connect_host',
+          'arguments': {'host_id': 'h-chained-2'},
+        },
+      );
+      expect(_isToolError(errRes), isTrue);
+      expect(_toolText(errRes), contains('Gateway has no saved credentials'));
+      expect(sshEngine.connectCalls, callsBefore);
     });
   });
 }

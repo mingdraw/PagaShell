@@ -2,13 +2,19 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/host_tree_item.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_host_tree_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
+import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
+import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 const gateway = Host(id: 'gateway', name: 'Bastion', hostname: 'gateway.test');
 const service = Host(
@@ -117,7 +123,7 @@ void main() {
     expect((await services.getAll()).single.gatewayId, isNull);
     await expectLater(
       gateways.upsert(gateway.copyWith(gatewayId: 'service')),
-      throwsArgumentError,
+      throwsStateError,
     );
   });
 
@@ -198,5 +204,200 @@ void main() {
       (await DriftHostRepository(db).getAll()).single.gatewayId,
       gateway.id,
     );
+  });
+
+  test('多级跳板网关持久化、约束校验与删除保护（Drift 与 InMemory）', () async {
+    final dir = await Directory.systemTemp.createTemp('pagashell-chain-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/chain.sqlite');
+    final db = AppDatabase.forTesting(NativeDatabase(file));
+    final driftGateways = DriftHostRepository(db, gateways: true);
+    final driftServices = DriftHostRepository(db);
+    final memGateways = InMemoryHostRepository(gateways: true);
+    addTearDown(memGateways.dispose);
+
+    const page = Host(
+      id: 'p1',
+      name: 'Page',
+      hostname: 'page.test',
+      port: 443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'site-a',
+      pageServerFingerprint: 'a',
+    );
+    const hop1 = Host(
+      id: 'g1',
+      name: 'Hop 1',
+      hostname: 'g1.test',
+      gatewayId: 'p1',
+    );
+    const hop2 = Host(
+      id: 'g2',
+      name: 'Hop 2',
+      hostname: 'g2.test',
+      gatewayId: 'g1',
+    );
+
+    for (final repo in [driftGateways, memGateways]) {
+      await repo.upsert(page);
+      await repo.upsert(hop1);
+      await repo.upsert(hop2);
+      // 拒绝 Page 配置上级、自引用、环路和被子网关引用时删除。
+      await expectLater(
+        repo.upsert(page.copyWith(gatewayId: 'g1')),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            'Page 网关不支持配置上级网关，仅可作为首跳使用',
+          ),
+        ),
+      );
+      await expectLater(
+        repo.upsert(hop1.copyWith(gatewayId: 'g1')),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            '网关不能将自身设为上级网关',
+          ),
+        ),
+      );
+      await expectLater(
+        repo.upsert(hop1.copyWith(gatewayId: 'g2')),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            '网关链路存在循环引用，请检查上级网关配置',
+          ),
+        ),
+      );
+      await expectLater(
+        repo.remove('g1'),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            '网关正在被其他网关引用，请先修改对应网关的上级网关配置',
+          ),
+        ),
+      );
+    }
+
+    // 超 5 级拒绝。
+    await driftGateways.upsert(
+      const Host(id: 'g3', name: 'Hop 3', hostname: 'g3.test', gatewayId: 'g2'),
+    );
+    await driftGateways.upsert(
+      const Host(id: 'g4', name: 'Hop 4', hostname: 'g4.test', gatewayId: 'g3'),
+    );
+    await expectLater(
+      driftGateways.upsert(
+        const Host(
+          id: 'g5',
+          name: 'Hop 5',
+          hostname: 'g5.test',
+          gatewayId: 'g4',
+        ),
+      ),
+      throwsA(
+        isA<StateError>().having((e) => e.message, 'message', '跳板网关链路最多支持 5 级'),
+      ),
+    );
+    await driftServices.upsert(service.copyWith(gatewayId: 'g4'));
+    await expectLater(
+      driftGateways.remove('g4'),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          '网关正在被服务使用，请先修改服务的网关配置',
+        ),
+      ),
+    );
+    await db.close();
+
+    // 重新打开数据库确认上级网关关系持久化保留。
+    final reopened = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(reopened.close);
+    final loaded = {
+      for (final g in await DriftHostRepository(
+        reopened,
+        gateways: true,
+      ).getAll())
+        g.id: g,
+    };
+    expect(loaded['p1']!.gatewayId, isNull);
+    expect(loaded['g1']!.gatewayId, 'p1');
+    expect(loaded['g2']!.gatewayId, 'g1');
+    expect(loaded['g4']!.gatewayId, 'g3');
+  });
+
+  test('GatewayController.removeInFolders 按子先父后删除且阻止外部网关引用', () async {
+    final gateways = InMemoryHostRepository(gateways: true);
+    final folders = InMemoryFolderRepository();
+    final services = InMemoryHostRepository();
+    final controller = GatewayController(
+      repository: gateways,
+      secretStore: InMemorySecretStore(),
+      treeRepository: InMemoryHostTreeRepository(
+        folders: folders,
+        hosts: gateways,
+      ),
+      services: services,
+    );
+    addTearDown(gateways.dispose);
+    addTearDown(folders.dispose);
+    addTearDown(services.dispose);
+
+    await folders.upsert(const Folder(id: 'f1', name: 'Chain'));
+    await controller.save(
+      const Host(id: 'p', name: 'Parent', hostname: 'p.test', folderId: 'f1'),
+    );
+    await controller.save(
+      const Host(
+        id: 'c',
+        name: 'Child',
+        hostname: 'c.test',
+        folderId: 'f1',
+        gatewayId: 'p',
+      ),
+    );
+    await controller.save(
+      const Host(
+        id: 'gc',
+        name: 'Grandchild',
+        hostname: 'gc.test',
+        folderId: 'f1',
+        gatewayId: 'c',
+      ),
+    );
+    await controller.save(
+      const Host(
+        id: 'ext',
+        name: 'External',
+        hostname: 'ext.test',
+        gatewayId: 'c',
+      ),
+    );
+
+    // 外部网关引用目录内网关时拒绝删除且不删任何节点。
+    await expectLater(
+      controller.removeInFolders({'f1'}),
+      throwsA(
+        isA<SshEngineException>().having(
+          (e) => e.message,
+          'message',
+          '网关正在被其他网关引用，请先修改对应网关的上级网关配置',
+        ),
+      ),
+    );
+    expect(await gateways.getAll(), hasLength(4));
+
+    // 移除外部网关后，同目录内的父/子/孙网关按拓扑逆序全部删除。
+    await controller.remove('ext');
+    await controller.removeInFolders({'f1'});
+    expect(await gateways.getAll(), isEmpty);
   });
 }

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../gateways/gateway_chain.dart';
 import '../services/host_tree.dart';
 import '../services/identity_protocol_migration.dart';
 import '../services/identity_tree.dart';
@@ -197,6 +198,7 @@ class ConnectionConfiguration {
         return _selectGateways(
           selectedFolders: const [],
           selectedGateways: [gateway.copyWith(folderId: null, sortOrder: 0)],
+          detachAll: true,
         );
       case GatewayFolderConfigurationScope(:final id):
         final subtree = _selectFolderSubtree(gatewayFolders, id);
@@ -216,7 +218,9 @@ class ConnectionConfiguration {
     required List<Folder> selectedFolders,
     required List<Host> selectedServices,
   }) {
-    final gatewayIds = {for (final host in selectedServices) ?host.gatewayId};
+    final gatewayIds = _expandGatewayIds({
+      for (final host in selectedServices) ?host.gatewayId,
+    });
     final gatewayDeps = _selectHostDependencies(
       allFolders: gatewayFolders,
       allHosts: gateways,
@@ -244,9 +248,42 @@ class ConnectionConfiguration {
   ConnectionConfiguration _selectGateways({
     required List<Folder> selectedFolders,
     required List<Host> selectedGateways,
+    bool detachAll = false,
   }) {
+    final selectedIds = {for (final gateway in selectedGateways) gateway.id};
+    final allRequiredIds = _expandGatewayIds(selectedIds);
+    final List<Folder> resultFolders;
+    final List<Host> resultGateways;
+    if (detachAll && allRequiredIds.length > selectedIds.length) {
+      final deps = _selectHostDependencies(
+        allFolders: gatewayFolders,
+        allHosts: gateways,
+        targetIds: allRequiredIds,
+      );
+      resultFolders = deps.folders;
+      resultGateways = deps.items;
+    } else {
+      final extraIds = allRequiredIds.difference(selectedIds);
+      if (extraIds.isEmpty) {
+        resultFolders = selectedFolders;
+        resultGateways = selectedGateways;
+      } else {
+        final extraDeps = _selectHostDependencies(
+          allFolders: gatewayFolders,
+          allHosts: gateways,
+          targetIds: extraIds,
+        );
+        final seenFolderIds = {for (final folder in selectedFolders) folder.id};
+        resultFolders = [
+          ...selectedFolders,
+          for (final folder in extraDeps.folders)
+            if (seenFolderIds.add(folder.id)) folder,
+        ];
+        resultGateways = [...selectedGateways, ...extraDeps.items];
+      }
+    }
     final identityIds = {
-      for (final gateway in selectedGateways) ?gateway.identityId,
+      for (final gateway in resultGateways) ?gateway.identityId,
     };
     final identityDeps = _selectIdentityDependencies(
       allFolders: identityFolders,
@@ -254,11 +291,30 @@ class ConnectionConfiguration {
       targetIds: identityIds,
     );
     return _subset(
-      gatewayFolders: selectedFolders,
-      gateways: selectedGateways,
+      gatewayFolders: resultFolders,
+      gateways: resultGateways,
       identityFolders: identityDeps.folders,
       identities: identityDeps.items,
     );
+  }
+
+  Set<String> _expandGatewayIds(Set<String> seedIds) {
+    final byId = {for (final gateway in gateways) gateway.id: gateway};
+    final result = <String>{};
+    final queue = <String>[...seedIds];
+    for (var i = 0; i < queue.length; i++) {
+      final id = queue[i];
+      if (!result.add(id)) continue;
+      final gateway = byId[id];
+      if (gateway == null) {
+        throw const ConfigurationException('配置文件内容无效或引用不完整');
+      }
+      final parentId = gateway.gatewayId;
+      if (parentId != null && !result.contains(parentId)) {
+        queue.add(parentId);
+      }
+    }
+    return result;
   }
 
   ConnectionConfiguration _subset({
@@ -606,9 +662,10 @@ class ConnectionConfiguration {
       }
       for (final gateway in gateways) {
         gatewayTree.prepareHost(gateway);
-        if (gateway.gatewayId != null || gateway.isDesktop) {
+        if (gateway.isDesktop) {
           throw const FormatException();
         }
+        validateGatewayParent(gateway: gateway, allGateways: gateways);
       }
       if (!identitySecrets.keys.every(credentialIds.contains) ||
           !hostSecrets.keys.every(

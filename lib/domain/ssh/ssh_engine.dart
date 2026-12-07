@@ -1,6 +1,7 @@
 import '../entities/forward_port.dart';
 import '../entities/host.dart';
 import '../entities/identity.dart';
+import '../gateways/gateway_chain.dart';
 import 'host_key.dart';
 
 /// 连接凭据（仅存在于内存，随会话生命周期结束而丢弃）。
@@ -37,13 +38,45 @@ class SshCredentials {
 
 /// 每个目标会话独立建立 SSH 或 Page 网关连接，凭据只在内存中保留。
 class SshGateway {
-  const SshGateway({required this.host, required this.credentials});
+  const SshGateway({
+    required this.host,
+    required this.credentials,
+    this.gateway,
+  });
 
   SshGateway.page({required this.host, required String token})
-    : credentials = SshCredentials.password(token);
+    : credentials = SshCredentials.password(token),
+      gateway = null;
 
   final Host host;
   final SshCredentials credentials;
+
+  /// 上级跳板网关；null 表示直连此网关。
+  final SshGateway? gateway;
+
+  /// 按连接顺序返回完整跳板链路（最外层优先：`[firstHop, ..., this]`）。
+  List<SshGateway> get chain {
+    final reversed = <SshGateway>[];
+    final visitedIds = <String>{};
+    SshGateway? current = this;
+    while (current != null) {
+      if (!visitedIds.add(current.host.id)) {
+        throw const SshEngineException('网关链路存在循环引用，请检查上级网关配置');
+      }
+      reversed.add(current);
+      current = current.gateway;
+    }
+    if (reversed.length > maxGatewayChainLength) {
+      throw const SshEngineException('跳板网关链路最多支持 5 级');
+    }
+    final ordered = reversed.reversed.toList(growable: false);
+    for (var i = 1; i < ordered.length; i++) {
+      if (ordered[i].host.gatewayType == GatewayType.page) {
+        throw const SshEngineException('Page 网关不支持配置上级网关，仅可作为首跳使用');
+      }
+    }
+    return ordered;
+  }
 }
 
 /// 私钥解析与口令校验；验证时不连接服务器。

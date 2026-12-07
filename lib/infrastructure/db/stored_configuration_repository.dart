@@ -4,6 +4,7 @@ import '../../domain/entities/connection_configuration.dart';
 import '../../domain/entities/folder.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/repositories/configuration_repository.dart';
 import '../../domain/repositories/folder_repository.dart';
 import '../../domain/repositories/host_repository.dart';
@@ -226,10 +227,21 @@ abstract class StoredConfigurationRepository
         for (final item in merged.identities) {
           await identities.upsert(item);
         }
+        final oldGateways = {
+          for (final item in current.gateways) item.id: item,
+        };
         for (final folder in merged.gatewayFolders) {
           await gatewayFolders.upsert(folder);
         }
         for (final item in merged.gateways) {
+          final previous = oldGateways[item.id];
+          if (previous != null &&
+              previous.gatewayId != null &&
+              previous.gatewayId != item.gatewayId) {
+            await gateways.upsert(previous.copyWith(gatewayId: null));
+          }
+        }
+        for (final item in sortGatewaysParentsFirst(merged.gateways)) {
           await gateways.upsert(item);
         }
         for (final folder in merged.serviceFolders) {

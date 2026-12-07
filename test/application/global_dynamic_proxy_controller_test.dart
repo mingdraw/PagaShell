@@ -97,6 +97,8 @@ class _FakeGlobalProxySession implements GlobalDynamicProxySession {
 class _FakeGlobalProxyEngine implements GlobalDynamicProxyEngine {
   final events = <String>[];
   final sessionsByGateway = <String, _FakeGatewaySession>{};
+  final connectedGateways = <String, SshGateway>{};
+  final directAddressesByGateway = <String, List<String>>{};
   _FakeGlobalProxySession? activeProxy;
   final failGateways = <String>{};
 
@@ -108,6 +110,8 @@ class _FakeGlobalProxyEngine implements GlobalDynamicProxyEngine {
     Future<void>? cancelled,
   }) async {
     events.add('connectSsh:${gateway.host.id}');
+    connectedGateways[gateway.host.id] = gateway;
+    directAddressesByGateway[gateway.host.id] = List.of(directAddresses);
     if (failGateways.contains(gateway.host.id)) {
       throw const SshEngineException('认证失败');
     }
@@ -635,6 +639,172 @@ void main() {
     expect(prompted, isFalse);
     expect(sessions.sessions, isEmpty);
     expect(env.controller.isRunning, isTrue);
+  });
+
+  test('三级代理改父链时保留正在使用的首跳，重连后移除旧放行', () async {
+    const outerPage = Host(
+      id: 'gw-outer',
+      name: 'Page 入口',
+      hostname: 'outer.public.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'office',
+    );
+    const innerSsh = Host(
+      id: 'gw-inner',
+      name: '内网代理跳板',
+      hostname: '10.20.30.40',
+      username: 'ops',
+      gatewayId: 'gw-outer',
+    );
+    const leafSsh = Host(
+      id: 'gw-leaf',
+      name: '三级跳板',
+      hostname: '10.20.30.50',
+      username: 'ops',
+      gatewayId: 'gw-inner',
+    );
+    const nextOuter = Host(
+      id: 'gw-next',
+      name: '备用入口',
+      hostname: 'next.public.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'backup',
+    );
+    expect(
+      resolveTunControlHostname(leafSsh, const [outerPage, innerSsh, leafSsh]),
+      'outer.public.test',
+    );
+    expect(
+      resolveTunControlHostname(innerSsh, const [innerSsh]),
+      '10.20.30.40',
+    );
+
+    final env = await _setup(
+      initialGateways: const [outerPage, innerSsh, leafSsh, nextOuter],
+    );
+    addTearDown(env.controller.onClose);
+
+    await env.controller.addGateway(leafSsh.id);
+    await env.controller.setSystemProxyEnabled(false);
+    await env.controller.setTunEnabled(true);
+    await env.controller.start();
+
+    expect(
+      env.engine.events,
+      contains('tun.prepareControls:outer.public.test'),
+    );
+    expect(env.engine.events.any((e) => e.contains('10.20.30.40')), isFalse);
+    final connected = env.engine.connectedGateways[leafSsh.id];
+    expect(connected, isNotNull);
+    expect(connected!.chain.map((g) => g.host.id).toList(), [
+      'gw-outer',
+      'gw-inner',
+      'gw-leaf',
+    ]);
+    expect(env.engine.directAddressesByGateway[leafSsh.id], ['192.0.2.10']);
+    expect(env.controller.upstreamChainOf(leafSsh)?.label, 'Page 入口 → 内网代理跳板');
+
+    final oldSession = env.engine.sessionsByGateway[leafSsh.id]!;
+    await env.gateways.save(innerSsh.copyWith(gatewayId: nextOuter.id));
+    await Future<void>.delayed(Duration.zero);
+    expect(oldSession.closed, isFalse);
+    expect(
+      env.engine.activeProxy!.latestTunControls.keys,
+      unorderedEquals([outerPage.hostname, nextOuter.hostname]),
+    );
+    expect(
+      env.engine.connectedGateways[leafSsh.id]!.chain.first.host.id,
+      outerPage.id,
+    );
+
+    env.engine.events.clear();
+    await env.controller.reconnectGateway(leafSsh.id);
+    expect(oldSession.closed, isTrue);
+    expect(env.engine.events, contains('tun.reconfigure:next.public.test'));
+    expect(env.engine.events.any((e) => e.contains('10.20.30.40')), isFalse);
+    expect(env.engine.activeProxy!.latestTunControls.keys, [
+      nextOuter.hostname,
+    ]);
+    expect(
+      env.engine.connectedGateways[leafSsh.id]!.chain.map((hop) => hop.host.id),
+      [nextOuter.id, innerSsh.id, leafSsh.id],
+    );
+    await env.controller.stop();
+  });
+
+  test('准备凭据期间更换上游时放行实际使用的首跳', () async {
+    const original = Host(
+      id: 'original',
+      name: '原入口',
+      hostname: 'original.test',
+    );
+    const replacement = Host(
+      id: 'replacement',
+      name: '新入口',
+      hostname: 'replacement.test',
+    );
+    const leaf = Host(
+      id: 'leaf',
+      name: '代理网关',
+      hostname: 'internal.test',
+      gatewayId: 'original',
+    );
+    final env = await _setup(
+      initialGateways: const [original, replacement, leaf],
+    );
+    addTearDown(env.controller.onClose);
+
+    Future<SshGateway> switchUpstream(Host upstream) async {
+      final updated = leaf.copyWith(gatewayId: upstream.id);
+      await env.gateways.save(updated);
+      await Future<void>.delayed(Duration.zero);
+      return SshGateway(
+        host: updated,
+        credentials: const SshCredentials.password('test-only'),
+        gateway: SshGateway(
+          host: upstream,
+          credentials: const SshCredentials.password('test-only'),
+        ),
+      );
+    }
+
+    await env.controller.addGateway(leaf.id);
+    await env.controller.setSystemProxyEnabled(false);
+    await env.controller.setTunEnabled(true);
+    await env.controller.start(
+      resolveCredentials: (_) => switchUpstream(replacement),
+    );
+    expect(
+      env.engine.events,
+      containsAllInOrder([
+        'tun.prepareControls:original.test',
+        'connectSsh:leaf',
+        'tun.prepareControls:original.test,replacement.test',
+        'tun.enable',
+      ]),
+    );
+    expect(
+      env.engine.activeProxy!.latestTunControls,
+      contains(replacement.hostname),
+    );
+
+    env.engine.events.clear();
+    await env.controller.reconnectGateway(
+      leaf.id,
+      resolveCredentials: (_) => switchUpstream(original),
+    );
+    expect(
+      env.engine.events,
+      containsAllInOrder([
+        'tun.reconfigure:replacement.test',
+        'tun.reconfigure:original.test',
+        'connectSsh:leaf',
+      ]),
+    );
+    expect(env.engine.directAddressesByGateway[leaf.id], ['192.0.2.10']);
+    await env.controller.stop();
   });
 }
 

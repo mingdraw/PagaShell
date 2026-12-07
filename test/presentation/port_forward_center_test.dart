@@ -621,4 +621,81 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets('端口转发中心卡片展示多级跳板完整链路标签并通过嵌套网关建立转发', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final engine = _WidgetForwardEngine();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(
+          sshEngine: engine,
+          secretStore: InMemorySecretStore(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final gateways = Get.find<GatewayController>();
+    const outerGw = Host(
+      id: 'gw-page',
+      name: 'Page 入口',
+      hostname: 'relay.example.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'office',
+    );
+    const innerGw = Host(
+      id: 'gw-inner',
+      name: '研发跳板',
+      hostname: '10.0.0.2',
+      username: 'jump',
+      gatewayId: 'gw-page',
+    );
+    await gateways.save(outerGw);
+    await gateways.savePassword(outerGw.id, 'page-token');
+    await gateways.save(innerGw);
+    await gateways.savePassword(innerGw.id, 'inner-secret');
+
+    final hosts = Get.find<HostController>();
+    const svc = Host(
+      id: 'svc-chained',
+      name: '内网数据库',
+      hostname: '10.0.0.10',
+      username: 'ops',
+      gatewayId: 'gw-inner',
+    );
+    await hosts.save(svc);
+    await hosts.savePassword(svc.id, 'svc-secret');
+
+    final globalForward = Get.find<GlobalPortForwardController>();
+    await globalForward.ready;
+    await globalForward.addService(svc.id);
+    await globalForward.updateServicePorts(svc.id, const [
+      ForwardPort.local(localPort: 15432, targetPort: 5432),
+    ]);
+    Get.find<SessionController>().openGlobalPortForward();
+    await tester.pumpAndSettle();
+
+    expect(find.text('经 Page 入口 → 研发跳板'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey('global-forward-svc-start-svc-chained')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(globalForward.runningServiceCount, 1);
+    final usedGateway = engine.gatewaysUsed[svc.id];
+    expect(usedGateway, isNotNull);
+    expect(usedGateway!.chain.map((g) => g.host.id).toList(), [
+      'gw-page',
+      'gw-inner',
+    ]);
+    expect(usedGateway.chain.first.host.gatewayType, GatewayType.page);
+    expect(usedGateway.chain.first.credentials.password, 'page-token');
+    expect(usedGateway.chain.last.credentials.password, 'inner-secret');
+  });
 }

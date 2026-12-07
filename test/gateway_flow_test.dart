@@ -613,6 +613,44 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('直接网关仍存在但祖先已失效时显示原因并允许清除绑定', (tester) async {
+    await pumpApp(tester);
+    final gateways = Get.find<GatewayController>();
+    final hosts = Get.find<HostController>();
+    final leaf = Host(
+      id: 'inner-ssh',
+      name: '内层跳板',
+      hostname: 'inner.test',
+      gatewayId: endpoint.id,
+    );
+    await gateways.save(endpoint);
+    await gateways.save(leaf);
+    final configured = target.copyWith(gatewayId: leaf.id);
+    await hosts.save(configured);
+    await tester.pumpAndSettle();
+
+    // Simulate an incomplete gateway snapshot left by an older configuration.
+    gateways.hosts.removeWhere((host) => host.id == endpoint.id);
+    await tester.pumpAndSettle();
+    final dialog = showHostEditDialog(
+      tester.element(find.text('网关')),
+      host: configured,
+    );
+    await tester.pumpAndSettle();
+    final preview = find.byKey(const ValueKey('host-gateway-chain-preview'));
+    expect(tester.widget<Text>(preview).data, '网关链路中的上级网关已不存在，请检查网关配置');
+    final picker = find.byType(shadcn.Select<String>);
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('gateway-clear-unavailable')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(hosts.hosts.single.gatewayId, isNull);
+  });
+
   testWidgets('英文小窗口 Page 网关表单可滚动且操作按钮可见', (tester) async {
     await pumpApp(tester);
     tester.view.physicalSize = const Size(800, 600);
@@ -699,5 +737,301 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     await dialog;
+  });
+
+  testWidgets('SSH 网关支持选择上级网关（含 Page 首跳）、显示实时链路预览，切换 Page 时隐藏并清空上级网关', (
+    tester,
+  ) async {
+    await pumpApp(tester);
+    final gateways = Get.find<GatewayController>();
+    const pageGw = Host(
+      id: 'gw-page',
+      name: 'Page 入口',
+      hostname: 'relay.example.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'office',
+    );
+    await gateways.save(pageGw);
+    await gateways.savePassword(pageGw.id, 'page-token');
+    await tester.pumpAndSettle();
+
+    final context = tester.element(find.text('网关'));
+    final createDialog = showHostEditDialog(context, gateway: true);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '名称'),
+      'SSH 跳板 B',
+    );
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '网关地址'),
+      '10.0.0.2',
+    );
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '密码'),
+      'jump-secret',
+    );
+
+    final parentSelect = find.descendant(
+      of: find.byKey(const ValueKey('gateway-parent-field')),
+      matching: find.byType(shadcn.Select<String>),
+    );
+    await tester.ensureVisible(parentSelect);
+    await tester.tap(parentSelect);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(const ValueKey('gateway-option-gw-page')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('gateway-chain-preview')), findsOneWidget);
+    expect(find.text('跳板链路：Page 入口 → SSH 跳板 B'), findsOneWidget);
+
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    await createDialog;
+
+    final savedJump = gateways.hosts.firstWhere((g) => g.id != pageGw.id);
+    expect(savedJump.gatewayType, GatewayType.ssh);
+    expect(savedJump.gatewayId, pageGw.id);
+
+    // 编辑该 SSH 网关并切换为 Page 类型：应隐藏上级网关选择器、显示首跳提示，并在保存时清空 gatewayId。
+    final editDialog = showHostEditDialog(
+      context,
+      host: savedJump,
+      gateway: true,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('gateway-parent-field')), findsOneWidget);
+    expect(find.text('跳板链路：Page 入口 → SSH 跳板 B'), findsOneWidget);
+
+    await tester.tap(
+      find.widgetWithText(shadcn.RadioCard<GatewayType>, 'Page'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('gateway-parent-field')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('page-gateway-first-hop-hint')),
+      findsOneWidget,
+    );
+    expect(find.text('Page 网关仅可作为首跳使用，不支持配置上级网关'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('page-client-id')),
+      'branch',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('host-password')),
+      'new-page-token',
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    await editDialog;
+
+    final updated = gateways.hosts.firstWhere((g) => g.id == savedJump.id);
+    expect(updated.gatewayType, GatewayType.page);
+    expect(updated.gatewayId, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('上级网关下拉排除自身、子孙与超过 5 级的候选，服务编辑展示完整跳板链路预览', (tester) async {
+    await pumpApp(tester);
+    final gateways = Get.find<GatewayController>();
+    const gw1 = Host(id: 'gw-1', name: '跳板1', hostname: '10.0.0.1');
+    const gw2 = Host(
+      id: 'gw-2',
+      name: '跳板2',
+      hostname: '10.0.0.2',
+      gatewayId: 'gw-1',
+    );
+    const gw3 = Host(
+      id: 'gw-3',
+      name: '跳板3',
+      hostname: '10.0.0.3',
+      gatewayId: 'gw-2',
+    );
+    const gw4 = Host(
+      id: 'gw-4',
+      name: '跳板4',
+      hostname: '10.0.0.4',
+      gatewayId: 'gw-3',
+    );
+    const gw5 = Host(
+      id: 'gw-5',
+      name: '跳板5',
+      hostname: '10.0.0.5',
+      gatewayId: 'gw-4',
+    );
+    const gwOther = Host(id: 'gw-other', name: '独立跳板', hostname: '10.0.0.9');
+    for (final gw in const [gw1, gw2, gw3, gw4, gw5, gwOther]) {
+      await gateways.save(gw);
+    }
+    await tester.pumpAndSettle();
+
+    final context = tester.element(find.text('网关'));
+
+    // 编辑 gw-2：自身 gw-2 与子孙 gw-3/gw-4/gw-5 不可选；gw-1 与独立跳板可选。
+    final editGw2 = showHostEditDialog(context, host: gw2, gateway: true);
+    await tester.pumpAndSettle();
+    final parentSelect = find.descendant(
+      of: find.byKey(const ValueKey('gateway-parent-field')),
+      matching: find.byType(shadcn.Select<String>),
+    );
+    await tester.ensureVisible(parentSelect);
+    await tester.tap(parentSelect);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('gateway-option-gw-1')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('gateway-option-gw-other')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('gateway-option-gw-2')), findsNothing);
+    expect(find.byKey(const ValueKey('gateway-option-gw-3')), findsNothing);
+    expect(find.byKey(const ValueKey('gateway-option-gw-4')), findsNothing);
+    expect(find.byKey(const ValueKey('gateway-option-gw-5')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await editGw2;
+
+    // 编辑独立跳板：5 级末尾 gw-5 超过最大深度被排除，4 级 gw-4 可选且展示上游链路标签。
+    final editOther = showHostEditDialog(context, host: gwOther, gateway: true);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(parentSelect);
+    await tester.tap(parentSelect);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(const ValueKey('gateway-option-gw-5')), findsNothing);
+    expect(find.byKey(const ValueKey('gateway-option-gw-4')), findsOneWidget);
+    expect(find.textContaining('经 跳板1 → 跳板2 → 跳板3'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await editOther;
+
+    // 编辑绑定多级网关的服务：展示完整跳板链路预览。
+    final editSvc = showHostEditDialog(
+      context,
+      host: target.copyWith(gatewayId: gw3.id),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('host-gateway-chain-preview')),
+    );
+    expect(find.text('跳板链路：跳板1 → 跳板2 → 跳板3'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await editSvc;
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('多级跳板连接按外到内解析凭据（含 Page → SSH → Target 与逐跳凭据弹窗）', (tester) async {
+    final engine = _RecordingEngine();
+    await pumpApp(tester, engine: engine);
+    final gateways = Get.find<GatewayController>();
+    final hosts = Get.find<HostController>();
+
+    // 1. Page → SSH → Target 全已存凭据直连解析。
+    const pageHop = Host(
+      id: 'gw-page-outer',
+      name: 'Page 入口',
+      hostname: 'relay.example.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'office',
+    );
+    const sshHop = Host(
+      id: 'gw-ssh-inner',
+      name: '内网跳板',
+      hostname: '10.0.0.2',
+      username: 'jump',
+      gatewayId: 'gw-page-outer',
+    );
+    final serviceViaChain = target.copyWith(gatewayId: sshHop.id);
+    await gateways.save(pageHop);
+    await gateways.savePassword(pageHop.id, 'page-tok');
+    await gateways.save(sshHop);
+    await gateways.savePassword(sshHop.id, 'ssh-hop-secret');
+    await hosts.save(serviceViaChain);
+    await hosts.savePassword(serviceViaChain.id, 'target-secret');
+    await tester.pumpAndSettle();
+
+    final context = tester.element(find.text('网关'));
+    await connectToHost(context, serviceViaChain);
+    expect(engine.calls, 1);
+    expect(engine.credentials!.password, 'target-secret');
+    final chain = engine.gateway!.chain;
+    expect(chain.map((g) => g.host.id).toList(), [
+      'gw-page-outer',
+      'gw-ssh-inner',
+    ]);
+    expect(chain[0].host.gatewayType, GatewayType.page);
+    expect(chain[0].credentials.password, 'page-tok');
+    expect(chain[0].gateway, isNull);
+    expect(chain[1].host.gatewayType, GatewayType.ssh);
+    expect(chain[1].credentials.password, 'ssh-hop-secret');
+    expect(chain[1].gateway, same(chain[0]));
+
+    // 2. 两级 SSH 跳板均未保存密码：按外到内依次弹窗并标明步骤「跳板网关 1/2」「2/2」。
+    const hop1 = Host(
+      id: 'gw-prompt-1',
+      name: '外网入口',
+      hostname: 'edge.example.test',
+      username: 'edge-user',
+    );
+    const hop2 = Host(
+      id: 'gw-prompt-2',
+      name: '内网堡垒',
+      hostname: '10.1.0.2',
+      username: 'bastion-user',
+      gatewayId: 'gw-prompt-1',
+    );
+    const servicePrompt = Host(
+      id: 'svc-prompt',
+      name: '核心库',
+      hostname: '10.1.0.5',
+      username: 'db',
+      gatewayId: 'gw-prompt-2',
+    );
+    await gateways.save(hop1);
+    await gateways.save(hop2);
+    await hosts.save(servicePrompt);
+    await hosts.savePassword(servicePrompt.id, 'svc-prompt-secret');
+    await tester.pumpAndSettle();
+
+    final connectFuture = connectToHost(context, servicePrompt);
+    await tester.pumpAndSettle();
+    expect(find.text('跳板网关 1/2：外网入口'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '密码'),
+      'hop1-pass',
+    );
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('跳板网关 2/2：内网堡垒'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(AppTextFormField, '密码'),
+      'hop2-pass',
+    );
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    await connectFuture;
+
+    expect(engine.calls, 2);
+    final promptedChain = engine.gateway!.chain;
+    expect(promptedChain.map((g) => g.host.id).toList(), [
+      'gw-prompt-1',
+      'gw-prompt-2',
+    ]);
+    expect(promptedChain[0].credentials.password, 'hop1-pass');
+    expect(promptedChain[1].credentials.password, 'hop2-pass');
+    expect(engine.credentials!.password, 'svc-prompt-secret');
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 }

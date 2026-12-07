@@ -11,6 +11,7 @@ import '../../application/session/session.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/entities/rdp_drive_mapping.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/ssh_endpoint.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
@@ -242,7 +243,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _colorValue = h?.colorValue;
     _identityId = h?.identityId;
     _folderId = h?.folderId ?? widget.initialFolderId;
-    _gatewayId = h?.gatewayId;
+    _gatewayId = _isPage ? null : h?.gatewayId;
     _advancedExpanded =
         _gatewayId != null ||
         _tags.text.isNotEmpty ||
@@ -317,14 +318,15 @@ class _HostEditDialogState extends State<HostEditDialog> {
         throw StateError(widget.gateway ? '所选网关已不存在' : '所选服务已不存在');
       }
       _applyTypedAddress();
-      if (_gatewayId case final gatewayId? when !widget.gateway) {
-        final gateway = Get.isRegistered<GatewayController>()
-            ? await Get.find<GatewayController>().findSaved(gatewayId)
-            : null;
+      if (_gatewayId case final gatewayId? when !_isPage) {
+        final gateways = Get.isRegistered<GatewayController>()
+            ? await Get.find<GatewayController>().loadAll()
+            : const <Host>[];
         if (!mounted) return;
-        if (gateway == null) {
-          setState(() => _advancedExpanded = true);
-          throw StateError('所选网关已不存在');
+        if (describeGatewayChain(gatewayId, gateways).error
+            case final message?) {
+          if (!widget.gateway) setState(() => _advancedExpanded = true);
+          throw StateError(message);
         }
       }
       if (!_formKey.currentState!.validate()) return;
@@ -355,7 +357,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
         identityId: !_isPage && _mode == _AuthMode.identity
             ? _identityId
             : null,
-        gatewayId: widget.gateway ? null : _gatewayId,
+        gatewayId: _isPage ? null : _gatewayId,
         gatewayType: _gatewayType,
         serviceType: _serviceType,
         rdpDomain: _isRdp ? _rdpDomain.text.trim() : '',
@@ -528,6 +530,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
                                     : '22';
                               }
                               _gatewayType = type;
+                              if (type == GatewayType.page) {
+                                _gatewayId = null;
+                              }
                               _password.clear();
                               _mode = _AuthMode.password;
                             });
@@ -726,7 +731,23 @@ class _HostEditDialogState extends State<HostEditDialog> {
                   controller: _note,
                   decoration: AppInputDecoration(labelText: '备注'.tr),
                 ),
-                if (!widget.gateway) ...[
+                if (widget.gateway) ...[
+                  const SizedBox(height: 12),
+                  if (_isPage)
+                    Align(
+                      key: const ValueKey('page-gateway-first-hop-hint'),
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'Page 网关仅可作为首跳使用，不支持配置上级网关'.tr,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.mutedForeground,
+                        ),
+                      ),
+                    )
+                  else
+                    _parentGatewayField(),
+                ] else ...[
                   const SizedBox(height: 12),
                   shadcn.GhostButton(
                     key: const ValueKey('host-advanced-toggle'),
@@ -975,13 +996,106 @@ class _HostEditDialogState extends State<HostEditDialog> {
     );
   }
 
+  Widget _parentGatewayField() {
+    if (!Get.isRegistered<GatewayTreeController>() ||
+        !Get.isRegistered<GatewayController>()) {
+      return const SizedBox.shrink();
+    }
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Obx(() {
+      final gateways = Get.find<GatewayController>().hosts;
+      final excluded = disallowedParentGatewayIds(
+        editingGatewayId: widget.host?.id,
+        allGateways: gateways,
+      );
+      final parentId = _gatewayId;
+      final parentChain = parentId == null
+          ? null
+          : describeGatewayChain(parentId, gateways);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GatewaySelectField(
+            key: const ValueKey('gateway-parent-field'),
+            label: '上级网关'.tr,
+            value: parentId,
+            excludedGatewayIds: excluded,
+            onChanged: _saving ? null : (id) => setState(() => _gatewayId = id),
+          ),
+          if (parentChain?.error case final message?)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                message.tr,
+                style: TextStyle(fontSize: 12, color: colors.destructive),
+              ),
+            )
+          else if (parentChain case final chain?) ...[
+            const SizedBox(height: 6),
+            ListenableBuilder(
+              listenable: Listenable.merge([_name, _hostname]),
+              builder: (context, _) {
+                final typedName = _name.text.trim();
+                final typedHost = _hostname.text.trim();
+                final currentName = typedName.isNotEmpty
+                    ? typedName
+                    : (typedHost.isNotEmpty ? typedHost : '当前网关'.tr);
+                return Text(
+                  '跳板链路：@chain'.trParams({
+                    'chain': '${chain.label} → $currentName',
+                  }),
+                  key: const ValueKey('gateway-chain-preview'),
+                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+                );
+              },
+            ),
+          ],
+        ],
+      );
+    });
+  }
+
   Widget _gatewayField() {
     if (!Get.isRegistered<GatewayTreeController>()) {
       return Text('还没有网关，可在侧边栏「网关」组新建'.tr);
     }
-    return GatewaySelectField(
-      value: _gatewayId,
-      onChanged: _saving ? null : (id) => setState(() => _gatewayId = id),
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        GatewaySelectField(
+          value: _gatewayId,
+          onChanged: _saving ? null : (id) => setState(() => _gatewayId = id),
+        ),
+        if (_gatewayId case final gatewayId?
+            when Get.isRegistered<GatewayController>())
+          Obx(() {
+            final gateways = Get.find<GatewayController>().hosts;
+            final selected = gateways.firstWhereOrNull(
+              (gateway) => gateway.id == gatewayId,
+            );
+            if (selected == null || selected.gatewayId == null) {
+              return const SizedBox.shrink();
+            }
+            final chain = describeGatewayChain(gatewayId, gateways);
+            final error = chain.error;
+            return Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                error?.tr ?? '跳板链路：@chain'.trParams({'chain': chain.label}),
+                key: const ValueKey('host-gateway-chain-preview'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: error == null
+                      ? colors.mutedForeground
+                      : colors.destructive,
+                ),
+              ),
+            );
+          }),
+      ],
     );
   }
 }

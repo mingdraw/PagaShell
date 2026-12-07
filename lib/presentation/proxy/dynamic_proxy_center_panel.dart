@@ -406,6 +406,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     final colors = shadcn.Theme.of(context).colorScheme;
     return Obx(() {
       final cfg = _controller.config.value;
+      _controller.gatewaysVersion.value;
       final phase = _controller.phase.value;
       final running = phase == GlobalProxyPhase.running;
       final stopped = phase == GlobalProxyPhase.stopped;
@@ -502,10 +503,19 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                               final enabled = cfg.mode == ProxyMode.global
                                   ? cfg.globalGatewayId == host.id
                                   : cfg.enabledGatewayIds.contains(host.id);
+                              final upstream = _controller.upstreamChainOf(
+                                host,
+                              );
                               return _GatewayProxyCard(
                                 key: ValueKey('global-proxy-gw-${host.id}'),
                                 cardKey: cardKey,
                                 host: host,
+                                upstreamGatewayLabel: upstream == null
+                                    ? null
+                                    : upstream.error?.tr ??
+                                          '经 @gateway'.trParams({
+                                            'gateway': upstream.label,
+                                          }),
                                 rules: _controller.rulesOf(host.id),
                                 index: index,
                                 total: gateways.length,
@@ -1298,11 +1308,13 @@ class _GatewayProxyCard extends StatefulWidget {
     required this.onAcceptDrop,
     required this.onAcceptSidebarDrop,
     required this.onRulesChanged,
+    this.upstreamGatewayLabel,
     super.key,
   });
 
   final GlobalKey cardKey;
   final Host host;
+  final String? upstreamGatewayLabel;
   final List<ProxyRule> rules;
   final int index;
   final int total;
@@ -1697,6 +1709,30 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                                         ),
                                       ),
                                     ),
+                                    if (widget.upstreamGatewayLabel
+                                        case final upstream?)
+                                      Container(
+                                        key: ValueKey(
+                                          'global-proxy-gw-upstream-${widget.host.id}',
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.muted,
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          upstream,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: colors.mutedForeground,
+                                          ),
+                                        ),
+                                      ),
                                     Text(
                                       widget.host.hostname,
                                       style: TextStyle(

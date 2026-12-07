@@ -13,6 +13,7 @@ import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
@@ -1232,10 +1233,51 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                       (h) => h.id == session.host.id,
                     ) ??
                     session.host;
-                return Text(
-                  '关联网关：@name'.trParams({'name': host.name}),
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+                final upstream = host.gatewayId == null
+                    ? null
+                    : describeGatewayChain(
+                        host.id,
+                        _gateways.hosts,
+                        upstreamOnly: true,
+                      );
+                return Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '关联网关：@name'.trParams({'name': host.name}),
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
+                    if (upstream != null)
+                      Container(
+                        key: const ValueKey('proxy-gateway-upstream-badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: colors.muted,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          upstream.error?.tr ??
+                              '经 @gateway'.trParams({
+                                'gateway': upstream.label,
+                              }),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: upstream.error == null
+                                ? colors.mutedForeground
+                                : colors.destructive,
+                          ),
+                        ),
+                      ),
+                  ],
                 );
               }),
             ],

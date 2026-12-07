@@ -38,6 +38,7 @@ import 'support/in_memory_binding.dart';
 class _Tun implements ProxyTun, ProxyTunLease {
   final ended = Completer<void>();
   final events = <String>[];
+  List<String> latestControlHosts = const [];
   bool failEnable = false;
   bool failRestore = false;
   ProxyTunInstallation installation = ProxyTunInstallation.installed;
@@ -92,9 +93,12 @@ class _Tun implements ProxyTun, ProxyTunLease {
   @override
   Future<Map<String, List<String>>> prepareControlHosts(
     Iterable<String> hosts,
-  ) async => {
-    for (final host in hosts) host: ['192.0.2.21'],
-  };
+  ) async {
+    latestControlHosts = hosts.toList();
+    return {
+      for (final host in hosts) host: ['192.0.2.21'],
+    };
+  }
 
   @override
   Future<void> enable({required Future<void> cancelled}) async {
@@ -2038,6 +2042,61 @@ void main() {
     expect(sessions.sessions.single.phase, SessionPhase.ready);
     expect(known.stored, same(newKey));
     expect(engine.proxies, hasLength(1));
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('单网关动态代理面板展示上级跳板链徽章且虚拟网卡放行最外层首跳主机名', (tester) async {
+    final tun = _Tun();
+    const outer = Host(
+      id: 'gw-outer-page',
+      name: 'Page 首跳',
+      hostname: 'relay.outer.test',
+      port: 7443,
+      gatewayType: GatewayType.page,
+      pageClientId: 'office',
+    );
+    const inner = Host(
+      id: 'gw-inner-ssh',
+      name: '内网代理',
+      hostname: '10.0.9.2',
+      gatewayId: 'gw-outer-page',
+      proxyConfig: ProxyConfig(
+        mode: ProxyMode.rule,
+        tunEnabled: true,
+        rules: [
+          ProxyRule(type: ProxyRuleType.domainSuffix, value: 'corp.test'),
+        ],
+      ),
+    );
+    final (engine, _, sessions) = await pump(
+      tester,
+      host: outer,
+      proxyTun: tun,
+    );
+    final gateways = Get.find<GatewayController>();
+    await gateways.savePassword(outer.id, 'page-token');
+    await gateways.save(inner);
+    await gateways.savePassword(inner.id, 'inner-secret');
+    await tester.pumpAndSettle();
+
+    sessions.openProxy(inner);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('proxy-gateway-upstream-badge')),
+      findsOneWidget,
+    );
+    expect(find.text('经 Page 首跳'), findsOneWidget);
+
+    await tester.tap(find.text('启动代理'));
+    await tester.pumpAndSettle();
+
+    expect(tun.latestControlHosts, ['relay.outer.test']);
+    expect(tun.latestControlHosts, isNot(contains('10.0.9.2')));
+    expect(engine.gateways.single!.chain.map((g) => g.host.id), [
+      outer.id,
+      inner.id,
+    ]);
     await sessions.closeAll();
     await tester.pumpAndSettle();
   });
