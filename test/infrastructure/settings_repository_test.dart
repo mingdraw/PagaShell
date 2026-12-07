@@ -14,12 +14,57 @@ import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/window/window_placement.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 
 void main() {
+  test('设置快照读到同一版本，独立查询可看到并发保存', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    await repository.saveThemeMode(AppThemeMode.dark);
+    await repository.saveLanguageCode('zh');
+
+    await repository.runWithSnapshot((snapshot) async {
+      expect(await snapshot.readThemeMode(), AppThemeMode.dark);
+      await repository.saveThemeMode(AppThemeMode.light);
+      await repository.saveLanguageCode('en');
+      expect(await snapshot.readThemeMode(), AppThemeMode.dark);
+      expect(await snapshot.readLanguageCode(), 'zh');
+      expect(await repository.readLanguageCode(), 'en');
+    });
+
+    expect(await repository.readThemeMode(), AppThemeMode.light);
+  });
+
+  test('保存窗口位置保留副屏负坐标和最大化状态，损坏记录回退', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    expect(await repository.readWindowPlacement(), isNull);
+    const placement = WindowPlacement(
+      x: -1152,
+      y: 68,
+      width: 1000,
+      height: 710,
+      maximized: true,
+    );
+    await repository.saveWindowPlacement(placement);
+    expect(
+      (await DriftSettingsRepository(db).readWindowPlacement())?.toJson(),
+      placement.toJson(),
+    );
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(key: 'window_placement', value: '{bad'),
+        );
+    expect(await repository.readWindowPlacement(), isNull);
+  });
+
   test('快捷键保存后可从数据库重载，损坏的单项不影响有效设置', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

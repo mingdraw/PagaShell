@@ -121,6 +121,8 @@ class TerminalFrameFixture {
     return snapshot();
   }
 
+  void enableMouseReporting() => _modes |= (1 << 3) | (1 << 5);
+
   TerminalFrame snapshot() => TerminalFrame(
     columns: _columns,
     rows: _rows,

@@ -25,10 +25,10 @@ fn opaque([r, g, b, _]: [u8; 4]) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpaquePixels {
     Rgba,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Bgra,
 }
 
@@ -36,7 +36,7 @@ impl OpaquePixels {
     fn rgba(self, pixel: [u8; 4]) -> [u8; 4] {
         match self {
             Self::Rgba => pixel,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Bgra => [pixel[2], pixel[1], pixel[0], pixel[3]],
         }
     }
@@ -130,6 +130,7 @@ impl FrameEncoder {
             image.data(),
             after,
             image.is_opaque_rgba().then_some(OpaquePixels::Rgba),
+            true,
         )
     }
 
@@ -178,7 +179,22 @@ impl FrameEncoder {
         after: u32,
         layout: OpaquePixels,
     ) -> DesktopFrame {
-        self.snapshot_pixels(width, height, pixels, after, Some(layout))
+        self.snapshot_pixels(width, height, pixels, after, Some(layout), true)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn snapshot_native_opaque(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+        after: u32,
+        layout: OpaquePixels,
+    ) -> (DesktopFrame, OpaquePixels) {
+        (
+            self.snapshot_pixels(width, height, pixels, after, Some(layout), false),
+            layout,
+        )
     }
 
     /// Metadata for an upload that reads directly from a full framebuffer.
@@ -248,7 +264,10 @@ impl FrameEncoder {
         pixels: &[u8],
         after: u32,
         layout: Option<OpaquePixels>,
+        convert_to_rgba: bool,
     ) -> DesktopFrame {
+        let raw_copy =
+            matches!(layout, Some(OpaquePixels::Rgba)) || (!convert_to_rgba && layout.is_some());
         let resized = self.resize(width, height);
         // A cancelled poll may have consumed an atlas. Recover every tile when
         // the caller's base differs, including the current cursor shape.
@@ -263,7 +282,7 @@ impl FrameEncoder {
 
         if full || self.dirty.iter().all(|&dirty| dirty) {
             self.dirty.fill(false);
-            let rgba = if matches!(layout, Some(OpaquePixels::Rgba)) {
+            let rgba = if raw_copy {
                 pixels.to_vec()
             } else {
                 pixels
@@ -345,7 +364,7 @@ impl FrameEncoder {
                 let left = source[col.saturating_sub(1)];
                 let right = source[(col + cols).min(source.len() - 1)];
                 let row = &source[col..col + cols];
-                if matches!(layout, Some(OpaquePixels::Rgba)) {
+                if raw_copy {
                     target[0] = left;
                     target[cols + 1] = right;
                     target[1..cols + 1].copy_from_slice(row);

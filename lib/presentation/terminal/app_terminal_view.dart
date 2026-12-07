@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -406,6 +407,25 @@ class AppTerminalViewState extends State<AppTerminalView> {
     });
   }
 
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent ||
+        event.scrollDelta.dy == 0 ||
+        !widget.active ||
+        !Get.isRegistered<SettingsController>()) {
+      return;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (!keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed) {
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(
+      event,
+      (_) => _adjustFontSize(event.scrollDelta.dy < 0 ? 1 : -1),
+    );
+  }
+
   KeyEventResult _findKey(FocusNode node, KeyEvent event) {
     final command = _paneShortcut(event);
     if (command != KeyEventResult.ignored) return command;
@@ -606,6 +626,9 @@ class AppTerminalViewState extends State<AppTerminalView> {
   Widget _pane(double fontSizePt, TerminalAppearance appearance) {
     final terminal = widget.terminal;
     final theme = appearance.colorSchemeId.theme;
+    final platform = shadcn.Theme.of(context).platform;
+    final windowsOrLinux =
+        platform == TargetPlatform.windows || platform == TargetPlatform.linux;
     final pane = TerminalPane(
       terminal,
       key: _paneKey,
@@ -618,6 +641,10 @@ class AppTerminalViewState extends State<AppTerminalView> {
       selectionScrollInterval: AppTheme.terminalSelectionScrollInterval,
       handleClipboard: false,
       onSecondaryTapUp: _showContextMenu,
+      onTertiaryTapUp: windowsOrLinux && widget.active && widget.canInput
+          ? (_, _) => unawaited(_pasteFromClipboard(terminal))
+          : null,
+      onPointerSignal: windowsOrLinux ? _onPointerSignal : null,
       onOpenLink: (url) => unawaited(_openLink(url)),
       onKeyEvent: _terminalKey,
       onUserInput: widget.active && widget.canInput ? widget.onUserInput : null,
@@ -625,7 +652,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
       showScrollbar: true,
       textStyle: appearance.textStyle(
         fontSizePt,
-        shadcn.Theme.of(context).platform,
+        platform,
         MediaQuery.devicePixelRatioOf(context),
       ),
     );

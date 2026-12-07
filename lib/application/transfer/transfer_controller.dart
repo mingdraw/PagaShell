@@ -738,6 +738,7 @@ class TransferController extends GetxController {
   static String _errorMessage(Object error) => switch (error) {
     SshEngineException() => error.message,
     LocalDirectoryAccessDenied() => '需要授权才能访问此文件夹',
+    LocalDirectoryPermissionDenied() => '没有访问此文件夹的权限',
     _ => error.toString(),
   };
 

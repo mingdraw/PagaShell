@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -7,13 +10,19 @@ import 'application/app_binding.dart';
 import 'application/settings/settings_controller.dart';
 import 'application/tray/system_tray_controller.dart';
 import 'domain/entities/app_theme_mode.dart';
+import 'domain/repositories/settings_repository.dart';
 import 'presentation/localization/app_translations.dart';
 import 'presentation/navigation/app_notice.dart';
 import 'presentation/navigation/app_routes.dart';
 import 'presentation/theme/app_theme.dart';
 
 class PagaShellApp extends StatefulWidget {
-  const PagaShellApp({super.key, this.binding, this.platform});
+  const PagaShellApp({
+    super.key,
+    this.binding,
+    this.platform,
+    this.onWindowsWindowReady,
+  });
 
   /// 依赖装配。默认使用持久化的 [AppBinding]；测试可注入内存实现的替身。
   final Bindings? binding;
@@ -21,12 +30,17 @@ class PagaShellApp extends StatefulWidget {
   /// 默认使用运行平台；组件测试可显式指定目标桌面平台。
   final TargetPlatform? platform;
 
+  /// Called once Windows startup preferences have been applied to the runner.
+  final VoidCallback? onWindowsWindowReady;
+
   @override
   State<PagaShellApp> createState() => _PagaShellAppState();
 }
 
 class _PagaShellAppState extends State<PagaShellApp> {
+  static const _windowChannel = MethodChannel('pagashell/window');
   late final SettingsController _settings;
+  Worker? _themeSync;
 
   @override
   void initState() {
@@ -37,6 +51,54 @@ class _PagaShellAppState extends State<PagaShellApp> {
     Get.addPages(AppRoutes.pages);
     (widget.binding ?? AppBinding()).dependencies();
     _settings = Get.find<SettingsController>();
+    if (widget.onWindowsWindowReady case final ready?) {
+      unawaited(_prepareWindowsWindow().whenComplete(ready));
+    }
+  }
+
+  Future<void> _prepareWindowsWindow() async {
+    await _settings.ready;
+    if (!mounted) return;
+    _themeSync = ever(
+      _settings.themeMode,
+      (mode) => unawaited(_syncNativeTheme(mode)),
+    );
+    await Future.wait([
+      _syncNativeTheme(_settings.themeMode.value),
+      _restoreWindowPlacement(),
+    ]);
+  }
+
+  Future<void> _syncNativeTheme(AppThemeMode mode) async {
+    try {
+      await _windowChannel
+          .invokeMethod<void>('setThemeBrightness', mode.name)
+          .timeout(const Duration(seconds: 2));
+    } on Exception {
+      // Use the runner's system theme if the channel is unavailable.
+    }
+  }
+
+  Future<void> _restoreWindowPlacement() async {
+    final repository = Get.find<SettingsRepository>();
+    if (repository is! WindowPlacementRepository) return;
+    try {
+      final placement = await (repository as WindowPlacementRepository)
+          .readWindowPlacement()
+          .timeout(const Duration(seconds: 2));
+      if (!mounted || placement == null) return;
+      await _windowChannel
+          .invokeMethod<void>('restoreWindowPlacement', placement.toJson())
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // The runner can open at its default position if restoration fails.
+    }
+  }
+
+  @override
+  void dispose() {
+    _themeSync?.dispose();
+    super.dispose();
   }
 
   @override
@@ -59,6 +121,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
         title: 'PagaShell',
         debugShowCheckedModeBanner: false,
         enableScrollInterception: false,
+        scrollBehavior: _DesktopScrollBehavior(targetPlatform),
         surfaceBuilder: AppNotice.surfaceTheme,
         locale: Get.locale ?? AppTranslations.defaultLocale,
         supportedLocales: AppTranslations.supportedLocales,
@@ -104,4 +167,17 @@ class _PagaShellAppState extends State<PagaShellApp> {
       transition: Transition.noTransition,
     );
   }
+}
+
+class _DesktopScrollBehavior extends shadcn.ShadcnScrollBehavior {
+  const _DesktopScrollBehavior(this.platform);
+
+  final TargetPlatform platform;
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) => switch (platform) {
+    TargetPlatform.windows ||
+    TargetPlatform.linux => const ClampingScrollPhysics(),
+    _ => super.getScrollPhysics(context),
+  };
 }

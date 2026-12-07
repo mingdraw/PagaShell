@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -368,16 +369,24 @@ class _SftpPanelState extends State<SftpPanel> {
   Future<void> _navigateLocalDirectory(
     String path, {
     bool recordRecent = false,
+  }) => _completeLocalNavigation(
+    _local,
+    _local.navigate(path, recordRecent: recordRecent),
+    recordRecent: recordRecent,
+  );
+
+  Future<void> _completeLocalNavigation(
+    LocalFileController local,
+    Future<void> navigation, {
+    bool recordRecent = false,
   }) async {
-    final local = _local;
-    final navigation = local.navigate(path, recordRecent: recordRecent);
     final revision = local.navigationRevision;
     await navigation;
-    if (_isCurrentLocalNavigation(local, revision) &&
-        local.permissionDeniedPath.value == path) {
+    final deniedPath = local.permissionDeniedPath.value;
+    if (deniedPath != null && _isCurrentLocalNavigation(local, revision)) {
       await _authorizeLocalDirectory(
         local,
-        path,
+        deniedPath,
         revision,
         recordRecent: recordRecent,
       );
@@ -682,8 +691,13 @@ class _SftpPanelState extends State<SftpPanel> {
           // 继续读取原落点，避免用户选了其他文件夹后更改下载位置。
           entries = await local.files.listDirectory(directory);
         }
+        final expectedName = Platform.isWindows
+            ? data.name.toLowerCase()
+            : data.name;
         final entry = entries.firstWhereOrNull(
-          (entry) => entry.name == data.name,
+          (entry) =>
+              (Platform.isWindows ? entry.name.toLowerCase() : entry.name) ==
+              expectedName,
         );
         exists = entry != null;
         isDir = entry?.isDir ?? false;
@@ -784,6 +798,10 @@ class _SftpPanelState extends State<SftpPanel> {
                 ? e.message
                 : e is LocalDirectoryAccessDenied
                 ? '需要授权才能访问此文件夹'
+                : e is LocalDirectoryPermissionDenied
+                ? '没有访问此文件夹的权限'
+                : e is ArgumentError
+                ? '文件名包含当前系统不支持的字符'
                 : '无法开始文件传输，请重试',
           ),
         );
@@ -904,6 +922,7 @@ class _SftpPanelState extends State<SftpPanel> {
     isDir: entry.isDir,
     size: entry.size,
     modified: entry.modified,
+    isSymbolicLink: entry.isSymlink,
   );
 
   Future<void> _delete(
@@ -1079,6 +1098,7 @@ class _SftpPanelState extends State<SftpPanel> {
                         sessionId: widget.session.id,
                         side: FileBrowserSide.local,
                         active: widget.active,
+                        roots: _local.roots.toList(growable: false),
                         recentDirectories:
                             _settings?.recentLocalDirectories ?? const [],
                         cwd: _local.cwd.value.isEmpty
@@ -1099,16 +1119,16 @@ class _SftpPanelState extends State<SftpPanel> {
                               isDir: entry.isDir,
                               size: entry.size,
                               modified: entry.modified,
+                              isSymlink: entry.isSymbolicLink,
                             ),
                         ],
                         onNavigate: _navigateLocalDirectory,
                         onPathSubmitted: (path) =>
                             _navigateLocalDirectory(path, recordRecent: true),
                         onUp: _local.up,
-                        onRefresh: () => _navigateLocalDirectory(
-                          _local.cwd.value.isEmpty
-                              ? _local.files.homeDirectory
-                              : _local.cwd.value,
+                        onRefresh: () => _completeLocalNavigation(
+                          _local,
+                          _local.refreshDirectory(),
                         ),
                         onBrowse: _chooseLocalDirectory,
                         onMkdir: _mkdirLocal,

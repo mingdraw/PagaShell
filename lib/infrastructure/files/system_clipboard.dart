@@ -18,19 +18,23 @@ class SystemClipboard
   @override
   Stream<void>? get changes => Platform.isWindows ? _windowsChanges : null;
 
-  Future<Map<String, Object?>?> _readNative() async {
+  Future<T> _retryOnBusy<T>(Future<T> Function() invoke) async {
     for (var attempt = 0; ; attempt++) {
       try {
-        return await _channel.invokeMapMethod<String, Object?>('read', {
-          'afterChangeId': _cached?.changeId,
-        });
+        return await invoke();
       } on PlatformException catch (error) {
         if (error.code != 'clipboard_busy' || attempt == 3) rethrow;
-        // The writer may still have the clipboard open when Windows notifies us.
+        // 短暂让出时间片，等待其他进程关闭 Windows 剪贴板句柄。
         await Future<void>.delayed(Duration(milliseconds: 25 << attempt));
       }
     }
   }
+
+  Future<Map<String, Object?>?> _readNative() => _retryOnBusy(
+    () => _channel.invokeMapMethod<String, Object?>('read', {
+      'afterChangeId': _cached?.changeId,
+    }),
+  );
 
   @override
   Future<ClipboardSnapshot> read() async {
@@ -54,11 +58,13 @@ class SystemClipboard
     ClipboardContent content, {
     required String expectedChangeId,
   }) async {
-    final changeId = await _channel.invokeMethod<String>('write', {
-      'expectedChangeId': expectedChangeId,
-      'text': content.text,
-      'files': content.files,
-    });
+    final changeId = await _retryOnBusy(
+      () => _channel.invokeMethod<String>('write', {
+        'expectedChangeId': expectedChangeId,
+        'text': content.text,
+        'files': content.files,
+      }),
+    );
     return changeId == null
         ? null
         : (_cached = ClipboardSnapshot(changeId, content));
@@ -73,12 +79,14 @@ class SystemClipboard
     final id = (++_nextOffer).toString();
     _offers[id] = copy;
     try {
-      final changeId = await _channel.invokeMethod<String>('offer', {
-        'expectedChangeId': expectedChangeId,
-        'id': id,
-        'files': copy.files,
-        'fileCount': copy.fileCount,
-      });
+      final changeId = await _retryOnBusy(
+        () => _channel.invokeMethod<String>('offer', {
+          'expectedChangeId': expectedChangeId,
+          'id': id,
+          'files': copy.files,
+          'fileCount': copy.fileCount,
+        }),
+      );
       if (changeId != null) {
         // Another remote copy can revoke the handler while the native write
         // is in flight. The change ID still belongs to our write.

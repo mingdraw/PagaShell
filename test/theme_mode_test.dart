@@ -298,10 +298,10 @@ void main() {
     final windowsTheme = shadcn.Theme.of(
       tester.element(find.byType(Workspace)),
     );
-    expect(windowsTheme.typography.sans.fontFamily, 'Segoe UI');
+    expect(windowsTheme.typography.sans.fontFamily, 'Segoe UI Variable Text');
     expect(
       windowsTheme.typography.sans.fontFamilyFallback,
-      contains('Microsoft YaHei UI'),
+      containsAllInOrder(['Segoe UI', 'Microsoft YaHei UI', 'Segoe UI Emoji']),
     );
     expect(windowsTheme.typography.mono.fontFamily, 'Cascadia Mono');
     expect(

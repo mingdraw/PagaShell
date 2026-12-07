@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as path;
 
 import '../storage/application_directories.dart';
@@ -102,14 +103,44 @@ class _FileVaultTransaction implements VaultTransaction {
     try {
       final staged = File(path.join(temporary.path, 'vault'));
       await staged.writeAsBytes(encrypted, flush: true);
-      // 临时文件与目标同一文件系统；macOS rename 原子替换旧文件。
-      await staged.rename(file.path);
+      // 临时文件与目标同一文件系统；Windows 杀软/索引器可能短暂占用目标文件。
+      await replaceVaultFileWithRetry(
+        staged,
+        file.path,
+        rename: (source, target) => source.rename(target),
+      );
     } finally {
       try {
         await temporary.delete(recursive: true);
       } on FileSystemException {
         // 清理临时密文失败不能把已成功的提交报告为失败。
       }
+    }
+  }
+}
+
+/// 替换保险库文件；在 Windows 上遇到短暂占用（5/32）时指数退避重试。
+@visibleForTesting
+Future<void> replaceVaultFileWithRetry(
+  File staged,
+  String targetPath, {
+  Future<void> Function(File staged, String targetPath)? rename,
+  bool? windows,
+  Future<void> Function(Duration delay)? delay,
+}) async {
+  final isWindows = windows ?? Platform.isWindows;
+  final performRename =
+      rename ?? (File source, String target) => source.rename(target);
+  final wait = delay ?? Future<void>.delayed;
+  for (var attempt = 0; ; attempt++) {
+    try {
+      await performRename(staged, targetPath);
+      return;
+    } on FileSystemException catch (error) {
+      final code = error.osError?.errorCode;
+      final transient = isWindows && (code == 5 || code == 32);
+      if (!transient || attempt >= 5) rethrow;
+      await wait(Duration(milliseconds: 20 << attempt));
     }
   }
 }

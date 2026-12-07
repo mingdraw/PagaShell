@@ -120,4 +120,41 @@ void main() {
     expect(await nativePaste(), isNull);
     expect(reads, 1);
   });
+
+  test('剪贴板被其他进程短暂占用时 write 与 offer 自动重试', () async {
+    var writeAttempts = 0;
+    var offerAttempts = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'write') {
+        writeAttempts++;
+        if (writeAttempts < 3) {
+          throw PlatformException(code: 'clipboard_busy', message: 'busy');
+        }
+        return '101';
+      }
+      if (call.method == 'offer') {
+        offerAttempts++;
+        if (offerAttempts < 2) {
+          throw PlatformException(code: 'clipboard_busy', message: 'busy');
+        }
+        return 'remote:1';
+      }
+      return null;
+    });
+
+    final clipboard = SystemClipboard();
+    final written = await clipboard.write(
+      const ClipboardContent(text: 'hello'),
+      expectedChangeId: '100',
+    );
+    expect(written?.changeId, '101');
+    expect(writeAttempts, 3);
+
+    final offered = await clipboard.offer(
+      ClipboardOffer(fileCount: 0, read: () async => null),
+      expectedChangeId: '101',
+    );
+    expect(offered?.changeId, 'remote:1');
+    expect(offerAttempts, 2);
+  });
 }

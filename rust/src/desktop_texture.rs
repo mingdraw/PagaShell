@@ -125,6 +125,11 @@ impl Presenter {
         self.submit_pixels(frame, pixels, 0, 0)
     }
 
+    #[cfg(any(windows, test))]
+    pub fn submit_bgra(&self, frame: &mut DesktopFrame, pixels: &[u8]) -> Result<(), ()> {
+        self.submit_pixels(frame, pixels, 0, 1)
+    }
+
     fn submit_pixels(
         &self,
         frame: &mut DesktopFrame,
@@ -245,7 +250,7 @@ pub(crate) async fn present_source(
     let stride = u32::from(frame.bitmap_width) * 4;
     let format = match layout {
         crate::desktop_frame::OpaquePixels::Rgba => 0,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         crate::desktop_frame::OpaquePixels::Bgra => 1,
     };
     run_upload(session, true, move || {

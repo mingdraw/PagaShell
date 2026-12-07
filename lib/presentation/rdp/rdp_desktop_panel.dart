@@ -174,9 +174,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             cursor.rgba.length != cursor.width * cursor.height * 4) {
           throw const SshEngineException('远程桌面画面无效');
         }
-        if (widget.session is! VncEngineSession) {
-          nativeCursor = await _nativeCursors.acquire(cursor);
-        }
+        nativeCursor = await _nativeCursors.acquire(cursor);
         if (mounted && nativeCursor == null) {
           cursorImage = await decodeRdpPixels(
             cursor.rgba,

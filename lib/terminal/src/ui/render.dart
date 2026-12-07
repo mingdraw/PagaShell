@@ -20,7 +20,11 @@ import 'package:pagashell/terminal/src/ui/terminal_size.dart';
 import 'package:pagashell/terminal/src/ui/terminal_text_style.dart';
 import 'package:pagashell/terminal/src/ui/terminal_theme.dart';
 
-typedef EditableRectCallback = void Function(Rect rect, Rect caretRect);
+typedef EditableRectCallback = void Function(
+  Size size,
+  Matrix4 transform,
+  Rect caretRect,
+);
 
 class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   RenderTerminal({
@@ -221,7 +225,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   void _onScroll() {
     _stickToBottom = _maxScrollExtent - _scrollOffset <= scrollBottomTolerance;
-    markNeedsLayout();
+    markNeedsPaint();
     _scheduleEditableRect();
   }
 
@@ -350,6 +354,17 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     }
   }
 
+  void selectLine(Offset position) {
+    final lines = _terminal.buffer.lines;
+    if (lines.length == 0) return;
+    final line = lines[getCellOffset(position).y];
+    _controller.setSelection(
+      line.createAnchor(0),
+      line.createAnchor(line.length),
+      mode: SelectionMode.line,
+    );
+  }
+
   /// Selects characters in the terminal that starts from [from] to [to]. At
   /// least one cell is selected even if [from] and [to] are same.
   void selectCharacters(Offset from, [Offset? to]) {
@@ -400,18 +415,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   }
 
   void _notifyEditableRect() {
-    final cursor = localToGlobal(cursorOffset);
-
-    final rect = Rect.fromLTRB(
-      cursor.dx,
-      cursor.dy,
-      size.width,
-      cursor.dy + _painter.cellSize.height,
-    );
-
-    final caretRect = cursor & _painter.cellSize;
-
-    _onEditableRect?.call(rect, caretRect);
+    final localCaretRect = cursorOffset & _painter.cellSize;
+    _onEditableRect?.call(size, getTransformTo(null), localCaretRect);
   }
 
   /// Update the viewport size in cells based on the current widget size in
@@ -652,7 +657,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       underline: true,
     );
 
-    final builder = ParagraphBuilder(style.getParagraphStyle());
+    final builder = ParagraphBuilder(_painter.paragraphStyle);
     builder.addPlaceholder(
       offset.dx,
       _painter.cellSize.height,

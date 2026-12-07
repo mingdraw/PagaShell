@@ -17,6 +17,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
+import 'package:path/path.dart' as p;
 
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
@@ -82,7 +83,7 @@ Host extra
       home: home.path,
     );
     final key = await importer.findKey(web.endpoint!);
-    expect(key, '${home.path}/work-key');
+    expect(key, p.join(home.path, 'work-key'));
     expect(validator.checked, isEmpty);
     final skipped = await importer.save(
       selected: [web],

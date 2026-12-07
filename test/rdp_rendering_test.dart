@@ -1,7 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -39,12 +40,20 @@ class _TrackedSession extends FakeVncSession
 void main() {
   tearDown(Get.reset);
 
-  Future<void> settlePixels(WidgetTester tester) async {
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 80)),
-    );
-    await tester.pumpAndSettle();
+  Future<void> waitForUpdate(WidgetTester tester, bool Function() ready) async {
+    final elapsed = Stopwatch()..start();
+    await tester.pump();
+    while (!ready() && elapsed.elapsed < const Duration(seconds: 3)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    expect(ready(), isTrue, reason: 'Desktop update did not finish');
   }
+
+  final desktopImage = find.byKey(const ValueKey('rdp-desktop-image'));
+  final cursorImage = find.byKey(const ValueKey('rdp-cursor-image'));
 
   RdpSurface current(WidgetTester tester) =>
       (tester
@@ -54,6 +63,9 @@ void main() {
                   .painter!
               as RdpSurfacePainter)
           .surface;
+
+  bool hasDesktopImage(WidgetTester tester) =>
+      desktopImage.evaluate().isNotEmpty && current(tester).hasImage;
 
   testWidgets('Windows 纹理元数据切换视口，完整像素帧可切回图集', (tester) async {
     final session = FakeRdpSession();
@@ -88,7 +100,7 @@ void main() {
         rgba: Uint8List.fromList(List.filled(4 * 3 * 4, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
     expect(find.byType(Texture), findsNothing);
     expect(current(tester).hasImage, isTrue);
     expect(errors, isEmpty);
@@ -115,7 +127,8 @@ void main() {
         rgba: Uint8List.fromList(List.filled(4 * 3 * 4, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
+    final beforePatch = current(tester).generation;
     session.output.add(
       RdpFrame(
         width: 4,
@@ -127,7 +140,7 @@ void main() {
         rgba: Uint8List.fromList([255, 0, 0, 255]),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => current(tester).generation > beforePatch);
     final data = await tester.runAsync(() async {
       final surface = current(tester);
       final recorder = ui.PictureRecorder();
@@ -152,7 +165,7 @@ void main() {
         rgba: Uint8List.fromList(List.filled(6 * 2 * 4, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => current(tester).width == 6);
     expect(current(tester).width, 6);
     expect(current(tester).height, 2);
     expect(errors, isEmpty);
@@ -162,6 +175,10 @@ void main() {
   });
 
   testWidgets('光标形状单独更新，移动鼠标不重新解码桌面', (tester) async {
+    const channel = MethodChannel('pagashell/rdpCursor');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final session = FakeVncSession();
     final errors = <String>[];
     await tester.pumpWidget(
@@ -180,7 +197,7 @@ void main() {
         rgba: Uint8List.fromList(List.filled(64 * 32 * 4, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
     final generation = current(tester).generation;
     final canvas = find.byKey(const ValueKey('rdp-desktop-image'));
     final viewport = tester.widget<CustomPaint>(canvas);
@@ -201,15 +218,13 @@ void main() {
         ),
       ),
     );
-    await settlePixels(tester);
-    expect(tester.widget<CustomPaint>(canvas), same(viewport));
     final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
     final center = tester.getCenter(
       find.byKey(const ValueKey('rdp-desktop-image')),
     );
     await mouse.addPointer(location: center);
-    await tester.pump();
-    expect(find.byKey(const ValueKey('rdp-cursor-image')), findsOneWidget);
+    await waitForUpdate(tester, () => cursorImage.evaluate().isNotEmpty);
+    expect(tester.widget<CustomPaint>(canvas), same(viewport));
     final oldPosition = tester.getTopLeft(
       find.byKey(const ValueKey('rdp-cursor-image')),
     );
@@ -244,7 +259,7 @@ void main() {
         rgba: Uint8List.fromList(List.filled(64 * 32 * 4, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
     final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
     final center = tester.getCenter(
       find.byKey(const ValueKey('rdp-desktop-image')),
@@ -286,7 +301,7 @@ void main() {
         rgba: Uint8List.fromList(List.filled(48, 255)),
       ),
     );
-    await settlePixels(tester);
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
     expect(current(tester).width, 4);
     final pauses = session.pauses;
     await tester.pumpWidget(panel(false));
@@ -297,4 +312,61 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();
   });
+
+  testWidgets('Windows VNC 位图光标优先使用原生硬件光标', (tester) async {
+    const channel = MethodChannel('pagashell/rdpCursor');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <(String, Object?)>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add((call.method, call.arguments));
+      if (call.method == 'create') return 7;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final session = FakeVncSession();
+    final errors = <String>[];
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: RdpDesktopPanel(
+          session: session,
+          active: true,
+          onError: errors.add,
+        ),
+      ),
+    );
+    session.output.add(
+      RdpFrame(
+        width: 64,
+        height: 32,
+        rgba: Uint8List.fromList(List.filled(64 * 32 * 4, 255)),
+        cursor: RdpCursor(
+          kind: RdpCursorKind.bitmap,
+          width: 2,
+          height: 2,
+          hotspotX: 1,
+          hotspotY: 1,
+          rgba: Uint8List.fromList(List.filled(16, 255)),
+        ),
+      ),
+    );
+    await waitForUpdate(tester, () => hasDesktopImage(tester));
+    final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('rdp-desktop-image')),
+    );
+    await mouse.addPointer(location: center);
+    await waitForUpdate(
+      tester,
+      () => calls.any((call) => call.$1 == 'activate' && call.$2 == 7),
+    );
+    expect(find.byKey(const ValueKey('rdp-cursor-image')), findsNothing);
+    expect(calls.where((c) => c.$1 == 'create'), hasLength(1));
+    expect(calls.where((c) => c.$1 == 'activate' && c.$2 == 7), hasLength(1));
+    expect(errors, isEmpty);
+    await mouse.removePointer();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+  }, skip: !Platform.isWindows);
 }

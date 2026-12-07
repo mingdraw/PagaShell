@@ -128,6 +128,46 @@ Future<(int, int)?> _highlightRows(WidgetTester tester, GlobalKey key) async {
 }
 
 void main() {
+  testWidgets('三击选中完整的一行', (tester) async {
+    final terminal = await _openTerminal(tester);
+    final cell = _cellPosition(tester, 2, 72);
+    for (var click = 0; click < 3; click++) {
+      await tester.tapAt(cell, kind: PointerDeviceKind.mouse);
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(
+      terminal.buffer.getText(_selection(tester).selection),
+      'row-072 abcdefghijklmnop',
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Shift 拖选在备用屏幕保留本地选区并抑制鼠标报告', (tester) async {
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    final output = <String>[];
+    final terminal = Terminal()..onOutput = output.add;
+    await tester.pumpWidget(_terminalApp(terminal, focus));
+    final fixture = TerminalFrameFixture()
+      ..showAlternateScreen()
+      ..enableMouseReporting();
+    terminal.applyFrame(fixture.writeText('abcdefghij'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    final start = _cellPosition(tester, 1, 0);
+    final drag = await tester.startGesture(
+      start,
+      kind: PointerDeviceKind.mouse,
+    );
+    await drag.moveTo(_cellPosition(tester, 8, 0));
+    await tester.pump();
+    await drag.up();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(terminal.buffer.getText(_selection(tester).selection), 'bcdefghi');
+    expect(output, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   tearDown(() {
     Get.reset();
     Get.locale = null;

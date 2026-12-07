@@ -129,7 +129,10 @@ enum AppShortcut {
 
   bool availableOn(TargetPlatform platform) =>
       platform == TargetPlatform.macOS ||
-      (tabIndex == null && this != closeSettings);
+      (this != closeSettings &&
+          (tabIndex == null ||
+              platform == TargetPlatform.windows ||
+              platform == TargetPlatform.linux));
 }
 
 enum ShortcutIssueKind { unsupported, reserved, conflict }
@@ -177,8 +180,9 @@ ShortcutChord _fromKey(
 List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
   if (!command.availableOn(platform)) return const [];
   final mac = platform == TargetPlatform.macOS;
+  final usesInsert =
+      platform == TargetPlatform.windows || platform == TargetPlatform.linux;
   final primary = mac ? _meta : _ctrl;
-  final alternate = mac ? _ctrl : _meta;
   final action = primary | (mac ? 0 : _shift);
   return switch (command) {
     AppShortcut.palette => [_fromKey(LogicalKeyboardKey.keyK, action)],
@@ -204,8 +208,14 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       _fromKey(LogicalKeyboardKey.bracketRight, primary | _alt),
     ],
     AppShortcut.terminalSearch => [_fromKey(LogicalKeyboardKey.keyF, action)],
-    AppShortcut.terminalCopy => [_fromKey(LogicalKeyboardKey.keyC, action)],
-    AppShortcut.terminalPaste => [_fromKey(LogicalKeyboardKey.keyV, action)],
+    AppShortcut.terminalCopy => [
+      _fromKey(LogicalKeyboardKey.keyC, action),
+      if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _ctrl),
+    ],
+    AppShortcut.terminalPaste => [
+      _fromKey(LogicalKeyboardKey.keyV, action),
+      if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _shift),
+    ],
     AppShortcut.terminalSelectAll => [
       _fromKey(LogicalKeyboardKey.keyA, action),
     ],
@@ -231,11 +241,14 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
     ],
     AppShortcut.filePath => [
       _fromKey(LogicalKeyboardKey.keyL, primary),
-      _fromKey(LogicalKeyboardKey.keyL, alternate),
+      if (mac)
+        _fromKey(LogicalKeyboardKey.keyL, _ctrl)
+      else
+        _fromKey(LogicalKeyboardKey.keyD, _alt),
     ],
     AppShortcut.fileSearch => [
       _fromKey(LogicalKeyboardKey.keyF, primary),
-      _fromKey(LogicalKeyboardKey.keyF, alternate),
+      if (mac) _fromKey(LogicalKeyboardKey.keyF, _ctrl),
     ],
     AppShortcut.desktopFullscreen => [
       _fromKey(
@@ -250,7 +263,10 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       ),
     ],
     _ => [
-      ShortcutChord(LogicalKeyboardKey.digit1.keyId + command.tabIndex!, _meta),
+      ShortcutChord(
+        LogicalKeyboardKey.digit1.keyId + command.tabIndex!,
+        primary,
+      ),
     ],
   };
 }
@@ -294,6 +310,10 @@ class AppShortcutBindings {
         (event is! KeyDownEvent && !(repeats && event is KeyRepeatEvent))) {
       return false;
     }
+    if (platform == TargetPlatform.windows &&
+        _isWindowsAltGrPrintable(event, HardwareKeyboard.instance)) {
+      return false;
+    }
     final pressed = capture(command, event);
     return effective(command).any((chord) {
       if (chord.modifiers != pressed.modifiers) return false;
@@ -301,6 +321,23 @@ class AppShortcutBindings {
           ? chord.keyId == pressed.keyId
           : chord.physicalKey == pressed.physicalKey;
     });
+  }
+
+  static bool _isWindowsAltGrPrintable(
+    KeyEvent event,
+    HardwareKeyboard keyboard,
+  ) {
+    final character = event.character;
+    if (character == null || character.isEmpty) return false;
+    final codeUnit = character.codeUnitAt(0);
+    if (codeUnit < 0x20 || codeUnit == 0x7f) return false;
+    final pressed = keyboard.logicalKeysPressed;
+    final altGrCombo =
+        pressed.contains(LogicalKeyboardKey.controlLeft) &&
+        pressed.contains(LogicalKeyboardKey.altRight) &&
+        !pressed.contains(LogicalKeyboardKey.controlRight) &&
+        !pressed.contains(LogicalKeyboardKey.altLeft);
+    return altGrCombo || pressed.contains(LogicalKeyboardKey.altGraph);
   }
 
   bool acceptsWindowsFullscreenScan(int scan, int modifiers) =>
@@ -423,7 +460,14 @@ class AppShortcutBindings {
     final functionKey =
         key.keyId >= LogicalKeyboardKey.f1.keyId &&
         key.keyId <= LogicalKeyboardKey.f12.keyId;
-    if (!functionKey && (chord.modifiers & (_ctrl | _alt | _meta)) == 0) {
+    final shiftInsert =
+        (platform == TargetPlatform.windows ||
+            platform == TargetPlatform.linux) &&
+        key == LogicalKeyboardKey.insert &&
+        chord.modifiers == _shift;
+    if (!functionKey &&
+        !shiftInsert &&
+        (chord.modifiers & (_ctrl | _alt | _meta)) == 0) {
       return false;
     }
     if (command == AppShortcut.desktopFullscreen &&

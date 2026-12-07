@@ -81,7 +81,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   @override
   void dispose() {
     widget.focusNode.removeListener(_onFocusChange);
-    _closeInputConnectionIfNeeded();
+    _closeInputConnectionIfNeeded(notify: false);
     super.dispose();
   }
 
@@ -116,36 +116,43 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     _connection?.setEditingState(value);
   }
 
-  // 最近一次请求的输入区域，以及已经发给当前输入连接的值。终端每帧都会
-  // 上报区域，只在变化时发送平台消息；连接建立时补发最近的区域。
-  Rect? _editableRect;
+  // 最近一次请求的输入区域、全局变换，以及已经发给当前输入连接的值。
+  // 终端每帧都可能调度上报区域，只在变化时发送平台消息；连接建立时补发。
+  Size? _editableSize;
+  Matrix4? _editableTransform;
   Rect? _caretRect;
   Size? _sentEditableSize;
+  Matrix4? _sentEditableTransform;
   Rect? _sentCaretRect;
 
-  void setEditableRect(Rect rect, Rect caretRect) {
-    _editableRect = rect;
+  void setEditableRect(Size size, Matrix4 transform, Rect caretRect) {
+    _editableSize = size;
+    _editableTransform = transform.clone();
     _caretRect = caretRect;
     _sendEditableRect();
   }
 
   void _sendEditableRect() {
-    final rect = _editableRect;
+    final size = _editableSize;
+    final transform = _editableTransform;
     final caretRect = _caretRect;
-    if (!hasInputConnection || rect == null || caretRect == null) {
+    if (!hasInputConnection ||
+        size == null ||
+        transform == null ||
+        caretRect == null) {
       return;
     }
 
-    if (rect.size != _sentEditableSize) {
-      _sentEditableSize = rect.size;
-      _connection?.setEditableSizeAndTransform(
-        rect.size,
-        Matrix4.translationValues(0, 0, 0),
-      );
+    if (size != _sentEditableSize || transform != _sentEditableTransform) {
+      _sentEditableSize = size;
+      _sentEditableTransform = transform.clone();
+      _connection?.setEditableSizeAndTransform(size, transform);
     }
 
     if (caretRect != _sentCaretRect) {
       _sentCaretRect = caretRect;
+      // Windows 通过 setComposingRect 定位候选框，macOS 使用 setCaretRect。
+      _connection?.setComposingRect(caretRect);
       _connection?.setCaretRect(caretRect);
     }
   }
@@ -192,7 +199,9 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
       _connection = TextInput.attach(this, config);
       _sentEditableSize = null;
+      _sentEditableTransform = null;
       _sentCaretRect = null;
+      _currentEditingState = _initEditingState;
 
       _connection!.show();
 
@@ -201,10 +210,17 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     }
   }
 
-  void _closeInputConnectionIfNeeded() {
+  void _closeInputConnectionIfNeeded({bool notify = true}) {
     if (_connection != null && _connection!.attached) {
       _connection!.close();
-      _connection = null;
+    }
+    _connection = null;
+    _sentEditableSize = null;
+    _sentEditableTransform = null;
+    _sentCaretRect = null;
+    _currentEditingState = _initEditingState;
+    if (notify && mounted) {
+      widget.onComposing(null);
     }
   }
 
@@ -232,32 +248,32 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
   @override
   void updateEditingValue(TextEditingValue value) {
-    _currentEditingState = value;
-
     // Get input after composing is done
-    if (!_currentEditingState.composing.isCollapsed) {
-      final text = _currentEditingState.text;
-      final composingText = _currentEditingState.composing.textInside(text);
+    if (!value.composing.isCollapsed) {
+      _currentEditingState = value;
+      final composingText = value.composing.textInside(value.text);
       widget.onComposing(composingText);
       return;
     }
 
     widget.onComposing(null);
 
-    if (_currentEditingState.text.length < _initEditingState.text.length) {
+    if (value.text.length < _initEditingState.text.length) {
       widget.onDelete();
     } else {
-      final textDelta = _currentEditingState.text.substring(
-        _initEditingState.text.length,
-      );
-
-      widget.onInsert(textDelta);
+      final textDelta = value.text.startsWith(_initEditingState.text)
+          ? value.text.substring(_initEditingState.text.length)
+          : value.text;
+      if (textDelta.isNotEmpty) {
+        widget.onInsert(textDelta);
+      }
     }
 
-    // Reset editing state if composing is done
-    if (_currentEditingState.composing.isCollapsed &&
-        _currentEditingState.text != _initEditingState.text) {
-      _connection!.setEditingState(_initEditingState);
+    // 同步复位编辑状态，防止快速输入时连续回调重复提交。
+    _currentEditingState = _initEditingState;
+    if (value.text != _initEditingState.text ||
+        value.composing != TextRange.empty) {
+      _connection?.setEditingState(_initEditingState);
     }
   }
 
@@ -279,7 +295,14 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
   @override
   void connectionClosed() {
-    // print('connectionClosed');
+    _connection = null;
+    _sentEditableSize = null;
+    _sentEditableTransform = null;
+    _sentCaretRect = null;
+    _currentEditingState = _initEditingState;
+    if (mounted) {
+      widget.onComposing(null);
+    }
   }
 
   @override

@@ -155,8 +155,8 @@ bool Win32Window::Create(const std::wstring& title,
   return OnCreate();
 }
 
-bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+bool Win32Window::Show(bool maximized) {
+  return ShowWindow(window_handle_, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
 }
 
 // static
@@ -222,6 +222,20 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);
       return 0;
+
+    case WM_SETTINGCHANGE:
+      UpdateTheme(hwnd);
+      break;
+
+    case WM_ERASEBKGND: {
+      RECT client{};
+      GetClientRect(hwnd, &client);
+      HBRUSH dark = IsDarkModeEnabled() ? CreateSolidBrush(RGB(9, 9, 11)) : nullptr;
+      FillRect(reinterpret_cast<HDC>(wparam), &client,
+               dark ? dark : GetSysColorBrush(COLOR_WINDOW));
+      if (dark) DeleteObject(dark);
+      return 1;
+    }
   }
 
   return DefWindowProc(window_handle_, message, wparam, lparam);
@@ -278,17 +292,31 @@ void Win32Window::OnDestroy() {
   // No-op; provided for subclasses.
 }
 
-void Win32Window::UpdateTheme(HWND const window) {
-  DWORD light_mode;
+void Win32Window::SetDarkModeOverride(std::optional<bool> dark_mode) {
+  dark_mode_override_ = dark_mode;
+  if (window_handle_) UpdateTheme(window_handle_);
+}
+
+bool Win32Window::IsDarkModeEnabled() const {
+  HIGHCONTRASTW contrast{};
+  contrast.cbSize = sizeof(contrast);
+  if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+      (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+    return false;
+  }
+  if (dark_mode_override_) return *dark_mode_override_;
+  DWORD light_mode = 1;
   DWORD light_mode_size = sizeof(light_mode);
   LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,
                                kGetPreferredBrightnessRegValue,
                                RRF_RT_REG_DWORD, nullptr, &light_mode,
                                &light_mode_size);
 
-  if (result == ERROR_SUCCESS) {
-    BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
-  }
+  return result == ERROR_SUCCESS && light_mode == 0;
+}
+
+void Win32Window::UpdateTheme(HWND window) {
+  const BOOL enable_dark_mode = IsDarkModeEnabled();
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &enable_dark_mode, sizeof(enable_dark_mode));
 }

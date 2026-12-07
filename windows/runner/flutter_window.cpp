@@ -2,20 +2,26 @@
 #include "rdp_cursor.h"
 #include "rdp_keyboard.h"
 #include "rdp_texture.h"
+#include "single_instance.h"
 #include "system_proxy.h"
 #include "system_tray.h"
+#include "windows_drop_target.h"
 
 #include <optional>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cstdint>
 #include <cwchar>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include <dwrite_1.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <flutter/event_stream_handler_functions.h>
+#include <flutter_windows.h>
 #include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
@@ -32,6 +38,14 @@ struct RemoteClipboardOffer {
   std::optional<flutter::EncodableMap> data;
 };
 
+// The worker owns a reference to this state and never dereferences the window.
+struct MonospaceFontScan {
+  std::mutex mutex;
+  HWND window = nullptr;
+  uint64_t generation = 0;
+  flutter::EncodableList fonts;
+};
+
 namespace {
 using Value = flutter::EncodableValue;
 using Map = flutter::EncodableMap;
@@ -40,6 +54,7 @@ using Result = flutter::MethodResult<Value>;
 using EventError = flutter::StreamHandlerError<Value>;
 constexpr size_t kMaxText = 16 * 1024 * 1024;
 constexpr UINT kDestroyWindowMessage = WM_APP + 1;
+constexpr UINT kFontsReadyMessage = WM_APP + 5;
 
 std::string Utf8(const std::wstring& value) {
   if (value.empty()) return {};
@@ -50,6 +65,30 @@ std::string Utf8(const std::wstring& value) {
   WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
       static_cast<int>(value.size()), result.data(), length, nullptr, nullptr);
   return result;
+}
+
+bool IsMonospace(IDWriteFont* regular) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IDWriteFont1> font;
+  if (SUCCEEDED(regular->QueryInterface(IID_PPV_ARGS(font.GetAddressOf()))) &&
+      font->IsMonospacedFont()) {
+    return true;
+  }
+  ComPtr<IDWriteFontFace> face;
+  if (FAILED(regular->CreateFontFace(face.GetAddressOf()))) return false;
+  constexpr UINT32 probe[] = {L'i', L'm', L'W', L'0'};
+  std::array<UINT16, _countof(probe)> glyphs{};
+  std::array<DWRITE_GLYPH_METRICS, _countof(probe)> metrics{};
+  if (FAILED(face->GetGlyphIndices(probe, _countof(probe), glyphs.data())) ||
+      std::find(glyphs.begin(), glyphs.end(), 0) != glyphs.end() ||
+      FAILED(face->GetDesignGlyphMetrics(glyphs.data(), _countof(probe),
+                                         metrics.data(), FALSE))) {
+    return false;
+  }
+  return std::all_of(metrics.begin(), metrics.end(), [&](const auto& glyph) {
+    return glyph.advanceWidth > 0 &&
+           glyph.advanceWidth == metrics.front().advanceWidth;
+  });
 }
 
 List ListSystemMonospaceFonts() {
@@ -67,13 +106,12 @@ List ListSystemMonospaceFonts() {
   for (UINT32 index = 0; index < collection->GetFontFamilyCount(); ++index) {
     ComPtr<IDWriteFontFamily> family;
     ComPtr<IDWriteFont> regular;
-    ComPtr<IDWriteFont1> font;
     ComPtr<IDWriteLocalizedStrings> localized;
     if (FAILED(collection->GetFontFamily(index, family.GetAddressOf())) ||
         FAILED(family->GetFirstMatchingFont(
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, regular.GetAddressOf())) ||
-        FAILED(regular.As(&font)) || !font->IsMonospacedFont() ||
+        !IsMonospace(regular.Get()) ||
         FAILED(family->GetFamilyNames(localized.GetAddressOf())) ||
         localized->GetCount() == 0) {
       continue;
@@ -103,6 +141,19 @@ List ListSystemMonospaceFonts() {
   return result;
 }
 
+DWORD WINAPI ScanSystemMonospaceFonts(void* context) {
+  std::unique_ptr<std::shared_ptr<MonospaceFontScan>> task(
+      static_cast<std::shared_ptr<MonospaceFontScan>*>(context));
+  const auto& scan = *task;
+  auto fonts = ListSystemMonospaceFonts();
+  std::lock_guard lock(scan->mutex);
+  if (scan->window) {
+    scan->fonts = std::move(fonts);
+    PostMessageW(scan->window, kFontsReadyMessage, 0, 0);
+  }
+  return 0;
+}
+
 std::wstring Wide(const std::string& value) {
   if (value.empty()) return {};
   const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
@@ -117,6 +168,85 @@ std::wstring Wide(const std::string& value) {
 const Value* Argument(const Map& args, const char* name) {
   const auto found = args.find(Value(name));
   return found == args.end() ? nullptr : &found->second;
+}
+
+void RaiseWindow(HWND window) {
+  if (!window) return;
+  ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+  BringWindowToTop(window);
+  if (GetForegroundWindow() != window && !SetForegroundWindow(window)) {
+    FlashWindow(window, TRUE);
+  }
+}
+
+std::optional<Value> ReadWindowPlacement(HWND window) {
+  WINDOWPLACEMENT placement{};
+  placement.length = sizeof(placement);
+  if (!GetWindowPlacement(window, &placement)) return std::nullopt;
+  const bool maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+      (IsIconic(window) && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+  RECT bounds = placement.rcNormalPosition;
+  // Convert GetWindowPlacement's workspace coordinates before persisting screen
+  // coordinates. In particular, a taskbar docked on top or left moves the origin.
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                       &monitor)) {
+    return std::nullopt;
+  }
+  OffsetRect(&bounds, monitor.rcWork.left - monitor.rcMonitor.left,
+             monitor.rcWork.top - monitor.rcMonitor.top);
+  return Value(Map{
+      {Value("x"), Value(static_cast<int32_t>(bounds.left))},
+      {Value("y"), Value(static_cast<int32_t>(bounds.top))},
+      {Value("width"), Value(static_cast<int32_t>(bounds.right - bounds.left))},
+      {Value("height"), Value(static_cast<int32_t>(bounds.bottom - bounds.top))},
+      {Value("maximized"), Value(maximized)},
+  });
+}
+
+std::optional<bool> RestoreWindowPlacement(HWND window, const Map& args) {
+  const auto* x = std::get_if<int32_t>(Argument(args, "x"));
+  const auto* y = std::get_if<int32_t>(Argument(args, "y"));
+  const auto* width = std::get_if<int32_t>(Argument(args, "width"));
+  const auto* height = std::get_if<int32_t>(Argument(args, "height"));
+  const auto* maximized = std::get_if<bool>(Argument(args, "maximized"));
+  constexpr int kCoordinateLimit = 1000000;
+  if (!x || !y || !width || !height || !maximized ||
+      *x < -kCoordinateLimit || *x > kCoordinateLimit ||
+      *y < -kCoordinateLimit || *y > kCoordinateLimit ||
+      *width <= 0 || *width > kCoordinateLimit ||
+      *height <= 0 || *height > kCoordinateLimit) {
+    return std::nullopt;
+  }
+  RECT bounds{*x, *y, *x + *width, *y + *height};
+  const auto display = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (!GetMonitorInfoW(display, &monitor)) return std::nullopt;
+  const auto& work = monitor.rcWork;
+  const LONG work_width = work.right - work.left;
+  const LONG work_height = work.bottom - work.top;
+  const int dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(display));
+  const LONG min_width = std::min<LONG>(work_width, MulDiv(860, dpi, 96));
+  const LONG min_height = std::min<LONG>(work_height, MulDiv(540, dpi, 96));
+  const LONG w = std::clamp<LONG>(*width, min_width, work_width);
+  const LONG h = std::clamp<LONG>(*height, min_height, work_height);
+  const LONG left = std::clamp(bounds.left, work.left, work.right - w);
+  const LONG top = std::clamp(bounds.top, work.top, work.bottom - h);
+  if (!SetWindowPos(window, nullptr, left, top, w, h,
+                    SWP_NOZORDER | SWP_NOACTIVATE)) {
+    return std::nullopt;
+  }
+  // A cross-monitor move can let WM_DPICHANGED apply its suggested size.
+  // Restore the saved bounds once the window is already on the target display.
+  RECT placed{};
+  const RECT target{left, top, left + w, top + h};
+  if (GetWindowRect(window, &placed) && !EqualRect(&placed, &target)) {
+    SetWindowPos(window, nullptr, left, top, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+  return *maximized;
 }
 
 bool SameChange(const Map& args, const char* key, const std::string& change) {
@@ -338,6 +468,8 @@ bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+  activate_window_message_ =
+      ::RegisterWindowMessageW(kActivateWindowMessageName);
 
   RECT frame = GetClientArea();
 
@@ -358,15 +490,41 @@ bool FlutterWindow::OnCreate() {
   window_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
         if (call.method_name() == "showWindow") {
-          HWND hwnd = GetHandle();
-          if (hwnd) {
-            if (IsIconic(hwnd)) {
-              ShowWindow(hwnd, SW_RESTORE);
-            } else {
-              ShowWindow(hwnd, SW_SHOW);
-            }
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
+          RaiseWindow(GetHandle());
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "setThemeBrightness") {
+          const auto* mode = std::get_if<std::string>(call.arguments());
+          if (!mode || (*mode != "dark" && *mode != "light" && *mode != "system")) {
+            result->Error("invalid_theme", "Unknown window theme");
+            return;
+          }
+          const auto dark = *mode == "system" ? std::nullopt
+                                             : std::optional(*mode == "dark");
+          SetDarkModeOverride(dark);
+          if (system_tray_) system_tray_->SetDarkModeOverride(dark);
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "getWindowPlacement") {
+          const auto placement = ReadWindowPlacement(GetHandle());
+          if (placement) result->Success(*placement);
+          else result->Success();
+          return;
+        }
+        if (call.method_name() == "restoreWindowPlacement") {
+          const auto* args = std::get_if<Map>(call.arguments());
+          const auto maximized = args ? RestoreWindowPlacement(GetHandle(), *args)
+                                      : std::nullopt;
+          if (!maximized) {
+            result->Error("invalid_placement", "Window placement could not be applied");
+            return;
+          }
+          if (first_frame_presented_) {
+            Show(*maximized);
+          } else {
+            initial_maximized_ = *maximized;
           }
           result->Success();
           return;
@@ -396,11 +554,14 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "pagashell/fonts",
       &flutter::StandardMethodCodec::GetInstance());
   fonts_channel_->SetMethodCallHandler(
-      [](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
-        if (call.method_name() == "listSystemFonts") {
-          result->Success(Value(ListSystemMonospaceFonts()));
-        } else {
+      [this](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
+        if (call.method_name() != "listSystemFonts") {
           result->NotImplemented();
+        } else if (cached_monospace_fonts_) {
+          result->Success(Value(*cached_monospace_fonts_));
+        } else {
+          pending_font_results_.push_back(std::move(result));
+          StartFontScan();
         }
       });
   tray_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
@@ -484,9 +645,13 @@ bool FlutterWindow::OnCreate() {
   rdp_cursors_ = std::make_unique<RdpCursorRegistry>(
       flutter_controller_->engine()->messenger(),
       flutter_controller_->view()->GetNativeWindow());
+  drop_target_ = std::make_unique<WindowsDropTarget>(
+      flutter_controller_->engine()->messenger(),
+      flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    first_frame_presented_ = true;
+    Show(initial_maximized_);
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -495,6 +660,45 @@ bool FlutterWindow::OnCreate() {
   flutter_controller_->ForceRedraw();
 
   return true;
+}
+
+void FlutterWindow::StartFontScan() {
+  if (font_scan_ || pending_font_results_.empty()) return;
+  font_scan_ = std::make_shared<MonospaceFontScan>();
+  font_scan_->generation = font_generation_;
+  font_scan_->window = GetHandle();
+  auto* task = new std::shared_ptr<MonospaceFontScan>(font_scan_);
+  if (!QueueUserWorkItem(ScanSystemMonospaceFonts, task, WT_EXECUTELONGFUNCTION)) {
+    delete task;
+    StopFontScan();
+  }
+}
+
+void FlutterWindow::FinishFontScan() {
+  auto scan = std::move(font_scan_);
+  if (!scan) return;
+  if (scan->generation != font_generation_) {
+    StartFontScan();
+    return;
+  }
+  {
+    std::lock_guard lock(scan->mutex);
+    cached_monospace_fonts_ = std::move(scan->fonts);
+  }
+  for (auto& result : std::exchange(pending_font_results_, {})) {
+    result->Success(Value(*cached_monospace_fonts_));
+  }
+}
+
+void FlutterWindow::StopFontScan() {
+  if (auto scan = std::move(font_scan_)) {
+    std::lock_guard lock(scan->mutex);
+    scan->window = nullptr;
+  }
+  for (auto& result : std::exchange(pending_font_results_, {})) {
+    result->Success(Value(List{}));
+  }
+  cached_monospace_fonts_.reset();
 }
 
 void FlutterWindow::StopClipboardListener() {
@@ -506,6 +710,8 @@ void FlutterWindow::StopClipboardListener() {
 }
 
 void FlutterWindow::OnDestroy() {
+  StopFontScan();
+  drop_target_.reset();
   rdp_keyboard_.reset();
   rdp_cursors_.reset();
   rdp_textures_.reset();
@@ -538,6 +744,22 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (activate_window_message_ != 0 && message == activate_window_message_) {
+    if (first_frame_presented_) RaiseWindow(hwnd);
+    if (first_frame_presented_ && window_channel_) {
+      window_channel_->InvokeMethod("windowReopened", nullptr);
+    }
+    return kSingleInstanceAck;
+  }
+  if (message == kFontsReadyMessage) {
+    FinishFontScan();
+    return 0;
+  }
+  if (message == WM_FONTCHANGE) {
+    cached_monospace_fonts_.reset();
+    ++font_generation_;
+    if (flutter_controller_) flutter_controller_->engine()->ReloadSystemFonts();
+  }
   if (rdp_keyboard_) {
     if (message == RdpKeyboardCapture::kKeyMessage) {
       rdp_keyboard_->Dispatch(wparam, lparam);
@@ -548,7 +770,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         (message == WM_SHOWWINDOW && !wparam) ||
         (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
       rdp_keyboard_->Deactivate();
-    } else if (message == WM_WINDOWPOSCHANGED) {
+    } else if (message == WM_ACTIVATE || message == WM_MOVE ||
+               message == WM_SIZE || message == WM_WINDOWPOSCHANGED) {
       rdp_keyboard_->CheckFocus();
     }
   }
@@ -600,12 +823,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (result) {
       return *result;
     }
-  }
-
-  switch (message) {
-    case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
-      break;
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

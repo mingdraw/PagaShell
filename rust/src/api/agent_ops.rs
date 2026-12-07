@@ -152,13 +152,6 @@ impl Utf8Chunks {
         }
         self.0.drain(..consumed);
     }
-
-    #[cfg(test)]
-    fn push(&mut self, bytes: &[u8]) -> String {
-        let mut text = String::new();
-        self.push_into(bytes, &mut text);
-        text
-    }
 }
 
 struct ExecBatcher<'a> {

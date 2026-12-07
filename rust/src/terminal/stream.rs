@@ -7,7 +7,11 @@ use tokio::sync::Notify;
 use super::TerminalCore;
 use crate::api::terminal::TerminalFrame;
 
-/// At most one unacknowledged frame and about 60 frames per second.
+// An interval below one Windows timer tick avoids waiting two ticks between
+// frames at the default 15.625 ms timer resolution.
+#[cfg(windows)]
+pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+#[cfg(not(windows))]
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub(crate) const TERMINAL_DIRTY_BUDGET: usize = 1024 * 1024;
 const TERMINAL_INPUT_BUDGET: usize = 128 * 1024;

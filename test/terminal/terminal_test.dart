@@ -1,9 +1,24 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
+import 'package:pagashell/terminal/src/core/mouse/reporter.dart';
 
 import '../support/native_terminal_frames.dart';
 
 void main() {
+  test('普通和 UTF 鼠标协议对列和行都只增加一次偏移', () {
+    for (final mode in [MouseReportMode.normal, MouseReportMode.utf]) {
+      expect(
+        MouseReporter.report(
+          TerminalMouseButton.left,
+          TerminalMouseButtonState.down,
+          const CellOffset(4, 4),
+          mode,
+        ).codeUnits,
+        [27, 91, 77, 32, 37, 37],
+      );
+    }
+  });
+
   test('Rust 原生帧直接更新显示，不进入 Dart ANSI 解析器', () {
     final frames = nativeTerminalFrames();
     final terminal = Terminal();
@@ -168,5 +183,107 @@ void main() {
     expect(controller.highlights, isEmpty);
     terminal.applyFrame(frames[1]);
     expect(terminal.buffer.getText(), contains('row-100'));
+  });
+
+  test('AltInputHandler 区分大小写、数字、Alt+. 与 macOS 行为', () {
+    const handler = AltInputHandler();
+    final state = Terminal();
+    addTearDown(state.dispose);
+
+    String? send(
+      TerminalKey key, {
+      bool shift = false,
+      TerminalTargetPlatform platform = TerminalTargetPlatform.windows,
+    }) => handler(
+      TerminalKeyboardEvent(
+        key: key,
+        shift: shift,
+        ctrl: false,
+        alt: true,
+        state: state,
+        altBuffer: false,
+        platform: platform,
+      ),
+    );
+
+    expect(send(TerminalKey.keyB), '\x1bb');
+    expect(send(TerminalKey.keyF), '\x1bf');
+    expect(send(TerminalKey.keyB, shift: true), '\x1bB');
+    expect(send(TerminalKey.digit0), '\x1b0');
+    expect(send(TerminalKey.digit9), '\x1b9');
+    expect(send(TerminalKey.period), '\x1b.');
+    expect(
+      send(TerminalKey.keyB, platform: TerminalTargetPlatform.macos),
+      isNull,
+    );
+  });
+
+  test('CtrlInputHandler 支持 Ctrl+[ \\ ] ^ / _ @ 等控制键', () {
+    const handler = CtrlInputHandler();
+    final state = Terminal();
+    addTearDown(state.dispose);
+
+    String? send(TerminalKey key, {bool shift = false}) => handler(
+      TerminalKeyboardEvent(
+        key: key,
+        shift: shift,
+        ctrl: true,
+        alt: false,
+        state: state,
+        altBuffer: false,
+        platform: TerminalTargetPlatform.windows,
+      ),
+    );
+
+    expect(send(TerminalKey.bracketLeft), '\x1b');
+    expect(send(TerminalKey.backslash), '\x1c');
+    expect(send(TerminalKey.bracketRight), '\x1d');
+    expect(send(TerminalKey.slash), '\x1f');
+    expect(send(TerminalKey.digit2, shift: true), '\x00');
+    expect(send(TerminalKey.digit6, shift: true), '\x1e');
+    expect(send(TerminalKey.minus, shift: true), '\x1f');
+  });
+
+  test('KeytabInputHandler 不把滚动快捷键名发给 PTY 且修正 Alt+方向键修饰位', () {
+    final mainWin = Terminal(platform: TerminalTargetPlatform.windows);
+    final mainMac = Terminal(platform: TerminalTargetPlatform.macos);
+    addTearDown(mainWin.dispose);
+    addTearDown(mainMac.dispose);
+
+    final winOutput = <String>[];
+    final macOutput = <String>[];
+    mainWin.onOutput = winOutput.add;
+    mainMac.onOutput = macOutput.add;
+
+    expect(mainWin.keyInput(TerminalKey.pageUp, shift: true), isFalse);
+    expect(mainWin.keyInput(TerminalKey.arrowUp, shift: true), isFalse);
+    expect(winOutput, isEmpty);
+
+    expect(mainWin.keyInput(TerminalKey.arrowLeft, alt: true), isTrue);
+    expect(mainWin.keyInput(TerminalKey.arrowRight, alt: true), isTrue);
+    expect(winOutput, ['\x1b[1;3D', '\x1b[1;3C']);
+
+    expect(mainMac.keyInput(TerminalKey.arrowLeft, alt: true), isTrue);
+    expect(mainMac.keyInput(TerminalKey.arrowRight, alt: true), isTrue);
+    expect(macOutput, ['\x1bb', '\x1bf']);
+  });
+
+  test('Terminal.paste 规范化 CRLF 并剥离括号粘贴控制序列', () {
+    final frames = nativeTerminalFrames();
+    final raw = Terminal();
+    final bracketed = Terminal()..applyFrame(frames[2]);
+    addTearDown(raw.dispose);
+    addTearDown(bracketed.dispose);
+
+    final rawOutput = <String>[];
+    final bracketedOutput = <String>[];
+    raw.onOutput = rawOutput.add;
+    bracketed.onOutput = bracketedOutput.add;
+
+    raw.paste('a\r\nb\x1b[200~\x1b[201~c');
+    expect(rawOutput, ['a\rbc']);
+
+    bracketed.paste('a\r\nb\x1b[201~c\nd');
+    expect(bracketedOutput, ['\x1b[200~a\nbc\nd\x1b[201~']);
   });
 }

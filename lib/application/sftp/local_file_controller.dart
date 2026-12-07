@@ -12,12 +12,14 @@ class LocalFileController extends GetxController {
   final LocalFileRepository files;
   final void Function(String path)? onRecordDirectory;
   final cwd = ''.obs;
+  final roots = <String>[].obs;
   final entries = <LocalFileEntry>[].obs;
   final loading = true.obs;
   final error = RxnString();
   final permissionDeniedPath = RxnString();
   final showHidden = false.obs;
   int _request = 0;
+  int _rootsRequest = 0;
   bool _disposed = false;
   late final Future<void> initialNavigation;
 
@@ -33,14 +35,28 @@ class LocalFileController extends GetxController {
   @override
   void onInit() {
     super.onInit();
-    initialNavigation = navigate(files.homeDirectory);
+    initialNavigation = refreshDirectory();
     unawaited(initialNavigation);
   }
 
   String pathOf(String name) => files.pathOf(cwd.value, name);
 
-  Future<void> refreshDirectory() =>
-      navigate(cwd.value.isEmpty ? files.homeDirectory : cwd.value);
+  Future<void> refreshDirectory() {
+    unawaited(_loadRoots());
+    return navigate(cwd.value.isEmpty ? files.homeDirectory : cwd.value);
+  }
+
+  Future<void> _loadRoots() async {
+    final provider = files;
+    if (_disposed || provider is! LocalDriveProvider) return;
+    final request = ++_rootsRequest;
+    try {
+      final paths = await (provider as LocalDriveProvider).listRoots();
+      if (!_disposed && request == _rootsRequest) roots.assignAll(paths);
+    } on Exception {
+      // Drive discovery is optional and should not interrupt folder browsing.
+    }
+  }
 
   Future<void> up() => navigate(
     cwd.value.isEmpty ? files.homeDirectory : files.parentOf(cwd.value),
@@ -109,7 +125,12 @@ class LocalFileController extends GetxController {
       if (!_disposed &&
           revision == navigationRevision &&
           directory == cwd.value) {
-        return e is LocalFileTargetExists ? '目标位置已存在同名文件或目录' : '本地文件操作失败，请重试';
+        return switch (e) {
+          LocalFileTargetExists() => '目标位置已存在同名文件或目录',
+          LocalDirectoryPermissionDenied() => '没有访问此文件夹的权限',
+          ArgumentError() => '文件名包含当前系统不支持的字符',
+          _ => '本地文件操作失败，请重试',
+        };
       }
     }
     return null;
@@ -117,6 +138,10 @@ class LocalFileController extends GetxController {
 
   Future<void> navigate(String path, {bool recordRecent = false}) async {
     if (_disposed) return;
+    final provider = files;
+    if (provider is LocalDriveProvider) {
+      path = (provider as LocalDriveProvider).normalizeDirectory(path);
+    }
     final request = ++_request;
     loading.value = true;
     error.value = null;
@@ -135,6 +160,10 @@ class LocalFileController extends GetxController {
       if (!_disposed && request == _request) {
         permissionDeniedPath.value = path;
         error.value = '需要授权才能访问此文件夹';
+      }
+    } on LocalDirectoryPermissionDenied {
+      if (!_disposed && request == _request) {
+        error.value = '没有访问此文件夹的权限';
       }
     } on Object {
       if (!_disposed && request == _request) {

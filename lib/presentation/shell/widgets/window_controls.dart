@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:math' show Rectangle;
+import 'dart:math' show Rectangle, max;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -140,31 +140,53 @@ class WindowDragRegion extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => RawGestureDetector(
-    behavior: HitTestBehavior.translucent,
-    gestures: {
-      _WindowPanGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<_WindowPanGestureRecognizer>(
-            () => _WindowPanGestureRecognizer(debugOwner: this),
-            (recognizer) {
+  Widget build(BuildContext context) {
+    final platform = shadcn.Theme.of(context).platform;
+    return RawGestureDetector(
+      behavior: HitTestBehavior.translucent,
+      gestures: {
+        _WindowPanGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<_WindowPanGestureRecognizer>(
+              () => _WindowPanGestureRecognizer(debugOwner: this),
+              (recognizer) {
+                recognizer.acceptsPointer = (event) =>
+                    _acceptsPointer(context, event);
+                recognizer.onStart = (_) =>
+                    unawaited(_startWindowDrag(context));
+              },
+            ),
+        _WindowDoubleTapGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<
+              _WindowDoubleTapGestureRecognizer
+            >(() => _WindowDoubleTapGestureRecognizer(debugOwner: this), (
+              recognizer,
+            ) {
               recognizer.acceptsPointer = (event) =>
                   _acceptsPointer(context, event);
-              recognizer.onStart = (_) => unawaited(_startWindowDrag(context));
-            },
-          ),
-      _WindowDoubleTapGestureRecognizer:
-          GestureRecognizerFactoryWithHandlers<
-            _WindowDoubleTapGestureRecognizer
-          >(() => _WindowDoubleTapGestureRecognizer(debugOwner: this), (
-            recognizer,
-          ) {
-            recognizer.acceptsPointer = (event) =>
-                _acceptsPointer(context, event);
-            recognizer.onDoubleTap = _toggleWindowMaximize;
-          }),
-    },
-    child: child,
-  );
+              recognizer.onDoubleTap = _toggleWindowMaximize;
+            }),
+        if (platform != TargetPlatform.macOS)
+          _WindowSecondaryTapGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<
+                _WindowSecondaryTapGestureRecognizer
+              >(() => _WindowSecondaryTapGestureRecognizer(debugOwner: this), (
+                recognizer,
+              ) {
+                recognizer.acceptsPointer = (event) =>
+                    _acceptsPointer(context, event);
+                recognizer.onSecondaryTapUp = platform == TargetPlatform.windows
+                    ? (details) => _showWindowSystemMenu(details.globalPosition)
+                    : null;
+                recognizer.onSecondaryTapDown =
+                    platform == TargetPlatform.windows
+                    ? null
+                    : (details) =>
+                          _showWindowSystemMenu(details.globalPosition);
+              }),
+      },
+      child: child,
+    );
+  }
 }
 
 enum _WindowDragHitTest { blocked }
@@ -205,6 +227,22 @@ class _WindowDoubleTapGestureRecognizer extends DoubleTapGestureRecognizer {
       acceptsPointer(event) &&
       super.isPointerAllowed(event);
 }
+
+class _WindowSecondaryTapGestureRecognizer extends TapGestureRecognizer {
+  _WindowSecondaryTapGestureRecognizer({super.debugOwner});
+
+  late bool Function(PointerDownEvent) acceptsPointer;
+
+  @override
+  bool isPointerAllowed(PointerEvent event) =>
+      event is PointerDownEvent &&
+      event.buttons == kSecondaryMouseButton &&
+      acceptsPointer(event) &&
+      super.isPointerAllowed(event);
+}
+
+void _showWindowSystemMenu(Offset position) =>
+    Get.find<AppWindow>().showSystemMenu(position.dx, position.dy);
 
 Future<void> _startWindowDrag(BuildContext context) async {
   if (shadcn.Theme.of(context).platform == TargetPlatform.macOS) {
@@ -300,6 +338,7 @@ class _WindowsWindowButtons extends StatefulWidget {
 class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
     with AppWindowListener {
   bool _maximized = false;
+  bool _focused = true;
   int _stateVersion = 0;
 
   @override
@@ -344,11 +383,22 @@ class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
   void onWindowUnmaximized() => _updateMaximized(false);
 
   @override
+  void onWindowBlur() {
+    if (_focused) setState(() => _focused = false);
+  }
+
+  @override
+  void onWindowFocus() {
+    if (!_focused) setState(() => _focused = true);
+  }
+
+  @override
   Widget build(BuildContext context) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
       _WindowsCaptionButton(
         glyph: _CaptionGlyph.minimize,
+        focused: _focused,
         label: '最小化'.tr,
         onPressed: widget.window.minimize,
       ),
@@ -356,12 +406,14 @@ class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
         window: widget.window,
         child: _WindowsCaptionButton(
           glyph: _maximized ? _CaptionGlyph.restore : _CaptionGlyph.maximize,
+          focused: _focused,
           label: (_maximized ? '还原' : '最大化').tr,
           onPressed: _toggleWindowMaximize,
         ),
       ),
       _WindowsCaptionButton(
         glyph: _CaptionGlyph.close,
+        focused: _focused,
         label: '关闭'.tr,
         onPressed: widget.window.close,
       ),
@@ -372,11 +424,13 @@ class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
 class _WindowsCaptionButton extends StatelessWidget {
   const _WindowsCaptionButton({
     required this.glyph,
+    required this.focused,
     required this.label,
     required this.onPressed,
   });
 
   final _CaptionGlyph glyph;
+  final bool focused;
   final String label;
   final VoidCallback onPressed;
 
@@ -407,16 +461,18 @@ class _WindowsCaptionButton extends StatelessWidget {
             },
           );
         }),
-        iconTheme: WidgetStateProperty.resolveWith(
-          (states) => IconThemeData(
-            color:
-                closes &&
-                    (states.contains(WidgetState.hovered) ||
-                        states.contains(WidgetState.pressed))
-                ? const Color(0xFFFFFFFF)
-                : colors.foreground,
-          ),
-        ),
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final interacting =
+              states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.pressed);
+          return IconThemeData(
+            color: switch ((closes, focused, interacting)) {
+              (true, _, true) => const Color(0xFFFFFFFF),
+              (_, false, false) => colors.foreground.withValues(alpha: 0.55),
+              _ => colors.foreground,
+            },
+          );
+        }),
         child: SizedBox(
           width: AppTheme.windowButtonWidth,
           height: double.infinity,
@@ -456,6 +512,8 @@ class _CaptionGlyphPainter extends CustomPainter {
     final pixels = (10 * dpr).round();
     final extent = pixels / dpr;
     final pixel = 1 / dpr;
+    final strokePixels = max(1, dpr.round());
+    final stroke = strokePixels * pixel;
     final left =
         ((position.dx + (size.width - extent) / 2) * dpr).round() / dpr -
         position.dx;
@@ -468,57 +526,58 @@ class _CaptionGlyphPainter extends CustomPainter {
       ..isAntiAlias = false;
     switch (glyph) {
       case _CaptionGlyph.minimize:
-        final y = top + ((pixels - 1) ~/ 2) * pixel;
-        canvas.drawRect(Rect.fromLTWH(left, y, extent, pixel), paint);
+        final y = top + ((pixels - strokePixels) ~/ 2) * pixel;
+        canvas.drawRect(Rect.fromLTWH(left, y, extent, stroke), paint);
       case _CaptionGlyph.maximize:
         paint
           ..style = PaintingStyle.stroke
-          ..strokeWidth = pixel;
-        canvas.drawRect(rect.deflate(pixel / 2), paint);
+          ..strokeWidth = stroke;
+        canvas.drawRect(rect.deflate(stroke / 2), paint);
       case _CaptionGlyph.restore:
         final offset = (2 * dpr).round() / dpr;
         canvas.drawRect(
-          Rect.fromLTRB(left + offset, top, rect.right, top + pixel),
+          Rect.fromLTRB(left + offset, top, rect.right, top + stroke),
           paint,
         );
         canvas.drawRect(
           Rect.fromLTRB(
-            rect.right - pixel,
-            top + pixel,
+            rect.right - stroke,
+            top + stroke,
             rect.right,
             rect.bottom - offset,
           ),
           paint,
         );
         canvas.drawRect(
-          Rect.fromLTWH(left + offset, top + pixel, pixel, offset - pixel),
+          Rect.fromLTWH(left + offset, top + stroke, stroke, offset - stroke),
           paint,
         );
         canvas.drawRect(
           Rect.fromLTWH(
             rect.right - offset,
-            rect.bottom - offset - pixel,
+            rect.bottom - offset - stroke,
             offset,
-            pixel,
+            stroke,
           ),
           paint,
         );
         paint
           ..style = PaintingStyle.stroke
-          ..strokeWidth = pixel;
+          ..strokeWidth = stroke;
         canvas.drawRect(
           Rect.fromLTRB(
             left,
             top + offset,
             rect.right - offset,
             rect.bottom,
-          ).deflate(pixel / 2),
+          ).deflate(stroke / 2),
           paint,
         );
       case _CaptionGlyph.close:
-        final inset = rect.deflate(pixel / 2);
+        final inset = rect.deflate(stroke / 2);
         paint
-          ..strokeWidth = pixel
+          ..isAntiAlias = true
+          ..strokeWidth = stroke
           ..strokeCap = StrokeCap.square;
         canvas.drawLine(inset.topLeft, inset.bottomRight, paint);
         canvas.drawLine(inset.topRight, inset.bottomLeft, paint);

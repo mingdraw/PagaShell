@@ -1,7 +1,9 @@
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/src/core/mouse/button.dart';
 import 'package:pagashell/terminal/src/core/mouse/button_state.dart';
+import 'package:pagashell/terminal/src/core/mouse/mode.dart';
 import 'package:pagashell/terminal/src/terminal_view.dart';
 import 'package:pagashell/terminal/src/ui/controller.dart';
 import 'package:pagashell/terminal/src/ui/gesture/gesture_detector.dart';
@@ -58,13 +60,15 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   DragStartDetails? _lastDragStartDetails;
 
   LongPressStartDetails? _lastLongPressStartDetails;
+  Offset? _reportedPrimaryDown;
 
   @override
   Widget build(BuildContext context) {
     return TerminalGestureDetector(
-      onTapUp: widget.onTapUp,
-      onSingleTapUp: onSingleTapUp,
+      onTapUp: onTapUp,
+      onSingleTapUp: widget.onSingleTapUp,
       onTapDown: onTapDown,
+      onTapCancel: onTapCancel,
       onSecondaryTapDown: onSecondaryTapDown,
       onSecondaryTapUp: onSecondaryTapUp,
       onTertiaryTapDown: onTertiaryTapDown,
@@ -75,6 +79,7 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
       onDragStart: onDragStart,
       onDragUpdate: onDragUpdate,
       onDoubleTapDown: onDoubleTapDown,
+      onTripleTapDown: onTripleTapDown,
       child: widget.child,
     );
   }
@@ -83,12 +88,16 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
       !widget.readOnly &&
       widget.terminalController.shouldSendPointerInput(PointerInput.tap);
 
+  bool get _reportsPrimaryButton =>
+      _shouldSendTapEvent &&
+      !HardwareKeyboard.instance.isShiftPressed &&
+      terminalView.widget.terminal.mouseMode != MouseMode.none;
+
   void _tapDown(
     GestureTapDownCallback? callback,
     TapDownDetails details,
-    TerminalMouseButton button, {
-    bool forceCallback = false,
-  }) {
+    TerminalMouseButton button,
+  ) {
     // Check if the terminal should and can handle the tap down event.
     var handled = false;
     if (_shouldSendTapEvent) {
@@ -99,7 +108,7 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
       );
     }
     // If the event was not handled by the terminal, use the supplied callback.
-    if (!handled || forceCallback) {
+    if (!handled) {
       callback?.call(details);
     }
   }
@@ -107,9 +116,8 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   void _tapUp(
     GestureTapUpCallback? callback,
     TapUpDetails details,
-    TerminalMouseButton button, {
-    bool forceCallback = false,
-  }) {
+    TerminalMouseButton button,
+  ) {
     // Check if the terminal should and can handle the tap up event.
     var handled = false;
     if (_shouldSendTapEvent) {
@@ -120,24 +128,43 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
       );
     }
     // If the event was not handled by the terminal, use the supplied callback.
-    if (!handled || forceCallback) {
+    if (!handled) {
       callback?.call(details);
     }
   }
 
   void onTapDown(TapDownDetails details) {
-    // onTapDown is special, as it will always call the supplied callback.
-    // The TerminalView depends on it to bring the terminal into focus.
-    _tapDown(
-      widget.onTapDown,
-      details,
-      TerminalMouseButton.left,
-      forceCallback: true,
-    );
+    if (_reportsPrimaryButton &&
+        renderTerminal.mouseEvent(
+          TerminalMouseButton.left,
+          TerminalMouseButtonState.down,
+          details.localPosition,
+        )) {
+      _reportedPrimaryDown = details.localPosition;
+    }
+    widget.onTapDown?.call(details);
   }
 
-  void onSingleTapUp(TapUpDetails details) {
-    _tapUp(widget.onSingleTapUp, details, TerminalMouseButton.left);
+  void onTapUp(TapUpDetails details) {
+    if (_reportedPrimaryDown == null) {
+      widget.onTapUp?.call(details);
+    } else {
+      _releasePrimary(details.localPosition);
+    }
+  }
+
+  void onTapCancel() {
+    final position = _reportedPrimaryDown;
+    if (position != null) _releasePrimary(position);
+  }
+
+  void _releasePrimary(Offset position) {
+    _reportedPrimaryDown = null;
+    renderTerminal.mouseEvent(
+      TerminalMouseButton.left,
+      TerminalMouseButtonState.up,
+      position,
+    );
   }
 
   void onSecondaryTapDown(TapDownDetails details) {
@@ -157,7 +184,15 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   }
 
   void onDoubleTapDown(TapDownDetails details) {
-    renderTerminal.selectWord(details.localPosition);
+    if (_reportedPrimaryDown == null) {
+      renderTerminal.selectWord(details.localPosition);
+    }
+  }
+
+  void onTripleTapDown(TapDownDetails details) {
+    if (_reportedPrimaryDown == null) {
+      renderTerminal.selectLine(details.localPosition);
+    }
   }
 
   void onLongPressStart(LongPressStartDetails details) {
@@ -175,6 +210,8 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   // void onLongPressUp() {}
 
   void onDragStart(DragStartDetails details) {
+    _lastDragStartDetails = null;
+    if (_reportsPrimaryButton) return;
     _lastDragStartDetails = details;
 
     details.kind == PointerDeviceKind.mouse
@@ -183,9 +220,8 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   }
 
   void onDragUpdate(DragUpdateDetails details) {
-    renderTerminal.selectCharacters(
-      _lastDragStartDetails!.localPosition,
-      details.localPosition,
-    );
+    final start = _lastDragStartDetails;
+    if (start == null) return;
+    renderTerminal.selectCharacters(start.localPosition, details.localPosition);
   }
 }

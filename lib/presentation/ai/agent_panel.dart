@@ -218,11 +218,14 @@ class AgentPanelState extends State<AgentPanel> {
           children: [
             const AppIcon(AppIcons.bot, size: 17),
             const SizedBox(width: 8),
-            Text(
-              'AI助手'.tr,
-              style: const TextStyle(fontWeight: FontWeight.w600),
+            Expanded(
+              child: Text(
+                'AI助手'.tr,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
-            const Spacer(),
             AppIconButton(
               key: const ValueKey('agent-history'),
               semanticLabel: '历史对话'.tr,

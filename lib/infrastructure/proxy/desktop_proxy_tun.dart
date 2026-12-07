@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as path;
@@ -81,9 +80,6 @@ class DesktopProxyTun implements ProxyTun {
   static const int _windowsElevationFailedExitCode = 1224;
 
   @visibleForTesting
-  static String get windowsElevateScript => _elevate;
-
-  @visibleForTesting
   static String installationFailureMessage(
     String action, {
     required int? exitCode,
@@ -122,9 +118,7 @@ class DesktopProxyTun implements ProxyTun {
     int? exitCode;
     var stderrText = '';
     try {
-      final process = await _launch(_bundledHelper, [
-        action,
-      ], waitForExit: true);
+      final process = await _launch(_bundledHelper, [action]);
       final stdoutDone = process.stdout.drain<void>();
       final stderrFuture = const Utf8Decoder(allowMalformed: true)
           .bind(process.stderr)
@@ -180,44 +174,11 @@ class DesktopProxyTun implements ProxyTun {
     );
   }
 
-  static Future<Process> _launch(
-    String helper,
-    List<String> args, {
-    bool waitForExit = false,
-  }) async {
+  static Future<Process> _launch(String helper, List<String> args) async {
     final Process process;
     if (Platform.isWindows) {
-      final root = Platform.environment['SystemRoot'];
-      if (root == null || root.isEmpty) {
-        throw const SystemProxyException('无法启动虚拟网卡');
-      }
-      process = await Process.start(
-        path.join(
-          root,
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe',
-        ),
-        [
-          '-NoLogo',
-          '-NoProfile',
-          '-NonInteractive',
-          '-EncodedCommand',
-          _encodePowerShell(_elevate),
-        ],
-      );
-      process.stdin.write(
-        base64Encode(
-          utf8.encode(
-            jsonEncode({
-              'helper': helper,
-              'args': args,
-              'waitForExit': waitForExit,
-            }),
-          ),
-        ),
-      );
+      process = await Process.start(helper, const ['request-elevation']);
+      process.stdin.write(jsonEncode(args));
     } else if (Platform.isMacOS) {
       process = await Process.start('/usr/bin/osascript', [
         '-e',
@@ -231,34 +192,6 @@ class DesktopProxyTun implements ProxyTun {
     process.stdin.close().ignore();
     return process;
   }
-
-  static String _encodePowerShell(String source) {
-    final bytes = ByteData(source.codeUnits.length * 2);
-    for (var i = 0; i < source.codeUnits.length; i++) {
-      bytes.setUint16(i * 2, source.codeUnitAt(i), Endian.little);
-    }
-    return base64Encode(bytes.buffer.asUint8List());
-  }
-
-  static const _elevate = r'''
-try {
-  $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
-  if ($request.waitForExit) {
-    $child = Start-Process -FilePath $request.helper -ArgumentList $request.args -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ErrorAction Stop
-    exit $child.ExitCode
-  }
-  Start-Process -FilePath $request.helper -ArgumentList $request.args -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
-} catch {
-  $ex = $_.Exception
-  while ($null -ne $ex) {
-    if ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) {
-      exit 1223
-    }
-    $ex = $ex.InnerException
-  }
-  exit 1224
-}
-''';
 
   static const _appleScript = '''
 on run argv

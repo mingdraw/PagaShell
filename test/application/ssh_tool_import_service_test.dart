@@ -14,6 +14,7 @@ import 'package:pagashell/domain/import/parsers/ssh_tool_import_dispatcher.dart'
 import 'package:pagashell/domain/import/ssh_tool_import.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:path/path.dart' as p;
 
 import '../support/in_memory_binding.dart';
 
@@ -48,7 +49,7 @@ void main() {
     final tempDir = Directory.systemTemp.createTempSync('paga-tool-import-');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
-    final keyFile = File('${tempDir.path}/id_ed25519')
+    final keyFile = File(p.join(tempDir.path, 'id_ed25519'))
       ..writeAsStringSync('local-key-material');
 
     final sessionsDir = Directory('${tempDir.path}/xshell/Prod/Web')
@@ -299,12 +300,12 @@ UserKey=${keyFile.path}
     final tempDir = Directory.systemTemp.createTempSync('paga-findkey-');
     addTearDown(() => tempDir.deleteSync(recursive: true));
 
-    final sshDir = Directory('${tempDir.path}/.ssh')..createSync();
-    final normalKey = File('${sshDir.path}/id_ed25519')
+    final sshDir = Directory(p.join(tempDir.path, '.ssh'))..createSync();
+    final normalKey = File(p.join(sshDir.path, 'id_ed25519'))
       ..writeAsStringSync('key1');
-    final percentKey = File('${sshDir.path}/team%key')
+    final percentKey = File(p.join(sshDir.path, 'team%key'))
       ..writeAsStringSync('key2');
-    final tokenKey = File('${sshDir.path}/ops-host.test')
+    final tokenKey = File(p.join(sshDir.path, 'ops-host.test'))
       ..writeAsStringSync('key3');
 
     final service = SshToolImportService(
@@ -319,7 +320,7 @@ UserKey=${keyFile.path}
       alias: 'tabby',
       hostname: 'host.test',
       username: 'ops',
-      identityFiles: ['file://${normalKey.path}'],
+      identityFiles: [normalKey.uri.toString()],
     )!;
     expect(
       await service.findKey(fileUriEndpoint, source: SshImportSource.tabby),

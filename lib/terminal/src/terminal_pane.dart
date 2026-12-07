@@ -23,6 +23,8 @@ class TerminalPane extends StatefulWidget {
     this.selectionScrollInterval = const Duration(milliseconds: 40),
     this.onPaste,
     this.onSecondaryTapUp,
+    this.onTertiaryTapUp,
+    this.onPointerSignal,
     this.onOpenLink,
     this.onKeyEvent,
     this.handleClipboard = true,
@@ -44,6 +46,8 @@ class TerminalPane extends StatefulWidget {
   final Duration selectionScrollInterval;
   final Future<bool> Function(String text)? onPaste;
   final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
+  final void Function(TapUpDetails, CellOffset)? onTertiaryTapUp;
+  final void Function(PointerSignalEvent)? onPointerSignal;
   final ValueChanged<Uri>? onOpenLink;
   final FocusOnKeyEventCallback? onKeyEvent;
   final bool handleClipboard;
@@ -170,7 +174,9 @@ class TerminalPaneState extends State<TerminalPane> {
 
   bool get _canSelect =>
       widget.active &&
-      !widget.terminal.isUsingAltBuffer &&
+      ((!widget.terminal.isUsingAltBuffer &&
+              widget.terminal.mouseMode == MouseMode.none) ||
+          HardwareKeyboard.instance.isShiftPressed) &&
       widget.terminal.buffer.height > 0 &&
       _viewKey.currentState != null;
 
@@ -399,6 +405,8 @@ class TerminalPaneState extends State<TerminalPane> {
       handleClipboard: widget.handleClipboard,
       onUserInput: widget.onUserInput,
       onSecondaryTapUp: widget.onSecondaryTapUp,
+      onTertiaryTapUp: widget.onTertiaryTapUp,
+      onPointerSignal: widget.onPointerSignal,
     );
     if (widget.showScrollbar) {
       view = RawScrollbar(

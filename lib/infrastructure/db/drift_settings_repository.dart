@@ -10,14 +10,27 @@ import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
+import '../../domain/window/window_placement.dart';
 import 'app_database.dart';
 
-class DriftSettingsRepository implements SettingsRepository {
+class DriftSettingsRepository
+    implements
+        SettingsRepository,
+        BatchSettingsSnapshot,
+        WindowPlacementRepository {
   DriftSettingsRepository(this._db, {bool? isMacOS})
-    : _isMacOS = isMacOS ?? Platform.isMacOS;
+    : _isMacOS = isMacOS ?? Platform.isMacOS,
+      _snapshot = null;
+
+  DriftSettingsRepository._withSnapshot(
+    this._db,
+    this._isMacOS,
+    this._snapshot,
+  );
 
   final AppDatabase _db;
   final bool _isMacOS;
+  final Map<String, String>? _snapshot;
   static const _terminalFontSizeUnitPt = 'pt';
   static const _themeModeKey = 'theme_mode';
   static const _languageCodeKey = 'language_code';
@@ -36,15 +49,59 @@ class DriftSettingsRepository implements SettingsRepository {
   static const _customQuickCommandsKey = 'custom_quick_commands';
   static const _globalDynamicProxyKey = 'global_dynamic_proxy_config';
   static const _globalPortForwardKey = 'global_port_forward_config';
+  static const _windowPlacementKey = 'window_placement';
 
   @override
-  Future<bool> readCloseTerminalOnDisconnect() async {
-    final row =
-        await (_db.select(_db.appSettings)
-              ..where((s) => s.key.equals(_closeTerminalOnDisconnectKey)))
-            .getSingleOrNull();
-    return row?.value == 'true';
+  Future<void> runWithSnapshot(
+    Future<void> Function(SettingsRepository snapshot) read,
+  ) async {
+    final List<AppSetting> rows;
+    try {
+      rows = await _db.select(_db.appSettings).get();
+    } on Exception {
+      // Individual readers retain their existing error and fallback behavior.
+      return read(this);
+    }
+    return read(
+      DriftSettingsRepository._withSnapshot(_db, _isMacOS, {
+        for (final row in rows) row.key: row.value,
+      }),
+    );
   }
+
+  Future<String?> _readSetting(String key) async {
+    final snapshot = _snapshot;
+    if (snapshot != null) return snapshot[key];
+    final row = await (_db.select(
+      _db.appSettings,
+    )..where((setting) => setting.key.equals(key))).getSingleOrNull();
+    return row?.value;
+  }
+
+  @override
+  Future<WindowPlacement?> readWindowPlacement() async {
+    final saved = await _readSetting(_windowPlacementKey);
+    if (saved == null) return null;
+    try {
+      return WindowPlacement.fromJson(jsonDecode(saved));
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> saveWindowPlacement(WindowPlacement placement) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _windowPlacementKey,
+          value: jsonEncode(placement.toJson()),
+        ),
+      );
+
+  @override
+  Future<bool> readCloseTerminalOnDisconnect() async =>
+      await _readSetting(_closeTerminalOnDisconnectKey) == 'true';
 
   @override
   Future<void> saveCloseTerminalOnDisconnect(bool enabled) => _db
@@ -57,12 +114,8 @@ class DriftSettingsRepository implements SettingsRepository {
       );
 
   @override
-  Future<bool> readMinimizeToTrayOnClose() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_minimizeToTrayOnCloseKey))).getSingleOrNull();
-    return row?.value == 'true';
-  }
+  Future<bool> readMinimizeToTrayOnClose() async =>
+      await _readSetting(_minimizeToTrayOnCloseKey) == 'true';
 
   @override
   Future<void> saveMinimizeToTrayOnClose(bool enabled) => _db
@@ -76,10 +129,8 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<bool> readAutomaticUpdates() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_automaticUpdatesKey))).getSingleOrNull();
-    return row == null || row.value == 'true';
+    final saved = await _readSetting(_automaticUpdatesKey);
+    return saved == null || saved == 'true';
   }
 
   @override
@@ -105,10 +156,8 @@ class DriftSettingsRepository implements SettingsRepository {
       _saveRdpFlag(_rdpHardwareAccelerationKey, enabled);
 
   Future<bool?> _readRdpFlag(String key) async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(key))).getSingleOrNull();
-    return row == null ? null : row.value == 'true';
+    final saved = await _readSetting(key);
+    return saved == null ? null : saved == 'true';
   }
 
   Future<void> _saveRdpFlag(String key, bool enabled) => _db
@@ -129,11 +178,9 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<AppThemeMode> readThemeMode() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_themeModeKey))).getSingleOrNull();
+    final saved = await _readSetting(_themeModeKey);
     return AppThemeMode.values.firstWhere(
-      (mode) => mode.name == row?.value,
+      (mode) => mode.name == saved,
       orElse: () => AppThemeMode.system,
     );
   }
@@ -146,12 +193,7 @@ class DriftSettingsRepository implements SettingsRepository {
       );
 
   @override
-  Future<String?> readLanguageCode() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_languageCodeKey))).getSingleOrNull();
-    return row?.value;
-  }
+  Future<String?> readLanguageCode() => _readSetting(_languageCodeKey);
 
   @override
   Future<void> saveLanguageCode(String code) => _db
@@ -162,12 +204,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<SidebarState> readSidebarState() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_sidebarStateKey))).getSingleOrNull();
-    if (row == null) return SidebarState();
+    final saved = await _readSetting(_sidebarStateKey);
+    if (saved == null) return SidebarState();
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       if (decoded is! Map<String, dynamic>) return SidebarState();
       final sections = decoded['sections'];
       final folders = decoded['folders'];
@@ -247,14 +287,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<List<String>> readRecentLocalDirectories() async {
-    final row =
-        await (_db.select(_db.appSettings)..where(
-              (setting) => setting.key.equals(_recentLocalDirectoriesKey),
-            ))
-            .getSingleOrNull();
-    if (row == null) return const [];
+    final saved = await _readSetting(_recentLocalDirectoriesKey);
+    if (saved == null) return const [];
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       return decoded is List ? decoded.whereType<String>().toList() : const [];
     } on FormatException {
       return const [];
@@ -273,12 +309,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<TerminalAppearance?> readTerminalAppearance() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_terminalAppearanceKey))).getSingleOrNull();
-    if (row == null) return null;
+    final saved = await _readSetting(_terminalAppearanceKey);
+    if (saved == null) return null;
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       if (decoded is! Map<String, Object?>) return null;
       final family = decoded['fontFamily'];
       final lineHeight = decoded['lineHeight'];
@@ -332,11 +366,9 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<AppProxySettings> readProxySettings() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_proxySettingsKey))).getSingleOrNull();
-    if (row == null) return const AppProxySettings();
-    final Object? decoded = jsonDecode(row.value);
+    final saved = await _readSetting(_proxySettingsKey);
+    if (saved == null) return const AppProxySettings();
+    final Object? decoded = jsonDecode(saved);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Invalid proxy settings');
     }
@@ -388,11 +420,9 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<List<QuickCommandCategory>> readCustomQuickCommandGroups() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_customQuickCommandsKey))).getSingleOrNull();
-    if (row == null) return const [];
-    final Object? decoded = jsonDecode(row.value);
+    final saved = await _readSetting(_customQuickCommandsKey);
+    if (saved == null) return const [];
+    final Object? decoded = jsonDecode(saved);
     if (decoded is! List) {
       throw const FormatException('Invalid quick command groups');
     }
@@ -420,12 +450,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<Map<String, ShortcutChord>> readShortcutOverrides() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_shortcutOverridesKey))).getSingleOrNull();
-    if (row == null) return const {};
+    final saved = await _readSetting(_shortcutOverridesKey);
+    if (saved == null) return const {};
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       if (decoded is Map<String, dynamic>) {
         return Map.unmodifiable({
           for (final entry in decoded.entries)
@@ -454,12 +482,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_globalDynamicProxyKey))).getSingleOrNull();
-    if (row == null) return null;
+    final saved = await _readSetting(_globalDynamicProxyKey);
+    if (saved == null) return null;
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       if (decoded is Map<String, dynamic>) {
         return GlobalDynamicProxyConfig.fromJson(decoded);
       }
@@ -484,12 +510,10 @@ class DriftSettingsRepository implements SettingsRepository {
 
   @override
   Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig() async {
-    final row = await (_db.select(
-      _db.appSettings,
-    )..where((s) => s.key.equals(_globalPortForwardKey))).getSingleOrNull();
-    if (row == null) return null;
+    final saved = await _readSetting(_globalPortForwardKey);
+    if (saved == null) return null;
     try {
-      final Object? decoded = jsonDecode(row.value);
+      final Object? decoded = jsonDecode(saved);
       if (decoded is Map<String, dynamic>) {
         return GlobalPortForwardConfig.fromJson(decoded);
       }

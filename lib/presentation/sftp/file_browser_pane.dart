@@ -123,6 +123,7 @@ class FileBrowserPane extends StatefulWidget {
     this.onEditText,
     this.onEditPermissions,
     this.recentDirectories = const [],
+    this.roots = const [],
     this.onMove,
     this.showHidden = false,
     this.onShowHiddenChanged,
@@ -156,6 +157,7 @@ class FileBrowserPane extends StatefulWidget {
   final ValueChanged<FileBrowserEntry>? onEditText;
   final ValueChanged<FileBrowserEntry>? onEditPermissions;
   final List<String> recentDirectories;
+  final List<String> roots;
   final void Function(FileTransferDrag data, String directory)? onMove;
   final bool showHidden;
   final ValueChanged<bool>? onShowHiddenChanged;
@@ -766,10 +768,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       }
       return KeyEventResult.ignored;
     }
-    if (key == LogicalKeyboardKey.backspace &&
+    final parentShortcut =
         !primary &&
-        widget.onUp != null) {
-      widget.onUp!();
+        (key == LogicalKeyboardKey.backspace ||
+            (!isMac &&
+                keyboard.isAltPressed &&
+                !keyboard.isShiftPressed &&
+                (key == LogicalKeyboardKey.arrowUp ||
+                    key == LogicalKeyboardKey.arrowLeft)));
+    final goUp = widget.onUp;
+    if (parentShortcut && goUp != null) {
+      if (event is KeyDownEvent || key == LogicalKeyboardKey.backspace) goUp();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.f2 &&
@@ -1192,6 +1201,30 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       return Row(
         spacing: 4,
         children: [
+          if (side == FileBrowserSide.local && widget.roots.length > 1)
+            AppMenuButton<String>(
+              key: const ValueKey('sftp-local-drive-switcher'),
+              items: [for (final root in widget.roots) (root, root)],
+              onSelected: _navigateFromPathBar,
+              enabled: !loading,
+              semanticLabel: '切换磁盘'.tr,
+              tooltip: '切换磁盘'.tr,
+              density: shadcn.ButtonDensity.compact,
+              icon: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 4,
+                children: [
+                  Text(
+                    p.windows
+                        .rootPrefix(cwd)
+                        .replaceFirst(RegExp(r'[\\/]$'), ''),
+                    style: labelStyle,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  AppIcon(AppIcons.chevronDown, size: 12, color: muted),
+                ],
+              ),
+            ),
           Expanded(
             child: FilePathBreadcrumb(
               path: cwd,

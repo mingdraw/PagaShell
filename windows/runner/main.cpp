@@ -4,11 +4,60 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "flutter_window.h"
+#include "single_instance.h"
 #include "utils.h"
 
 namespace {
+struct UniqueHandle {
+  HANDLE handle = nullptr;
+  ~UniqueHandle() {
+    if (handle != nullptr) {
+      ::CloseHandle(handle);
+    }
+  }
+};
+
+struct ActivateWindowSearch {
+  UINT message = 0;
+  bool activated = false;
+};
+
+BOOL CALLBACK EnumActivateWindowProc(HWND hwnd, LPARAM lparam) noexcept {
+  auto* search = reinterpret_cast<ActivateWindowSearch*>(lparam);
+  if (search == nullptr || search->message == 0) {
+    return FALSE;
+  }
+  wchar_t class_name[64] = {};
+  const int length = ::GetClassNameW(hwnd, class_name, 64);
+  if (length <= 0 || std::wstring_view(class_name, length) !=
+                         L"FLUTTER_RUNNER_WIN32_WINDOW") {
+    return TRUE;
+  }
+  DWORD_PTR reply = 0;
+  if (::SendMessageTimeoutW(hwnd, search->message, 0, 0,
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &reply) !=
+          0 &&
+      static_cast<LRESULT>(reply) == kSingleInstanceAck) {
+    search->activated = true;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+bool NotifyExistingInstance() {
+  ::AllowSetForegroundWindow(ASFW_ANY);
+  const UINT activate_msg = ::RegisterWindowMessageW(kActivateWindowMessageName);
+  if (activate_msg == 0) {
+    return false;
+  }
+  ActivateWindowSearch search{activate_msg, false};
+  ::EnumWindows(EnumActivateWindowProc, reinterpret_cast<LPARAM>(&search));
+  return search.activated;
+}
+
 int RunRdpWorker() {
   std::wstring executable(32768, L'\0');
   const auto length = ::GetModuleFileNameW(
@@ -54,6 +103,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return RunRdpWorker();
   }
 
+  UniqueHandle instance_mutex{
+      ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutexName)};
+  if (instance_mutex.handle != nullptr &&
+      ::GetLastError() == ERROR_ALREADY_EXISTS) {
+    NotifyExistingInstance();
+    return EXIT_SUCCESS;
+  }
+
   EnableProcessDpiAwareness();
 
   // Attach to console when present (e.g., 'flutter run') or create a
@@ -72,8 +129,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  if (!window.Create(L"pagashell", origin, size)) {
+  Win32Window::Size size(1200, 760);
+  if (!window.Create(L"PagaShell", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

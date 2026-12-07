@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/src/core/buffer/cell_offset.dart';
 import 'package:pagashell/terminal/src/core/input/keys.dart';
+import 'package:pagashell/terminal/src/core/platform.dart';
 import 'package:pagashell/terminal/src/terminal.dart';
 import 'package:pagashell/terminal/src/ui/controller.dart';
 import 'package:pagashell/terminal/src/ui/cursor_type.dart';
@@ -36,8 +37,10 @@ class TerminalView extends StatefulWidget {
     this.onTapUp,
     this.onSecondaryTapDown,
     this.onSecondaryTapUp,
+    this.onTertiaryTapUp,
+    this.onPointerSignal,
     this.mouseCursor = SystemMouseCursors.text,
-    this.keyboardType = TextInputType.emailAddress,
+    this.keyboardType = TextInputType.text,
     this.keyboardAppearance = Brightness.dark,
     this.cursorType = TerminalCursorType.block,
     this.alwaysShowCursor = false,
@@ -96,12 +99,16 @@ class TerminalView extends StatefulWidget {
   /// Function called when the user stops holding down a secondary button.
   final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
 
+  final void Function(TapUpDetails, CellOffset)? onTertiaryTapUp;
+
+  final PointerSignalEventListener? onPointerSignal;
+
   /// The mouse cursor for mouse pointers that are hovering over the terminal.
   /// [SystemMouseCursors.text] by default.
   final MouseCursor mouseCursor;
 
   /// The type of information for which to optimize the text input control.
-  /// [TextInputType.emailAddress] by default.
+  /// [TextInputType.text] by default.
   final TextInputType keyboardType;
 
   /// The appearance of the keyboard. [Brightness.dark] by default.
@@ -235,7 +242,7 @@ class TerminalViewState extends State<TerminalView> {
       key: _scrollableKey,
       controller: _scrollController,
       viewportBuilder: (context, offset) {
-        return _TerminalView(
+        final viewport = _TerminalView(
           key: _viewportKey,
           terminal: widget.terminal,
           controller: _controller,
@@ -251,6 +258,11 @@ class TerminalViewState extends State<TerminalView> {
           alwaysShowCursor: widget.alwaysShowCursor,
           onEditableRect: _onEditableRect,
           composingText: _composingText,
+        );
+        // Resolve app-level wheel shortcuts before either scrollable sees them.
+        return Listener(
+          onPointerSignal: widget.onPointerSignal,
+          child: viewport,
         );
       },
     );
@@ -323,6 +335,12 @@ class TerminalViewState extends State<TerminalView> {
       onSecondaryTapUp: widget.onSecondaryTapUp != null
           ? _onSecondaryTapUp
           : null,
+      onTertiaryTapUp: widget.onTertiaryTapUp == null
+          ? null
+          : (details) => widget.onTertiaryTapUp!(
+              details,
+              renderTerminal.getCellOffset(details.localPosition),
+            ),
       readOnly: widget.readOnly,
       child: child,
     );
@@ -448,24 +466,83 @@ class TerminalViewState extends State<TerminalView> {
       return KeyEventResult.ignored;
     }
 
+    final hardware = HardwareKeyboard.instance;
+    if (_isWindowsAltGrPrintable(event, hardware)) {
+      return KeyEventResult.ignored;
+    }
+
     final key = keyToTerminalKey(event.logicalKey);
 
     if (key == null) {
       return KeyEventResult.ignored;
     }
 
-    final handled = _inputKey(
-      key,
-      ctrl: HardwareKeyboard.instance.isControlPressed,
-      alt: HardwareKeyboard.instance.isAltPressed,
-      shift: HardwareKeyboard.instance.isShiftPressed,
-    );
+    final ctrl = hardware.isControlPressed;
+    final alt = hardware.isAltPressed;
+    final shift = hardware.isShiftPressed;
+    final meta = hardware.isMetaPressed;
+
+    if (!widget.terminal.isUsingAltBuffer &&
+        shift &&
+        !ctrl &&
+        !alt &&
+        !meta &&
+        _handleScrollShortcut(key)) {
+      return KeyEventResult.handled;
+    }
+
+    final handled = _inputKey(key, ctrl: ctrl, alt: alt, shift: shift);
 
     if (handled) {
       _scrollToBottom();
     }
 
     return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  bool _isWindowsAltGrPrintable(KeyEvent event, HardwareKeyboard keyboard) {
+    if (widget.terminal.platform != TerminalTargetPlatform.windows) {
+      return false;
+    }
+    final character = event.character;
+    if (character == null || character.isEmpty) {
+      return false;
+    }
+    final codeUnit = character.codeUnitAt(0);
+    if (codeUnit < 0x20 || codeUnit == 0x7f) {
+      return false;
+    }
+    final pressed = keyboard.logicalKeysPressed;
+    final altGrCombo =
+        pressed.contains(LogicalKeyboardKey.controlLeft) &&
+        pressed.contains(LogicalKeyboardKey.altRight) &&
+        !pressed.contains(LogicalKeyboardKey.controlRight) &&
+        !pressed.contains(LogicalKeyboardKey.altLeft);
+    return altGrCombo || pressed.contains(LogicalKeyboardKey.altGraph);
+  }
+
+  bool _handleScrollShortcut(TerminalKey key) {
+    final position = _scrollableKey.currentState?.position;
+    if (position == null || !position.hasContentDimensions) {
+      return false;
+    }
+    final lineHeight = renderTerminal.lineHeight;
+    final target = switch (key) {
+      TerminalKey.arrowUp => position.pixels - lineHeight,
+      TerminalKey.arrowDown => position.pixels + lineHeight,
+      TerminalKey.pageUp => position.pixels - position.viewportDimension,
+      TerminalKey.pageDown => position.pixels + position.viewportDimension,
+      TerminalKey.home => position.minScrollExtent,
+      TerminalKey.end => position.maxScrollExtent,
+      _ => null,
+    };
+    if (target == null) {
+      return false;
+    }
+    position.jumpTo(
+      target.clamp(position.minScrollExtent, position.maxScrollExtent),
+    );
+    return true;
   }
 
   void _onKeyboardShow() {
@@ -476,8 +553,12 @@ class TerminalViewState extends State<TerminalView> {
     }
   }
 
-  void _onEditableRect(Rect rect, Rect caretRect) {
-    _customTextEditKey.currentState?.setEditableRect(rect, caretRect);
+  void _onEditableRect(Size size, Matrix4 transform, Rect caretRect) {
+    _customTextEditKey.currentState?.setEditableRect(
+      size,
+      transform,
+      caretRect,
+    );
   }
 
   void _scrollToBottom() {

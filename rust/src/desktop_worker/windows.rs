@@ -402,10 +402,11 @@ impl Worker {
                 .call(Request::Frame { after, mapping }, POLL_TIMEOUT)
                 .await?
             {
-                Reply::Frame(frame) => {
-                    let Some(mut frame) = frame else {
-                        *slot = Some(current);
-                        return Ok(None);
+                reply @ (Reply::Frame(Some(_)) | Reply::BgraFrame(_)) => {
+                    let is_bgra = matches!(reply, Reply::BgraFrame(_));
+                    let (Reply::Frame(Some(mut frame)) | Reply::BgraFrame(mut frame)) = reply
+                    else {
+                        unreachable!();
                     };
                     if is_vnc {
                         crate::vnc::validate_desktop_size(frame.width, frame.height)
@@ -431,7 +432,11 @@ impl Worker {
                                     // A failed/abandoned upload will never recycle it.
                                     let pixels =
                                         current.pixels(len, frame.sequence).map_err(|_| ())?;
-                                    presenter.submit(&mut frame, pixels)?;
+                                    if is_bgra {
+                                        presenter.submit_bgra(&mut frame, pixels)?;
+                                    } else {
+                                        presenter.submit(&mut frame, pixels)?;
+                                    }
                                     Ok((frame, current))
                                 })
                                 .await;
@@ -449,9 +454,24 @@ impl Worker {
                             }
                         }
                     }
-                    frame.rgba = pixels.to_vec();
+                    frame.rgba = if is_bgra {
+                        pixels
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(|[b, g, r, a]| [r, g, b, a])
+                            .collect::<Vec<_>>()
+                            .into_flattened()
+                    } else {
+                        pixels.to_vec()
+                    };
                     *slot = Some(current);
                     return Ok(Some(frame));
+                }
+                Reply::Frame(None) => {
+                    *slot = Some(current);
+                    return Ok(None);
                 }
                 Reply::GpuFrame { mut frame, surface } => {
                     crate::rdp::validate_desktop_size(frame.width, frame.height)

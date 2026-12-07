@@ -81,6 +81,17 @@ class FakeAppWindow implements AppWindow {
     }
   }
 
+  void emitFocused(bool focused) {
+    for (final listener in _listeners.toList()) {
+      if (!_listeners.contains(listener)) continue;
+      if (focused) {
+        listener.onWindowFocus();
+      } else {
+        listener.onWindowBlur();
+      }
+    }
+  }
+
   @override
   Future<bool> isFullScreen() async {
     calls.add('isFullScreen');

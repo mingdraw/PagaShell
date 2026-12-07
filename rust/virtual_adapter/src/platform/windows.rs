@@ -790,8 +790,11 @@ fn reg_read_strings(key: HKEY, value_name: &str) -> Result<Vec<String>> {
         return Err(io::Error::from_raw_os_error(rc as i32).into());
     }
     let units: Vec<u16> = buf[..byte_len as usize]
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     if value_type == REG_MULTI_SZ {
         Ok(units
@@ -908,7 +911,8 @@ fn flush_dns_cache() {
     if module.is_null() {
         return;
     }
-    if let Some(proc) = unsafe { GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) } {
+    if let Some(proc) = unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) }
+    {
         let flush: unsafe extern "system" fn() -> i32 = unsafe { std::mem::transmute(proc) };
         unsafe {
             let _ = flush();

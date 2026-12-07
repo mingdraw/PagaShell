@@ -10,6 +10,7 @@ class TerminalGestureDetector extends StatefulWidget {
     this.onSingleTapUp,
     this.onTapUp,
     this.onTapDown,
+    this.onTapCancel,
     this.onSecondaryTapDown,
     this.onSecondaryTapUp,
     this.onTertiaryTapDown,
@@ -20,6 +21,7 @@ class TerminalGestureDetector extends StatefulWidget {
     this.onDragStart,
     this.onDragUpdate,
     this.onDoubleTapDown,
+    this.onTripleTapDown,
   });
 
   final Widget? child;
@@ -30,11 +32,15 @@ class TerminalGestureDetector extends StatefulWidget {
 
   final GestureTapDownCallback? onTapDown;
 
+  final GestureTapCancelCallback? onTapCancel;
+
   final GestureTapDownCallback? onSecondaryTapDown;
 
   final GestureTapUpCallback? onSecondaryTapUp;
 
   final GestureTapDownCallback? onDoubleTapDown;
+
+  final GestureTapDownCallback? onTripleTapDown;
 
   final GestureTapDownCallback? onTertiaryTapDown;
 
@@ -56,58 +62,54 @@ class TerminalGestureDetector extends StatefulWidget {
 }
 
 class _TerminalGestureDetectorState extends State<TerminalGestureDetector> {
-  Timer? _doubleTapTimer;
-
-  Offset? _lastTapOffset;
-
-  // True if a second tap down of a double tap is detected. Used to discard
-  // subsequent tap up / tap hold of the same tap.
-  bool _isDoubleTap = false;
+  Timer? _tapTimer;
+  Offset? _firstTapOffset;
+  int _tapCount = 0;
 
   // The down handler is force-run on success of a single tap and optimistically
   // run before a long press success.
   void _handleTapDown(TapDownDetails details) {
     widget.onTapDown?.call(details);
 
-    if (_doubleTapTimer != null &&
-        _isWithinDoubleTapTolerance(details.globalPosition)) {
-      // If there was already a previous tap, the second down hold/tap is a
-      // double tap down.
-      widget.onDoubleTapDown?.call(details);
-
-      _doubleTapTimer!.cancel();
-      _doubleTapTimeout();
-      _isDoubleTap = true;
+    final first = _firstTapOffset;
+    if (first == null ||
+        (details.globalPosition - first).distance > kDoubleTapSlop) {
+      _resetTaps();
+      _firstTapOffset = details.globalPosition;
+      _tapCount = 1;
+      return;
     }
+    _tapTimer?.cancel();
+    _tapCount++;
+    if (_tapCount == 2) widget.onDoubleTapDown?.call(details);
+    if (_tapCount == 3) widget.onTripleTapDown?.call(details);
   }
 
   void _handleTapUp(TapUpDetails details) {
-    if (!_isDoubleTap) {
-      widget.onSingleTapUp?.call(details);
-      _doubleTapTimer?.cancel();
-      _lastTapOffset = details.globalPosition;
-      _doubleTapTimer = Timer(kDoubleTapTimeout, _doubleTapTimeout);
+    widget.onTapUp?.call(details);
+    if (_tapCount == 1) widget.onSingleTapUp?.call(details);
+    if (_tapCount == 3) {
+      _resetTaps();
+    } else {
+      _tapTimer = Timer(kDoubleTapTimeout, _resetTaps);
     }
-    _isDoubleTap = false;
   }
 
-  void _doubleTapTimeout() {
-    _doubleTapTimer = null;
-    _lastTapOffset = null;
+  void _handleTapCancel() {
+    _resetTaps();
+    widget.onTapCancel?.call();
   }
 
-  bool _isWithinDoubleTapTolerance(Offset secondTapOffset) {
-    if (_lastTapOffset == null) {
-      return false;
-    }
-
-    final Offset difference = secondTapOffset - _lastTapOffset!;
-    return difference.distance <= kDoubleTapSlop;
+  void _resetTaps() {
+    _tapTimer?.cancel();
+    _tapTimer = null;
+    _firstTapOffset = null;
+    _tapCount = 0;
   }
 
   @override
   void dispose() {
-    _doubleTapTimer?.cancel();
+    _resetTaps();
     super.dispose();
   }
 
@@ -122,6 +124,7 @@ class _TerminalGestureDetectorState extends State<TerminalGestureDetector> {
             instance
               ..onTapDown = _handleTapDown
               ..onTapUp = _handleTapUp
+              ..onTapCancel = _handleTapCancel
               ..onSecondaryTapDown = widget.onSecondaryTapDown
               ..onSecondaryTapUp = widget.onSecondaryTapUp
               ..onTertiaryTapDown = widget.onTertiaryTapDown

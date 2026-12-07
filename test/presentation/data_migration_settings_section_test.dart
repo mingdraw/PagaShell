@@ -8,6 +8,7 @@ import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/settings/data_migration_settings_section.dart';
+import 'package:path/path.dart' as p;
 
 import '../support/in_memory_binding.dart';
 import '../support/shadcn_test_app.dart';
@@ -50,7 +51,7 @@ void main() {
       final tempDir = Directory.systemTemp.createTempSync('paga-ui-import-');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
-      final csvFile = File('${tempDir.path}/termius.csv')
+      final csvFile = File(p.join(tempDir.path, 'termius.csv'))
         ..writeAsStringSync('''
 Groups,Label,Tags,Hostname/IP,Protocol,Port,Username,Password
 Prod/Web,Web-01,"edge",203.0.113.10,ssh,22,deploy,secret-pw

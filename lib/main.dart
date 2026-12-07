@@ -10,7 +10,7 @@ import 'presentation/theme/app_theme.dart';
 import 'src/rust/frb_generated.dart';
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  final widgets = WidgetsFlutterBinding.ensureInitialized();
   // 两项初始化互不依赖，并行执行以缩短首帧前的等待。
   final (_, homeDirectory) = await (
     // 加载 Rust 引擎动态库并初始化 FFI 桥。
@@ -25,7 +25,7 @@ Future<void> main() async {
   final window = WindowManager.instance.getCurrent();
   if (window != null) {
     window.titleBarStyle = TitleBarStyle.hidden;
-    window.isWindowControlButtonsVisible = true;
+    if (!Platform.isWindows) window.isWindowControlButtonsVisible = true;
     if (window.isFullScreen) window.isFullScreen = false;
     if (window.isMaximized) window.unmaximize();
     if (window.isMinimized) window.restore();
@@ -41,8 +41,17 @@ Future<void> main() async {
           'buttonCenterFromTop': AppTheme.windowHeaderHeight / 2,
         });
   }
-  window?.show();
-  window?.focus();
+  if (Platform.isWindows) {
+    widgets.deferFirstFrame();
+  } else {
+    window?.show();
+    window?.focus();
+  }
 
-  runApp(PagaShellApp(binding: AppBinding(localHomeDirectory: homeDirectory)));
+  runApp(
+    PagaShellApp(
+      binding: AppBinding(localHomeDirectory: homeDirectory),
+      onWindowsWindowReady: Platform.isWindows ? widgets.allowFirstFrame : null,
+    ),
+  );
 }

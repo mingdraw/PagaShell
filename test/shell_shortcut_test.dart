@@ -57,10 +57,11 @@ void main() {
       expect(sessions.activeSessionId.value, 'first');
       await press(LogicalKeyboardKey.tab, [ctrl, shift]);
       expect(sessions.activeSessionId.value, 'second');
-      if (platform == TargetPlatform.macOS) {
-        await press(LogicalKeyboardKey.digit1, [meta]);
-        expect(sessions.activeSessionId.value, 'first');
-      }
+      final tabModifier = platform == TargetPlatform.macOS ? meta : ctrl;
+      await press(LogicalKeyboardKey.digit1, [tabModifier]);
+      expect(sessions.activeSessionId.value, 'first');
+      await press(LogicalKeyboardKey.digit2, [tabModifier]);
+      expect(sessions.activeSessionId.value, 'second');
       final settings = Get.find<SettingsController>();
       await settings.setSidebarVisible(false);
       await tester.pumpAndSettle();

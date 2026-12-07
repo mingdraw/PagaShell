@@ -61,7 +61,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let first = wire::read::<Request>(&mut input).await?;
+    let first = wire::read_request(&mut input).await?;
     let session = match first.body {
         Request::Prepare {
             version,
@@ -181,7 +181,7 @@ where
     let limit = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let result: Result<()> = async {
         loop {
-            let packet = wire::read::<Request>(&mut input).await?;
+            let packet = wire::read_request(&mut input).await?;
             if matches!(packet.body, Request::Close) {
                 session.disconnect().await;
                 wire::write(
@@ -338,18 +338,18 @@ async fn invoke(
             if let Some(offer) = mapping {
                 target.mapping = Some(FrameWriter::accept(offer)?);
             }
-            let (mut frame, gpu) = match session {
+            let (mut frame, gpu, is_bgra) = match session {
                 SessionKind::Rdp(session_id) => {
                     let Some(delivery) = desktop::frame_delivery(session_id, after).await? else {
                         return Ok(Reply::Frame(None));
                     };
-                    (delivery.frame, delivery.gpu)
+                    (delivery.frame, delivery.gpu, false)
                 }
                 SessionKind::Vnc(session_id) => {
-                    let Some(frame) = vnc::frame(session_id, after).await? else {
+                    let Some((frame, is_bgra)) = vnc::frame_native(session_id, after).await? else {
                         return Ok(Reply::Frame(None));
                     };
-                    (frame, None)
+                    (frame, None, is_bgra)
                 }
             };
             if let Some(gpu_frame) = gpu {
@@ -392,7 +392,11 @@ async fn invoke(
             }
             let pixels = std::mem::take(&mut frame.rgba);
             target.publish(&pixels, frame.sequence);
-            return Ok(Reply::Frame(Some(frame)));
+            return Ok(if is_bgra {
+                Reply::BgraFrame(frame)
+            } else {
+                Reply::Frame(Some(frame))
+            });
         }
         (
             SessionKind::Rdp(session_id),

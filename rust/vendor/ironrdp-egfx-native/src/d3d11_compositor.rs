@@ -15,7 +15,7 @@ use ironrdp_egfx::decode::{DecoderResult, H264Decoder, YuvMatrix};
 use ironrdp_egfx::gpu::{ExclusiveRectangle, GpuCompositor, GpuPresentedFrame, HwVideoFrame};
 use ironrdp_egfx::pdu::{Color, Point};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
@@ -23,21 +23,21 @@ use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
     D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FENCE_FLAG_NONE, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11CreateDevice, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11Device5,
-    ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VideoDevice,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FEATURE_DATA_FORMAT_SUPPORT2, D3D11_FEATURE_FORMAT_SUPPORT2,
+    D3D11_FENCE_FLAG_NONE, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW,
+    D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV,
+    D3D11_TEX2D_UAV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11CreateDevice, ID3D11Buffer,
+    ID3D11ComputeShader, ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIResource};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s, w};
 
 use crate::media_foundation::D3D11Nv12Frame;
@@ -511,21 +511,69 @@ impl D3D11PresentedFrame {
     }
 }
 
+struct FenceEvent(HANDLE);
+
+impl Drop for FenceEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn wait_for_fence(fence: &ID3D11Fence, value: u64) -> bool {
     let completed = unsafe { fence.GetCompletedValue() };
     if completed >= value {
         return completed != u64::MAX;
     }
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+    thread_local! {
+        static FENCE_EVENT: std::cell::Cell<Option<FenceEvent>> = const { std::cell::Cell::new(None) };
+    }
+    FENCE_EVENT.with(|cell| {
+        let mut guard = cell.take();
+        if guard.is_none()
+            && let Ok(handle) = (unsafe { CreateEventW(None, false, false, None) })
+        {
+            guard = Some(FenceEvent(handle));
+        }
+        let ready = if let Some(ref event) = guard {
+            unsafe {
+                let _ = ResetEvent(event.0);
+                fence.SetEventOnCompletion(value, event.0).is_ok()
+                    && WaitForSingleObject(event.0, 64) == WAIT_OBJECT_0
+                    && fence.GetCompletedValue() != u64::MAX
+            }
+        } else {
+            false
+        };
+        cell.set(guard);
+        ready
+    })
+}
+
+fn supports_bgra_uav(device: &ID3D11Device) -> bool {
+    let mut support = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+        InFormat: DXGI_FORMAT_B8G8R8A8_UNORM,
+        OutFormatSupport2: 0,
+    };
+    let basic = unsafe { device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) };
+    let Ok(flags) = basic else {
         return false;
     };
-    unsafe {
-        let ready = fence.SetEventOnCompletion(value, event).is_ok()
-            && WaitForSingleObject(event, 64) == WAIT_OBJECT_0
-            && fence.GetCompletedValue() != u64::MAX;
-        let _ = CloseHandle(event);
-        ready
+    if flags & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0 as u32 == 0 {
+        return false;
     }
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_FORMAT_SUPPORT2,
+            (&mut support as *mut D3D11_FEATURE_DATA_FORMAT_SUPPORT2).cast(),
+            core::mem::size_of::<D3D11_FEATURE_DATA_FORMAT_SUPPORT2>() as u32,
+        )
+    }
+    .is_ok()
+        && (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 as u32) != 0
 }
 
 impl GpuPresentedFrame for D3D11PresentedFrame {
@@ -569,6 +617,7 @@ pub struct D3D11GpuCompositor {
     fenced_context: ID3D11DeviceContext4,
     fence: ID3D11Fence,
     fence_value: u64,
+    surface_format: DXGI_FORMAT,
     cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     pipes: Pipelines,
@@ -586,6 +635,7 @@ pub struct D3D11GpuCompositor {
     output_valid: bool,
     rgba_staging: Option<PatchStaging>,
     clear_staging: Option<PatchStaging>,
+    scratch_copy: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
 // D3D11 device has SetMultithreadProtected(true) and compositor methods require &mut self.
@@ -680,12 +730,19 @@ impl D3D11GpuCompositor {
             blit_scaled: compile_cs(&device, s!("blit_scaled"))?,
         };
 
+        let surface_format = if supports_bgra_uav(&device) {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        };
+
         Ok(Self {
             device,
             context,
             fenced_context,
             fence,
             fence_value: 0,
+            surface_format,
             cbuffer,
             sampler,
             pipes,
@@ -703,6 +760,7 @@ impl D3D11GpuCompositor {
             output_valid: false,
             rgba_staging: None,
             clear_staging: None,
+            scratch_copy: None,
         })
     }
 
@@ -875,7 +933,7 @@ impl D3D11GpuCompositor {
             return false;
         }
         let opaque_tile = !clearcodec
-            && format == DXGI_FORMAT_R8G8B8A8_UNORM
+            && format == self.surface_format
             && w * h <= 16_384
             && (0..h as usize).all(|y| {
                 pixels[start + y * pitch..][..row_bytes]
@@ -962,6 +1020,22 @@ impl D3D11GpuCompositor {
         }
         true
     }
+    fn scratch_copy_texture(&mut self, width: u32, height: u32) -> Option<ID3D11Texture2D> {
+        if let Some((cw, ch, tex)) = &self.scratch_copy
+            && *cw >= width
+            && *ch >= height
+        {
+            return Some(tex.clone());
+        }
+        let rounded = (width.next_multiple_of(64), height.next_multiple_of(64));
+        let keep = u64::from(rounded.0) * u64::from(rounded.1) * 4 <= 16 * 1024 * 1024;
+        let (alloc_w, alloc_h) = if keep { rounded } else { (width, height) };
+        let tex = create_tex_2d(&self.device, alloc_w, alloc_h, self.surface_format, 0, 0).ok()?;
+        if keep {
+            self.scratch_copy = Some((alloc_w, alloc_h, tex.clone()));
+        }
+        Some(tex)
+    }
 }
 
 fn patch_staging(
@@ -1007,6 +1081,7 @@ impl GpuCompositor for D3D11GpuCompositor {
         self.map_order.clear();
         self.dirty = false;
         self.output_valid = false;
+        self.scratch_copy = None;
         self.pool_generation = self.pool_generation.wrapping_add(1).max(1);
 
         let (w, h) = (width as u16, height as u16);
@@ -1018,14 +1093,14 @@ impl GpuCompositor for D3D11GpuCompositor {
                     &self.device,
                     width,
                     height,
-                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    self.surface_format,
                     bind,
                     D3D11_RESOURCE_MISC_SHARED.0 as u32,
                 ) else {
                     self.output_ring.clear();
                     return false;
                 };
-                let Ok(uav) = create_uav(&self.device, &texture, DXGI_FORMAT_R8G8B8A8_UNORM) else {
+                let Ok(uav) = create_uav(&self.device, &texture, self.surface_format) else {
                     self.output_ring.clear();
                     return false;
                 };
@@ -1074,15 +1149,15 @@ impl GpuCompositor for D3D11GpuCompositor {
             &self.device,
             u32::from(width),
             u32::from(height),
-            DXGI_FORMAT_R8G8B8A8_UNORM,
+            self.surface_format,
             bind,
             0,
         ) else {
             return false;
         };
         let (Ok(color_srv), Ok(color_uav)) = (
-            create_srv(&self.device, &color, DXGI_FORMAT_R8G8B8A8_UNORM),
-            create_uav(&self.device, &color, DXGI_FORMAT_R8G8B8A8_UNORM),
+            create_srv(&self.device, &color, self.surface_format),
+            create_uav(&self.device, &color, self.surface_format),
         ) else {
             return false;
         };
@@ -1169,13 +1244,7 @@ impl GpuCompositor for D3D11GpuCompositor {
         let Some((dst_uav, mapped)) = self.surfaces.get(&surface_id).map(|s| (s.color_uav.clone(), s.mapped)) else {
             return false;
         };
-        let (Ok(y_srv), Ok(uv_srv)) = (
-            create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8_UNORM),
-            create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8G8_UNORM),
-        ) else {
-            return false;
-        };
-        let srvs = [Some(y_srv), Some(uv_srv)];
+        let srvs = [Some(nv12.y_srv().clone()), Some(nv12.uv_srv().clone())];
         let uavs = [Some(dst_uav)];
         unsafe {
             self.context.CSSetShaderResources(0, Some(&srvs));
@@ -1266,13 +1335,7 @@ impl GpuCompositor for D3D11GpuCompositor {
             let Some(nv12) = frame.as_any().downcast_ref::<D3D11Nv12Frame>() else {
                 return false;
             };
-            let (Ok(in_y), Ok(in_uv)) = (
-                create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8_UNORM),
-                create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8G8_UNORM),
-            ) else {
-                return false;
-            };
-            let srvs = [Some(in_y), Some(in_uv)];
+            let srvs = [Some(nv12.y_srv().clone()), Some(nv12.uv_srv().clone())];
             let uavs = [Some(y_uav.clone()), Some(u_uav.clone()), Some(v_uav.clone())];
             unsafe {
                 self.context.CSSetShaderResources(0, Some(&srvs));
@@ -1310,16 +1373,10 @@ impl GpuCompositor for D3D11GpuCompositor {
             let Some(nv12) = frame.as_any().downcast_ref::<D3D11Nv12Frame>() else {
                 return false;
             };
-            let (Ok(in_y), Ok(in_uv)) = (
-                create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8_UNORM),
-                create_srv(&self.device, nv12.texture(), DXGI_FORMAT_R8G8_UNORM),
-            ) else {
-                return false;
-            };
             let padded_w = frame.width().next_multiple_of(16);
             let half_w = padded_w / 2;
             let quarter_w = half_w / 2;
-            let srvs = [Some(in_y), Some(in_uv)];
+            let srvs = [Some(nv12.y_srv().clone()), Some(nv12.uv_srv().clone())];
             let uavs = [None, Some(u_uav), Some(v_uav)];
             unsafe {
                 self.context.CSSetShaderResources(0, Some(&srvs));
@@ -1486,7 +1543,7 @@ impl GpuCompositor for D3D11GpuCompositor {
         let w = u32::from(sr - src_rect.left);
         let h = u32::from(sb - src_rect.top);
         let (copy_src, copy_left, copy_top) = if src_id == dst_id {
-            let Ok(scratch) = create_tex_2d(&self.device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0) else {
+            let Some(scratch) = self.scratch_copy_texture(w, h) else {
                 return false;
             };
             let box_ = D3D11_BOX {
@@ -1564,7 +1621,7 @@ impl GpuCompositor for D3D11GpuCompositor {
             &self.device,
             u32::from(w),
             u32::from(h),
-            DXGI_FORMAT_R8G8B8A8_UNORM,
+            self.surface_format,
             0,
             0,
         ) else {

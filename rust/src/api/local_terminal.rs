@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+#[cfg(unix)]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize, SlavePty};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -18,14 +19,23 @@ use crate::frb_generated::StreamSink;
 use crate::terminal::stream::{FrameAcks, FrameEmitter, FramePacer, ShellOutput};
 use crate::terminal::TerminalCore;
 
+#[cfg(windows)]
+#[path = "local_terminal/windows_pty.rs"]
+mod windows_pty;
+#[cfg(windows)]
+use windows_pty::{PtyProcess, ShellCommand};
+#[cfg(unix)]
+type ShellCommand = CommandBuilder;
+
 const CLOSED: &str = "本地终端已退出";
 const START_FAILED: &str = "无法启动本地终端";
+#[cfg(unix)]
 const CHUNK_SIZE: usize = 8192;
 const INPUT_CHUNK_LIMIT: usize = 65536;
 
 struct LocalTerminal {
     input: mpsc::Sender<Vec<u8>>,
-    size: watch::Sender<PtySize>,
+    size: watch::Sender<TerminalSize>,
     renderer: Mutex<Option<oneshot::Sender<Renderer>>>,
     acks: Arc<FrameAcks>,
     cancel: CancellationToken,
@@ -39,14 +49,20 @@ struct Renderer {
 
 static LOCAL_TERMINALS: LazyLock<Mutex<HashMap<u32, Arc<LocalTerminal>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static LOCAL_ACKS: LazyLock<RwLock<HashMap<u32, Arc<FrameAcks>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 static NEXT_LOCAL_ID: AtomicU32 = AtomicU32::new(1);
 
-fn size(cols: u32, rows: u32) -> PtySize {
-    PtySize {
+#[derive(Clone, Copy)]
+struct TerminalSize {
+    cols: u16,
+    rows: u16,
+}
+
+fn size(cols: u32, rows: u32) -> TerminalSize {
+    TerminalSize {
         cols: cols.clamp(2, 4096) as u16,
         rows: rows.clamp(1, 1024) as u16,
-        pixel_width: 0,
-        pixel_height: 0,
     }
 }
 
@@ -63,7 +79,7 @@ pub async fn local_terminal_open(cols: u32, rows: u32) -> Result<u32> {
     open_terminal(size(cols, rows), None).await
 }
 
-async fn open_terminal(initial_size: PtySize, command: Option<CommandBuilder>) -> Result<u32> {
+async fn open_terminal(initial_size: TerminalSize, command: Option<ShellCommand>) -> Result<u32> {
     let terminal_id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
     let process = tokio::task::spawn_blocking(move || PtyProcess::open(initial_size, command))
         .await
@@ -85,8 +101,16 @@ async fn open_terminal(initial_size: PtySize, command: Option<CommandBuilder>) -
         .lock()
         .await
         .insert(terminal_id, local.clone());
+    LOCAL_ACKS
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(terminal_id, local.acks.clone());
     tokio::spawn(async move {
         run_terminal(process, &local, input_rx, size_rx, renderer_rx).await;
+        LOCAL_ACKS
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&terminal_id);
         LOCAL_TERMINALS.lock().await.remove(&terminal_id);
         let _ = stopped_tx.send(true);
     });
@@ -137,8 +161,13 @@ pub async fn local_terminal_resize(terminal_id: u32, cols: u32, rows: u32) {
 }
 
 pub async fn local_terminal_ack(terminal_id: u32, frame_id: u32) {
-    if let Ok(local) = terminal(terminal_id).await {
-        local.acks.ack(frame_id);
+    let acks = LOCAL_ACKS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&terminal_id)
+        .cloned();
+    if let Some(acks) = acks {
+        acks.ack(frame_id);
     }
 }
 
@@ -149,24 +178,30 @@ pub async fn local_terminal_close(terminal_id: u32) {
     }
 }
 
+#[cfg(unix)]
 struct PtyProcess {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
-    #[cfg(unix)]
     io: std::fs::File,
-    #[cfg(windows)]
-    reader: Box<dyn Read + Send>,
-    #[cfg(windows)]
-    writer: Box<dyn Write + Send>,
 }
 
+#[cfg(unix)]
+impl From<TerminalSize> for PtySize {
+    fn from(size: TerminalSize) -> Self {
+        Self {
+            cols: size.cols,
+            rows: size.rows,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl PtyProcess {
-    fn open(size: PtySize, command: Option<CommandBuilder>) -> Result<Self> {
-        let pair = native_pty_system().openpty(size)?;
-        #[cfg(unix)]
+    fn open(size: TerminalSize, command: Option<ShellCommand>) -> Result<Self> {
+        let pair = native_pty_system().openpty(size.into())?;
         let io = unix_io(&*pair.master)?;
-        #[cfg(windows)]
-        let (reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
         let child = match command {
             Some(command) => pair.slave.spawn_command(command)?,
             None => default_shell(&*pair.slave)?,
@@ -175,12 +210,7 @@ impl PtyProcess {
         Ok(Self {
             master: pair.master,
             child,
-            #[cfg(unix)]
             io,
-            #[cfg(windows)]
-            reader,
-            #[cfg(windows)]
-            writer,
         })
     }
 }
@@ -206,43 +236,11 @@ fn default_shell(slave: &dyn SlavePty) -> Result<Box<dyn Child + Send + Sync>> {
     slave.spawn_command(cmd)
 }
 
-#[cfg(windows)]
-fn default_shell(slave: &dyn SlavePty) -> Result<Box<dyn Child + Send + Sync>> {
-    use std::{env, path::PathBuf};
-    let mut programs = Vec::new();
-    if let Some(program_files) = env::var_os("ProgramFiles") {
-        programs.push(PathBuf::from(program_files).join(r"PowerShell\7\pwsh.exe"));
-    }
-    if let Some(root) = env::var_os("SystemRoot") {
-        let system = PathBuf::from(root).join("System32");
-        programs.push(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
-        programs.push(system.join("cmd.exe"));
-    }
-    if let Some(command) = env::var_os("ComSpec") {
-        let command = PathBuf::from(command);
-        if command.is_absolute() {
-            programs.push(command);
-        }
-    }
-    for program in programs {
-        let mut cmd = CommandBuilder::new(program);
-        if let Some(home) = env::var_os("USERPROFILE") {
-            cmd.cwd(home);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        if let Ok(child) = slave.spawn_command(cmd) {
-            return Ok(child);
-        }
-    }
-    Err(anyhow!(START_FAILED))
-}
-
 async fn run_terminal(
     process: PtyProcess,
     local: &LocalTerminal,
     input: mpsc::Receiver<Vec<u8>>,
-    sizes: watch::Receiver<PtySize>,
+    sizes: watch::Receiver<TerminalSize>,
     renderer: oneshot::Receiver<Renderer>,
 ) {
     let (output_tx, mut output) = mpsc::channel(8);
@@ -257,11 +255,16 @@ async fn run_terminal(
         &local.cancel,
     );
     let (exited_tx, mut exited) = watch::channel(false);
+    #[cfg(unix)]
     let monitor = tokio::task::spawn_blocking({
         let cancel = local.cancel.clone();
         let sizes = sizes.clone();
         move || monitor_child(process.master, process.child, sizes, cancel, exited_tx)
     });
+    #[cfg(windows)]
+    let monitor = process
+        .child
+        .monitor(sizes.clone(), local.cancel.clone(), exited_tx);
     let renderer = tokio::select! {
         _ = local.cancel.cancelled() => None,
         value = tokio::time::timeout(Duration::from_secs(15), renderer) => value.ok().and_then(Result::ok),
@@ -283,7 +286,7 @@ async fn run_frames(
     local: &LocalTerminal,
     renderer: Renderer,
     output: &mut mpsc::Receiver<Vec<u8>>,
-    mut sizes: watch::Receiver<PtySize>,
+    mut sizes: watch::Receiver<TerminalSize>,
     exited: &mut watch::Receiver<bool>,
 ) {
     let initial = *sizes.borrow_and_update();
@@ -342,21 +345,19 @@ async fn run_frames(
     }
 }
 
+#[cfg(unix)]
 fn monitor_child(
     master: Box<dyn MasterPty + Send>,
     mut child: Box<dyn Child + Send + Sync>,
-    mut sizes: watch::Receiver<PtySize>,
+    mut sizes: watch::Receiver<TerminalSize>,
     cancel: CancellationToken,
     exited: watch::Sender<bool>,
 ) {
-    #[cfg(windows)]
-    let mut job = child.as_raw_handle().and_then(windows_job);
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
             break;
         }
         if cancel.is_cancelled() {
-            #[cfg(unix)]
             if let Some(group) = master.process_group_leader() {
                 // The PTY belongs to this child and has its own session.
                 // Notify the foreground job so it can terminate as well.
@@ -366,21 +367,16 @@ fn monitor_child(
                     }
                 }
             }
-            #[cfg(windows)]
-            drop(job.take());
             let _ = child.kill();
             let _ = child.wait();
             break;
         }
         if sizes.has_changed().unwrap_or(false) {
-            let _ = master.resize(*sizes.borrow_and_update());
+            let _ = master.resize((*sizes.borrow_and_update()).into());
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    #[cfg(windows)]
-    drop(job);
     let _ = exited.send(true);
-    // ConPTY may wait for its output pipe to drain. The reader runs separately.
     drop(master);
 }
 
@@ -454,8 +450,8 @@ fn spawn_unix_io(
 
 #[cfg(windows)]
 fn spawn_windows_io(
-    mut reader: Box<dyn Read + Send>,
-    mut writer: Box<dyn Write + Send>,
+    mut reader: std::fs::File,
+    mut writer: std::fs::File,
     mut input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
     cancel: &CancellationToken,
@@ -464,7 +460,7 @@ fn spawn_windows_io(
     let runtime = tokio::runtime::Handle::current();
     vec![
         tokio::task::spawn_blocking(move || {
-            let mut buffer = vec![0; CHUNK_SIZE];
+            let mut buffer = vec![0; 32 * 1024];
             let mut drain = false;
             while let Ok(length) = reader.read(&mut buffer) {
                 if length == 0 {
@@ -485,32 +481,6 @@ fn spawn_windows_io(
             }
         }),
     ]
-}
-
-#[cfg(windows)]
-fn windows_job(
-    process: std::os::windows::io::RawHandle,
-) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::ptr::null;
-    use windows_sys::Win32::System::JobObjects::*;
-    let raw = unsafe { CreateJobObjectW(null(), null()) };
-    if raw.is_null() {
-        return None;
-    }
-    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut limit = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let attached = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limit).cast(),
-            std::mem::size_of_val(&limit) as u32,
-        ) != 0
-            && AssignProcessToJobObject(job.as_raw_handle(), process) != 0
-    };
-    attached.then_some(job)
 }
 
 #[cfg(all(test, unix))]

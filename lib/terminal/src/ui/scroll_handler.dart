@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/core.dart';
 import 'package:pagashell/terminal/src/ui/infinite_scroll_view.dart';
@@ -128,17 +130,27 @@ class _TerminalScrollGestureHandlerState
     }
 
     final generation = _scrollGeneration;
-    return Listener(
-      onPointerSignal: (event) {
-        lastPointerPosition = event.localPosition;
+    return InfiniteScrollView(
+      key: ValueKey(generation),
+      onScroll: (offset) {
+        if (generation == _scrollGeneration) _onScroll(offset);
       },
-      onPointerDown: (event) {
-        lastPointerPosition = event.localPosition;
-      },
-      child: InfiniteScrollView(
-        key: ValueKey(generation),
-        onScroll: (offset) {
-          if (generation == _scrollGeneration) _onScroll(offset);
+      child: Listener(
+        onPointerSignal: (event) {
+          lastPointerPosition = event.localPosition;
+          if (defaultTargetPlatform == TargetPlatform.windows &&
+              event is PointerScrollEvent &&
+              event.kind == PointerDeviceKind.mouse &&
+              event.scrollDelta.dy != 0 &&
+              widget.terminal.mouseMode.reportScroll) {
+            GestureBinding.instance.pointerSignalResolver.register(
+              event,
+              (_) => _sendScrollEvent(event.scrollDelta.dy < 0),
+            );
+          }
+        },
+        onPointerDown: (event) {
+          lastPointerPosition = event.localPosition;
         },
         child: widget.child,
       ),

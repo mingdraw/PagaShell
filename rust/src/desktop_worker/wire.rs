@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::api::desktop::{
@@ -139,6 +139,7 @@ pub(super) enum Reply {
     Done,
     Handshake(DesktopHandshake),
     Frame(Option<DesktopFrame>),
+    BgraFrame(DesktopFrame),
     GpuFrame {
         frame: DesktopFrame,
         surface: GpuSurfaceOffer,
@@ -155,7 +156,8 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid desktop worker message")
 }
 
-pub(super) async fn read<T: DeserializeOwned>(
+#[cfg(test)]
+pub(super) async fn read<T: serde::de::DeserializeOwned>(
     source: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Packet<T>> {
     serde_json::from_slice(&read_record(source).await?).map_err(|_| invalid())
@@ -189,15 +191,170 @@ async fn write_record(target: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> i
 }
 
 // The length prefix is common to both formats. A zero byte distinguishes binary
-// frame replies from JSON control objects. Desktop pixels stay in the mapping.
+// frame replies / hot-path requests from JSON control objects.
 const BINARY_FRAME: u8 = 0;
+const BINARY_REQUEST: u8 = 0;
 const MAX_FRAME_TILES: usize = 2048;
+const MAX_INPUT_BATCH_WIRE: usize = 4096;
+
+fn u32_le(source: &mut &[u8]) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(number(source)?))
+}
+
+fn encode_request(packet: &Packet<Request>) -> io::Result<Option<Vec<u8>>> {
+    let out = match &packet.body {
+        Request::Frame { after, mapping } => {
+            let mut out = Vec::with_capacity(23);
+            out.extend([BINARY_REQUEST, 1]);
+            out.extend(packet.id.to_le_bytes());
+            out.extend(after.to_le_bytes());
+            if let Some(map) = mapping {
+                out.push(1);
+                out.extend(map.handle.to_le_bytes());
+                out.extend(map.capacity.to_le_bytes());
+            } else {
+                out.push(0);
+            }
+            out
+        }
+        Request::InputBatch(events) => {
+            if events.len() > MAX_INPUT_BATCH_WIRE {
+                return Err(invalid());
+            }
+            let mut out = Vec::with_capacity(8 + events.len() * 9);
+            out.extend([BINARY_REQUEST, 2]);
+            out.extend(packet.id.to_le_bytes());
+            out.extend((events.len() as u16).to_le_bytes());
+            for event in events {
+                out.push(u8::from(event.pointer));
+                for value in [event.code, event.flags, event.x, event.y] {
+                    out.extend(value.to_le_bytes());
+                }
+            }
+            out
+        }
+        Request::VncInputBatch(events) => {
+            if events.len() > MAX_INPUT_BATCH_WIRE {
+                return Err(invalid());
+            }
+            let mut out = Vec::with_capacity(8 + events.len() * 11);
+            out.extend([BINARY_REQUEST, 3]);
+            out.extend(packet.id.to_le_bytes());
+            out.extend((events.len() as u16).to_le_bytes());
+            for event in events {
+                out.push(u8::from(event.pointer));
+                out.extend(event.code.to_le_bytes());
+                for value in [event.flags, event.x, event.y] {
+                    out.extend(value.to_le_bytes());
+                }
+            }
+            out
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+fn decode_request(mut input: &[u8]) -> io::Result<Packet<Request>> {
+    let [BINARY_REQUEST, tag @ 1..=3] = number(&mut input)? else {
+        return Err(invalid());
+    };
+    let id = u32_le(&mut input)?;
+    let body = match tag {
+        1 => {
+            let after = u32_le(&mut input)?;
+            let [has_map] = number(&mut input)?;
+            let mapping = match has_map {
+                0 => None,
+                1 => {
+                    let handle = u64::from_le_bytes(number(&mut input)?);
+                    let capacity = u32_le(&mut input)?;
+                    Some(MapOffer { handle, capacity })
+                }
+                _ => return Err(invalid()),
+            };
+            Request::Frame { after, mapping }
+        }
+        2 => {
+            let count = usize::from(short(&mut input)?);
+            if count > MAX_INPUT_BATCH_WIRE || input.len() != count * 9 {
+                return Err(invalid());
+            }
+            let mut events = Vec::with_capacity(count);
+            for _ in 0..count {
+                let [pointer] = number(&mut input)?;
+                if pointer > 1 {
+                    return Err(invalid());
+                }
+                events.push(DesktopInputEvent {
+                    pointer: pointer == 1,
+                    code: short(&mut input)?,
+                    flags: short(&mut input)?,
+                    x: short(&mut input)?,
+                    y: short(&mut input)?,
+                });
+            }
+            Request::InputBatch(events)
+        }
+        3 => {
+            let count = usize::from(short(&mut input)?);
+            if count > MAX_INPUT_BATCH_WIRE || input.len() != count * 11 {
+                return Err(invalid());
+            }
+            let mut events = Vec::with_capacity(count);
+            for _ in 0..count {
+                let [pointer] = number(&mut input)?;
+                if pointer > 1 {
+                    return Err(invalid());
+                }
+                events.push(VncInputEvent {
+                    pointer: pointer == 1,
+                    code: u32_le(&mut input)?,
+                    flags: short(&mut input)?,
+                    x: short(&mut input)?,
+                    y: short(&mut input)?,
+                });
+            }
+            Request::VncInputBatch(events)
+        }
+        _ => return Err(invalid()),
+    };
+    if !input.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Packet { id, body })
+}
+
+#[cfg(any(windows, test))]
+pub(super) async fn read_request(
+    source: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Packet<Request>> {
+    let bytes = read_record(source).await?;
+    if bytes.first() == Some(&BINARY_REQUEST) {
+        decode_request(&bytes)
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+}
+
+pub(super) async fn write_request(
+    target: &mut (impl AsyncWrite + Unpin),
+    packet: Packet<Request>,
+) -> io::Result<()> {
+    if let Some(bytes) = encode_request(&packet)? {
+        drop(packet);
+        write_record(target, &bytes).await
+    } else {
+        write(target, packet).await
+    }
+}
 
 fn encode_frame_reply(packet: &Packet<Reply>) -> io::Result<Option<Vec<u8>>> {
     let (tag, frame, surface) = match &packet.body {
         Reply::Frame(None) => (0, None, None),
         Reply::Frame(Some(frame)) => (1, Some(frame), None),
         Reply::GpuFrame { frame, surface } => (2, Some(frame), Some(surface)),
+        Reply::BgraFrame(frame) => (3, Some(frame), None),
         _ => return Ok(None),
     };
     let mut out = vec![BINARY_FRAME, tag];
@@ -274,7 +431,7 @@ fn short(source: &mut &[u8]) -> io::Result<u16> {
 }
 
 fn decode_frame_reply(mut input: &[u8]) -> io::Result<Packet<Reply>> {
-    let [BINARY_FRAME, tag @ 0..=2] = number(&mut input)? else {
+    let [BINARY_FRAME, tag @ 0..=3] = number(&mut input)? else {
         return Err(invalid());
     };
     let id = u32::from_le_bytes(number(&mut input)?);
@@ -372,6 +529,8 @@ fn decode_frame_reply(mut input: &[u8]) -> io::Result<Packet<Reply>> {
                 frame,
                 surface: GpuSurfaceOffer { handle, generation },
             }
+        } else if tag == 3 {
+            Reply::BgraFrame(frame)
         } else {
             Reply::Frame(Some(frame))
         }
@@ -735,5 +894,115 @@ mod tests {
             panic!("expected NetworkStats reply");
         };
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn binary_requests_and_bgra_frame_round_trip() {
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let requests = [
+            Request::Frame {
+                after: 9,
+                mapping: Some(MapOffer {
+                    handle: 0x1234_5678_9abc_def0,
+                    capacity: 4096,
+                }),
+            },
+            Request::Frame {
+                after: 10,
+                mapping: None,
+            },
+            Request::InputBatch(vec![DesktopInputEvent {
+                pointer: true,
+                code: 0x1000,
+                flags: 0x0800,
+                x: 120,
+                y: 240,
+            }]),
+            Request::VncInputBatch(vec![VncInputEvent {
+                pointer: false,
+                code: 0x0100_4e2d,
+                flags: 1,
+                x: 0,
+                y: 0,
+            }]),
+        ];
+        for (index, body) in requests.into_iter().enumerate() {
+            write_request(
+                &mut writer,
+                Packet {
+                    id: index as u32 + 1,
+                    body,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            read_request(&mut reader).await.unwrap(),
+            Packet {
+                id: 1,
+                body: Request::Frame {
+                    after: 9,
+                    mapping: Some(MapOffer {
+                        handle: 0x1234_5678_9abc_def0,
+                        capacity: 4096,
+                    }),
+                },
+            }
+        ));
+        assert!(matches!(
+            read_request(&mut reader).await.unwrap(),
+            Packet {
+                id: 2,
+                body: Request::Frame {
+                    after: 10,
+                    mapping: None,
+                },
+            }
+        ));
+        assert!(matches!(
+            read_request(&mut reader).await.unwrap(),
+            Packet {
+                id: 3,
+                body: Request::InputBatch(events),
+            } if events.len() == 1 && events[0].pointer && events[0].code == 0x1000 && events[0].x == 120 && events[0].y == 240
+        ));
+        assert!(matches!(
+            read_request(&mut reader).await.unwrap(),
+            Packet {
+                id: 4,
+                body: Request::VncInputBatch(events),
+            } if events.len() == 1 && !events[0].pointer && events[0].code == 0x0100_4e2d && events[0].flags == 1
+        ));
+
+        assert!(decode_request(&[BINARY_REQUEST, 9, 1, 0, 0, 0]).is_err());
+        assert!(decode_request(&[BINARY_REQUEST, 1, 1, 0, 0, 0]).is_err());
+
+        write_reply(
+            &mut writer,
+            Packet {
+                id: 5,
+                body: Reply::BgraFrame(DesktopFrame {
+                    sequence: 7,
+                    width: 800,
+                    height: 600,
+                    bitmap_width: 800,
+                    bitmap_height: 600,
+                    rgba: Vec::new(),
+                    tiles: Vec::new(),
+                    cursor: None,
+                    texture_id: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_reply(&mut reader).await.unwrap(),
+            Packet {
+                id: 5,
+                body: Reply::BgraFrame(frame),
+            } if frame.sequence == 7 && frame.width == 800 && frame.height == 600
+        ));
     }
 }

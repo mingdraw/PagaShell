@@ -33,6 +33,7 @@ class TerminalPainter {
   late ParagraphStyle _paragraphStyle = _textStyle.toParagraphStyle(
     _textScaler,
   );
+  ParagraphStyle get paragraphStyle => _paragraphStyle;
 
   /// Size of each character in the terminal.
   late var _cellSize = _measureCharSize();
@@ -160,7 +161,7 @@ class TerminalPainter {
     required TerminalCursorType cursorType,
     bool hasFocus = true,
   }) {
-    final pixel = 1 / _devicePixelRatio;
+    final stroke = snapStrokeWidth(1);
     final rect = Rect.fromLTRB(
       snapToPhysicalPixel(offset.dx),
       snapToPhysicalPixel(offset.dy),
@@ -172,7 +173,7 @@ class TerminalPainter {
     if (!hasFocus) {
       paint
         ..style = PaintingStyle.stroke
-        ..strokeWidth = pixel;
+        ..strokeWidth = stroke;
       canvas.drawRect(rect.deflate(paint.strokeWidth * 0.5), paint);
       return;
     }
@@ -185,7 +186,7 @@ class TerminalPainter {
         canvas.drawRect(
           Rect.fromLTRB(
             rect.left,
-            rect.bottom - pixel,
+            rect.bottom - stroke,
             rect.right,
             rect.bottom,
           ),
@@ -193,7 +194,7 @@ class TerminalPainter {
         );
       case TerminalCursorType.verticalBar:
         canvas.drawRect(
-          Rect.fromLTWH(rect.left, rect.top, pixel, rect.height),
+          Rect.fromLTWH(rect.left, rect.top, stroke, rect.height),
           paint,
         );
     }

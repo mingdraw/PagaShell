@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
+import 'package:pagashell/presentation/theme/app_theme.dart';
+import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/shadcn_test_app.dart';
 
@@ -96,6 +98,53 @@ ScrollPosition _scroll(WidgetTester tester, FileBrowserSide side) => tester
 
 void main() {
   tearDown(Get.reset);
+
+  testWidgets('本地磁盘切换和 Alt 方向键独立于文件列表内容', (tester) async {
+    const side = FileBrowserSide.local;
+    var parentCalls = 0;
+    final navigations = <String>[];
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: shadcn.Theme(
+          data: AppTheme.darkFor(
+            TargetPlatform.windows,
+            overridePlatform: true,
+          ),
+          child: FileBrowserPane(
+            sessionId: 'drives',
+            side: side,
+            cwd: r'C:\home',
+            roots: const ['C:\\', 'D:\\'],
+            entries: _entries(side, 1),
+            loading: false,
+            error: null,
+            onNavigate: navigations.add,
+            onRefresh: () {},
+            onOpen: (_) {},
+            onTransfer: (_) {},
+            onDrop: (_, _) {},
+            onUp: () => parentCalls++,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('sftp-local-drive-switcher')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.tap(find.text('D:\\'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(navigations, ['D:\\']);
+    await tester.tap(_row(side, 'folder'));
+    const alt = LogicalKeyboardKey.altLeft;
+    await tester.sendKeyDownEvent(alt);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyUpEvent(alt);
+    expect(parentCalls, 2);
+    await tester.pump(kDoubleTapTimeout);
+  });
 
   testWidgets('目录刷新保留所选路径，传输使用刷新后的文件元数据', (tester) async {
     const side = FileBrowserSide.local;

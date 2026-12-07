@@ -102,6 +102,7 @@ class AppTranslations extends Translations {
   static const Map<String, String> _english = {
     '最近目录': 'Recent directories',
     '暂无最近目录': 'No recent directories yet',
+    '切换磁盘': 'Switch drive',
     '权限设置': 'Permissions',
     '权限设置…': 'Permissions…',
     '远程文件权限值无效': 'Invalid remote file permissions',
@@ -1832,6 +1833,9 @@ class AppTranslations extends Translations {
     '请先打开目标目录': 'Open a destination directory first',
     '无法读取本地目录，请重试': 'Unable to read the local directory. Please try again.',
     '需要授权才能访问此文件夹': 'Permission is required to access this folder',
+    '没有访问此文件夹的权限': 'Permission denied for this folder',
+    '文件名包含当前系统不支持的字符':
+        'File name contains characters not supported on this system',
     '授权访问文件夹': 'Grant folder access',
     '授权访问': 'Grant access',
     'macOS 需要你授权访问此文件夹。请在系统窗口中选择该文件夹，然后点击「授权访问」。': 'macOS needs your permission to access this folder. Select the folder in the system dialog, then click “Grant access”.',

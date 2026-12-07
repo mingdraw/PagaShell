@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -124,19 +125,39 @@ class SettingsController extends GetxController {
   }
 
   Future<void> _load() async {
+    final repository = _repository;
+    if (repository is BatchSettingsSnapshot) {
+      await (repository as BatchSettingsSnapshot).runWithSnapshot(
+        _loadPreferences,
+      );
+    } else {
+      await _loadPreferences(repository);
+    }
+    if (isClosed) return;
+    for (final entry in _sidebarFolders.entries) {
+      entry.value.assignAll(sidebarState.value.expandedFolders(entry.key));
+    }
+    isLoaded.value = true;
+    if (!proxyLoadFailed.value &&
+        proxySettings.value.pendingSecretDeletes.isNotEmpty) {
+      unawaited(_cleanProxySecrets().catchError((Object _) {}));
+    }
+  }
+
+  Future<void> _loadPreferences(SettingsRepository repository) async {
     // 各项偏好相互独立，并行读取；各自失败只回退该项，不影响其他项与启动。
     await Future.wait<void>([
-      _repository.readThemeMode().then<void>(
+      repository.readThemeMode().then<void>(
         (saved) {
           if (!isClosed) themeMode.value = saved;
         },
         // 偏好读取失败时使用自动模式，仍允许打开应用和重新选择。
         onError: (Object _) {},
       ),
-      _repository.readLanguageCode().then<void>((saved) {
+      repository.readLanguageCode().then<void>((saved) {
         if (!isClosed) languageCode.value = saved;
       }, onError: (Object _) {}),
-      _repository.readShortcutOverrides().then<void>((saved) {
+      repository.readShortcutOverrides().then<void>((saved) {
         if (!isClosed) {
           _shortcutOverrides.value = AppShortcutBindings(
             _platform,
@@ -144,7 +165,7 @@ class SettingsController extends GetxController {
           ).validOverrides();
         }
       }, onError: (Object _) {}),
-      _repository.readRecentLocalDirectories().then<void>((saved) {
+      repository.readRecentLocalDirectories().then<void>((saved) {
         if (!isClosed) {
           _recentLocalDirectories.value = List.unmodifiable(
             saved
@@ -154,7 +175,7 @@ class SettingsController extends GetxController {
           );
         }
       }, onError: (Object _) {}),
-      _repository.readSidebarState().then<void>(
+      repository.readSidebarState().then<void>(
         (saved) {
           if (!isClosed) {
             sidebarState.value = saved;
@@ -175,25 +196,25 @@ class SettingsController extends GetxController {
         // 显示偏好不可读时保留默认布局，不影响主题和启动。
         onError: (Object _) {},
       ),
-      _repository.readTerminalAppearance().then<void>((saved) {
+      repository.readTerminalAppearance().then<void>((saved) {
         if (!isClosed && saved != null) {
           _savedTerminalAppearance = saved;
           terminalAppearance.value = saved;
         }
       }, onError: (Object _) {}),
-      _repository.readCloseTerminalOnDisconnect().then<void>((saved) {
+      repository.readCloseTerminalOnDisconnect().then<void>((saved) {
         if (!isClosed) closeTerminalOnDisconnect.value = saved;
       }, onError: (Object _) {}),
-      _repository.readMinimizeToTrayOnClose().then<void>((saved) {
+      repository.readMinimizeToTrayOnClose().then<void>((saved) {
         if (!isClosed) minimizeToTrayOnClose.value = saved;
       }, onError: (Object _) {}),
-      _repository.readRdpPerformanceMode().then<void>((saved) {
+      repository.readRdpPerformanceMode().then<void>((saved) {
         if (!isClosed && saved != null) rdpPerformanceMode.value = saved;
       }, onError: (Object _) {}),
-      _repository.readRdpHardwareAcceleration().then<void>((saved) {
+      repository.readRdpHardwareAcceleration().then<void>((saved) {
         if (!isClosed && saved != null) rdpHardwareAcceleration.value = saved;
       }, onError: (Object _) {}),
-      _repository.readAutomaticUpdates().then<void>(
+      repository.readAutomaticUpdates().then<void>(
         (saved) {
           if (!isClosed) automaticUpdates.value = saved;
         },
@@ -202,7 +223,7 @@ class SettingsController extends GetxController {
           if (!isClosed) automaticUpdates.value = false;
         },
       ),
-      _repository.readProxySettings().then<void>(
+      repository.readProxySettings().then<void>(
         (saved) {
           if (!isClosed) {
             proxySettings.value = saved;
@@ -216,7 +237,7 @@ class SettingsController extends GetxController {
           }
         },
       ),
-      _repository.readCustomQuickCommandGroups().then<void>(
+      repository.readCustomQuickCommandGroups().then<void>(
         (saved) {
           if (!isClosed) {
             customQuickCommandGroups.assignAll(saved);
@@ -231,15 +252,6 @@ class SettingsController extends GetxController {
         },
       ),
     ]);
-    if (isClosed) return;
-    for (final entry in _sidebarFolders.entries) {
-      entry.value.assignAll(sidebarState.value.expandedFolders(entry.key));
-    }
-    isLoaded.value = true;
-    if (!proxyLoadFailed.value &&
-        proxySettings.value.pendingSecretDeletes.isNotEmpty) {
-      unawaited(_cleanProxySecrets().catchError((Object _) {}));
-    }
   }
 
   AppShortcutBindings shortcutBindings(TargetPlatform platform) =>
@@ -388,16 +400,26 @@ class SettingsController extends GetxController {
     return _saveSidebarState(next);
   }
 
+  static String _localDirectoryKey(String value) {
+    if (!Platform.isWindows) return value;
+    var normalized = value.replaceAll('/', '\\');
+    while (normalized.length > 3 && normalized.endsWith('\\')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    return normalized.toLowerCase();
+  }
+
   /// 本机文件传输的历史由所有标签共用；各窗格的当前目录仍独立。
   Future<void> recordRecentLocalDirectory(String path) async {
     await ready;
     if (isClosed || path.isEmpty) return;
     final current = recentLocalDirectories;
     if (current.firstOrNull == path) return _pendingLocalDirectoryHistorySave;
+    final pathKey = _localDirectoryKey(path);
     final next = List<String>.unmodifiable([
       path,
       ...current
-          .where((item) => item != path)
+          .where((item) => _localDirectoryKey(item) != pathKey)
           .take(_localDirectoryHistoryLimit - 1),
     ]);
     _recentLocalDirectories.value = next;

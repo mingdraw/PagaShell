@@ -72,6 +72,10 @@ class NativeAppWindow implements AppWindow {
         for (final listener in _listeners.toList()) {
           if (_listeners.contains(listener)) listener.onWindowBlur();
         }
+      case WindowFocusedEvent():
+        for (final listener in _listeners.toList()) {
+          if (_listeners.contains(listener)) listener.onWindowFocus();
+        }
       case WindowMinimizedEvent():
         for (final listener in _listeners.toList()) {
           if (_listeners.contains(listener)) listener.onWindowMinimized();

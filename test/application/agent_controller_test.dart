@@ -2245,10 +2245,15 @@ void main() {
       history: history,
     );
     await restarted.agent.loadConversations();
-    expect(restarted.agent.conversations.map((item) => item.title), [
-      'Second chat',
-      'First chat',
-    ]);
+    final summaries = restarted.agent.conversations;
+    expect(
+      summaries.map((item) => item.title),
+      unorderedEquals(['Second chat', 'First chat']),
+    );
+    expect(
+      summaries.first.updatedAt.isBefore(summaries.last.updatedAt),
+      isFalse,
+    );
     expect(history.bodyReads, isEmpty);
 
     final slow = Completer<AgentConversation?>();

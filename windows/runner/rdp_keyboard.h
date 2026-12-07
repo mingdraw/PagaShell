@@ -1,6 +1,7 @@
 #ifndef RUNNER_RDP_KEYBOARD_H_
 #define RUNNER_RDP_KEYBOARD_H_
 
+#include <atomic>
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include <windows.h>
@@ -33,6 +34,7 @@ class RdpKeyboardCapture {
   HIMC ime_ = nullptr;
   int32_t owner_ = 0;
   bool watching_view_ = false;
+  std::atomic<bool> capture_eligible_{false};
 };
 
 #endif  // RUNNER_RDP_KEYBOARD_H_

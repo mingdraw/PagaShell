@@ -30,6 +30,7 @@ class WindowsSystemTray {
                                        LPARAM lparam);
 
   void Dispose();
+  void SetDarkModeOverride(std::optional<bool> dark_mode);
 
  private:
   struct MenuItem {
@@ -42,6 +43,7 @@ class WindowsSystemTray {
   };
 
   bool Initialize();
+  bool AddIcon();
   void UpdateTooltip(const std::string& tooltip);
   void ReloadIcon(UINT dpi = 0);
   void ShowContextMenu();
@@ -61,6 +63,7 @@ class WindowsSystemTray {
   bool disposed_ = false;
   bool menu_open_ = false;
   UINT taskbar_created_message_ = 0;
+  std::optional<bool> dark_mode_override_;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   std::vector<MenuItem> items_;
 };

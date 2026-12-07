@@ -13,6 +13,7 @@ add_executable(${BINARY_NAME} WIN32
   "rdp_keyboard.cpp"
   "system_proxy.cpp"
   "system_tray.cpp"
+  "windows_drop_target.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -43,6 +44,7 @@ target_link_libraries(${BINARY_NAME} PRIVATE "dwrite.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "d3d11.lib" "d3dcompiler.lib" "dxgi.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "imm32.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "comctl32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "ole32.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "shell32.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "wininet.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:get/get.dart';
 import 'package:pagashell/terminal/core.dart';
@@ -761,12 +762,19 @@ class SessionController extends GetxController {
     }
   }
 
+  static TerminalTargetPlatform _currentTerminalPlatform() {
+    if (Platform.isWindows) return TerminalTargetPlatform.windows;
+    if (Platform.isMacOS) return TerminalTargetPlatform.macos;
+    if (Platform.isLinux) return TerminalTargetPlatform.linux;
+    return TerminalTargetPlatform.unknown;
+  }
+
   Future<void> _connectLocalTerminal(
     LocalTerminalEngine engine,
     String id,
     _SessionRuntime runtime,
   ) async {
-    final display = Terminal();
+    final display = Terminal(platform: _currentTerminalPlatform());
     LocalTerminalProcess? process;
     var attached = false;
     try {
@@ -1907,7 +1915,7 @@ class SessionController extends GetxController {
           await engineSession.close();
           throw SshEngineException('终端引擎不支持屏幕帧'.tr);
         }
-        final display = Terminal();
+        final display = Terminal(platform: _currentTerminalPlatform());
         terminal = display;
         final source = engineSession as TerminalScreenSource;
         final dockerTarget = _find(id)!.dockerTarget;

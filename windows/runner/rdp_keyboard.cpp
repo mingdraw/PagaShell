@@ -60,12 +60,14 @@ bool RdpKeyboardCapture::Start(int32_t owner) {
   ime_ = ime;
   hook_ = hook;
   owner_ = owner;
+  capture_eligible_.store(true, std::memory_order_release);
   active_ = this;
   return true;
 }
 
 void RdpKeyboardCapture::Stop(int32_t owner, bool notify) {
   if (!hook_ || owner_ != owner) return;
+  capture_eligible_.store(false, std::memory_order_release);
   active_ = nullptr;
   owner_ = 0;
   UnhookWindowsHookEx(hook_);
@@ -76,7 +78,9 @@ void RdpKeyboardCapture::Stop(int32_t owner, bool notify) {
 }
 
 void RdpKeyboardCapture::CheckFocus() {
-  if (hook_ && !CanCapture()) Stop(owner_, true);
+  const bool eligible = hook_ != nullptr && CanCapture();
+  capture_eligible_.store(eligible, std::memory_order_release);
+  if (hook_ && !eligible) Stop(owner_, true);
 }
 
 LRESULT CALLBACK RdpKeyboardCapture::ViewProc(HWND hwnd, UINT message,
@@ -85,6 +89,9 @@ LRESULT CALLBACK RdpKeyboardCapture::ViewProc(HWND hwnd, UINT message,
   auto* capture = reinterpret_cast<RdpKeyboardCapture*>(data);
   if (message == WM_KILLFOCUS && !IsChild(hwnd, reinterpret_cast<HWND>(wparam))) {
     capture->Deactivate();
+  } else if (message == WM_SETFOCUS || message == WM_SIZE ||
+             message == WM_WINDOWPOSCHANGED) {
+    capture->CheckFocus();
   } else if (message == WM_NCDESTROY) {
     capture->Stop(capture->owner_, false);
     capture->watching_view_ = false;
@@ -96,7 +103,8 @@ LRESULT CALLBACK RdpKeyboardCapture::ViewProc(HWND hwnd, UINT message,
 LRESULT CALLBACK RdpKeyboardCapture::Hook(int code, WPARAM message, LPARAM details) {
   auto* capture = active_;
   if (code == HC_ACTION && capture) {
-    if (!capture->CanCapture()) {
+    if (!capture->capture_eligible_.load(std::memory_order_acquire) ||
+        GetForegroundWindow() != capture->window_) {
       PostMessageW(capture->window_, kKeyMessage, kLost, capture->owner_);
     } else {
       const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(details);

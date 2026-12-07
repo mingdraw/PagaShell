@@ -20,19 +20,24 @@ int main() {
   Check(installed.flags == (kDirect | kManual), "write WinINet manual flags");
   Check(installed.server == L"http=127.0.0.1:18080;https=127.0.0.1:18080",
         "install HTTP(S) proxy entries without WinINet-unsupported SOCKS5 URI");
-  Check(installed.bypass.empty(), "clear bypass list for dynamic proxy routing");
+  Check(installed.bypass == L"localhost;127.*;[::1]",
+        "bypass loopback traffic while keeping intranet hosts routed");
 
   const Settings readback{
       kManual,
-      L" HTTPS = HTTP://127.0.0.1:18080 ; http=127.0.0.1:18080;ftp=;", L""};
+      L" HTTPS = HTTP://127.0.0.1:18080 ; http=127.0.0.1:18080;ftp=;",
+      installed.bypass};
   Check(MatchesInstalled(readback, installed), "accept equivalent readback");
+  Check(!MatchesInstalled({kManual, readback.server, L""}, installed),
+        "reject readback with missing loopback bypass");
   Check(ManualOwner(readback, installed) == ManualProxyOwner::kLocal,
         "recognize our reformatted proxy entries");
   Check(ShouldRestore(readback, before, installed),
         "restore when manual proxy points to local listener");
   Check(RestoreManual(readback, before, installed) == before,
         "restore saved address and bypass list");
-  Check(MatchesInstalled({kDirect | kManual, L"127.0.0.1:18080", L""},
+  Check(MatchesInstalled({kDirect | kManual, L"127.0.0.1:18080",
+                          installed.bypass},
                          installed),
         "recognize a shared HTTP(S) proxy address");
 

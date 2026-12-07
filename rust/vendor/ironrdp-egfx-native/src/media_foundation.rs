@@ -9,14 +9,17 @@ use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decode
 use ironrdp_egfx::gpu::HwVideoFrame;
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
 use tracing::{debug, warn};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_SRV_DIMENSION_TEXTURE2D};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_H264_VLD_FGT,
-    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
+    D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VideoDevice,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform,
     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
@@ -62,6 +65,8 @@ fn coefficients(matrix: YuvMatrix) -> (i32, i32, [i32; 4]) {
 /// GPU-resident D3D11 NV12 video picture produced by Media Foundation on a shared device.
 pub struct D3D11Nv12Frame {
     texture: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
     width: u32,
     height: u32,
 }
@@ -72,6 +77,14 @@ unsafe impl Send for D3D11Nv12Frame {}
 impl D3D11Nv12Frame {
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    pub fn y_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.y_srv
+    }
+
+    pub fn uv_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.uv_srv
     }
 }
 
@@ -90,9 +103,14 @@ impl HwVideoFrame for D3D11Nv12Frame {
 }
 
 enum Command {
-    Decode(Vec<u8>, mpsc::SyncSender<DecoderResult<Picture>>),
-    DecodeHw(Vec<u8>, mpsc::SyncSender<DecoderResult<D3D11Nv12Frame>>),
+    Decode(Vec<u8>),
+    DecodeHw(Vec<u8>),
     Reset,
+}
+
+enum DecodeReply {
+    Picture(DecoderResult<Picture>),
+    Hw(DecoderResult<D3D11Nv12Frame>),
 }
 
 /// A decoded NV12 picture.
@@ -107,6 +125,7 @@ struct Picture {
 /// [`H264Decoder::decode_yuv420`] returns their planes.
 pub struct MediaFoundationH264Decoder {
     commands: Option<mpsc::Sender<Command>>,
+    replies: mpsc::Receiver<DecodeReply>,
     thread: Option<JoinHandle<()>>,
     matrix: YuvMatrix,
     shared_device: bool,
@@ -127,17 +146,19 @@ impl MediaFoundationH264Decoder {
         // COM interfaces are safe to move into the multithreaded worker when multithread-protected.
         let device_raw = shared_device.map(|device| device.into_raw() as usize);
         let (commands, command_receiver) = mpsc::channel();
+        let (reply_tx, replies) = mpsc::sync_channel(1);
         let (ready, ready_receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("h264-decoder".to_owned())
             .spawn(move || {
                 let device = device_raw.map(|raw| unsafe { ID3D11Device::from_raw(raw as *mut core::ffi::c_void) });
-                worker_main(&command_receiver, &ready, device);
+                worker_main(&command_receiver, &reply_tx, &ready, device);
             })
             .map_err(|error| DecoderError::new("failed to spawn the H.264 decoder thread", error))?;
         match ready_receiver.recv_timeout(START_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 commands: Some(commands),
+                replies,
                 thread: Some(thread),
                 matrix,
                 shared_device: has_shared,
@@ -157,12 +178,12 @@ impl MediaFoundationH264Decoder {
             .commands
             .as_ref()
             .ok_or_else(|| DecoderError::msg("the H.264 decoder thread has stopped"))?;
-        let (reply, response) = mpsc::sync_channel(1);
         commands
-            .send(Command::Decode(data.to_vec(), reply))
+            .send(Command::Decode(data.to_vec()))
             .map_err(|_| DecoderError::msg("the H.264 decoder thread has stopped"))?;
-        match response.recv_timeout(DECODE_TIMEOUT) {
-            Ok(result) => result,
+        match self.replies.recv_timeout(DECODE_TIMEOUT) {
+            Ok(DecodeReply::Picture(result)) => result,
+            Ok(DecodeReply::Hw(_)) => Err(DecoderError::msg("the H.264 decoder returned an unexpected reply")),
             Err(_) => {
                 // A hung transform would stall every later sample, and joining it would block the
                 // session: later decodes fail at once and the thread is left to end on its own.
@@ -178,12 +199,12 @@ impl MediaFoundationH264Decoder {
             .commands
             .as_ref()
             .ok_or_else(|| DecoderError::msg("the H.264 decoder thread has stopped"))?;
-        let (reply, response) = mpsc::sync_channel(1);
         commands
-            .send(Command::DecodeHw(data.to_vec(), reply))
+            .send(Command::DecodeHw(data.to_vec()))
             .map_err(|_| DecoderError::msg("the H.264 decoder thread has stopped"))?;
-        match response.recv_timeout(DECODE_TIMEOUT) {
-            Ok(result) => result,
+        match self.replies.recv_timeout(DECODE_TIMEOUT) {
+            Ok(DecodeReply::Hw(result)) => result,
+            Ok(DecodeReply::Picture(_)) => Err(DecoderError::msg("the H.264 decoder returned an unexpected reply")),
             Err(_) => {
                 self.commands = None;
                 drop(self.thread.take());
@@ -270,6 +291,7 @@ impl Drop for MediaFoundationH264Decoder {
 
 fn worker_main(
     commands: &mpsc::Receiver<Command>,
+    replies: &mpsc::SyncSender<DecodeReply>,
     ready: &mpsc::SyncSender<Result<(), windows::core::Error>>,
     shared_device: Option<ID3D11Device>,
 ) {
@@ -292,11 +314,15 @@ fn worker_main(
     }
     while let Ok(command) = commands.recv() {
         match command {
-            Command::Decode(data, reply) => {
-                let _ = reply.send(transform.decode(data));
+            Command::Decode(data) => {
+                if replies.send(DecodeReply::Picture(transform.decode(data))).is_err() {
+                    break;
+                }
             }
-            Command::DecodeHw(data, reply) => {
-                let _ = reply.send(transform.decode_hw(data));
+            Command::DecodeHw(data) => {
+                if replies.send(DecodeReply::Hw(transform.decode_hw(data))).is_err() {
+                    break;
+                }
             }
             Command::Reset => transform.flush(),
         }
@@ -337,14 +363,42 @@ struct OutputFormat {
     stride: usize,
 }
 
+struct HwPoolSlot {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
+}
+
+fn create_nv12_srv(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<ID3D11ShaderResourceView> {
+    let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    desc.Anonymous.Texture2D = D3D11_TEX2D_SRV {
+        MostDetailedMip: 0,
+        MipLevels: 1,
+    };
+    let mut view = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view)) }?;
+    view.ok_or_else(windows::core::Error::empty)
+}
+
 /// The decoder transform. Lives on the worker thread only.
 struct Transform {
     transform: IMFTransform,
     _device_manager: IMFDXGIDeviceManager,
     hw_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
-    hw_pool: [Option<(u32, u32, ID3D11Texture2D)>; 3],
+    hw_pool: [Option<HwPoolSlot>; 3],
     hw_pool_index: usize,
     output: Option<OutputFormat>,
+    output_stream_info: Option<(bool, u32)>,
     sample_time: i64,
     pending_samples: usize,
     annex_b: Vec<u8>,
@@ -384,6 +438,7 @@ impl Transform {
             hw_pool: [None, None, None],
             hw_pool_index: 0,
             output,
+            output_stream_info: None,
             sample_time: 0,
             pending_samples: 0,
             annex_b: Vec::new(),
@@ -456,8 +511,12 @@ impl Transform {
         let slot_index = self.hw_pool_index;
         self.hw_pool_index = (slot_index + 1) % self.hw_pool.len();
         let slot = &mut self.hw_pool[slot_index];
-        let dst_tex = match slot {
-            Some((w, h, tex)) if *w == tex_w && *h == tex_h => tex.clone(),
+        let (dst_tex, y_srv, uv_srv) = match slot {
+            Some(existing) if existing.width == tex_w && existing.height == tex_h => (
+                existing.texture.clone(),
+                existing.y_srv.clone(),
+                existing.uv_srv.clone(),
+            ),
             _ => {
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: tex_w,
@@ -475,8 +534,18 @@ impl Transform {
                 unsafe { device.CreateTexture2D(&desc, None, Some(&mut created)) }
                     .map_err(|error| DecoderError::new("failed to allocate GPU NV12 texture", error))?;
                 let tex = created.ok_or_else(|| DecoderError::msg("failed to allocate GPU NV12 texture"))?;
-                *slot = Some((tex_w, tex_h, tex.clone()));
-                tex
+                let y_srv = create_nv12_srv(device, &tex, DXGI_FORMAT_R8_UNORM)
+                    .map_err(|error| DecoderError::new("failed to create GPU NV12 luma SRV", error))?;
+                let uv_srv = create_nv12_srv(device, &tex, DXGI_FORMAT_R8G8_UNORM)
+                    .map_err(|error| DecoderError::new("failed to create GPU NV12 chroma SRV", error))?;
+                *slot = Some(HwPoolSlot {
+                    width: tex_w,
+                    height: tex_h,
+                    texture: tex.clone(),
+                    y_srv: y_srv.clone(),
+                    uv_srv: uv_srv.clone(),
+                });
+                (tex, y_srv, uv_srv)
             }
         };
         let box_ = D3D11_BOX {
@@ -492,6 +561,8 @@ impl Transform {
         }
         Ok(D3D11Nv12Frame {
             texture: dst_tex,
+            y_srv,
+            uv_srv,
             width: format.width,
             height: format.height,
         })
@@ -533,22 +604,32 @@ impl Transform {
         Ok(sample)
     }
 
+    fn output_stream_info(&mut self) -> DecoderResult<(bool, u32)> {
+        if let Some(cached) = self.output_stream_info {
+            return Ok(cached);
+        }
+        // SAFETY: valid transform.
+        let info = unsafe { self.transform.GetOutputStreamInfo(0) }
+            .map_err(|error| DecoderError::new("failed to query the H.264 decoder output", error))?;
+        let provides_samples = info.dwFlags
+            & flag_bits(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+            != 0;
+        let cached = (provides_samples, info.cbSize);
+        self.output_stream_info = Some(cached);
+        Ok(cached)
+    }
+
     /// Returns the pictures the transform has ready.
     fn drain(&mut self, timestamp: i64, submitted_current: bool) -> DecoderResult<Option<(IMFSample, OutputFormat)>> {
         let mut frame = None;
         let started_with_single_sample = submitted_current && self.pending_samples == 1;
         for _ in 0..32 {
-            // SAFETY: valid transform.
-            let info = unsafe { self.transform.GetOutputStreamInfo(0) }
-                .map_err(|error| DecoderError::new("failed to query the H.264 decoder output", error))?;
-            let provides_samples = info.dwFlags
-                & flag_bits(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
-                != 0;
+            let (provides_samples, cb_size) = self.output_stream_info()?;
             let output_sample = if provides_samples {
                 None
             } else {
                 Some(
-                    output_sample(info.cbSize)
+                    output_sample(cb_size)
                         .map_err(|error| DecoderError::new("failed to allocate an H.264 picture", error))?,
                 )
             };
@@ -570,6 +651,7 @@ impl Transform {
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     self.output = select_output(&self.transform)
                         .map_err(|error| DecoderError::new("failed to follow an H.264 format change", error))?;
+                    self.output_stream_info = None;
                     debug!(output = ?self.output, "H.264 decoder output format changed");
                     continue;
                 }

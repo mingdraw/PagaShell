@@ -98,7 +98,7 @@ class AppBinding extends Bindings {
       ),
     );
     // 传统钥匙串逐条授权；只托管一把主密钥，更新后无需对每个服务再次授权。
-    final SecretStore secretStore = Platform.isMacOS
+    final SecretStore secretStore = (Platform.isMacOS || Platform.isWindows)
         ? EncryptedSecretStore(
             keychain: keychain,
             storage: FileEncryptedVaultStorage(),

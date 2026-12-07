@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
@@ -37,7 +38,7 @@ class Win32Window {
   bool Create(const std::wstring& title, const Point& origin, const Size& size);
 
   // Show the current window. Returns true if the window was successfully shown.
-  bool Show();
+  bool Show(bool maximized = false);
 
   // Release OS resources associated with window.
   void Destroy();
@@ -56,6 +57,7 @@ class Win32Window {
   RECT GetClientArea();
 
  protected:
+  void SetDarkModeOverride(std::optional<bool> dark_mode);
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
   // inheriting classes can handle.
@@ -88,9 +90,11 @@ class Win32Window {
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
   // Update the window frame's theme to match the system theme.
-  static void UpdateTheme(HWND const window);
+  void UpdateTheme(HWND window);
+  bool IsDarkModeEnabled() const;
 
   bool quit_on_close_ = false;
+  std::optional<bool> dark_mode_override_;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

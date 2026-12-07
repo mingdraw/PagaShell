@@ -160,8 +160,17 @@ class Terminal with Observable implements TerminalState {
 
   void textInput(String text) => onOutput?.call(text);
 
-  void paste(String text) =>
-      textInput(bracketedPasteMode ? '\x1b[200~$text\x1b[201~' : text);
+  void paste(String text) {
+    final sanitized = text
+        .replaceAll('\x1b[200~', '')
+        .replaceAll('\x1b[201~', '');
+    if (bracketedPasteMode) {
+      final normalized = sanitized.replaceAll('\r\n', '\n');
+      textInput('\x1b[200~$normalized\x1b[201~');
+      return;
+    }
+    textInput(sanitized.replaceAll('\r\n', '\r'));
+  }
 
   bool mouseInput(
     TerminalMouseButton button,

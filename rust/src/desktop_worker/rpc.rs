@@ -205,7 +205,7 @@ async fn drive(
                 pending.insert(id, call.reply);
                 let result = tokio::select! {
                     _ = wait_stopped(&terminal) => break closed,
-                    result = wire::write(&mut writer, Packet { id, body: call.request }) => result,
+                    result = wire::write_request(&mut writer, Packet { id, body: call.request }) => result,
                 };
                 if result.is_err() {
                     break invalid_reply;
@@ -239,7 +239,7 @@ mod tests {
                 )
                 .await
         });
-        let frame = wire::read::<Request>(&mut child).await.unwrap();
+        let frame = wire::read_request(&mut child).await.unwrap();
         assert!(matches!(frame.body, Request::Frame { .. }));
 
         let inputs = client.clone();
@@ -248,7 +248,7 @@ mod tests {
                 .call(Request::InputBatch(vec![]), Duration::from_secs(2))
                 .await
         });
-        let request = wire::read::<Request>(&mut child).await.unwrap();
+        let request = wire::read_request(&mut child).await.unwrap();
         assert!(matches!(request.body, Request::InputBatch(_)));
         wire::write(
             &mut child,
@@ -286,14 +286,14 @@ mod tests {
         let command = broken.clone();
         let error =
             tokio::spawn(async move { command.call(Request::Probe, Duration::from_secs(1)).await });
-        let request = wire::read::<Request>(&mut stalled).await.unwrap();
+        let request = wire::read_request(&mut stalled).await.unwrap();
         assert!(matches!(request.body, Request::Probe));
 
         let (app, mut live) = duplex(4096);
         let (read, write) = split(app);
         let healthy = Client::start(read, write);
         let worker = tokio::spawn(async move {
-            let request = wire::read::<Request>(&mut live).await.unwrap();
+            let request = wire::read_request(&mut live).await.unwrap();
             wire::write(
                 &mut live,
                 Packet {
@@ -324,7 +324,7 @@ mod tests {
         let probe = client.clone();
         let waiting =
             tokio::spawn(async move { probe.call(Request::Probe, Duration::from_secs(2)).await });
-        let _ = wire::read::<Request>(&mut child).await.unwrap();
+        let _ = wire::read_request(&mut child).await.unwrap();
         drop(child);
         assert!(matches!(waiting.await.unwrap(), Err(error) if error.to_string() == EXITED));
         client.stopped().await;

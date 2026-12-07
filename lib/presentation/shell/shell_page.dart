@@ -21,9 +21,11 @@ import '../../application/updates/app_update_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/settings_tab.dart';
 import '../../domain/proxy/system_proxy.dart';
+import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/window/app_window.dart';
+import '../../domain/window/window_placement.dart';
 import '../ai/agent_workspace.dart';
 import '../components/app_dialog.dart';
 import '../hosts/host_edit_dialog.dart';
@@ -416,6 +418,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     _destroying = true;
     try {
       if (!await _prepareExit()) return false;
+      await _saveWindowPlacement();
       await beforeDestroy?.call();
       _allowExit = true;
       if (fromSystem) return true;
@@ -432,6 +435,28 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       rethrow;
     } finally {
       if (!_allowExit) _destroying = false;
+    }
+  }
+
+  Future<void> _saveWindowPlacement() async {
+    if (defaultTargetPlatform != TargetPlatform.windows ||
+        !Get.isRegistered<SettingsRepository>()) {
+      return;
+    }
+    final repository = Get.find<SettingsRepository>();
+    if (repository is! WindowPlacementRepository) return;
+    try {
+      final data = await _windowChannel
+          .invokeMethod<Object?>('getWindowPlacement')
+          .timeout(const Duration(seconds: 1));
+      final placement = WindowPlacement.fromJson(data);
+      if (placement != null) {
+        await (repository as WindowPlacementRepository)
+            .saveWindowPlacement(placement)
+            .timeout(const Duration(seconds: 1));
+      }
+    } on Object {
+      // Window geometry is optional and must not prevent shutdown.
     }
   }
 

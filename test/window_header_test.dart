@@ -712,6 +712,16 @@ void main() {
     await tester.tap(dragArea);
     await tester.pumpAndSettle();
     expect(appWindow.calls, ['isMaximized', 'maximize']);
+    Color glyphColor() =>
+        IconTheme.of(tester.element(minimizeGlyph(TargetPlatform.windows)))
+            .color!;
+    final focused = glyphColor();
+    appWindow.emitFocused(false);
+    await tester.pump();
+    expect(glyphColor(), focused.withValues(alpha: 0.55));
+    appWindow.emitFocused(true);
+    await tester.pump();
+    expect(glyphColor(), focused);
     expect(tester.takeException(), isNull);
   });
 

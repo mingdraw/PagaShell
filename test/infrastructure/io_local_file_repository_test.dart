@@ -13,6 +13,29 @@ void main() {
   });
   tearDown(() => directory.deleteSync(recursive: true));
 
+  test('Windows 裸盘符指向磁盘根目录并列出本机可用盘符', () async {
+    expect(
+      IoLocalFileRepository.normalizeLocalPath('d:', windows: true),
+      'D:\\',
+    );
+    expect(
+      IoLocalFileRepository.normalizeLocalPath(r'd:folder', windows: true),
+      r'd:folder',
+    );
+    expect(
+      IoLocalFileRepository.normalizeLocalPath('d:', windows: false),
+      'd:',
+    );
+    final roots = await files.listRoots();
+    if (Platform.isWindows) {
+      final tempRoot = RegExp(r'^[a-zA-Z]:[\\/]').stringMatch(directory.path);
+      if (tempRoot != null) expect(roots, contains(tempRoot.toUpperCase()));
+      expect(roots, everyElement(matches(RegExp(r'^[A-Z]:\\$'))));
+    } else {
+      expect(roots, ['/']);
+    }
+  });
+
   test('真实本地目录支持文件夹、大小及含特殊字符的文件名', () async {
     final subdirectory = files.pathOf(directory.path, '子目录');
     Directory(subdirectory).createSync();
@@ -248,4 +271,67 @@ void main() {
       await Process.run('chmod', ['700', restricted.path]);
     }
   }, skip: !Platform.isMacOS);
+
+  test('Windows 文件名校验拦截非法字符、尾部句点空格及 DOS 保留名', () {
+    for (final invalid in [
+      '',
+      '.',
+      '..',
+      'a\\b',
+      'a:b',
+      'a*b',
+      'a?b',
+      'a"b',
+      'a<b',
+      'a>b',
+      'a|b',
+      'bad\nname',
+      'trailing.',
+      'trailing ',
+      'CON',
+      'prn',
+      'aux.txt',
+      'nul.tar.gz',
+      'COM1',
+      'lpt9.log',
+    ]) {
+      expect(
+        IoLocalFileRepository.isValidFileName(invalid, windows: true),
+        isFalse,
+        reason: 'expected invalid on Windows: $invalid',
+      );
+    }
+    for (final valid in [
+      'readme.md',
+      '.hidden',
+      'consolidate.txt',
+      'null.txt',
+      '100% + 中文.txt',
+    ]) {
+      expect(
+        IoLocalFileRepository.isValidFileName(valid, windows: true),
+        isTrue,
+        reason: 'expected valid on Windows: $valid',
+      );
+    }
+  });
+
+  test('Windows 仅大小写变更的重命名允许原地改名', () async {
+    final original = File(files.pathOf(directory.path, 'readme.md'))
+      ..writeAsStringSync('hello');
+    await files.rename(original.path, 'README.md', isDir: false);
+    final entries = await files.listDirectory(directory.path);
+    expect(entries.single.name, 'README.md');
+    expect(
+      File(files.pathOf(directory.path, 'README.md')).readAsStringSync(),
+      'hello',
+    );
+  }, skip: !Platform.isWindows);
+
+  test('读取磁盘根目录元数据不会因空路径段抛出异常', () async {
+    final root = Directory.current.uri.resolve('/').toFilePath();
+    final entry = await files.entryAt(root);
+    expect(entry.isDir, isTrue);
+    expect(entry.name, isNotEmpty);
+  });
 }

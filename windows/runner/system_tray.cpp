@@ -1,5 +1,6 @@
 #include "system_tray.h"
 
+#include <flutter_windows.h>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -14,6 +15,48 @@ using Result = flutter::MethodResult<Value>;
 
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayCallbackMessage = WM_APP + 2;
+constexpr GUID kTrayIconGuid{
+    0x854e7211, 0x745c, 0x4d7e, {0x9b, 0xc5, 0x5b, 0xb1, 0x4c, 0x4f, 0x71, 0x8b}};
+
+enum class PreferredMenuMode { kAllowDark = 1, kForceDark, kForceLight };
+
+bool SupportsPreferredMenuMode() {
+  // Ordinal 135 has a different signature on Windows versions before 1903.
+  using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+  const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto get_version = ntdll
+      ? reinterpret_cast<GetVersion>(GetProcAddress(ntdll, "RtlGetVersion"))
+      : nullptr;
+  OSVERSIONINFOW version{};
+  version.dwOSVersionInfoSize = sizeof(version);
+  return get_version && get_version(&version) == 0 &&
+         (version.dwMajorVersion > 10 ||
+          (version.dwMajorVersion == 10 && version.dwBuildNumber >= 18362));
+}
+
+void ApplyMenuTheme(std::optional<bool> dark_mode) {
+  static const HMODULE theme = SupportsPreferredMenuMode()
+      ? LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)
+      : nullptr;
+  if (!theme) return;
+  using SetMode = PreferredMenuMode(WINAPI*)(PreferredMenuMode);
+  using FlushThemes = void(WINAPI*)();
+  static const auto set_mode = reinterpret_cast<SetMode>(
+      GetProcAddress(theme, MAKEINTRESOURCEA(135)));
+  static const auto flush = reinterpret_cast<FlushThemes>(
+      GetProcAddress(theme, MAKEINTRESOURCEA(136)));
+  if (!set_mode || !flush) return;
+  HIGHCONTRASTW contrast{};
+  contrast.cbSize = sizeof(contrast);
+  if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+      (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+    dark_mode.reset();
+  }
+  set_mode(!dark_mode ? PreferredMenuMode::kAllowDark
+                      : *dark_mode ? PreferredMenuMode::kForceDark
+                                   : PreferredMenuMode::kForceLight);
+  flush();
+}
 
 const Value* FindArgument(const Map& map, const char* name) {
   const auto found = map.find(Value(name));
@@ -109,7 +152,11 @@ int ResolveSmallIconMetric(int index, UINT dpi) {
 
 HICON LoadTrayIcon(HWND hwnd, UINT requested_dpi, bool has_active_services,
                    bool* owns_icon) {
-  const UINT dpi = ResolveWindowDpi(hwnd, requested_dpi);
+  const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+  const UINT taskbar_dpi = taskbar ? FlutterDesktopGetDpiForMonitor(
+      MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY)) : 0;
+  const UINT dpi = taskbar_dpi > 0 ? taskbar_dpi
+                                   : ResolveWindowDpi(hwnd, requested_dpi);
   const int cx = ResolveSmallIconMetric(SM_CXSMICON, dpi);
   const int cy = ResolveSmallIconMetric(SM_CYSMICON, dpi);
   const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -213,8 +260,21 @@ bool WindowsSystemTray::Initialize() {
   constexpr size_t kTipCapacity = sizeof(nid_.szTip) / sizeof(nid_.szTip[0]);
   wcsncpy_s(nid_.szTip, kTipCapacity, L"PagaShell", _TRUNCATE);
 
-  active_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
+  active_ = AddIcon();
   return active_;
+}
+
+bool WindowsSystemTray::AddIcon() {
+  nid_.guidItem = kTrayIconGuid;
+  nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
+  if (Shell_NotifyIconW(NIM_ADD, &nid_)) return true;
+  nid_.uFlags &= ~static_cast<UINT>(NIF_GUID);
+  return Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
+}
+
+void WindowsSystemTray::SetDarkModeOverride(std::optional<bool> dark_mode) {
+  dark_mode_override_ = dark_mode;
+  ApplyMenuTheme(dark_mode_override_);
 }
 
 void WindowsSystemTray::UpdateTooltip(const std::string& tooltip) {
@@ -231,9 +291,9 @@ void WindowsSystemTray::UpdateTooltip(const std::string& tooltip) {
   }
   wcsncpy_s(nid_.szTip, kTipCapacity, wide.c_str(), _TRUNCATE);
   if (active_) {
-    nid_.uFlags = NIF_TIP;
-    Shell_NotifyIconW(NIM_MODIFY, &nid_);
-    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    auto update = nid_;
+    update.uFlags = NIF_TIP | (nid_.uFlags & NIF_GUID);
+    Shell_NotifyIconW(NIM_MODIFY, &update);
   }
 }
 
@@ -248,9 +308,9 @@ void WindowsSystemTray::ReloadIcon(UINT dpi) {
   owns_icon_ = next_owns;
   nid_.hIcon = icon_;
   if (active_) {
-    nid_.uFlags = NIF_ICON;
-    Shell_NotifyIconW(NIM_MODIFY, &nid_);
-    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    auto update = nid_;
+    update.uFlags = NIF_ICON | (nid_.uFlags & NIF_GUID);
+    Shell_NotifyIconW(NIM_MODIFY, &update);
   }
   if (previous && previous_owns) {
     DestroyIcon(previous);
@@ -265,8 +325,9 @@ std::optional<LRESULT> WindowsSystemTray::HandleMessage(HWND hwnd,
 
   if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
     if (initialized_) {
-      nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-      active_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
+      active_ = false;
+      ReloadIcon();
+      active_ = AddIcon();
     }
     return 0;
   }
@@ -305,6 +366,7 @@ std::optional<LRESULT> WindowsSystemTray::HandleMessage(HWND hwnd,
 void WindowsSystemTray::ShowContextMenu() {
   if (disposed_ || menu_open_ || !hwnd_ || items_.empty()) return;
   menu_open_ = true;
+  ApplyMenuTheme(dark_mode_override_);
 
   std::vector<std::string> command_ids;
   HMENU menu = BuildPopupMenu(items_, &command_ids);

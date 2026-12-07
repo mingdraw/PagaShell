@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:path/path.dart' as p;
@@ -236,10 +237,17 @@ Stream<SftpTransferProgress> _transferDirectory({
   }
 
   void validateName(String name) {
-    if (name.isEmpty || name == '.' || name == '..' || name.contains('/')) {
+    if (name.isEmpty ||
+        name == '.' ||
+        name == '..' ||
+        name.contains('/') ||
+        (!upload && Platform.isWindows && name.contains('\\'))) {
       throw const SshEngineException('文件传输路径无效');
     }
   }
+
+  String targetNameKey(String name) =>
+      !upload && Platform.isWindows ? name.toLowerCase() : name;
 
   final root = _Entry(localPath, remotePath);
   final directories = <_Entry>[root];
@@ -273,8 +281,14 @@ Stream<SftpTransferProgress> _transferDirectory({
           ];
     for (final entry in entries) {
       validateName(entry.name);
+      final String targetLocalPath;
+      try {
+        targetLocalPath = localFiles.pathOf(directory.localPath, entry.name);
+      } on ArgumentError {
+        throw const SshEngineException('文件名包含当前系统不支持的字符');
+      }
       final child = _Entry(
-        localFiles.pathOf(directory.localPath, entry.name),
+        targetLocalPath,
         p.posix.join(directory.remotePath, entry.name),
         math.max(0, entry.size),
       );
@@ -307,7 +321,7 @@ Stream<SftpTransferProgress> _transferDirectory({
           }
         : {
             for (final entry in await listLocal(directory))
-              entry.name: entry.isDir,
+              targetNameKey(entry.name): entry.isDir,
           };
     targetDirectories[directory] = entries;
     return entries;
@@ -319,10 +333,11 @@ Stream<SftpTransferProgress> _transferDirectory({
         ? p.posix.dirname(target)
         : localFiles.parentOf(target);
     final name = upload ? p.posix.basename(target) : p.basename(target);
+    final nameKey = targetNameKey(name);
     final entries = await targetEntries(parent);
     yield progress(sourceOf(directory));
-    if (entries.containsKey(name)) {
-      if (!entries[name]!) {
+    if (entries.containsKey(nameKey)) {
+      if (!entries[nameKey]!) {
         throw const SshEngineException('目标文件与目录类型不一致');
       }
     } else {
@@ -345,7 +360,7 @@ Stream<SftpTransferProgress> _transferDirectory({
         }
       }
       state?._hasCopiedEntries = true;
-      entries[name] = true;
+      entries[nameKey] = true;
     }
     yield progress(sourceOf(directory));
   }
@@ -434,12 +449,13 @@ Stream<SftpTransferProgress> _transferDirectory({
               ? p.posix.dirname(target)
               : localFiles.parentOf(target);
           final name = upload ? p.posix.basename(target) : p.basename(target);
+          final nameKey = targetNameKey(name);
           final entries = await targetEntries(parent);
           final resumeFile =
               resume && (state?._started.contains(target) ?? false);
           emit(source);
-          if (entries.containsKey(name)) {
-            if (entries[name]!) {
+          if (entries.containsKey(nameKey)) {
+            if (entries[nameKey]!) {
               throw const SshEngineException('目标文件与目录类型不一致');
             }
             if (!resumeFile) {
@@ -463,7 +479,7 @@ Stream<SftpTransferProgress> _transferDirectory({
             file,
             source,
             target,
-            name,
+            nameKey,
             entries,
             resumeFile,
           );

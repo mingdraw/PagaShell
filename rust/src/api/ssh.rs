@@ -19,7 +19,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits as SftpLimits;
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -184,6 +184,7 @@ pub struct TransferProgress {
 
 /// 传输块大小与进度上报节流阈值。
 const TRANSFER_CHUNK: usize = 128 * 1024;
+const TRANSFER_FILE_BUFFER: usize = 1024 * 1024;
 // 保持有界的写入流水线；较高 RTT 下允许最多约 2 MiB 的数据等待确认。
 const TRANSFER_MAX_CONCURRENT_WRITES: usize = 16;
 const TRANSFER_MAX_CONCURRENT_READS: usize = 16;
@@ -2114,6 +2115,7 @@ async fn download_inner(
         )),
     };
     tokio::pin!(reads);
+    let mut local = BufWriter::with_capacity(TRANSFER_FILE_BUFFER, local);
     let mut last_emit = transferred;
     let mut last_emit_at = tokio::time::Instant::now();
     let transfer_result: Result<()> = async {
@@ -2142,8 +2144,8 @@ async fn download_inner(
         Ok(())
     }
     .await;
-    // Tokio can still have a local write pending when a remote read fails or
-    // the transfer is canceled. Finish it before exposing the file for retry.
+    // Preserve the buffered prefix even when a remote read fails or the
+    // transfer is canceled. A retry uses the actual file length.
     let flush_result = local.flush().await.context("写入本地文件失败");
     transfer_result?;
     flush_result?;
@@ -2275,6 +2277,7 @@ async fn upload_inner(
         0
     };
 
+    let mut local = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     let mut last_emit = transferred;
     let mut last_emit_at = tokio::time::Instant::now();
@@ -2308,7 +2311,11 @@ async fn upload_inner(
     transfer_io(cancel, remote.shutdown())
         .await
         .context("关闭远程文件失败")?;
-    let source_after = local.metadata().await.context("读取本地文件信息失败")?;
+    let source_after = local
+        .get_ref()
+        .metadata()
+        .await
+        .context("读取本地文件信息失败")?;
     if transferred != total || local_changed(&source_before, &source_after) {
         return Err(anyhow!("本地文件已变化，上传未完成"));
     }
@@ -2452,7 +2459,7 @@ mod tests {
         let second = pacer.begin_frame();
         let sent = tokio::time::Instant::now();
         acks.ack(first);
-        assert!(tokio::time::timeout(Duration::from_millis(10), pacer.due())
+        assert!(tokio::time::timeout(FRAME_INTERVAL / 2, pacer.due())
             .await
             .is_err());
         acks.ack(second);

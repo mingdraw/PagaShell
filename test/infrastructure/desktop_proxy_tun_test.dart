@@ -277,18 +277,6 @@ void main() {
       check('install', exitCode: 1, isLinux: true),
       '虚拟网卡安装失败，请检查系统权限或安全软件后重试',
     );
-
-    // Windows elevation script preserves distinct UAC cancel/launch exit codes.
-    expect(
-      DesktopProxyTun.windowsElevateScript,
-      contains('NativeErrorCode -eq 1223'),
-    );
-    expect(DesktopProxyTun.windowsElevateScript, contains('exit 1223'));
-    expect(DesktopProxyTun.windowsElevateScript, contains('exit 1224'));
-    expect(
-      DesktopProxyTun.windowsElevateScript,
-      contains(r'exit $child.ExitCode'),
-    );
   });
 }
 

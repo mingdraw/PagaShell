@@ -10,13 +10,17 @@ abstract final class ApplicationDirectories {
   static const _bundle = 'io.github.zhongxuming.pagashell';
 
   static Future<Directory> database() async {
-    final current = await getApplicationDocumentsDirectory();
-    if (!Platform.isMacOS) return current;
+    final documents = await getApplicationDocumentsDirectory();
+    if (Platform.isWindows) {
+      final support = await getApplicationSupportDirectory();
+      return preferExisting(documents, support, 'pagashell.sqlite');
+    }
+    if (!Platform.isMacOS) return documents;
     final home = await _home();
     final legacy = Directory(
       path.join(home, 'Library', 'Containers', _bundle, 'Data', 'Documents'),
     );
-    return preferExisting(legacy, current, 'pagashell.sqlite');
+    return preferExisting(legacy, documents, 'pagashell.sqlite');
   }
 
   static Future<Directory> vault() async {

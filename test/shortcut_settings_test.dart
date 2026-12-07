@@ -284,6 +284,22 @@ void main() {
       '/work',
     );
   }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+
+  test('Windows 文件快捷方式不使用 Win 徽标键', () {
+    const bindings = AppShortcutBindings(TargetPlatform.windows);
+    final pathChords = bindings.effective(AppShortcut.filePath);
+    final searchChords = bindings.effective(AppShortcut.fileSearch);
+    expect(pathChords.any((chord) => chord.has(ShortcutChord.meta)), isFalse);
+    expect(searchChords.any((chord) => chord.has(ShortcutChord.meta)), isFalse);
+    expect(
+      pathChords.any(
+        (chord) =>
+            chord.keyId == LogicalKeyboardKey.keyD.keyId &&
+            chord.modifiers == ShortcutChord.alt,
+      ),
+      isTrue,
+    );
+  });
 }
 
 void _focusTerminal(WidgetTester tester) => tester

@@ -331,10 +331,16 @@ struct Session {
     finished: watch::Sender<bool>,
 }
 
+struct FrameReply {
+    frame: DesktopFrame,
+    is_bgra: bool,
+}
+
 struct FrameRequest {
     after: u32,
-    reply: oneshot::Sender<DesktopFrame>,
+    reply: oneshot::Sender<FrameReply>,
     texture_session: Option<u32>,
+    native_bgra: bool,
 }
 
 enum InputCommand {
@@ -416,18 +422,18 @@ impl PixelOrder {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const FRAMEBUFFER_LAYOUT: OpaquePixels = OpaquePixels::Bgra;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const FRAMEBUFFER_LAYOUT: OpaquePixels = OpaquePixels::Rgba;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const FRAMEBUFFER_ORDER: PixelOrder = PixelOrder::BGRA;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const FRAMEBUFFER_ORDER: PixelOrder = PixelOrder::RGBA;
 
 fn framebuffer_pixel(r: u8, g: u8, b: u8) -> [u8; 4] {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         [b, g, r, 255]
     } else {
         [r, g, b, 255]
@@ -751,7 +757,21 @@ impl Framebuffer {
         })
     }
 
-    async fn frame_for_request(&mut self, request: &FrameRequest, trace: bool) -> DesktopFrame {
+    #[cfg(any(windows, test))]
+    fn frame_native(&mut self, after: u32) -> Option<(DesktopFrame, bool)> {
+        self.ready(after).then(|| {
+            let (frame, layout) = self.encoder.snapshot_native_opaque(
+                self.width,
+                self.height,
+                &self.pixels,
+                after,
+                FRAMEBUFFER_LAYOUT,
+            );
+            (frame, layout == OpaquePixels::Bgra)
+        })
+    }
+
+    async fn frame_for_request(&mut self, request: &FrameRequest, trace: bool) -> FrameReply {
         let after = request.after;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let after = {
@@ -770,7 +790,10 @@ impl Framebuffer {
                     .await
                     {
                         self.used_texture = true;
-                        return frame;
+                        return FrameReply {
+                            frame,
+                            is_bgra: false,
+                        };
                     }
                     // The encoder advanced, but its base cannot be read by
                     // Dart. Return fresh RGBA pixels even if the server is idle.
@@ -786,9 +809,23 @@ impl Framebuffer {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = request.texture_session;
         let start = trace.then(Instant::now);
-        let frame = self.frame(after).expect("ready VNC framebuffer");
+        #[cfg(any(windows, test))]
+        let reply = if request.native_bgra {
+            let (frame, is_bgra) = self.frame_native(after).expect("ready VNC framebuffer");
+            FrameReply { frame, is_bgra }
+        } else {
+            FrameReply {
+                frame: self.frame(after).expect("ready VNC framebuffer"),
+                is_bgra: false,
+            }
+        };
+        #[cfg(not(any(windows, test)))]
+        let reply = FrameReply {
+            frame: self.frame(after).expect("ready VNC framebuffer"),
+            is_bgra: false,
+        };
         trace_snapshot(start);
-        frame
+        reply
     }
 }
 
@@ -1643,11 +1680,29 @@ pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
     request_frame(id, after, None).await
 }
 
+#[cfg(any(windows, test))]
+pub(crate) async fn frame_native(id: u32, after: u32) -> Result<Option<(DesktopFrame, bool)>> {
+    request_frame_reply(id, after, None, true)
+        .await
+        .map(|reply| reply.map(|item| (item.frame, item.is_bgra)))
+}
+
 pub(crate) async fn request_frame(
     id: u32,
     after: u32,
     texture_session: Option<u32>,
 ) -> Result<Option<DesktopFrame>> {
+    request_frame_reply(id, after, texture_session, false)
+        .await
+        .map(|reply| reply.map(|item| item.frame))
+}
+
+async fn request_frame_reply(
+    id: u32,
+    after: u32,
+    texture_session: Option<u32>,
+    native_bgra: bool,
+) -> Result<Option<FrameReply>> {
     let session = get(id).await?;
     let wait = async {
         let (reply, result) = oneshot::channel();
@@ -1657,11 +1712,12 @@ pub(crate) async fn request_frame(
                 after,
                 reply,
                 texture_session,
+                native_bgra,
             })
             .await
             .map_err(|_| anyhow!("VNC 连接已断开，请重新连接"))?;
         match result.await {
-            Ok(frame) => Ok(Some(frame)),
+            Ok(reply) => Ok(Some(reply)),
             Err(_) if session.frames.is_closed() || session.cancel.is_cancelled() => {
                 bail!("VNC 连接已断开，请重新连接")
             }

@@ -721,6 +721,7 @@ async fn download_retains_written_file_after_cancellation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cancelled.bin");
     let cancel = CancellationToken::new();
+    let reported = AtomicUsize::new(0);
     let result = transfer_file(
         session,
         &cancel,
@@ -732,15 +733,18 @@ async fn download_retains_written_file_after_cancellation() {
         },
         &|event| {
             assert!(!event.completed);
+            reported.store(event.transferred as usize, Ordering::Relaxed);
             cancel.cancel();
         },
     )
     .await;
     assert_eq!(result.unwrap_err().to_string(), "传输已取消");
-    assert_eq!(
-        tokio::fs::read(path).await.unwrap(),
-        bytes[..PROGRESS_EMIT_EVERY as usize]
-    );
+    // Progress can be reported on elapsed time before the byte threshold.
+    let expected = reported.load(Ordering::Relaxed);
+    assert!((1..bytes.len()).contains(&expected));
+    let persisted = tokio::fs::read(path).await.unwrap();
+    assert_eq!(persisted.len(), expected);
+    assert!(persisted == bytes[..expected], "persisted prefix changed");
 }
 
 #[tokio::test]

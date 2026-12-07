@@ -251,8 +251,10 @@ abstract final class AppTheme {
   ];
 
   static const List<String> _windowsUiFallback = [
+    'Segoe UI',
     'Microsoft YaHei UI',
     'Microsoft YaHei',
+    'Segoe UI Emoji',
     'packages/shadcn_flutter/GeistSans',
   ];
 
@@ -283,11 +285,10 @@ abstract final class AppTheme {
   );
 
   // Windows 下 Flutter 使用灰度抗锯齿，shadcn 内置 Geist OTF(CFF) 在 125%/150%
-  // 非整数缩放的小字号下较易发虚；改用带 TrueType Hinting 的系统静态 UI 字体
-  // Segoe UI + Microsoft YaHei UI，等宽字体使用内置 Cascadia Mono。
+  // 非整数缩放的小字号下较易发虚；优先使用系统界面字体，等宽字体使用内置 Cascadia Mono。
   static const shadcn.Typography _windowsTypography = shadcn.Typography.geist(
     sans: TextStyle(
-      fontFamily: 'Segoe UI',
+      fontFamily: 'Segoe UI Variable Text',
       fontFamilyFallback: _windowsUiFallback,
     ),
     mono: TextStyle(

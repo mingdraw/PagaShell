@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -17,7 +19,10 @@ Future<void> nativeFileDrop(
     );
   }
 
-  send('entered', [position.dx, position.dy]);
+  final nativePosition = Platform.isWindows
+      ? position * tester.view.devicePixelRatio
+      : position;
+  send('entered', [nativePosition.dx, nativePosition.dy]);
   await tester.pumpAndSettle();
   send(macOS ? 'performOperation_macos' : 'performOperation', files);
   await tester.runAsync(() => Future<void>.delayed(Duration.zero));

@@ -1,5 +1,7 @@
 mod config;
 mod dns;
+#[cfg(windows)]
+mod elevation;
 mod install;
 mod packet;
 mod platform;
@@ -39,6 +41,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 {
         match args[1].as_str() {
+            #[cfg(windows)]
+            "request-elevation" => std::process::exit(elevation::request()),
             "installation-status" => match install::inspect_installation() {
                 Ok(status) => {
                     if serde_json::to_writer(std::io::stdout(), &status).is_ok()

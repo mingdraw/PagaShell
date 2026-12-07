@@ -388,4 +388,77 @@ void main() {
       hasLength(2),
     );
   });
+
+  test('Windows 保险库替换遇到共享锁或访问拒绝时按退避重试，非瞬态错误立即上抛', () async {
+    var attempts = 0;
+    final delays = <Duration>[];
+    await replaceVaultFileWithRetry(
+      file,
+      '${file.path}.next',
+      windows: true,
+      delay: (duration) async => delays.add(duration),
+      rename: (_, _) async {
+        attempts++;
+        if (attempts == 1) {
+          throw const FileSystemException(
+            'locked',
+            '',
+            OSError('sharing violation', 32),
+          );
+        }
+        if (attempts == 2) {
+          throw const FileSystemException(
+            'denied',
+            '',
+            OSError('access denied', 5),
+          );
+        }
+      },
+    );
+    expect(attempts, 3);
+    expect(delays, const [
+      Duration(milliseconds: 20),
+      Duration(milliseconds: 40),
+    ]);
+
+    var fatalAttempts = 0;
+    await expectLater(
+      replaceVaultFileWithRetry(
+        file,
+        '${file.path}.fail',
+        windows: true,
+        delay: (_) async {},
+        rename: (_, _) async {
+          fatalAttempts++;
+          throw const FileSystemException(
+            'disk full',
+            '',
+            OSError('disk full', 112),
+          );
+        },
+      ),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(fatalAttempts, 1);
+
+    var nonWindowsAttempts = 0;
+    await expectLater(
+      replaceVaultFileWithRetry(
+        file,
+        '${file.path}.mac',
+        windows: false,
+        delay: (_) async {},
+        rename: (_, _) async {
+          nonWindowsAttempts++;
+          throw const FileSystemException(
+            'denied',
+            '',
+            OSError('permission denied', 13),
+          );
+        },
+      ),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(nonWindowsAttempts, 1);
+  });
 }

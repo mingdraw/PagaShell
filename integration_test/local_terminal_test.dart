@@ -43,14 +43,21 @@ void main() {
     final session = controller.activeSession!;
     expect(session.kind, SessionKind.localTerminal);
     expect(session.engineSession, isNull);
-    session.terminal!.textInput("printf 'PAGA_%s\\n' NATIVE_READY\r");
+    session.terminal!.textInput(
+      Platform.isWindows
+          ? 'echo PAGA_NATIVE_READY\r'
+          : "printf 'PAGA_%s\\n' NATIVE_READY\r",
+    );
     await waitFor(
-      () => session.terminal!.buffer.getText().contains('PAGA_NATIVE_READY'),
+      () => session.terminal!.buffer
+          .getText()
+          .split('\n')
+          .any((line) => line.trim() == 'PAGA_NATIVE_READY'),
     );
     session.terminal!.textInput('exit\r');
     await waitFor(() => controller.activeSession?.phase == SessionPhase.closed);
     await controller.close(session.id);
     await tester.pumpAndSettle();
     expect(controller.sessions, isEmpty);
-  }, skip: Platform.isWindows);
+  });
 }

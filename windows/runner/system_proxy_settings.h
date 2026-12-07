@@ -61,6 +61,9 @@ inline Settings LocalSettings(const Settings& before, int http, int https) {
   // Clear WPAD/PAC bits while our manual proxy is active; RestoreManual puts
   // previously active WPAD back on stop.
   settings.flags = (before.flags & ~(kPac | kAutoDetect)) | kDirect | kManual;
+  // Only bypass loopback addresses so internal subnets still traverse dynamic
+  // proxy routing rules.
+  settings.bypass = L"localhost;127.*;[::1]";
   auto add = [&settings](const wchar_t* scheme, int port) {
     if (!port) return;
     if (!settings.server.empty()) settings.server += L';';
@@ -348,7 +351,8 @@ inline Settings RestoreManual(const Settings& current, const Settings& before,
     restored.flags |= kAutoDetect;
   }
   restored.server = before.server;
-  if (detail::Trim(current.bypass) == detail::Trim(installed.bypass)) {
+  if (detail::Trim(current.bypass) == detail::Trim(installed.bypass) ||
+      IsEmptyManualLeftover(current, before)) {
     restored.bypass = before.bypass;
   }
   return restored;

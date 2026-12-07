@@ -6,6 +6,18 @@ import '../entities/shortcut_chord.dart';
 import '../entities/sidebar_state.dart';
 import '../entities/terminal_appearance.dart';
 import '../terminal/quick_command.dart';
+import '../window/window_placement.dart';
+
+abstract interface class BatchSettingsSnapshot {
+  Future<void> runWithSnapshot(
+    Future<void> Function(SettingsRepository snapshot) read,
+  );
+}
+
+abstract interface class WindowPlacementRepository {
+  Future<WindowPlacement?> readWindowPlacement();
+  Future<void> saveWindowPlacement(WindowPlacement placement);
+}
 
 abstract interface class SettingsRepository {
   Future<AppThemeMode> readThemeMode();

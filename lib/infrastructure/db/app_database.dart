@@ -361,6 +361,13 @@ class AppDatabase extends _$AppDatabase {
       db.execute('PRAGMA busy_timeout = 5000;');
       try {
         db
+          ..execute('PRAGMA temp_store = MEMORY;')
+          ..execute('PRAGMA cache_size = -16000;');
+      } on Object {
+        // 内存临时存储与缓存配置失败时不阻断数据库打开。
+      }
+      try {
+        db
           ..execute('PRAGMA journal_mode = WAL;')
           ..execute('PRAGMA synchronous = NORMAL;');
       } on Object {

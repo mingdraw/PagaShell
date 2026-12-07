@@ -11,6 +11,7 @@ mixin AppWindowListener {
   void onWindowEnterFullScreen() {}
   void onWindowLeaveFullScreen() {}
   void onWindowBlur() {}
+  void onWindowFocus() {}
   void onWindowMinimized() {}
   void onWindowRestored() {}
   void onWindowMaximized() {}
