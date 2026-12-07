@@ -42,6 +42,7 @@ class DriftSettingsRepository
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
   static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
+  static const _rdpStartFullscreenKey = 'rdp_start_fullscreen';
   static const _legacyRdpGpuAccelerationKey = 'rdp_gpu_acceleration';
   static const _legacyRdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
   static const _automaticUpdatesKey = 'automatic_updates';
@@ -154,6 +155,14 @@ class DriftSettingsRepository
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) =>
       _saveRdpFlag(_rdpHardwareAccelerationKey, enabled);
+
+  @override
+  Future<bool> readRdpStartFullscreen() async =>
+      await _readRdpFlag(_rdpStartFullscreenKey) ?? false;
+
+  @override
+  Future<void> saveRdpStartFullscreen(bool enabled) =>
+      _saveRdpFlag(_rdpStartFullscreenKey, enabled);
 
   Future<bool?> _readRdpFlag(String key) async {
     final saved = await _readSetting(key);

@@ -89,8 +89,10 @@ class SettingsController extends GetxController {
   final savingMinimizeToTrayOnClose = false.obs;
   final RxBool rdpPerformanceMode;
   final RxBool rdpHardwareAcceleration;
+  final rdpStartFullscreen = false.obs;
   final savingRdpPerformanceMode = false.obs;
   final savingRdpHardwareAcceleration = false.obs;
+  final savingRdpStartFullscreen = false.obs;
   final isLoaded = false.obs;
   final automaticUpdates = true.obs;
   final savingAutomaticUpdates = false.obs;
@@ -213,6 +215,9 @@ class SettingsController extends GetxController {
       }, onError: (Object _) {}),
       repository.readRdpHardwareAcceleration().then<void>((saved) {
         if (!isClosed && saved != null) rdpHardwareAcceleration.value = saved;
+      }, onError: (Object _) {}),
+      repository.readRdpStartFullscreen().then<void>((saved) {
+        if (!isClosed) rdpStartFullscreen.value = saved;
       }, onError: (Object _) {}),
       repository.readAutomaticUpdates().then<void>(
         (saved) {
@@ -515,6 +520,13 @@ class SettingsController extends GetxController {
     rdpHardwareAcceleration,
     savingRdpHardwareAcceleration,
     _repository.saveRdpHardwareAcceleration,
+  );
+
+  Future<void> setRdpStartFullscreen(bool enabled) => _setRdpFlag(
+    enabled,
+    rdpStartFullscreen,
+    savingRdpStartFullscreen,
+    _repository.saveRdpStartFullscreen,
   );
 
   /// 保存成功后再应用开关；写入期间禁用重复操作。

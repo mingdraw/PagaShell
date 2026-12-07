@@ -19,6 +19,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.minimizeToTrayOnClose = false,
     this.rdpPerformanceMode,
     this.rdpHardwareAcceleration,
+    this.rdpStartFullscreen = false,
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
     this.globalDynamicProxyConfig,
@@ -36,6 +37,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool minimizeToTrayOnClose;
   bool? rdpPerformanceMode;
   bool? rdpHardwareAcceleration;
+  bool rdpStartFullscreen;
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
   GlobalDynamicProxyConfig? globalDynamicProxyConfig;
@@ -122,6 +124,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) async =>
       rdpHardwareAcceleration = enabled;
+
+  @override
+  Future<bool> readRdpStartFullscreen() async => rdpStartFullscreen;
+
+  @override
+  Future<void> saveRdpStartFullscreen(bool enabled) async =>
+      rdpStartFullscreen = enabled;
 
   @override
   Future<AppProxySettings> readProxySettings() async => proxySettings;

@@ -94,6 +94,11 @@ class SessionController extends GetxController {
 
   final RxList<Session> sessions = <Session>[].obs;
   final RxnString activeSessionId = RxnString();
+  final _desktopConnected = StreamController<Session>.broadcast();
+
+  /// 每次成功建立的远程桌面连接，包括同一标签中的重连。
+  Stream<Session> get desktopConnected => _desktopConnected.stream;
+
   final settingsTab = SettingsTab.general.obs;
   final RxList<String> recentHostIds = <String>[].obs;
   final _tabState = _SessionTabs();
@@ -1864,14 +1869,17 @@ class SessionController extends GetxController {
           cancelled: cancellation.future,
           gateway: _runtimes[id]?.gateway,
         );
-        if (_disposed || _find(id) == null || cancellation.isCompleted) {
+        final session = _find(id);
+        if (_disposed || session == null || cancellation.isCompleted) {
           await desktop.close();
           return null;
         }
-        _update(
-          id,
-          (s) => s.copyWith(phase: SessionPhase.ready, desktopSession: desktop),
+        final connected = session.copyWith(
+          phase: SessionPhase.ready,
+          desktopSession: desktop,
         );
+        _update(id, (_) => connected);
+        if (!_disposed) _desktopConnected.add(connected);
         return null;
       }
 
@@ -2644,6 +2652,7 @@ class SessionController extends GetxController {
     _disposed = true;
     unawaited(_sessionsChanged.cancel());
     unawaited(_activeChanged.cancel());
+    unawaited(_desktopConnected.close());
     for (final connection in _serverStatusConnections.values) {
       unawaited(connection.close());
     }

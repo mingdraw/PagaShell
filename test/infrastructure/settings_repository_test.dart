@@ -157,7 +157,7 @@ void main() {
     expect(restored.expandedFolders(SidebarSection.services), {'opened'});
     expect(restored.recentHostIds, ['host-1']);
   });
-  test('RDP 保留旧性能模式，重开后显式关闭覆盖启动默认值', () async {
+  test('RDP 保留旧性能模式，重开后恢复硬件加速和默认全屏偏好', () async {
     final directory = await Directory.systemTemp.createTemp('pagashell-rdp-');
     addTearDown(() => directory.delete(recursive: true));
     final file = File('${directory.path}/test.sqlite');
@@ -180,7 +180,9 @@ void main() {
       final initial = await controller.readRdpPreferences();
       expect(initial.performanceMode, isTrue);
       expect(initial.hardwareAcceleration, isTrue);
+      expect(controller.rdpStartFullscreen.value, isFalse);
       await controller.setRdpHardwareAcceleration(false);
+      await controller.setRdpStartFullscreen(true);
     } finally {
       controller.onClose();
       await db.close();
@@ -196,6 +198,7 @@ void main() {
     final saved = await restored.readRdpPreferences();
     expect(saved.performanceMode, isTrue);
     expect(saved.hardwareAcceleration, isFalse);
+    expect(restored.rdpStartFullscreen.value, isTrue);
   });
 
   test('RDP 硬件加速兼容读取旧版 GPU 加速与 H.264 硬解键，并在保存新键后优先新值', () async {

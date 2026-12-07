@@ -2216,8 +2216,9 @@ class AppTranslations extends Translations {
     '键盘输入模式': 'Keyboard input mode',
     '远端键盘': 'Remote keyboard',
     '本机输入法': 'Local input method',
-    '设置将在下次连接 RDP 时生效。':
-        'These settings apply the next time you connect via RDP.',
+    '设置将在下次连接时生效。': 'These settings apply the next time you connect.',
+    '连接默认全屏': 'Start in full screen',
+    'RDP 和 VNC 连接成功后自动进入全屏。': 'Enter full screen automatically after an RDP or VNC connection succeeds.',
     'RDP 性能模式': 'RDP performance mode',
     '请求远端关闭壁纸、主题特效、光标阴影和菜单动画，并在拖动时仅显示窗口轮廓。': 'Ask the server to turn off wallpaper, themes, cursor shadows, and menu animations, and show only the window outline while dragging.',
     '硬件加速': 'Hardware acceleration',

@@ -17,9 +17,16 @@ class RdpSettingsSection extends StatelessWidget {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '设置将在下次连接 RDP 时生效。'.tr,
-            style: TextStyle(fontSize: 12, color: muted),
+          Text('设置将在下次连接时生效。'.tr, style: TextStyle(fontSize: 12, color: muted)),
+          const SizedBox(height: 20),
+          _RdpSwitch(
+            id: 'rdp-start-fullscreen',
+            label: '连接默认全屏'.tr,
+            description: 'RDP 和 VNC 连接成功后自动进入全屏。'.tr,
+            value: settings.rdpStartFullscreen.value,
+            onChanged: loading || settings.savingRdpStartFullscreen.value
+                ? null
+                : settings.setRdpStartFullscreen,
           ),
           const SizedBox(height: 20),
           _RdpSwitch(

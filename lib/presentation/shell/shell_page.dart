@@ -66,9 +66,11 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   String? _fullscreenId;
   bool _fullscreenBusy = false;
+  Session? _fullscreenOnConnect;
   Completer<void>? _nativeTransition;
   bool? _nativeTarget;
   late final Worker _sessionChanges;
+  late final StreamSubscription<Session> _desktopConnections;
   late final AppLifecycleListener _lifecycle;
   final _monitoringVisible = ValueNotifier(true);
   bool _windowMinimized = false;
@@ -133,6 +135,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     ) {
       final id = _fullscreenId;
       if (id != null && !_isDesktopReady(id)) unawaited(_exitFullscreen());
+      _maybeEnterDefaultFullscreen();
+    });
+    _desktopConnections = _sessions.desktopConnected.listen((session) {
+      unawaited(_onDesktopConnected(session));
     });
     if (Get.isRegistered<GlobalDynamicProxyController>()) {
       final globalProxy = _globalProxy =
@@ -188,14 +194,49 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
-  bool _isDesktopReady(String id) =>
-      _sessions.activeSessionId.value == id &&
-      _sessions.sessions.any(
-        (s) =>
-            s.id == id &&
-            s.kind == SessionKind.remoteDesktop &&
-            s.phase == SessionPhase.ready,
-      );
+  Session? get _activeDesktop {
+    final id = _sessions.activeSessionId.value;
+    return id == null
+        ? null
+        : _sessions.sessions.firstWhereOrNull(
+            (s) =>
+                s.id == id &&
+                s.kind == SessionKind.remoteDesktop &&
+                s.phase == SessionPhase.ready &&
+                s.desktopSession != null,
+          );
+  }
+
+  bool _isDesktopReady(String id) => _activeDesktop?.id == id;
+
+  Future<void> _onDesktopConnected(Session session) async {
+    if (!mounted || _sessions.activeSessionId.value != session.id) return;
+    final settings = Get.find<SettingsController>();
+    await settings.ready;
+    if (!mounted || !settings.rdpStartFullscreen.value) return;
+    _fullscreenOnConnect = session;
+    _maybeEnterDefaultFullscreen();
+  }
+
+  void _maybeEnterDefaultFullscreen() {
+    final pending = _fullscreenOnConnect;
+    if (pending == null) return;
+    final current = _activeDesktop;
+    if (_destroying ||
+        _windowMinimized ||
+        _hiddenInTray ||
+        _hidingToTray ||
+        current?.id != pending.id ||
+        !identical(current?.desktopSession, pending.desktopSession) ||
+        !Get.find<SettingsController>().rdpStartFullscreen.value) {
+      _fullscreenOnConnect = null;
+      return;
+    }
+    // A reconnect may finish before the previous native exit animation does.
+    if (_fullscreenBusy) return;
+    _fullscreenOnConnect = null;
+    if (_fullscreenId == null) unawaited(_enterFullscreen(pending.id));
+  }
 
   Future<void> _setNativeFullscreen(bool fullscreen) async {
     // The method returns before AppKit/GTK finish their animation. Serialize
@@ -242,6 +283,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         if (_fullscreenId != null && !_isDesktopReady(_fullscreenId!)) {
           unawaited(_exitFullscreen());
         }
+        _maybeEnterDefaultFullscreen();
       }
     }
   }
@@ -260,7 +302,14 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       if (mounted) AppNotice.error('无法退出全屏，请重试'.tr);
       return;
     } finally {
-      if (mounted) setState(() => _fullscreenBusy = false);
+      if (mounted) {
+        setState(() => _fullscreenBusy = false);
+        if (closeSessionId != null &&
+            _fullscreenOnConnect?.id == closeSessionId) {
+          _fullscreenOnConnect = null;
+        }
+        _maybeEnterDefaultFullscreen();
+      }
     }
     if (mounted && !_destroying && closeSessionId != null) {
       await requestSessionTabClose(_sessions, [closeSessionId]);
@@ -760,6 +809,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     _lifecycle.dispose();
     _monitoringVisible.dispose();
     _sessionChanges.dispose();
+    unawaited(_desktopConnections.cancel());
     _window.removeListener(this);
     if (!(_nativeTransition?.isCompleted ?? true)) {
       _nativeTransition!.complete();

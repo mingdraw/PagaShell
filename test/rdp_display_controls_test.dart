@@ -9,6 +9,7 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_resolution.dart';
@@ -29,6 +30,7 @@ import 'support/fake_app_window.dart';
 import 'support/fake_rdp_engine.dart';
 import 'support/fake_vnc_engine.dart';
 import 'support/in_memory_binding.dart';
+import 'support/in_memory_settings_repository.dart';
 import 'support/shadcn_test_app.dart';
 
 const _imageKey = ValueKey('rdp-desktop-image');
@@ -128,6 +130,8 @@ Future<SessionController> _shell(
   TargetPlatform platform, {
   FakeAppWindow? appWindow,
   FakeRdpEngine? rdpEngine,
+  FakeVncEngine? vncEngine,
+  bool startFullscreen = false,
 }) async {
   tester.view.physicalSize = const Size(1280, 800);
   tester.view.devicePixelRatio = 1;
@@ -135,13 +139,28 @@ Future<SessionController> _shell(
   addTearDown(tester.view.resetDevicePixelRatio);
   await tester.pumpWidget(
     PagaShellApp(
-      binding: InMemoryBinding(appWindow: appWindow, rdpEngine: rdpEngine),
+      binding: InMemoryBinding(
+        appWindow: appWindow,
+        rdpEngine: rdpEngine,
+        vncEngine: vncEngine,
+        settingsRepository: InMemorySettingsRepository(
+          rdpStartFullscreen: startFullscreen,
+        ),
+      ),
       platform: platform,
     ),
   );
   await tester.pumpAndSettle();
   return Get.find<SessionController>();
 }
+
+Host _desktopHost(ServiceType serviceType) => Host(
+  id: 'w',
+  name: 'Windows',
+  hostname: 'windows.test',
+  serviceType: serviceType,
+  port: serviceType.defaultPort,
+);
 
 Future<FakeRdpSession> _desktop(
   WidgetTester tester,
@@ -155,13 +174,7 @@ Future<FakeRdpSession> _desktop(
   sessions.sessions.add(
     Session(
       id: 'desktop',
-      host: Host(
-        id: 'w',
-        name: 'Windows',
-        hostname: 'windows.test',
-        serviceType: serviceType,
-        port: serviceType.defaultPort,
-      ),
+      host: _desktopHost(serviceType),
       kind: SessionKind.remoteDesktop,
       phase: SessionPhase.ready,
       desktopSession: desktop,
@@ -712,6 +725,52 @@ void main() {
   }
 
   for (final serviceType in [ServiceType.rdp, ServiceType.vnc]) {
+    testWidgets('${serviceType.label} 连接成功后默认全屏，退出后切回保持普通窗口', (tester) async {
+      final native = FakeAppWindow();
+      final pending = Completer<RdpEngineSession>();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        appWindow: native,
+        rdpEngine: FakeRdpEngine(pending: pending),
+        vncEngine: FakeVncEngine()..pending = pending,
+        startFullscreen: true,
+      );
+      final opening = sessions.open(
+        _desktopHost(serviceType),
+        const SshCredentials.password('test'),
+      );
+      await tester.pump();
+      expect(sessions.sessions.single.phase.isBusy, isTrue);
+      expect(native.fullscreenRequests, isEmpty);
+
+      final desktop = serviceType == ServiceType.rdp
+          ? FakeRdpSession()
+          : FakeVncSession();
+      pending.complete(desktop);
+      final id = await opening;
+      await tester.pump();
+      expect(native.fullscreenRequests, [true]);
+      expect(
+        tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel)).fullscreen,
+        isTrue,
+      );
+
+      native.emitFullScreen(false);
+      sessions.openSettings();
+      await tester.pump();
+      sessions.activate(id);
+      await tester.pump();
+      expect(native.fullscreenRequests, [true]);
+      expect(
+        tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel)).fullscreen,
+        isFalse,
+      );
+      expect(desktop.closes, 0);
+      await sessions.closeAll();
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('${serviceType.label} 全屏关闭等待窗口退出，只关闭当前标签', (tester) async {
       final native = FakeAppWindow();
       final sessions = await _shell(
@@ -763,6 +822,68 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('后台 VNC 连接成功时保持当前标签和普通窗口', (tester) async {
+    final native = FakeAppWindow();
+    final pending = Completer<RdpEngineSession>();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      appWindow: native,
+      vncEngine: FakeVncEngine()..pending = pending,
+      startFullscreen: true,
+    );
+    final opening = sessions.open(
+      _desktopHost(ServiceType.vnc),
+      const SshCredentials.password('test'),
+    );
+    final settings = sessions.openSettings();
+    pending.complete(FakeVncSession());
+    final id = await opening;
+    await tester.pump();
+    expect(sessions.activeSessionId.value, settings);
+    expect(native.fullscreenRequests, isEmpty);
+
+    sessions.activate(id);
+    await tester.pump();
+    expect(native.fullscreenRequests, isEmpty);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('默认全屏在下次连接生效，重连全屏等待原生退出动画', (tester) async {
+    final native = FakeAppWindow();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      appWindow: native,
+      rdpEngine: FakeRdpEngine(),
+    );
+    final id = await sessions.open(
+      _desktopHost(ServiceType.rdp),
+      const SshCredentials.password('test'),
+    );
+    await tester.pump();
+    expect(native.fullscreenRequests, isEmpty);
+
+    await Get.find<SettingsController>().setRdpStartFullscreen(true);
+    await tester.pump();
+    expect(native.fullscreenRequests, isEmpty);
+    await sessions.reconnect(id);
+    await tester.pump();
+    expect(native.fullscreenRequests, [true]);
+
+    native.emitFullscreenEvents = false;
+    await sessions.reconnect(id);
+    await tester.pump();
+    expect(native.fullscreenRequests, [true, false]);
+    native.emitFullscreenEvents = true;
+    native.emitFullScreen(false);
+    await tester.pump();
+    expect(native.fullscreenRequests, [true, false, true]);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('原生全屏动画期间禁止重复请求，系统退出事件恢复页签', (tester) async {
     final native = FakeAppWindow()..emitFullscreenEvents = false;
