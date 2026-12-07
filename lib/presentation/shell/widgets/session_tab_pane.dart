@@ -891,7 +891,7 @@ class _SessionTabState extends State<_SessionTab> {
                     global.serviceRuntimes.length;
                     for (final runtime in global.serviceRuntimes.values) {
                       runtime.phase;
-                      runtime.errorLocalPort;
+                      runtime.hasPortLevelError;
                     }
                     return AppIcon(
                       AppIcons.arrowLeftRight,

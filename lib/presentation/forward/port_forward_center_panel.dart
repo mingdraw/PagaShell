@@ -34,6 +34,8 @@ class PortForwardCenterPanel extends StatefulWidget {
   State<PortForwardCenterPanel> createState() => _PortForwardCenterPanelState();
 }
 
+enum _ForwardDirectionFilter { all, local, remote }
+
 class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
   late final GlobalPortForwardController _controller;
   final _scroll = ScrollController();
@@ -41,6 +43,9 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
   final _addServicePopover = shadcn.OverlayController();
   final _expandedServices = <String>{};
   final _cardKeys = <String, GlobalKey>{};
+  String _query = '';
+  _ForwardDirectionFilter _directionFilter = _ForwardDirectionFilter.all;
+  String? _revealedHostId;
   String? _draggingHostId;
   Worker? _focusWorker;
 
@@ -60,8 +65,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     }
     _focusWorker = ever(_controller.focusedHostId, (String? id) {
       if (id == null || !mounted) return;
-      setState(() => _expandedServices.add(id));
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToService(id));
+      _revealService(id);
     });
   }
 
@@ -76,7 +80,20 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
   }
 
   void _onSearchChanged() {
-    if (mounted) setState(() {});
+    final query = _search.text.trim();
+    if (!mounted || query == _query) return;
+    setState(() {
+      _query = query;
+      _revealedHostId = null;
+    });
+  }
+
+  void _revealService(String id) {
+    setState(() {
+      _revealedHostId = id;
+      _expandedServices.add(id);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToService(id));
   }
 
   void _scrollToService(String id) {
@@ -110,12 +127,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     unawaited(
       _runAction(() async {
         await _controller.addService(hostId, insertAt: insertAt);
-        if (mounted) {
-          setState(() => _expandedServices.add(hostId));
-          WidgetsBinding.instance.addPostFrameCallback(
-            (_) => _scrollToService(hostId),
-          );
-        }
+        if (mounted) _revealService(hostId);
       }),
     );
   }
@@ -125,7 +137,10 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
       _runAction(() async {
         await _controller.removeService(hostId);
         if (mounted) {
-          setState(() => _expandedServices.remove(hostId));
+          setState(() {
+            _expandedServices.remove(hostId);
+            if (_revealedHostId == hostId) _revealedHostId = null;
+          });
         }
       }),
     );
@@ -243,7 +258,24 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
         ?.name;
   }
 
+  bool _matchesDirectionFilter(ForwardPortDirection direction) =>
+      switch (_directionFilter) {
+        _ForwardDirectionFilter.all => true,
+        _ForwardDirectionFilter.local => direction.isLocal,
+        _ForwardDirectionFilter.remote => direction.isRemote,
+      };
+
   bool _serviceMatchesQuery(Host host, List<ForwardPort> ports, String query) {
+    final scopedPorts = _directionFilter == _ForwardDirectionFilter.all
+        ? ports
+        : [
+            for (final port in ports)
+              if (_matchesDirectionFilter(port.direction)) port,
+          ];
+    if (_directionFilter != _ForwardDirectionFilter.all &&
+        scopedPorts.isEmpty) {
+      return false;
+    }
     if (query.isEmpty) return true;
     final lower = query.toLowerCase();
     if (host.name.toLowerCase().contains(lower) ||
@@ -251,16 +283,31 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
         host.address.toLowerCase().contains(lower)) {
       return true;
     }
-    return ports.any((port) => _portMatchesQuery(port, lower));
+    return scopedPorts.any((port) => _portMatchesQuery(port, lower));
+  }
+
+  static bool _matchesDirectionKeyword(
+    ForwardPortDirection direction,
+    String lowerQuery,
+  ) {
+    if (direction.isLocal) {
+      return '本地'.contains(lowerQuery) ||
+          '-l'.contains(lowerQuery) ||
+          'local'.contains(lowerQuery);
+    }
+    return '远程'.contains(lowerQuery) ||
+        '-r'.contains(lowerQuery) ||
+        'remote'.contains(lowerQuery);
   }
 
   static bool _portMatchesQuery(ForwardPort port, String lowerQuery) {
     if (lowerQuery.isEmpty) return true;
-    return port.localPort.toString().contains(lowerQuery) ||
+    return port.listenPort.toString().contains(lowerQuery) ||
         port.bindHost.toLowerCase().contains(lowerQuery) ||
         port.targetHost.toLowerCase().contains(lowerQuery) ||
         port.targetPort.toString().contains(lowerQuery) ||
-        port.note.toLowerCase().contains(lowerQuery);
+        port.note.toLowerCase().contains(lowerQuery) ||
+        _matchesDirectionKeyword(port.direction, lowerQuery);
   }
 
   @override
@@ -273,7 +320,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
       for (final runtime in _controller.serviceRuntimes.values) {
         runtime.phase;
         runtime.error;
-        runtime.errorLocalPort;
+        runtime.portErrors;
         runtime.hostKeyReview;
         runtime.hostKeyFailure;
       }
@@ -307,11 +354,12 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
           ? ('连接异常'.tr, StatusColors.failed)
           : ('未启用'.tr, StatusColors.closed);
 
-      final query = _search.text.trim();
+      final query = _query;
       final lowerQuery = query.toLowerCase();
       final visibleServices = [
         for (final host in services)
-          if (_serviceMatchesQuery(host, _controller.portsOf(host.id), query))
+          if (host.id == _revealedHostId ||
+              _serviceMatchesQuery(host, _controller.portsOf(host.id), query))
             host,
       ];
 
@@ -409,6 +457,8 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                       ));
                               final expanded =
                                   _expandedServices.contains(host.id) ||
+                                  _directionFilter !=
+                                      _ForwardDirectionFilter.all ||
                                   (lowerQuery.isNotEmpty && !hostMatchedName);
                               return _ServiceForwardCard(
                                 key: ValueKey('global-forward-svc-${host.id}'),
@@ -418,7 +468,12 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                 ports: ports,
                                 runtime: _controller.runtimeOf(host.id),
                                 conflicts: conflictsByHost[host.id] ?? const {},
-                                filterQuery: hostMatchedName ? '' : lowerQuery,
+                                filterQuery:
+                                    host.id == _revealedHostId ||
+                                        hostMatchedName
+                                    ? ''
+                                    : lowerQuery,
+                                directionFilter: _directionFilter,
                                 expanded: expanded,
                                 dragging: _draggingHostId == host.id,
                                 canReorder: lowerQuery.isEmpty,
@@ -567,7 +622,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
       ),
       const SizedBox(height: 4),
       Text(
-        '将 SSH 服务器上的远程端口映射到本地监听地址，关闭此页签保持后台运行'.tr,
+        '支持本地转发（本地访问远端）与远程转发（远端访问本地），关闭此页签保持后台运行'.tr,
         style: TextStyle(fontSize: 12, color: colors.mutedForeground),
       ),
     ],
@@ -584,7 +639,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     runSpacing: 6,
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
-      if (services.isNotEmpty)
+      if (services.isNotEmpty) ...[
         SizedBox(
           width: 224,
           height: AppTheme.inputCompactMinHeight,
@@ -613,6 +668,49 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             ],
           ),
         ),
+        SizedBox(
+          width: 176,
+          child: shadcn.RadioGroup<_ForwardDirectionFilter>(
+            value: _directionFilter,
+            onChanged: (value) => setState(() {
+              _directionFilter = value;
+              _revealedHostId = null;
+            }),
+            child: Row(
+              children: [
+                for (final item in _ForwardDirectionFilter.values) ...[
+                  if (item != _ForwardDirectionFilter.all)
+                    const SizedBox(width: 4),
+                  Expanded(
+                    child: shadcn.RadioCard<_ForwardDirectionFilter>(
+                      key: ValueKey('global-forward-filter-${item.name}'),
+                      value: item,
+                      theme: const shadcn.RadioCardTheme(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          switch (item) {
+                            _ForwardDirectionFilter.all => '全部'.tr,
+                            _ForwardDirectionFilter.local => '本地'.tr,
+                            _ForwardDirectionFilter.remote => '远程'.tr,
+                          },
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
       if (availableServices.isNotEmpty)
         Builder(
           builder: (anchorContext) => shadcn.OutlineButton(
@@ -703,6 +801,7 @@ class _ServiceForwardCard extends StatefulWidget {
     required this.runtime,
     required this.conflicts,
     required this.filterQuery,
+    required this.directionFilter,
     required this.expanded,
     required this.dragging,
     required this.canReorder,
@@ -728,6 +827,7 @@ class _ServiceForwardCard extends StatefulWidget {
   final PortForwardServiceRuntime runtime;
   final Map<int, PortForwardConflict> conflicts;
   final String filterQuery;
+  final _ForwardDirectionFilter directionFilter;
   final bool expanded;
   final bool dragging;
   final bool canReorder;
@@ -749,8 +849,9 @@ class _ServiceForwardCard extends StatefulWidget {
 }
 
 class _EditablePortRow {
-  _EditablePortRow(ForwardPort? port)
-    : local = TextEditingController(text: port?.localPort.toString() ?? ''),
+  _EditablePortRow(ForwardPort? port, {ForwardPortDirection? direction})
+    : direction = port?.direction ?? direction ?? ForwardPortDirection.local,
+      listen = TextEditingController(text: port?.listenPort.toString() ?? ''),
       host = TextEditingController(text: port?.targetHost ?? '127.0.0.1'),
       target = TextEditingController(text: port?.targetPort.toString() ?? ''),
       note = TextEditingController(text: port?.note ?? ''),
@@ -758,17 +859,18 @@ class _EditablePortRow {
       enabled = port?.enabled ?? true;
 
   final key = UniqueKey();
-  final TextEditingController local;
+  final ForwardPortDirection direction;
+  final TextEditingController listen;
   final TextEditingController host;
   final TextEditingController target;
   final TextEditingController note;
   String bindHost;
   bool enabled;
 
-  bool get isBlank => local.text.trim().isEmpty && target.text.trim().isEmpty;
+  bool get isBlank => listen.text.trim().isEmpty && target.text.trim().isEmpty;
 
   void dispose() {
-    local.dispose();
+    listen.dispose();
     host.dispose();
     target.dispose();
     note.dispose();
@@ -832,14 +934,15 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     final ports = <ForwardPort>[];
     for (final row in _rows) {
       if (row.isBlank) continue;
-      final local = int.tryParse(row.local.text.trim());
+      final listen = int.tryParse(row.listen.text.trim());
       final target = int.tryParse(row.target.text.trim());
-      if (local == null || target == null) {
+      if (listen == null || target == null) {
         throw StateError('请填写有效的端口（1-65535）');
       }
       ports.add(
         ForwardPort(
-          localPort: local,
+          direction: row.direction,
+          listenPort: listen,
           bindHost: row.bindHost,
           targetHost: row.host.text.trim(),
           targetPort: target,
@@ -894,10 +997,10 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     await widget.onStart();
   }
 
-  void _addMapping() {
+  void _addMapping(ForwardPortDirection direction) {
     if (widget.runtime.isAlive) return;
     setState(() {
-      _rows.add(_EditablePortRow(null));
+      _rows.add(_EditablePortRow(null, direction: direction));
       _localError = null;
     });
   }
@@ -926,11 +1029,15 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
   bool _rowMatchesFilter(_EditablePortRow row) {
     final query = widget.filterQuery;
     if (query.isEmpty) return true;
-    return row.local.text.toLowerCase().contains(query) ||
+    return row.listen.text.toLowerCase().contains(query) ||
         row.bindHost.toLowerCase().contains(query) ||
         row.host.text.toLowerCase().contains(query) ||
         row.target.text.toLowerCase().contains(query) ||
-        row.note.text.toLowerCase().contains(query);
+        row.note.text.toLowerCase().contains(query) ||
+        _PortForwardCenterPanelState._matchesDirectionKeyword(
+          row.direction,
+          query,
+        );
   }
 
   Widget _buildDragHandle(shadcn.ColorScheme colors) {
@@ -983,11 +1090,18 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     final stopping = phase == PortForwardServicePhase.stopping;
     final editable = !runtime.isAlive;
     final showHostKey = runtime.hostKeyReview != null && connecting;
+    final errors = [
+      if (_localError case final error?)
+        error.tr
+      else if (runtime.error case final error?)
+        AppTranslations.error(error),
+      ...runtime.portErrors.values.map(AppTranslations.error),
+    ];
 
     final (statusLabel, statusColor) = switch (phase) {
       PortForwardServicePhase.ready => (
-        runtime.errorLocalPort != null ? '部分异常'.tr : '运行中'.tr,
-        runtime.errorLocalPort != null
+        runtime.hasPortLevelError ? '部分异常'.tr : '运行中'.tr,
+        runtime.hasPortLevelError
             ? StatusColors.connecting
             : StatusColors.ready,
       ),
@@ -997,15 +1111,15 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
       PortForwardServicePhase.stopped => ('未启用'.tr, StatusColors.closed),
     };
 
-    final enabledCount = _rows.where((r) => !r.isBlank && r.enabled).length;
-    final totalCount = _rows.where((r) => !r.isBlank).length;
-    final hasWildcard = _rows.any(
-      (r) => !r.isBlank && r.enabled && r.bindHost == ForwardPort.anyBindHost,
-    );
-    final visibleRows = [
-      for (var i = 0; i < _rows.length; i++)
-        if (_rowMatchesFilter(_rows[i])) (i, _rows[i]),
-    ];
+    final localTotalCount = _rows
+        .where((r) => !r.isBlank && r.direction.isLocal)
+        .length;
+    final remoteTotalCount = _rows
+        .where((r) => !r.isBlank && r.direction.isRemote)
+        .length;
+    final totalCount = localTotalCount + remoteTotalCount;
+    final localAccent = AppTheme.localForwardAccent(context);
+    final remoteAccent = AppTheme.remoteForwardAccent(context);
 
     return DragTarget<HostTreeItem>(
       onWillAcceptWithDetails: (details) {
@@ -1159,15 +1273,28 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                                       ),
                                     ],
                                   ),
-                                  Text(
-                                    '@count 条映射'.trParams({
-                                      'count': '$totalCount',
-                                    }),
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.mutedForeground,
+                                  if (localTotalCount > 0)
+                                    _DirectionCountPill(
+                                      label: '本地 @count'.trParams({
+                                        'count': '$localTotalCount',
+                                      }),
+                                      accent: localAccent,
                                     ),
-                                  ),
+                                  if (remoteTotalCount > 0)
+                                    _DirectionCountPill(
+                                      label: '远程 @count'.trParams({
+                                        'count': '$remoteTotalCount',
+                                      }),
+                                      accent: remoteAccent,
+                                    ),
+                                  if (totalCount == 0)
+                                    Text(
+                                      '@count 条映射'.trParams({'count': '0'}),
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: colors.mutedForeground,
+                                      ),
+                                    ),
                                   if (widget.conflicts.isNotEmpty)
                                     Container(
                                       padding: const EdgeInsets.symmetric(
@@ -1276,16 +1403,22 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                         ],
                       ),
                     ),
-                    if (_localError != null || runtime.error != null)
+                    if (errors.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                        child: Text(
-                          _localError?.tr ??
-                              AppTranslations.error(runtime.error!),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: colors.destructive,
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: 2,
+                          children: [
+                            for (final error in errors)
+                              Text(
+                                error,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.destructive,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                     if (widget.expanded) ...[
@@ -1297,133 +1430,26 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                           onChanged: _scheduleSave,
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
-                            spacing: 8,
+                            spacing: 10,
                             children: [
-                              Wrap(
-                                spacing: 10,
-                                runSpacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  Text(
-                                    '目标地址由该 SSH 服务所在主机访问，127.0.0.1 指该 SSH 服务器本机'
-                                        .tr,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.mutedForeground,
-                                    ),
+                              if (!editable)
+                                Text(
+                                  '运行中配置已锁定，停止转发后可修改'.tr,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: colors.mutedForeground,
                                   ),
-                                  if (!editable)
-                                    Text(
-                                      '运行中配置已锁定，停止转发后可修改'.tr,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: colors.mutedForeground,
-                                      ),
-                                    ),
-                                ],
-                              ),
+                                ),
                               if (showHostKey)
                                 HostKeyConfirmation(
                                   review: runtime.hostKeyReview!,
                                   onDecision: widget.onConfirmHostKey,
                                 ),
-                              if (hasWildcard)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: StatusColors.connecting.withValues(
-                                      alpha: 0.1,
-                                    ),
-                                    border: Border.all(
-                                      color: StatusColors.connecting.withValues(
-                                        alpha: 0.35,
-                                      ),
-                                    ),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    '已选择监听所有网卡（0.0.0.0），同一网络中的其他设备可能访问这些本地端口'
-                                        .tr,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.foreground,
-                                    ),
-                                  ),
-                                ),
-                              if (visibleRows.isEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 6,
-                                  ),
-                                  child: Text(
-                                    (_rows.isEmpty ? '尚未配置端口映射' : '没有匹配的端口转发映射')
-                                        .tr,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.mutedForeground,
-                                    ),
-                                  ),
-                                )
-                              else
-                                LayoutBuilder(
-                                  builder: (context, constraints) {
-                                    final wide = constraints.maxWidth >= 700;
-                                    return Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      spacing: 6,
-                                      children: [
-                                        for (final (rowIndex, row)
-                                            in visibleRows)
-                                          _buildMappingRow(
-                                            colors: colors,
-                                            index: rowIndex,
-                                            row: row,
-                                            editable: editable,
-                                            wide: wide,
-                                            conflict:
-                                                widget.conflicts[rowIndex],
-                                            hasRuntimeError:
-                                                runtime.errorLocalPort !=
-                                                    null &&
-                                                int.tryParse(
-                                                      row.local.text.trim(),
-                                                    ) ==
-                                                    runtime.errorLocalPort,
-                                          ),
-                                      ],
-                                    );
-                                  },
-                                ),
-                              Row(
-                                spacing: 10,
-                                children: [
-                                  shadcn.OutlineButton(
-                                    key: ValueKey(
-                                      'global-forward-add-mapping-${widget.host.id}',
-                                    ),
-                                    size: shadcn.ButtonSize.small,
-                                    leading: const AppIcon(
-                                      AppIcons.plus,
-                                      size: 13,
-                                    ),
-                                    onPressed: editable ? _addMapping : null,
-                                    child: Text('添加映射'.tr),
-                                  ),
-                                  Text(
-                                    '已启用 @enabled / @total'.trParams({
-                                      'enabled': '$enabledCount',
-                                      'total': '$totalCount',
-                                    }),
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.mutedForeground,
-                                    ),
-                                  ),
-                                ],
+                              ..._buildDirectionSections(
+                                colors: colors,
+                                editable: editable,
+                                localAccent: localAccent,
+                                remoteAccent: remoteAccent,
                               ),
                             ],
                           ),
@@ -1456,6 +1482,292 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     );
   }
 
+  List<Widget> _buildDirectionSections({
+    required shadcn.ColorScheme colors,
+    required bool editable,
+    required Color localAccent,
+    required Color remoteAccent,
+  }) {
+    final localVisible = [
+      for (var i = 0; i < _rows.length; i++)
+        if (_rows[i].direction.isLocal && _rowMatchesFilter(_rows[i]))
+          (i, _rows[i]),
+    ];
+    final remoteVisible = [
+      for (var i = 0; i < _rows.length; i++)
+        if (_rows[i].direction.isRemote && _rowMatchesFilter(_rows[i]))
+          (i, _rows[i]),
+    ];
+    final hasSearch = widget.filterQuery.isNotEmpty;
+    final showLocal =
+        widget.directionFilter != _ForwardDirectionFilter.remote &&
+        (!hasSearch || localVisible.isNotEmpty || remoteVisible.isEmpty);
+    final showRemote =
+        widget.directionFilter != _ForwardDirectionFilter.local &&
+        (!hasSearch || remoteVisible.isNotEmpty);
+
+    return [
+      if (showLocal)
+        _buildDirectionSection(
+          direction: ForwardPortDirection.local,
+          accent: localAccent,
+          colors: colors,
+          editable: editable,
+          visibleRows: localVisible,
+        ),
+      if (showRemote)
+        _buildDirectionSection(
+          direction: ForwardPortDirection.remote,
+          accent: remoteAccent,
+          colors: colors,
+          editable: editable,
+          visibleRows: remoteVisible,
+        ),
+    ];
+  }
+
+  Widget _buildDirectionSection({
+    required ForwardPortDirection direction,
+    required Color accent,
+    required shadcn.ColorScheme colors,
+    required bool editable,
+    required List<(int, _EditablePortRow)> visibleRows,
+  }) {
+    final isRemote = direction.isRemote;
+    final sectionRows = _rows
+        .where((r) => r.direction == direction)
+        .toList(growable: false);
+    final enabledCount = sectionRows
+        .where((r) => !r.isBlank && r.enabled)
+        .length;
+    final totalCount = sectionRows.where((r) => !r.isBlank).length;
+    final hasWildcard = sectionRows.any(
+      (r) => !r.isBlank && r.enabled && r.bindHost == ForwardPort.anyBindHost,
+    );
+    final hostId = widget.host.id;
+
+    return Container(
+      key: ValueKey(
+        isRemote
+            ? 'global-forward-section-remote-$hostId'
+            : 'global-forward-section-local-$hostId',
+      ),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.04),
+        border: Border.all(color: accent.withValues(alpha: 0.28)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            spacing: 8,
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _DirectionCountPill(
+                      label: (isRemote ? '远程转发' : '本地转发').tr,
+                      accent: accent,
+                      bold: true,
+                    ),
+                    Text(
+                      (isRemote
+                              ? '远端监听 → 本机访问（将本地服务暴露给 SSH 服务器）'
+                              : '本机监听 → 远端访问（将远端服务映射到本机）')
+                          .tr,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
+                    if (totalCount > 0)
+                      Text(
+                        '已启用 @enabled / @total'.trParams({
+                          'enabled': '$enabledCount',
+                          'total': '$totalCount',
+                        }),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.mutedForeground,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              shadcn.OutlineButton(
+                key: ValueKey(
+                  isRemote
+                      ? 'global-forward-add-remote-$hostId'
+                      : 'global-forward-add-local-$hostId',
+                ),
+                size: shadcn.ButtonSize.small,
+                leading: const AppIcon(AppIcons.plus, size: 13),
+                onPressed: editable ? () => _addMapping(direction) : null,
+                child: Text((isRemote ? '添加远程转发' : '添加本地转发').tr),
+              ),
+            ],
+          ),
+          if (sectionRows.isNotEmpty)
+            Text(
+              (isRemote
+                      ? '本地目标由当前本机访问，127.0.0.1 指运行 PagaShell 的本机'
+                      : '远端目标由该 SSH 服务器访问，127.0.0.1 指该 SSH 服务器本机')
+                  .tr,
+              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+            ),
+          if (isRemote && sectionRows.isNotEmpty)
+            Text(
+              '远端监听地址是请求值，实际范围由 SSH 服务端决定。选择「仅远端本机」时，只转发来自远端回环地址的连接。'.tr,
+              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+            ),
+          if (hasWildcard)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: StatusColors.connecting.withValues(alpha: 0.1),
+                border: Border.all(
+                  color: StatusColors.connecting.withValues(alpha: 0.35),
+                ),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                (isRemote
+                        ? '已请求远端所有网卡（0.0.0.0）。外部访问需远端 sshd 允许通配监听（如 GatewayPorts yes/clientspecified）。'
+                        : '已选择本机所有网卡（0.0.0.0），同一网络中的其他设备可能访问这些本地端口')
+                    .tr,
+                style: TextStyle(fontSize: 12, color: colors.foreground),
+              ),
+            ),
+          if (visibleRows.isEmpty)
+            Text(
+              (sectionRows.isEmpty
+                      ? (isRemote ? '尚未配置远程端口映射' : '尚未配置本地端口映射')
+                      : '没有匹配的端口转发映射')
+                  .tr,
+              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+            )
+          else
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final wide = constraints.maxWidth >= 720;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 6,
+                  children: [
+                    if (wide)
+                      _buildColumnHeaders(colors: colors, isRemote: isRemote),
+                    for (final (rowIndex, row) in visibleRows)
+                      _buildMappingRow(
+                        colors: colors,
+                        index: rowIndex,
+                        row: row,
+                        editable: editable,
+                        wide: wide,
+                        conflict: () {
+                          if (!row.direction.isLocal) return null;
+                          final c = widget.conflicts[rowIndex];
+                          if (c == null) return null;
+                          return int.tryParse(row.listen.text.trim()) ==
+                                  c.localPort
+                              ? c
+                              : null;
+                        }(),
+                        hasRuntimeError: () {
+                          final parsed = int.tryParse(row.listen.text.trim());
+                          return parsed != null &&
+                              widget.runtime.hasPortError(
+                                row.direction,
+                                parsed,
+                              );
+                        }(),
+                      ),
+                  ],
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildColumnHeaders({
+    required shadcn.ColorScheme colors,
+    required bool isRemote,
+  }) {
+    final style = TextStyle(
+      fontSize: 11,
+      fontWeight: FontWeight.w500,
+      color: colors.mutedForeground,
+    );
+    return Row(
+      children: [
+        const SizedBox(width: 24),
+        Expanded(
+          child: Row(
+            children: [
+              SizedBox(
+                width: 152,
+                child: Text(
+                  (isRemote ? '请求的远端监听地址' : '本机监听地址').tr,
+                  style: style,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 78,
+                child: Text(
+                  (isRemote ? '远程端口' : '本地端口').tr,
+                  style: style,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 21),
+              Expanded(
+                flex: 3,
+                child: Text(
+                  (isRemote ? '本地目标地址' : '远端目标地址').tr,
+                  style: style,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 78,
+                child: Text(
+                  (isRemote ? '本地端口' : '远端端口').tr,
+                  style: style,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                flex: 3,
+                child: Text(
+                  '备注'.tr,
+                  style: style,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 58),
+      ],
+    );
+  }
+
   Widget _buildMappingRow({
     required shadcn.ColorScheme colors,
     required int index,
@@ -1466,6 +1778,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     required bool hasRuntimeError,
   }) {
     final hostId = widget.host.id;
+    final isRemote = row.direction.isRemote;
     final checkbox = shadcn.Checkbox(
       key: ValueKey('global-forward-enable-$hostId-$index'),
       state: row.enabled
@@ -1483,17 +1796,17 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     final bindHost = AppSelectField<String>(
       key: ValueKey('global-forward-bind-$hostId-$index'),
       initialValue: row.bindHost,
-      label: '监听地址'.tr,
+      label: (isRemote ? '请求的远端监听地址' : '本机监听地址').tr,
       showLabel: false,
       compact: true,
       items: [
         AppSelectOption(
           value: ForwardPort.loopbackBindHost,
-          child: Text('仅本机 (127.0.0.1)'.tr),
+          child: Text((isRemote ? '仅远端本机 (127.0.0.1)' : '仅本机 (127.0.0.1)').tr),
         ),
         AppSelectOption(
           value: ForwardPort.anyBindHost,
-          child: Text('所有网卡 (0.0.0.0)'.tr),
+          child: Text((isRemote ? '远端所有网卡 (0.0.0.0)' : '所有网卡 (0.0.0.0)').tr),
         ),
       ],
       onChanged: editable
@@ -1504,22 +1817,26 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
             }
           : null,
     );
-    final local = AppTextFormField(
+    final listenField = AppTextFormField(
       key: ValueKey('global-forward-local-$hostId-$index'),
-      controller: row.local,
+      controller: row.listen,
       enabled: editable,
       compact: true,
-      decoration: AppInputDecoration(hintText: '本地端口'.tr),
+      decoration: AppInputDecoration(hintText: (isRemote ? '远程端口' : '本地端口').tr),
       validator: (value) {
         if (row.isBlank) return null;
         final err = _validatePort(value);
         if (err != null) return err;
         final number = int.parse(value!.trim());
         return _rows
-                    .where((p) => int.tryParse(p.local.text.trim()) == number)
+                    .where(
+                      (p) =>
+                          p.direction == row.direction &&
+                          int.tryParse(p.listen.text.trim()) == number,
+                    )
                     .length >
                 1
-            ? '本地端口不能重复'.tr
+            ? (isRemote ? '远程监听端口不能重复' : '本地端口不能重复').tr
             : null;
       },
     );
@@ -1538,7 +1855,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
       controller: row.target,
       enabled: editable,
       compact: true,
-      decoration: AppInputDecoration(hintText: '目标端口'.tr),
+      decoration: AppInputDecoration(hintText: (isRemote ? '本地端口' : '远端端口').tr),
       validator: (value) => row.isBlank ? null : _validatePort(value),
     );
     final note = AppTextFormField(
@@ -1562,20 +1879,30 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
       mainAxisSize: MainAxisSize.min,
       children: [
         ValueListenableBuilder<TextEditingValue>(
-          valueListenable: row.local,
+          valueListenable: row.listen,
           builder: (context, value, _) {
             final port = int.tryParse(value.text.trim());
             if (port == null || port < 1 || port > 65535) {
               return const SizedBox(width: 26);
             }
+            final host = isRemote && row.bindHost == ForwardPort.anyBindHost
+                ? widget.host.hostname
+                : ForwardPort.loopbackBindHost;
+            final address = host.contains(':') && !host.startsWith('[')
+                ? '[$host]'
+                : host;
             return SizedBox(
               width: 26,
               height: 28,
               child: AppCopyButton(
-                key: ValueKey('global-forward-copy-$hostId-$port'),
-                text: '127.0.0.1:$port',
+                key: ValueKey(
+                  isRemote
+                      ? 'global-forward-copy-remote-$hostId-$port'
+                      : 'global-forward-copy-$hostId-$port',
+                ),
+                text: '$address:$port',
                 size: 13,
-                semanticLabel: '复制本地地址'.tr,
+                semanticLabel: (isRemote ? '复制远端监听地址' : '复制本地地址').tr,
               ),
             );
           },
@@ -1622,9 +1949,9 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      SizedBox(width: 142, child: bindHost),
+                      SizedBox(width: 152, child: bindHost),
                       const SizedBox(width: 6),
-                      SizedBox(width: 78, child: local),
+                      SizedBox(width: 78, child: listenField),
                       arrow,
                       Expanded(flex: 3, child: hostField),
                       const SizedBox(width: 6),
@@ -1657,7 +1984,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          SizedBox(width: 76, child: local),
+                          SizedBox(width: 76, child: listenField),
                           arrow,
                           Expanded(child: hostField),
                           const SizedBox(width: 6),
@@ -1677,7 +2004,7 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      SizedBox(width: 144, child: bindHost),
+                      SizedBox(width: 152, child: bindHost),
                       const SizedBox(width: 6),
                       Expanded(child: note),
                     ],
@@ -1732,4 +2059,34 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
       ),
     );
   }
+}
+
+class _DirectionCountPill extends StatelessWidget {
+  const _DirectionCountPill({
+    required this.label,
+    required this.accent,
+    this.bold = false,
+  });
+
+  final String label;
+  final Color accent;
+  final bool bold;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+    decoration: BoxDecoration(
+      color: accent.withValues(alpha: 0.14),
+      border: Border.all(color: accent.withValues(alpha: 0.35)),
+      borderRadius: BorderRadius.circular(4),
+    ),
+    child: Text(
+      label,
+      style: TextStyle(
+        fontSize: 11,
+        fontWeight: bold ? FontWeight.w600 : FontWeight.w500,
+        color: accent,
+      ),
+    ),
+  );
 }

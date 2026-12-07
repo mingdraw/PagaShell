@@ -18,6 +18,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 import 'package:pagashell/presentation/components/app_icon.dart';
 import 'package:pagashell/presentation/forward/port_forward_center_panel.dart';
+import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../support/fake_app_window.dart';
@@ -236,11 +237,11 @@ void main() {
 
     // 独立配置两服务的映射，检测到 13306 跨服务冲突。
     await globalForward.updateServicePorts('svc-a', const [
-      ForwardPort(localPort: 13306, targetPort: 3306, note: '研发 MySQL'),
+      ForwardPort.local(localPort: 13306, targetPort: 3306, note: '研发 MySQL'),
     ]);
     await globalForward.updateServicePorts('svc-b', const [
-      ForwardPort(localPort: 13306, targetPort: 3306, note: '测试 MySQL'),
-      ForwardPort(localPort: 16379, targetPort: 6379, note: '测试 Redis'),
+      ForwardPort.local(localPort: 13306, targetPort: 3306, note: '测试 MySQL'),
+      ForwardPort.local(localPort: 16379, targetPort: 6379, note: '测试 Redis'),
     ]);
     await tester.pumpAndSettle();
     expect(
@@ -376,4 +377,248 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets(
+    '端口转发中心清晰区分本地转发 (-L) 与远程转发 (-R)、支持同号独立配置、方向筛选、GatewayPorts 提示及复制地址',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<Object?, Object?>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final engine = _WidgetForwardEngine();
+      await tester.pumpWidget(
+        PagaShellApp(
+          binding: InMemoryBinding(
+            sshEngine: engine,
+            secretStore: InMemorySecretStore(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final hosts = Get.find<HostController>();
+      const svcA = Host(
+        id: 'svc-a',
+        name: '研发应用机',
+        hostname: '2001:db8::1',
+        username: 'ops',
+      );
+      const svcB = Host(
+        id: 'svc-b',
+        name: '纯本地库',
+        hostname: 'db-only.example.test',
+        username: 'ops',
+      );
+      const svcC = Host(id: 'svc-c', name: '新服务', hostname: 'new.example.test');
+      await hosts.save(svcA);
+      await hosts.savePassword(svcA.id, 'secret-a');
+      await hosts.save(svcB);
+      await hosts.savePassword(svcB.id, 'secret-b');
+      await hosts.save(svcC);
+
+      final globalForward = Get.find<GlobalPortForwardController>();
+      await globalForward.ready;
+      await globalForward.addService(svcA.id);
+      await globalForward.addService(svcB.id);
+      // svcA 同时配置相同端口 8080 的本地转发与远程转发，且远程转发监听 0.0.0.0；
+      // svcB 仅配置本地转发 5432。
+      await globalForward.updateServicePorts(svcA.id, const [
+        ForwardPort.local(localPort: 8080, targetPort: 80, note: '本地看远端'),
+        ForwardPort.remote(
+          remotePort: 8080,
+          bindHost: ForwardPort.anyBindHost,
+          targetPort: 3000,
+          note: '远端连本机',
+        ),
+      ]);
+      await globalForward.updateServicePorts(svcB.id, const [
+        ForwardPort.local(localPort: 5432, targetPort: 5432),
+      ]);
+
+      final sessions = Get.find<SessionController>();
+      sessions.openGlobalPortForward();
+      await tester.pumpAndSettle();
+
+      // 默认展开单一或全部检查：先展开 svcA。
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-svc-expand-svc-a')),
+      );
+      await tester.pumpAndSettle();
+
+      // 卡片头区分显示「本地 1」「远程 1」徽章，无跨服务冲突。
+      expect(find.text('本地 1'), findsWidgets);
+      expect(find.text('远程 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('global-forward-conflict-summary')),
+        findsNothing,
+      );
+
+      // 两个独立分区均可见，含各自的流量方向说明、GatewayPorts 提示与添加按钮。
+      expect(
+        find.byKey(const ValueKey('global-forward-section-local-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-section-remote-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-add-local-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-add-remote-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('GatewayPorts yes/clientspecified'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('远端监听地址是请求值'), findsOneWidget);
+
+      // 本地地址仍为回环地址，远端 IPv6 地址带方括号。
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-copy-svc-a-8080')),
+      );
+      await tester.pump();
+      expect(copiedText, '127.0.0.1:8080');
+      await tester.pump(const Duration(seconds: 2));
+
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-copy-remote-svc-a-8080')),
+      );
+      await tester.pump();
+      expect(copiedText, '[2001:db8::1]:8080');
+      await tester.pump(const Duration(seconds: 2));
+
+      // 通过界面按钮在 svcA 再新增一条远程转发（19000 -> 9000），验证持久化且不与本地冲突。
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-add-remote-svc-a')),
+      );
+      await tester.pumpAndSettle();
+      // 新增的远程行位于 _rows index 2。
+      await tester.enterText(
+        find.byKey(const ValueKey('global-forward-local-svc-a-2')),
+        '19000',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('global-forward-target-svc-a-2')),
+        '9000',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(globalForward.portsOf('svc-a').where((p) => p.isRemote).length, 2);
+
+      // 切换顶部「远程 -R」筛选：仅保留含远程转发的 svcA，隐藏只有本地转发的 svcB 与本地分区。
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-filter-remote')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('global-forward-svc-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-svc-svc-b')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-section-local-svc-a')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-section-remote-svc-a')),
+        findsOneWidget,
+      );
+
+      // 添加服务时保留远程筛选和搜索，仍能在新卡片中创建第一条远程规则。
+      final search = find.byKey(const ValueKey('global-forward-search'));
+      await tester.enterText(search, '19000');
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-add-service')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-pick-svc-svc-c')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('global-forward-section-local-svc-c')),
+        findsNothing,
+      );
+      final addRemote = find.byKey(
+        const ValueKey('global-forward-add-remote-svc-c'),
+      );
+      expect(addRemote, findsOneWidget);
+      await tester.ensureVisible(addRemote);
+      await tester.tap(addRemote);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('global-forward-local-svc-c-0')),
+        '19001',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('global-forward-target-svc-c-0')),
+        '9001',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(globalForward.portsOf(svcC.id), const [
+        ForwardPort.remote(remotePort: 19001, targetPort: 9001),
+      ]);
+      await tester.enterText(search, '');
+      await tester.pumpAndSettle();
+
+      // 切换为「本地 -L」筛选：svcA 与 svcB 均出现，仅显示本地分区。
+      await tester.tap(
+        find.byKey(const ValueKey('global-forward-filter-local')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('global-forward-svc-svc-a')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-svc-svc-b')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('global-forward-section-remote-svc-a')),
+        findsNothing,
+      );
+
+      // 切换回「全部」并确认界面不显示 -L / -R，再切英文语言验证核心本地化文案。
+      await tester.tap(find.byKey(const ValueKey('global-forward-filter-all')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('-L'), findsNothing);
+      expect(find.textContaining('-R'), findsNothing);
+      unawaited(Get.updateLocale(AppTranslations.englishLocale));
+      await tester.pumpAndSettle();
+      expect(find.text('Local Forward'), findsWidgets);
+      expect(find.text('Remote Forward'), findsWidgets);
+      expect(find.textContaining('-L'), findsNothing);
+      expect(find.textContaining('-R'), findsNothing);
+      expect(find.text('Add Local Forward'), findsWidgets);
+      expect(find.text('Add Remote Forward'), findsWidgets);
+      unawaited(Get.updateLocale(AppTranslations.defaultLocale));
+      await tester.pumpAndSettle();
+    },
+  );
 }

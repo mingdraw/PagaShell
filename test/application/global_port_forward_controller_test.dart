@@ -257,7 +257,11 @@ void main() {
 
     await env.controller.addService('svc-app');
     const ports = [
-      ForwardPort(localPort: 15432, targetHost: '10.0.2.5', targetPort: 5432),
+      ForwardPort.local(
+        localPort: 15432,
+        targetHost: '10.0.2.5',
+        targetPort: 5432,
+      ),
     ];
     await env.controller.updateServicePorts('svc-app', ports);
     expect(env.controller.portsOf('svc-app'), ports);
@@ -282,12 +286,12 @@ void main() {
           GlobalPortForwardServiceEntry(
             hostId: 'svc-db',
             ports: [
-              ForwardPort(
+              ForwardPort.local(
                 localPort: 13306,
                 targetHost: '10.0.1.2',
                 targetPort: 3306,
               ),
-              ForwardPort(
+              ForwardPort.local(
                 localPort: 16379,
                 targetHost: '10.0.1.3',
                 targetPort: 6379,
@@ -301,8 +305,8 @@ void main() {
 
     await env.controller.addService('svc-app');
     await env.controller.updateServicePorts('svc-app', const [
-      ForwardPort(localPort: 13306, targetPort: 3306),
-      ForwardPort(localPort: 18080, targetPort: 8080),
+      ForwardPort.local(localPort: 13306, targetPort: 3306),
+      ForwardPort.local(localPort: 18080, targetPort: 8080),
     ]);
     expect(env.controller.conflictingLocalPortCount, 1);
 
@@ -344,7 +348,7 @@ void main() {
 
     // 改掉冲突端口后可并行独立启动。
     await env.controller.updateServicePorts('svc-app', const [
-      ForwardPort(localPort: 23306, targetPort: 3306),
+      ForwardPort.local(localPort: 23306, targetPort: 3306),
     ]);
     await env.controller.startService('svc-app');
     await Future<void>.delayed(Duration.zero);
@@ -356,17 +360,27 @@ void main() {
     env.engine.sessions['svc-db']!.events.add(
       const PortForwardEvent(
         kind: 'connectionError',
-        localPort: 13306,
+        direction: ForwardPortDirection.local,
+        listenPort: 13306,
         message: 'connection refused',
       ),
     );
     await Future<void>.delayed(Duration.zero);
-    expect(env.controller.runtimeOf('svc-db').errorLocalPort, 13306);
+    expect(
+      env.controller
+          .runtimeOf('svc-db')
+          .hasPortError(ForwardPortDirection.local, 13306),
+      isTrue,
+    );
     env.engine.sessions['svc-db']!.events.add(
-      const PortForwardEvent(kind: 'connectionRecovered', localPort: 13306),
+      const PortForwardEvent(
+        kind: 'connectionRecovered',
+        direction: ForwardPortDirection.local,
+        listenPort: 13306,
+      ),
     );
     await Future<void>.delayed(Duration.zero);
-    expect(env.controller.runtimeOf('svc-db').errorLocalPort, isNull);
+    expect(env.controller.runtimeOf('svc-db').hasPortLevelError, isFalse);
 
     // 删除侧栏 SSH 服务前自动停止并清理中心配置。
     final dbSession = env.engine.sessions['svc-db']!;
@@ -386,7 +400,7 @@ void main() {
         services: [
           GlobalPortForwardServiceEntry(
             hostId: 'svc-db',
-            ports: [ForwardPort(localPort: 13306, targetPort: 3306)],
+            ports: [ForwardPort.local(localPort: 13306, targetPort: 3306)],
           ),
         ],
       ),
@@ -457,7 +471,7 @@ void main() {
         services: [
           GlobalPortForwardServiceEntry(
             hostId: 'svc-db',
-            ports: [ForwardPort(localPort: 13306, targetPort: 3306)],
+            ports: [ForwardPort.local(localPort: 13306, targetPort: 3306)],
           ),
         ],
       ),
@@ -475,5 +489,101 @@ void main() {
     expect(sessions.sessions, isEmpty);
     expect(env.controller.runningServiceCount, 1);
     expect(env.engine.sessions['svc-db']!.closed, isFalse);
+  });
+
+  test('混合本地与远程端口转发独立统计、互不冲突且按方向区分错误与恢复', () async {
+    final env = await _setup(
+      initialServices: const [_svcDb, _svcApp],
+      savedConfig: const GlobalPortForwardConfig(
+        services: [
+          GlobalPortForwardServiceEntry(
+            hostId: 'svc-db',
+            ports: [
+              ForwardPort.local(localPort: 8080, targetPort: 80),
+              ForwardPort.remote(remotePort: 8080, targetPort: 3000),
+            ],
+          ),
+          GlobalPortForwardServiceEntry(
+            hostId: 'svc-app',
+            ports: [ForwardPort.remote(remotePort: 8080, targetPort: 4000)],
+          ),
+        ],
+      ),
+    );
+    addTearDown(env.controller.onClose);
+
+    // 远程端口与本地端口或另一服务的远程端口同号均不触发本地冲突。
+    expect(env.controller.conflictingLocalPortCount, 0);
+
+    await env.controller.startService('svc-db');
+    await env.controller.startService('svc-app');
+    await Future<void>.delayed(Duration.zero);
+    expect(env.controller.runningServiceCount, 2);
+    expect(env.controller.runningMappingCount, 3);
+    expect(env.controller.runningLocalMappingCount, 1);
+    expect(env.controller.runningRemoteMappingCount, 2);
+
+    // 远程转发异常不影响同端口号的本地规则。
+    final session = env.engine.sessions['svc-db']!;
+    session.events.add(
+      const PortForwardEvent(
+        kind: 'connectionError',
+        direction: ForwardPortDirection.remote,
+        listenPort: 8080,
+        message: 'connection refused',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final runtime = env.controller.runtimeOf('svc-db');
+    expect(
+      runtime.portErrors[(ForwardPortDirection.remote, 8080)],
+      '远程端口 8080 的本地目标连接失败：connection refused',
+    );
+    expect(runtime.hasPortError(ForwardPortDirection.remote, 8080), isTrue);
+    expect(runtime.hasPortError(ForwardPortDirection.local, 8080), isFalse);
+
+    // 同号本地规则再出现故障，两个错误需要同时保留。
+    session.events.add(
+      const PortForwardEvent(
+        kind: 'connectionError',
+        direction: ForwardPortDirection.local,
+        listenPort: 8080,
+        message: 'channel refused',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(env.controller.runtimeOf('svc-db').portErrors, {
+      (ForwardPortDirection.local, 8080): '本地端口 8080 的目标连接失败：channel refused',
+      (ForwardPortDirection.remote, 8080):
+          '远程端口 8080 的本地目标连接失败：connection refused',
+    });
+
+    // 后失败的本地规则恢复后，远程规则仍异常，整张服务卡仍处于部分异常。
+    session.events.add(
+      const PortForwardEvent(
+        kind: 'connectionRecovered',
+        direction: ForwardPortDirection.local,
+        listenPort: 8080,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(env.controller.runtimeOf('svc-db').portErrors.keys, [
+      (ForwardPortDirection.remote, 8080),
+    ]);
+    expect(env.controller.errorPortServiceCount, 1);
+
+    // 同方向同端口的恢复事件清除错误。
+    session.events.add(
+      const PortForwardEvent(
+        kind: 'connectionRecovered',
+        direction: ForwardPortDirection.remote,
+        listenPort: 8080,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(env.controller.runtimeOf('svc-db').portErrors, isEmpty);
+    expect(env.controller.errorPortServiceCount, 0);
+
+    await env.controller.shutdownForExit();
   });
 }

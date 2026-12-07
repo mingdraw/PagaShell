@@ -1,7 +1,22 @@
-/// 通过 SSH 服务将目标 TCP 地址和端口映射到本地监听端口。
+/// SSH 端口转发方向：本地转发（`-L`）或远程转发（`-R`）。
+enum ForwardPortDirection {
+  local,
+  remote;
+
+  bool get isLocal => this == local;
+  bool get isRemote => this == remote;
+
+  String get wireName => isRemote ? 'remote' : 'local';
+
+  static ForwardPortDirection fromWire(String? raw) =>
+      raw?.trim().toLowerCase() == 'remote' ? remote : local;
+}
+
+/// 通过 SSH 服务配置单条 TCP 端口转发规则（本地转发 `-L` 或远程转发 `-R`）。
 class ForwardPort {
   const ForwardPort({
-    required this.localPort,
+    this.direction = ForwardPortDirection.local,
+    required this.listenPort,
     this.bindHost = loopbackBindHost,
     this.targetHost = '127.0.0.1',
     required this.targetPort,
@@ -9,28 +24,69 @@ class ForwardPort {
     this.note = '',
   });
 
+  /// 本地转发（`-L`）：本机监听 [localPort] 并经 SSH 转发至远端 [targetHost]:[targetPort]。
+  const ForwardPort.local({
+    required int localPort,
+    String bindHost = loopbackBindHost,
+    String targetHost = '127.0.0.1',
+    required int targetPort,
+    bool enabled = true,
+    String note = '',
+  }) : this(
+         direction: ForwardPortDirection.local,
+         listenPort: localPort,
+         bindHost: bindHost,
+         targetHost: targetHost,
+         targetPort: targetPort,
+         enabled: enabled,
+         note: note,
+       );
+
+  /// 远程转发（`-R`）：远端 SSH 服务监听 [remotePort] 并经隧道转发至本机侧 [targetHost]:[targetPort]。
+  const ForwardPort.remote({
+    required int remotePort,
+    String bindHost = loopbackBindHost,
+    String targetHost = '127.0.0.1',
+    required int targetPort,
+    bool enabled = true,
+    String note = '',
+  }) : this(
+         direction: ForwardPortDirection.remote,
+         listenPort: remotePort,
+         bindHost: bindHost,
+         targetHost: targetHost,
+         targetPort: targetPort,
+         enabled: enabled,
+         note: note,
+       );
+
   static const loopbackBindHost = '127.0.0.1';
   static const anyBindHost = '0.0.0.0';
   static const allowedBindHosts = [loopbackBindHost, anyBindHost];
 
-  final int localPort;
+  final ForwardPortDirection direction;
+  final int listenPort;
   final String bindHost;
   final String targetHost;
   final int targetPort;
   final bool enabled;
   final String note;
 
+  bool get isLocal => direction.isLocal;
+  bool get isRemote => direction.isRemote;
   bool get isWildcardBind => bindHost == anyBindHost;
 
   ForwardPort copyWith({
-    int? localPort,
+    ForwardPortDirection? direction,
+    int? listenPort,
     String? bindHost,
     String? targetHost,
     int? targetPort,
     bool? enabled,
     String? note,
   }) => ForwardPort(
-    localPort: localPort ?? this.localPort,
+    direction: direction ?? this.direction,
+    listenPort: listenPort ?? this.listenPort,
     bindHost: bindHost ?? this.bindHost,
     targetHost: targetHost ?? this.targetHost,
     targetPort: targetPort ?? this.targetPort,
@@ -39,7 +95,8 @@ class ForwardPort {
   );
 
   Map<String, Object> toJson() => {
-    'localPort': localPort,
+    if (isRemote) 'direction': direction.wireName,
+    if (isRemote) 'remotePort': listenPort else 'localPort': listenPort,
     if (bindHost != loopbackBindHost) 'bindHost': bindHost,
     'targetHost': targetHost,
     'targetPort': targetPort,
@@ -48,13 +105,20 @@ class ForwardPort {
   };
 
   factory ForwardPort.fromJson(Map<String, dynamic> json) {
+    final direction = ForwardPortDirection.fromWire(
+      json['direction'] as String?,
+    );
     final rawBindHost = (json['bindHost'] as String?)?.trim();
     final bindHost = rawBindHost == null || rawBindHost.isEmpty
         ? loopbackBindHost
         : rawBindHost;
     final rawNote = json['note'];
+    final listenPort = direction.isRemote
+        ? (json['remotePort'] ?? json['listenPort'] ?? json['localPort'])
+        : (json['localPort'] ?? json['listenPort']);
     return ForwardPort(
-      localPort: json['localPort'] as int,
+      direction: direction,
+      listenPort: listenPort as int,
       bindHost: bindHost,
       targetHost: json['targetHost'] as String? ?? '127.0.0.1',
       targetPort: json['targetPort'] as int,
@@ -73,16 +137,17 @@ class ForwardPort {
       }
     }
     final localPorts = <int>{};
+    final remotePorts = <int>{};
     for (final port in ports) {
       if (port.bindHost != loopbackBindHost && port.bindHost != anyBindHost) {
-        throw StateError('请填写有效的本地监听地址');
+        throw StateError(port.isRemote ? '请填写有效的远端监听地址' : '请填写有效的本地监听地址');
       }
       if (port.targetHost.trim().isEmpty ||
           RegExp(r'\s|[/\\]').hasMatch(port.targetHost)) {
         throw StateError('请填写有效的目标地址');
       }
-      if (port.localPort < 1 ||
-          port.localPort > 65535 ||
+      if (port.listenPort < 1 ||
+          port.listenPort > 65535 ||
           port.targetPort < 1 ||
           port.targetPort > 65535) {
         throw StateError('请填写有效的端口（1-65535）');
@@ -92,8 +157,14 @@ class ForwardPort {
           port.note.contains('\r')) {
         throw StateError('备注长度不能超过 200 个字符');
       }
-      if (!localPorts.add(port.localPort)) {
-        throw StateError('本地端口不能重复');
+      if (port.isRemote) {
+        if (!remotePorts.add(port.listenPort)) {
+          throw StateError('远程监听端口不能重复');
+        }
+      } else {
+        if (!localPorts.add(port.listenPort)) {
+          throw StateError('本地端口不能重复');
+        }
       }
     }
   }
@@ -101,7 +172,8 @@ class ForwardPort {
   @override
   bool operator ==(Object other) =>
       other is ForwardPort &&
-      other.localPort == localPort &&
+      other.direction == direction &&
+      other.listenPort == listenPort &&
       other.bindHost == bindHost &&
       other.targetHost == targetHost &&
       other.targetPort == targetPort &&
@@ -109,6 +181,13 @@ class ForwardPort {
       other.note == note;
 
   @override
-  int get hashCode =>
-      Object.hash(localPort, bindHost, targetHost, targetPort, enabled, note);
+  int get hashCode => Object.hash(
+    direction,
+    listenPort,
+    bindHost,
+    targetHost,
+    targetPort,
+    enabled,
+    note,
+  );
 }

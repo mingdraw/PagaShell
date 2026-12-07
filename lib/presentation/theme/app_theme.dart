@@ -80,6 +80,16 @@ abstract final class AppTheme {
       ? const Color(0xFF93C5FD)
       : const Color(0xFF1D4ED8);
 
+  static Color localForwardAccent(BuildContext context) =>
+      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
+      ? const Color(0xFF60A5FA)
+      : const Color(0xFF2563EB);
+
+  static Color remoteForwardAccent(BuildContext context) =>
+      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
+      ? const Color(0xFFC084FC)
+      : const Color(0xFF7C3AED);
+
   static const double sessionPaneTopMargin = 4;
   static const double sessionTabBarHeight =
       windowHeaderHeight - sessionPaneTopMargin;

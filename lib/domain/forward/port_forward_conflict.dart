@@ -47,7 +47,8 @@ class RunningPortForwardConflict {
   final String occupyingHostName;
 }
 
-/// 检测不同 SSH 服务的已启用端口映射之间是否存在本地端口冲突（含 127.0.0.1 与 0.0.0.0 交叉占用）。
+/// 检测不同 SSH 服务的已启用本地端口映射之间是否存在本地端口冲突（含 127.0.0.1 与 0.0.0.0 交叉占用）。
+/// 远程端口转发监听在远端 SSH 服务器上，不占用本机端口，因此不参与跨服务本地端口冲突检测。
 List<PortForwardConflict> detectPortForwardConflicts(
   List<PortForwardServiceSnapshot> services,
 ) {
@@ -56,8 +57,8 @@ List<PortForwardConflict> detectPortForwardConflicts(
   for (final service in services) {
     for (var index = 0; index < service.ports.length; index++) {
       final port = service.ports[index];
-      if (!port.enabled) continue;
-      (claimants[port.localPort] ??= []).add((
+      if (!port.enabled || !port.isLocal) continue;
+      (claimants[port.listenPort] ??= []).add((
         hostId: service.hostId,
         hostName: service.hostName,
         portIndex: index,
@@ -98,7 +99,7 @@ List<PortForwardConflict> detectPortForwardConflicts(
 int countConflictingLocalPorts(List<PortForwardConflict> conflicts) =>
     {for (final conflict in conflicts) conflict.localPort}.length;
 
-/// 启动前检查目标 SSH 服务的已启用本地端口是否已被其他活跃服务占用。
+/// 启动前检查目标 SSH 服务的已启用本地转发端口是否已被其他活跃服务占用。
 RunningPortForwardConflict? findRunningPortConflict({
   required String targetHostId,
   required List<ForwardPort> targetPorts,
@@ -106,15 +107,17 @@ RunningPortForwardConflict? findRunningPortConflict({
 }) {
   final enabledLocalPorts = {
     for (final port in targetPorts)
-      if (port.enabled) port.localPort,
+      if (port.enabled && port.isLocal) port.listenPort,
   };
   if (enabledLocalPorts.isEmpty) return null;
   for (final service in services) {
     if (!service.active || service.hostId == targetHostId) continue;
     for (final port in service.ports) {
-      if (port.enabled && enabledLocalPorts.contains(port.localPort)) {
+      if (port.enabled &&
+          port.isLocal &&
+          enabledLocalPorts.contains(port.listenPort)) {
         return RunningPortForwardConflict(
-          localPort: port.localPort,
+          localPort: port.listenPort,
           occupyingHostId: service.hostId,
           occupyingHostName: service.hostName,
         );

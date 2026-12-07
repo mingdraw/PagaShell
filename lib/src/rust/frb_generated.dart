@@ -3563,7 +3563,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           },
           codec: SseCodec(
             decodeSuccessData: sse_decode_unit,
-            decodeErrorData: sse_decode_AnyhowException,
+            decodeErrorData: null,
           ),
           constMeta: kCrateApiSshSshStartPortForwardsConstMeta,
           argValues: [sessionId, ports, output],
@@ -4518,6 +4518,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection dco_decode_box_autoadd_forward_port_direction(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_forward_port_direction(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_i_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -4790,16 +4798,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection dco_decode_forward_port_direction(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return ForwardPortDirection.values[raw as int];
+  }
+
+  @protected
   ForwardPortSpec dco_decode_forward_port_spec(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
     return ForwardPortSpec(
-      localPort: dco_decode_u_16(arr[0]),
-      targetHost: dco_decode_String(arr[1]),
-      targetPort: dco_decode_u_16(arr[2]),
-      bindHost: dco_decode_String(arr[3]),
+      direction: dco_decode_forward_port_direction(arr[0]),
+      listenPort: dco_decode_u_16(arr[1]),
+      targetHost: dco_decode_String(arr[2]),
+      targetPort: dco_decode_u_16(arr[3]),
+      bindHost: dco_decode_String(arr[4]),
     );
   }
 
@@ -4956,6 +4971,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection? dco_decode_opt_box_autoadd_forward_port_direction(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_forward_port_direction(raw);
+  }
+
+  @protected
   int? dco_decode_opt_box_autoadd_i_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_i_16(raw);
@@ -5016,12 +5041,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PortForwardEvent dco_decode_port_forward_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return PortForwardEvent(
       kind: dco_decode_String(arr[0]),
-      localPort: dco_decode_opt_box_autoadd_u_16(arr[1]),
-      message: dco_decode_opt_String(arr[2]),
+      direction: dco_decode_opt_box_autoadd_forward_port_direction(arr[1]),
+      listenPort: dco_decode_opt_box_autoadd_u_16(arr[2]),
+      message: dco_decode_opt_String(arr[3]),
     );
   }
 
@@ -5386,6 +5412,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection sse_decode_box_autoadd_forward_port_direction(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_forward_port_direction(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_i_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_16(deserializer));
@@ -5719,14 +5753,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection sse_decode_forward_port_direction(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return ForwardPortDirection.values[inner];
+  }
+
+  @protected
   ForwardPortSpec sse_decode_forward_port_spec(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_localPort = sse_decode_u_16(deserializer);
+    var var_direction = sse_decode_forward_port_direction(deserializer);
+    var var_listenPort = sse_decode_u_16(deserializer);
     var var_targetHost = sse_decode_String(deserializer);
     var var_targetPort = sse_decode_u_16(deserializer);
     var var_bindHost = sse_decode_String(deserializer);
     return ForwardPortSpec(
-      localPort: var_localPort,
+      direction: var_direction,
+      listenPort: var_listenPort,
       targetHost: var_targetHost,
       targetPort: var_targetPort,
       bindHost: var_bindHost,
@@ -5998,6 +6043,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ForwardPortDirection? sse_decode_opt_box_autoadd_forward_port_direction(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_forward_port_direction(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int? sse_decode_opt_box_autoadd_i_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -6099,11 +6157,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PortForwardEvent sse_decode_port_forward_event(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_kind = sse_decode_String(deserializer);
-    var var_localPort = sse_decode_opt_box_autoadd_u_16(deserializer);
+    var var_direction = sse_decode_opt_box_autoadd_forward_port_direction(
+      deserializer,
+    );
+    var var_listenPort = sse_decode_opt_box_autoadd_u_16(deserializer);
     var var_message = sse_decode_opt_String(deserializer);
     return PortForwardEvent(
       kind: var_kind,
-      localPort: var_localPort,
+      direction: var_direction,
+      listenPort: var_listenPort,
       message: var_message,
     );
   }
@@ -6563,6 +6625,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_forward_port_direction(
+    ForwardPortDirection self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_forward_port_direction(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_16(self, serializer);
@@ -6841,12 +6912,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_forward_port_direction(
+    ForwardPortDirection self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_forward_port_spec(
     ForwardPortSpec self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_u_16(self.localPort, serializer);
+    sse_encode_forward_port_direction(self.direction, serializer);
+    sse_encode_u_16(self.listenPort, serializer);
     sse_encode_String(self.targetHost, serializer);
     sse_encode_u_16(self.targetPort, serializer);
     sse_encode_String(self.bindHost, serializer);
@@ -7106,6 +7187,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_forward_port_direction(
+    ForwardPortDirection? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_forward_port_direction(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_i_16(int? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -7201,7 +7295,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.kind, serializer);
-    sse_encode_opt_box_autoadd_u_16(self.localPort, serializer);
+    sse_encode_opt_box_autoadd_forward_port_direction(
+      self.direction,
+      serializer,
+    );
+    sse_encode_opt_box_autoadd_u_16(self.listenPort, serializer);
     sse_encode_opt_String(self.message, serializer);
   }
 

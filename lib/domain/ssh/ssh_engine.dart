@@ -133,9 +133,16 @@ abstract interface class PortForwardSession {
 }
 
 class PortForwardEvent {
-  const PortForwardEvent({required this.kind, this.localPort, this.message});
+  const PortForwardEvent({
+    required this.kind,
+    this.direction,
+    this.listenPort,
+    this.message,
+  });
+
   final String kind;
-  final int? localPort;
+  final ForwardPortDirection? direction;
+  final int? listenPort;
   final String? message;
 }
 

@@ -10,7 +10,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'terminal.dart';
 
 // These functions are ignored because they are not marked as `pub`: `attach`, `default_shell`, `monitor_child`, `open_terminal`, `open`, `run_frames`, `run_terminal`, `size`, `spawn_unix_io`, `terminal`, `unix_io`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `LocalTerminal`, `PtyProcess`, `Renderer`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `LocalTerminal`, `PtyProcess`, `Renderer`, `TerminalSize`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `from`
 
 Future<int> localTerminalOpen({required int cols, required int rows}) => RustLib
     .instance

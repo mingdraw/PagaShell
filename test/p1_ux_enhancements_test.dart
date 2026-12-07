@@ -935,7 +935,11 @@ void main() {
     await globalForward.ready;
     await globalForward.addService(sshService.id);
     await globalForward.updateServicePorts(sshService.id, const [
-      ForwardPort(localPort: 5432, targetHost: '127.0.0.1', targetPort: 5432),
+      ForwardPort.local(
+        localPort: 5432,
+        targetHost: '127.0.0.1',
+        targetPort: 5432,
+      ),
     ]);
 
     // 端口转发中心复制本地地址。

@@ -814,7 +814,7 @@ void main() {
           services: [
             GlobalPortForwardServiceEntry(
               hostId: 'svc-a',
-              ports: [ForwardPort(localPort: 13306, targetPort: 3306)],
+              ports: [ForwardPort.local(localPort: 13306, targetPort: 3306)],
             ),
           ],
         ),
@@ -902,6 +902,24 @@ void main() {
       );
       expect(globalForward.runningServiceCount, 0);
       expect(globalController.buildTrayState().hasActiveServices, isFalse);
+
+      // 混合/远程转发在托盘中使用 L: / R: 区分方向。
+      await globalForward.updateServicePorts('svc-a', const [
+        ForwardPort.local(localPort: 13306, targetPort: 3306),
+        ForwardPort.remote(remotePort: 8080, targetPort: 3000),
+      ]);
+      final mixedMenu = globalController.buildTrayState().items.firstWhere(
+        (i) => i.label == '端口转发（未运行）',
+      );
+      expect(
+        mixedMenu.children.any(
+          (c) =>
+              c.id ==
+                  '${SystemTrayController.globalForwardServicePrefix}svc-a' &&
+              c.label == '研发数据库机 (L:13306, R:8080)',
+        ),
+        isTrue,
+      );
     } finally {
       await globalController.disposeTray();
       globalForward.onClose();

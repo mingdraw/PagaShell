@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -277,6 +278,15 @@ impl Drop for FrameAckRegistration {
     }
 }
 
+struct IncomingRemoteForward {
+    channel: russh::Channel<client::Msg>,
+    connected_port: u32,
+    originator_is_loopback: bool,
+    reply: client::ChannelOpenHandle,
+}
+
+type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
+
 struct SessionEntry {
     // 认证需要独占访问；已认证连接的开通道和 disconnect 均只需共享访问。
     // 慢速 exec 通道不能挡住其他通道及退出时发送 disconnect。
@@ -286,6 +296,8 @@ struct SessionEntry {
     shell_task: Option<JoinHandle<()>>,
     pending_terminal_size: Option<(u32, u32)>,
     forwards: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    forwards_starting: bool,
+    remote_forwards: RemoteForwardSink,
     sftp_metadata: Arc<Mutex<Option<Arc<SftpSession>>>>,
     status_cache: Arc<Mutex<StatusSampleCache>>,
     sudo_probe_after: [Option<tokio::time::Instant>; 2],
@@ -312,6 +324,7 @@ struct PendingSession {
     fingerprint: String,
     authenticating: bool,
     cancelled: Arc<Notify>,
+    remote_forwards: RemoteForwardSink,
 }
 
 static PENDING_SESSIONS: LazyLock<Mutex<HashMap<u32, PendingSession>>> =
@@ -319,6 +332,7 @@ static PENDING_SESSIONS: LazyLock<Mutex<HashMap<u32, PendingSession>>> =
 
 struct PinningHandler {
     key: Arc<Mutex<Option<PublicKey>>>,
+    remote_forwards: RemoteForwardSink,
 }
 
 impl client::Handler for PinningHandler {
@@ -338,6 +352,48 @@ impl client::Handler for PinningHandler {
                 Ok(true)
             }
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let sender = self.remote_forwards.read().unwrap().clone();
+        let Some(tx) = sender else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        match tx.try_send(IncomingRemoteForward {
+            channel,
+            connected_port,
+            originator_is_loopback: originator_address
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback()),
+            reply,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(incoming)) => {
+                incoming
+                    .reply
+                    .reject(russh::ChannelOpenFailure::ResourceShortage)
+                    .await;
+            }
+            Err(mpsc::error::TrySendError::Closed(incoming)) => {
+                incoming
+                    .reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -441,9 +497,13 @@ async fn handshake(
     });
 
     let key = Arc::new(Mutex::new(None));
+    let remote_forwards: RemoteForwardSink = Arc::new(std::sync::RwLock::new(None));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let handle = tokio::time::timeout_at(deadline, async {
-        let handler = PinningHandler { key: key.clone() };
+        let handler = PinningHandler {
+            key: key.clone(),
+            remote_forwards: remote_forwards.clone(),
+        };
         if let Some(gateway) = page_gateway {
             let stream = crate::page::connect(gateway, &host, port, deadline).await?;
             client::connect_stream(config, stream, handler)
@@ -500,6 +560,7 @@ async fn handshake(
             fingerprint,
             authenticating: false,
             cancelled: Arc::new(Notify::new()),
+            remote_forwards,
         },
     );
     let id = result.session_id;
@@ -694,6 +755,8 @@ async fn authenticate(
             shell_task: None,
             pending_terminal_size: None,
             forwards: None,
+            forwards_starting: false,
+            remote_forwards: entry.remote_forwards,
             sftp_metadata: Arc::default(),
             status_cache: Arc::default(),
             sudo_probe_after: [None; 2],
@@ -1381,6 +1444,7 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
     if let Some(entry) = entry {
         super::agent_ops::close_session(session_id);
         super::docker::close_logs_for_session(session_id).await;
+        *entry.remote_forwards.write().unwrap() = None;
         if let Some((cancel, mut task)) = entry.forwards {
             let _ = cancel.send(true);
             if tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -1407,30 +1471,46 @@ const FORWARD_BUFFER: usize = 64 * 1024;
 const MAX_FORWARD_CONNECTIONS: usize = 256;
 const FORWARD_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 本地监听支持仅本机（127.0.0.1）或所有 IPv4 网卡（0.0.0.0）。
+/// 端口转发方向：Local（`-L`，本机监听 → 远端目标）或 Remote（`-R`，远端监听 → 本地目标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForwardPortDirection {
+    Local,
+    Remote,
+}
+
+/// 监听地址支持仅本机（127.0.0.1）或所有 IPv4 网卡（0.0.0.0）。
 #[derive(Clone)]
 pub struct ForwardPortSpec {
-    pub local_port: u16,
+    pub direction: ForwardPortDirection,
+    pub listen_port: u16,
     pub target_host: String,
     pub target_port: u16,
     pub bind_host: String,
 }
 
+#[derive(Clone)]
 pub struct PortForwardEvent {
     /// ready: 所有端口已监听；connectionRecovered: 失败端口后续建连成功；
     /// connectionError: 单次目标连接建立失败；closed: 隧道结束。
     pub kind: String,
-    pub local_port: Option<u16>,
+    pub direction: Option<ForwardPortDirection>,
+    pub listen_port: Option<u16>,
     pub message: Option<String>,
 }
 
-/// 一条专用 SSH 会话上的多端口转发。任一 bind 失败时不保留部分监听。
+/// 一条专用 SSH 会话上的多端口转发（支持同时配置 `-L` 本地转发与 `-R` 远程转发）。
+/// 任一本地 bind 或远端 `tcpip-forward` 失败时不保留部分监听，并通过错误流上报 Dart。
 pub async fn ssh_start_port_forwards(
     session_id: u32,
     ports: Vec<ForwardPortSpec>,
     output: StreamSink<PortForwardEvent>,
-) -> Result<()> {
-    start_port_forwards(session_id, ports, move |event| output.add(event).is_ok()).await
+) {
+    let sink = output.clone();
+    if let Err(error) =
+        start_port_forwards(session_id, ports, move |event| sink.add(event).is_ok()).await
+    {
+        let _ = output.add_error(error);
+    }
 }
 
 async fn start_port_forwards(
@@ -1438,48 +1518,202 @@ async fn start_port_forwards(
     ports: Vec<ForwardPortSpec>,
     emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,
 ) -> Result<()> {
-    let bound = bind_forward_ports(ports).await?;
+    let (local_specs, remote_specs) = validate_forward_specs(ports)?;
+
+    let (handle, remote_forwards_sink) = {
+        let mut sessions = SESSIONS.lock().await;
+        let entry = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| anyhow!("会话已关闭"))?;
+        if entry.forwards.is_some() || entry.forwards_starting {
+            return Err(anyhow!("端口转发已启动"));
+        }
+        entry.forwards_starting = true;
+        (entry.handle.clone(), entry.remote_forwards.clone())
+    };
+
+    let bound_local = match bind_local_forward_ports(local_specs).await {
+        Ok(bound) => bound,
+        Err(error) => {
+            clear_forwards_starting(session_id).await;
+            return Err(error);
+        }
+    };
+
+    let (remote_rx, registered_remote) = if remote_specs.is_empty() {
+        (None, Vec::new())
+    } else {
+        let (tx, rx) = mpsc::channel(MAX_FORWARD_CONNECTIONS);
+        *remote_forwards_sink.write().unwrap() = Some(tx);
+        match register_remote_forwards(&handle, remote_specs).await {
+            Ok(registered) => (Some(rx), registered),
+            Err(error) => {
+                *remote_forwards_sink.write().unwrap() = None;
+                drop(rx);
+                drop(bound_local);
+                clear_forwards_starting(session_id).await;
+                return Err(error);
+            }
+        }
+    };
+
     let mut sessions = SESSIONS.lock().await;
-    let entry = sessions
-        .get_mut(&session_id)
-        .ok_or_else(|| anyhow!("会话已关闭"))?;
-    if entry.forwards.is_some() {
-        return Err(anyhow!("端口转发已启动"));
-    }
-    entry.forwards = Some(spawn_port_forwards(bound, entry.handle.clone(), emit));
+    let Some(entry) = sessions.get_mut(&session_id) else {
+        drop(sessions);
+        *remote_forwards_sink.write().unwrap() = None;
+        drop(remote_rx);
+        cancel_remote_forwards(&handle, &registered_remote).await;
+        drop(bound_local);
+        return Err(anyhow!("会话已关闭"));
+    };
+    entry.forwards_starting = false;
+    entry.forwards = Some(spawn_port_forwards(
+        bound_local,
+        registered_remote,
+        remote_rx,
+        remote_forwards_sink,
+        handle,
+        emit,
+    ));
     Ok(())
 }
 
-async fn bind_forward_ports(
+async fn clear_forwards_starting(session_id: u32) {
+    if let Some(entry) = SESSIONS.lock().await.get_mut(&session_id) {
+        entry.forwards_starting = false;
+    }
+}
+
+fn validate_forward_specs(
     ports: Vec<ForwardPortSpec>,
-) -> Result<Vec<(TcpListener, ForwardPortSpec)>> {
-    let mut seen = HashSet::new();
+) -> Result<(Vec<ForwardPortSpec>, Vec<ForwardPortSpec>)> {
     if ports.is_empty() {
         return Err(anyhow!("请配置至少一组端口映射"));
     }
-    let mut bound = Vec::new();
-    for port in ports {
-        if port.local_port == 0 || port.target_port == 0 || port.target_host.trim().is_empty() {
+    let mut seen_local = HashSet::new();
+    let mut seen_remote = HashSet::new();
+    let mut local_specs = Vec::new();
+    let mut remote_specs = Vec::new();
+    for mut port in ports {
+        if port.listen_port == 0 || port.target_port == 0 || port.target_host.trim().is_empty() {
             return Err(anyhow!("请填写有效的目标地址和端口（1-65535）"));
         }
-        if !seen.insert(port.local_port) {
-            return Err(anyhow!("本地端口不能重复"));
-        }
+        port.target_host = port.target_host.trim().to_owned();
         let bind_host = match port.bind_host.trim() {
-            "" | "127.0.0.1" => "127.0.0.1",
-            "0.0.0.0" => "0.0.0.0",
-            _ => return Err(anyhow!("请填写有效的本地监听地址")),
+            "" | "127.0.0.1" => "127.0.0.1".to_owned(),
+            "0.0.0.0" => "0.0.0.0".to_owned(),
+            _ => {
+                return Err(anyhow!(match port.direction {
+                    ForwardPortDirection::Local => "请填写有效的本地监听地址",
+                    ForwardPortDirection::Remote => "请填写有效的远端监听地址",
+                }))
+            }
         };
-        let listener = TcpListener::bind((bind_host, port.local_port))
+        port.bind_host = bind_host;
+        match port.direction {
+            ForwardPortDirection::Local => {
+                if !seen_local.insert(port.listen_port) {
+                    return Err(anyhow!("本地端口不能重复"));
+                }
+                local_specs.push(port);
+            }
+            ForwardPortDirection::Remote => {
+                if !seen_remote.insert(port.listen_port) {
+                    return Err(anyhow!("远程监听端口不能重复"));
+                }
+                remote_specs.push(port);
+            }
+        }
+    }
+    Ok((local_specs, remote_specs))
+}
+
+async fn bind_local_forward_ports(
+    ports: Vec<ForwardPortSpec>,
+) -> Result<Vec<(TcpListener, ForwardPortSpec)>> {
+    let mut bound = Vec::with_capacity(ports.len());
+    for port in ports {
+        let listener = TcpListener::bind((port.bind_host.as_str(), port.listen_port))
             .await
-            .map_err(|_| anyhow!("无法监听本地端口 {}，请检查端口占用或权限", port.local_port))?;
+            .map_err(|_| {
+                anyhow!(
+                    "无法监听本地端口 {}，请检查端口占用或权限",
+                    port.listen_port
+                )
+            })?;
         bound.push((listener, port));
     }
     Ok(bound)
 }
 
+fn remote_bind_error(port: u16, error: russh::Error) -> anyhow::Error {
+    match error {
+        russh::Error::Disconnect | russh::Error::SendError => anyhow!(SSH_CONNECTION_CLOSED),
+        _ => anyhow!(
+            "无法在远端监听端口 {port}，请检查远端端口占用或 SSH 服务器的 AllowTcpForwarding 配置"
+        ),
+    }
+}
+
+async fn register_remote_forwards(
+    handle: &Arc<RwLock<Handle<PinningHandler>>>,
+    remote_specs: Vec<ForwardPortSpec>,
+) -> Result<Vec<ForwardPortSpec>> {
+    let mut registered = Vec::with_capacity(remote_specs.len());
+    for spec in remote_specs {
+        let result = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
+            let guard = handle.read().await;
+            if guard.is_closed() {
+                return Err(anyhow!(SSH_CONNECTION_CLOSED));
+            }
+            guard
+                .tcpip_forward(spec.bind_host.clone(), u32::from(spec.listen_port))
+                .await
+                .map_err(|err| remote_bind_error(spec.listen_port, err))?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => registered.push(spec),
+            Ok(Err(error)) => {
+                cancel_remote_forwards(handle, &registered).await;
+                return Err(error);
+            }
+            Err(_) => {
+                cancel_remote_forwards(handle, &registered).await;
+                return Err(anyhow!("请求远端监听端口 {} 超时", spec.listen_port));
+            }
+        }
+    }
+    Ok(registered)
+}
+
+async fn cancel_remote_forwards(
+    handle: &Arc<RwLock<Handle<PinningHandler>>>,
+    registered: &[ForwardPortSpec],
+) {
+    if registered.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(SSH_CLEANUP_TIMEOUT, async {
+        let guard = handle.read().await;
+        if guard.is_closed() {
+            return;
+        }
+        for spec in registered {
+            let _ = guard
+                .cancel_tcpip_forward(spec.bind_host.clone(), u32::from(spec.listen_port))
+                .await;
+        }
+    })
+    .await;
+}
+
 fn spawn_port_forwards(
-    bound: Vec<(TcpListener, ForwardPortSpec)>,
+    bound_local: Vec<(TcpListener, ForwardPortSpec)>,
+    registered_remote: Vec<ForwardPortSpec>,
+    remote_rx: Option<mpsc::Receiver<IncomingRemoteForward>>,
+    remote_forwards_sink: RemoteForwardSink,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
     emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
@@ -1489,7 +1723,7 @@ fn spawn_port_forwards(
     let slots = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
     let task = tokio::spawn(async move {
         let mut listeners = JoinSet::new();
-        for (listener, port) in bound {
+        for (listener, port) in bound_local {
             let handle = handle.clone();
             let emit = emit.clone();
             let cancelled = cancelled.clone();
@@ -1498,9 +1732,19 @@ fn spawn_port_forwards(
                 listener, port, handle, cancelled, slots, emit,
             ));
         }
+        if let Some(incoming) = remote_rx {
+            listeners.spawn(remote_forward_dispatcher(
+                incoming,
+                registered_remote.clone(),
+                cancelled.clone(),
+                slots.clone(),
+                emit.clone(),
+            ));
+        }
         if emit(PortForwardEvent {
             kind: "ready".into(),
-            local_port: None,
+            direction: None,
+            listen_port: None,
             message: None,
         }) {
             let monitor = async {
@@ -1521,11 +1765,14 @@ fn spawn_port_forwards(
                 _ = monitor => {},
             }
         }
+        *remote_forwards_sink.write().unwrap() = None;
         let _ = stop.send(true);
         while listeners.join_next().await.is_some() {}
+        cancel_remote_forwards(&handle, &registered_remote).await;
         emit(PortForwardEvent {
             kind: "closed".into(),
-            local_port: None,
+            direction: None,
+            listen_port: None,
             message: None,
         });
     });
@@ -1562,7 +1809,8 @@ async fn forward_listener(
                     has_error.store(true, Ordering::Release);
                     emit(PortForwardEvent {
                         kind: "connectionError".into(),
-                        local_port: Some(port.local_port),
+                        direction: Some(ForwardPortDirection::Local),
+                        listen_port: Some(port.listen_port),
                         message: Some("端口转发并发连接数已达上限".into()),
                     });
                     continue;
@@ -1603,7 +1851,8 @@ async fn forward_listener(
                                 if has_error.swap(false, Ordering::AcqRel) {
                                     emit(PortForwardEvent {
                                         kind: "connectionRecovered".into(),
-                                        local_port: Some(port.local_port),
+                                        direction: Some(ForwardPortDirection::Local),
+                                        listen_port: Some(port.listen_port),
                                         message: None,
                                     });
                                 }
@@ -1616,7 +1865,8 @@ async fn forward_listener(
                                     let first_line = detail.lines().next().unwrap_or(&detail).to_owned();
                                     emit(PortForwardEvent {
                                         kind: "connectionError".into(),
-                                        local_port: Some(port.local_port),
+                                        direction: Some(ForwardPortDirection::Local),
+                                        listen_port: Some(port.listen_port),
                                         message: Some(first_line),
                                     });
                                 }
@@ -1628,6 +1878,152 @@ async fn forward_listener(
                         let _ = tokio::io::copy_bidirectional_with_sizes(
                             &mut socket,
                             &mut remote,
+                            FORWARD_BUFFER,
+                            FORWARD_BUFFER,
+                        )
+                        .await;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => {},
+                        _ = relay => {},
+                    }
+                });
+            }
+        }
+    }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+}
+
+struct RemoteForwardRoute {
+    spec: ForwardPortSpec,
+    has_error: Arc<AtomicBool>,
+}
+
+async fn remote_forward_dispatcher(
+    mut incoming: mpsc::Receiver<IncomingRemoteForward>,
+    registered_remote: Vec<ForwardPortSpec>,
+    mut cancelled: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+    emit: Arc<impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static>,
+) {
+    let routes: HashMap<u16, RemoteForwardRoute> = registered_remote
+        .into_iter()
+        .map(|spec| {
+            (
+                spec.listen_port,
+                RemoteForwardRoute {
+                    spec,
+                    has_error: Arc::new(AtomicBool::new(false)),
+                },
+            )
+        })
+        .collect();
+    let mut connections = JoinSet::new();
+    while !*cancelled.borrow() {
+        tokio::select! {
+            _ = cancelled.changed() => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            maybe_req = incoming.recv() => {
+                let Some(req) = maybe_req else {
+                    break;
+                };
+                let route = u16::try_from(req.connected_port)
+                    .ok()
+                    .and_then(|port| routes.get(&port))
+                    // sshd can override a requested loopback bind (GatewayPorts yes).
+                    // Reject external peers before connecting to the local target.
+                    .filter(|route| route.spec.bind_host == "0.0.0.0" || req.originator_is_loopback);
+                let Some(route) = route else {
+                    req.reply
+                        .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                        .await;
+                    continue;
+                };
+                let spec = route.spec.clone();
+                let has_error = route.has_error.clone();
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    has_error.store(true, Ordering::Release);
+                    emit(PortForwardEvent {
+                        kind: "connectionError".into(),
+                        direction: Some(ForwardPortDirection::Remote),
+                        listen_port: Some(spec.listen_port),
+                        message: Some("端口转发并发连接数已达上限".into()),
+                    });
+                    req.reply
+                        .reject(russh::ChannelOpenFailure::ResourceShortage)
+                        .await;
+                    continue;
+                };
+                let emit = emit.clone();
+                let mut cancelled = cancelled.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let connect = tokio::time::timeout(
+                        FORWARD_OPEN_TIMEOUT,
+                        tokio::net::TcpStream::connect((spec.target_host.as_str(), spec.target_port)),
+                    );
+                    let mut local_socket = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => {
+                            req.reply
+                                .reject(russh::ChannelOpenFailure::ConnectFailed)
+                                .await;
+                            return;
+                        }
+                        result = connect => match result {
+                            Ok(Ok(socket)) => socket,
+                            Ok(Err(err)) => {
+                                req.reply
+                                    .reject(russh::ChannelOpenFailure::ConnectFailed)
+                                    .await;
+                                if !*cancelled.borrow() {
+                                    has_error.store(true, Ordering::Release);
+                                    emit(PortForwardEvent {
+                                        kind: "connectionError".into(),
+                                        direction: Some(ForwardPortDirection::Remote),
+                                        listen_port: Some(spec.listen_port),
+                                        message: Some(format!(
+                                            "无法连接本地目标 {}:{} ({err})",
+                                            spec.target_host, spec.target_port
+                                        )),
+                                    });
+                                }
+                                return;
+                            }
+                            Err(_) => {
+                                req.reply
+                                    .reject(russh::ChannelOpenFailure::ConnectFailed)
+                                    .await;
+                                if !*cancelled.borrow() {
+                                    has_error.store(true, Ordering::Release);
+                                    emit(PortForwardEvent {
+                                        kind: "connectionError".into(),
+                                        direction: Some(ForwardPortDirection::Remote),
+                                        listen_port: Some(spec.listen_port),
+                                        message: Some("本地目标端口连接超时".into()),
+                                    });
+                                }
+                                return;
+                            }
+                        },
+                    };
+                    let _ = local_socket.set_nodelay(true);
+                    if has_error.swap(false, Ordering::AcqRel) {
+                        emit(PortForwardEvent {
+                            kind: "connectionRecovered".into(),
+                            direction: Some(ForwardPortDirection::Remote),
+                            listen_port: Some(spec.listen_port),
+                            message: None,
+                        });
+                    }
+                    req.reply.accept().await;
+                    let mut remote_stream = req.channel.into_stream();
+                    let relay = async {
+                        let _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut local_socket,
+                            &mut remote_stream,
                             FORWARD_BUFFER,
                             FORWARD_BUFFER,
                         )
@@ -2974,7 +3370,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             ports
                 .iter()
                 .map(|port| ForwardPortSpec {
-                    local_port: *port,
+                    direction: ForwardPortDirection::Local,
+                    listen_port: *port,
                     target_host: "database.internal.test".into(),
                     target_port,
                     bind_host: "0.0.0.0".into(),
@@ -3041,7 +3438,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let pending = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
         let local_port = free_forward_port().await;
         let mapping = ForwardPortSpec {
-            local_port,
+            direction: ForwardPortDirection::Local,
+            listen_port: local_port,
             target_host: "127.0.0.1".into(),
             target_port: 3306,
             bind_host: "127.0.0.1".into(),
@@ -3066,7 +3464,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             vec![
                 mapping.clone(),
                 ForwardPortSpec {
-                    local_port: blocked,
+                    listen_port: blocked,
                     ..mapping.clone()
                 },
             ],
@@ -3089,7 +3487,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     ..mapping.clone()
                 },
                 ForwardPortSpec {
-                    local_port: blocked_any,
+                    listen_port: blocked_any,
                     bind_host: "0.0.0.0".into(),
                     ..mapping.clone()
                 },
@@ -3117,7 +3515,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert!(start_port_forwards(
             session_id,
             vec![ForwardPortSpec {
-                local_port,
+                direction: ForwardPortDirection::Local,
+                listen_port: local_port,
                 target_host: "127.0.0.1".into(),
                 target_port: 3306,
                 bind_host: "192.0.2.1".into(),
@@ -3148,7 +3547,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         start_port_forwards(
             id,
             vec![ForwardPortSpec {
-                local_port,
+                direction: ForwardPortDirection::Local,
+                listen_port: local_port,
                 target_host: "db.internal".into(),
                 target_port: 3306,
                 bind_host: "127.0.0.1".into(),
@@ -3167,7 +3567,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap()
             .unwrap();
         assert_eq!(event.kind, "connectionError");
-        assert_eq!(event.local_port, Some(local_port));
+        assert_eq!(event.direction, Some(ForwardPortDirection::Local));
+        assert_eq!(event.listen_port, Some(local_port));
         assert_eq!(
             event.message.as_deref(),
             Some("无法通过网关建立隧道，请检查网关转发权限和目标地址")
@@ -3180,6 +3581,641 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert_eq!(closed.kind, "closed");
         assert!(TcpListener::bind(("127.0.0.1", local_port)).await.is_ok());
         ssh_disconnect(id).await.unwrap();
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RemoteForwardTestEvent {
+        Registered(String, u32),
+        Cancelled(String, u32),
+    }
+
+    struct RemoteForwardTestServer {
+        events: mpsc::UnboundedSender<RemoteForwardTestEvent>,
+        denied_ports: HashSet<u32>,
+        allow_direct: bool,
+        bind_real_listener: bool,
+        direct_requests: mpsc::UnboundedSender<(String, u32)>,
+        remote_listeners: HashMap<(String, u32), JoinHandle<()>>,
+    }
+
+    impl server::Handler for RemoteForwardTestServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<server::Msg>,
+            host: &str,
+            port: u32,
+            _: &str,
+            _: u32,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let _ = self.direct_requests.send((host.into(), port));
+            if self.allow_direct {
+                let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port as u16)).await?;
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut target)
+                        .await;
+                });
+            }
+            Ok(())
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            address: &str,
+            port: &mut u32,
+            session: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            if self.denied_ports.contains(port) {
+                return Ok(false);
+            }
+            let bind_port = *port;
+            let bind_addr = address.to_owned();
+            if self.bind_real_listener {
+                let listener = TcpListener::bind(("127.0.0.1", bind_port as u16)).await?;
+                let handle = session.handle();
+                let advertised_addr = if bind_addr == "0.0.0.0" {
+                    "127.0.0.1".to_owned()
+                } else {
+                    bind_addr.clone()
+                };
+                let task = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut peer_socket, peer_addr)) = listener.accept().await else {
+                            break;
+                        };
+                        let handle = handle.clone();
+                        let advertised_addr = advertised_addr.clone();
+                        tokio::spawn(async move {
+                            let Ok(channel) = handle
+                                .channel_open_forwarded_tcpip(
+                                    advertised_addr,
+                                    bind_port,
+                                    peer_addr.ip().to_string(),
+                                    u32::from(peer_addr.port()),
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            let _ = tokio::io::copy_bidirectional(
+                                &mut peer_socket,
+                                &mut channel.into_stream(),
+                            )
+                            .await;
+                        });
+                    }
+                });
+                self.remote_listeners
+                    .insert((bind_addr.clone(), bind_port), task);
+            }
+            let _ = self
+                .events
+                .send(RemoteForwardTestEvent::Registered(bind_addr, bind_port));
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            address: &str,
+            port: u32,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            if let Some(task) = self.remote_listeners.remove(&(address.to_owned(), port)) {
+                task.abort();
+                let _ = task.await;
+            }
+            let _ = self
+                .events
+                .send(RemoteForwardTestEvent::Cancelled(address.to_owned(), port));
+            Ok(true)
+        }
+    }
+
+    async fn remote_forwarding_service_with_handle(
+        denied_ports: Vec<u32>,
+    ) -> (
+        u16,
+        mpsc::UnboundedReceiver<RemoteForwardTestEvent>,
+        mpsc::UnboundedReceiver<(String, u32)>,
+        tokio::sync::oneshot::Receiver<server::Handle>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        remote_forwarding_service_configured(denied_ports, true).await
+    }
+
+    async fn remote_forwarding_service_configured(
+        denied_ports: Vec<u32>,
+        bind_real_listener: bool,
+    ) -> (
+        u16,
+        mpsc::UnboundedReceiver<RemoteForwardTestEvent>,
+        mpsc::UnboundedReceiver<(String, u32)>,
+        tokio::sync::oneshot::Receiver<server::Handle>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (direct_tx, direct_rx) = mpsc::unbounded_channel();
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let config = Arc::new(server::Config {
+                keys: vec![test_key(41)],
+                ..Default::default()
+            });
+            let session = server::run_stream(
+                config,
+                socket,
+                RemoteForwardTestServer {
+                    events: events_tx,
+                    denied_ports: denied_ports.into_iter().collect(),
+                    allow_direct: true,
+                    bind_real_listener,
+                    direct_requests: direct_tx,
+                    remote_listeners: HashMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let handle = session.handle();
+            let _ = handle_tx.send(handle.clone());
+            tokio::select! {
+                _ = session => {},
+                _ = stopped => { let _ = handle.disconnect(Disconnect::ByApplication, String::new(), "en".into()).await; }
+            }
+        });
+        (port, events_rx, direct_rx, handle_rx, shutdown)
+    }
+
+    #[tokio::test]
+    async fn remote_only_forward_relays_traffic_and_cancels_on_disconnect() {
+        let local_echo = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_target_port = local_echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = local_echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = socket.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+
+        let (ssh_port, mut server_events, _direct_rx, handle_rx, _shutdown) =
+            remote_forwarding_service_with_handle(Vec::new()).await;
+        let key = ssh_handshake("127.0.0.1".into(), ssh_port).await.unwrap();
+        let session_id = ssh_authenticate(
+            key.session_id,
+            key.fingerprint,
+            "user".into(),
+            "test-only".into(),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+
+        let remote_listen_port = free_forward_port().await;
+        let (events, mut received) = mpsc::unbounded_channel();
+        start_port_forwards(
+            session_id,
+            vec![ForwardPortSpec {
+                direction: ForwardPortDirection::Remote,
+                listen_port: remote_listen_port,
+                target_host: "127.0.0.1".into(),
+                target_port: local_target_port,
+                bind_host: "0.0.0.0".into(),
+            }],
+            move |event| events.send(event).is_ok(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.recv().await.unwrap().kind, "ready");
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Registered("0.0.0.0".into(), u32::from(remote_listen_port))
+        );
+
+        let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", remote_listen_port))
+            .await
+            .unwrap();
+        peer.write_all(b"hello remote forward").await.unwrap();
+        let mut reply = [0; 20];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"hello remote forward");
+
+        // A wildcard rule still allows a peer reported on a non-loopback address.
+        let external = tokio::time::timeout(
+            Duration::from_secs(3),
+            server_handle.channel_open_forwarded_tcpip(
+                "0.0.0.0",
+                u32::from(remote_listen_port),
+                "192.0.2.10",
+                50000,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(external);
+
+        ssh_disconnect(session_id).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), server_events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            RemoteForwardTestEvent::Cancelled("0.0.0.0".into(), u32::from(remote_listen_port))
+        );
+        let mut byte = [0];
+        let ended = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(ended.is_err() || ended.unwrap() == 0);
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mixed_local_and_remote_forwards_share_port_number_independently() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = socket.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+
+        let (ssh_port, mut server_events, mut direct_rx, handle_rx, _shutdown) =
+            remote_forwarding_service_configured(Vec::new(), false).await;
+        let key = ssh_handshake("127.0.0.1".into(), ssh_port).await.unwrap();
+        let session_id = ssh_authenticate(
+            key.session_id,
+            key.fingerprint,
+            "user".into(),
+            "test-only".into(),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+
+        let shared_port = free_forward_port().await;
+        let (events, mut received) = mpsc::unbounded_channel();
+        start_port_forwards(
+            session_id,
+            vec![
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Local,
+                    listen_port: shared_port,
+                    target_host: "127.0.0.1".into(),
+                    target_port,
+                    bind_host: "127.0.0.1".into(),
+                },
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Remote,
+                    listen_port: shared_port,
+                    target_host: "127.0.0.1".into(),
+                    target_port,
+                    bind_host: "127.0.0.1".into(),
+                },
+            ],
+            move |event| events.send(event).is_ok(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.recv().await.unwrap().kind, "ready");
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Registered("127.0.0.1".into(), u32::from(shared_port))
+        );
+
+        let mut local_client = tokio::net::TcpStream::connect(("127.0.0.1", shared_port))
+            .await
+            .unwrap();
+        local_client.write_all(b"local-path").await.unwrap();
+        let mut buf = [0; 10];
+        tokio::time::timeout(Duration::from_secs(3), local_client.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"local-path");
+        assert_eq!(
+            direct_rx.recv().await.unwrap(),
+            ("127.0.0.1".into(), u32::from(target_port))
+        );
+
+        // Simulate sshd listening on a wider address despite the loopback request.
+        for originator in ["192.0.2.10", "::ffff:192.0.2.10", ""] {
+            let denied = tokio::time::timeout(
+                Duration::from_secs(3),
+                server_handle.channel_open_forwarded_tcpip(
+                    "192.0.2.20",
+                    u32::from(shared_port),
+                    originator,
+                    50001,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                denied,
+                Err(russh::Error::ChannelOpenFailure(
+                    russh::ChannelOpenFailure::AdministrativelyProhibited
+                ))
+            ));
+        }
+
+        let mut ch = server_handle
+            .channel_open_forwarded_tcpip(
+                "127.0.0.1",
+                u32::from(shared_port),
+                "::ffff:127.0.0.1",
+                50002,
+            )
+            .await
+            .unwrap()
+            .into_stream();
+        ch.write_all(b"remote-path").await.unwrap();
+        let mut remote_buf = [0; 11];
+        tokio::time::timeout(Duration::from_secs(3), ch.read_exact(&mut remote_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&remote_buf, b"remote-path");
+
+        ssh_disconnect(session_id).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), server_events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            RemoteForwardTestEvent::Cancelled("127.0.0.1".into(), u32::from(shared_port))
+        );
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_remote_denial_rolls_back_local_and_remote_bindings() {
+        let allowed_remote = free_forward_port().await;
+        let denied_remote = free_forward_port().await;
+        let local_port = free_forward_port().await;
+
+        let (ssh_port, mut server_events, _direct_rx, _handle_rx, _shutdown) =
+            remote_forwarding_service_with_handle(vec![u32::from(denied_remote)]).await;
+        let key = ssh_handshake("127.0.0.1".into(), ssh_port).await.unwrap();
+        let session_id = ssh_authenticate(
+            key.session_id,
+            key.fingerprint,
+            "user".into(),
+            "test-only".into(),
+        )
+        .await
+        .unwrap();
+
+        let err = start_port_forwards(
+            session_id,
+            vec![
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Local,
+                    listen_port: local_port,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 3306,
+                    bind_host: "127.0.0.1".into(),
+                },
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Remote,
+                    listen_port: allowed_remote,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 8080,
+                    bind_host: "127.0.0.1".into(),
+                },
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Remote,
+                    listen_port: denied_remote,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 8081,
+                    bind_host: "127.0.0.1".into(),
+                },
+            ],
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(&denied_remote.to_string()));
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Registered("127.0.0.1".into(), u32::from(allowed_remote))
+        );
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Cancelled("127.0.0.1".into(), u32::from(allowed_remote))
+        );
+        assert!(TcpListener::bind(("127.0.0.1", local_port)).await.is_ok());
+
+        {
+            let sessions = SESSIONS.lock().await;
+            let entry = sessions.get(&session_id).unwrap();
+            assert!(entry.forwards.is_none());
+            assert!(!entry.forwards_starting);
+        }
+
+        // Duplicate remote port and invalid remote bind_host are also rejected.
+        let dup_err = start_port_forwards(
+            session_id,
+            vec![
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Remote,
+                    listen_port: allowed_remote,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 8080,
+                    bind_host: "127.0.0.1".into(),
+                },
+                ForwardPortSpec {
+                    direction: ForwardPortDirection::Remote,
+                    listen_port: allowed_remote,
+                    target_host: "127.0.0.1".into(),
+                    target_port: 8081,
+                    bind_host: "127.0.0.1".into(),
+                },
+            ],
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("远程监听端口不能重复"));
+
+        let bind_err = start_port_forwards(
+            session_id,
+            vec![ForwardPortSpec {
+                direction: ForwardPortDirection::Remote,
+                listen_port: allowed_remote,
+                target_host: "127.0.0.1".into(),
+                target_port: 8080,
+                bind_host: "192.0.2.1".into(),
+            }],
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(bind_err.to_string().contains("请填写有效的远端监听地址"));
+
+        ssh_disconnect(session_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_forward_reports_unreachable_target_and_recovers_and_rejects_unregistered() {
+        let temp_target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target_port = temp_target.local_addr().unwrap().port();
+        drop(temp_target);
+
+        let (ssh_port, mut server_events, _direct_rx, handle_rx, _shutdown) =
+            remote_forwarding_service_with_handle(Vec::new()).await;
+        let key = ssh_handshake("127.0.0.1".into(), ssh_port).await.unwrap();
+        let session_id = ssh_authenticate(
+            key.session_id,
+            key.fingerprint,
+            "user".into(),
+            "test-only".into(),
+        )
+        .await
+        .unwrap();
+        let server_handle = handle_rx.await.unwrap();
+
+        let remote_listen_port = free_forward_port().await;
+        let (events, mut received) = mpsc::unbounded_channel();
+        start_port_forwards(
+            session_id,
+            vec![ForwardPortSpec {
+                direction: ForwardPortDirection::Remote,
+                listen_port: remote_listen_port,
+                target_host: "127.0.0.1".into(),
+                target_port,
+                bind_host: "127.0.0.1".into(),
+            }],
+            move |event| events.send(event).is_ok(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.recv().await.unwrap().kind, "ready");
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Registered("127.0.0.1".into(), u32::from(remote_listen_port))
+        );
+
+        // Unsolicited forwarded-tcpip for an unregistered port must be rejected.
+        let unsolicited = server_handle
+            .channel_open_forwarded_tcpip(
+                "127.0.0.1",
+                u32::from(remote_listen_port.saturating_add(1)),
+                "127.0.0.1",
+                50000,
+            )
+            .await;
+        assert!(unsolicited.is_err());
+
+        // Registered port with unreachable local target rejects channel and emits connectionError.
+        let rejected = server_handle
+            .channel_open_forwarded_tcpip(
+                "127.0.0.1",
+                u32::from(remote_listen_port),
+                "127.0.0.1",
+                50001,
+            )
+            .await;
+        assert!(rejected.is_err());
+        let err_event = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(err_event.kind, "connectionError");
+        assert_eq!(err_event.direction, Some(ForwardPortDirection::Remote));
+        assert_eq!(err_event.listen_port, Some(remote_listen_port));
+
+        // Once local target comes up, connection succeeds and emits connectionRecovered.
+        let local_echo = TcpListener::bind(("127.0.0.1", target_port)).await.unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut socket, _) = local_echo.accept().await.unwrap();
+            let (mut read, mut write) = socket.split();
+            let _ = tokio::io::copy(&mut read, &mut write).await;
+        });
+        let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", remote_listen_port))
+            .await
+            .unwrap();
+        peer.write_all(b"recovered").await.unwrap();
+        let mut reply = [0; 9];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"recovered");
+        let rec_event = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_event.kind, "connectionRecovered");
+        assert_eq!(rec_event.direction, Some(ForwardPortDirection::Remote));
+        assert_eq!(rec_event.listen_port, Some(remote_listen_port));
+
+        ssh_disconnect(session_id).await.unwrap();
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn server_disconnect_stops_remote_forward_and_emits_closed() {
+        let (ssh_port, mut server_events, _direct_rx, _handle_rx, shutdown) =
+            remote_forwarding_service_with_handle(Vec::new()).await;
+        let key = ssh_handshake("127.0.0.1".into(), ssh_port).await.unwrap();
+        let session_id = ssh_authenticate(
+            key.session_id,
+            key.fingerprint,
+            "user".into(),
+            "test-only".into(),
+        )
+        .await
+        .unwrap();
+        let remote_listen_port = free_forward_port().await;
+        let (events, mut received) = mpsc::unbounded_channel();
+        start_port_forwards(
+            session_id,
+            vec![ForwardPortSpec {
+                direction: ForwardPortDirection::Remote,
+                listen_port: remote_listen_port,
+                target_host: "127.0.0.1".into(),
+                target_port: 8080,
+                bind_host: "127.0.0.1".into(),
+            }],
+            move |event| events.send(event).is_ok(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received.recv().await.unwrap().kind, "ready");
+        assert_eq!(
+            server_events.recv().await.unwrap(),
+            RemoteForwardTestEvent::Registered("127.0.0.1".into(), u32::from(remote_listen_port))
+        );
+
+        shutdown.send(()).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.kind, "closed");
+        ssh_disconnect(session_id).await.unwrap();
     }
 
     struct TestServer {
@@ -6013,6 +7049,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let replacement = test_key(2);
         let mut handler = PinningHandler {
             key: Arc::new(Mutex::new(None)),
+            remote_forwards: Default::default(),
         };
         assert!(handler
             .check_server_key(initial.public_key())

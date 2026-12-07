@@ -23,7 +23,7 @@ class PortForwardHeaderButton extends StatelessWidget {
       controller.serviceRuntimes.length;
       for (final runtime in controller.serviceRuntimes.values) {
         runtime.phase;
-        runtime.errorLocalPort;
+        runtime.hasPortLevelError;
       }
       controller.servicesVersion.value;
 

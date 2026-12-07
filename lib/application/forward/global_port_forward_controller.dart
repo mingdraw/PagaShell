@@ -30,7 +30,7 @@ class PortForwardServiceRuntime {
     required this.hostId,
     this.phase = PortForwardServicePhase.stopped,
     this.error,
-    this.errorLocalPort,
+    this.portErrors = const {},
     this.hostKeyReview,
     this.hostKeyFailure,
     this.activePorts = const [],
@@ -39,20 +39,23 @@ class PortForwardServiceRuntime {
   final String hostId;
   final PortForwardServicePhase phase;
   final String? error;
-  final int? errorLocalPort;
+  final Map<(ForwardPortDirection, int), String> portErrors;
   final HostKeyReview? hostKeyReview;
   final HostKeyReview? hostKeyFailure;
   final List<ForwardPort> activePorts;
 
   bool get isAlive => phase.isAlive;
   bool get isBusy => phase.isBusy;
+  bool get hasPortLevelError => portErrors.isNotEmpty;
+
+  bool hasPortError(ForwardPortDirection direction, int listenPort) =>
+      portErrors.containsKey((direction, listenPort));
 
   PortForwardServiceRuntime copyWith({
     PortForwardServicePhase? phase,
     String? error,
     bool clearError = false,
-    int? errorLocalPort,
-    bool clearErrorLocalPort = false,
+    Map<(ForwardPortDirection, int), String>? portErrors,
     HostKeyReview? hostKeyReview,
     bool clearHostKeyReview = false,
     HostKeyReview? hostKeyFailure,
@@ -62,9 +65,9 @@ class PortForwardServiceRuntime {
     hostId: hostId,
     phase: phase ?? this.phase,
     error: clearError ? null : (error ?? this.error),
-    errorLocalPort: clearErrorLocalPort
-        ? null
-        : (errorLocalPort ?? this.errorLocalPort),
+    portErrors: portErrors == null
+        ? this.portErrors
+        : Map.unmodifiable(portErrors),
     hostKeyReview: clearHostKeyReview
         ? null
         : (hostKeyReview ?? this.hostKeyReview),
@@ -207,7 +210,7 @@ class GlobalPortForwardController extends GetxController {
       .where(
         (host) =>
             runtimeOf(host.id).phase == PortForwardServicePhase.ready &&
-            runtimeOf(host.id).errorLocalPort != null,
+            runtimeOf(host.id).hasPortLevelError,
       )
       .length;
 
@@ -217,6 +220,28 @@ class GlobalPortForwardController extends GetxController {
       final runtime = runtimeOf(host.id);
       if (runtime.phase == PortForwardServicePhase.ready) {
         count += runtime.activePorts.length;
+      }
+    }
+    return count;
+  }
+
+  int get runningLocalMappingCount {
+    var count = 0;
+    for (final host in orderedServices) {
+      final runtime = runtimeOf(host.id);
+      if (runtime.phase == PortForwardServicePhase.ready) {
+        count += runtime.activePorts.where((p) => p.isLocal).length;
+      }
+    }
+    return count;
+  }
+
+  int get runningRemoteMappingCount {
+    var count = 0;
+    for (final host in orderedServices) {
+      final runtime = runtimeOf(host.id);
+      if (runtime.phase == PortForwardServicePhase.ready) {
+        count += runtime.activePorts.where((p) => p.isRemote).length;
       }
     }
     return count;
@@ -533,28 +558,44 @@ class GlobalPortForwardController extends GetxController {
                   runtimeOf(hostId).copyWith(
                     phase: PortForwardServicePhase.ready,
                     clearError: true,
-                    clearErrorLocalPort: true,
                     clearHostKeyReview: true,
                     clearHostKeyFailure: true,
                   ),
                 );
               } else if (event.kind == 'connectionRecovered') {
-                if (runtimeOf(hostId).errorLocalPort == event.localPort) {
-                  _setRuntime(
-                    hostId,
-                    runtimeOf(hostId)
-                        .copyWith(clearError: true, clearErrorLocalPort: true),
-                  );
-                }
-              } else if (event.kind == 'connectionError') {
-                final detail = event.message?.trim();
+                final listenPort = event.listenPort;
+                if (listenPort == null) return;
+                final key = (
+                  event.direction ?? ForwardPortDirection.local,
+                  listenPort,
+                );
+                final runtime = runtimeOf(hostId);
+                if (!runtime.portErrors.containsKey(key)) return;
                 _setRuntime(
                   hostId,
-                  runtimeOf(hostId).copyWith(
-                    errorLocalPort: event.localPort,
-                    error: detail != null && detail.isNotEmpty
-                        ? '本地端口 ${event.localPort} 的目标连接失败：$detail'
-                        : '本地端口 ${event.localPort} 的目标连接失败，请检查目标地址、端口和 SSH 转发权限',
+                  runtime.copyWith(
+                    portErrors: Map.of(runtime.portErrors)..remove(key),
+                  ),
+                );
+              } else if (event.kind == 'connectionError') {
+                final detail = event.message?.trim();
+                final direction = event.direction ?? ForwardPortDirection.local;
+                final listenPort = event.listenPort;
+                if (listenPort == null) return;
+                final message = direction.isRemote
+                    ? (detail != null && detail.isNotEmpty
+                          ? '远程端口 $listenPort 的本地目标连接失败：$detail'
+                          : '远程端口 $listenPort 的本地目标连接失败，请检查本机目标地址和端口')
+                    : (detail != null && detail.isNotEmpty
+                          ? '本地端口 $listenPort 的目标连接失败：$detail'
+                          : '本地端口 $listenPort 的目标连接失败，请检查目标地址、端口和 SSH 转发权限');
+                final runtime = runtimeOf(hostId);
+                final key = (direction, listenPort);
+                if (runtime.portErrors[key] == message) return;
+                _setRuntime(
+                  hostId,
+                  runtime.copyWith(
+                    portErrors: {...runtime.portErrors, key: message},
                   ),
                 );
               } else if (event.kind == 'closed') {

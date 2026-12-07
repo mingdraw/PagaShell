@@ -314,8 +314,7 @@ class SystemTrayController extends GetxController {
               PortForwardServicePhase.connecting => '连接中'.tr,
               PortForwardServicePhase.stopping => '停止中'.tr,
               PortForwardServicePhase.failed => '失败'.tr,
-              PortForwardServicePhase.ready
-                  when runtime.errorLocalPort != null =>
+              PortForwardServicePhase.ready when runtime.hasPortLevelError =>
                 '异常'.tr,
               _ => null,
             };
@@ -669,7 +668,15 @@ class SystemTrayController extends GetxController {
         if (port.enabled) port,
     ];
     if (active.isEmpty) return null;
-    final shown = active.take(3).map((p) => ':${p.localPort}').join(', ');
+    final hasRemote = active.any((p) => p.isRemote);
+    final shown = active
+        .take(3)
+        .map(
+          (p) => hasRemote
+              ? '${p.isRemote ? 'R' : 'L'}:${p.listenPort}'
+              : ':${p.listenPort}',
+        )
+        .join(', ');
     final extra = active.length - 3;
     return extra > 0 ? '$shown +$extra' : shown;
   }

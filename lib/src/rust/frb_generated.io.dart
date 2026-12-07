@@ -89,6 +89,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopFrame dco_decode_box_autoadd_desktop_frame(dynamic raw);
 
   @protected
+  ForwardPortDirection dco_decode_box_autoadd_forward_port_direction(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_i_16(dynamic raw);
 
   @protected
@@ -175,6 +180,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ForwardPortDirection dco_decode_forward_port_direction(dynamic raw);
+
+  @protected
   ForwardPortSpec dco_decode_forward_port_spec(dynamic raw);
 
   @protected
@@ -249,6 +257,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DesktopFrame? dco_decode_opt_box_autoadd_desktop_frame(dynamic raw);
+
+  @protected
+  ForwardPortDirection? dco_decode_opt_box_autoadd_forward_port_direction(
+    dynamic raw,
+  );
 
   @protected
   int? dco_decode_opt_box_autoadd_i_16(dynamic raw);
@@ -403,6 +416,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ForwardPortDirection sse_decode_box_autoadd_forward_port_direction(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_i_16(SseDeserializer deserializer);
 
   @protected
@@ -521,6 +539,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ForwardPortDirection sse_decode_forward_port_direction(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ForwardPortSpec sse_decode_forward_port_spec(SseDeserializer deserializer);
 
   @protected
@@ -615,6 +638,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DesktopFrame? sse_decode_opt_box_autoadd_desktop_frame(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ForwardPortDirection? sse_decode_opt_box_autoadd_forward_port_direction(
     SseDeserializer deserializer,
   );
 
@@ -796,6 +824,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_forward_port_direction(
+    ForwardPortDirection self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_16(int self, SseSerializer serializer);
 
   @protected
@@ -943,6 +977,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_forward_port_direction(
+    ForwardPortDirection self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_forward_port_spec(
     ForwardPortSpec self,
     SseSerializer serializer,
@@ -1065,6 +1105,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_desktop_frame(
     DesktopFrame? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_forward_port_direction(
+    ForwardPortDirection? self,
     SseSerializer serializer,
   );
 

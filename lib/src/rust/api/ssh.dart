@@ -10,9 +10,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'page.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate`, `bind_forward_ports`, `check_text_bytes`, `checked_text_metadata`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `load_private_key`, `local_changed`, `merge`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_transfer`, `remote_changed`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `verify_resume_prefix`, `with_metadata_sftp`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferTimeout`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `check_server_key`, `clone`, `clone`, `clone`, `drop`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate`, `bind_local_forward_ports`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `load_private_key`, `local_changed`, `merge`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `verify_resume_prefix`, `with_metadata_sftp`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `IncomingRemoteForward`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferTimeout`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 Future<SftpTextFile> sftpReadText({
@@ -185,7 +185,8 @@ Future<void> sshTerminateProcess({
 Future<void> sshDisconnect({required int sessionId}) =>
     RustLib.instance.api.crateApiSshSshDisconnect(sessionId: sessionId);
 
-/// 一条专用 SSH 会话上的多端口转发。任一 bind 失败时不保留部分监听。
+/// 一条专用 SSH 会话上的多端口转发（支持同时配置 `-L` 本地转发与 `-R` 远程转发）。
+/// 任一本地 bind 或远端 `tcpip-forward` 失败时不保留部分监听，并通过错误流上报 Dart。
 Stream<PortForwardEvent> sshStartPortForwards({
   required int sessionId,
   required List<ForwardPortSpec> ports,
@@ -288,15 +289,20 @@ Stream<TransferProgress> sftpUpload({
   resume: resume,
 );
 
-/// 本地监听支持仅本机（127.0.0.1）或所有 IPv4 网卡（0.0.0.0）。
+/// 端口转发方向：Local（`-L`，本机监听 → 远端目标）或 Remote（`-R`，远端监听 → 本地目标）。
+enum ForwardPortDirection { local, remote }
+
+/// 监听地址支持仅本机（127.0.0.1）或所有 IPv4 网卡（0.0.0.0）。
 class ForwardPortSpec {
-  final int localPort;
+  final ForwardPortDirection direction;
+  final int listenPort;
   final String targetHost;
   final int targetPort;
   final String bindHost;
 
   const ForwardPortSpec({
-    required this.localPort,
+    required this.direction,
+    required this.listenPort,
     required this.targetHost,
     required this.targetPort,
     required this.bindHost,
@@ -304,7 +310,8 @@ class ForwardPortSpec {
 
   @override
   int get hashCode =>
-      localPort.hashCode ^
+      direction.hashCode ^
+      listenPort.hashCode ^
       targetHost.hashCode ^
       targetPort.hashCode ^
       bindHost.hashCode;
@@ -314,7 +321,8 @@ class ForwardPortSpec {
       identical(this, other) ||
       other is ForwardPortSpec &&
           runtimeType == other.runtimeType &&
-          localPort == other.localPort &&
+          direction == other.direction &&
+          listenPort == other.listenPort &&
           targetHost == other.targetHost &&
           targetPort == other.targetPort &&
           bindHost == other.bindHost;
@@ -324,13 +332,23 @@ class PortForwardEvent {
   /// ready: 所有端口已监听；connectionRecovered: 失败端口后续建连成功；
   /// connectionError: 单次目标连接建立失败；closed: 隧道结束。
   final String kind;
-  final int? localPort;
+  final ForwardPortDirection? direction;
+  final int? listenPort;
   final String? message;
 
-  const PortForwardEvent({required this.kind, this.localPort, this.message});
+  const PortForwardEvent({
+    required this.kind,
+    this.direction,
+    this.listenPort,
+    this.message,
+  });
 
   @override
-  int get hashCode => kind.hashCode ^ localPort.hashCode ^ message.hashCode;
+  int get hashCode =>
+      kind.hashCode ^
+      direction.hashCode ^
+      listenPort.hashCode ^
+      message.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -338,7 +356,8 @@ class PortForwardEvent {
       other is PortForwardEvent &&
           runtimeType == other.runtimeType &&
           kind == other.kind &&
-          localPort == other.localPort &&
+          direction == other.direction &&
+          listenPort == other.listenPort &&
           message == other.message;
 }
 

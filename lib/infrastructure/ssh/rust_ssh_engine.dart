@@ -1553,7 +1553,10 @@ class _RustEngineSession
         ports: [
           for (final port in ports)
             rust.ForwardPortSpec(
-              localPort: port.localPort,
+              direction: port.isRemote
+                  ? rust.ForwardPortDirection.remote
+                  : rust.ForwardPortDirection.local,
+              listenPort: port.listenPort,
               bindHost: port.bindHost,
               targetHost: port.targetHost,
               targetPort: port.targetPort,
@@ -1562,7 +1565,12 @@ class _RustEngineSession
       )) {
         yield PortForwardEvent(
           kind: event.kind,
-          localPort: event.localPort,
+          direction: switch (event.direction) {
+            rust.ForwardPortDirection.local => ForwardPortDirection.local,
+            rust.ForwardPortDirection.remote => ForwardPortDirection.remote,
+            null => null,
+          },
+          listenPort: event.listenPort,
           message: event.message,
         );
       }

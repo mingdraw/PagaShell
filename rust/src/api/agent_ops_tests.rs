@@ -174,11 +174,16 @@ async fn cancellation_is_scoped_and_registration_is_released() {
 #[test]
 fn utf8_packets_join_without_corrupting_multibyte_output() {
     let mut decoder = Utf8Chunks(Vec::new());
+    let mut output = String::new();
     let text = "你好".as_bytes();
-    assert_eq!(decoder.push(&text[..1]), "");
-    assert_eq!(decoder.push(&text[1..4]), "你");
-    assert_eq!(decoder.push(&text[4..]), "好");
-    assert_eq!(decoder.push(&[255, b'!']), "�!");
+    decoder.push_into(&text[..1], &mut output);
+    assert!(output.is_empty());
+    decoder.push_into(&text[1..4], &mut output);
+    assert_eq!(output, "你");
+    decoder.push_into(&text[4..], &mut output);
+    assert_eq!(output, "你好");
+    decoder.push_into(&[255, b'!'], &mut output);
+    assert_eq!(output, "你好�!");
 }
 
 struct LoopbackExec {

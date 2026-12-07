@@ -57,6 +57,40 @@ class AppTranslations extends Translations {
         'service': forwardOccupied[2]!,
       });
     }
+    final remoteFailedDetail = RegExp(r'^远程端口 (\d+) 的本地目标连接失败：(.+)$')
+        .firstMatch(message);
+    if (remoteFailedDetail != null) {
+      return '远程端口 @port 的本地目标连接失败：@reason'.trParams({
+        'port': remoteFailedDetail[1]!,
+        'reason': error(remoteFailedDetail[2]!),
+      });
+    }
+    final remoteFailed = RegExp(r'^远程端口 (\d+) 的本地目标连接失败，请检查本机目标地址和端口$')
+        .firstMatch(message);
+    if (remoteFailed != null) {
+      return '远程端口 @port 的本地目标连接失败，请检查本机目标地址和端口'.trParams({
+        'port': remoteFailed[1]!,
+      });
+    }
+    final remoteListen = RegExp(
+      r'^无法在远端监听端口 (\d+)，请检查远端端口占用或 SSH 服务器的 AllowTcpForwarding 配置$',
+    ).firstMatch(message);
+    if (remoteListen != null) {
+      return '无法在远端监听端口 @port，请检查远端端口占用或 SSH 服务器的 AllowTcpForwarding 配置'
+          .trParams({'port': remoteListen[1]!});
+    }
+    final remoteTimeout = RegExp(r'^请求远端监听端口 (\d+) 超时$').firstMatch(message);
+    if (remoteTimeout != null) {
+      return '请求远端监听端口 @port 超时'.trParams({'port': remoteTimeout[1]!});
+    }
+    final remoteTargetDial = RegExp(r'^无法连接本地目标 (.+) \((.+)\)$')
+        .firstMatch(message);
+    if (remoteTargetDial != null) {
+      return '无法连接本地目标 @target (@reason)'.trParams({
+        'target': remoteTargetDial[1]!,
+        'reason': remoteTargetDial[2]!,
+      });
+    }
     final forwardSsh = RegExp(r'^本地端口 (\d+) 的目标连接失败，请检查目标地址、端口和 SSH 转发权限$')
         .firstMatch(message);
     if (forwardSsh != null) {
@@ -2868,6 +2902,44 @@ class AppTranslations extends Translations {
         'Local port @port conflicts with service “@services”',
     '本地端口 @port 已被运行中的服务「@service」占用':
         'Local port @port is already in use by running service “@service”',
+    '支持本地转发（本地访问远端）与远程转发（远端访问本地），关闭此页签保持后台运行': 'Supports local forwarding (local to remote) and remote forwarding (remote to local). Closing this tab keeps forwarding active in the background.',
+    '本地': 'Local',
+    '远程': 'Remote',
+    '本地 @count': 'Local @count',
+    '远程 @count': 'Remote @count',
+    '本地转发': 'Local Forward',
+    '远程转发': 'Remote Forward',
+    '本机监听 → 远端访问（将远端服务映射到本机）':
+        'Local listen → Remote target (expose remote services locally)',
+    '远端监听 → 本机访问（将本地服务暴露给 SSH 服务器）': 'Remote listen → Local target (expose local services to the SSH server)',
+    '添加本地转发': 'Add Local Forward',
+    '添加远程转发': 'Add Remote Forward',
+    '尚未配置本地端口映射': 'No local port mappings configured',
+    '尚未配置远程端口映射': 'No remote port mappings configured',
+    '远端目标由该 SSH 服务器访问，127.0.0.1 指该 SSH 服务器本机': 'Remote targets are dialed by the SSH server; 127.0.0.1 refers to the SSH server itself.',
+    '本地目标由当前本机访问，127.0.0.1 指运行 PagaShell 的本机': 'Local targets are dialed from this machine; 127.0.0.1 refers to the host running PagaShell.',
+    '已选择本机所有网卡（0.0.0.0），同一网络中的其他设备可能访问这些本地端口': 'Listening on all local interfaces (0.0.0.0): other devices on the same network may access these local ports.',
+    '远端监听地址是请求值，实际范围由 SSH 服务端决定。选择「仅远端本机」时，只转发来自远端回环地址的连接。': 'The SSH server decides where to listen. When Remote Loopback is selected, only connections from a remote loopback address are forwarded.',
+    '已请求远端所有网卡（0.0.0.0）。外部访问需远端 sshd 允许通配监听（如 GatewayPorts yes/clientspecified）。': 'Requested all remote interfaces (0.0.0.0). External access requires sshd to allow wildcard binding, for example with GatewayPorts yes/clientspecified.',
+    '本机监听地址': 'Local Listen Address',
+    '远端目标地址': 'Remote Target Address',
+    '远端端口': 'Remote Port',
+    '请求的远端监听地址': 'Requested Remote Listen Address',
+    '远程端口': 'Remote Port',
+    '本地目标地址': 'Local Target Address',
+    '仅远端本机 (127.0.0.1)': 'Remote Loopback (127.0.0.1)',
+    '远端所有网卡 (0.0.0.0)': 'All Remote (0.0.0.0)',
+    '复制远端监听地址': 'Copy remote listen address',
+    '远程监听端口不能重复': 'Remote listen ports must be unique',
+    '请填写有效的远端监听地址': 'Enter a valid remote listen address',
+    '无法在远端监听端口 @port，请检查远端端口占用或 SSH 服务器的 AllowTcpForwarding 配置': 'Failed to listen on remote port @port. Check port availability or AllowTcpForwarding on the SSH server.',
+    '请求远端监听端口 @port 超时': 'Timed out requesting remote listen port @port',
+    '本地目标端口连接超时': 'The local target port connection timed out',
+    '远程端口 @port 的本地目标连接失败：@reason':
+        'Local target connection failed for remote port @port: @reason',
+    '远程端口 @port 的本地目标连接失败，请检查本机目标地址和端口': 'Local target connection failed for remote port @port. Check the local target address and port.',
+    '无法连接本地目标 @target (@reason)':
+        'Failed to connect local target @target (@reason)',
     '本地端口 @port 的目标连接失败，请检查目标地址、端口和 SSH 转发权限': 'Target connection failed for local port @port. Check the target address, port, and SSH forwarding permissions.',
   };
 }

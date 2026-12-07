@@ -3360,14 +3360,16 @@ fn wire__crate__api__ssh__ssh_start_port_forwards_impl(
             >>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
-                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                transform_result_sse::<_, ()>(
                     (move || async move {
-                        let output_ok = crate::api::ssh::ssh_start_port_forwards(
-                            api_session_id,
-                            api_ports,
-                            api_output,
-                        )
-                        .await?;
+                        let output_ok = Ok::<_, ()>({
+                            crate::api::ssh::ssh_start_port_forwards(
+                                api_session_id,
+                                api_ports,
+                                api_output,
+                            )
+                            .await;
+                        })?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -4735,15 +4737,29 @@ impl SseDecode for crate::api::firewall::FirewallServiceActionKind {
     }
 }
 
+impl SseDecode for crate::api::ssh::ForwardPortDirection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::ssh::ForwardPortDirection::Local,
+            1 => crate::api::ssh::ForwardPortDirection::Remote,
+            _ => unreachable!("Invalid variant for ForwardPortDirection: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::ssh::ForwardPortSpec {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_localPort = <u16>::sse_decode(deserializer);
+        let mut var_direction = <crate::api::ssh::ForwardPortDirection>::sse_decode(deserializer);
+        let mut var_listenPort = <u16>::sse_decode(deserializer);
         let mut var_targetHost = <String>::sse_decode(deserializer);
         let mut var_targetPort = <u16>::sse_decode(deserializer);
         let mut var_bindHost = <String>::sse_decode(deserializer);
         return crate::api::ssh::ForwardPortSpec {
-            local_port: var_localPort,
+            direction: var_direction,
+            listen_port: var_listenPort,
             target_host: var_targetHost,
             target_port: var_targetPort,
             bind_host: var_bindHost,
@@ -5017,6 +5033,19 @@ impl SseDecode for Option<crate::api::desktop::DesktopFrame> {
     }
 }
 
+impl SseDecode for Option<crate::api::ssh::ForwardPortDirection> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::ssh::ForwardPortDirection>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -5116,11 +5145,14 @@ impl SseDecode for crate::api::ssh::PortForwardEvent {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_kind = <String>::sse_decode(deserializer);
-        let mut var_localPort = <Option<u16>>::sse_decode(deserializer);
+        let mut var_direction =
+            <Option<crate::api::ssh::ForwardPortDirection>>::sse_decode(deserializer);
+        let mut var_listenPort = <Option<u16>>::sse_decode(deserializer);
         let mut var_message = <Option<String>>::sse_decode(deserializer);
         return crate::api::ssh::PortForwardEvent {
             kind: var_kind,
-            local_port: var_localPort,
+            direction: var_direction,
+            listen_port: var_listenPort,
             message: var_message,
         };
     }
@@ -6202,10 +6234,32 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::firewall::FirewallServiceActi
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::ssh::ForwardPortDirection {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Local => 0.into_dart(),
+            Self::Remote => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::ssh::ForwardPortDirection
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::ssh::ForwardPortDirection>
+    for crate::api::ssh::ForwardPortDirection
+{
+    fn into_into_dart(self) -> crate::api::ssh::ForwardPortDirection {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::ssh::ForwardPortSpec {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
-            self.local_port.into_into_dart().into_dart(),
+            self.direction.into_into_dart().into_dart(),
+            self.listen_port.into_into_dart().into_dart(),
             self.target_host.into_into_dart().into_dart(),
             self.target_port.into_into_dart().into_dart(),
             self.bind_host.into_into_dart().into_dart(),
@@ -6250,7 +6304,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::ssh::PortForwardEvent {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.kind.into_into_dart().into_dart(),
-            self.local_port.into_into_dart().into_dart(),
+            self.direction.into_into_dart().into_dart(),
+            self.listen_port.into_into_dart().into_dart(),
             self.message.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -6968,10 +7023,27 @@ impl SseEncode for crate::api::firewall::FirewallServiceActionKind {
     }
 }
 
+impl SseEncode for crate::api::ssh::ForwardPortDirection {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::ssh::ForwardPortDirection::Local => 0,
+                crate::api::ssh::ForwardPortDirection::Remote => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::ssh::ForwardPortSpec {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <u16>::sse_encode(self.local_port, serializer);
+        <crate::api::ssh::ForwardPortDirection>::sse_encode(self.direction, serializer);
+        <u16>::sse_encode(self.listen_port, serializer);
         <String>::sse_encode(self.target_host, serializer);
         <u16>::sse_encode(self.target_port, serializer);
         <String>::sse_encode(self.bind_host, serializer);
@@ -7189,6 +7261,16 @@ impl SseEncode for Option<crate::api::desktop::DesktopFrame> {
     }
 }
 
+impl SseEncode for Option<crate::api::ssh::ForwardPortDirection> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::ssh::ForwardPortDirection>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<i16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -7274,7 +7356,8 @@ impl SseEncode for crate::api::ssh::PortForwardEvent {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.kind, serializer);
-        <Option<u16>>::sse_encode(self.local_port, serializer);
+        <Option<crate::api::ssh::ForwardPortDirection>>::sse_encode(self.direction, serializer);
+        <Option<u16>>::sse_encode(self.listen_port, serializer);
         <Option<String>>::sse_encode(self.message, serializer);
     }
 }

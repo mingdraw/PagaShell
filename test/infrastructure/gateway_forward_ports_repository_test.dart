@@ -10,24 +10,44 @@ import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 
 void main() {
-  test('端口映射校验覆盖端口范围、重复本地端口、目标地址、监听地址与备注长度', () {
+  test('端口映射校验覆盖端口范围、重复本地/远程端口、目标地址、监听地址与备注长度', () {
     const valid = [
-      ForwardPort(
+      ForwardPort.local(
         localPort: 13306,
         bindHost: ForwardPort.loopbackBindHost,
         targetHost: 'db.internal',
         targetPort: 3306,
         note: '主库',
       ),
-      ForwardPort(
+      ForwardPort.local(
         localPort: 16379,
         bindHost: ForwardPort.anyBindHost,
         targetHost: 'redis.internal',
         targetPort: 6379,
         enabled: false,
       ),
+      // 同一端口号可同时用于本地转发和远程转发。
+      ForwardPort.remote(
+        remotePort: 13306,
+        bindHost: ForwardPort.anyBindHost,
+        targetHost: '127.0.0.1',
+        targetPort: 8080,
+        note: '内网回调',
+      ),
     ];
     ForwardPort.validateAll(valid, allowEmpty: false);
+
+    // JSON 序列化与反序列化保持向后兼容（无 direction 字段默认解析为 local）。
+    final localJson = valid.first.toJson();
+    expect(localJson.containsKey('direction'), isFalse);
+    expect(localJson['localPort'], 13306);
+    expect(ForwardPort.fromJson(localJson), valid.first);
+
+    final remoteJson = valid.last.toJson();
+    expect(remoteJson['direction'], 'remote');
+    expect(remoteJson['remotePort'], 13306);
+    expect(remoteJson.containsKey('localPort'), isFalse);
+    expect(ForwardPort.fromJson(remoteJson), valid.last);
 
     expect(
       () => ForwardPort.validateAll(const [], allowEmpty: false),
@@ -35,26 +55,39 @@ void main() {
     );
     expect(
       () => ForwardPort.validateAll(const [
-        ForwardPort(localPort: 13306, targetPort: 3306, enabled: false),
+        ForwardPort.local(localPort: 13306, targetPort: 3306, enabled: false),
       ], allowEmpty: false),
       throwsStateError,
     );
     for (final invalid in [
-      const [ForwardPort(localPort: 0, targetPort: 3306)],
-      const [ForwardPort(localPort: 13306, targetPort: 65536)],
+      const [ForwardPort.local(localPort: 0, targetPort: 3306)],
+      const [ForwardPort.local(localPort: 13306, targetPort: 65536)],
       const [
-        ForwardPort(localPort: 13306, targetPort: 3306),
-        ForwardPort(localPort: 13306, targetPort: 5432),
+        ForwardPort.local(localPort: 13306, targetPort: 3306),
+        ForwardPort.local(localPort: 13306, targetPort: 5432),
       ],
-      const [ForwardPort(localPort: 13306, targetHost: '', targetPort: 3306)],
       const [
-        ForwardPort(
+        ForwardPort.remote(remotePort: 18080, targetPort: 8080),
+        ForwardPort.remote(remotePort: 18080, targetPort: 8081),
+      ],
+      const [
+        ForwardPort.local(localPort: 13306, targetHost: '', targetPort: 3306),
+      ],
+      const [
+        ForwardPort.local(
           localPort: 13306,
           bindHost: '192.168.1.1',
           targetPort: 3306,
         ),
       ],
-      [ForwardPort(localPort: 13306, targetPort: 3306, note: 'a' * 201)],
+      const [
+        ForwardPort.remote(
+          remotePort: 18080,
+          bindHost: '192.168.1.1',
+          targetPort: 8080,
+        ),
+      ],
+      [ForwardPort.local(localPort: 13306, targetPort: 3306, note: 'a' * 201)],
     ]) {
       expect(() => ForwardPort.validateAll(invalid), throwsStateError);
     }
@@ -85,7 +118,10 @@ void main() {
         services: [
           GlobalPortForwardServiceEntry(
             hostId: 'svc-1',
-            ports: [ForwardPort(localPort: 13306, targetPort: 3306)],
+            ports: [
+              ForwardPort.local(localPort: 13306, targetPort: 3306),
+              ForwardPort.remote(remotePort: 18080, targetPort: 8080),
+            ],
           ),
         ],
       );
