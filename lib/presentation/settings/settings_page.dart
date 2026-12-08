@@ -25,6 +25,7 @@ import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
 import 'data_migration_settings_section.dart';
+import 'host_labels_settings_section.dart';
 import 'mcp_settings_section.dart';
 import 'quick_commands_settings_section.dart';
 import 'rdp_settings_section.dart';
@@ -1067,6 +1068,7 @@ class _GeneralSettings extends StatelessWidget {
               ],
             ),
           ),
+          const HostLabelsSettingsSection(),
         ],
       ),
     );

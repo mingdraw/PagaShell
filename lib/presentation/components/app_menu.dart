@@ -52,6 +52,7 @@ AppIcons? _menuIcon(Object? action) => switch (action) {
   'new-identity' => AppIcons.fileKey,
   'deploy-public-key' => AppIcons.shieldKey,
   'edit' || 'rename' => AppIcons.pencil,
+  'edit-labels' => AppIcons.tag,
   'copy' => AppIcons.copy,
   'export' => AppIcons.fileExport,
   'delete' => AppIcons.trash2,

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:get/get.dart';
 
 import '../../domain/entities/host.dart';
+import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/repositories/host_repository.dart';
@@ -333,4 +334,144 @@ class HostController extends GetxController {
   /// 清除主机自有密码（切换为凭证登录时调用）。
   Future<void> clearPassword(String hostId) =>
       _secretStore.delete(hostPasswordSecretRef(hostId));
+
+  /// 计算当前所有服务中每个标签的使用台数（仅元数据统计，不触碰凭据）。
+  Map<String, int> tagUsageCounts() {
+    final counts = <String, int>{};
+    for (final host in hosts) {
+      final seen = <String>{};
+      for (final raw in host.tags) {
+        final tag = normalizeHostTagName(raw);
+        if (tag.isEmpty || !seen.add(tag)) continue;
+        counts[tag] = (counts[tag] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
+  /// 返回全库已使用或已录入的全部标签（优先保留设置库顺序，其余按字母序追加）。
+  List<String> knownTags(HostLabelCatalog catalog) {
+    final seen = <String>{};
+    final ordered = <String>[
+      for (final entry in catalog.tags)
+        if (seen.add(entry.name)) entry.name,
+    ];
+    final extra = <String>[];
+    for (final host in hosts) {
+      for (final raw in host.tags) {
+        final tag = normalizeHostTagName(raw);
+        if (tag.isNotEmpty && seen.add(tag)) extra.add(tag);
+      }
+    }
+    extra.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    ordered.addAll(extra);
+    return ordered;
+  }
+
+  /// 返回当前所有服务正在使用的规范化不透明色标集合。
+  Set<int> usedColorValues() => {
+    for (final host in hosts)
+      if (host.colorValue != null) normalizeOpaqueArgb(host.colorValue!),
+  };
+
+  /// 全库重命名标签；若新名称在该服务上已存在则自动合并去重并保留原有相对顺序。
+  Future<int> renameTagAcrossHosts(String oldTag, String newTag) async {
+    final from = normalizeHostTagName(oldTag);
+    final to = normalizeHostTagName(newTag);
+    if (from.isEmpty || to.isEmpty || from == to) return 0;
+    final all = await loadAll();
+    var updatedCount = 0;
+    for (final host in all) {
+      if (!host.tags.any((raw) => normalizeHostTagName(raw) == from)) continue;
+      final nextTags = <String>[];
+      final seen = <String>{};
+      for (final raw in host.tags) {
+        final normalized = normalizeHostTagName(raw);
+        if (normalized.isEmpty) continue;
+        final mapped = normalized == from ? to : normalized;
+        if (seen.add(mapped)) nextTags.add(mapped);
+      }
+      await save(host.copyWith(tags: nextTags));
+      updatedCount++;
+    }
+    return updatedCount;
+  }
+
+  /// 从所有关联服务中移除指定标签。
+  Future<int> removeTagAcrossHosts(String tag) async {
+    final target = normalizeHostTagName(tag);
+    if (target.isEmpty) return 0;
+    final all = await loadAll();
+    var updatedCount = 0;
+    for (final host in all) {
+      if (!host.tags.any((raw) => normalizeHostTagName(raw) == target)) {
+        continue;
+      }
+      final nextTags = <String>[];
+      final seen = <String>{};
+      for (final raw in host.tags) {
+        final normalized = normalizeHostTagName(raw);
+        if (normalized.isEmpty || normalized == target) continue;
+        if (seen.add(normalized)) nextTags.add(normalized);
+      }
+      await save(host.copyWith(tags: nextTags));
+      updatedCount++;
+    }
+    return updatedCount;
+  }
+
+  /// 批量替换或清除使用指定色标的服务图标颜色（不触碰凭据与标签）。
+  Future<int> replaceColorAcrossHosts(int oldColor, int? newColor) async {
+    final normalizedOld = normalizeOpaqueArgb(oldColor);
+    final normalizedNew = newColor == null
+        ? null
+        : normalizeOpaqueArgb(newColor);
+    if (normalizedNew == normalizedOld) return 0;
+    final all = await loadAll();
+    var updatedCount = 0;
+    for (final host in all) {
+      final current = host.colorValue == null
+          ? null
+          : normalizeOpaqueArgb(host.colorValue!);
+      if (current != normalizedOld) continue;
+      await save(
+        normalizedNew == null
+            ? host.copyWith(clearColorValue: true)
+            : host.copyWith(colorValue: normalizedNew),
+      );
+      updatedCount++;
+    }
+    return updatedCount;
+  }
+
+  /// 就地更新单台服务的标签和/或色标，不触碰密文与凭据。
+  Future<Host?> updateHostLabels(
+    String hostId, {
+    List<String>? tags,
+    int? colorValue,
+    bool updateColor = false,
+  }) async {
+    final host = await findSaved(hostId);
+    if (host == null) return null;
+    List<String>? normalizedTags;
+    if (tags != null) {
+      final seen = <String>{};
+      normalizedTags = [
+        for (final raw in tags)
+          if (normalizeHostTagName(raw) case final name
+              when name.isNotEmpty && seen.add(name))
+            name,
+      ];
+    }
+    final normalizedColor = colorValue == null
+        ? null
+        : normalizeOpaqueArgb(colorValue);
+    final updated = host.copyWith(
+      tags: normalizedTags ?? host.tags,
+      colorValue: updateColor ? normalizedColor : null,
+      clearColorValue: updateColor && normalizedColor == null,
+    );
+    await save(updated);
+    return updated;
+  }
 }

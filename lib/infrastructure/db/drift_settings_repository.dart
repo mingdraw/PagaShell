@@ -5,6 +5,7 @@ import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/global_port_forward_config.dart';
+import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
@@ -51,6 +52,7 @@ class DriftSettingsRepository
   static const _customQuickCommandsKey = 'custom_quick_commands';
   static const _globalDynamicProxyKey = 'global_dynamic_proxy_config';
   static const _globalPortForwardKey = 'global_port_forward_config';
+  static const _hostLabelCatalogKey = 'host_label_catalog';
   static const _windowPlacementKey = 'window_placement';
 
   @override
@@ -555,4 +557,26 @@ class DriftSettingsRepository
           ),
         );
   }
+
+  @override
+  Future<HostLabelCatalog> readHostLabelCatalog() async {
+    final saved = await _readSetting(_hostLabelCatalogKey);
+    if (saved == null) return const HostLabelCatalog.empty();
+    try {
+      final Object? decoded = jsonDecode(saved);
+      return HostLabelCatalog.fromJson(decoded);
+    } on Object {
+      return const HostLabelCatalog.empty();
+    }
+  }
+
+  @override
+  Future<void> saveHostLabelCatalog(HostLabelCatalog catalog) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _hostLabelCatalogKey,
+          value: jsonEncode(catalog.toJson()),
+        ),
+      );
 }

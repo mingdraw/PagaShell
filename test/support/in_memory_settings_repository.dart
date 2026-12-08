@@ -2,6 +2,7 @@ import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
+import 'package:pagashell/domain/entities/host_label_catalog.dart';
 import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
@@ -24,6 +25,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.customQuickCommandGroups = const [],
     this.globalDynamicProxyConfig,
     this.globalPortForwardConfig,
+    this.hostLabelCatalog = const HostLabelCatalog.empty(),
     this.terminalAppearance,
     SidebarState? sidebarState,
   }) : sidebarState = sidebarState ?? SidebarState();
@@ -42,6 +44,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   List<QuickCommandCategory> customQuickCommandGroups;
   GlobalDynamicProxyConfig? globalDynamicProxyConfig;
   GlobalPortForwardConfig? globalPortForwardConfig;
+  HostLabelCatalog hostLabelCatalog;
 
   @override
   Future<bool> readAutomaticUpdates() async => automaticUpdates;
@@ -174,4 +177,11 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveGlobalPortForwardConfig(
     GlobalPortForwardConfig config,
   ) async => globalPortForwardConfig = config;
+
+  @override
+  Future<HostLabelCatalog> readHostLabelCatalog() async => hostLabelCatalog;
+
+  @override
+  Future<void> saveHostLabelCatalog(HostLabelCatalog catalog) async =>
+      hostLabelCatalog = catalog;
 }

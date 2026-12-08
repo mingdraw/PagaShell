@@ -110,15 +110,30 @@ extension _SidebarTree on SidebarStateView {
     TreeDragAnchor dragAnchor,
   ) => Obx(() {
     final snapshot = tree.snapshot;
-    final expanded = _settings.isSidebarSectionExpanded(section);
     final gateway = section == SidebarSection.gateways;
+    final filtering = !gateway && _hasActiveFilters;
+    final expanded = _settings.isSidebarSectionExpanded(section) || filtering;
     final rows = <_TreeRow>[];
     if (expanded) {
+      final matchingFolders = <String, bool>{};
+      bool folderHasMatch(String folderId) =>
+          matchingFolders.putIfAbsent(folderId, () {
+            for (final node in snapshot.childrenOf(folderId)) {
+              if (node.folder case final childFolder?) {
+                if (folderHasMatch(childFolder.id)) return true;
+              } else if (_hostMatchesFilters(node.host!)) {
+                return true;
+              }
+            }
+            return false;
+          });
+
       void visit(String? parent, int depth) {
         for (final node in snapshot.childrenOf(parent)) {
           final key = ValueKey(node.item);
           if (node.folder case final folder?) {
-            final open = tree.folders.isExpanded(folder.id);
+            if (filtering && !folderHasMatch(folder.id)) continue;
+            final open = filtering || tree.folders.isExpanded(folder.id);
             rows.add((
               key: key,
               build: () => _FolderTile(
@@ -133,6 +148,7 @@ extension _SidebarTree on SidebarStateView {
             if (open) visit(folder.id, depth + 1);
           } else {
             final host = node.host!;
+            if (filtering && !_hostMatchesFilters(host)) continue;
             rows.add((
               key: key,
               build: () => ValueListenableBuilder(
@@ -178,6 +194,7 @@ extension _SidebarTree on SidebarStateView {
                   depth: depth,
                   gateway: gateway,
                   dragAnchor: dragAnchor,
+                  activeFilterTags: _selectedFilterTags,
                 ),
               ),
             ));
@@ -189,8 +206,13 @@ extension _SidebarTree on SidebarStateView {
       if (gateway ? tree.hosts.hosts.isEmpty : rows.isEmpty) {
         rows.add((
           key: const ValueKey('empty-host-tree'),
-          build: () =>
-              _EmptyTreeHint(label: gateway ? '还没有网关，可通过组菜单新建' : '还没有服务'),
+          build: () => _EmptyTreeHint(
+            label: gateway
+                ? '还没有网关，可通过组菜单新建'
+                : filtering && tree.hosts.hosts.isNotEmpty
+                ? '没有符合筛选条件的服务'
+                : '还没有服务',
+          ),
         ));
       }
     }

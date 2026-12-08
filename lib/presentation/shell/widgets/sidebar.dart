@@ -23,9 +23,11 @@ import '../../../application/settings/settings_controller.dart';
 import '../../../domain/entities/connection_configuration.dart';
 import '../../../domain/entities/folder.dart';
 import '../../../domain/entities/host.dart';
+import '../../../domain/entities/host_label_catalog.dart';
 import '../../../domain/entities/host_tree_item.dart';
 import '../../../domain/entities/identity.dart';
 import '../../../domain/entities/identity_tree_item.dart';
+import '../../../domain/entities/settings_tab.dart';
 import '../../../domain/entities/sidebar_state.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
@@ -37,6 +39,8 @@ import '../../components/app_tree_expansion.dart';
 import '../../configuration/configuration_transfer_dialog.dart';
 import '../../folders/folder_dialogs.dart';
 import '../../hosts/host_edit_dialog.dart';
+import '../../hosts/host_labels_quick_dialog.dart';
+import '../../hosts/host_tag_pill.dart';
 import '../../identities/identity_edit_dialog.dart';
 import '../../identities/public_key_deploy_dialog.dart';
 import '../../navigation/app_notice.dart';
@@ -81,9 +85,19 @@ class SidebarStateView extends State<Sidebar> {
   Timer? _dragScrollTimer;
   Offset? _dragPoint;
   TreeDragAnchor? _activeDrag;
+  final _filterPopover = shadcn.OverlayController();
+  final _selectedFilterTags = <String>{};
+  final _selectedFilterColors = <int>{};
+
+  bool get _hasActiveFilters =>
+      _selectedFilterTags.isNotEmpty || _selectedFilterColors.isNotEmpty;
+
+  int get _activeFilterCount =>
+      _selectedFilterTags.length + _selectedFilterColors.length;
 
   @override
   void dispose() {
+    _filterPopover.close();
     _searchController.dispose();
     _searchFocus.dispose();
     _searchIndex.dispose();
@@ -110,6 +124,12 @@ class SidebarStateView extends State<Sidebar> {
         : Get.find<HostTreeController>();
     final host = tree.hosts.hosts.firstWhereOrNull((host) => host.id == id);
     if (host == null) return;
+    if (!gateway && _hasActiveFilters && !_hostMatchesFilters(host)) {
+      setState(() {
+        _selectedFilterTags.clear();
+        _selectedFilterColors.clear();
+      });
+    }
     _searchFocus.unfocus();
     if (_searchController.text.isNotEmpty) {
       _searchController.clear();
@@ -220,12 +240,264 @@ class SidebarStateView extends State<Sidebar> {
     position.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
   }
 
+  void _toggleFilterTag(String tag) {
+    final normalized = normalizeHostTagName(tag);
+    if (normalized.isEmpty) return;
+    setState(() {
+      if (!_selectedFilterTags.remove(normalized)) {
+        _selectedFilterTags.add(normalized);
+      }
+    });
+  }
+
+  void _toggleFilterColor(int argb) {
+    final normalized = normalizeOpaqueArgb(argb);
+    setState(() {
+      if (!_selectedFilterColors.remove(normalized)) {
+        _selectedFilterColors.add(normalized);
+      }
+    });
+  }
+
+  void _clearFilters() {
+    if (!_hasActiveFilters) return;
+    setState(() {
+      _selectedFilterTags.clear();
+      _selectedFilterColors.clear();
+    });
+  }
+
+  bool _hostMatchesFilters(Host host) {
+    if (_selectedFilterColors.isNotEmpty) {
+      final color = host.colorValue == null
+          ? null
+          : normalizeOpaqueArgb(host.colorValue!);
+      if (color == null || !_selectedFilterColors.contains(color)) {
+        return false;
+      }
+    }
+    if (_selectedFilterTags.isNotEmpty) {
+      final hostTags = {
+        for (final raw in host.tags)
+          if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty) tag,
+      };
+      if (!_selectedFilterTags.every(hostTags.contains)) return false;
+    }
+    return true;
+  }
+
+  List<String> _hashtagMatches(String prefix, HostLabelCatalog catalog) {
+    final lower = prefix.toLowerCase();
+    return [
+      for (final tag in _hostController.knownTags(catalog))
+        if (!_selectedFilterTags.contains(tag) &&
+            (lower.isEmpty || tag.toLowerCase().contains(lower)))
+          tag,
+    ];
+  }
+
+  void _acceptHashtagSuggestion(String tag) {
+    final normalized = normalizeHostTagName(tag);
+    if (normalized.isEmpty) return;
+    final nextText = _stripTrailingHashtagToken(_searchController.text);
+    setState(() {
+      _selectedFilterTags.add(normalized);
+    });
+    _searchController.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: nextText.length),
+    );
+    _updateSearch(nextText);
+    _searchFocus.requestFocus();
+  }
+
+  void _toggleFilterMenu(BuildContext anchorContext) {
+    if (_filterPopover.hasOpenOverlay) {
+      _filterPopover.close();
+      return;
+    }
+    unawaited(
+      _filterPopover.show<void>(
+        anchorContext,
+        const shadcn.PopoverConfiguration(
+          widthConstraint: shadcn.PopoverConstraint.flexible,
+          anchorAlignment: Alignment.bottomRight,
+          alignment: Alignment.topRight,
+          offset: Offset(0, 6),
+        ),
+        adaptive: false,
+        builder: (popoverContext) => Obx(() {
+          final catalog = _settings.hostLabelCatalog.value;
+          final allTags = _hostController.knownTags(catalog);
+          final counts = _hostController.tagUsageCounts();
+          final usedColors = _hostController.usedColorValues().toList()
+            ..sort((a, b) {
+              final ai = catalog.allColors.indexOf(a);
+              final bi = catalog.allColors.indexOf(b);
+              if (ai >= 0 && bi >= 0) return ai.compareTo(bi);
+              if (ai >= 0) return -1;
+              if (bi >= 0) return 1;
+              return a.compareTo(b);
+            });
+          final colors = shadcn.Theme.of(popoverContext).colorScheme;
+          return StatefulBuilder(
+            builder: (context, setPopoverState) {
+              return shadcn.SurfaceCard(
+                key: const ValueKey('sidebar-filter-popover'),
+                padding: const EdgeInsets.all(12),
+                child: SizedBox(
+                  width: 264,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '筛选服务'.tr,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          shadcn.TextButton(
+                            key: const ValueKey('sidebar-filter-manage'),
+                            density: shadcn.ButtonDensity.compact,
+                            onPressed: () {
+                              _filterPopover.close();
+                              if (Get.isRegistered<SessionController>()) {
+                                Get.find<SessionController>().openSettings(
+                                  tab: SettingsTab.general,
+                                );
+                              }
+                            },
+                            child: Text(
+                              '管理'.tr,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (usedColors.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          '按色标'.tr,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final argb in usedColors)
+                              _FilterColorDot(
+                                key: ValueKey(
+                                  'sidebar-filter-color-${argb.toRadixString(16)}',
+                                ),
+                                argb: argb,
+                                selected: _selectedFilterColors.contains(argb),
+                                tooltip:
+                                    AppTheme.hostColorPresets[argb]?.tr ??
+                                    formatHexColor(argb),
+                                onTap: () {
+                                  _toggleFilterColor(argb);
+                                  setPopoverState(() {});
+                                },
+                              ),
+                          ],
+                        ),
+                      ],
+                      if (allTags.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          '按标签'.tr,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 180),
+                          child: SingleChildScrollView(
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final tag in allTags)
+                                  HostTagPill(
+                                    key: ValueKey('sidebar-filter-tag-$tag'),
+                                    label: tag,
+                                    colorValue: catalog.tagColorOf(tag),
+                                    count: counts[tag],
+                                    selected: _selectedFilterTags.contains(tag),
+                                    onTap: () {
+                                      _toggleFilterTag(tag);
+                                      setPopoverState(() {});
+                                    },
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (_hasActiveFilters) ...[
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: shadcn.GhostButton(
+                            density: shadcn.ButtonDensity.compact,
+                            onPressed: () {
+                              _clearFilters();
+                              setPopoverState(() {});
+                            },
+                            child: Text(
+                              '清空筛选'.tr,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        }),
+      ),
+    );
+  }
+
   void _openSearchSelection() {
     final query = _searchController.text;
+    final hashtag = _trailingHashtagToken(query);
+    if (hashtag != null) {
+      final matches = _hashtagMatches(
+        hashtag,
+        _settings.hostLabelCatalog.value,
+      );
+      if (matches.isNotEmpty) {
+        _acceptHashtagSuggestion(matches.first);
+        return;
+      }
+    }
+    final terms = _effectiveSearchTerms(query);
+    if (terms.isEmpty) return;
     // A key event can arrive before the rebuild for a text change.
     final hits = query == _searchHitsQuery
         ? _searchHits
-        : _searchSidebar(_searchTerms(query));
+        : _searchSidebar(
+            terms,
+            serviceFilter: _hasActiveFilters ? _hostMatchesFilters : null,
+          );
     if (hits.isEmpty) return;
     final hit = hits[_searchIndex.value.clamp(0, hits.length - 1)];
     if (hit.identity case final identity?) {
@@ -240,7 +512,10 @@ class SidebarStateView extends State<Sidebar> {
   }
 
   Widget _searchResults(List<String> terms) {
-    final hits = _searchHits = _searchSidebar(terms);
+    final hits = _searchHits = _searchSidebar(
+      terms,
+      serviceFilter: _hasActiveFilters ? _hostMatchesFilters : null,
+    );
     if (hits.isEmpty) return _EmptyHint(text: '没有匹配的结果'.tr);
     final headingBySlot = <int, SidebarSection>{};
     final rowBySlot = <int, int>{};
@@ -313,6 +588,7 @@ class SidebarStateView extends State<Sidebar> {
               reorderable: false,
               gateway: gateway,
               search: display,
+              activeFilterTags: _selectedFilterTags,
             );
           },
         );
@@ -370,68 +646,251 @@ class SidebarStateView extends State<Sidebar> {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
-              child: ValueListenableBuilder<TextEditingValue>(
-                valueListenable: _searchController,
-                builder: (context, value, _) => CallbackShortcuts(
-                  bindings: {
-                    if (value.composing.isCollapsed)
-                      const SingleActivator(LogicalKeyboardKey.escape):
-                          _handleSearchEscape,
-                    if (value.composing.isCollapsed &&
-                        value.text.trim().isNotEmpty) ...{
-                      const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-                          _moveSearchSelection(1),
-                      const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-                          _moveSearchSelection(-1),
-                      const SingleActivator(LogicalKeyboardKey.enter):
-                          _openSearchSelection,
-                      const SingleActivator(LogicalKeyboardKey.numpadEnter):
-                          _openSearchSelection,
-                    },
-                  },
-                  child: shadcn.TextField(
-                    key: const ValueKey('sidebar-search'),
-                    controller: _searchController,
-                    focusNode: _searchFocus,
-                    onChanged: _updateSearch,
-                    borderRadius: AppTheme.sidebarSearchRadius,
-                    filled: true,
-                    padding: AppTheme.sidebarSearchPadding,
-                    style: const TextStyle(
-                      fontSize: AppTheme.sidebarSearchFontSize,
-                    ),
-                    hintText: '搜索服务、凭证或网关'.tr,
-                    placeholder: Text('搜索服务、凭证或网关'.tr),
-                    features: [
-                      const shadcn.InputFeature.leading(
-                        AppIcon(
-                          AppIcons.search,
-                          size: AppTheme.sidebarSearchIconSize,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _searchController,
+                      builder: (context, value, _) => CallbackShortcuts(
+                        bindings: {
+                          if (value.composing.isCollapsed)
+                            const SingleActivator(LogicalKeyboardKey.escape):
+                                _handleSearchEscape,
+                          if (value.composing.isCollapsed &&
+                              value.text.trim().isNotEmpty) ...{
+                            const SingleActivator(
+                              LogicalKeyboardKey.arrowDown,
+                            ): () =>
+                                _moveSearchSelection(1),
+                            const SingleActivator(
+                              LogicalKeyboardKey.arrowUp,
+                            ): () =>
+                                _moveSearchSelection(-1),
+                            const SingleActivator(LogicalKeyboardKey.enter):
+                                _openSearchSelection,
+                            const SingleActivator(
+                              LogicalKeyboardKey.numpadEnter,
+                            ): _openSearchSelection,
+                          },
+                        },
+                        child: shadcn.TextField(
+                          key: const ValueKey('sidebar-search'),
+                          controller: _searchController,
+                          focusNode: _searchFocus,
+                          onChanged: _updateSearch,
+                          borderRadius: AppTheme.sidebarSearchRadius,
+                          filled: true,
+                          padding: AppTheme.sidebarSearchPadding,
+                          style: const TextStyle(
+                            fontSize: AppTheme.sidebarSearchFontSize,
+                          ),
+                          hintText: '搜索服务、凭证或网关'.tr,
+                          placeholder: Text('搜索服务、凭证或网关'.tr),
+                          features: [
+                            const shadcn.InputFeature.leading(
+                              AppIcon(
+                                AppIcons.search,
+                                size: AppTheme.sidebarSearchIconSize,
+                              ),
+                            ),
+                            if (value.text.isNotEmpty)
+                              shadcn.InputFeature.trailing(
+                                SizedBox.square(
+                                  dimension: 18,
+                                  child: AppIconButton.text(
+                                    key: const ValueKey('sidebar-search-clear'),
+                                    semanticLabel: '清空搜索'.tr,
+                                    tooltip: '清空搜索'.tr,
+                                    density: shadcn.ButtonDensity.compact,
+                                    onPressed: _clearSearch,
+                                    icon: const AppIcon(AppIcons.x, size: 12),
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                      if (value.text.isNotEmpty)
-                        shadcn.InputFeature.trailing(
-                          SizedBox.square(
-                            dimension: 18,
-                            child: AppIconButton.text(
-                              key: const ValueKey('sidebar-search-clear'),
-                              semanticLabel: '清空搜索'.tr,
-                              tooltip: '清空搜索'.tr,
-                              density: shadcn.ButtonDensity.compact,
-                              onPressed: _clearSearch,
-                              icon: const AppIcon(AppIcons.x, size: 12),
-                            ),
-                          ),
-                        ),
-                    ],
+                    ),
                   ),
-                ),
+                  Obx(() {
+                    final catalog = _settings.hostLabelCatalog.value;
+                    final hasLabels =
+                        _hostController.knownTags(catalog).isNotEmpty ||
+                        _hostController.usedColorValues().isNotEmpty ||
+                        _hasActiveFilters;
+                    if (!hasLabels) return const SizedBox.shrink();
+                    final colors = shadcn.Theme.of(context).colorScheme;
+                    return Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: Builder(
+                        builder: (anchorContext) => Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            SizedBox.square(
+                              dimension: AppTheme.windowToolbarButtonSize,
+                              child: AppIconButton(
+                                key: const ValueKey('sidebar-filter-button'),
+                                semanticLabel: '筛选服务'.tr,
+                                tooltip: '筛选服务'.tr,
+                                onPressed: () =>
+                                    _toggleFilterMenu(anchorContext),
+                                icon: AppIcon(
+                                  AppIcons.filter,
+                                  size: 16,
+                                  color: _hasActiveFilters
+                                      ? colors.primary
+                                      : colors.mutedForeground,
+                                ),
+                              ),
+                            ),
+                            if (_hasActiveFilters)
+                              Positioned(
+                                right: -2,
+                                top: -2,
+                                child: IgnorePointer(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: colors.primary,
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Text(
+                                      '$_activeFilterCount',
+                                      style: TextStyle(
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w700,
+                                        color: colors.primaryForeground,
+                                        height: 1.1,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+                ],
               ),
             ),
+            Obx(() {
+              final rawQuery = _hostController.searchQuery.value;
+              final hashtag = _trailingHashtagToken(rawQuery);
+              final catalog = _settings.hostLabelCatalog.value;
+              final hashtagMatches = hashtag == null
+                  ? const <String>[]
+                  : _hashtagMatches(hashtag, catalog).take(6).toList();
+              final counts = _hostController.tagUsageCounts();
+              if (hashtagMatches.isEmpty && !_hasActiveFilters) {
+                return const SizedBox.shrink();
+              }
+              final colors = shadcn.Theme.of(context).colorScheme;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (hashtagMatches.isNotEmpty)
+                    Container(
+                      key: const ValueKey('sidebar-hashtag-suggestions'),
+                      margin: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surface(context),
+                        border: Border.all(color: AppTheme.border(context)),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+                            child: Text(
+                              '按标签筛选（回车选择）'.tr,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: colors.mutedForeground,
+                              ),
+                            ),
+                          ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final tag in hashtagMatches)
+                                HostTagPill(
+                                  key: ValueKey('sidebar-hashtag-option-$tag'),
+                                  label: '#$tag',
+                                  colorValue: catalog.tagColorOf(tag),
+                                  count: counts[tag],
+                                  onTap: () => _acceptHashtagSuggestion(tag),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (_hasActiveFilters)
+                    Container(
+                      key: const ValueKey('sidebar-active-filters'),
+                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          for (final argb in _selectedFilterColors)
+                            _ActiveColorFilterChip(
+                              key: ValueKey(
+                                'sidebar-active-color-${argb.toRadixString(16)}',
+                              ),
+                              argb: argb,
+                              onRemove: () => _toggleFilterColor(argb),
+                            ),
+                          for (final tag in _selectedFilterTags)
+                            HostTagPill(
+                              key: ValueKey('sidebar-active-tag-$tag'),
+                              label: tag,
+                              colorValue: catalog.tagColorOf(tag),
+                              compact: true,
+                              selected: true,
+                              onRemove: () => _toggleFilterTag(tag),
+                            ),
+                          GestureDetector(
+                            key: const ValueKey('sidebar-clear-filters'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: _clearFilters,
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  '清空'.tr,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: colors.mutedForeground,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              );
+            }),
             Expanded(
               child: Obx(() {
                 final query = _hostController.searchQuery.value;
-                final terms = _searchTerms(query);
+                final terms = _effectiveSearchTerms(query);
                 _searchHitsQuery = query;
                 if (terms.isNotEmpty) return _searchResults(terms);
                 _searchHits = const [];
@@ -969,7 +1428,7 @@ class _IdentityTileState extends State<_IdentityTile> {
 /// 服务项交互：
 /// - 单击：聚焦该服务已有的会话标签（若有），不新建；
 /// - 双击：打开该服务的标签——已有则聚焦，没有则发起连接（默认一机一标签）；
-/// - 右键菜单：新建会话（同一服务多开）、文件传输、编辑、复制、导出配置、删除。
+/// - 右键菜单：新建会话（同一服务多开）、文件传输、编辑、标签与色标、复制、导出配置、删除。
 class _HostTile extends StatefulWidget {
   const _HostTile({
     required this.host,
@@ -978,6 +1437,7 @@ class _HostTile extends StatefulWidget {
     this.reorderable = true,
     this.gateway = false,
     this.search,
+    this.activeFilterTags = const {},
   });
 
   final Host host;
@@ -986,15 +1446,129 @@ class _HostTile extends StatefulWidget {
   final bool reorderable;
   final bool gateway;
   final _SearchDisplay? search;
+  final Set<String> activeFilterTags;
 
   @override
   State<_HostTile> createState() => _HostTileState();
 }
 
+class _FilterColorDot extends StatelessWidget {
+  const _FilterColorDot({
+    required this.argb,
+    required this.selected,
+    required this.tooltip,
+    required this.onTap,
+    super.key,
+  });
+
+  final int argb;
+  final bool selected;
+  final String tooltip;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final fill = Color(argb);
+    final checkColor = fill.computeLuminance() > 0.55
+        ? const Color(0xFF111827)
+        : const Color(0xFFFFFFFF);
+    return shadcn.Tooltip(
+      tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip)),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Container(
+            width: 22,
+            height: 22,
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: selected ? fill : const Color(0x00000000),
+                width: 1.5,
+              ),
+            ),
+            child: DecoratedBox(
+              decoration: BoxDecoration(color: fill, shape: BoxShape.circle),
+              child: selected
+                  ? Center(
+                      child: AppIcon(
+                        AppIcons.check,
+                        size: 10,
+                        color: checkColor,
+                      ),
+                    )
+                  : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ActiveColorFilterChip extends StatelessWidget {
+  const _ActiveColorFilterChip({
+    required this.argb,
+    required this.onRemove,
+    super.key,
+  });
+
+  final int argb;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = AppTheme.hostTagStyle(context, argb);
+    final label = AppTheme.hostColorPresets[argb]?.tr ?? formatHexColor(argb);
+    return Container(
+      height: 18,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: style.background,
+        border: Border.all(color: style.border, width: 1.2),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: Color(argb),
+              shape: BoxShape.circle,
+            ),
+            child: const SizedBox.square(dimension: 6),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+              height: 1.1,
+              color: style.foreground,
+            ),
+          ),
+          const SizedBox(width: 3),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onRemove,
+            child: Padding(
+              padding: const EdgeInsets.all(1),
+              child: AppIcon(AppIcons.x, size: 10, color: style.foreground),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _HostTileState extends State<_HostTile> {
   final _doubleTap = _DoubleTapTracker();
   bool _hovered = false;
-  bool _focused = false;
 
   @override
   void dispose() {
@@ -1057,6 +1631,8 @@ class _HostTileState extends State<_HostTile> {
           host: widget.host,
           gateway: widget.gateway,
         );
+      case 'edit-labels':
+        await showHostLabelsQuickDialog(context, widget.host);
       case 'copy':
         await showHostEditDialog(
           context,
@@ -1084,6 +1660,7 @@ class _HostTileState extends State<_HostTile> {
       if (!widget.gateway && !host.isDesktop) ('open-transfer', '文件传输'.tr),
       if (!widget.gateway && !host.isDesktop) ('port-forward', '端口转发'.tr),
       if (!widget.gateway && !host.isDesktop) ('deploy-public-key', '公钥部署'.tr),
+      if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1097,12 +1674,152 @@ class _HostTileState extends State<_HostTile> {
       color: host.colorValue != null ? Color(host.colorValue!) : colors.primary,
     );
     final search = widget.search;
-    final tags = search == null && !widget.gateway ? host.tags.join(' · ') : '';
+    final cleanTags = !widget.gateway
+        ? [
+            for (final raw in host.tags)
+              if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty)
+                tag,
+          ]
+        : const <String>[];
+    final orderedTags = widget.activeFilterTags.isEmpty || cleanTags.length <= 1
+        ? cleanTags
+        : [
+            for (final tag in cleanTags)
+              if (widget.activeFilterTags.contains(tag)) tag,
+            for (final tag in cleanTags)
+              if (!widget.activeFilterTags.contains(tag)) tag,
+          ];
     final titleText = _sidebarMatchText(
       host.name,
       search?.terms ?? const [],
       const TextStyle(fontSize: 13),
     );
+
+    Widget buildHostTitle({
+      required bool showQuickActions,
+      required bool showStatus,
+    }) {
+      if (widget.gateway) {
+        return _titleWithLabel(
+          context,
+          titleText,
+          label: showQuickActions ? host.gatewayType.label : null,
+          labelKey: ValueKey('gateway-type-${host.id}'),
+        );
+      }
+      if (!showStatus || search != null || orderedTags.isEmpty) {
+        return titleText;
+      }
+
+      Widget buildPills(
+        HostLabelCatalog catalog, {
+        required int maxVisible,
+        required double pillMaxWidth,
+        required bool allowOverflowPill,
+      }) {
+        final visible = maxVisible <= 0
+            ? const <String>[]
+            : orderedTags.take(maxVisible).toList(growable: false);
+        final overflow = orderedTags.length - visible.length;
+        final tooltipAll = !allowOverflowPill && orderedTags.length > 1
+            ? orderedTags.join(' · ')
+            : null;
+        return KeyedSubtree(
+          key: ValueKey('sidebar-host-tags-${host.id}'),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 4,
+            children: [
+              for (final tag in visible)
+                HostTagPill(
+                  label: tag,
+                  colorValue: catalog.tagColorOf(tag),
+                  compact: true,
+                  selected: widget.activeFilterTags.contains(tag),
+                  maxWidth: pillMaxWidth,
+                  tooltip: tooltipAll,
+                ),
+              if (allowOverflowPill && overflow > 0)
+                HostTagOverflowPill(
+                  overflowCount: overflow,
+                  allTags: orderedTags,
+                ),
+            ],
+          ),
+        );
+      }
+
+      final hasSettings = Get.isRegistered<SettingsController>();
+      const gap = 6.0;
+      const preferredTitleWidth = 44.0;
+      const compactTitleWidth = 16.0;
+      const minPillWidth = 32.0;
+      const overflowWidth = 28.0;
+      return LayoutBuilder(
+        builder: (_, constraints) {
+          // 目录缩进和快捷按钮占去空间时，仍尽量保留 +N 和省略后的服务名。
+          if (constraints.maxWidth < gap + compactTitleWidth + overflowWidth) {
+            return titleText;
+          }
+          final tagsBudget = (constraints.maxWidth - gap - preferredTitleWidth)
+              .clamp(0.0, constraints.maxWidth * 0.62);
+
+          final count = orderedTags.length;
+          final int maxVisible;
+          final bool allowOverflowPill;
+          final double pillMaxWidth;
+          final twoTagMinBudget = count > 2 ? 104.0 : 76.0;
+          if (count >= 2 && tagsBudget >= twoTagMinBudget) {
+            maxVisible = 2;
+            allowOverflowPill = true;
+            final extraWidth = count > 2 ? overflowWidth + 8.0 : 4.0;
+            pillMaxWidth = ((tagsBudget - extraWidth) / 2).clamp(
+              minPillWidth,
+              72.0,
+            );
+          } else if (count > 1 && tagsBudget >= 68.0) {
+            maxVisible = 1;
+            allowOverflowPill = true;
+            pillMaxWidth = (tagsBudget - overflowWidth - 4.0).clamp(
+              minPillWidth,
+              76.0,
+            );
+          } else if (tagsBudget >= 36.0) {
+            maxVisible = 1;
+            allowOverflowPill = false;
+            pillMaxWidth = tagsBudget.clamp(36.0, 76.0);
+          } else {
+            maxVisible = 0;
+            allowOverflowPill = true;
+            pillMaxWidth = 0.0;
+          }
+
+          final pillsWidget = hasSettings
+              ? Obx(
+                  () => buildPills(
+                    Get.find<SettingsController>().hostLabelCatalog.value,
+                    maxVisible: maxVisible,
+                    pillMaxWidth: pillMaxWidth,
+                    allowOverflowPill: allowOverflowPill,
+                  ),
+                )
+              : buildPills(
+                  const HostLabelCatalog.empty(),
+                  maxVisible: maxVisible,
+                  pillMaxWidth: pillMaxWidth,
+                  allowOverflowPill: allowOverflowPill,
+                );
+
+          return Row(
+            children: [
+              Flexible(child: titleText),
+              const SizedBox(width: gap),
+              pillsWidget,
+            ],
+          );
+        },
+      );
+    }
 
     Widget buildRow({
       required bool showQuickActions,
@@ -1141,19 +1858,9 @@ class _HostTileState extends State<_HostTile> {
               ],
             )
           : baseIcon,
-      title: _titleWithLabel(
-        context,
-        titleText,
-        label: widget.gateway
-            ? (showQuickActions ? host.gatewayType.label : null)
-            : (showStatus && (showQuickActions || active || _focused)
-                  ? tags
-                  : null),
-        labelKey: ValueKey(
-          widget.gateway
-              ? 'gateway-type-${host.id}'
-              : 'sidebar-host-tags-${host.id}',
-        ),
+      title: buildHostTitle(
+        showQuickActions: showQuickActions,
+        showStatus: showStatus,
       ),
       trailing: showQuickActions
           ? Row(
@@ -1316,14 +2023,7 @@ class _HostTileState extends State<_HostTile> {
       },
       child: shadcn.ContextMenu(
         items: appMenuItems(actions, _onMenuAction),
-        child: widget.gateway || search != null
-            ? row
-            : Focus(
-                canRequestFocus: false,
-                includeSemantics: false,
-                onFocusChange: (focused) => setState(() => _focused = focused),
-                child: row,
-              ),
+        child: row,
       ),
     );
 

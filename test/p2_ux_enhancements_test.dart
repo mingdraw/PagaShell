@@ -20,9 +20,11 @@ import 'package:pagashell/domain/ssh/ssh_endpoint.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/files/io_local_file_repository.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
+import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/sftp/sftp_panel.dart';
 import 'package:pagashell/presentation/terminal/app_terminal_view.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
+import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
 import 'support/fixture_terminal.dart' show TerminalFixtureOutput;
@@ -106,16 +108,31 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('host-advanced-toggle')));
     await tester.pumpAndSettle();
-    final tags = find.byKey(const ValueKey('host-tags'));
-    await tester.ensureVisible(tags);
-    await tester.enterText(tags, 'prod, db，prod');
-    final color = find.byKey(const ValueKey('host-color'));
+    final color = find.byKey(const ValueKey('host-color-swatch-ffdc2626'));
     await tester.ensureVisible(color);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('无色标'));
+    await tester.tap(color);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('生产 · 红色').last);
-    await tester.pumpAndSettle();
+
+    final tags = find.byKey(const ValueKey('host-tags'));
+    await tester.ensureVisible(tags);
+    final input = find.descendant(
+      of: tags,
+      matching: find.byType(EditableText),
+    );
+    String inputText() => tester.widget<EditableText>(input).controller.text;
+    for (final tag in [' prod ', 'db']) {
+      await tester.enterText(tags, '${inputText()}$tag');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+    }
+    final confirmed = inputText();
+    await tester.enterText(tags, '${confirmed}prod');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(find.widgetWithText(shadcn.Chip, 'prod'), findsOneWidget);
+    expect(find.widgetWithText(shadcn.Chip, 'db'), findsOneWidget);
+    await tester.enterText(tags, '${confirmed}unconfirmed');
     await tester.tap(find.byKey(const ValueKey('host-save-connect')));
     await tester.pumpAndSettle();
     final host = Get.find<HostController>().hosts.single;
@@ -129,6 +146,50 @@ void main() {
       Get.find<SessionController>().activeSession?.phase,
       SessionPhase.ready,
     );
+  });
+
+  testWidgets('编辑服务时可删除已有标签，保存忽略未确认的文字', (tester) async {
+    viewport(tester);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    const host = Host(
+      id: 'rdp-tag-test',
+      name: 'Desktop',
+      hostname: 'desktop.test',
+      serviceType: ServiceType.rdp,
+      tags: ['demo', 'prod'],
+    );
+    await hosts.save(host);
+    final dialog = showHostEditDialog(
+      tester.element(find.text('服务')),
+      host: host,
+    );
+    await tester.pumpAndSettle();
+    final tags = find.byKey(const ValueKey('host-tags'));
+    await tester.ensureVisible(tags);
+    await tester.pumpAndSettle();
+    final demoChip = find.widgetWithText(shadcn.Chip, 'demo');
+    expect(demoChip, findsOneWidget);
+    expect(find.widgetWithText(shadcn.Chip, 'prod'), findsOneWidget);
+    await tester.tap(
+      find.descendant(of: demoChip, matching: find.byType(shadcn.ChipButton)),
+    );
+    await tester.pump();
+    expect(demoChip, findsNothing);
+
+    final input = find.descendant(
+      of: tags,
+      matching: find.byType(EditableText),
+    );
+    final confirmed = tester.widget<EditableText>(input).controller.text;
+    await tester.enterText(tags, '${confirmed}unconfirmed');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect((await hosts.findSaved(host.id))?.tags, ['prod']);
+    await dialog;
   });
 
   testWidgets('侧栏按目录和标签搜索三类记录，键盘可打开凭证并保留活动服务高亮', (tester) async {
@@ -194,10 +255,12 @@ void main() {
     );
     expect(row.selected, isTrue);
     expect(row.subtitle, isNull);
-    final tags = tester.widget<Text>(
-      find.byKey(const ValueKey('sidebar-host-tags-sw')),
+    final tags = find.byKey(const ValueKey('sidebar-host-tags-sw'));
+    expect(tags, findsOneWidget);
+    expect(
+      find.descendant(of: tags, matching: find.text('infra')),
+      findsOneWidget,
     );
-    expect(tags.data, 'infra');
   });
 
   testWidgets('侧栏按协议搜索时只匹配服务或网关的实际协议', (tester) async {

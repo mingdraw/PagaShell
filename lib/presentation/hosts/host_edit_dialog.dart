@@ -10,7 +10,9 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/session/session.dart';
+import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/entities/rdp_drive_mapping.dart';
 import '../../domain/gateways/gateway_chain.dart';
@@ -32,6 +34,8 @@ import '../shell/connect_flow.dart';
 import '../ssh/private_key_fields.dart';
 import '../ssh/ssh_agent_key_field.dart';
 import '../theme/app_theme.dart';
+import 'host_color_swatch_picker.dart';
+import 'host_tag_combobox.dart';
 
 /// 打开新建/编辑服务对话框。[host] 为 null 时表示新建，[initialFolderId]
 /// 用于在某个文件夹下新建服务时指定归属（对话框内不提供文件夹选择，
@@ -183,7 +187,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
   final _passphrase = TextEditingController();
   final _agentFingerprint = TextEditingController();
   late final TextEditingController _note;
-  late final TextEditingController _tags;
+  late final shadcn.ChipEditingController<String> _tags;
   int? _colorValue;
   late final TextEditingController _rdpDomain;
   final _rdpDriveMappings = <RdpDriveMapping>[];
@@ -256,14 +260,19 @@ class _HostEditDialogState extends State<HostEditDialog> {
     );
     _password = TextEditingController();
     _note = TextEditingController(text: h?.note ?? '');
-    _tags = TextEditingController(text: h?.tags.join(', ') ?? '');
+    _tags = shadcn.ChipEditingController<String>()
+      ..chips = (h?.tags ?? const <String>[])
+          .map((tag) => tag.trim())
+          .where((tag) => tag.isNotEmpty)
+          .toSet()
+          .toList(growable: false);
     _colorValue = h?.colorValue;
     _identityId = h?.identityId;
     _folderId = h?.folderId ?? widget.initialFolderId;
     _gatewayId = _isPage ? null : h?.gatewayId;
     _advancedExpanded =
         _gatewayId != null ||
-        _tags.text.isNotEmpty ||
+        _tags.chips.isNotEmpty ||
         (_colorValue ?? 0) != 0 ||
         (_isRdp &&
             (_rdpDomain.text.isNotEmpty || _rdpDriveMappings.isNotEmpty));
@@ -376,14 +385,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
             ? _serviceType.defaultUsername
             : username,
         note: _note.text.trim(),
-        tags: widget.gateway
-            ? latest?.tags ?? const []
-            : _tags.text
-                  .split(RegExp(r'[,，\n]'))
-                  .map((tag) => tag.trim())
-                  .where((tag) => tag.isNotEmpty)
-                  .toSet()
-                  .toList(growable: false),
+        tags: widget.gateway ? latest?.tags ?? const [] : _confirmedTags,
         folderId: _folderId,
         identityId: !_isPage && mode == _AuthMode.identity ? _identityId : null,
         sshAuth: _offersSshKeyAuth ? mode.sshAuth : null,
@@ -432,6 +434,13 @@ class _HostEditDialogState extends State<HostEditDialog> {
           await controller.clearPassword(id);
         }
       }
+      if (!widget.gateway &&
+          host.tags.isNotEmpty &&
+          Get.isRegistered<SettingsController>()) {
+        await Get.find<SettingsController>()
+            .ensureHostTagsRegistered(host.tags)
+            .catchError((Object _) {});
+      }
       if (mounted) {
         AppNavigation.closeDialog<Host>(result: connect ? host : null);
       }
@@ -447,6 +456,15 @@ class _HostEditDialogState extends State<HostEditDialog> {
       if (mounted) setState(() => _saving = false);
     }
   }
+
+  // 按界面顺序读取 Chip，跳过仍在编辑的文字。
+  List<String> get _confirmedTags => _tags
+      .getSelectionSpans(
+        TextSelection(baseOffset: 0, extentOffset: _tags.text.length),
+      )
+      .whereType<shadcn.ChipSpan<String>>()
+      .map((span) => span.value)
+      .toList(growable: false);
 
   String? _required(String? v) =>
       (v == null || v.trim().isEmpty) ? '必填'.tr : null;
@@ -853,14 +871,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                       _rdpDriveField(),
                       const SizedBox(height: 12),
                     ],
-                    AppTextFormField(
-                      key: const ValueKey('host-tags'),
-                      controller: _tags,
-                      decoration: AppInputDecoration(
-                        labelText: '标签'.tr,
-                        hintText: '用逗号分隔，例如 prod, db'.tr,
-                      ),
-                    ),
+                    _tagsField(),
                     const SizedBox(height: 12),
                     _colorField(),
                     const SizedBox(height: 12),
@@ -926,6 +937,37 @@ class _HostEditDialogState extends State<HostEditDialog> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _tagsField() {
+    final label = '标签'.tr;
+    final hasSettings = Get.isRegistered<SettingsController>();
+    final hasHosts = Get.isRegistered<HostController>();
+
+    Widget buildCombobox(HostLabelCatalog catalog) {
+      final hosts = hasHosts ? Get.find<HostController>() : null;
+      final availableTags = hosts == null
+          ? [for (final entry in catalog.tags) entry.name]
+          : hosts.knownTags(catalog);
+      final counts = hosts?.tagUsageCounts() ?? const <String, int>{};
+      return HostTagCombobox(
+        inputKey: const ValueKey('host-tags'),
+        label: label,
+        controller: _tags,
+        enabled: !_saving,
+        availableTags: availableTags,
+        tagCounts: counts,
+        colorOfTag: catalog.tagColorOf,
+      );
+    }
+
+    if (!hasSettings) {
+      return buildCombobox(const HostLabelCatalog.empty());
+    }
+    return Obx(
+      () =>
+          buildCombobox(Get.find<SettingsController>().hostLabelCatalog.value),
     );
   }
 
@@ -1037,40 +1079,23 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   Widget _colorField() {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    Widget option(int value, String label) => Row(
-      children: [
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: value == 0 ? colors.mutedForeground : Color(value),
-            shape: BoxShape.circle,
-          ),
-          child: const SizedBox.square(dimension: 10),
-        ),
-        const SizedBox(width: 8),
-        Text(label.tr),
-      ],
-    );
-
-    final palette = AppTheme.hostColorPresets;
-    final current = _colorValue;
-    return AppSelectField<int>(
+    final hasSettings = Get.isRegistered<SettingsController>();
+    Widget buildPicker(HostLabelCatalog catalog) => HostColorSwatchPicker(
       key: const ValueKey('host-color'),
       label: '色标'.tr,
-      initialValue: current ?? 0,
-      items: [
-        AppSelectOption(value: 0, child: option(0, '无色标')),
-        for (final entry in palette.entries)
-          AppSelectOption(
-            value: entry.key,
-            child: option(entry.key, entry.value),
-          ),
-        if (current != null && current != 0 && !palette.containsKey(current))
-          AppSelectOption(value: current, child: option(current, '自定义色标')),
-      ],
-      onChanged: _saving
-          ? null
-          : (value) => setState(() => _colorValue = value == 0 ? null : value),
+      selectedColor: _colorValue,
+      paletteColors: catalog.allColors,
+      enabled: !_saving,
+      allowCustomPicker: true,
+      onSaveCustomColor: hasSettings
+          ? (color) => Get.find<SettingsController>().addCustomHostColor(color)
+          : null,
+      onSelected: (value) => setState(() => _colorValue = value),
+    );
+
+    if (!hasSettings) return buildPicker(const HostLabelCatalog.empty());
+    return Obx(
+      () => buildPicker(Get.find<SettingsController>().hostLabelCatalog.value),
     );
   }
 

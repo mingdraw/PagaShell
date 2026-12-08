@@ -1,7 +1,20 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/sidebar_state.dart';
+
+class HostTagPillStyle {
+  const HostTagPillStyle({
+    required this.background,
+    required this.border,
+    required this.foreground,
+  });
+
+  final Color background;
+  final Color border;
+  final Color foreground;
+}
 
 /// 应用外壳使用 shadcn Neutral 主题；终端配色独立。
 abstract final class AppTheme {
@@ -176,12 +189,36 @@ abstract final class AppTheme {
   static const double sidebarWidth = 264;
   static const double sidebarSearchResultHeight = 40;
   static const hostColorPresets = <int, String>{
-    0xFFDC2626: '生产 · 红色',
-    0xFFEA580C: '测试 · 橙色',
-    0xFF2563EB: '开发 · 蓝色',
+    0xFFDC2626: '红色',
+    0xFFEA580C: '橙色',
+    0xFF2563EB: '蓝色',
     0xFF059669: '绿色',
     0xFF7C3AED: '紫色',
   };
+
+  static HostTagPillStyle hostTagStyle(BuildContext context, int? colorValue) {
+    final theme = shadcn.Theme.of(context);
+    final colors = theme.colorScheme;
+    if (colorValue == null) {
+      return HostTagPillStyle(
+        background: colors.muted.withValues(alpha: 0.72),
+        border: border(context),
+        foreground: colors.mutedForeground,
+      );
+    }
+    final dark = theme.brightness == Brightness.dark;
+    final base = Color(normalizeOpaqueArgb(colorValue));
+    final hsl = HSLColor.fromColor(base);
+    final foreground = dark
+        ? hsl.withLightness((hsl.lightness + 0.22).clamp(0.68, 0.86)).toColor()
+        : hsl.withLightness((hsl.lightness * 0.68).clamp(0.22, 0.42)).toColor();
+    return HostTagPillStyle(
+      background: base.withValues(alpha: dark ? 0.18 : 0.12),
+      border: base.withValues(alpha: dark ? 0.38 : 0.30),
+      foreground: foreground,
+    );
+  }
+
   static const double sidebarMinWidth = 200;
   static const double sidebarMaxWidth = 420;
   static const double sidebarResizeWidth = 5;

@@ -8,6 +8,7 @@ import 'package:get/get.dart';
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
+import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
@@ -104,6 +105,7 @@ class SettingsController extends GetxController {
   final quickCommandsLoadFailed = false.obs;
   final quickCommandsLoadError = Rxn<SettingsLoadError>();
   final savingQuickCommands = false.obs;
+  final hostLabelCatalog = const HostLabelCatalog.empty().obs;
   late final Future<void> ready = _load();
   Future<void> _pendingSave = Future<void>.value();
   Future<void> _pendingSidebarSave = Future<void>.value();
@@ -111,11 +113,15 @@ class SettingsController extends GetxController {
   Future<void> _pendingProxySave = Future<void>.value();
   Future<void> _pendingQuickCommandsSave = Future<void>.value();
   Future<void> _pendingLocalDirectoryHistorySave = Future<void>.value();
+  Future<void> _pendingHostLabelCatalogSave = Future<void>.value();
   final _sidebarFolders = <SidebarSection, RxSet<String>>{};
   final _sidebarWorkers = <Worker>[];
 
   /// 当前已排队的显示偏好写入，用于退出或测试时等待落盘。
   Future<void> get sidebarSaved => _pendingSidebarSave;
+
+  /// 当前已排队的标签与色标配置写入，用于测试或退出时等待落盘。
+  Future<void> get hostLabelCatalogSaved => _pendingHostLabelCatalogSave;
 
   Future<List<String>> listSystemMonospaceFonts() =>
       _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
@@ -261,6 +267,9 @@ class SettingsController extends GetxController {
           }
         },
       ),
+      repository.readHostLabelCatalog().then<void>((saved) {
+        if (!isClosed) hostLabelCatalog.value = saved;
+      }, onError: (Object _) {}),
     ]);
   }
 
@@ -1013,6 +1022,61 @@ class SettingsController extends GetxController {
       onError: (Object _, StackTrace _) {},
     );
     return result;
+  }
+
+  Future<void> addCustomHostColor(int colorValue) => _saveHostLabelCatalog(
+    (current) => current.withCustomColorAdded(colorValue),
+  );
+
+  Future<void> updateCustomHostColor(int oldColor, int newColor) =>
+      _saveHostLabelCatalog(
+        (current) => current.withCustomColorUpdated(oldColor, newColor),
+      );
+
+  Future<void> removeCustomHostColor(int colorValue) => _saveHostLabelCatalog(
+    (current) => current.withCustomColorRemoved(colorValue),
+  );
+
+  Future<void> ensureHostTagsRegistered(Iterable<String> names) =>
+      _saveHostLabelCatalog((current) => current.withTagsEnsured(names));
+
+  Future<void> setHostTagColor(String name, int? colorValue) =>
+      _saveHostLabelCatalog(
+        (current) => current.withTagColor(name, colorValue),
+      );
+
+  Future<void> renameHostTagInCatalog(String oldName, String newName) =>
+      _saveHostLabelCatalog(
+        (current) => current.withTagRenamed(oldName, newName),
+      );
+
+  Future<void> removeHostTagFromCatalog(String name) =>
+      _saveHostLabelCatalog((current) => current.withTagRemoved(name));
+
+  Future<void> _saveHostLabelCatalog(
+    HostLabelCatalog Function(HostLabelCatalog current) transform,
+  ) {
+    final run = _pendingHostLabelCatalogSave.then<void>((_) async {
+      await ready;
+      if (isClosed) return;
+      final previous = hostLabelCatalog.value;
+      final next = transform(previous);
+      if (next == previous) return;
+      hostLabelCatalog.value = next;
+      try {
+        await _repository.saveHostLabelCatalog(next);
+      } on Object {
+        if (!isClosed && hostLabelCatalog.value == next) {
+          hostLabelCatalog.value = previous;
+        }
+        rethrow;
+      }
+    });
+    _pendingHostLabelCatalogSave = run.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return run;
   }
 
   static String _randomId() => base64UrlEncode(

@@ -2,6 +2,7 @@ import '../entities/app_proxy_settings.dart';
 import '../entities/app_theme_mode.dart';
 import '../entities/global_dynamic_proxy_config.dart';
 import '../entities/global_port_forward_config.dart';
+import '../entities/host_label_catalog.dart';
 import '../entities/shortcut_chord.dart';
 import '../entities/sidebar_state.dart';
 import '../entities/terminal_appearance.dart';
@@ -87,4 +88,8 @@ abstract interface class SettingsRepository {
   Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig();
 
   Future<void> saveGlobalPortForwardConfig(GlobalPortForwardConfig config);
+
+  Future<HostLabelCatalog> readHostLabelCatalog();
+
+  Future<void> saveHostLabelCatalog(HostLabelCatalog catalog);
 }

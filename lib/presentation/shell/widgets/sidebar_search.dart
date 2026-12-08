@@ -18,7 +18,35 @@ List<String> _searchTerms(String query) => query
     .toSet()
     .toList();
 
-List<_SidebarSearchHit> _searchSidebar(List<String> terms) {
+String? _trailingHashtagToken(String query) {
+  if (query.isEmpty || RegExp(r'\s$').hasMatch(query)) return null;
+  final parts = query.trimLeft().split(RegExp(r'\s+'));
+  if (parts.isEmpty) return null;
+  final last = parts.last;
+  if (!last.startsWith('#')) return null;
+  return last.substring(1);
+}
+
+List<String> _effectiveSearchTerms(String query) {
+  final hashtag = _trailingHashtagToken(query);
+  if (hashtag == null) return _searchTerms(query);
+  final trimmed = query.trimRight();
+  final lastSpace = trimmed.lastIndexOf(RegExp(r'\s'));
+  final withoutTrailing = lastSpace < 0 ? '' : trimmed.substring(0, lastSpace);
+  return _searchTerms(withoutTrailing);
+}
+
+String _stripTrailingHashtagToken(String query) {
+  final trimmed = query.trimRight();
+  final lastSpace = trimmed.lastIndexOf(RegExp(r'\s'));
+  if (lastSpace < 0) return '';
+  return '${trimmed.substring(0, lastSpace).trimRight()} ';
+}
+
+List<_SidebarSearchHit> _searchSidebar(
+  List<String> terms, {
+  bool Function(Host host)? serviceFilter,
+}) {
   if (terms.isEmpty) return const [];
   final hits = <_SidebarSearchHit>[];
   var slot = -1;
@@ -65,10 +93,12 @@ List<_SidebarSearchHit> _searchSidebar(List<String> terms) {
   void matchHosts(
     List<Host> hosts,
     List<Folder> allFolders,
-    SidebarSection section,
-  ) {
+    SidebarSection section, {
+    bool Function(Host host)? filter,
+  }) {
     final folders = {for (final folder in allFolders) folder.id: folder};
     for (final host in hosts) {
+      if (filter != null && !filter(host)) continue;
       final path = directory(folders, host.folderId);
       final via = gatewayNames[host.gatewayId];
       final detail = [
@@ -91,30 +121,33 @@ List<_SidebarSearchHit> _searchSidebar(List<String> terms) {
     Get.find<HostController>().sorted,
     Get.find<FolderController>().folders,
     SidebarSection.services,
+    filter: serviceFilter,
   );
-  final folders = {
-    for (final folder in Get.find<IdentityFolderController>().folders)
-      folder.id: folder,
-  };
-  final identities = Get.find<IdentityController>().identities.toList()
-    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-  for (final identity in identities) {
-    final path = directory(folders, identity.folderId);
-    final detail = [
-      if (path.isNotEmpty) path,
-      if (identity.username.isNotEmpty) identity.username,
-      identity.serviceType.label,
-    ].join(' · ');
-    if (matches('${identity.name} $detail')) {
-      add(SidebarSection.identities, detail, identity: identity);
+  if (serviceFilter == null) {
+    final folders = {
+      for (final folder in Get.find<IdentityFolderController>().folders)
+        folder.id: folder,
+    };
+    final identities = Get.find<IdentityController>().identities.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    for (final identity in identities) {
+      final path = directory(folders, identity.folderId);
+      final detail = [
+        if (path.isNotEmpty) path,
+        if (identity.username.isNotEmpty) identity.username,
+        identity.serviceType.label,
+      ].join(' · ');
+      if (matches('${identity.name} $detail')) {
+        add(SidebarSection.identities, detail, identity: identity);
+      }
     }
-  }
-  if (gateways.isNotEmpty) {
-    matchHosts(
-      gateways,
-      Get.find<GatewayFolderController>().folders,
-      SidebarSection.gateways,
-    );
+    if (gateways.isNotEmpty) {
+      matchHosts(
+        gateways,
+        Get.find<GatewayFolderController>().folders,
+        SidebarSection.gateways,
+      );
+    }
   }
   return hits;
 }

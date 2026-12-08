@@ -146,6 +146,7 @@ class Host {
     String? pageClientId,
     String? pageServerFingerprint,
     int? colorValue,
+    bool clearColorValue = false,
     int? sortOrder,
     ProxyConfig? proxyConfig,
   }) {
@@ -179,7 +180,7 @@ class Host {
       pageClientId: pageClientId ?? this.pageClientId,
       pageServerFingerprint:
           pageServerFingerprint ?? this.pageServerFingerprint,
-      colorValue: colorValue ?? this.colorValue,
+      colorValue: clearColorValue ? null : (colorValue ?? this.colorValue),
       sortOrder: sortOrder ?? this.sortOrder,
       proxyConfig: proxyConfig ?? this.proxyConfig,
     );
