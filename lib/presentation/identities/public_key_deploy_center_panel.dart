@@ -1292,6 +1292,7 @@ class _PublicKeyDeployCenterPanelState
                 ),
                 shadcn.OutlineButton(
                   key: const ValueKey('deploy-create-identity'),
+                  size: shadcn.ButtonSize.small,
                   onPressed: deploying
                       ? null
                       : () => unawaited(_createNewPrivateKeyIdentity()),
@@ -1324,6 +1325,7 @@ class _PublicKeyDeployCenterPanelState
             ),
             shadcn.OutlineButton(
               key: const ValueKey('deploy-create-identity'),
+              size: shadcn.ButtonSize.small,
               onPressed: deploying
                   ? null
                   : () => unawaited(_createNewPrivateKeyIdentity()),
