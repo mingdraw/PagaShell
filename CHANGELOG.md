@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.5.0 — 2026-12-08
+
+### SSH 连接与凭证
+
+- SSH 服务可直接配置密码、私钥或本机 SSH Agent，也可绑定可复用的凭证。使用 SSH Agent 时可选择签名密钥，Windows 支持 OpenSSH Agent 和 Pageant。
+- 支持生成 Ed25519 SSH 密钥对。在「公钥部署」中可把公钥分发到多个 SSH 服务，并验证密钥登录。
+- SSH 网关支持串联多级跳板。端口转发中心新增远程转发，让远端通过 SSH 隧道访问本机或本机可达的服务。
+- 「设置 → 数据与迁移」支持从 Xshell、FinalShell、PuTTY、MobaXterm、Termius、SecureCRT、WinSCP 等客户端批量导入服务。可预览并选择要导入的项目，保留原有文件夹层级。
+
+### 远程桌面与 Windows
+
+- RDP 和 VNC 可在连接后默认进入全屏。
+- 改进 Windows 的窗口、托盘和文件拖放操作，优化本机终端的 ConPTY 支持，减少 RDP 和 VNC 画面更新时的像素拷贝。
+
 ## 0.4.9 — 2026-12-04
 
 ### 终端与连接
