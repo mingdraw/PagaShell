@@ -49,6 +49,7 @@ dev_dependencies:
 flutter:
   assets:
     - assets/branding/app_icon_256.png
+    - assets/locales/
     - assets/updater/
     - assets/fonts/LICENSE.CascadiaMono
     - assets/fonts/LICENSE.JetBrainsMono

@@ -38,6 +38,14 @@ void main() {
     Get.clearTranslations();
   });
 
+  testWidgets('随应用打包的翻译资源可被 GetX 加载', (tester) async {
+    await tester.runAsync(AppTranslations.load);
+    Get.addTranslations(AppTranslations().keys);
+    Get.locale = AppTranslations.englishLocale;
+    expect('新建服务'.tr, 'New service');
+    expect('未提供英文译文的词条'.tr, '未提供英文译文的词条');
+  });
+
   testWidgets('通用设置切换中英文，更新标签、分类和页头并保留用户数据', (tester) async {
     final settings = InMemorySettingsRepository();
     Future<void> mount() => tester.pumpWidget(

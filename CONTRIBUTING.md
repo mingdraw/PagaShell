@@ -64,6 +64,18 @@ flutter_rust_bridge_codegen generate
 
 确保 Cargo 的可执行目录已加入 `PATH`。在 `rust/` 目录执行 `cargo fmt -p rust_lib_pagashell -p pagashell-tun-helper --check`、`cargo clippy --workspace -- -D warnings` 和 `cargo test --workspace`。Rust 测试仅在本机回环地址启动临时服务，无需真实服务器或凭据。
 
+## 翻译贡献 Translations
+
+词表位于 [`assets/locales/`](assets/locales/)，每种翻译语言一个 UTF-8 JSON 文件，例如 [`en_US.json`](assets/locales/en_US.json)。协作者只需修改右侧的译文，保留左侧中文原文和 `@name`、`@count` 等参数名；简体中文直接显示原文，无需重复维护词表。
+
+Edit the JSON values and keep the original keys and placeholders. For a new language, copy `en_US.json` to a file named for the target locale, such as `ja_JP.json`, then translate the values. A maintainer can register the locale and add it to the language picker. Missing entries fall back to the original Chinese text.
+
+提交译文前可用 Dart SDK 检查 JSON、重复键和参数。Flutter SDK 已自带 Dart。
+
+```bash
+dart scripts/check_locales.dart
+```
+
 ## 提交约定
 
 - 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)：`feat: ...` / `fix: ...` / `docs: ...` / `refactor: ...` / `test: ...` / `chore: ...`
