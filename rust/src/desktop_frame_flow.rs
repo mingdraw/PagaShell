@@ -112,7 +112,9 @@ impl FrameFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop_network::QualityTier;
+    use crate::desktop_network::{
+        DesktopNetworkTracker, QualityTier, QUALITY_MODE_HIGH, TRANSPORT_TCP,
+    };
     use ironrdp::core::decode;
     use ironrdp_egfx::pdu::QueueDepth;
 
@@ -194,5 +196,45 @@ mod tests {
                 .collect();
             assert_eq!(depths, expected);
         }
+    }
+
+    #[test]
+    fn quality_changes_keep_queued_frame_acks_on_the_same_graphics_channel() {
+        let start = Instant::now();
+        let mut tracker = DesktopNetworkTracker::new(TRANSPORT_TCP, None);
+        tracker.observe_auto_detect(Some(30), 260, Some(700));
+        let mut flow = FrameFlow::default();
+        for elapsed in 0..2 {
+            let outcome = tracker.tick(start + Duration::from_secs(elapsed), 0);
+            flow.set_config(outcome.flow_config);
+        }
+
+        let now = start + Duration::from_secs(2);
+        flow.enqueue(7, vec![ack(40)], now);
+        let degraded = tracker.tick(now, flow.pending_count());
+        assert_eq!(degraded.stats.quality_tier, QualityTier::Low.as_u8());
+        flow.set_config(degraded.flow_config);
+        assert!(flow.take_ready(now, false).unwrap().is_none());
+        flow.enqueue(7, vec![ack(41)], now);
+        let batch = flow.take_ready(now, false).unwrap().unwrap();
+        assert_eq!(batch.channel_id(), 7);
+        assert_eq!(batch.messages().len(), 2);
+        for (message, id) in batch.messages().iter().zip([40, 41]) {
+            let bytes = message.encode_unframed_pdu().unwrap();
+            assert!(matches!(
+                decode(&bytes[2..]).unwrap(),
+                GfxPdu::FrameAcknowledge(ack) if ack.frame_id == id && ack.total_frames_decoded == id
+            ));
+        }
+
+        flow.set_config(tracker.set_quality_mode(QUALITY_MODE_HIGH).flow_config);
+        flow.enqueue(7, vec![ack(42)], now);
+        assert!(flow.take_ready(now, false).unwrap().is_none());
+        let batch = flow.take_ready(now + ACK_WAIT, false).unwrap().unwrap();
+        let bytes = batch.messages()[0].encode_unframed_pdu().unwrap();
+        assert!(matches!(
+            decode(&bytes[2..]).unwrap(),
+            GfxPdu::FrameAcknowledge(ack) if ack.frame_id == 42 && ack.total_frames_decoded == 42
+        ));
     }
 }

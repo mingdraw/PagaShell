@@ -16,8 +16,8 @@ use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest};
 use crate::desktop_frame_flow::FrameFlow;
 use crate::desktop_graphics::{GraphicsChannel, GraphicsDecode};
 use crate::desktop_network::{
-    DesktopNetworkTracker, QualityTier, TcpInfoSampler, QUALITY_MODE_AUTO, QUALITY_MODE_LOW,
-    TRANSPORT_TCP, TRANSPORT_TUNNEL, TRANSPORT_UDP,
+    DesktopNetworkTracker, TcpInfoSampler, QUALITY_MODE_AUTO, QUALITY_MODE_LOW, TRANSPORT_TCP,
+    TRANSPORT_TUNNEL, TRANSPORT_UDP,
 };
 use crate::desktop_transport::{Packet, PacketReader};
 use crate::desktop_udp::Sideband;
@@ -1233,33 +1233,6 @@ async fn request_gpu_fallback(
     Ok(sent_reset)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_egfx_quality_reset(
-    stage: &mut ActiveStage,
-    gfx: &mut GraphicsPipelineClient,
-    writer: &Mutex<Writer>,
-    udp: &Sideband,
-    flow: &mut FrameFlow,
-    encoder: &mut FrameEncoder,
-    image: &ironrdp::session::image::DecodedImage,
-    tier: QualityTier,
-) -> Result<bool> {
-    flush_egfx_acks(stage, writer, udp, flow).await?;
-    let (thin_client, small_cache) = tier.egfx_flags();
-    let Some(id) = graphics_channel_id(stage) else {
-        return Ok(false);
-    };
-    let Some(pdu) = gfx.request_quality_reset(thin_client, small_cache) else {
-        return Ok(false);
-    };
-    let batch = graphics_batch(id, vec![Box::new(pdu)])?;
-    send_dvc(stage, writer, udp, batch, false)
-        .await
-        .context("RDP 画质自适应协商发送失败")?;
-    encoder.invalidate(image.width(), image.height());
-    Ok(true)
-}
-
 fn graphics_channel_id(stage: &ActiveStage) -> Option<u32> {
     stage
         .get_dvc::<GraphicsChannel>()
@@ -1330,13 +1303,6 @@ struct GraphicsTimeline {
 impl GraphicsTimeline {
     fn layout_sent_at(&self) -> Option<Instant> {
         self.last_layout.map(|(_, _, sent)| sent)
-    }
-
-    fn allows_quality_reset(&self, frame_ready: bool, layout_pending: bool) -> bool {
-        // Once a layout was sent, the server owns graphics reconfiguration.
-        // Resending CAPS_ADVERTISE for quality can break it even after the new
-        // desktop has rendered, so do not defer that reset to a later tick.
-        frame_ready && !layout_pending && self.last_layout.is_none()
     }
 
     fn observe_wire(&mut self, gfx: &GraphicsPipelineClient) {
@@ -1574,9 +1540,6 @@ async fn run_stage(
         let decoding = decode.start_next();
         let decoder_idle = !decoding && decode.idle();
         let can_read = !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
-        let egfx_reset_ready = decoder_idle
-            && !reactivation_pending
-            && graphics_timeline.allows_quality_reset(availability.ready, pending_resize.is_some());
         let outputs = tokio::select! {
                 _ = cancel.changed() => break,
                 transport = async { udp_attempt.as_mut().unwrap().1.as_mut().await }, if udp_attempt.is_some() => {
@@ -1619,29 +1582,9 @@ async fn run_stage(
                 _ = clipboard_tick.tick() => clipboard.timeouts(&mut stage),
                 _ = quality_mode.changed() => {
                     let mode = *quality_mode.borrow_and_update();
-                    let now = Instant::now();
-                    let outcome = tracker.set_quality_mode(mode, now, egfx_reset_ready);
+                    let outcome = tracker.set_quality_mode(mode);
                     flow.set_config(outcome.flow_config);
                     network_stats.send_replace(outcome.stats);
-                    if let Some(target_tier) = outcome.egfx_reset_target {
-                        if apply_egfx_quality_reset(
-                            &mut stage,
-                            decode.client_mut(),
-                            writer,
-                            &udp,
-                            &mut flow,
-                            &mut encoder,
-                            &image,
-                            target_tier,
-                        )
-                        .await?
-                        {
-                            pending_gpu_frame = None;
-                            graphics_resetting = true;
-                            graphics_timeline.client_reset = Some(("quality", Instant::now()));
-                        }
-                        tracker.mark_egfx_applied(target_tier, now);
-                    }
                     continue;
                 }
                 _ = network_tick.tick() => {
@@ -1665,28 +1608,11 @@ async fn run_stage(
                         tracker.observe_udp_stats(udp_stats);
                     }
                     tracker.observe_egfx_drops(recovery.egfx_drops);
-                    let outcome = tracker.tick(now, egfx_reset_ready, flow.pending_count());
+                    // Link changes affect pacing. Restarting EGFX for a quality
+                    // change can make some servers disconnect with 0x112E/0x112F.
+                    let outcome = tracker.tick(now, flow.pending_count());
                     flow.set_config(outcome.flow_config);
                     network_stats.send_replace(outcome.stats);
-                    if let Some(target_tier) = outcome.egfx_reset_target {
-                        if apply_egfx_quality_reset(
-                            &mut stage,
-                            decode.client_mut(),
-                            writer,
-                            &udp,
-                            &mut flow,
-                            &mut encoder,
-                            &image,
-                            target_tier,
-                        )
-                        .await?
-                        {
-                            pending_gpu_frame = None;
-                            graphics_resetting = true;
-                            graphics_timeline.client_reset = Some(("quality", Instant::now()));
-                        }
-                        tracker.mark_egfx_applied(target_tier, now);
-                    }
                     continue;
                 }
                 request = resizes.recv(), if pending_resize.is_none() => {
@@ -2388,7 +2314,6 @@ mod tests {
             GfxPdu::FrameAcknowledge(ack)
                 if ack.frame_id == 9 && ack.total_frames_decoded == before_resize + 1
         )));
-        assert!(client.request_quality_reset(true, true).is_none());
 
         // Negotiate V10.7 and exercise the actual decoder for both views of an
         // AVC444v2 update, rather than just testing the advertised flags.
@@ -2440,39 +2365,6 @@ mod tests {
         assert!(avc444.codec_capabilities().avc444);
         assert_eq!(avc444.dropped_updates(), 0);
         assert_eq!(avc444.drain_output()[0].data.len(), 64 * 64 * 4);
-
-        // Adaptive quality renegotiates V10.7 flags in-channel: High -> Balanced -> Low -> High.
-        let reset_balanced = avc444.request_quality_reset(true, false).unwrap();
-        let GfxPdu::CapabilitiesAdvertise(adv_balanced) = reset_balanced else {
-            panic!("expected CapabilitiesAdvertise");
-        };
-        assert_eq!(adv_balanced.0.len(), 1);
-        assert_eq!(adv_balanced.0[0].version, CapabilityVersion::V10_7);
-        send_egfx(
-            &mut avc444,
-            [GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
-                adv_balanced.0[0].clone(),
-            ))],
-        );
-        assert!(avc444.is_active());
-        assert!(avc444.codec_capabilities().thin_client);
-        assert!(!avc444.codec_capabilities().small_cache);
-        // Same flags must be a no-op.
-        assert!(avc444.request_quality_reset(true, false).is_none());
-
-        let reset_low = avc444.request_quality_reset(true, true).unwrap();
-        let GfxPdu::CapabilitiesAdvertise(adv_low) = reset_low else {
-            panic!("expected CapabilitiesAdvertise");
-        };
-        send_egfx(
-            &mut avc444,
-            [GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
-                adv_low.0[0].clone(),
-            ))],
-        );
-        assert!(avc444.is_active());
-        assert!(avc444.codec_capabilities().thin_client);
-        assert!(avc444.codec_capabilities().small_cache);
 
         let mut fallback = GraphicsPipelineClient::new(Box::<GraphicsEvents>::default(), None);
         let advertised = fallback.start(1).unwrap();
@@ -2936,39 +2828,6 @@ mod tests {
         assert!(connector.config.multitransport_flags.is_some());
         assert!(connector.config.enable_gdi_caches);
         assert!(connector.config.enable_tls && connector.config.enable_credssp);
-    }
-
-    #[test]
-    fn a_sent_layout_prevents_quality_resets_even_after_the_resize_window() {
-        let start = Instant::now();
-        let before_resize = GraphicsTimeline::default();
-        assert!(before_resize.allows_quality_reset(true, false));
-        assert!(!before_resize.allows_quality_reset(true, true));
-        let after_resize = GraphicsTimeline {
-            last_layout: Some((934, 674, start)),
-            ..Default::default()
-        };
-
-        let mut tracker = DesktopNetworkTracker::new(TRANSPORT_TCP, None);
-        tracker.observe_auto_detect(Some(20), 240, Some(700));
-        for elapsed_ms in [1311, 2311, 3311, 30_000] {
-            let now = start + Duration::from_millis(elapsed_ms);
-            let outcome = tracker.tick(now, after_resize.allows_quality_reset(true, false), 0);
-            assert_eq!(outcome.egfx_reset_target, None);
-            if elapsed_ms >= 3311 {
-                assert_eq!(outcome.stats.quality_tier, QualityTier::Low.as_u8());
-                assert_eq!(outcome.flow_config, QualityTier::Low.flow_config());
-            }
-        }
-
-        let choice = tracker.set_quality_mode(
-            crate::desktop_network::QUALITY_MODE_BALANCED,
-            start + Duration::from_secs(31),
-            after_resize.allows_quality_reset(true, false),
-        );
-        assert_eq!(choice.stats.quality_tier, QualityTier::Balanced.as_u8());
-        assert_eq!(choice.flow_config, QualityTier::Balanced.flow_config());
-        assert_eq!(choice.egfx_reset_target, None);
     }
 
     #[test]

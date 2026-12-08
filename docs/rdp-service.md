@@ -111,7 +111,8 @@ cargo test --manifest-path rust/Cargo.toml --locked desktop_clipboard
 ### 显示与协议实现
 
 - 握手初始桌面为 1280×800，收到首帧后默认按窗口可用区域的逻辑像素调整。窗口连续调整后等待 350 毫秒再发送，调整期间合并后续变化。固定模式只在用户选择时调整远端。动态分辨率遵循 [MS-RDPEDISP 显示布局规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c)，客户端像素上限为 16,777,216。
-- 首条布局请求至少等到收到 Display Control 能力后的 500 毫秒再发送；先发送已排队的图形帧确认，切换期间及时确认新收到的帧，并暂缓恢复重绘。布局请求发出后，画质档位继续调整帧确认节奏和本地缩放，但在当前连接内不再主动重置 EGFX 协商。Windows 图形重置或编码错误（`0x112E` / `0x112F`）会保留错误码供界面处理。
+- 首条布局请求至少等到收到 Display Control 能力后的 500 毫秒再发送；先发送已排队的图形帧确认，切换期间及时确认新收到的帧，并暂缓恢复重绘。Windows 图形重置或编码错误（`0x112E` / `0x112F`）会保留错误码供界面处理。
+- 自动降档和手动画质切换只调整帧确认节奏和本地显示，保持连接时协商的 EGFX 编码能力，降低弱网下因图形通道重新协商而断开的风险。
 - IronRDP 声明 TLS 与 NLA/CredSSP，按服务端选择建立加密连接；NLA 使用 NTLM 密码认证。协议声明见[微软 RDP 协商规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/902b090b-9cb3-4efc-92bf-ee13373371e3)。
 - Rust 按显示端需求累计精确变化区域，以 128×128 分块打包；相距较远的小更新不会复制中间未变化的画面。图集路径通过 FRB DCO 传递像素。RDP 画布在写入时保持不透明，整屏和分块快照可以直接复制颜色与 Alpha；光标与窗口表面的透明度按各自的规则保留。RDP 在请求和更新都就绪时交付，Windows 会话期间使用 1 毫秒定时器粒度。
 - RDP 建连后等待有效图形。EGFX 重置后丢弃旧画面排队的重绘请求，等有像素内容的 `EndFrame` 再替换画面。ClearCodec 保留未覆盖的底图像素。传统位图丢弃、可检测的 EGFX 解码丢弃和图形缓存缺失会按服务器能力触发限流重绘。
@@ -119,7 +120,7 @@ cargo test --manifest-path rust/Cargo.toml --locked desktop_clipboard
 - Flutter 整帧直接绘制单张图像，局部更新使用 `drawRawAtlas` 按图集批量提交 GPU 绘制，保留未变分块。缩放统一使用[双线性采样](https://api.flutter.dev/flutter/dart-ui/FilterQuality.html)，匹配一像素补边。图集超过 16 张或保留像素超过桌面的三倍时压实；压实期间会额外生成一张完整图像。后台标签或应用暂停时停止请求和上传。
 - 桌面协商 32 位位图、RemoteFX、64 KB bulk compression、EGFX V10 和 AVC444/v2，并支持标准大小的 EGFX 位图缓存。AVC420 的 YUV 转换、Progressive 像素及 ClearCodec 补丁复用缓冲；Progressive 只跳过解码失败的块。多数 EndFrame 直接从合成表面写入桌面画布，批次里需要保留中间画面时仍使用像素快照。逆 DWT 和 YUV 转换可使用宿主支持的 SIMD。
 - 帧确认保持 EndFrame 顺序，优先在显示端请求下一帧时发出，达到画质档位的等待上限或积压阈值也会发送。队列深度沿用 [EGFX 字节定义](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0241e258-77ef-4a58-b426-5039ed6296ce)，按当前处理批次报告尚未解码的图形字节，不用画质档位估算。
-- 收到服务器图形断开码时，「复制错误信息」附带 `[RDP-GFX …]`：协商版本、当前布局收到的编码、尺寸、最近布局/重绘/重置的相对时刻、丢弃计数和是否使用 UDP。只在当前会话内保留这些诊断字段。
+- 收到服务器图形断开码时，「复制错误信息」附带 `[RDP-GFX …]`：协商版本、当前布局收到的编码、尺寸、最近布局/重绘/重置的相对时刻、图形更新丢弃计数和是否使用 UDP。网络延迟和丢包率可从工具栏的网络状态查看。诊断字段只在当前会话内保留。
 - 性能验收使用 Profile 或 Release 构建。`--dart-define=PAGASHELL_RDP_PERFORMANCE=true` 可设置性能模式的初始值。实际帧率由编码、网络、远端负载和显示端消费共同决定。原生库与桥接接口变更后必须退出应用并完整重建。
 - 回归覆盖服务类型、默认端口、密码凭证保留、复制与持久化、证书门禁、标签取消/关闭/重试、缩放坐标、键鼠顺序、分块像素合成与图集压实、独立光标和后台暂停；Rust 使用本地生成的 H.264 压缩帧验证 EGFX 能力协商、解码像素和帧确认。初始与 EGFX 重置画面共用 16,777,216 像素上限。
 - 已在 macOS Debug 直连 Windows 验证桌面显示和上述画面变化；本次未测量真实帧率、操作时延或与 Windows App 的性能差距，长期稳定性、网关穿透和断网重连仍需实际部署环境验证。

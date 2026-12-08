@@ -1325,7 +1325,7 @@ async fn run(
                 changed = quality_rx.changed() => {
                     if changed.is_ok() {
                         mode = *quality_rx.borrow_and_update();
-                        let outcome = tracker.set_quality_mode(mode, Instant::now(), false);
+                        let outcome = tracker.set_quality_mode(mode);
                         tier = quality_tier_from_u8(outcome.stats.quality_tier);
                         session.network_stats.send_replace(outcome.stats);
                     }

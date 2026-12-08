@@ -28,7 +28,6 @@ pub(crate) const QUALITY_MODE_LOW: u8 = 3;
 const TCP_SAMPLE_INTERVAL_MS: u64 = 900;
 const DEGRADE_STREAK_TICKS: u8 = 3;
 const UPGRADE_STREAK_TICKS: u8 = 12;
-const EGFX_RESET_COOLDOWN: Duration = Duration::from_secs(15);
 // Hold recent active throughput/FPS briefly when an on-demand RDP/VNC screen goes
 // static (e.g., while moving the pointer off the canvas to inspect the toolbar).
 const IDLE_HOLD_TICKS: u8 = 4;
@@ -53,15 +52,6 @@ impl QualityTier {
             QUALITY_MODE_BALANCED => Some(Self::Balanced),
             QUALITY_MODE_LOW => Some(Self::Low),
             _ => None,
-        }
-    }
-
-    /// EGFX capability flags target: `(thin_client, small_cache)`.
-    pub(crate) fn egfx_flags(self) -> (bool, bool) {
-        match self {
-            Self::High => (false, false),
-            Self::Balanced => (true, false),
-            Self::Low => (true, true),
         }
     }
 
@@ -301,8 +291,6 @@ fn query_tcp_info(_stream: &TcpStream) -> Option<TcpSocketSample> {
 pub(crate) struct TickOutcome {
     pub stats: DesktopNetworkStats,
     pub flow_config: FrameFlowConfig,
-    /// Set when the controller wants to renegotiate EGFX capabilities for this tier.
-    pub egfx_reset_target: Option<QualityTier>,
 }
 
 /// Tracks RDP link health (RTT, receive speed, bandwidth, packet loss, FPS)
@@ -311,8 +299,6 @@ pub(crate) struct DesktopNetworkTracker {
     transport_kind: u8,
     quality_mode: u8,
     quality_tier: QualityTier,
-    egfx_applied_tier: QualityTier,
-    last_egfx_reset_at: Option<Instant>,
 
     // RTT sources
     handshake_rtt_ms: Option<u32>,
@@ -357,8 +343,6 @@ impl DesktopNetworkTracker {
             transport_kind,
             quality_mode: QUALITY_MODE_AUTO,
             quality_tier: QualityTier::High,
-            egfx_applied_tier: QualityTier::High,
-            last_egfx_reset_at: None,
             handshake_rtt_ms,
             autodetect_base_rtt_ms: handshake_rtt_ms,
             autodetect_avg_rtt_ms: None,
@@ -502,17 +486,7 @@ impl DesktopNetworkTracker {
         self.recent_egfx_drops = self.recent_egfx_drops.saturating_add(delta);
     }
 
-    pub(crate) fn mark_egfx_applied(&mut self, tier: QualityTier, now: Instant) {
-        self.egfx_applied_tier = tier;
-        self.last_egfx_reset_at = Some(now);
-    }
-
-    pub(crate) fn set_quality_mode(
-        &mut self,
-        mode: u8,
-        now: Instant,
-        egfx_ready: bool,
-    ) -> TickOutcome {
+    pub(crate) fn set_quality_mode(&mut self, mode: u8) -> TickOutcome {
         let mode = if mode <= QUALITY_MODE_LOW {
             mode
         } else {
@@ -523,32 +497,14 @@ impl DesktopNetworkTracker {
         self.upgrade_streak = 0;
         if let Some(forced) = QualityTier::from_mode(mode) {
             self.quality_tier = forced;
-            let egfx_reset_target =
-                (egfx_ready && self.egfx_applied_tier != forced).then_some(forced);
-            return TickOutcome {
-                stats: self.snapshot(),
-                flow_config: self.quality_tier.flow_config(),
-                egfx_reset_target,
-            };
         }
-        // Returning to Auto: re-evaluate immediately on next tick (or apply current tier).
-        let egfx_reset_target = self.pending_egfx_reset(now, egfx_ready);
-        TickOutcome {
-            stats: self.snapshot(),
-            flow_config: self.quality_tier.flow_config(),
-            egfx_reset_target,
-        }
+        self.outcome()
     }
 
     /// Runs once per second to roll counters, compute signal level, and evaluate
     /// adaptive quality transitions.
-    pub(crate) fn tick(
-        &mut self,
-        now: Instant,
-        egfx_ready: bool,
-        frame_backlog: usize,
-    ) -> TickOutcome {
-        self.tick_with_activity(now, egfx_ready, frame_backlog, false)
+    pub(crate) fn tick(&mut self, now: Instant, frame_backlog: usize) -> TickOutcome {
+        self.tick_with_activity(now, frame_backlog, false)
     }
 
     /// A VNC server can spend most of the frame interval encoding even on a
@@ -559,13 +515,12 @@ impl DesktopNetworkTracker {
         frame_backlog: usize,
         slow_active_updates: bool,
     ) -> TickOutcome {
-        self.tick_with_activity(now, false, frame_backlog, slow_active_updates)
+        self.tick_with_activity(now, frame_backlog, slow_active_updates)
     }
 
     fn tick_with_activity(
         &mut self,
         now: Instant,
-        egfx_ready: bool,
         frame_backlog: usize,
         vnc_slow_active_updates: bool,
     ) -> TickOutcome {
@@ -660,24 +615,14 @@ impl DesktopNetworkTracker {
         }
         self.recent_egfx_drops = 0;
 
-        let egfx_reset_target = self.pending_egfx_reset(now, egfx_ready);
+        self.outcome()
+    }
+
+    fn outcome(&self) -> TickOutcome {
         TickOutcome {
             stats: self.snapshot(),
             flow_config: self.quality_tier.flow_config(),
-            egfx_reset_target,
         }
-    }
-
-    fn pending_egfx_reset(&self, now: Instant, egfx_ready: bool) -> Option<QualityTier> {
-        if !egfx_ready || self.egfx_applied_tier == self.quality_tier {
-            return None;
-        }
-        if let Some(last) = self.last_egfx_reset_at {
-            if now.saturating_duration_since(last) < EGFX_RESET_COOLDOWN {
-                return None;
-            }
-        }
-        Some(self.quality_tier)
     }
 
     pub(crate) fn current_rtt_ms(&self) -> Option<u32> {
@@ -851,7 +796,7 @@ mod tests {
             };
             assert_eq!(vnc.stats.quality_tier, expected.as_u8());
             assert_eq!(
-                rdp.tick(now, true, 0).stats.quality_tier,
+                rdp.tick(now, 0).stats.quality_tier,
                 QualityTier::High.as_u8()
             );
             assert_eq!(
@@ -895,66 +840,64 @@ mod tests {
         let mut tracker =
             DesktopNetworkTracker::new(TRANSPORT_TCP, Some(Duration::from_millis(20)));
         tracker.observe_auto_detect(Some(20), 22, Some(25_000));
-        let initial = tracker.tick(start, true, 0);
+        let initial = tracker.tick(start, 0);
         assert_eq!(initial.stats.quality_tier, QualityTier::High.as_u8());
-        assert_eq!(initial.egfx_reset_target, None);
 
         // Single-tick latency spike must not thrash quality.
         tracker.observe_auto_detect(Some(20), 250, Some(25_000));
         assert_eq!(
             tracker
-                .tick(start + Duration::from_secs(1), true, 0)
+                .tick(start + Duration::from_secs(1), 0)
                 .stats
                 .quality_tier,
             QualityTier::High.as_u8()
         );
         // Back to healthy resets streak.
         tracker.observe_auto_detect(Some(20), 22, Some(25_000));
-        tracker.tick(start + Duration::from_secs(2), true, 0);
+        tracker.tick(start + Duration::from_secs(2), 0);
 
         // Sustained severe latency/loss degrades to Low after 3 ticks.
         tracker.observe_auto_detect(Some(20), 240, Some(700));
         for sec in 3..=4 {
             assert_eq!(
                 tracker
-                    .tick(start + Duration::from_secs(sec), true, 2)
+                    .tick(start + Duration::from_secs(sec), 2)
                     .stats
                     .quality_tier,
                 QualityTier::High.as_u8()
             );
         }
-        let degraded = tracker.tick(start + Duration::from_secs(5), true, 2);
+        let degraded = tracker.tick(start + Duration::from_secs(5), 2);
         assert_eq!(degraded.stats.quality_tier, QualityTier::Low.as_u8());
-        assert_eq!(degraded.egfx_reset_target, Some(QualityTier::Low));
-        assert_eq!(degraded.flow_config.ack_limit, 2);
-        tracker.mark_egfx_applied(QualityTier::Low, start + Duration::from_secs(5));
+        assert_eq!(degraded.flow_config, QualityTier::Low.flow_config());
 
         // Sustained healthy network steps up one tier after 12 ticks (Low -> Balanced).
         tracker.observe_auto_detect(Some(20), 24, Some(25_000));
         for sec in 6..17 {
-            let outcome = tracker.tick(start + Duration::from_secs(sec), true, 0);
+            let outcome = tracker.tick(start + Duration::from_secs(sec), 0);
             assert_eq!(outcome.stats.quality_tier, QualityTier::Low.as_u8());
         }
-        let recovered_balanced = tracker.tick(start + Duration::from_secs(17), true, 0);
+        let recovered_balanced = tracker.tick(start + Duration::from_secs(17), 0);
         assert_eq!(
             recovered_balanced.stats.quality_tier,
             QualityTier::Balanced.as_u8()
         );
-        // Still within 15s EGFX reset cooldown (17 - 5 = 12 < 15), so pacing updates
-        // immediately while EGFX reset waits for cooldown expiry.
-        assert_eq!(recovered_balanced.egfx_reset_target, None);
-        let after_cooldown = tracker.tick(start + Duration::from_secs(20), true, 0);
         assert_eq!(
-            after_cooldown.egfx_reset_target,
-            Some(QualityTier::Balanced)
+            recovered_balanced.flow_config,
+            QualityTier::Balanced.flow_config()
         );
-        tracker.mark_egfx_applied(QualityTier::Balanced, start + Duration::from_secs(20));
 
-        // Another 12 healthy ticks recover Balanced -> High (1 at sec=20 + 10 in 21..31 + 1 at sec=32).
-        for sec in 21..31 {
-            tracker.tick(start + Duration::from_secs(sec), true, 0);
+        // Another 12 healthy ticks recover Balanced -> High.
+        for sec in 18..29 {
+            assert_eq!(
+                tracker
+                    .tick(start + Duration::from_secs(sec), 0)
+                    .stats
+                    .quality_tier,
+                QualityTier::Balanced.as_u8()
+            );
         }
-        let recovered_high = tracker.tick(start + Duration::from_secs(32), true, 0);
+        let recovered_high = tracker.tick(start + Duration::from_secs(29), 0);
         assert_eq!(recovered_high.stats.quality_tier, QualityTier::High.as_u8());
     }
 
@@ -988,17 +931,17 @@ mod tests {
         assert_eq!(early.throughput_kbps, 2000);
         assert_eq!(early.fps, 30);
 
-        let tick = tracker.tick(now, true, 0);
+        let tick = tracker.tick(now, 0);
         assert_eq!(tick.stats.rtt_ms, Some(35));
         assert_eq!(tick.stats.throughput_kbps, 2000);
         assert_eq!(tick.stats.fps, 30);
         assert!(tick.stats.packet_loss_permille.unwrap() > 0);
 
         // Manual override takes effect immediately.
-        let manual = tracker.set_quality_mode(QUALITY_MODE_LOW, now, true);
+        let manual = tracker.set_quality_mode(QUALITY_MODE_LOW);
         assert_eq!(manual.stats.quality_mode, QUALITY_MODE_LOW);
         assert_eq!(manual.stats.quality_tier, QualityTier::Low.as_u8());
-        assert_eq!(manual.egfx_reset_target, Some(QualityTier::Low));
+        assert_eq!(manual.flow_config, QualityTier::Low.flow_config());
     }
 
     #[test]
@@ -1009,7 +952,7 @@ mod tests {
 
         // Small non-zero traffic never truncates down to 0 Kbps.
         tracker.record_rx_bytes(100);
-        let light = tracker.tick(start, true, 0);
+        let light = tracker.tick(start, 0);
         assert_eq!(light.stats.throughput_kbps, 1);
 
         // Active second: 500 KB/s = 4000 Kbps, 40 FPS (resumed from 0 frames -> full 40 FPS!).
@@ -1017,21 +960,21 @@ mod tests {
         for _ in 0..40 {
             tracker.record_frame_delivered();
         }
-        let active = tracker.tick(start + Duration::from_secs(1), true, 0);
+        let active = tracker.tick(start + Duration::from_secs(1), 0);
         assert!(active.stats.throughput_kbps >= 2000);
         assert_eq!(active.stats.fps, 40);
         let peak = active.stats.bandwidth_kbps.unwrap();
 
         // Next 4 idle ticks hold the true active reading without half-decaying.
         for offset in 2..=5 {
-            let held = tracker.tick(start + Duration::from_secs(offset), true, 0);
+            let held = tracker.tick(start + Duration::from_secs(offset), 0);
             assert_eq!(held.stats.throughput_kbps, active.stats.throughput_kbps);
             assert_eq!(held.stats.fps, 40);
             assert_eq!(held.stats.bandwidth_kbps, Some(peak));
         }
 
         // After IDLE_HOLD_TICKS (4) empty ticks, transitions to idle (0) while retaining peak bandwidth.
-        let idle = tracker.tick(start + Duration::from_secs(6), true, 0);
+        let idle = tracker.tick(start + Duration::from_secs(6), 0);
         assert_eq!(idle.stats.throughput_kbps, 0);
         assert_eq!(idle.stats.fps, 0);
         assert_eq!(idle.stats.bandwidth_kbps, Some(peak));
@@ -1041,7 +984,7 @@ mod tests {
         for _ in 0..60 {
             tracker.record_frame_delivered();
         }
-        let resumed = tracker.tick(start + Duration::from_secs(7), true, 0);
+        let resumed = tracker.tick(start + Duration::from_secs(7), 0);
         assert_eq!(resumed.stats.throughput_kbps, 3000);
         assert_eq!(resumed.stats.fps, 60);
     }
