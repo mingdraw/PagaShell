@@ -13,7 +13,7 @@ use crate::api::terminal::TerminalFrame;
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 #[cfg(not(windows))]
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-pub(crate) const TERMINAL_DIRTY_BUDGET: usize = 1024 * 1024;
+const TERMINAL_DIRTY_BUDGET: usize = 1024 * 1024;
 const TERMINAL_INPUT_BUDGET: usize = 128 * 1024;
 
 #[derive(Default)]
@@ -99,6 +99,7 @@ impl ShellOutput {
     }
 
     pub(crate) fn accepts_input(&self, parsed: usize) -> bool {
+        // Only local PTYs can pause reads without blocking the write path.
         // VTE separately bounds the size and age of synchronized updates.
         self.core.synchronizing()
             || (parsed < TERMINAL_INPUT_BUDGET

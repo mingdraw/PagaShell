@@ -29,9 +29,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::terminal::TerminalFrame;
 use crate::frb_generated::StreamSink;
-use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
 #[cfg(test)]
-use crate::terminal::stream::{FRAME_INTERVAL, TERMINAL_DIRTY_BUDGET};
+use crate::terminal::stream::FRAME_INTERVAL;
+use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
 use crate::terminal::TerminalCore;
 
 /// SFTP 目录条目（跨 FFI 的普通数据结构）。
@@ -1063,7 +1063,6 @@ async fn start_shell_output_with_command(
         let mut channel_closed = false;
         let mut exit_code = None;
         let mut pending_packet = None;
-        let mut parsed = 0usize;
         let mut outbound = VecDeque::new();
         let mut writing = None;
         // Only container terminals retain a bounded startup diagnostic for classification.
@@ -1083,11 +1082,11 @@ async fn start_shell_output_with_command(
                     }));
                 }
             }
-            // Leaving the russh receiver unread bounds queued plaintext while Dart
-            // applies a frame. Keep receiving commands and polling writes/acks.
-            let can_parse = !channel_closed && output.accepts_input(parsed);
+            // A full russh receive queue blocks its connection loop, including
+            // SSH writes. Keep draining it while Dart applies a frame. The
+            // terminal's scrollback bounds the retained output.
             tokio::select! {
-                msg = channel.wait(), if can_parse && pending_packet.is_none() => match msg {
+                msg = channel.wait(), if !channel_closed && pending_packet.is_none() => match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         if report_exit.is_some() {
                             let length = data.len().min(8192 - startup_diagnostic.len());
@@ -1107,11 +1106,10 @@ async fn start_shell_output_with_command(
                     },
                     Some(_) => {}
                 },
-                _ = std::future::ready(()), if can_parse && pending_packet.is_some() => {
+                _ = tokio::task::consume_budget(), if !channel_closed && pending_packet.is_some() => {
                     let (data, offset) = pending_packet.as_mut().unwrap();
                     let end = (*offset + output.parse_chunk_size()).min(data.len());
                     let replies = output.feed(&data[*offset..end]);
-                    parsed = parsed.saturating_add(end - *offset);
                     *offset = end;
                     if end == data.len() { pending_packet = None; }
                     if !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
@@ -1120,7 +1118,6 @@ async fn start_shell_output_with_command(
                     let replies = output.expire_sync();
                     if !channel_closed && !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
                     if !output.flush(&mut pacer) { break; }
-                    if !output.pending() { parsed = 0; }
                 },
                 result = async { writing.as_mut().unwrap().await }, if !channel_closed && writing.is_some() => {
                     writing = None;
@@ -5313,6 +5310,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 session.data(channel, b"\x1b[?2026h-final".to_vec())?;
                 session.eof(channel)?;
                 session.close(channel)?;
+            } else if data == b"tail -f test.log\r" {
+                session.data(channel, b"\r\nburst-start\r\n".to_vec())?;
+                // Send more packets than the russh receive queue can hold, and
+                // more lines than the terminal can keep in scrollback.
+                let packet = b"log line\r\n".repeat(128);
+                for _ in 0..128 {
+                    session.data(channel, packet.clone())?;
+                }
+                session.data(channel, b"burst-end\x1b[6n".to_vec())?;
             } else {
                 session.data(channel, data.to_vec())?;
             }
@@ -6834,46 +6840,38 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 .await
                 .is_err()
         );
-        let mut burst = b"\r\n".to_vec();
-        burst.extend(b"row\r\n".repeat(5000));
-        burst.extend_from_slice(b"burst-end");
-        ssh_write(id, burst).await.unwrap();
+        let follow = b"tail -f test.log\r";
+        ssh_write(id, follow.to_vec()).await.unwrap();
+        assert_eq!(
+            next_terminal_event(&mut events).await,
+            TerminalEvent::Data(follow.to_vec())
+        );
+        // The cursor position reply proves the whole output burst was read
+        // without waiting for Dart. The input path must also remain responsive.
+        let reply = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("SSH output stopped draining while a frame awaited ack");
+        assert_eq!(reply, Some(TerminalEvent::Data(b"\x1b[24;10R".to_vec())));
         ssh_write(id, b"\x03".to_vec()).await.unwrap();
-        // Control input must still reach the server while output awaits Dart.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if events.recv().await.unwrap() == TerminalEvent::Data(vec![3]) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        assert_eq!(
+            next_terminal_event(&mut events).await,
+            TerminalEvent::Data(vec![3])
+        );
         assert!(output.try_recv().is_err(), "burst escaped the ack gate");
         ssh_terminal_ack(id, late.frame_id);
-        let last = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut count = 0;
-            loop {
-                let frame = output.recv().await.unwrap();
-                let bytes = frame
-                    .lines
-                    .iter()
-                    .map(|line| line.cells.len() * 4)
-                    .sum::<usize>();
-                assert!(
-                    bytes <= TERMINAL_DIRTY_BUDGET * 2,
-                    "oversized terminal update: {bytes}"
-                );
-                count += 1;
-                if frame_text(&frame).contains("burst-end") {
-                    assert!(count > 1);
-                    break frame;
-                }
-                ssh_terminal_ack(id, frame.frame_id);
-            }
-        })
-        .await
-        .unwrap();
+        let last = tokio::time::timeout(Duration::from_secs(3), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = frame_text(&last);
+        assert!(
+            text.contains("burst-end"),
+            "first frame must show the latest output"
+        );
+        assert!(!text.contains("burst-start"));
+        assert_eq!(last.trim_front, 24);
+        assert_eq!(last.keep_rows, 0);
+        assert_eq!(last.append_rows.len(), 10_000 + 24);
         let shell_abort = SESSIONS.lock().await[&id]
             .shell_task
             .as_ref()
