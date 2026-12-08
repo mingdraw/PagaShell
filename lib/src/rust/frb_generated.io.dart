@@ -234,6 +234,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<RustSshAgentKey> dco_decode_list_rust_ssh_agent_key(dynamic raw);
+
+  @protected
   List<SftpEntry> dco_decode_list_sftp_entry(dynamic raw);
 
   @protected
@@ -319,6 +322,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustRemotePublicKeyEntry dco_decode_rust_remote_public_key_entry(dynamic raw);
+
+  @protected
+  RustSshAgentKey dco_decode_rust_ssh_agent_key(dynamic raw);
 
   @protected
   RustSshPublicKeyInfo dco_decode_rust_ssh_public_key_info(dynamic raw);
@@ -621,6 +627,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<RustSshAgentKey> sse_decode_list_rust_ssh_agent_key(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<SftpEntry> sse_decode_list_sftp_entry(SseDeserializer deserializer);
 
   @protected
@@ -732,6 +743,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustRemotePublicKeyEntry sse_decode_rust_remote_public_key_entry(
     SseDeserializer deserializer,
   );
+
+  @protected
+  RustSshAgentKey sse_decode_rust_ssh_agent_key(SseDeserializer deserializer);
 
   @protected
   RustSshPublicKeyInfo sse_decode_rust_ssh_public_key_info(
@@ -1099,6 +1113,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_rust_ssh_agent_key(
+    List<RustSshAgentKey> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_sftp_entry(
     List<SftpEntry> self,
     SseSerializer serializer,
@@ -1236,6 +1256,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_rust_remote_public_key_entry(
     RustRemotePublicKeyEntry self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_rust_ssh_agent_key(
+    RustSshAgentKey self,
     SseSerializer serializer,
   );
 

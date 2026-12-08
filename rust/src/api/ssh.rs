@@ -14,8 +14,9 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use russh::client::{self, Handle};
+use russh::keys::agent::AgentIdentity;
 use russh::keys::{decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, MethodKind};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits as SftpLimits;
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession, SftpSession};
@@ -585,6 +586,10 @@ enum Credentials {
         encoded: String,
         passphrase: Option<String>,
     },
+    Agent {
+        endpoint: Option<String>,
+        key_fingerprint: Option<String>,
+    },
 }
 
 /// 校验导入的私钥及口令，不连接服务器、不返回敏感的解析错误原文。
@@ -651,6 +656,134 @@ pub async fn ssh_authenticate_private_key(
     .await
 }
 
+pub struct RustSshAgentKey {
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub comment: String,
+}
+
+/// 只读取本机 Agent 提供的公开标识，不签名、不连接 SSH 服务。
+pub async fn ssh_list_agent_keys(endpoint: Option<String>) -> Result<Vec<RustSshAgentKey>> {
+    let (_, keys) = crate::ssh_agent::load(endpoint.as_deref()).await?;
+    let mut seen = HashSet::new();
+    Ok(keys
+        .iter()
+        .filter_map(|identity| {
+            let key = identity.public_key();
+            let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+            seen.insert(fingerprint.clone()).then(|| RustSshAgentKey {
+                fingerprint,
+                algorithm: key.algorithm().to_string(),
+                comment: identity
+                    .comment()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect(),
+            })
+        })
+        .collect())
+}
+
+/// 复用已核验指纹的连接；私钥留在 Agent 中。
+pub async fn ssh_authenticate_agent(
+    session_id: u32,
+    expected_fingerprint: String,
+    username: String,
+    endpoint: Option<String>,
+    key_fingerprint: Option<String>,
+) -> Result<u32> {
+    authenticate(
+        session_id,
+        expected_fingerprint,
+        username,
+        Credentials::Agent {
+            endpoint,
+            key_fingerprint,
+        },
+    )
+    .await
+}
+
+async fn negotiate_rsa_sha2(handle: &Handle<PinningHandler>) -> Result<Option<HashAlg>> {
+    Ok(handle
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|_| anyhow!("无法协商 RSA 签名算法"))?
+        .unwrap_or(Some(HashAlg::Sha256)))
+}
+
+async fn authenticate_with_agent(
+    handle: &mut Handle<PinningHandler>,
+    username: String,
+    endpoint: Option<&str>,
+    key_fingerprint: Option<&str>,
+) -> Result<client::AuthResult> {
+    let (mut agent, mut keys) = crate::ssh_agent::load(endpoint).await?;
+    anyhow::ensure!(!keys.is_empty(), "SSH Agent 中没有可用密钥");
+    if let Some(fingerprint) = key_fingerprint {
+        keys.retain(|identity| {
+            identity
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string()
+                == fingerprint
+        });
+        anyhow::ensure!(!keys.is_empty(), "SSH Agent 中找不到指定指纹的密钥");
+    }
+
+    // Limit automatic offers so a large vault does not exhaust MaxAuthTries.
+    const MAX_OFFERS: usize = 5;
+    let mut attempted = 0;
+    for identity in keys {
+        if attempted >= MAX_OFFERS {
+            break;
+        }
+        let hash = if identity.public_key().algorithm().is_rsa() {
+            let Some(hash) = negotiate_rsa_sha2(handle).await? else {
+                continue;
+            };
+            Some(hash)
+        } else {
+            None
+        };
+        attempted += 1;
+        let result = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                handle
+                    .authenticate_publickey_with(&username, key, hash, &mut agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                handle
+                    .authenticate_certificate_with(&username, certificate, hash, &mut agent)
+                    .await
+            }
+        }
+        .map_err(|_| anyhow!("SSH Agent 无法完成签名或连接已关闭"))?;
+        match result {
+            client::AuthResult::Success => return Ok(result),
+            client::AuthResult::Failure {
+                partial_success: true,
+                ..
+            } => {
+                return Err(anyhow!("服务器要求额外的 SSH 认证，当前连接未完成"));
+            }
+            client::AuthResult::Failure {
+                ref remaining_methods,
+                ..
+            } if !remaining_methods.contains(&MethodKind::PublicKey) => {
+                return Ok(result);
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(attempted > 0, "服务器不支持 SSH Agent 密钥的签名算法");
+    Err(anyhow!(
+        "SSH Agent 认证失败，请核对密钥指纹、用户名及服务器授权公钥"
+    ))
+}
+
 async fn authenticate_inner(
     handle: &mut Handle<PinningHandler>,
     username: String,
@@ -667,19 +800,9 @@ async fn authenticate_inner(
         } => {
             let key = load_private_key(encoded, passphrase).await?;
             let hash = if key.algorithm().is_rsa() {
-                match handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|_| anyhow!("无法协商 RSA 签名算法"))?
-                {
-                    Some(Some(hash)) => Some(hash),
-                    None => Some(HashAlg::Sha256),
-                    Some(None) => {
-                        return Err(anyhow!(
-                            "服务器不支持 RSA SHA-2 签名，请使用 Ed25519 或 ECDSA 私钥"
-                        ))
-                    }
-                }
+                Some(negotiate_rsa_sha2(handle).await?.ok_or_else(|| {
+                    anyhow!("服务器不支持 RSA SHA-2 签名，请使用 Ed25519 或 ECDSA 私钥")
+                })?)
             } else {
                 None
             };
@@ -687,6 +810,18 @@ async fn authenticate_inner(
                 .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await
                 .map_err(|_| anyhow!("私钥认证过程出错"))
+        }
+        Credentials::Agent {
+            endpoint,
+            key_fingerprint,
+        } => {
+            authenticate_with_agent(
+                handle,
+                username,
+                endpoint.as_deref(),
+                key_fingerprint.as_deref(),
+            )
+            .await
         }
     }
 }
@@ -697,7 +832,18 @@ async fn authenticate(
     username: String,
     credentials: Credentials,
 ) -> Result<u32> {
-    let is_private_key = matches!(credentials, Credentials::PrivateKey { .. });
+    let (timeout, rejection) = match &credentials {
+        Credentials::Password(_) => (15, "认证失败：用户名或密码错误"),
+        Credentials::PrivateKey { .. } => (
+            15,
+            "私钥认证失败，请检查用户名及服务器 authorized_keys 配置",
+        ),
+        // An external Agent may require interactive user confirmation.
+        Credentials::Agent { .. } => (
+            60,
+            "SSH Agent 认证失败，请核对密钥指纹、用户名及服务器授权公钥",
+        ),
+    };
     let (handle, cancelled, matches) = {
         let mut pending = PENDING_SESSIONS.lock().await;
         let entry = pending
@@ -722,7 +868,7 @@ async fn authenticate(
         tokio::select! {
             biased;
             _ = cancelled.notified() => None,
-            result = tokio::time::timeout(Duration::from_secs(15), authenticate_inner(&mut guard, username, credentials)) => Some(result),
+            result = tokio::time::timeout(Duration::from_secs(timeout), authenticate_inner(&mut guard, username, credentials)) => Some(result),
         }
     };
     let auth = match auth {
@@ -738,11 +884,7 @@ async fn authenticate(
     };
     if !auth.success() {
         ssh_disconnect(session_id).await?;
-        return Err(anyhow!(if is_private_key {
-            "私钥认证失败，请检查用户名及服务器 authorized_keys 配置"
-        } else {
-            "认证失败：用户名或密码错误"
-        }));
+        return Err(anyhow!(rejection));
     }
 
     // 与断开操作使用相同锁顺序，避免待认证记录移除与就绪记录插入之间的空隙。
@@ -6906,6 +7048,170 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         ssh_disconnect(id).await.unwrap();
         assert!(ssh_resize(id, 200, 70).await.is_err());
         server_task.abort();
+    }
+
+    #[cfg(unix)]
+    mod ssh_agent_auth {
+        use super::*;
+        use russh::keys::agent::{
+            client::AgentClient,
+            server::{serve, Agent, MessageType},
+        };
+
+        #[derive(Clone, Default)]
+        struct Requests {
+            lists: Arc<AtomicU32>,
+            signs: Arc<AtomicU32>,
+        }
+
+        impl Agent for Requests {
+            async fn confirm_request(&self, request: MessageType) -> bool {
+                match request {
+                    MessageType::RequestKeys => self.lists.fetch_add(1, Ordering::SeqCst),
+                    MessageType::Sign => self.signs.fetch_add(1, Ordering::SeqCst),
+                    _ => return true,
+                };
+                true
+            }
+        }
+
+        struct TestAgent {
+            _directory: tempfile::TempDir,
+            endpoint: String,
+            requests: Requests,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl TestAgent {
+            async fn start(keys: &[PrivateKey]) -> Self {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("agent");
+                let listener = tokio::net::UnixListener::bind(&path).unwrap();
+                let requests = Requests::default();
+                let task = tokio::spawn({
+                    let requests = requests.clone();
+                    async move {
+                        let streams = futures_util::stream::poll_fn(move |cx| {
+                            listener
+                                .poll_accept(cx)
+                                .map(|result| Some(result.map(|(stream, _)| stream)))
+                        });
+                        serve(streams, requests).await.unwrap();
+                    }
+                });
+                let mut client = AgentClient::connect_uds(&path).await.unwrap();
+                for key in keys {
+                    client.add_identity(key, &[]).await.unwrap();
+                }
+                Self {
+                    _directory: directory,
+                    endpoint: path.to_str().unwrap().into(),
+                    requests,
+                    task,
+                }
+            }
+        }
+
+        impl Drop for TestAgent {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn lists_public_keys_and_signs_with_the_selected_key() {
+            let authorized = test_key(7);
+            let selected = authorized
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string();
+            let agent = TestAgent::start(&[test_key(8), authorized]).await;
+            let listed = ssh_list_agent_keys(Some(agent.endpoint.clone()))
+                .await
+                .unwrap();
+            assert_eq!(listed.len(), 2);
+            assert!(listed
+                .iter()
+                .any(|key| key.fingerprint == selected && key.algorithm == "ssh-ed25519"));
+            assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 0);
+
+            let (port, host_fingerprint, authentications, server) = local_server().await;
+            let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
+            assert_eq!(authentications.load(Ordering::SeqCst), 0);
+            let id = ssh_authenticate_agent(
+                handshake.session_id,
+                host_fingerprint,
+                "test".into(),
+                Some(agent.endpoint.clone()),
+                Some(selected),
+            )
+            .await
+            .unwrap();
+            assert_eq!(id, handshake.session_id);
+            assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 2);
+            assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 1);
+            assert_eq!(authentications.load(Ordering::SeqCst), 2);
+            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
+            assert!(SESSIONS.lock().await.contains_key(&id));
+            ssh_disconnect(id).await.unwrap();
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn missing_selected_key_does_not_try_other_keys() {
+            let agent = TestAgent::start(&[test_key(7)]).await;
+            let (port, host_fingerprint, authentications, server) = local_server().await;
+            let id = ssh_handshake("127.0.0.1".into(), port)
+                .await
+                .unwrap()
+                .session_id;
+            let missing = test_key(8)
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string();
+            let error = ssh_authenticate_agent(
+                id,
+                host_fingerprint,
+                "test".into(),
+                Some(agent.endpoint.clone()),
+                Some(missing),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "SSH Agent 中找不到指定指纹的密钥");
+            assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 1);
+            assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 0);
+            assert_eq!(authentications.load(Ordering::SeqCst), 0);
+            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
+            assert!(!SESSIONS.lock().await.contains_key(&id));
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn mismatched_host_does_not_query_the_local_agent() {
+            let agent = TestAgent::start(&[test_key(7)]).await;
+            let (port, _, authentications, server) = local_server().await;
+            let id = ssh_handshake("127.0.0.1".into(), port)
+                .await
+                .unwrap()
+                .session_id;
+            let error = ssh_authenticate_agent(
+                id,
+                "SHA256:wrong".into(),
+                "test".into(),
+                Some(agent.endpoint.clone()),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "主机指纹不匹配，已拒绝认证");
+            assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 0);
+            assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 0);
+            assert_eq!(authentications.load(Ordering::SeqCst), 0);
+            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
+            assert!(!SESSIONS.lock().await.contains_key(&id));
+            server.abort();
+        }
     }
 
     #[tokio::test]

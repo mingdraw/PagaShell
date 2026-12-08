@@ -30,6 +30,7 @@ import 'quick_commands_settings_section.dart';
 import 'rdp_settings_section.dart';
 import 'settings_page_layout.dart';
 import 'shortcut_settings_section.dart';
+import 'ssh_agent_settings_section.dart';
 import 'terminal_settings_section.dart';
 import 'trusted_hosts_settings_section.dart';
 
@@ -423,7 +424,14 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
       ),
       SettingsTab.dataMigration => const DataMigrationSettingsSection(),
-      SettingsTab.security => const TrustedHostsSettingsSection(),
+      SettingsTab.security => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 16,
+        children: [
+          SshAgentSettingsSection(settings: _appSettings),
+          const TrustedHostsSettingsSection(),
+        ],
+      ),
       SettingsTab.about => const AboutSettingsSection(),
     };
     return SettingsPageLayout(

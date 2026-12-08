@@ -1,3 +1,4 @@
+import '../ssh/ssh_agent.dart';
 import 'proxy_config.dart';
 import 'rdp_drive_mapping.dart';
 
@@ -26,10 +27,13 @@ enum ServiceType {
   };
 }
 
+/// SSH authentication configured directly on a service.
+enum SshServiceAuth { privateKey, agent }
+
 /// 一台可连接的远程主机。
 ///
 /// Domain 层实体：纯 Dart、不可变。凭据（密码/私钥）不在此实体上，
-/// 通过 [identityId] 引用 Identity，密文本体存放于 SecretStore。
+/// 可通过 [identityId] 引用 Identity，服务自有密文也存放于 SecretStore。
 class Host {
   const Host({
     required this.id,
@@ -41,6 +45,8 @@ class Host {
     this.tags = const [],
     this.folderId,
     this.identityId,
+    this.sshAuth,
+    this.sshAgentFingerprint,
     this.colorValue,
     this.sortOrder = 0,
     this.gatewayId,
@@ -64,6 +70,18 @@ class Host {
   /// 所属文件夹 id；null 表示根级（未分组）。
   final String? folderId;
   final String? identityId;
+  final SshServiceAuth? sshAuth;
+  final String? sshAgentFingerprint;
+
+  bool get hasValidServiceAuth {
+    if (sshAuth == null) return sshAgentFingerprint == null;
+    if (isDesktop || gatewayType != GatewayType.ssh || identityId != null) {
+      return false;
+    }
+    final fingerprint = sshAgentFingerprint;
+    return fingerprint == null ||
+        (sshAuth == SshServiceAuth.agent && isSshAgentFingerprint(fingerprint));
+  }
 
   /// 跳板网关的 ID；null 表示直接连接。
   final String? gatewayId;
@@ -118,6 +136,8 @@ class Host {
     List<String>? tags,
     Object? folderId = _unset,
     Object? identityId = _unset,
+    Object? sshAuth = _unset,
+    Object? sshAgentFingerprint = _unset,
     Object? gatewayId = _unset,
     GatewayType? gatewayType,
     ServiceType? serviceType,
@@ -143,6 +163,12 @@ class Host {
       identityId: identical(identityId, _unset)
           ? this.identityId
           : identityId as String?,
+      sshAuth: identical(sshAuth, _unset)
+          ? this.sshAuth
+          : sshAuth as SshServiceAuth?,
+      sshAgentFingerprint: identical(sshAgentFingerprint, _unset)
+          ? this.sshAgentFingerprint
+          : sshAgentFingerprint as String?,
       gatewayId: identical(gatewayId, _unset)
           ? this.gatewayId
           : gatewayId as String?,

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -27,12 +29,14 @@ import '../identities/identity_select_field.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/connect_flow.dart';
+import '../ssh/private_key_fields.dart';
+import '../ssh/ssh_agent_key_field.dart';
 import '../theme/app_theme.dart';
 
 /// 打开新建/编辑服务对话框。[host] 为 null 时表示新建，[initialFolderId]
 /// 用于在某个文件夹下新建服务时指定归属（对话框内不提供文件夹选择，
 /// 归属由入口上下文决定：根组/文件夹右键「在此新建服务」）。
-/// [copyFrom] 预填来源内容，使用新的标识与独立的密码记录。
+/// [copyFrom] 预填来源内容，自有密码或私钥使用独立的密文记录。
 Future<void> showHostEditDialog(
   BuildContext context, {
   Host? host,
@@ -132,8 +136,16 @@ Future<void> confirmDeleteHost(
   }
 }
 
-/// 登录方式：直接维护本服务的用户名密码，或复用已有凭证。
-enum _AuthMode { password, identity }
+enum _AuthMode {
+  password,
+  privateKey(SshServiceAuth.privateKey),
+  agent(SshServiceAuth.agent),
+  identity;
+
+  const _AuthMode([this.sshAuth]);
+
+  final SshServiceAuth? sshAuth;
+}
 
 class HostEditDialog extends StatefulWidget {
   const HostEditDialog({
@@ -167,6 +179,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late final TextEditingController _port;
   late final TextEditingController _username;
   late final TextEditingController _password;
+  final _privateKey = TextEditingController();
+  final _passphrase = TextEditingController();
+  final _agentFingerprint = TextEditingController();
   late final TextEditingController _note;
   late final TextEditingController _tags;
   int? _colorValue;
@@ -182,6 +197,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late ServiceType _serviceType;
   bool get _isRdp => !widget.gateway && _serviceType == ServiceType.rdp;
   bool get _isVnc => !widget.gateway && _serviceType == ServiceType.vnc;
+  bool get _offersSshKeyAuth =>
+      !widget.gateway && _serviceType == ServiceType.ssh;
   bool get _canKeepServiceSecret =>
       _hasSavedPassword && widget.host?.serviceType == _serviceType;
   late _AuthMode _mode;
@@ -250,10 +267,18 @@ class _HostEditDialogState extends State<HostEditDialog> {
         (_colorValue ?? 0) != 0 ||
         (_isRdp &&
             (_rdpDomain.text.isNotEmpty || _rdpDriveMappings.isNotEmpty));
-    _mode = h?.identityId != null ? _AuthMode.identity : _AuthMode.password;
-    if (widget.copyFrom != null && h?.identityId == null) {
-      _loadCopyPassword();
-    } else if (_isEdit) {
+    _mode = h?.identityId != null
+        ? _AuthMode.identity
+        : switch (_offersSshKeyAuth ? h?.sshAuth : null) {
+            SshServiceAuth.privateKey => _AuthMode.privateKey,
+            SshServiceAuth.agent => _AuthMode.agent,
+            null => _AuthMode.password,
+          };
+    if (_mode == _AuthMode.agent) {
+      _agentFingerprint.text = h?.sshAgentFingerprint ?? '';
+    } else if (widget.copyFrom != null && _mode != _AuthMode.identity) {
+      unawaited(_loadCopySecrets());
+    } else if (_isEdit && (_isPage || _mode == _AuthMode.password)) {
       _controller
           .passwordOf(h!.id)
           .then((p) {
@@ -265,17 +290,19 @@ class _HostEditDialogState extends State<HostEditDialog> {
     }
   }
 
-  Future<void> _loadCopyPassword() async {
+  Future<void> _loadCopySecrets() async {
     setState(() {
       _loadingCopy = true;
       _copyReady = false;
       _error = null;
     });
     try {
-      final password = await _controller.passwordOf(widget.copyFrom!.id);
+      final credentials = await _controller.credentialsOf(widget.copyFrom!);
       if (!mounted) return;
       setState(() {
-        _password.text = password ?? '';
+        _password.text = credentials?.password ?? '';
+        _privateKey.text = credentials?.privateKey ?? '';
+        _passphrase.text = credentials?.passphrase ?? '';
         _copyReady = true;
       });
     } on Object {
@@ -294,6 +321,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _port.dispose();
     _username.dispose();
     _password.dispose();
+    _privateKey.dispose();
+    _passphrase.dispose();
+    _agentFingerprint.dispose();
     _note.dispose();
     _tags.dispose();
     _rdpDomain.dispose();
@@ -334,6 +364,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
       final username = _username.text.trim();
       final password = _password.text;
       final mode = _mode;
+      final fingerprint = _agentFingerprint.text.trim();
       final host = Host(
         id: id,
         name: name.isEmpty ? _hostname.text.trim() : name,
@@ -354,8 +385,13 @@ class _HostEditDialogState extends State<HostEditDialog> {
                   .toSet()
                   .toList(growable: false),
         folderId: _folderId,
-        identityId: !_isPage && _mode == _AuthMode.identity
-            ? _identityId
+        identityId: !_isPage && mode == _AuthMode.identity ? _identityId : null,
+        sshAuth: _offersSshKeyAuth ? mode.sshAuth : null,
+        sshAgentFingerprint:
+            _offersSshKeyAuth &&
+                mode == _AuthMode.agent &&
+                fingerprint.isNotEmpty
+            ? fingerprint
             : null,
         gatewayId: _isPage ? null : _gatewayId,
         gatewayType: _gatewayType,
@@ -370,31 +406,39 @@ class _HostEditDialogState extends State<HostEditDialog> {
         sortOrder: widget.host?.sortOrder ?? 0,
         proxyConfig: latest?.proxyConfig ?? const ProxyConfig(),
       );
-      await controller.save(host);
-      if (_isPage || mode == _AuthMode.password) {
-        // 留空：编辑时保持已存密码不变；新建时不保存（连接时询问）。
-        if (password.isNotEmpty) {
-          await controller.savePassword(id, password);
-        } else if (widget.host != null &&
-            (widget.gateway
-                ? widget.host!.gatewayType != _gatewayType
-                : widget.host!.serviceType != _serviceType)) {
+      final previous = _isEdit ? latest : null;
+      if (host.sshAuth != null || previous?.sshAuth != null) {
+        await controller.saveWithServiceAuth(
+          host,
+          previous: previous,
+          privateKey: _privateKey.text,
+          passphrase: _passphrase.text,
+          password: password,
+        );
+      } else {
+        await controller.save(host);
+        if (mounted) _passwordOperationFailed = true;
+        if (_isPage || mode == _AuthMode.password) {
+          // 留空：编辑时保持已存密码不变；新建时不保存（连接时询问）。
+          if (password.isNotEmpty) {
+            await controller.savePassword(id, password);
+          } else if (widget.host != null &&
+              (widget.gateway
+                  ? widget.host!.gatewayType != _gatewayType
+                  : widget.host!.serviceType != _serviceType)) {
+            await controller.clearPassword(id);
+          }
+        } else {
           await controller.clearPassword(id);
         }
-      } else {
-        // 切换为凭证登录后清掉服务自有密码，不留无主密文。
-        await controller.clearPassword(id);
       }
       if (mounted) {
         AppNavigation.closeDialog<Host>(result: connect ? host : null);
       }
     } on SecretStoreException catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.message;
-          _passwordOperationFailed = true;
-        });
-      }
+      if (mounted) setState(() => _error = e.message);
+    } on SshEngineException catch (e) {
+      if (mounted) setState(() => _error = e.message);
     } on StateError catch (e) {
       if (mounted) setState(() => _error = e.message.toString());
     } on Object {
@@ -576,7 +620,14 @@ class _HostEditDialogState extends State<HostEditDialog> {
                               }
                               _serviceType = type;
                               _identityId = null;
+                              if (type != ServiceType.ssh &&
+                                  _mode.sshAuth != null) {
+                                _mode = _AuthMode.password;
+                              }
                               _password.clear();
+                              _privateKey.clear();
+                              _passphrase.clear();
+                              _agentFingerprint.clear();
                             });
                           },
                   ),
@@ -657,6 +708,16 @@ class _HostEditDialogState extends State<HostEditDialog> {
                         value: _AuthMode.password,
                         child: Text('账号密码'.tr),
                       ),
+                      if (_offersSshKeyAuth) ...[
+                        AppSelectOption(
+                          value: _AuthMode.privateKey,
+                          child: Text('私钥'.tr),
+                        ),
+                        const AppSelectOption(
+                          value: _AuthMode.agent,
+                          child: Text('SSH Agent'),
+                        ),
+                      ],
                       AppSelectOption(
                         value: _AuthMode.identity,
                         child: Text('已有凭证'.tr),
@@ -669,7 +730,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                           },
                   ),
                 const SizedBox(height: 12),
-                if (_isPage || _mode == _AuthMode.password) ...[
+                if (_isPage || _mode != _AuthMode.identity) ...[
                   if (!_isPage) ...[
                     AppTextFormField(
                       key: const ValueKey('host-username'),
@@ -684,46 +745,63 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     ),
                     const SizedBox(height: 12),
                   ],
-                  AppTextFormField(
-                    key: const ValueKey('host-password'),
-                    controller: _password,
-                    enabled: !_loadingCopy,
-                    obscureText: _obscure,
-                    decoration: AppInputDecoration(
-                      labelText: (_isPage ? '访问令牌' : '密码').tr,
-                      hintText:
-                          (widget.gateway
-                              ? _canKeepSecret
-                              : _canKeepServiceSecret)
-                          ? '已保存；留空保持不变'.tr
-                          : (_isPage
-                                ? '与 Server 的 access_token 对应'.tr
-                                : '留空则连接时询问'.tr),
-                      suffixIcon: AppIconButton(
-                        density: shadcn.ButtonDensity.compact,
-                        icon: AppIcon(
-                          _obscure ? AppIcons.eyeOff : AppIcons.eye,
-                          size: AppTheme.inputIconSize,
+                  if (_mode == _AuthMode.privateKey)
+                    PrivateKeyFields(
+                      privateKey: _privateKey,
+                      passphrase: _passphrase,
+                      enabled: !_saving && !_loadingCopy,
+                      preserveExisting:
+                          widget.host?.sshAuth == SshServiceAuth.privateKey,
+                      allowExport: false,
+                    )
+                  else if (_mode == _AuthMode.agent)
+                    SshAgentKeyField(
+                      controller: _agentFingerprint,
+                      enabled: !_saving && !_loadingCopy,
+                    )
+                  else
+                    AppTextFormField(
+                      key: const ValueKey('host-password'),
+                      controller: _password,
+                      enabled: !_loadingCopy,
+                      obscureText: _obscure,
+                      decoration: AppInputDecoration(
+                        labelText: (_isPage ? '访问令牌' : '密码').tr,
+                        hintText:
+                            (widget.gateway
+                                ? _canKeepSecret
+                                : _canKeepServiceSecret)
+                            ? '已保存；留空保持不变'.tr
+                            : (_isPage
+                                  ? '与 Server 的 access_token 对应'.tr
+                                  : '留空则连接时询问'.tr),
+                        suffixIcon: AppIconButton(
+                          density: shadcn.ButtonDensity.compact,
+                          icon: AppIcon(
+                            _obscure ? AppIcons.eyeOff : AppIcons.eye,
+                            size: AppTheme.inputIconSize,
+                          ),
+                          onPressed: () => setState(() => _obscure = !_obscure),
                         ),
-                        onPressed: () => setState(() => _obscure = !_obscure),
                       ),
+                      validator: !_isPage
+                          ? null
+                          : (v) {
+                              if ((v ?? '').isEmpty && _canKeepSecret) {
+                                return null;
+                              }
+                              return (v ?? '').isEmpty ? '必填'.tr : null;
+                            },
                     ),
-                    validator: !_isPage
-                        ? null
-                        : (v) {
-                            if ((v ?? '').isEmpty && _canKeepSecret) {
-                              return null;
-                            }
-                            return (v ?? '').isEmpty ? '必填'.tr : null;
-                          },
-                  ),
                 ] else
                   IdentitySelectField(
                     value: _identityId,
                     serviceType: widget.gateway
                         ? ServiceType.ssh
                         : _serviceType,
-                    onChanged: (v) => setState(() => _identityId = v),
+                    onChanged: _saving
+                        ? null
+                        : (v) => setState(() => _identityId = v),
                   ),
                 const SizedBox(height: 12),
                 AppTextFormField(
@@ -802,7 +880,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                   ),
                 if (!_copyReady && !_loadingCopy)
                   shadcn.OutlineButton(
-                    onPressed: _loadCopyPassword,
+                    onPressed: _loadCopySecrets,
                     child: Text('重试'.tr),
                   ),
                 if (widget.gateway)

@@ -801,10 +801,10 @@ class McpToolExecutor implements McpServerDelegate {
       final trusted = knownHosts == null
           ? null
           : await knownHosts!.find(host.hostname, host.port) != null;
-      final hasIdentity = host.identityId != null;
-      final hasPassword = hasIdentity
-          ? true
-          : (await hosts.passwordOf(host.id)) != null;
+      final hasSavedCredentials =
+          host.identityId != null ||
+          host.sshAuth != null ||
+          (await hosts.passwordOf(host.id)) != null;
       result.add({
         'host_id': host.id,
         'name': host.name,
@@ -813,7 +813,7 @@ class McpToolExecutor implements McpServerDelegate {
         'username': host.username,
         'tags': host.tags,
         'viaGateway': host.gatewayId != null,
-        'hasSavedCredentials': hasPassword,
+        'hasSavedCredentials': hasSavedCredentials,
         'hostKeyTrusted': trusted,
         'connectedSessionIds': connected,
       });
@@ -1088,14 +1088,12 @@ class McpToolExecutor implements McpServerDelegate {
         final creds = await identities.credentialsOf(bound);
         if (creds != null) return (value: creds, error: null);
       }
-      final savedPassword = await hostController.passwordOf(host.id);
-      if (savedPassword != null) {
-        return (value: SshCredentials.password(savedPassword), error: null);
-      }
+      final ownCredentials = await hostController.credentialsOf(host);
+      if (ownCredentials != null) return (value: ownCredentials, error: null);
       return (
         value: null,
         error:
-            'No saved credentials found for "${host.name}". Save a password or bind an SSH identity in PagaShell first.',
+            'No saved credentials found for "${host.name}". Set up SSH authentication in PagaShell first.',
       );
     } on SecretStoreException {
       return (

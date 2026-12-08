@@ -10,7 +10,9 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/identity.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/ssh/ssh_agent.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
@@ -19,6 +21,7 @@ import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_select_field.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
+import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/identities/identity_edit_dialog.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -43,6 +46,20 @@ class _CapturingEngine implements SshEngine {
   }
 }
 
+class _AgentKeys implements SshAgentKeyProvider {
+  static const fingerprint =
+      'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+  @override
+  Future<List<SshAgentKey>> listAgentKeys() async => const [
+    SshAgentKey(
+      fingerprint: fingerprint,
+      algorithm: 'ssh-ed25519',
+      comment: '测试 Agent 密钥',
+    ),
+  ];
+}
+
 class _FailingIdentityRepository extends InMemoryIdentityRepository {
   bool failNextWrite = false;
 
@@ -56,9 +73,22 @@ class _FailingIdentityRepository extends InMemoryIdentityRepository {
   }
 }
 
+class _FailingHostRepository extends InMemoryHostRepository {
+  bool failNextWrite = false;
+
+  @override
+  Future<void> upsert(Host host) async {
+    if (failNextWrite) {
+      failNextWrite = false;
+      throw StateError('test host write failed');
+    }
+    await super.upsert(host);
+  }
+}
+
 void main() {
   late _FailingIdentityRepository identities;
-  late InMemoryHostRepository hosts;
+  late _FailingHostRepository hosts;
   late InMemoryFolderRepository folders;
   late InMemorySecretStore secrets;
   late FakePrivateKeyValidator validator;
@@ -74,7 +104,7 @@ void main() {
 
   setUp(() {
     identities = _FailingIdentityRepository();
-    hosts = InMemoryHostRepository();
+    hosts = _FailingHostRepository();
     folders = InMemoryFolderRepository();
     secrets = InMemorySecretStore();
     validator = FakePrivateKeyValidator();
@@ -95,6 +125,7 @@ void main() {
           folders: folders,
           hosts: hosts,
         ),
+        privateKeyValidator: validator,
       ),
       permanent: true,
     );
@@ -139,6 +170,14 @@ void main() {
     await tester.tap(find.text('私钥').last);
     await tester.pumpAndSettle();
     expect(find.text('粘贴私钥'), findsOneWidget);
+  }
+
+  Future<void> selectAgent(WidgetTester tester) async {
+    await tester.tap(find.widgetWithText(AppSelectField<AuthType>, '认证方式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SSH Agent').last);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('ssh-agent-fingerprint')), findsOneWidget);
   }
 
   Future<void> enterKey(WidgetTester tester) async {
@@ -379,12 +418,268 @@ void main() {
     expect((await hosts.getAll()).single.identityId, identity.id);
   });
 
+  testWidgets('已经绑定私钥或 Agent 凭证的服务保留已有凭证选项', (tester) async {
+    final privateKey = await controller.saveWithPrivateKey(
+      name: 'deploy-key',
+      username: 'deploy',
+      privateKey: 'stored-key',
+    );
+    final agent = await controller.saveWithAgent(
+      name: 'agent-key',
+      username: 'ops',
+    );
+    final savedHost = host.copyWith(identityId: privateKey.id);
+    await hosts.upsert(savedHost);
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, host: savedHost),
+    );
+    expect(find.text('deploy-key（deploy）'), findsOneWidget);
+    expect(find.text('已有凭证'), findsOneWidget);
+    expect(find.byKey(const ValueKey('paste-private-key')), findsNothing);
+
+    await tester.tap(find.text('deploy-key（deploy）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('agent-key（ops）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final updated = (await hosts.getAll()).single;
+    expect(updated.identityId, agent.id);
+    expect(updated.sshAuth, isNull);
+    expect(
+      (await controller.credentialsOf(privateKey))?.privateKey,
+      'stored-key',
+    );
+
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, host: updated),
+    );
+    expect(find.text('已有凭证'), findsOneWidget);
+    expect(find.text('agent-key（ops）'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SSH 服务直接设置 Agent 并保存后连接', (tester) async {
+    final savedHost = host.copyWith(username: 'ops');
+    await hosts.upsert(savedHost);
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(
+            context,
+            host: savedHost,
+            onConnect: (host) => connectToHost(context, host),
+          ),
+    );
+    await tester.tap(find.text('账号密码'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SSH Agent'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-username')), findsOneWidget);
+    expect(find.text('新建凭证'), findsNothing);
+    await tester.enterText(
+      find.byKey(const ValueKey('ssh-agent-fingerprint')),
+      _AgentKeys.fingerprint,
+    );
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    final stored = (await hosts.getAll()).single;
+    expect(stored.identityId, isNull);
+    expect(stored.sshAuth, SshServiceAuth.agent);
+    expect(stored.sshAgentFingerprint, _AgentKeys.fingerprint);
+    expect(await identities.getAll(), isEmpty);
+    final credentials = engine.calls.single.$2;
+    expect(credentials.authType, AuthType.agent);
+    expect(credentials.username, 'ops');
+    expect(credentials.agentFingerprint, _AgentKeys.fingerprint);
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, host: stored),
+    );
+    expect(find.text('SSH Agent'), findsOneWidget);
+    expect(find.text(_AgentKeys.fingerprint), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SSH 服务私钥独立保存，复制后删除原服务仍能连接', (tester) async {
+    final hostController = Get.find<HostController>();
+    await hosts.upsert(host);
+    await hostController.savePassword(host.id, 'old-password');
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, host: host),
+    );
+    await tester.tap(find.text('账号密码'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('私钥'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('generate-private-key')), findsNothing);
+    expect(find.text('公钥部署'), findsNothing);
+    await enterKey(tester);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    final stored = (await hosts.getAll()).single;
+    expect(stored.sshAuth, SshServiceAuth.privateKey);
+    expect(stored.identityId, isNull);
+    expect(await hostController.passwordOf(stored.id), isNull);
+    expect(await identities.getAll(), isEmpty);
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, host: stored),
+    );
+    expect(find.text('已保存；留空保持原私钥与口令'), findsOneWidget);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+
+    await mount(
+      tester,
+      (context) =>
+          () => showHostEditDialog(context, copyFrom: stored),
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final copied = (await hosts.getAll()).singleWhere(
+      (item) => item.id != stored.id,
+    );
+    await hostController.remove(stored.id);
+    expect(await secrets.read(servicePrivateKeySecretRef(stored.id)), isNull);
+    await mount(
+      tester,
+      (context) =>
+          () => connectToHost(context, copied),
+    );
+    final credentials = engine.calls.single.$2;
+    expect(credentials.privateKey, 'test-private-key');
+    expect(credentials.passphrase, 'test-phrase');
+    expect(await identities.getAll(), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('服务私钥保存失败时恢复原密码，重试后可切换为 Agent', () async {
+    final hostController = Get.find<HostController>();
+    await hosts.upsert(host);
+    await hostController.savePassword(host.id, 'old-password');
+    final privateKeyHost = host.copyWith(sshAuth: SshServiceAuth.privateKey);
+    hosts.failNextWrite = true;
+    await expectLater(
+      hostController.saveWithServiceAuth(
+        privateKeyHost,
+        previous: host,
+        privateKey: 'test-private-key',
+      ),
+      throwsStateError,
+    );
+    expect((await hosts.getAll()).single.sshAuth, isNull);
+    expect(await hostController.passwordOf(host.id), 'old-password');
+    expect(await secrets.read(servicePrivateKeySecretRef(host.id)), isNull);
+    await hostController.saveWithServiceAuth(
+      privateKeyHost,
+      previous: host,
+      privateKey: 'test-private-key',
+    );
+    await hostController.saveWithServiceAuth(
+      privateKeyHost.copyWith(sshAuth: SshServiceAuth.agent),
+      previous: privateKeyHost,
+    );
+    final stored = (await hosts.getAll()).single;
+    expect(
+      (await hostController.credentialsOf(stored))?.authType,
+      AuthType.agent,
+    );
+    expect(await secrets.read(servicePrivateKeySecretRef(host.id)), isNull);
+  });
+
+  testWidgets('即时连接可选择 Agent 密钥，绑定的凭证可直接复用', (tester) async {
+    Get.put<SshAgentKeyProvider>(_AgentKeys());
+    await mount(
+      tester,
+      (context) =>
+          () => connectToHost(context, host),
+    );
+    await selectAgent(tester);
+    await tester.tap(find.byKey(const ValueKey('choose-ssh-agent-key')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试 Agent 密钥'));
+    await tester.pumpAndSettle();
+    expect(find.text(_AgentKeys.fingerprint), findsOneWidget);
+    expect(find.text('粘贴私钥'), findsNothing);
+    await tester.tap(find.text('保存为凭证，供其他服务复用'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+
+    final identity = (await identities.getAll()).single;
+    final savedHost = (await hosts.getAll()).single;
+    expect(savedHost.identityId, identity.id);
+    expect(identity.secretRef, isNull);
+    expect(identity.agentFingerprint, _AgentKeys.fingerprint);
+    expect(engine.calls.single.$2.authType, AuthType.agent);
+    expect(engine.calls.single.$2.agentFingerprint, _AgentKeys.fingerprint);
+
+    await mount(
+      tester,
+      (context) =>
+          () => connectToHost(context, savedHost, forceNew: true),
+    );
+    expect(find.byType(AppDialog), findsNothing);
+    expect(engine.calls, hasLength(2));
+    final credentials = engine.calls.last.$2;
+    expect(credentials.authType, AuthType.agent);
+    expect(credentials.username, 'root');
+    expect(credentials.agentFingerprint, _AgentKeys.fingerprint);
+    expect(credentials.privateKey, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('编辑 Agent 凭证时校验指纹，可清空为自动选择密钥', (tester) async {
+    final identity = await controller.saveWithAgent(
+      name: 'Agent 凭证',
+      username: 'test',
+      agentFingerprint: _AgentKeys.fingerprint,
+    );
+    await mount(
+      tester,
+      (context) =>
+          () => showIdentityEditDialog(context, identity: identity),
+    );
+    final fingerprint = find.byKey(const ValueKey('ssh-agent-fingerprint'));
+    expect(
+      tester.widget<AppTextFormField>(fingerprint).controller.text,
+      _AgentKeys.fingerprint,
+    );
+    await tester.enterText(fingerprint, 'not-a-fingerprint');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入有效的 SHA256 公钥指纹'), findsOneWidget);
+    expect(
+      (await identities.getAll()).single.agentFingerprint,
+      _AgentKeys.fingerprint,
+    );
+    await tester.enterText(fingerprint, '');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppDialog), findsNothing);
+    final saved = (await identities.getAll()).single;
+    expect(saved.authType, AuthType.agent);
+    expect(saved.agentFingerprint, isNull);
+    expect(saved.secretRef, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('保留的未实现认证类型不会使编辑对话框崩溃', (tester) async {
     const identity = Identity(
       id: 'legacy',
       name: 'legacy',
       username: 'root',
-      authType: AuthType.agent,
+      authType: AuthType.keyboardInteractive,
     );
     await mount(
       tester,

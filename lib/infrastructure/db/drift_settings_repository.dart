@@ -43,6 +43,7 @@ class DriftSettingsRepository
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
   static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
   static const _rdpStartFullscreenKey = 'rdp_start_fullscreen';
+  static const _sshAgentEndpointKey = 'ssh_agent_endpoint';
   static const _legacyRdpGpuAccelerationKey = 'rdp_gpu_acceleration';
   static const _legacyRdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
   static const _automaticUpdatesKey = 'automatic_updates';
@@ -163,6 +164,16 @@ class DriftSettingsRepository
   @override
   Future<void> saveRdpStartFullscreen(bool enabled) =>
       _saveRdpFlag(_rdpStartFullscreenKey, enabled);
+
+  @override
+  Future<String?> readSshAgentEndpoint() => _readSetting(_sshAgentEndpointKey);
+
+  @override
+  Future<void> saveSshAgentEndpoint(String endpoint) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(key: _sshAgentEndpointKey, value: endpoint),
+      );
 
   Future<bool?> _readRdpFlag(String key) async {
     final saved = await _readSetting(key);

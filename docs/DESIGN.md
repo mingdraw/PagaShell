@@ -52,7 +52,8 @@
 
 - **三栏独立目录树**：侧边栏内置「服务」「凭证」「网关」三个不可删除的根组，支持无限级嵌套文件夹、混合排序（边缘调整顺序、拖入文件夹自动展开、拖回根组）及多词模糊搜索。同级下强制名称唯一，删除文件夹时将子项上移父级并自动解决命名冲突（追加 ` (2)` 等后缀）。
 - **按协议隔离的服务与凭证**：服务与凭证均显式区分 `SSH` / `RDP` / `VNC`。服务可选择直接保存登录信息或绑定可复用的同协议凭证；RDP 支持可选 Windows 域，VNC 支持标准密码以及 macOS 屏幕共享的 ARD 系统用户名 + 密码认证。
-- **单跳网关（SSH / Page）**：网关拥有独立目录空间，支持 SSH 跳板机（`direct-tcpip`）与 [Page 网关](page-gateway.md)（配合 PagaGateway 让内网 Client 反连中转 Server，可选固定指纹 TLS）。所有目标 SSH、SFTP、RDP、VNC 与端口转发均可按服务独立绑定网关，目标主机仍在端到端层独立核验身份。
+- **多级链式跳板机（SSH / Page）**支持为 SSH 网关设置上级网关，最多串联 5 跳。Page 网关可作为首跳，由内网 Client 反连 PagaGateway 的中转 Server，支持固定 TLS 证书指纹。各服务可独立绑定网关，SSH、SFTP、RDP、VNC 与端口转发均可沿用该链路。连接从最外层逐跳建立，分别核验各 SSH 跳板与目标 SSH 主机的指纹。[Page 网关说明](page-gateway.md)
+- **SSH 密钥生成与公钥一键部署**支持在本机生成 Ed25519、ECDSA 或 RSA 密钥对，并将私钥和可选口令存入凭据保险库。「公钥部署」标签可从本机私钥凭证派生公钥，也可选择远程源 SSH 服务的已有公钥或在源服务生成新密钥。部署时批量写入所选目标 SSH 账号的 `~/.ssh/authorized_keys`，跳过已存在的公钥并逐台显示结果。
 - **命令面板与临时连接**：`⌘K`（macOS）/ `Ctrl+Shift+K`（Windows/Linux）支持搜索服务、已打开标签和分屏窗格，选中 SSH 服务可快捷新建会话或直达文件传输；直接输入 `user@host:port` 或 `ssh -p 2222 user@host` 可发起不入库的临时连接。
 
 ### 2.2 SSH 终端与本机终端
@@ -97,7 +98,8 @@
   - **失败封闭**：任一启用网关断线时，命中该网关的流量立即返回错误（如 `502`），绝不静默回退直连或串流，支持单网关单独重连。
   - **系统代理串联与原生虚拟网卡（TUN）**：支持接管系统代理并串联原有手动上游代理（macOS Authorization Services、Windows WinINet、Linux GNOME GSettings / KDE KConfig）；支持在中心按需安装、增量热更新（`reconfigure`）与卸载 `virtual_adapter` 虚拟网卡组件（Windows 签名 Wintun、macOS `utun`、Linux TUN + 分域 DNS），并支持联合导出 **Clash 扩展脚本** 与 **v2rayN 扩展配置**。详见 [全局动态代理](dynamic-proxy.md)。
 - **端口转发中心（`GlobalPortForwardController`）**：
-  - 面向左侧「服务」中的 SSH 服务集中管理本地端口映射，支持从侧栏拖入或下拉添加服务、全局搜索与本地端口冲突检测、单条映射启停/监听地址与备注编辑，以及每张服务卡片独立启停。
+  - 面向左侧「服务」中的 SSH 服务集中管理本地转发（`-L`）和远程端口转发（`-R`），支持从侧栏拖入或下拉添加服务、全局搜索、单条映射启停、编辑监听地址与备注，以及每张服务卡片独立启停。
+  - 本地转发由 PagaShell 所在机器监听，远程端口转发由目标 SSH 服务器监听，并经 SSH 隧道把流量送到 PagaShell 所在机器可访问的地址和端口。本地监听端口由应用检查冲突，远程监听由 SSH 服务器根据端口占用和转发策略决定是否接受。
 
 ### 2.7 AI 运维助手与本地 MCP 服务
 
@@ -108,13 +110,14 @@
 ### 2.8 安全存储、配置迁移、客户端导入与更新
 
 - **加密边界**：凭据明文、API Key、MCP Bearer 令牌与 Agent 对话加密密钥均由 `SecretStore` 托管（macOS 使用 Login Keychain 托管主密钥 + `credentials.vault` AES-256-GCM 密文文件，Windows/Linux 直接使用 DPAPI / Secret Service，见 [macOS 凭据保险库](macos-keychain.md)）。
+- **本机 SSH Agent**：SSH 凭证可选 Agent 签名，使用 Unix 套接字、Windows 本机 OpenSSH 命名管道或 Pageant。Rust 在 SSH 主机指纹确认后请求签名。凭证仅保存用户名和可选的公钥指纹，端点是本机设置。详见 [使用本机 SSH Agent](user-guide.md#使用本机-ssh-agent)。
 - **配置导入导出**：支持全局与侧栏单项/文件夹导出为 `.pagashell` 文件（可选 PBKDF2-HMAC-SHA256 60 万次迭代 + AES-256-GCM 加密），导入时按 ID 合并更新、保留本机独有项与目录层级并重新分配安全密文引用；私钥凭证支持按原格式导出（POSIX 权限 `600`）。详见 [配置迁移](configuration-transfer.md)。
-- **16+ SSH 客户端导入**：内置 `lib/domain/import/parsers/` 解析器家族，支持自动识别并预览导入 OpenSSH、Xshell、FinalShell、PuTTY/KiTTY、MobaXterm、Termius、Tabby/Terminus、Royal TSX/TS、SecureCRT、WindTerm、Electerm、FileZilla、WinSCP、mRemoteNG、SuperPuTTY、Remmina 及通用 CSV/JSON；保留文件夹层级与单跳网关，私钥与密码须经用户显式勾选后才入库校验。
+- **16+ SSH 客户端导入**支持自动识别并预览导入 OpenSSH、Xshell、FinalShell、PuTTY/KiTTY、MobaXterm、Termius、Tabby/Terminus、Royal TSX/TS、SecureCRT、WindTerm、Electerm、FileZilla、WinSCP、mRemoteNG、SuperPuTTY、Remmina 及通用 CSV/JSON，解析器位于 `lib/domain/import/parsers/`。导入可保留文件夹层级和可解析的跳板配置，支持 OpenSSH `ProxyJump` 与 Electerm 的多级链路。私钥与密码须经用户勾选后才入库校验。
 - **软件更新**：从 GitHub Releases 检查元数据与校验和，下载后通过原生更新器替换并保留启动失败回滚备份（详见 [软件更新](software-updates.md)）。
 
 ### 2.9 后续规划与明确边界
 
-- **后续规划（v1.0+）**：远程端口转发（`-R`）、多级链式跳板机、SSH 密钥生成与公钥一键部署（`ssh-copy-id` 等价能力）、系统 SSH Agent 集成（`ssh-agent` / Pageant / 1Password socket）、会话录制回放（asciinema 格式）、可选应用主密码（Argon2id 派生），以及串口 / Telnet / Mosh 支持。
+- **v1.0+** 计划加入会话录制回放（asciinema 格式）、可选应用主密码（Argon2id 派生），以及串口 / Telnet / Mosh 支持。
 - **明确不做**：Web 版、移动端、任何形式的云同步或自建账号体系。
 
 ---
@@ -225,7 +228,7 @@
 
 ### `AppSettings` 存储范围与加密边界
 
-- **应用偏好与中心配置**：主题/语言/关闭行为、侧栏显隐与面板尺寸、终端外观（字体/字号/配色/光标）、RDP 性能与全屏偏好、常用指令自定义分组、自定义快捷键覆盖、窗口位置尺寸、`GlobalDynamicProxyConfig`（含已加入网关列表、优先级顺序与各网关规则）、`GlobalPortForwardConfig`（按服务保存本地端口映射）、应用网络代理设置、AI 非敏感配置（协议/地址/模型/缓存列表/MCP 配置）及最近本地目录列表。
+- **应用偏好与中心配置**涵盖主题/语言/关闭行为、侧栏显隐与面板尺寸、终端外观（字体/字号/配色/光标）、RDP 性能与全屏偏好、常用指令自定义分组、自定义快捷键覆盖、窗口位置尺寸、`GlobalDynamicProxyConfig`（含已加入网关列表、优先级顺序与各网关规则）、`GlobalPortForwardConfig`（按服务保存本地和远程转发规则）、应用网络代理设置、AI 非敏感配置（协议/地址/模型/缓存列表/MCP 配置）及最近本地目录列表。
 - **独立加密的 Agent 对话记录**：摘要（`agent.chat.summary.v1.<id>`）与正文（`agent.chat.v1.<id>`）分别使用 AES-256-GCM 加密后写入 `AppSettings`，其 256 位数据密钥通过 `SecretStore` 保管，列表页仅解密摘要以提升加载速度。
 - **绝不入库的敏感数据**：密码、私钥、私钥口令、Page 访问令牌、应用代理密码、AI API Key 与本地 MCP Bearer 令牌全部经 `SecretStore` 存入本机保险库 / 系统钥匙串。
 - **关键 Schema 演进**：v11 引入按协议隔离凭证与自动拆分迁移；v13/14 增加代理与 RDP 域字段；v20/21 引入 `rdpDriveMappingsJson` 并规范化映射名称（移除旧 `Paga-` 前缀）。
@@ -345,7 +348,8 @@ PagaShell/
 | --- | --- |
 | **v0.1 – v0.3** | 三平台桌面壳、Drift + SecretStore 加密保险库、Rust SSH/SFTP 与 `alacritty_terminal` 集成、嵌套分屏、SFTP 递归/并发/断点续传、服务状态/进程/端口/Docker 监控与容器终端/日志、SSH 与 Page 网关、RDP/VNC 远程桌面、AI 运维助手与 `.pagashell` 加密迁移 |
 | **v0.4.0 – v0.4.9+** | 全局动态代理中心（多网关拖拽分流、热更新、系统代理串联、原生虚拟网卡 + 分域 DNS、Clash/v2rayN 导出）、端口转发中心、Linux 防火墙面板、终端底部常用指令与外观实时预览、本机终端（Unix PTY / Windows ConPTY）、RDP 磁盘映射与硬件加速、VNC macOS 屏幕共享（ARD）、Gemini API 与本地 MCP 服务、自定义快捷键工作区设置页，以及 16+ 常见 SSH 工具一键导入 |
-| **v1.0+（规划中）** | 远程端口转发（`-R`）、多级链式跳板机、密钥生成与公钥一键部署、SSH Agent 集成、会话录制回放、可选应用主密码（Argon2id）、串口 / Telnet / Mosh 支持 |
+| **当前开发版** | 远程端口转发（`-R`）、多级链式跳板机、SSH 密钥生成与公钥一键部署、本机 SSH Agent 密钥选择与 SSH 登录 |
+| **v1.0+（规划中）** | 会话录制回放、可选应用主密码（Argon2id）、串口 / Telnet / Mosh 支持 |
 
 ### 已定架构决策
 

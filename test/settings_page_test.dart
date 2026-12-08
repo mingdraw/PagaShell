@@ -1,3 +1,4 @@
+import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,8 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/infrastructure/db/app_database.dart';
+import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -16,6 +19,46 @@ import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(Get.reset);
+
+  testWidgets('安全设置可保存 Agent 端点并清空为自动发现', (tester) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final knownHosts = DriftKnownHostRepository(db);
+    await tester.runAsync(knownHosts.listAll);
+    final binding = InMemoryBinding(knownHosts: knownHosts);
+    await tester.pumpWidget(
+      PagaShellApp(binding: binding, platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    openSettingsPage(tab: SettingsTab.security);
+    await tester.pumpAndSettle();
+
+    final endpoint = find.byKey(const ValueKey('settings-ssh-agent-endpoint'));
+    final save = find.text('保存 SSH Agent 设置');
+    await tester.ensureVisible(endpoint);
+    await tester.enterText(endpoint, 'relative.sock');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.text('SSH Agent 套接字必须是本机绝对路径'), findsOneWidget);
+    expect(await binding.settingsRepository.readSshAgentEndpoint(), isNull);
+
+    await tester.enterText(endpoint, ' ~/.ssh/test-agent.sock ');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(
+      await binding.settingsRepository.readSshAgentEndpoint(),
+      '~/.ssh/test-agent.sock',
+    );
+    await tester.enterText(endpoint, '');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(await binding.settingsRepository.readSshAgentEndpoint(), isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
 
   testWidgets('设置与终端可以自由切换，齿轮和命令面板复用设置及表单草稿', (tester) async {
     tester.view.physicalSize = const Size(1280, 560);

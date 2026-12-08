@@ -854,6 +854,28 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _sshAuthMeta = const VerificationMeta(
+    'sshAuth',
+  );
+  @override
+  late final GeneratedColumn<String> sshAuth = GeneratedColumn<String>(
+    'ssh_auth',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _sshAgentFingerprintMeta =
+      const VerificationMeta('sshAgentFingerprint');
+  @override
+  late final GeneratedColumn<String> sshAgentFingerprint =
+      GeneratedColumn<String>(
+        'ssh_agent_fingerprint',
+        aliasedName,
+        true,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+      );
   static const VerificationMeta _colorValueMeta = const VerificationMeta(
     'colorValue',
   );
@@ -907,6 +929,8 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     tags,
     folderId,
     identityId,
+    sshAuth,
+    sshAgentFingerprint,
     colorValue,
     sortOrder,
     proxyConfigJson,
@@ -1034,6 +1058,21 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         identityId.isAcceptableOrUnknown(data['identity_id']!, _identityIdMeta),
       );
     }
+    if (data.containsKey('ssh_auth')) {
+      context.handle(
+        _sshAuthMeta,
+        sshAuth.isAcceptableOrUnknown(data['ssh_auth']!, _sshAuthMeta),
+      );
+    }
+    if (data.containsKey('ssh_agent_fingerprint')) {
+      context.handle(
+        _sshAgentFingerprintMeta,
+        sshAgentFingerprint.isAcceptableOrUnknown(
+          data['ssh_agent_fingerprint']!,
+          _sshAgentFingerprintMeta,
+        ),
+      );
+    }
     if (data.containsKey('color_value')) {
       context.handle(
         _colorValueMeta,
@@ -1128,6 +1167,14 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         DriftSqlType.string,
         data['${effectivePrefix}identity_id'],
       ),
+      sshAuth: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}ssh_auth'],
+      ),
+      sshAgentFingerprint: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}ssh_agent_fingerprint'],
+      ),
       colorValue: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}color_value'],
@@ -1166,6 +1213,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
   final String tags;
   final String? folderId;
   final String? identityId;
+  final String? sshAuth;
+  final String? sshAgentFingerprint;
   final int? colorValue;
   final int sortOrder;
   final String proxyConfigJson;
@@ -1186,6 +1235,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     required this.tags,
     this.folderId,
     this.identityId,
+    this.sshAuth,
+    this.sshAgentFingerprint,
     this.colorValue,
     required this.sortOrder,
     required this.proxyConfigJson,
@@ -1214,6 +1265,12 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     }
     if (!nullToAbsent || identityId != null) {
       map['identity_id'] = Variable<String>(identityId);
+    }
+    if (!nullToAbsent || sshAuth != null) {
+      map['ssh_auth'] = Variable<String>(sshAuth);
+    }
+    if (!nullToAbsent || sshAgentFingerprint != null) {
+      map['ssh_agent_fingerprint'] = Variable<String>(sshAgentFingerprint);
     }
     if (!nullToAbsent || colorValue != null) {
       map['color_value'] = Variable<int>(colorValue);
@@ -1247,6 +1304,12 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       identityId: identityId == null && nullToAbsent
           ? const Value.absent()
           : Value(identityId),
+      sshAuth: sshAuth == null && nullToAbsent
+          ? const Value.absent()
+          : Value(sshAuth),
+      sshAgentFingerprint: sshAgentFingerprint == null && nullToAbsent
+          ? const Value.absent()
+          : Value(sshAgentFingerprint),
       colorValue: colorValue == null && nullToAbsent
           ? const Value.absent()
           : Value(colorValue),
@@ -1281,6 +1344,10 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       tags: serializer.fromJson<String>(json['tags']),
       folderId: serializer.fromJson<String?>(json['folderId']),
       identityId: serializer.fromJson<String?>(json['identityId']),
+      sshAuth: serializer.fromJson<String?>(json['sshAuth']),
+      sshAgentFingerprint: serializer.fromJson<String?>(
+        json['sshAgentFingerprint'],
+      ),
       colorValue: serializer.fromJson<int?>(json['colorValue']),
       sortOrder: serializer.fromJson<int>(json['sortOrder']),
       proxyConfigJson: serializer.fromJson<String>(json['proxyConfigJson']),
@@ -1306,6 +1373,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       'tags': serializer.toJson<String>(tags),
       'folderId': serializer.toJson<String?>(folderId),
       'identityId': serializer.toJson<String?>(identityId),
+      'sshAuth': serializer.toJson<String?>(sshAuth),
+      'sshAgentFingerprint': serializer.toJson<String?>(sshAgentFingerprint),
       'colorValue': serializer.toJson<int?>(colorValue),
       'sortOrder': serializer.toJson<int>(sortOrder),
       'proxyConfigJson': serializer.toJson<String>(proxyConfigJson),
@@ -1329,6 +1398,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     String? tags,
     Value<String?> folderId = const Value.absent(),
     Value<String?> identityId = const Value.absent(),
+    Value<String?> sshAuth = const Value.absent(),
+    Value<String?> sshAgentFingerprint = const Value.absent(),
     Value<int?> colorValue = const Value.absent(),
     int? sortOrder,
     String? proxyConfigJson,
@@ -1349,6 +1420,10 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     tags: tags ?? this.tags,
     folderId: folderId.present ? folderId.value : this.folderId,
     identityId: identityId.present ? identityId.value : this.identityId,
+    sshAuth: sshAuth.present ? sshAuth.value : this.sshAuth,
+    sshAgentFingerprint: sshAgentFingerprint.present
+        ? sshAgentFingerprint.value
+        : this.sshAgentFingerprint,
     colorValue: colorValue.present ? colorValue.value : this.colorValue,
     sortOrder: sortOrder ?? this.sortOrder,
     proxyConfigJson: proxyConfigJson ?? this.proxyConfigJson,
@@ -1381,6 +1456,10 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       identityId: data.identityId.present
           ? data.identityId.value
           : this.identityId,
+      sshAuth: data.sshAuth.present ? data.sshAuth.value : this.sshAuth,
+      sshAgentFingerprint: data.sshAgentFingerprint.present
+          ? data.sshAgentFingerprint.value
+          : this.sshAgentFingerprint,
       colorValue: data.colorValue.present
           ? data.colorValue.value
           : this.colorValue,
@@ -1410,6 +1489,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ..write('tags: $tags, ')
           ..write('folderId: $folderId, ')
           ..write('identityId: $identityId, ')
+          ..write('sshAuth: $sshAuth, ')
+          ..write('sshAgentFingerprint: $sshAgentFingerprint, ')
           ..write('colorValue: $colorValue, ')
           ..write('sortOrder: $sortOrder, ')
           ..write('proxyConfigJson: $proxyConfigJson')
@@ -1418,7 +1499,7 @@ class HostRow extends DataClass implements Insertable<HostRow> {
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
     isGateway,
     gatewayId,
     gatewayType,
@@ -1435,10 +1516,12 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     tags,
     folderId,
     identityId,
+    sshAuth,
+    sshAgentFingerprint,
     colorValue,
     sortOrder,
     proxyConfigJson,
-  );
+  ]);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -1459,6 +1542,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           other.tags == this.tags &&
           other.folderId == this.folderId &&
           other.identityId == this.identityId &&
+          other.sshAuth == this.sshAuth &&
+          other.sshAgentFingerprint == this.sshAgentFingerprint &&
           other.colorValue == this.colorValue &&
           other.sortOrder == this.sortOrder &&
           other.proxyConfigJson == this.proxyConfigJson);
@@ -1481,6 +1566,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
   final Value<String> tags;
   final Value<String?> folderId;
   final Value<String?> identityId;
+  final Value<String?> sshAuth;
+  final Value<String?> sshAgentFingerprint;
   final Value<int?> colorValue;
   final Value<int> sortOrder;
   final Value<String> proxyConfigJson;
@@ -1502,6 +1589,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.tags = const Value.absent(),
     this.folderId = const Value.absent(),
     this.identityId = const Value.absent(),
+    this.sshAuth = const Value.absent(),
+    this.sshAgentFingerprint = const Value.absent(),
     this.colorValue = const Value.absent(),
     this.sortOrder = const Value.absent(),
     this.proxyConfigJson = const Value.absent(),
@@ -1524,6 +1613,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.tags = const Value.absent(),
     this.folderId = const Value.absent(),
     this.identityId = const Value.absent(),
+    this.sshAuth = const Value.absent(),
+    this.sshAgentFingerprint = const Value.absent(),
     this.colorValue = const Value.absent(),
     this.sortOrder = const Value.absent(),
     this.proxyConfigJson = const Value.absent(),
@@ -1548,6 +1639,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Expression<String>? tags,
     Expression<String>? folderId,
     Expression<String>? identityId,
+    Expression<String>? sshAuth,
+    Expression<String>? sshAgentFingerprint,
     Expression<int>? colorValue,
     Expression<int>? sortOrder,
     Expression<String>? proxyConfigJson,
@@ -1572,6 +1665,9 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       if (tags != null) 'tags': tags,
       if (folderId != null) 'folder_id': folderId,
       if (identityId != null) 'identity_id': identityId,
+      if (sshAuth != null) 'ssh_auth': sshAuth,
+      if (sshAgentFingerprint != null)
+        'ssh_agent_fingerprint': sshAgentFingerprint,
       if (colorValue != null) 'color_value': colorValue,
       if (sortOrder != null) 'sort_order': sortOrder,
       if (proxyConfigJson != null) 'proxy_config_json': proxyConfigJson,
@@ -1596,6 +1692,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Value<String>? tags,
     Value<String?>? folderId,
     Value<String?>? identityId,
+    Value<String?>? sshAuth,
+    Value<String?>? sshAgentFingerprint,
     Value<int?>? colorValue,
     Value<int>? sortOrder,
     Value<String>? proxyConfigJson,
@@ -1619,6 +1717,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       tags: tags ?? this.tags,
       folderId: folderId ?? this.folderId,
       identityId: identityId ?? this.identityId,
+      sshAuth: sshAuth ?? this.sshAuth,
+      sshAgentFingerprint: sshAgentFingerprint ?? this.sshAgentFingerprint,
       colorValue: colorValue ?? this.colorValue,
       sortOrder: sortOrder ?? this.sortOrder,
       proxyConfigJson: proxyConfigJson ?? this.proxyConfigJson,
@@ -1681,6 +1781,14 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     if (identityId.present) {
       map['identity_id'] = Variable<String>(identityId.value);
     }
+    if (sshAuth.present) {
+      map['ssh_auth'] = Variable<String>(sshAuth.value);
+    }
+    if (sshAgentFingerprint.present) {
+      map['ssh_agent_fingerprint'] = Variable<String>(
+        sshAgentFingerprint.value,
+      );
+    }
     if (colorValue.present) {
       map['color_value'] = Variable<int>(colorValue.value);
     }
@@ -1715,6 +1823,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
           ..write('tags: $tags, ')
           ..write('folderId: $folderId, ')
           ..write('identityId: $identityId, ')
+          ..write('sshAuth: $sshAuth, ')
+          ..write('sshAgentFingerprint: $sshAgentFingerprint, ')
           ..write('colorValue: $colorValue, ')
           ..write('sortOrder: $sortOrder, ')
           ..write('proxyConfigJson: $proxyConfigJson, ')
@@ -1794,6 +1904,17 @@ class $IdentitiesTable extends Identities
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _agentFingerprintMeta = const VerificationMeta(
+    'agentFingerprint',
+  );
+  @override
+  late final GeneratedColumn<String> agentFingerprint = GeneratedColumn<String>(
+    'agent_fingerprint',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _secretRefMeta = const VerificationMeta(
     'secretRef',
   );
@@ -1836,6 +1957,7 @@ class $IdentitiesTable extends Identities
     authType,
     serviceType,
     rdpDomain,
+    agentFingerprint,
     secretRef,
     folderId,
     sortOrder,
@@ -1894,6 +2016,15 @@ class $IdentitiesTable extends Identities
         rdpDomain.isAcceptableOrUnknown(data['rdp_domain']!, _rdpDomainMeta),
       );
     }
+    if (data.containsKey('agent_fingerprint')) {
+      context.handle(
+        _agentFingerprintMeta,
+        agentFingerprint.isAcceptableOrUnknown(
+          data['agent_fingerprint']!,
+          _agentFingerprintMeta,
+        ),
+      );
+    }
     if (data.containsKey('secret_ref')) {
       context.handle(
         _secretRefMeta,
@@ -1945,6 +2076,10 @@ class $IdentitiesTable extends Identities
         DriftSqlType.string,
         data['${effectivePrefix}rdp_domain'],
       ),
+      agentFingerprint: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}agent_fingerprint'],
+      ),
       secretRef: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}secret_ref'],
@@ -1973,6 +2108,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
   final int authType;
   final String serviceType;
   final String? rdpDomain;
+  final String? agentFingerprint;
   final String? secretRef;
   final String? folderId;
   final int sortOrder;
@@ -1983,6 +2119,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
     required this.authType,
     required this.serviceType,
     this.rdpDomain,
+    this.agentFingerprint,
     this.secretRef,
     this.folderId,
     required this.sortOrder,
@@ -1997,6 +2134,9 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
     map['service_type'] = Variable<String>(serviceType);
     if (!nullToAbsent || rdpDomain != null) {
       map['rdp_domain'] = Variable<String>(rdpDomain);
+    }
+    if (!nullToAbsent || agentFingerprint != null) {
+      map['agent_fingerprint'] = Variable<String>(agentFingerprint);
     }
     if (!nullToAbsent || secretRef != null) {
       map['secret_ref'] = Variable<String>(secretRef);
@@ -2018,6 +2158,9 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
       rdpDomain: rdpDomain == null && nullToAbsent
           ? const Value.absent()
           : Value(rdpDomain),
+      agentFingerprint: agentFingerprint == null && nullToAbsent
+          ? const Value.absent()
+          : Value(agentFingerprint),
       secretRef: secretRef == null && nullToAbsent
           ? const Value.absent()
           : Value(secretRef),
@@ -2040,6 +2183,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
       authType: serializer.fromJson<int>(json['authType']),
       serviceType: serializer.fromJson<String>(json['serviceType']),
       rdpDomain: serializer.fromJson<String?>(json['rdpDomain']),
+      agentFingerprint: serializer.fromJson<String?>(json['agentFingerprint']),
       secretRef: serializer.fromJson<String?>(json['secretRef']),
       folderId: serializer.fromJson<String?>(json['folderId']),
       sortOrder: serializer.fromJson<int>(json['sortOrder']),
@@ -2055,6 +2199,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
       'authType': serializer.toJson<int>(authType),
       'serviceType': serializer.toJson<String>(serviceType),
       'rdpDomain': serializer.toJson<String?>(rdpDomain),
+      'agentFingerprint': serializer.toJson<String?>(agentFingerprint),
       'secretRef': serializer.toJson<String?>(secretRef),
       'folderId': serializer.toJson<String?>(folderId),
       'sortOrder': serializer.toJson<int>(sortOrder),
@@ -2068,6 +2213,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
     int? authType,
     String? serviceType,
     Value<String?> rdpDomain = const Value.absent(),
+    Value<String?> agentFingerprint = const Value.absent(),
     Value<String?> secretRef = const Value.absent(),
     Value<String?> folderId = const Value.absent(),
     int? sortOrder,
@@ -2078,6 +2224,9 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
     authType: authType ?? this.authType,
     serviceType: serviceType ?? this.serviceType,
     rdpDomain: rdpDomain.present ? rdpDomain.value : this.rdpDomain,
+    agentFingerprint: agentFingerprint.present
+        ? agentFingerprint.value
+        : this.agentFingerprint,
     secretRef: secretRef.present ? secretRef.value : this.secretRef,
     folderId: folderId.present ? folderId.value : this.folderId,
     sortOrder: sortOrder ?? this.sortOrder,
@@ -2092,6 +2241,9 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
           ? data.serviceType.value
           : this.serviceType,
       rdpDomain: data.rdpDomain.present ? data.rdpDomain.value : this.rdpDomain,
+      agentFingerprint: data.agentFingerprint.present
+          ? data.agentFingerprint.value
+          : this.agentFingerprint,
       secretRef: data.secretRef.present ? data.secretRef.value : this.secretRef,
       folderId: data.folderId.present ? data.folderId.value : this.folderId,
       sortOrder: data.sortOrder.present ? data.sortOrder.value : this.sortOrder,
@@ -2107,6 +2259,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
           ..write('authType: $authType, ')
           ..write('serviceType: $serviceType, ')
           ..write('rdpDomain: $rdpDomain, ')
+          ..write('agentFingerprint: $agentFingerprint, ')
           ..write('secretRef: $secretRef, ')
           ..write('folderId: $folderId, ')
           ..write('sortOrder: $sortOrder')
@@ -2122,6 +2275,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
     authType,
     serviceType,
     rdpDomain,
+    agentFingerprint,
     secretRef,
     folderId,
     sortOrder,
@@ -2136,6 +2290,7 @@ class IdentityRow extends DataClass implements Insertable<IdentityRow> {
           other.authType == this.authType &&
           other.serviceType == this.serviceType &&
           other.rdpDomain == this.rdpDomain &&
+          other.agentFingerprint == this.agentFingerprint &&
           other.secretRef == this.secretRef &&
           other.folderId == this.folderId &&
           other.sortOrder == this.sortOrder);
@@ -2148,6 +2303,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
   final Value<int> authType;
   final Value<String> serviceType;
   final Value<String?> rdpDomain;
+  final Value<String?> agentFingerprint;
   final Value<String?> secretRef;
   final Value<String?> folderId;
   final Value<int> sortOrder;
@@ -2159,6 +2315,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
     this.authType = const Value.absent(),
     this.serviceType = const Value.absent(),
     this.rdpDomain = const Value.absent(),
+    this.agentFingerprint = const Value.absent(),
     this.secretRef = const Value.absent(),
     this.folderId = const Value.absent(),
     this.sortOrder = const Value.absent(),
@@ -2171,6 +2328,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
     this.authType = const Value.absent(),
     this.serviceType = const Value.absent(),
     this.rdpDomain = const Value.absent(),
+    this.agentFingerprint = const Value.absent(),
     this.secretRef = const Value.absent(),
     this.folderId = const Value.absent(),
     this.sortOrder = const Value.absent(),
@@ -2185,6 +2343,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
     Expression<int>? authType,
     Expression<String>? serviceType,
     Expression<String>? rdpDomain,
+    Expression<String>? agentFingerprint,
     Expression<String>? secretRef,
     Expression<String>? folderId,
     Expression<int>? sortOrder,
@@ -2197,6 +2356,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
       if (authType != null) 'auth_type': authType,
       if (serviceType != null) 'service_type': serviceType,
       if (rdpDomain != null) 'rdp_domain': rdpDomain,
+      if (agentFingerprint != null) 'agent_fingerprint': agentFingerprint,
       if (secretRef != null) 'secret_ref': secretRef,
       if (folderId != null) 'folder_id': folderId,
       if (sortOrder != null) 'sort_order': sortOrder,
@@ -2211,6 +2371,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
     Value<int>? authType,
     Value<String>? serviceType,
     Value<String?>? rdpDomain,
+    Value<String?>? agentFingerprint,
     Value<String?>? secretRef,
     Value<String?>? folderId,
     Value<int>? sortOrder,
@@ -2223,6 +2384,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
       authType: authType ?? this.authType,
       serviceType: serviceType ?? this.serviceType,
       rdpDomain: rdpDomain ?? this.rdpDomain,
+      agentFingerprint: agentFingerprint ?? this.agentFingerprint,
       secretRef: secretRef ?? this.secretRef,
       folderId: folderId ?? this.folderId,
       sortOrder: sortOrder ?? this.sortOrder,
@@ -2251,6 +2413,9 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
     if (rdpDomain.present) {
       map['rdp_domain'] = Variable<String>(rdpDomain.value);
     }
+    if (agentFingerprint.present) {
+      map['agent_fingerprint'] = Variable<String>(agentFingerprint.value);
+    }
     if (secretRef.present) {
       map['secret_ref'] = Variable<String>(secretRef.value);
     }
@@ -2275,6 +2440,7 @@ class IdentitiesCompanion extends UpdateCompanion<IdentityRow> {
           ..write('authType: $authType, ')
           ..write('serviceType: $serviceType, ')
           ..write('rdpDomain: $rdpDomain, ')
+          ..write('agentFingerprint: $agentFingerprint, ')
           ..write('secretRef: $secretRef, ')
           ..write('folderId: $folderId, ')
           ..write('sortOrder: $sortOrder, ')
@@ -3300,6 +3466,8 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<String> tags,
   Value<String?> folderId,
   Value<String?> identityId,
+  Value<String?> sshAuth,
+  Value<String?> sshAgentFingerprint,
   Value<int?> colorValue,
   Value<int> sortOrder,
   Value<String> proxyConfigJson,
@@ -3322,6 +3490,8 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<String> tags,
   Value<String?> folderId,
   Value<String?> identityId,
+  Value<String?> sshAuth,
+  Value<String?> sshAgentFingerprint,
   Value<int?> colorValue,
   Value<int> sortOrder,
   Value<String> proxyConfigJson,
@@ -3413,6 +3583,16 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<String> get identityId => $composableBuilder(
     column: $table.identityId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get sshAuth => $composableBuilder(
+    column: $table.sshAuth,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get sshAgentFingerprint => $composableBuilder(
+    column: $table.sshAgentFingerprint,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3521,6 +3701,16 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get sshAuth => $composableBuilder(
+    column: $table.sshAuth,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get sshAgentFingerprint => $composableBuilder(
+    column: $table.sshAgentFingerprint,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get colorValue => $composableBuilder(
     column: $table.colorValue,
     builder: (column) => ColumnOrderings(column),
@@ -3604,6 +3794,14 @@ class $$HostsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<String> get sshAuth =>
+      $composableBuilder(column: $table.sshAuth, builder: (column) => column);
+
+  GeneratedColumn<String> get sshAgentFingerprint => $composableBuilder(
+    column: $table.sshAgentFingerprint,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<int> get colorValue => $composableBuilder(
     column: $table.colorValue,
     builder: (column) => column,
@@ -3662,6 +3860,8 @@ class $$HostsTableTableManager
                 Value<String> tags = const Value.absent(),
                 Value<String?> folderId = const Value.absent(),
                 Value<String?> identityId = const Value.absent(),
+                Value<String?> sshAuth = const Value.absent(),
+                Value<String?> sshAgentFingerprint = const Value.absent(),
                 Value<int?> colorValue = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
                 Value<String> proxyConfigJson = const Value.absent(),
@@ -3683,6 +3883,8 @@ class $$HostsTableTableManager
                 tags: tags,
                 folderId: folderId,
                 identityId: identityId,
+                sshAuth: sshAuth,
+                sshAgentFingerprint: sshAgentFingerprint,
                 colorValue: colorValue,
                 sortOrder: sortOrder,
                 proxyConfigJson: proxyConfigJson,
@@ -3706,6 +3908,8 @@ class $$HostsTableTableManager
                 Value<String> tags = const Value.absent(),
                 Value<String?> folderId = const Value.absent(),
                 Value<String?> identityId = const Value.absent(),
+                Value<String?> sshAuth = const Value.absent(),
+                Value<String?> sshAgentFingerprint = const Value.absent(),
                 Value<int?> colorValue = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
                 Value<String> proxyConfigJson = const Value.absent(),
@@ -3727,6 +3931,8 @@ class $$HostsTableTableManager
                 tags: tags,
                 folderId: folderId,
                 identityId: identityId,
+                sshAuth: sshAuth,
+                sshAgentFingerprint: sshAgentFingerprint,
                 colorValue: colorValue,
                 sortOrder: sortOrder,
                 proxyConfigJson: proxyConfigJson,
@@ -3770,6 +3976,7 @@ typedef $$IdentitiesTableCreateCompanionBuilder = IdentitiesCompanion Function({
   Value<int> authType,
   Value<String> serviceType,
   Value<String?> rdpDomain,
+  Value<String?> agentFingerprint,
   Value<String?> secretRef,
   Value<String?> folderId,
   Value<int> sortOrder,
@@ -3782,6 +3989,7 @@ typedef $$IdentitiesTableUpdateCompanionBuilder = IdentitiesCompanion Function({
   Value<int> authType,
   Value<String> serviceType,
   Value<String?> rdpDomain,
+  Value<String?> agentFingerprint,
   Value<String?> secretRef,
   Value<String?> folderId,
   Value<int> sortOrder,
@@ -3824,6 +4032,11 @@ class $$IdentitiesTableFilterComposer
 
   ColumnFilters<String> get rdpDomain => $composableBuilder(
     column: $table.rdpDomain,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get agentFingerprint => $composableBuilder(
+    column: $table.agentFingerprint,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3882,6 +4095,11 @@ class $$IdentitiesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get agentFingerprint => $composableBuilder(
+    column: $table.agentFingerprint,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get secretRef => $composableBuilder(
     column: $table.secretRef,
     builder: (column) => ColumnOrderings(column),
@@ -3926,6 +4144,11 @@ class $$IdentitiesTableAnnotationComposer
 
   GeneratedColumn<String> get rdpDomain =>
       $composableBuilder(column: $table.rdpDomain, builder: (column) => column);
+
+  GeneratedColumn<String> get agentFingerprint => $composableBuilder(
+    column: $table.agentFingerprint,
+    builder: (column) => column,
+  );
 
   GeneratedColumn<String> get secretRef =>
       $composableBuilder(column: $table.secretRef, builder: (column) => column);
@@ -3974,6 +4197,7 @@ class $$IdentitiesTableTableManager
                 Value<int> authType = const Value.absent(),
                 Value<String> serviceType = const Value.absent(),
                 Value<String?> rdpDomain = const Value.absent(),
+                Value<String?> agentFingerprint = const Value.absent(),
                 Value<String?> secretRef = const Value.absent(),
                 Value<String?> folderId = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
@@ -3985,6 +4209,7 @@ class $$IdentitiesTableTableManager
                 authType: authType,
                 serviceType: serviceType,
                 rdpDomain: rdpDomain,
+                agentFingerprint: agentFingerprint,
                 secretRef: secretRef,
                 folderId: folderId,
                 sortOrder: sortOrder,
@@ -3998,6 +4223,7 @@ class $$IdentitiesTableTableManager
                 Value<int> authType = const Value.absent(),
                 Value<String> serviceType = const Value.absent(),
                 Value<String?> rdpDomain = const Value.absent(),
+                Value<String?> agentFingerprint = const Value.absent(),
                 Value<String?> secretRef = const Value.absent(),
                 Value<String?> folderId = const Value.absent(),
                 Value<int> sortOrder = const Value.absent(),
@@ -4009,6 +4235,7 @@ class $$IdentitiesTableTableManager
                 authType: authType,
                 serviceType: serviceType,
                 rdpDomain: rdpDomain,
+                agentFingerprint: agentFingerprint,
                 secretRef: secretRef,
                 folderId: folderId,
                 sortOrder: sortOrder,

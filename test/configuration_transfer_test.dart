@@ -16,6 +16,7 @@ import 'package:pagashell/domain/services/identity_tree.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_configuration_repository.dart';
+import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 import 'package:pagashell/infrastructure/vault/encrypted_secret_store.dart';
 import 'package:pagashell/infrastructure/vault/encrypted_vault_storage.dart';
 
@@ -293,6 +294,114 @@ void main() {
     await target.transfer.importFile(archive);
     expect((await target.repository.read()).toJson(), exported.toJson());
     expect(target.vault.values, before);
+  });
+
+  test('迁移 Agent 凭证保留密钥指纹和服务绑定，端点仅用于本机', () async {
+    final source = _Store();
+    const endpoint = '/local/test-agent.sock';
+    const fingerprint = 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    late Uint8List archive;
+    try {
+      await DriftSettingsRepository(source.db).saveSshAgentEndpoint(endpoint);
+      await source.repository.merge(
+        const ConnectionConfiguration(
+          services: [
+            Host(
+              id: 'service',
+              name: 'SSH service',
+              hostname: 'service.test',
+              identityId: 'agent',
+            ),
+          ],
+          identities: [
+            Identity(
+              id: 'agent',
+              name: 'Agent credential',
+              username: 'operator',
+              authType: AuthType.agent,
+              agentFingerprint: fingerprint,
+            ),
+          ],
+        ),
+      );
+      archive = await source.transfer.exportFile();
+    } finally {
+      await source.db.close();
+    }
+
+    final target = _Store();
+    addTearDown(target.db.close);
+    expect(utf8.decode(archive), isNot(contains(endpoint)));
+    await target.transfer.importFile(archive);
+    final restored = await target.repository.read();
+    final credential = restored.identities.single;
+    expect(restored.services.single.identityId, credential.id);
+    expect(credential.authType, AuthType.agent);
+    expect(credential.username, 'operator');
+    expect(credential.agentFingerprint, fingerprint);
+    expect(restored.identitySecrets, isEmpty);
+    expect(target.vault.writes, 0);
+  });
+
+  test('服务私钥和 Agent 认证可单项导出和导入，无需凭证记录', () async {
+    const privateKeyHost = Host(
+      id: 'own-key',
+      name: 'Private key service',
+      hostname: 'key.test',
+      sshAuth: SshServiceAuth.privateKey,
+    );
+    const agentHost = Host(
+      id: 'own-agent',
+      name: 'Agent service',
+      hostname: 'agent.test',
+      sshAuth: SshServiceAuth.agent,
+      sshAgentFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    );
+    const key =
+        '{"version":1,"privateKey":"test-key","passphrase":"test-passphrase"}';
+    final source = _Store();
+    late Uint8List keyArchive;
+    late Uint8List agentArchive;
+    try {
+      await source.repository.merge(
+        const ConnectionConfiguration(
+          services: [privateKeyHost, agentHost],
+          servicePrivateKeys: {'own-key': key},
+        ),
+      );
+      keyArchive = await source.transfer.exportFile(
+        null,
+        const ConfigurationExportScope.service('own-key'),
+      );
+      agentArchive = await source.transfer.exportFile(
+        null,
+        const ConfigurationExportScope.service('own-agent'),
+      );
+      final parsed = await source.transfer.readFile(keyArchive);
+      expect(parsed.toJson()['version'], 6);
+      expect(parsed.services.single.sshAuth, SshServiceAuth.privateKey);
+      expect(parsed.identities, isEmpty);
+      expect(parsed.servicePrivateKeys, {'own-key': key});
+      final parsedAgent = await source.transfer.readFile(agentArchive);
+      expect(
+        parsedAgent.services.single.sshAgentFingerprint,
+        agentHost.sshAgentFingerprint,
+      );
+      expect(parsedAgent.servicePrivateKeys, isEmpty);
+    } finally {
+      await source.db.close();
+    }
+    final target = _Store();
+    addTearDown(target.db.close);
+    await target.transfer.importFile(keyArchive);
+    await target.transfer.importFile(agentArchive);
+    expect(target.vault.values, {servicePrivateKeySecretRef('own-key'): key});
+    final imported = await target.repository.read();
+    expect(
+      imported.services.map((h) => h.sshAuth),
+      unorderedEquals(SshServiceAuth.values),
+    );
+    expect(imported.identities, isEmpty);
   });
 
   test('磁盘映射仅留在本机，与当前 RDP 连接目标绑定', () async {

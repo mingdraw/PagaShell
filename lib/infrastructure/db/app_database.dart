@@ -59,6 +59,8 @@ class Hosts extends Table {
   TextColumn get tags => text().withDefault(const Constant(''))();
   TextColumn get folderId => text().nullable()();
   TextColumn get identityId => text().nullable()();
+  TextColumn get sshAuth => text().nullable()();
+  TextColumn get sshAgentFingerprint => text().nullable()();
   IntColumn get colorValue => integer().nullable()();
   IntColumn get sortOrder => integer().withDefault(const Constant(0))();
   TextColumn get proxyConfigJson => text().withDefault(const Constant('{}'))();
@@ -76,6 +78,7 @@ class Identities extends Table {
   IntColumn get authType => integer().withDefault(const Constant(0))();
   TextColumn get serviceType => text().withDefault(const Constant('ssh'))();
   TextColumn get rdpDomain => text().nullable()();
+  TextColumn get agentFingerprint => text().nullable()();
   TextColumn get secretRef => text().nullable()();
   TextColumn get folderId => text().nullable()();
   IntColumn get sortOrder => integer().withDefault(const Constant(0))();
@@ -125,12 +128,19 @@ class AppDatabase extends _$AppDatabase {
     : super(_open(directory: () async => directory, tempDirectory: directory));
 
   @override
-  int get schemaVersion => 21;
+  int get schemaVersion => 23;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onUpgrade: (m, from, to) async {
       // 先补齐新列（均按实际 schema 幂等检查），后面的历史迁移会使用生成的整行查询。
+      if (from < 23) {
+        await _addColumnIfMissing(m, hosts, hosts.sshAuth);
+        await _addColumnIfMissing(m, hosts, hosts.sshAgentFingerprint);
+      }
+      if (from < 22) {
+        await _addColumnIfMissing(m, identities, identities.agentFingerprint);
+      }
       if (from < 20) {
         await _addColumnIfMissing(m, hosts, hosts.rdpDriveMappingsJson);
         const legacyDriveColumn = 'rdp_drive_path';

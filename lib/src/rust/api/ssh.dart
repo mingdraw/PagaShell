@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'page.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate`, `bind_local_forward_ports`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `verify_resume_prefix`, `with_metadata_sftp`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `verify_resume_prefix`, `with_metadata_sftp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
@@ -100,6 +100,25 @@ Future<int> sshAuthenticatePrivateKey({
   username: username,
   privateKey: privateKey,
   passphrase: passphrase,
+);
+
+/// 只读取本机 Agent 提供的公开标识，不签名、不连接 SSH 服务。
+Future<List<RustSshAgentKey>> sshListAgentKeys({String? endpoint}) =>
+    RustLib.instance.api.crateApiSshSshListAgentKeys(endpoint: endpoint);
+
+/// 复用已核验指纹的连接；私钥留在 Agent 中。
+Future<int> sshAuthenticateAgent({
+  required int sessionId,
+  required String expectedFingerprint,
+  required String username,
+  String? endpoint,
+  String? keyFingerprint,
+}) => RustLib.instance.api.crateApiSshSshAuthenticateAgent(
+  sessionId: sessionId,
+  expectedFingerprint: expectedFingerprint,
+  username: username,
+  endpoint: endpoint,
+  keyFingerprint: keyFingerprint,
 );
 
 /// Open a shell whose raw bytes are parsed and retained entirely in Rust.
@@ -359,6 +378,31 @@ class PortForwardEvent {
           direction == other.direction &&
           listenPort == other.listenPort &&
           message == other.message;
+}
+
+class RustSshAgentKey {
+  final String fingerprint;
+  final String algorithm;
+  final String comment;
+
+  const RustSshAgentKey({
+    required this.fingerprint,
+    required this.algorithm,
+    required this.comment,
+  });
+
+  @override
+  int get hashCode =>
+      fingerprint.hashCode ^ algorithm.hashCode ^ comment.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RustSshAgentKey &&
+          runtimeType == other.runtimeType &&
+          fingerprint == other.fingerprint &&
+          algorithm == other.algorithm &&
+          comment == other.comment;
 }
 
 /// SFTP 目录条目（跨 FFI 的普通数据结构）。

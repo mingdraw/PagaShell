@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:get/get.dart';
 
@@ -7,11 +6,13 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/repositories/identity_tree_repository.dart';
+import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/ssh_private_key_secret.dart';
 import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/vault/secret_store.dart';
 
-/// 凭证控制器：管理可复用的密码或私钥登录身份。
+/// 凭证控制器：管理可复用的密码、私钥或 SSH Agent 登录身份。
 ///
 /// 密码、私钥及口令经 [SecretStore] 存取，实体上只保留引用；
 /// 依赖通过构造函数显式注入（装配见 AppBinding）。
@@ -126,6 +127,34 @@ class IdentityController extends GetxController {
     );
   }
 
+  Future<Identity> saveWithAgent({
+    required String name,
+    required String username,
+    String? agentFingerprint,
+    String? folderId,
+  }) => _saveMetadata(
+    Identity(
+      id: _newId(),
+      name: name.trim(),
+      username: username,
+      authType: AuthType.agent,
+      folderId: folderId,
+      agentFingerprint: _normalizeAgentFingerprint(agentFingerprint),
+    ),
+  );
+
+  String _newId() =>
+      'idn-${DateTime.now().microsecondsSinceEpoch}-${++_idSequence}';
+
+  String? _normalizeAgentFingerprint(String? value) {
+    final fingerprint = value?.trim();
+    if (fingerprint == null || fingerprint.isEmpty) return null;
+    if (!isSshAgentFingerprint(fingerprint)) {
+      throw const SshEngineException('请输入有效的 SHA256 公钥指纹');
+    }
+    return fingerprint;
+  }
+
   /// 在本地离线生成新的 SSH 密钥对（私钥仅存于内存，由调用方决定是否保存为凭证）。
   Future<GeneratedSshKeyPair> generateKeyPair({
     required SshKeyAlgorithm algorithm,
@@ -185,18 +214,12 @@ class IdentityController extends GetxController {
     return derivePublicKey(privateKey, passphrase: credentials.passphrase);
   }
 
-  Future<String> _encodePrivateKey(
-    String privateKey,
-    String? passphrase,
-  ) async {
-    final validator = _privateKeyValidator;
-    if (validator == null) throw const SshEngineException('未配置私钥校验器，无法保存');
-    final key = privateKey.trim();
-    if (key.isEmpty) throw const SshEngineException('请导入或粘贴私钥');
-    final phrase = passphrase == null || passphrase.isEmpty ? null : passphrase;
-    await validator.validatePrivateKey(key, passphrase: phrase);
-    return jsonEncode({'version': 1, 'privateKey': key, 'passphrase': phrase});
-  }
+  Future<String> _encodePrivateKey(String privateKey, String? passphrase) =>
+      SshPrivateKeySecret.validateAndEncode(
+        privateKey,
+        passphrase,
+        _privateKeyValidator,
+      );
 
   Future<Identity> _save(
     String name,
@@ -207,7 +230,7 @@ class IdentityController extends GetxController {
     ServiceType serviceType, {
     String? rdpDomain,
   }) async {
-    final id = 'idn-${DateTime.now().microsecondsSinceEpoch}-${++_idSequence}';
+    final id = _newId();
     final secretRef = 'sec-$id';
     await _secretStore.put(secretRef, secret);
     final identity = Identity(
@@ -251,6 +274,7 @@ class IdentityController extends GetxController {
     String? privateKey,
     String? passphrase,
     String? rdpDomain,
+    String? agentFingerprint,
   }) async {
     final existing = byId(id);
     if (existing == null) return;
@@ -268,6 +292,20 @@ class IdentityController extends GetxController {
         } else if (passphrase != null && passphrase.isNotEmpty) {
           throw const SshEngineException('更换私钥口令时请重新导入私钥');
         }
+      case AuthType.agent:
+        if (existing.serviceType != ServiceType.ssh) {
+          throw const SshEngineException('SSH Agent 仅支持 SSH 登录');
+        }
+        await _saveMetadata(
+          existing.copyWith(
+            name: name.trim(),
+            username: username,
+            agentFingerprint: agentFingerprint == null
+                ? existing.agentFingerprint
+                : _normalizeAgentFingerprint(agentFingerprint),
+          ),
+        );
+        return;
       default:
         throw const SshEngineException('暂不支持此认证方式');
     }
@@ -313,6 +351,15 @@ class IdentityController extends GetxController {
   }
 
   Future<SshCredentials?> credentialsOf(Identity identity) async {
+    if (identity.authType == AuthType.agent) {
+      if (identity.serviceType != ServiceType.ssh) {
+        throw const SshEngineException('SSH Agent 仅支持 SSH 登录');
+      }
+      return SshCredentials.agent(
+        username: identity.username,
+        agentFingerprint: identity.agentFingerprint,
+      );
+    }
     final ref = identity.secretRef;
     if (ref == null) return null;
     if (identity.authType != AuthType.password &&
@@ -332,20 +379,10 @@ class IdentityController extends GetxController {
       );
     }
     try {
-      final Object? decoded = jsonDecode(secret);
-      if (decoded is! Map<String, dynamic> || decoded['version'] != 1) {
-        throw const FormatException();
-      }
-      final Object? key = decoded['privateKey'];
-      final Object? phrase = decoded['passphrase'];
-      if (key is! String ||
-          key.trim().isEmpty ||
-          (phrase != null && phrase is! String)) {
-        throw const FormatException();
-      }
+      final key = SshPrivateKeySecret.decode(secret);
       return SshCredentials.privateKey(
-        key,
-        passphrase: phrase as String?,
+        key.key,
+        passphrase: key.passphrase,
         username: identity.username,
       );
     } on Object {

@@ -14,6 +14,7 @@ import '../domain/repositories/identity_tree_repository.dart';
 import '../domain/repositories/known_host_repository.dart';
 import '../domain/repositories/local_file_repository.dart';
 import '../domain/repositories/settings_repository.dart';
+import '../domain/ssh/ssh_agent.dart';
 import '../domain/ssh/ssh_engine.dart';
 import '../domain/tray/system_tray.dart';
 import '../domain/vault/secret_store.dart';
@@ -105,7 +106,20 @@ class AppBinding extends Bindings {
             storage: FileEncryptedVaultStorage(),
           )
         : keychain;
-    const sshEngine = RustSshEngine();
+    final sshEngine = RustSshEngine(
+      readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
+    );
+    Get.put<SshAgentKeyProvider>(sshEngine, permanent: true);
+    final identities = Get.put<IdentityController>(
+      IdentityController(
+        repository: identityRepository,
+        secretStore: secretStore,
+        privateKeyValidator: sshEngine,
+        keyGenerator: sshEngine,
+        treeRepository: identityTree,
+      ),
+      permanent: true,
+    );
     final transfers = Get.put<TransferController>(
       TransferController(),
       permanent: true,
@@ -165,6 +179,7 @@ class AppBinding extends Bindings {
         engine: sshEngine,
         settingsRepository: settingsRepository,
         gateways: gateways,
+        identities: identities,
         knownHosts: knownHosts,
         systemProxy: systemProxy,
         proxyTun: proxyTun,
@@ -258,6 +273,7 @@ class AppBinding extends Bindings {
         repository: hostRepository,
         secretStore: secretStore,
         treeRepository: treeRepository,
+        privateKeyValidator: sshEngine,
         sessions: sessions,
       ),
       permanent: true,
@@ -277,16 +293,6 @@ class AppBinding extends Bindings {
         folderRepository: folderRepository,
         hostRepository: hostRepository,
         treeRepository: treeRepository,
-      ),
-      permanent: true,
-    );
-    final identities = Get.put<IdentityController>(
-      IdentityController(
-        repository: identityRepository,
-        secretStore: secretStore,
-        privateKeyValidator: sshEngine,
-        keyGenerator: sshEngine,
-        treeRepository: identityTree,
       ),
       permanent: true,
     );

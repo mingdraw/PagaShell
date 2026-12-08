@@ -64,6 +64,10 @@ abstract interface class SettingsRepository {
 
   Future<void> saveRdpStartFullscreen(bool enabled);
 
+  Future<String?> readSshAgentEndpoint();
+
+  Future<void> saveSshAgentEndpoint(String endpoint);
+
   Future<bool> readAutomaticUpdates();
 
   Future<void> saveAutomaticUpdates(bool enabled);

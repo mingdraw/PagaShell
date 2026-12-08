@@ -634,13 +634,10 @@ class PublicKeyDeployController extends GetxController {
           if (latest == null) {
             throw const SshEngineException('所选服务已不存在');
           }
-          final updatedHost = latest.copyWith(
-            identityId: localIdentityToBind.id,
-          );
-          await _hosts.save(updatedHost);
+          await _hosts.bindIdentity(latest, localIdentityToBind.id);
           switchedToIdentity = true;
           try {
-            await _hosts.clearPassword(target.id);
+            if (latest.sshAuth == null) await _hosts.clearPassword(target.id);
           } on Object catch (error) {
             switchError = _describeError(error, fallback: '清除服务旧密码失败');
           }
@@ -797,11 +794,9 @@ class PublicKeyDeployController extends GetxController {
       if (creds != null) return creds;
     }
 
-    final savedPassword = await hostController.passwordOf(host.id);
+    final ownCredentials = await hostController.credentialsOf(host);
     _checkCancelled(cancelState);
-    if (savedPassword != null) {
-      return SshCredentials.password(savedPassword);
-    }
+    if (ownCredentials != null) return ownCredentials;
 
     if (promptCredentials != null) {
       final prompted = await promptCredentials(host, isGateway: isGateway);

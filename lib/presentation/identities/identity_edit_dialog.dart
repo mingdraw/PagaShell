@@ -23,6 +23,7 @@ import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../ssh/private_key_fields.dart';
+import '../ssh/ssh_agent_key_field.dart';
 import '../theme/app_theme.dart';
 import 'ssh_key_generate_dialog.dart';
 
@@ -122,6 +123,9 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
   final _password = TextEditingController();
   final _privateKey = TextEditingController();
   final _passphrase = TextEditingController();
+  late final _agentFingerprint = TextEditingController(
+    text: _source?.agentFingerprint ?? '',
+  );
   late AuthType _authType = _source?.authType ?? AuthType.password;
   late ServiceType _serviceType = _source?.serviceType ?? ServiceType.ssh;
   bool _obscure = true;
@@ -141,7 +145,9 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
 
   bool get _isEdit => widget.identity != null;
   bool get _supported =>
-      _authType == AuthType.password || _authType == AuthType.privateKey;
+      _authType == AuthType.password ||
+      (_serviceType == ServiceType.ssh &&
+          (_authType == AuthType.privateKey || _authType == AuthType.agent));
   bool get _isSshPrivateKey =>
       _serviceType == ServiceType.ssh && _authType == AuthType.privateKey;
 
@@ -152,7 +158,7 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
       _privateKey.addListener(_onKeyInputChanged);
       _passphrase.addListener(_onKeyInputChanged);
     }
-    if (widget.copyFrom != null) {
+    if (widget.copyFrom != null && _authType != AuthType.agent) {
       _loadCopyCredentials();
     }
   }
@@ -292,6 +298,7 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
     _password.dispose();
     _privateKey.dispose();
     _passphrase.dispose();
+    _agentFingerprint.dispose();
     super.dispose();
   }
 
@@ -322,6 +329,9 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
           privateKey: _privateKey.text.trim().isEmpty ? null : _privateKey.text,
           passphrase: _passphrase.text,
           rdpDomain: _serviceType == ServiceType.rdp ? _rdpDomain.text : '',
+          agentFingerprint: _authType == AuthType.agent
+              ? _agentFingerprint.text
+              : null,
         );
       } else if (_authType == AuthType.password) {
         await controller.saveWithPassword(
@@ -331,6 +341,13 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
           folderId: _folderId,
           serviceType: _serviceType,
           rdpDomain: _rdpDomain.text,
+        );
+      } else if (_authType == AuthType.agent) {
+        await controller.saveWithAgent(
+          name: displayName,
+          username: username,
+          folderId: _folderId,
+          agentFingerprint: _agentFingerprint.text,
         );
       } else {
         await controller.saveWithPrivateKey(
@@ -468,6 +485,10 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
                         value: AuthType.privateKey,
                         child: Text('私钥'.tr),
                       ),
+                      const AppSelectOption(
+                        value: AuthType.agent,
+                        child: Text('SSH Agent'),
+                      ),
                       if (!_supported)
                         AppSelectOption(
                           value: _authType,
@@ -545,7 +566,12 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
                         ),
                       ),
                   ],
-                ] else if (_authType == AuthType.password)
+                ] else if (_authType == AuthType.agent && _supported)
+                  SshAgentKeyField(
+                    controller: _agentFingerprint,
+                    enabled: !_saving && !_loadingCopy,
+                  )
+                else if (_authType == AuthType.password)
                   AppTextFormField(
                     key: const ValueKey('identity-password'),
                     controller: _password,
@@ -568,9 +594,11 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
                 const SizedBox(height: 12),
                 Text(
                   !_supported
-                      ? '请新建密码或私钥凭证后重新绑定服务'.tr
+                      ? '请新建支持的凭证后重新绑定服务'.tr
                       : _authType == AuthType.privateKey
                       ? '私钥和口令一起加密保存在本机，可供多个服务复用'.tr
+                      : _authType == AuthType.agent
+                      ? 'SSH Agent 负责签名，PagaShell 不保存私钥'.tr
                       : '密码加密保存在本机，可供多个服务复用'.tr,
                   style: TextStyle(
                     fontSize: 12,

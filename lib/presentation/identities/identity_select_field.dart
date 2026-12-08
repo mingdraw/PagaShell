@@ -27,8 +27,7 @@ class IdentitySelectField extends StatelessWidget {
 
   bool _supported(Identity identity) =>
       identity.supports(serviceType) &&
-      (identity.authType == AuthType.password ||
-          (!passwordOnly && identity.authType == AuthType.privateKey));
+      (!passwordOnly || identity.authType == AuthType.password);
 
   @override
   Widget build(BuildContext context) => Obx(() {

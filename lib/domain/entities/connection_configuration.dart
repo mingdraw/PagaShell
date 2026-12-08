@@ -4,6 +4,8 @@ import '../gateways/gateway_chain.dart';
 import '../services/host_tree.dart';
 import '../services/identity_protocol_migration.dart';
 import '../services/identity_tree.dart';
+import '../ssh/ssh_agent.dart';
+import '../ssh/ssh_private_key_secret.dart';
 import 'folder.dart';
 import 'host.dart';
 import 'identity.dart';
@@ -129,6 +131,7 @@ class ConnectionConfiguration {
     this.identities = const [],
     this.identitySecrets = const {},
     this.hostSecrets = const {},
+    this.servicePrivateKeys = const {},
     this.partial = false,
   });
 
@@ -140,6 +143,7 @@ class ConnectionConfiguration {
   final List<Identity> identities;
   final Map<String, String> identitySecrets;
   final Map<String, String> hostSecrets;
+  final Map<String, String> servicePrivateKeys;
 
   /// 是否为单项或文件夹局部导出。导入时根级已有项目保留原所在目录。
   final bool partial;
@@ -342,6 +346,9 @@ class ConnectionConfiguration {
         for (final entry in hostSecrets.entries)
           if (hostIds.contains(entry.key)) entry.key: entry.value,
       },
+      servicePrivateKeys: {
+        for (final host in services) host.id: ?servicePrivateKeys[host.id],
+      },
       partial: true,
     );
   }
@@ -475,7 +482,7 @@ class ConnectionConfiguration {
   }
 
   Map<String, Object?> toJson() => {
-    'version': 5,
+    'version': services.any((host) => host.sshAuth != null) ? 6 : 5,
     if (partial) 'partial': true,
     'serviceFolders': serviceFolders.map(_folderJson).toList(),
     'services': services.map(_hostJson).toList(),
@@ -491,12 +498,15 @@ class ConnectionConfiguration {
           'authType': identity.authType.name,
           'serviceType': identity.serviceType.name,
           'rdpDomain': identity.rdpDomain,
+          if (identity.agentFingerprint != null)
+            'agentFingerprint': identity.agentFingerprint,
           'folderId': identity.folderId,
           'sortOrder': identity.sortOrder,
         },
     ],
     'identitySecrets': identitySecrets,
     'hostSecrets': hostSecrets,
+    if (servicePrivateKeys.isNotEmpty) 'servicePrivateKeys': servicePrivateKeys,
   };
 
   factory ConnectionConfiguration.fromJson(Map<String, dynamic> json) {
@@ -506,7 +516,8 @@ class ConnectionConfiguration {
           json['version'] != 2 &&
           json['version'] != 3 &&
           json['version'] != 4 &&
-          json['version'] != 5) {
+          json['version'] != 5 &&
+          json['version'] != 6) {
         throw const FormatException();
       }
       final partialValue = json['partial'];
@@ -532,12 +543,16 @@ class ConnectionConfiguration {
                 ? ServiceType.ssh
                 : ServiceType.values.byName(_text(value, 'serviceType')),
             rdpDomain: _ref(value, 'rdpDomain'),
+            agentFingerprint: _ref(value, 'agentFingerprint'),
             folderId: _ref(value, 'folderId'),
             sortOrder: value['sortOrder'] as int,
           ),
         ),
         identitySecrets: _secrets(json['identitySecrets']),
         hostSecrets: _secrets(json['hostSecrets']),
+        servicePrivateKeys: json['servicePrivateKeys'] == null
+            ? const {}
+            : _secrets(json['servicePrivateKeys']),
         partial: partial,
       );
       if (legacy) {
@@ -570,6 +585,7 @@ class ConnectionConfiguration {
                 e.key: result.identitySecrets[e.value]!,
           },
           hostSecrets: result.hostSecrets,
+          servicePrivateKeys: result.servicePrivateKeys,
           partial: result.partial,
         );
       }
@@ -620,6 +636,16 @@ class ConnectionConfiguration {
           throw const FormatException();
         }
         if (identity.sortOrder < 0) throw const FormatException();
+        if (identity.agentFingerprint case final fingerprint?) {
+          if (identity.authType != AuthType.agent ||
+              !isSshAgentFingerprint(fingerprint)) {
+            throw const FormatException();
+          }
+        }
+        if (identity.authType == AuthType.agent &&
+            identitySecrets.containsKey(identity.id)) {
+          throw const FormatException();
+        }
         identityTree.prepareIdentity(identity);
         if (identity.authType == AuthType.privateKey &&
             identitySecrets.containsKey(identity.id)) {
@@ -655,17 +681,31 @@ class ConnectionConfiguration {
       }
       for (final host in services) {
         serviceTree.prepareHost(host);
-        if (host.gatewayType != GatewayType.ssh ||
+        if (!host.hasValidServiceAuth ||
+            (host.sshAuth != null && hostSecrets.containsKey(host.id)) ||
+            host.gatewayType != GatewayType.ssh ||
             (host.gatewayId != null && !gatewayIds.contains(host.gatewayId))) {
           throw const FormatException();
         }
       }
       for (final gateway in gateways) {
         gatewayTree.prepareHost(gateway);
-        if (gateway.isDesktop) {
+        if (gateway.isDesktop ||
+            gateway.sshAuth != null ||
+            !gateway.hasValidServiceAuth) {
           throw const FormatException();
         }
         validateGatewayParent(gateway: gateway, allGateways: gateways);
+      }
+      final privateKeyServices = {
+        for (final service in services)
+          if (service.sshAuth == SshServiceAuth.privateKey) service.id,
+      };
+      for (final entry in servicePrivateKeys.entries) {
+        if (!privateKeyServices.contains(entry.key)) {
+          throw const FormatException();
+        }
+        SshPrivateKeySecret.decode(entry.value);
       }
       if (!identitySecrets.keys.every(credentialIds.contains) ||
           !hostSecrets.keys.every(
@@ -755,6 +795,9 @@ class ConnectionConfiguration {
     'tags': value.tags,
     'folderId': value.folderId,
     'identityId': value.identityId,
+    if (value.sshAuth != null) 'sshAuth': value.sshAuth!.name,
+    if (value.sshAgentFingerprint != null)
+      'sshAgentFingerprint': value.sshAgentFingerprint,
     'gatewayId': value.gatewayId,
     'gatewayType': value.gatewayType.name,
     'serviceType': value.serviceType.name,
@@ -775,6 +818,11 @@ class ConnectionConfiguration {
     tags: List<String>.from(json['tags'] as List),
     folderId: _ref(json, 'folderId'),
     identityId: _ref(json, 'identityId'),
+    sshAuth: switch (_ref(json, 'sshAuth')) {
+      final type? => SshServiceAuth.values.byName(type),
+      null => null,
+    },
+    sshAgentFingerprint: _ref(json, 'sshAgentFingerprint'),
     gatewayId: _ref(json, 'gatewayId'),
     gatewayType: GatewayType.values.byName(_text(json, 'gatewayType')),
     serviceType: ServiceType.values.byName(_text(json, 'serviceType')),

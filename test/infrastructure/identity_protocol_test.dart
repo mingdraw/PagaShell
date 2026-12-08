@@ -14,6 +14,91 @@ import 'package:pagashell/infrastructure/db/drift_identity_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 void main() {
+  test('schema 22 升级后保留已有凭证绑定并可保存服务自身认证', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'service-auth-schema-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/db.sqlite');
+    final old = AppDatabase.forTesting(NativeDatabase(file));
+    const host = Host(
+      id: 'service',
+      name: 'Saved service',
+      hostname: 'service.test',
+      identityId: 'existing-identity',
+    );
+    await DriftHostRepository(old).upsert(host);
+    await old.customStatement('ALTER TABLE hosts DROP COLUMN ssh_auth');
+    await old.customStatement(
+      'ALTER TABLE hosts DROP COLUMN ssh_agent_fingerprint',
+    );
+    await old.customStatement('PRAGMA user_version = 22');
+    await old.close();
+
+    final upgraded = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(upgraded.close);
+    final repository = DriftHostRepository(upgraded);
+    final existing = (await repository.getAll()).single;
+    expect(existing.identityId, host.identityId);
+    expect(existing.sshAuth, isNull);
+    const fingerprint = 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    await repository.upsert(
+      existing.copyWith(
+        identityId: null,
+        sshAuth: SshServiceAuth.agent,
+        sshAgentFingerprint: fingerprint,
+      ),
+    );
+    final saved = (await repository.getAll()).single;
+    expect(saved.identityId, isNull);
+    expect(saved.sshAuth, SshServiceAuth.agent);
+    expect(saved.sshAgentFingerprint, fingerprint);
+  });
+
+  test('schema 21 升级添加 Agent 指纹列并保留原凭证', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'ssh-agent-schema-',
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/db.sqlite');
+    final old = AppDatabase.forTesting(NativeDatabase(file));
+    const password = Identity(
+      id: 'password',
+      name: 'Existing',
+      username: 'operator',
+      authType: AuthType.password,
+      secretRef: 'secret-ref',
+    );
+    await DriftIdentityRepository(old).upsert(password);
+    await old.customStatement(
+      'ALTER TABLE identities DROP COLUMN agent_fingerprint',
+    );
+    await old.customStatement('PRAGMA user_version = 21');
+    await old.close();
+
+    final upgraded = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(upgraded.close);
+    final repository = DriftIdentityRepository(upgraded);
+    final existing = (await repository.getAll()).single;
+    expect(existing.authType, AuthType.password);
+    expect(existing.secretRef, password.secretRef);
+    expect(existing.agentFingerprint, isNull);
+
+    const agent = Identity(
+      id: 'an-agent',
+      name: 'Agent key',
+      username: 'operator',
+      authType: AuthType.agent,
+      agentFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    );
+    await repository.upsert(agent);
+    final saved = (await repository.getAll()).singleWhere(
+      (i) => i.id == agent.id,
+    );
+    expect(saved.agentFingerprint, agent.agentFingerprint);
+    expect(saved.secretRef, isNull);
+  });
+
   test('schema 13 升级保留旧凭证，RDP 域写入重开后保留并可清空', () async {
     final directory = await Directory.systemTemp.createTemp('rdp-domain-');
     addTearDown(() => directory.delete(recursive: true));

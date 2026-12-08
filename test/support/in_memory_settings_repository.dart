@@ -132,6 +132,15 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveRdpStartFullscreen(bool enabled) async =>
       rdpStartFullscreen = enabled;
 
+  String? sshAgentEndpoint;
+
+  @override
+  Future<String?> readSshAgentEndpoint() async => sshAgentEndpoint;
+
+  @override
+  Future<void> saveSshAgentEndpoint(String endpoint) async =>
+      sshAgentEndpoint = endpoint;
+
   @override
   Future<AppProxySettings> readProxySettings() async => proxySettings;
 

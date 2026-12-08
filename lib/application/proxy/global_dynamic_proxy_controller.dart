@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/entities/identity.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
@@ -15,6 +16,7 @@ import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../gateways/gateway_controller.dart';
+import '../identities/identity_controller.dart';
 import '../session/session_controller.dart' show TunInstallationAction;
 
 enum GlobalProxyPhase { stopped, starting, running, stopping }
@@ -95,6 +97,7 @@ class GlobalDynamicProxyController extends GetxController {
     required this._engine,
     required this._settingsRepository,
     required this._gateways,
+    this._identities,
     this._knownHosts,
     this._systemProxy,
     this._proxyTun,
@@ -103,6 +106,7 @@ class GlobalDynamicProxyController extends GetxController {
   final GlobalDynamicProxyEngine _engine;
   final SettingsRepository _settingsRepository;
   final GatewayController _gateways;
+  final IdentityController? _identities;
   final KnownHostRepository? _knownHosts;
   final SystemProxy? _systemProxy;
   final ProxyTun? _proxyTun;
@@ -1504,16 +1508,25 @@ class GlobalDynamicProxyController extends GetxController {
         if (token == null || token.isEmpty) return null;
         current = SshGateway.page(host: hop, token: token);
       } else {
+        final SshCredentials login;
         if (hop.identityId != null && hop.identityId!.isNotEmpty) {
-          return null;
+          final identity = await _identities?.findSaved(hop.identityId);
+          // Agent identities need no vault access or credential prompt here.
+          if (identity == null ||
+              identity.authType != AuthType.agent ||
+              !identity.supports(ServiceType.ssh)) {
+            return null;
+          }
+          login = SshCredentials.agent(
+            username: identity.username,
+            agentFingerprint: identity.agentFingerprint,
+          );
+        } else {
+          final password = await _gateways.passwordOf(hop.id);
+          if (password == null) return null;
+          login = SshCredentials.password(password);
         }
-        final password = await _gateways.passwordOf(hop.id);
-        if (password == null) return null;
-        current = SshGateway(
-          host: hop,
-          credentials: SshCredentials.password(password),
-          gateway: current,
-        );
+        current = SshGateway(host: hop, credentials: login, gateway: current);
       }
     }
     return current;

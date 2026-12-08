@@ -7,12 +7,15 @@ import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/host_tree_repository.dart';
+import '../../domain/ssh/ssh_agent.dart';
+import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/ssh_private_key_secret.dart';
 import '../../domain/vault/secret_store.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 
 /// 主机列表控制器：订阅仓库变化，提供搜索过滤与增删改入口，
-/// 并维护「主机自有密码」（在编辑对话框中直接填写、不建凭证的登录方式）。
+/// 并维护直接配置在服务上的登录方式。
 ///
 /// 密码密文经 [SecretStore] 进系统钥匙串，引用键按主机 id 派生，
 /// 不落库、不进日志。依赖通过构造函数显式注入（装配见 AppBinding）。
@@ -21,12 +24,14 @@ class HostController extends GetxController {
     required this._repository,
     required this._secretStore,
     required this._treeRepository,
+    this._privateKeyValidator,
     this._sessions,
   });
 
   final HostRepository _repository;
   final SecretStore _secretStore;
   final HostTreeRepository _treeRepository;
+  final PrivateKeyValidator? _privateKeyValidator;
   final SessionController? _sessions;
 
   final RxList<Host> hosts = <Host>[].obs;
@@ -95,6 +100,155 @@ class HostController extends GetxController {
   /// [isNameTaken] 校验并就地提示。
   Future<void> save(Host host) => _treeRepository.saveHost(host);
 
+  Future<Host> bindIdentity(Host host, String identityId) async {
+    final bound = host.copyWith(
+      identityId: identityId,
+      sshAuth: null,
+      sshAgentFingerprint: null,
+    );
+    if (host.sshAuth == null) {
+      await save(bound);
+    } else {
+      await saveWithServiceAuth(bound, previous: host);
+    }
+    return bound;
+  }
+
+  /// Save a service that uses, or is switching away from, its own SSH key authentication.
+  Future<void> saveWithServiceAuth(
+    Host host, {
+    required Host? previous,
+    String privateKey = '',
+    String passphrase = '',
+    String password = '',
+  }) async {
+    final keyRef = servicePrivateKeySecretRef(host.id);
+    final passwordRef = hostPasswordSecretRef(host.id);
+    final changes = <String, String?>{};
+    if (host.sshAuth != null && (host.isDesktop || host.identityId != null)) {
+      throw const SshEngineException('凭证类型与服务不匹配，请修改所选凭证');
+    }
+    final usedPassword =
+        previous != null &&
+        previous.sshAuth == null &&
+        previous.identityId == null;
+    final usesPassword = host.sshAuth == null && host.identityId == null;
+    if (usesPassword && password.isNotEmpty) {
+      changes[passwordRef] = password;
+    } else if (usedPassword &&
+        (!usesPassword || previous.serviceType != host.serviceType)) {
+      changes[passwordRef] = null;
+    }
+    switch (host.sshAuth) {
+      case SshServiceAuth.privateKey:
+        if (privateKey.trim().isNotEmpty) {
+          changes[keyRef] = await SshPrivateKeySecret.validateAndEncode(
+            privateKey,
+            passphrase,
+            _privateKeyValidator,
+          );
+        } else if (passphrase.isNotEmpty) {
+          throw const SshEngineException('更换私钥口令时请重新导入私钥');
+        } else if (previous?.sshAuth != SshServiceAuth.privateKey ||
+            await _readServiceKey(host.id) == null) {
+          throw const SshEngineException('请导入或粘贴私钥');
+        }
+      case SshServiceAuth.agent:
+        final fingerprint = host.sshAgentFingerprint;
+        if (fingerprint != null && !isSshAgentFingerprint(fingerprint)) {
+          throw const SshEngineException('请输入有效的 SHA256 公钥指纹');
+        }
+      case null:
+        break;
+    }
+    if (host.sshAuth != SshServiceAuth.privateKey &&
+        previous?.sshAuth == SshServiceAuth.privateKey) {
+      changes[keyRef] = null;
+    }
+    await _changeSecrets(changes, () => save(host));
+  }
+
+  /// Resolve a service's own login for SSH, desktop, or an SSH gateway.
+  Future<SshCredentials?> credentialsOf(Host host) async {
+    switch (host.sshAuth) {
+      case SshServiceAuth.privateKey:
+        final key = await _readServiceKey(host.id);
+        if (key == null) return null;
+        return SshCredentials.privateKey(
+          key.key,
+          passphrase: key.passphrase,
+          username: host.username,
+        );
+      case SshServiceAuth.agent:
+        return SshCredentials.agent(
+          username: host.username,
+          agentFingerprint: host.sshAgentFingerprint,
+        );
+      case null:
+        final password = await passwordOf(host.id);
+        return password == null ? null : SshCredentials.password(password);
+    }
+  }
+
+  Future<SshPrivateKeySecret?> _readServiceKey(String id) async {
+    final secret = await _secretStore.read(servicePrivateKeySecretRef(id));
+    if (secret == null) return null;
+    try {
+      return SshPrivateKeySecret.decode(secret);
+    } on FormatException {
+      throw const SecretStoreException('已保存的私钥无法读取，请重新导入私钥');
+    }
+  }
+
+  Future<void> _changeSecrets(
+    Map<String, String?> changes,
+    Future<void> Function() saveMetadata,
+  ) async {
+    final store = _secretStore;
+    if (changes.isEmpty) return saveMetadata();
+    if (store is BatchSecretStore) {
+      final previous = await store.replaceMany(changes);
+      try {
+        await saveMetadata();
+      } on Object {
+        try {
+          await store.replaceMany(previous);
+        } on Object {
+          throw const SecretStoreException('无法恢复服务登录信息，请解锁钥匙串后重试');
+        }
+        rethrow;
+      }
+      return;
+    }
+    Future<void> write(String ref, String? value) =>
+        value == null ? store.delete(ref) : store.put(ref, value);
+    final previous = {
+      for (final ref in changes.keys) ref: await store.read(ref),
+    };
+    final attempted = <String>[];
+    try {
+      for (final entry in changes.entries) {
+        if (previous[entry.key] == entry.value) continue;
+        attempted.add(entry.key);
+        await write(entry.key, entry.value);
+      }
+      await saveMetadata();
+    } on Object {
+      var restored = true;
+      for (final ref in attempted.reversed) {
+        try {
+          await write(ref, previous[ref]);
+        } on Object {
+          restored = false;
+        }
+      }
+      if (!restored) {
+        throw const SecretStoreException('无法恢复服务登录信息，请解锁钥匙串后重试');
+      }
+      rethrow;
+    }
+  }
+
   Future<Host> saveProxyConfig(String id, ProxyConfig config) async {
     config.validate();
     final session = _sessions?.findByHost(id, kind: SessionKind.dynamicProxy);
@@ -143,7 +297,7 @@ class HostController extends GetxController {
     }
   }
 
-  /// 递归删除文件夹时，沿用单项删除的密码及会话清理流程。
+  /// 递归删除文件夹时，沿用单项删除的密文及会话清理流程。
   Future<void> removeInFolders(Set<String> folderIds) async {
     final targets = (await _repository.getAll())
         .where((host) => folderIds.contains(host.folderId))
@@ -153,35 +307,30 @@ class HostController extends GetxController {
     }
   }
 
-  /// 删除主机时一并停止关联的后台端口转发并清掉其自有密码密文。
+  /// 删除主机时一并停止关联的后台端口转发并清掉其自有密文。
   Future<void> remove(String id) async {
     for (final handler in List<Future<void> Function(String)>.of(
       _hostRemovingHandlers,
     )) {
       await handler(id);
     }
-    final password = await passwordOf(id);
-    await clearPassword(id);
-    try {
-      await _repository.remove(id);
-    } on Object {
-      if (password != null) await savePassword(id, password);
-      rethrow;
-    }
+    final host = await findSaved(id);
+    await _changeSecrets({
+      hostPasswordSecretRef(id): null,
+      if (host?.sshAuth == SshServiceAuth.privateKey)
+        servicePrivateKeySecretRef(id): null,
+    }, () => _repository.remove(id));
   }
 
   /// 保存主机自有密码（覆盖旧值）。
   Future<void> savePassword(String hostId, String password) =>
-      _secretStore.put(_secretRefOf(hostId), password);
+      _secretStore.put(hostPasswordSecretRef(hostId), password);
 
   /// 读取主机自有密码；未保存时返回 null。
   Future<String?> passwordOf(String hostId) =>
-      _secretStore.read(_secretRefOf(hostId));
+      _secretStore.read(hostPasswordSecretRef(hostId));
 
   /// 清除主机自有密码（切换为凭证登录时调用）。
   Future<void> clearPassword(String hostId) =>
-      _secretStore.delete(_secretRefOf(hostId));
-
-  /// 主机自有密码在钥匙串中的引用键，按主机 id 派生，无需入库。
-  String _secretRefOf(String hostId) => 'sec-host-$hostId';
+      _secretStore.delete(hostPasswordSecretRef(hostId));
 }

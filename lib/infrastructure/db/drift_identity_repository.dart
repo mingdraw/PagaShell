@@ -22,6 +22,7 @@ class DriftIdentityRepository implements IdentityRepository {
     sortOrder: row.sortOrder,
     serviceType: ServiceType.values.byName(row.serviceType),
     rdpDomain: row.rdpDomain,
+    agentFingerprint: row.agentFingerprint,
   );
 
   @override
@@ -45,6 +46,7 @@ class DriftIdentityRepository implements IdentityRepository {
           authType: Value(identity.authType.index),
           serviceType: Value(identity.serviceType.name),
           rdpDomain: Value(identity.rdpDomain),
+          agentFingerprint: Value(identity.agentFingerprint),
           secretRef: Value(identity.secretRef),
           folderId: Value(identity.folderId),
           sortOrder: Value(identity.sortOrder),

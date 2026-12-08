@@ -12,6 +12,10 @@ abstract interface class SecretStore {
   Future<void> delete(String ref);
 }
 
+String hostPasswordSecretRef(String id) => 'sec-host-$id';
+
+String servicePrivateKeySecretRef(String id) => 'sec-service-key-$id';
+
 /// Optional support for batching vault access under one lock.
 abstract interface class BatchSecretStore implements SecretStore {
   Future<Map<String, String?>> readMany(Iterable<String> refs);

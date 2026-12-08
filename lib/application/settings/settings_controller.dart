@@ -120,6 +120,11 @@ class SettingsController extends GetxController {
   Future<List<String>> listSystemMonospaceFonts() =>
       _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
 
+  Future<String?> readSshAgentEndpoint() => _repository.readSshAgentEndpoint();
+
+  Future<void> saveSshAgentEndpoint(String endpoint) =>
+      _repository.saveSshAgentEndpoint(endpoint.trim());
+
   @override
   void onInit() {
     super.onInit();

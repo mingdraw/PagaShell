@@ -35,6 +35,10 @@ class DriftHostRepository implements HostRepository {
     tags: row.tags.isEmpty ? const [] : row.tags.split('\n'),
     folderId: row.folderId,
     identityId: row.identityId,
+    sshAuth: row.sshAuth == null
+        ? null
+        : SshServiceAuth.values.byName(row.sshAuth!),
+    sshAgentFingerprint: row.sshAgentFingerprint,
     gatewayId: row.gatewayId,
     gatewayType: gateways
         ? GatewayType.values.byName(row.gatewayType)
@@ -72,6 +76,9 @@ class DriftHostRepository implements HostRepository {
   @override
   Future<void> upsert(Host host) => _db.transaction(() async {
     host.proxyConfig.validate();
+    if (!host.hasValidServiceAuth || (gateways && host.sshAuth != null)) {
+      throw StateError('服务认证方式无效，请重新配置');
+    }
     final otherGroup =
         await (_db.selectOnly(_db.hosts)
               ..addColumns([_db.hosts.id])
@@ -112,6 +119,8 @@ class DriftHostRepository implements HostRepository {
             tags: Value(host.tags.join('\n')),
             folderId: Value(host.folderId),
             identityId: Value(host.identityId),
+            sshAuth: Value(host.sshAuth?.name),
+            sshAgentFingerprint: Value(host.sshAgentFingerprint),
             gatewayId: Value(host.gatewayId),
             // Keep the historical column name so existing RDP services survive.
             gatewayType: Value(

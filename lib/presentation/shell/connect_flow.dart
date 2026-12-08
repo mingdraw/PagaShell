@@ -27,6 +27,7 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../ssh/private_key_fields.dart';
+import '../ssh/ssh_agent_key_field.dart';
 import '../theme/app_theme.dart';
 
 /// 统一的连接入口。
@@ -362,11 +363,8 @@ Future<(Host, SshCredentials)?> _prepareLogin(
     }
   }
 
-  // 服务自有密码（「账号密码」登录方式）→ 直连。
-  final hostPassword = await hostController?.passwordOf(host.id);
-  if (hostPassword != null) {
-    return (host, SshCredentials.password(hostPassword));
-  }
+  final ownCredentials = await hostController?.credentialsOf(host);
+  if (ownCredentials != null) return (host, ownCredentials);
 
   if (!context.mounted) return null;
   return AppNavigation.dialog<(Host, SshCredentials)>(
@@ -397,30 +395,41 @@ Future<(Host, SshCredentials)> _resolveConnectChoice(
       throw const SecretStoreException('所选凭证的密文不存在，请重新编辑凭证');
     }
     // 记住绑定，下次直连。
-    final connectHost = host.copyWith(identityId: identity.id);
-    await hostController?.save(connectHost);
+    final connectHost =
+        await hostController?.bindIdentity(host, identity.id) ??
+        host.copyWith(
+          identityId: identity.id,
+          sshAuth: null,
+          sshAgentFingerprint: null,
+        );
     return (connectHost, credentials);
   }
 
   var connectHost = host;
   final credentials = choice.credentials!;
   if (choice.saveAsIdentity && hostController != null) {
-    final identity = credentials.authType == AuthType.privateKey
-        ? await identityController.saveWithPrivateKey(
-            name: choice.identityName,
-            username: host.username,
-            privateKey: credentials.privateKey!,
-            passphrase: credentials.passphrase,
-          )
-        : await identityController.saveWithPassword(
-            name: choice.identityName,
-            username: credentials.username ?? host.username,
-            password: credentials.password!,
-            serviceType: host.serviceType,
-            rdpDomain: host.isRdp ? host.rdpDomain : null,
-          );
-    connectHost = host.copyWith(identityId: identity.id);
-    await hostController.save(connectHost);
+    final identity = await switch (credentials.authType) {
+      AuthType.privateKey => identityController.saveWithPrivateKey(
+        name: choice.identityName,
+        username: host.username,
+        privateKey: credentials.privateKey!,
+        passphrase: credentials.passphrase,
+      ),
+      AuthType.agent => identityController.saveWithAgent(
+        name: choice.identityName,
+        username: credentials.username ?? host.username,
+        agentFingerprint: credentials.agentFingerprint,
+      ),
+      AuthType.password => identityController.saveWithPassword(
+        name: choice.identityName,
+        username: credentials.username ?? host.username,
+        password: credentials.password!,
+        serviceType: host.serviceType,
+        rdpDomain: host.isRdp ? host.rdpDomain : null,
+      ),
+      _ => throw const SshEngineException('暂不支持此认证方式'),
+    };
+    connectHost = await hostController.bindIdentity(host, identity.id);
   }
   return (connectHost, credentials);
 }
@@ -466,6 +475,7 @@ class _ConnectDialogState extends State<_ConnectDialog> {
   final _password = TextEditingController();
   final _privateKey = TextEditingController();
   final _passphrase = TextEditingController();
+  final _agentFingerprint = TextEditingController();
   late final TextEditingController _identityName;
 
   /// null 表示即时提供凭据。
@@ -494,6 +504,7 @@ class _ConnectDialogState extends State<_ConnectDialog> {
     _password.dispose();
     _privateKey.dispose();
     _passphrase.dispose();
+    _agentFingerprint.dispose();
     _identityName.dispose();
     super.dispose();
   }
@@ -512,17 +523,22 @@ class _ConnectDialogState extends State<_ConnectDialog> {
     if (_submitting) return;
     final identity = _selectedIdentity;
     if (identity == null && !_formKey.currentState!.validate()) return;
+    final fingerprint = _agentFingerprint.text.trim();
     final choice = identity == null
         ? _ConnectChoice.manual(
-            credentials: _authType == AuthType.privateKey
-                ? SshCredentials.privateKey(
-                    _privateKey.text.trim(),
-                    passphrase: _passphrase.text,
-                  )
-                : SshCredentials.password(
-                    _password.text,
-                    username: widget.host.isVnc ? _username.text.trim() : null,
-                  ),
+            credentials: switch (_authType) {
+              AuthType.privateKey => SshCredentials.privateKey(
+                _privateKey.text.trim(),
+                passphrase: _passphrase.text,
+              ),
+              AuthType.agent => SshCredentials.agent(
+                agentFingerprint: fingerprint.isEmpty ? null : fingerprint,
+              ),
+              _ => SshCredentials.password(
+                _password.text,
+                username: widget.host.isVnc ? _username.text.trim() : null,
+              ),
+            },
             saveAsIdentity: _save,
             identityName: _identityName.text.trim(),
           )
@@ -602,7 +618,8 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                         AppSelectOption(
                           value: '',
                           child: Text(
-                            (widget.host.isDesktop ? '即时提供密码' : '即时提供密码或私钥').tr,
+                            (widget.host.isDesktop ? '即时提供密码' : '即时提供 SSH 凭据')
+                                .tr,
                           ),
                         ),
                         for (final identity in identities)
@@ -619,12 +636,11 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                                   : '@name（@username · @auth）'.trParams({
                                       'name': identity.name,
                                       'username': identity.username,
-                                      'auth':
-                                          (identity.authType ==
-                                                      AuthType.privateKey
-                                                  ? '私钥'
-                                                  : '密码')
-                                              .tr,
+                                      'auth': switch (identity.authType) {
+                                        AuthType.agent => 'SSH Agent',
+                                        AuthType.privateKey => '私钥'.tr,
+                                        _ => '密码'.tr,
+                                      },
                                     }),
                             ),
                           ),
@@ -651,6 +667,10 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                             value: AuthType.privateKey,
                             child: Text('私钥'.tr),
                           ),
+                          const AppSelectOption(
+                            value: AuthType.agent,
+                            child: Text('SSH Agent'),
+                          ),
                         ],
                         onChanged: (type) {
                           if (type != null) setState(() => _authType = type);
@@ -662,6 +682,11 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                       PrivateKeyFields(
                         privateKey: _privateKey,
                         passphrase: _passphrase,
+                      )
+                    else if (_authType == AuthType.agent)
+                      SshAgentKeyField(
+                        controller: _agentFingerprint,
+                        enabled: !_submitting,
                       )
                     else ...[
                       if (widget.host.isVnc) ...[

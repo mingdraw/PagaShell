@@ -23,6 +23,7 @@ class PrivateKeyFields extends StatefulWidget {
     this.enabled = true,
     this.pickFile,
     this.loadPrivateKey,
+    this.allowExport = true,
     this.exportName = 'id_pagashell',
     this.saveFile = saveExportFile,
     this.onGenerateKeyPair,
@@ -36,6 +37,7 @@ class PrivateKeyFields extends StatefulWidget {
   final bool enabled;
   final Future<XFile?> Function()? pickFile;
   final Future<String?> Function()? loadPrivateKey;
+  final bool allowExport;
   final String exportName;
   final Future<bool> Function(Uint8List, String) saveFile;
   final VoidCallback? onGenerateKeyPair;
@@ -230,7 +232,9 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
             listenable: widget.privateKey,
             builder: (context, _) {
               final hasKey = widget.privateKey.text.trim().isNotEmpty;
-              final canExport = widget.loadPrivateKey != null || hasKey;
+              final canExport =
+                  widget.allowExport &&
+                  (widget.loadPrivateKey != null || hasKey);
               final hasConfiguredKey = hasKey || widget.preserveExisting;
               final filename = _filename;
               final description = filename != null

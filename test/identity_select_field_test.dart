@@ -203,10 +203,10 @@ void main() {
     await Get.find<IdentityFolderController>().create(name: '空文件夹');
     await Get.find<IdentityRepository>().upsert(
       const Identity(
-        id: 'agent',
-        name: 'Agent',
+        id: 'interactive',
+        name: 'Interactive',
         username: 'root',
-        authType: AuthType.agent,
+        authType: AuthType.keyboardInteractive,
       ),
     );
     final selected = await addIdentity('已选');

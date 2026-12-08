@@ -56,19 +56,29 @@ abstract class StoredConfigurationRepository
     final store = secretStore;
     final exportHosts = [
       for (final host in [...data.services, ...data.gateways])
-        if (host.identityId == null || host.gatewayType == GatewayType.page)
+        if (host.sshAuth == null &&
+            (host.identityId == null || host.gatewayType == GatewayType.page))
           host,
     ];
+    final privateKeyServices = data.services.where(
+      (service) => service.sshAuth == SshServiceAuth.privateKey,
+    );
     final batch = store is BatchSecretStore
         ? await store.readMany([
-            for (final identity in data.identities) ?identity.secretRef,
-            for (final host in exportHosts) 'sec-host-${host.id}',
+            for (final identity in data.identities)
+              if (identity.authType != AuthType.agent) ?identity.secretRef,
+            for (final host in exportHosts) hostPasswordSecretRef(host.id),
+            for (final service in privateKeyServices)
+              servicePrivateKeySecretRef(service.id),
           ])
         : null;
     final identitySecrets = <String, String>{};
     final hostSecrets = <String, String>{};
+    final servicePrivateKeys = <String, String>{};
     for (final identity in data.identities) {
-      if (identity.secretRef == null) continue;
+      if (identity.secretRef == null || identity.authType == AuthType.agent) {
+        continue;
+      }
       final ref = identity.secretRef!;
       final secret = batch == null ? await store.read(ref) : batch[ref];
       if (secret == null) {
@@ -77,9 +87,17 @@ abstract class StoredConfigurationRepository
       identitySecrets[identity.id] = secret;
     }
     for (final host in exportHosts) {
-      final ref = 'sec-host-${host.id}';
+      final ref = hostPasswordSecretRef(host.id);
       final secret = batch == null ? await store.read(ref) : batch[ref];
       if (secret != null) hostSecrets[host.id] = secret;
+    }
+    for (final service in privateKeyServices) {
+      final ref = servicePrivateKeySecretRef(service.id);
+      final secret = batch == null ? await store.read(ref) : batch[ref];
+      if (secret == null) {
+        throw const ConfigurationException('服务私钥未保存，请重新导入私钥');
+      }
+      servicePrivateKeys[service.id] = secret;
     }
     return ConnectionConfiguration(
       serviceFolders: data.serviceFolders,
@@ -90,6 +108,7 @@ abstract class StoredConfigurationRepository
       identities: data.identities,
       identitySecrets: identitySecrets,
       hostSecrets: hostSecrets,
+      servicePrivateKeys: servicePrivateKeys,
       partial: data.partial,
     );
   });
@@ -175,12 +194,15 @@ abstract class StoredConfigurationRepository
           identities: finalIdentities,
           identitySecrets: incoming.identitySecrets,
           hostSecrets: incoming.hostSecrets,
+          servicePrivateKeys: incoming.servicePrivateKeys,
         );
         // 检查合并后才可能出现的跨组 ID 冲突、层级循环或断裂引用。
         merged.validate();
         final hostRefs = {
           for (final host in [...merged.services, ...merged.gateways])
-            'sec-host-${host.id}',
+            hostPasswordSecretRef(host.id),
+          for (final service in merged.services)
+            servicePrivateKeySecretRef(service.id),
         };
         final identityRefs = <String, Set<String>>{};
         for (final item in finalIdentities) {
@@ -196,17 +218,27 @@ abstract class StoredConfigurationRepository
             throw const ConfigurationException('配置文件内容无效或引用不完整');
           }
         }
-        for (final id in incoming.hostSecrets.keys) {
-          if (identityRefs.containsKey('sec-host-$id')) {
-            throw const ConfigurationException('配置文件内容无效或引用不完整');
-          }
+        final hostWrites = <String, String?>{
+          for (final entry in incoming.hostSecrets.entries)
+            hostPasswordSecretRef(entry.key): entry.value,
+          for (final entry in incoming.servicePrivateKeys.entries)
+            servicePrivateKeySecretRef(entry.key): entry.value,
+          for (final service in incoming.services)
+            if (service.sshAuth != null && oldServices.containsKey(service.id))
+              hostPasswordSecretRef(service.id): null,
+          for (final service in incoming.services)
+            if (oldServices[service.id]?.sshAuth == SshServiceAuth.privateKey &&
+                service.sshAuth != SshServiceAuth.privateKey)
+              servicePrivateKeySecretRef(service.id): null,
+        };
+        if (hostWrites.keys.any(identityRefs.containsKey)) {
+          throw const ConfigurationException('配置文件内容无效或引用不完整');
         }
-        final writes = <String, String>{
+        final writes = <String, String?>{
           for (final item in finalIdentities)
             if (incoming.identitySecrets.containsKey(item.id))
               item.secretRef!: incoming.identitySecrets[item.id]!,
-          for (final entry in incoming.hostSecrets.entries)
-            'sec-host-${entry.key}': entry.value,
+          ...hostWrites,
         };
         // 引用键来自本机记录、随机新键或固定服务前缀，不接受文件提供的键名。
         if (batch != null) {
@@ -218,7 +250,11 @@ abstract class StoredConfigurationRepository
           }
           for (final entry in writes.entries) {
             written.add(entry.key);
-            await store.put(entry.key, entry.value);
+            if (entry.value case final value?) {
+              await store.put(entry.key, value);
+            } else {
+              await store.delete(entry.key);
+            }
           }
         }
         for (final folder in merged.identityFolders) {

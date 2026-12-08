@@ -14,7 +14,8 @@ class SshCredentials {
     this.rdpDomain,
   }) : authType = AuthType.password,
        privateKey = null,
-       passphrase = null;
+       passphrase = null,
+       agentFingerprint = null;
 
   const SshCredentials.privateKey(
     String this.privateKey, {
@@ -22,12 +23,21 @@ class SshCredentials {
     this.username,
   }) : authType = AuthType.privateKey,
        password = null,
+       agentFingerprint = null,
        rdpDomain = null;
+
+  const SshCredentials.agent({this.username, this.agentFingerprint})
+    : authType = AuthType.agent,
+      password = null,
+      privateKey = null,
+      passphrase = null,
+      rdpDomain = null;
 
   final AuthType authType;
   final String? password;
   final String? privateKey;
   final String? passphrase;
+  final String? agentFingerprint;
 
   /// 覆盖主机默认用户名（来自所选凭证）；null 表示使用主机配置的用户名。
   final String? username;

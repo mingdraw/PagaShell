@@ -18,6 +18,7 @@ class Identity {
     this.sortOrder = 0,
     this.serviceType = ServiceType.ssh,
     this.rdpDomain,
+    this.agentFingerprint,
   });
 
   final String id;
@@ -32,10 +33,14 @@ class Identity {
   /// RDP 登录使用的 Windows 域；null 表示未指定。
   final String? rdpDomain;
 
+  /// Optional public SHA-256 fingerprint; no private key is stored for Agent login.
+  final String? agentFingerprint;
+
   bool supports(ServiceType type) =>
       serviceType == type &&
       (authType == AuthType.password ||
-          (type == ServiceType.ssh && authType == AuthType.privateKey));
+          (type == ServiceType.ssh &&
+              (authType == AuthType.privateKey || authType == AuthType.agent)));
 
   Identity copyWith({
     String? name,
@@ -45,6 +50,7 @@ class Identity {
     int? sortOrder,
     ServiceType? serviceType,
     Object? rdpDomain = _unset,
+    Object? agentFingerprint = _unset,
   }) => Identity(
     id: id,
     name: name ?? this.name,
@@ -59,6 +65,9 @@ class Identity {
     rdpDomain: identical(rdpDomain, _unset)
         ? this.rdpDomain
         : rdpDomain as String?,
+    agentFingerprint: identical(agentFingerprint, _unset)
+        ? this.agentFingerprint
+        : agentFingerprint as String?,
   );
 
   static const _unset = Object();

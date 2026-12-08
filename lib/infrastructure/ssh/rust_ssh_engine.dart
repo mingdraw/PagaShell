@@ -29,6 +29,7 @@ import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/network_ports.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
+import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/terminal/terminal_frame.dart';
@@ -71,10 +72,39 @@ class RustSshEngine
     implements
         SshEngine,
         PrivateKeyValidator,
+        SshAgentKeyProvider,
         SshKeyGenerator,
         DynamicProxyEngine,
         GlobalDynamicProxyEngine {
-  const RustSshEngine();
+  const RustSshEngine({this.readAgentEndpoint});
+
+  final Future<String?> Function()? readAgentEndpoint;
+
+  Future<String?> _agentEndpoint() async {
+    try {
+      return await readAgentEndpoint?.call();
+    } on Object {
+      throw const SshEngineException('无法读取 SSH Agent 设置');
+    }
+  }
+
+  @override
+  Future<List<SshAgentKey>> listAgentKeys() async {
+    final endpoint = await _agentEndpoint();
+    try {
+      final keys = await rust.sshListAgentKeys(endpoint: endpoint);
+      return [
+        for (final key in keys)
+          SshAgentKey(
+            fingerprint: key.fingerprint,
+            algorithm: key.algorithm,
+            comment: key.comment,
+          ),
+      ];
+    } on AnyhowException catch (e) {
+      throw SshEngineException(e.message.split('\n').first);
+    }
+  }
 
   @override
   Future<ProxyGatewaySession> connectSshGateway(
@@ -393,6 +423,10 @@ class RustSshEngine
           throw const SshEngineException('主机密钥未获信任，已取消连接');
         }
         final username = login.username ?? endpoint.username;
+        final agentEndpoint = login.authType == AuthType.agent
+            ? await _agentEndpoint()
+            : null;
+        if (wasCancelled) throw const SshEngineException('连接已取消');
         final sessionId = switch (login.authType) {
           AuthType.password => await rust.sshAuthenticate(
             sessionId: handshake.sessionId,
@@ -406,6 +440,13 @@ class RustSshEngine
             username: username,
             privateKey: login.privateKey!,
             passphrase: login.passphrase,
+          ),
+          AuthType.agent => await rust.sshAuthenticateAgent(
+            sessionId: handshake.sessionId,
+            expectedFingerprint: handshake.fingerprint,
+            username: username,
+            endpoint: agentEndpoint,
+            keyFingerprint: login.agentFingerprint,
           ),
           _ => throw const SshEngineException('暂不支持此认证方式'),
         };

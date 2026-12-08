@@ -144,6 +144,7 @@ class _IdentityManagerDialogState extends State<_IdentityManagerDialog> {
                               final authLabel = switch (identity.authType) {
                                 AuthType.password => '密码'.tr,
                                 AuthType.privateKey => '私钥'.tr,
+                                AuthType.agent => 'SSH Agent',
                                 _ => '暂不支持'.tr,
                               };
                               final subtitleParts = [
