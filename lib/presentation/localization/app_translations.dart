@@ -194,10 +194,8 @@ class AppTranslations extends Translations {
     '收起指纹': 'Collapse fingerprint',
     '展开指纹': 'Expand fingerprint',
     'SSH Agent 端点': 'SSH Agent endpoint',
-    '留空自动查找 Windows OpenSSH 或 Pageant，也可填写 Pageant 或本机命名管道。':
-        'Leave blank to discover Windows OpenSSH or Pageant automatically, or enter Pageant or a local named pipe.',
-    '留空使用 SSH_AUTH_SOCK，也可填写本机套接字路径，例如 1Password 的 Agent 套接字。':
-        'Leave blank to use SSH_AUTH_SOCK, or enter a local socket path, such as the 1Password Agent socket.',
+    '留空自动查找 Windows OpenSSH 或 Pageant，也可填写 Pageant 或本机命名管道。': 'Leave blank to discover Windows OpenSSH or Pageant automatically, or enter Pageant or a local named pipe.',
+    '留空使用 SSH_AUTH_SOCK，也可填写本机套接字路径，例如 1Password 的 Agent 套接字。': 'Leave blank to use SSH_AUTH_SOCK, or enter a local socket path, such as the 1Password Agent socket.',
     'SSH Agent 套接字必须是本机绝对路径':
         'The SSH Agent socket must be an absolute local path.',
     'SSH Agent 端点必须是本机 Windows 命名管道':
@@ -205,23 +203,18 @@ class AppTranslations extends Translations {
     '无法读取 SSH Agent 设置': 'Could not read SSH Agent settings.',
     '保存 SSH Agent 设置': 'Save SSH Agent settings',
     'SSH Agent 设置已保存': 'SSH Agent settings saved.',
-    'SSH Agent 设置保存失败，请重试':
-        'Could not save SSH Agent settings. Try again.',
+    'SSH Agent 设置保存失败，请重试': 'Could not save SSH Agent settings. Try again.',
     'SSH Agent 负责签名，PagaShell 不保存私钥':
         'SSH Agent handles signing. PagaShell does not store the private key.',
     '公钥指纹（可选）': 'Public key fingerprint (optional)',
     '留空则自动尝试 Agent 密钥': 'Leave blank to try Agent keys automatically',
     '选择 SSH Agent 密钥': 'Choose an SSH Agent key',
-    '请输入有效的 SHA256 公钥指纹':
-        'Enter a valid SHA256 public key fingerprint.',
+    '请输入有效的 SHA256 公钥指纹': 'Enter a valid SHA256 public key fingerprint.',
     '已保存的私钥无法读取，请重新导入私钥':
         'Could not read the saved private key. Import it again.',
-    '服务私钥未保存，请重新导入私钥':
-        'The service private key is missing. Import it again.',
-    '服务认证方式无效，请重新配置':
-        'The service authentication settings are invalid. Configure them again.',
-    '无法恢复服务登录信息，请解锁钥匙串后重试':
-        'Could not restore the service credentials. Unlock the keychain and try again.',
+    '服务私钥未保存，请重新导入私钥': 'The service private key is missing. Import it again.',
+    '服务认证方式无效，请重新配置': 'The service authentication settings are invalid. Configure them again.',
+    '无法恢复服务登录信息，请解锁钥匙串后重试': 'Could not restore the service credentials. Unlock the keychain and try again.',
     'PagaShell 配置文件': 'PagaShell configuration files',
     '使用 .pagashell 文件备份或迁移配置，导出时可选择使用密码加密。': 'Back up or migrate configurations with a .pagashell file. Exports can be encrypted with a password.',
     '导入 OpenSSH 配置': 'Import OpenSSH configuration',
@@ -2031,8 +2024,7 @@ class AppTranslations extends Translations {
         'SSH_AUTH_SOCK is not set. Start SSH Agent or configure its socket.',
     '无法定位 SSH Agent 套接字，请提供绝对路径':
         'Could not locate the SSH Agent socket. Enter an absolute path.',
-    '无法连接本机 SSH Agent，请确认已启动并检查端点设置':
-        'Could not connect to the local SSH Agent. Check that it is running and verify the endpoint.',
+    '无法连接本机 SSH Agent，请确认已启动并检查端点设置': 'Could not connect to the local SSH Agent. Check that it is running and verify the endpoint.',
     '无法读取 SSH Agent 密钥': 'Could not read SSH Agent keys.',
     '读取 SSH Agent 密钥超时': 'Reading SSH Agent keys timed out.',
     'SSH Agent 中没有可用密钥': 'No keys are available in SSH Agent.',
@@ -2040,12 +2032,9 @@ class AppTranslations extends Translations {
         'SSH Agent has no key with the specified fingerprint.',
     'SSH Agent 无法完成签名或连接已关闭':
         'SSH Agent could not sign the request or the connection closed.',
-    '服务器要求额外的 SSH 认证，当前连接未完成':
-        'The server requires additional SSH authentication. The connection did not complete.',
-    '服务器不支持 SSH Agent 密钥的签名算法':
-        'The server does not support the signature algorithm for the SSH Agent keys.',
-    'SSH Agent 认证失败，请核对密钥指纹、用户名及服务器授权公钥':
-        'SSH Agent authentication failed. Check the key fingerprint, username, and authorized keys on the server.',
+    '服务器要求额外的 SSH 认证，当前连接未完成': 'The server requires additional SSH authentication. The connection did not complete.',
+    '服务器不支持 SSH Agent 密钥的签名算法': 'The server does not support the signature algorithm for the SSH Agent keys.',
+    'SSH Agent 认证失败，请核对密钥指纹、用户名及服务器授权公钥': 'SSH Agent authentication failed. Check the key fingerprint, username, and authorized keys on the server.',
     '终端已关闭': 'The terminal is closed',
     'SFTP 子系统初始化失败': 'Unable to initialize the SFTP subsystem',
     '读取目录失败': 'Unable to read the directory',
