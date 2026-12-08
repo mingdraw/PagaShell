@@ -12,6 +12,7 @@ import 'api/network_ports.dart';
 import 'api/page.dart';
 import 'api/proxy.dart';
 import 'api/ssh.dart';
+import 'api/ssh_keys.dart';
 import 'api/terminal.dart';
 import 'api/vnc.dart';
 
@@ -77,7 +78,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -868841866;
+  int get rustContentHash => -454211150;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -379,6 +380,16 @@ abstract class RustLibApi extends BaseApi {
     required String existingRaw,
   });
 
+  Future<String> crateApiSshKeysSshDeployPublicKey({
+    required int sessionId,
+    required String publicKey,
+  });
+
+  Future<RustSshPublicKeyInfo> crateApiSshKeysSshDerivePublicKey({
+    required String privateKey,
+    String? passphrase,
+  });
+
   Future<void> crateApiSshSshDisconnect({required int sessionId});
 
   Future<void> crateApiAgentOpsSshExecCancel({
@@ -391,6 +402,19 @@ abstract class RustLibApi extends BaseApi {
     required int execId,
     required String command,
     required int timeoutSecs,
+  });
+
+  Future<RustGeneratedSshKeyPair> crateApiSshKeysSshGenerateKeyPair({
+    required String algorithm,
+    required String comment,
+    String? passphrase,
+  });
+
+  Future<RustRemotePublicKeyEntry> crateApiSshKeysSshGenerateRemoteKeyPair({
+    required int sessionId,
+    required String algorithm,
+    String? fileName,
+    required String comment,
   });
 
   Future<SshHandshake> crateApiSshSshHandshake({
@@ -409,6 +433,9 @@ abstract class RustLibApi extends BaseApi {
     required int port,
     required PageGateway gateway,
   });
+
+  Future<List<RustRemotePublicKeyEntry>>
+  crateApiSshKeysSshListRemotePublicKeys({required int sessionId});
 
   Future<int> crateApiDockerSshOpenDockerLogs({
     required int sessionId,
@@ -2682,6 +2709,76 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<String> crateApiSshKeysSshDeployPublicKey({
+    required int sessionId,
+    required String publicKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(sessionId, serializer);
+          sse_encode_String(publicKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 57,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSshKeysSshDeployPublicKeyConstMeta,
+        argValues: [sessionId, publicKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshKeysSshDeployPublicKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "ssh_deploy_public_key",
+        argNames: ["sessionId", "publicKey"],
+      );
+
+  @override
+  Future<RustSshPublicKeyInfo> crateApiSshKeysSshDerivePublicKey({
+    required String privateKey,
+    String? passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(privateKey, serializer);
+          sse_encode_opt_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 58,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_rust_ssh_public_key_info,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSshKeysSshDerivePublicKeyConstMeta,
+        argValues: [privateKey, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshKeysSshDerivePublicKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "ssh_derive_public_key",
+        argNames: ["privateKey", "passphrase"],
+      );
+
+  @override
   Future<void> crateApiSshSshDisconnect({required int sessionId}) {
     return handler.executeNormal(
       NormalTask(
@@ -2691,7 +2788,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2723,7 +2820,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 60,
             port: port_,
           );
         },
@@ -2765,7 +2862,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 59,
+              funcId: 61,
               port: port_,
             );
           },
@@ -2789,6 +2886,82 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<RustGeneratedSshKeyPair> crateApiSshKeysSshGenerateKeyPair({
+    required String algorithm,
+    required String comment,
+    String? passphrase,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(algorithm, serializer);
+          sse_encode_String(comment, serializer);
+          sse_encode_opt_String(passphrase, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 62,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_rust_generated_ssh_key_pair,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSshKeysSshGenerateKeyPairConstMeta,
+        argValues: [algorithm, comment, passphrase],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshKeysSshGenerateKeyPairConstMeta =>
+      const TaskConstMeta(
+        debugName: "ssh_generate_key_pair",
+        argNames: ["algorithm", "comment", "passphrase"],
+      );
+
+  @override
+  Future<RustRemotePublicKeyEntry> crateApiSshKeysSshGenerateRemoteKeyPair({
+    required int sessionId,
+    required String algorithm,
+    String? fileName,
+    required String comment,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(sessionId, serializer);
+          sse_encode_String(algorithm, serializer);
+          sse_encode_opt_String(fileName, serializer);
+          sse_encode_String(comment, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 63,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_rust_remote_public_key_entry,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSshKeysSshGenerateRemoteKeyPairConstMeta,
+        argValues: [sessionId, algorithm, fileName, comment],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshKeysSshGenerateRemoteKeyPairConstMeta =>
+      const TaskConstMeta(
+        debugName: "ssh_generate_remote_key_pair",
+        argNames: ["sessionId", "algorithm", "fileName", "comment"],
+      );
+
+  @override
   Future<SshHandshake> crateApiSshSshHandshake({
     required String host,
     required int port,
@@ -2802,7 +2975,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 60,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2838,7 +3011,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 65,
             port: port_,
           );
         },
@@ -2875,7 +3048,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 66,
             port: port_,
           );
         },
@@ -2897,6 +3070,38 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<List<RustRemotePublicKeyEntry>>
+  crateApiSshKeysSshListRemotePublicKeys({required int sessionId}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(sessionId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 67,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_rust_remote_public_key_entry,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSshKeysSshListRemotePublicKeysConstMeta,
+        argValues: [sessionId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSshKeysSshListRemotePublicKeysConstMeta =>
+      const TaskConstMeta(
+        debugName: "ssh_list_remote_public_keys",
+        argNames: ["sessionId"],
+      );
+
+  @override
   Future<int> crateApiDockerSshOpenDockerLogs({
     required int sessionId,
     required String containerId,
@@ -2910,7 +3115,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 68,
             port: port_,
           );
         },
@@ -2947,7 +3152,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 69,
             port: port_,
           );
         },
@@ -2982,7 +3187,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 70,
             port: port_,
           );
         },
@@ -3013,7 +3218,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 71,
             port: port_,
           );
         },
@@ -3046,7 +3251,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 72,
             port: port_,
           );
         },
@@ -3083,7 +3288,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 73,
             port: port_,
           );
         },
@@ -3114,7 +3319,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 69,
+            funcId: 74,
             port: port_,
           );
         },
@@ -3151,7 +3356,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 70,
+            funcId: 75,
             port: port_,
           );
         },
@@ -3184,7 +3389,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 71,
+            funcId: 76,
             port: port_,
           );
         },
@@ -3215,7 +3420,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 72,
+            funcId: 77,
             port: port_,
           );
         },
@@ -3252,7 +3457,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 78,
             port: port_,
           );
         },
@@ -3294,7 +3499,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 79,
             port: port_,
           );
         },
@@ -3345,7 +3550,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 80,
             port: port_,
           );
         },
@@ -3386,7 +3591,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 81,
             port: port_,
           );
         },
@@ -3429,7 +3634,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 77,
+            funcId: 82,
             port: port_,
           );
         },
@@ -3466,7 +3671,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 83,
             port: port_,
           );
         },
@@ -3510,7 +3715,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 79,
+              funcId: 84,
               port: port_,
             );
           },
@@ -3557,7 +3762,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 80,
+              funcId: 85,
               port: port_,
             );
           },
@@ -3601,7 +3806,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 81,
+              funcId: 86,
               port: port_,
             );
           },
@@ -3637,7 +3842,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 82,
+              funcId: 87,
               port: port_,
             );
           },
@@ -3671,7 +3876,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_32(sessionId, serializer);
           sse_encode_u_32(frameId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 83)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 88)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -3705,7 +3910,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 84,
+            funcId: 89,
             port: port_,
           );
         },
@@ -3740,7 +3945,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 90,
             port: port_,
           );
         },
@@ -3775,7 +3980,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 86,
+            funcId: 91,
             port: port_,
           );
         },
@@ -3809,7 +4014,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 87,
+            funcId: 92,
             port: port_,
           );
         },
@@ -3844,7 +4049,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 88,
+            funcId: 93,
             port: port_,
           );
         },
@@ -3875,7 +4080,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 89,
+            funcId: 94,
             port: port_,
           );
         },
@@ -3910,7 +4115,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 90,
+            funcId: 95,
             port: port_,
           );
         },
@@ -3941,7 +4146,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 91,
+            funcId: 96,
             port: port_,
           );
         },
@@ -3976,7 +4181,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 92,
+            funcId: 97,
             port: port_,
           );
         },
@@ -4011,7 +4216,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 93,
+            funcId: 98,
             port: port_,
           );
         },
@@ -4054,7 +4259,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 94,
+            funcId: 99,
             port: port_,
           );
         },
@@ -4091,7 +4296,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 95,
+            funcId: 100,
             port: port_,
           );
         },
@@ -4128,7 +4333,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 96,
+            funcId: 101,
             port: port_,
           );
         },
@@ -4173,7 +4378,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 97,
+            funcId: 102,
             port: port_,
           );
         },
@@ -4207,7 +4412,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 98,
+            funcId: 103,
             port: port_,
           );
         },
@@ -4239,7 +4444,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 99,
+            funcId: 104,
             port: port_,
           );
         },
@@ -4275,7 +4480,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 100,
+            funcId: 105,
             port: port_,
           );
         },
@@ -4309,7 +4514,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 101,
+            funcId: 106,
             port: port_,
           );
         },
@@ -4354,7 +4559,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 102,
+            funcId: 107,
             port: port_,
           );
         },
@@ -4400,7 +4605,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 103,
+            funcId: 108,
             port: port_,
           );
         },
@@ -4909,6 +5114,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<RustRemotePublicKeyEntry> dco_decode_list_rust_remote_public_key_entry(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_rust_remote_public_key_entry)
+        .toList();
+  }
+
+  @protected
   List<SftpEntry> dco_decode_list_sftp_entry(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_sftp_entry).toList();
@@ -5133,6 +5348,53 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       createParentDirs: dco_decode_bool(arr[4]),
       backupSuffix: dco_decode_String(arr[5]),
       useSudo: dco_decode_bool(arr[6]),
+    );
+  }
+
+  @protected
+  RustGeneratedSshKeyPair dco_decode_rust_generated_ssh_key_pair(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return RustGeneratedSshKeyPair(
+      privateKeyPem: dco_decode_String(arr[0]),
+      publicKeyOpenssh: dco_decode_String(arr[1]),
+      fingerprintSha256: dco_decode_String(arr[2]),
+      algorithm: dco_decode_String(arr[3]),
+      comment: dco_decode_String(arr[4]),
+    );
+  }
+
+  @protected
+  RustRemotePublicKeyEntry dco_decode_rust_remote_public_key_entry(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return RustRemotePublicKeyEntry(
+      fileName: dco_decode_String(arr[0]),
+      remotePath: dco_decode_String(arr[1]),
+      publicKeyOpenssh: dco_decode_String(arr[2]),
+      fingerprintSha256: dco_decode_String(arr[3]),
+      algorithm: dco_decode_String(arr[4]),
+      comment: dco_decode_String(arr[5]),
+    );
+  }
+
+  @protected
+  RustSshPublicKeyInfo dco_decode_rust_ssh_public_key_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return RustSshPublicKeyInfo(
+      publicKeyOpenssh: dco_decode_String(arr[0]),
+      fingerprintSha256: dco_decode_String(arr[1]),
+      algorithm: dco_decode_String(arr[2]),
+      comment: dco_decode_String(arr[3]),
     );
   }
 
@@ -5926,6 +6188,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<RustRemotePublicKeyEntry> sse_decode_list_rust_remote_public_key_entry(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <RustRemotePublicKeyEntry>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_rust_remote_public_key_entry(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<SftpEntry> sse_decode_list_sftp_entry(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -6267,6 +6543,63 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       createParentDirs: var_createParentDirs,
       backupSuffix: var_backupSuffix,
       useSudo: var_useSudo,
+    );
+  }
+
+  @protected
+  RustGeneratedSshKeyPair sse_decode_rust_generated_ssh_key_pair(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_privateKeyPem = sse_decode_String(deserializer);
+    var var_publicKeyOpenssh = sse_decode_String(deserializer);
+    var var_fingerprintSha256 = sse_decode_String(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_comment = sse_decode_String(deserializer);
+    return RustGeneratedSshKeyPair(
+      privateKeyPem: var_privateKeyPem,
+      publicKeyOpenssh: var_publicKeyOpenssh,
+      fingerprintSha256: var_fingerprintSha256,
+      algorithm: var_algorithm,
+      comment: var_comment,
+    );
+  }
+
+  @protected
+  RustRemotePublicKeyEntry sse_decode_rust_remote_public_key_entry(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_fileName = sse_decode_String(deserializer);
+    var var_remotePath = sse_decode_String(deserializer);
+    var var_publicKeyOpenssh = sse_decode_String(deserializer);
+    var var_fingerprintSha256 = sse_decode_String(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_comment = sse_decode_String(deserializer);
+    return RustRemotePublicKeyEntry(
+      fileName: var_fileName,
+      remotePath: var_remotePath,
+      publicKeyOpenssh: var_publicKeyOpenssh,
+      fingerprintSha256: var_fingerprintSha256,
+      algorithm: var_algorithm,
+      comment: var_comment,
+    );
+  }
+
+  @protected
+  RustSshPublicKeyInfo sse_decode_rust_ssh_public_key_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_publicKeyOpenssh = sse_decode_String(deserializer);
+    var var_fingerprintSha256 = sse_decode_String(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_comment = sse_decode_String(deserializer);
+    return RustSshPublicKeyInfo(
+      publicKeyOpenssh: var_publicKeyOpenssh,
+      fingerprintSha256: var_fingerprintSha256,
+      algorithm: var_algorithm,
+      comment: var_comment,
     );
   }
 
@@ -7077,6 +7410,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_rust_remote_public_key_entry(
+    List<RustRemotePublicKeyEntry> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_rust_remote_public_key_entry(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_sftp_entry(
     List<SftpEntry> self,
     SseSerializer serializer,
@@ -7371,6 +7716,45 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.createParentDirs, serializer);
     sse_encode_String(self.backupSuffix, serializer);
     sse_encode_bool(self.useSudo, serializer);
+  }
+
+  @protected
+  void sse_encode_rust_generated_ssh_key_pair(
+    RustGeneratedSshKeyPair self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.privateKeyPem, serializer);
+    sse_encode_String(self.publicKeyOpenssh, serializer);
+    sse_encode_String(self.fingerprintSha256, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_String(self.comment, serializer);
+  }
+
+  @protected
+  void sse_encode_rust_remote_public_key_entry(
+    RustRemotePublicKeyEntry self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.fileName, serializer);
+    sse_encode_String(self.remotePath, serializer);
+    sse_encode_String(self.publicKeyOpenssh, serializer);
+    sse_encode_String(self.fingerprintSha256, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_String(self.comment, serializer);
+  }
+
+  @protected
+  void sse_encode_rust_ssh_public_key_info(
+    RustSshPublicKeyInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.publicKeyOpenssh, serializer);
+    sse_encode_String(self.fingerprintSha256, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_String(self.comment, serializer);
   }
 
   @protected

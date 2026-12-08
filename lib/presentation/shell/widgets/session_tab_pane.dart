@@ -11,6 +11,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/ai/ai_settings_controller.dart';
 import '../../../application/forward/global_port_forward_controller.dart';
+import '../../../application/identities/public_key_deploy_controller.dart';
 import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
@@ -40,15 +41,17 @@ String _sessionKindLabel(SessionKind kind) => switch (kind) {
   SessionKind.fileTransfer => '文件传输'.tr,
   SessionKind.portForward => '端口转发'.tr,
   SessionKind.dynamicProxy => '动态代理'.tr,
+  SessionKind.publicKeyDeploy => '公钥部署'.tr,
   SessionKind.remoteDesktop => '远程桌面'.tr,
   SessionKind.settings => '设置'.tr,
 };
 
 String? _centerTitle(Session session) => switch (session.id) {
-  SessionController.globalPortForwardSessionId => '端口转发中心'.tr,
-  SessionController.globalDynamicProxySessionId => '动态代理中心'.tr,
+  SessionController.globalPortForwardSessionId => '端口转发'.tr,
+  SessionController.globalDynamicProxySessionId => '动态代理'.tr,
+  SessionController.globalPublicKeyDeploySessionId => '公钥部署'.tr,
   SessionController.settingsSessionId => '设置'.tr,
-  _ => null,
+  _ => session.kind == SessionKind.publicKeyDeploy ? '公钥部署'.tr : null,
 };
 
 String _displayTitle(Session session) =>
@@ -377,6 +380,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               final isGlobalCenterTab =
                   session.id == SessionController.globalDynamicProxySessionId ||
                   session.id == SessionController.globalPortForwardSessionId ||
+                  session.id ==
+                      SessionController.globalPublicKeyDeploySessionId ||
+                  session.kind == SessionKind.publicKeyDeploy ||
                   session.kind == SessionKind.settings;
               final isLogs = session.kind == SessionKind.containerLogs;
               final isLocal = session.kind == SessionKind.localTerminal;
@@ -609,6 +615,10 @@ class _SessionTabState extends State<_SessionTab> {
   bool get _isGlobalForwardTab =>
       widget.session.id == SessionController.globalPortForwardSessionId;
 
+  bool get _isGlobalPublicKeyDeployTab =>
+      widget.session.id == SessionController.globalPublicKeyDeploySessionId ||
+      widget.session.kind == SessionKind.publicKeyDeploy;
+
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
     if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
     if (widget.session.kind == SessionKind.localTerminal) {
@@ -645,6 +655,37 @@ class _SessionTabState extends State<_SessionTab> {
       if (global.busyServiceCount > 0) return '端口转发：连接中'.tr;
       if (global.failedServiceCount > 0) return '端口转发：连接异常'.tr;
       return '端口转发：未运行'.tr;
+    }
+    if (_isGlobalPublicKeyDeployTab) {
+      if (Get.isRegistered<PublicKeyDeployController>()) {
+        final deploy = Get.find<PublicKeyDeployController>();
+        if (deploy.isDeploying.value) {
+          final total = deploy.totalRunTargetCount;
+          if (total > 0) {
+            return '公钥部署：部署中 · @done/@total'.trParams({
+              'done': '${deploy.completedRunTargetCount}',
+              'total': '$total',
+            });
+          }
+          return '公钥部署：部署中'.tr;
+        }
+        if (deploy.hasActiveRunResults) {
+          final failed = deploy.failedRunTargetCount;
+          if (failed > 0) {
+            return '公钥部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'});
+          }
+          final cancelled = deploy.cancelledRunTargetCount;
+          final ok = deploy.succeededRunTargetCount;
+          if (cancelled > 0) {
+            return '公钥部署：已取消 · @ok/@total 成功'.trParams({
+              'ok': '$ok',
+              'total': '${deploy.totalRunTargetCount}',
+            });
+          }
+          return '公钥部署：已完成 · @ok 成功'.trParams({'ok': '$ok'});
+        }
+      }
+      return '公钥部署'.tr;
     }
     if (_isGlobalProxyTab && Get.isRegistered<GlobalDynamicProxyController>()) {
       final global = Get.find<GlobalDynamicProxyController>();
@@ -775,6 +816,19 @@ class _SessionTabState extends State<_SessionTab> {
       return global.runningServiceCount > 0
           ? StatusColors.ready
           : StatusColors.closed;
+    }
+    if (_isGlobalPublicKeyDeployTab &&
+        Get.isRegistered<PublicKeyDeployController>()) {
+      final deploy = Get.find<PublicKeyDeployController>();
+      if (deploy.isDeploying.value) return StatusColors.connecting;
+      if (deploy.hasActiveRunResults) {
+        if (deploy.failedRunTargetCount > 0) return StatusColors.failed;
+        if (deploy.succeededRunTargetCount > 0 &&
+            deploy.cancelledRunTargetCount == 0) {
+          return StatusColors.ready;
+        }
+      }
+      return StatusColors.closed;
     }
     if (widget.session.id == SessionController.globalDynamicProxySessionId &&
         Get.isRegistered<GlobalDynamicProxyController>()) {
@@ -917,11 +971,25 @@ class _SessionTabState extends State<_SessionTab> {
                       color: _statusColor,
                     );
                   })
+                : _isGlobalPublicKeyDeployTab &&
+                      Get.isRegistered<PublicKeyDeployController>()
+                ? Obx(() {
+                    final deploy = Get.find<PublicKeyDeployController>();
+                    deploy.isDeploying.value;
+                    deploy.activeRunTargetIds.length;
+                    deploy.activeRunResults.length;
+                    return AppIcon(
+                      AppIcons.shieldKey,
+                      size: 14,
+                      color: _statusColor,
+                    );
+                  })
                 : AppIcon(
                     switch (session.kind) {
                       SessionKind.fileTransfer => AppIcons.folderOpen,
                       SessionKind.portForward => AppIcons.arrowLeftRight,
                       SessionKind.dynamicProxy => AppIcons.proxy,
+                      SessionKind.publicKeyDeploy => AppIcons.shieldKey,
                       SessionKind.terminal ||
                       SessionKind.localTerminal => AppIcons.terminal,
                       SessionKind.containerTerminal => AppIcons.container,

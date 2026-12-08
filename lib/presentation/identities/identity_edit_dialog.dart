@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -6,6 +9,7 @@ import '../../application/identities/identity_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/vault/secret_store.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
@@ -14,10 +18,13 @@ import '../components/app_radio_card_field.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
 import '../components/copy_name.dart';
+import '../components/export_file.dart';
+import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../ssh/private_key_fields.dart';
 import '../theme/app_theme.dart';
+import 'ssh_key_generate_dialog.dart';
 
 /// 新建 / 编辑凭证对话框。
 ///
@@ -28,12 +35,14 @@ Future<void> showIdentityEditDialog(
   Identity? identity,
   Identity? copyFrom,
   String? initialFolderId,
+  Future<bool> Function(Uint8List, String) savePublicKeyFile = saveExportFile,
 }) {
   return AppNavigation.dialog<void>(
     _IdentityEditDialog(
       identity: identity,
       copyFrom: copyFrom,
       initialFolderId: initialFolderId,
+      savePublicKeyFile: savePublicKeyFile,
     ),
   );
 }
@@ -76,6 +85,7 @@ Future<void> confirmDeleteIdentity(
 
 class _IdentityEditDialog extends StatefulWidget {
   const _IdentityEditDialog({
+    required this.savePublicKeyFile,
     this.identity,
     this.copyFrom,
     this.initialFolderId,
@@ -84,6 +94,7 @@ class _IdentityEditDialog extends StatefulWidget {
   final Identity? identity;
   final Identity? copyFrom;
   final String? initialFolderId;
+  final Future<bool> Function(Uint8List, String) savePublicKeyFile;
 
   @override
   State<_IdentityEditDialog> createState() => _IdentityEditDialogState();
@@ -119,14 +130,124 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
   bool _copyReady = true;
   String? _error;
 
+  SshPublicKeyInfo? _publicKeyInfo;
+  bool _loadingPublicKey = false;
+  String? _publicKeyError;
+  int _publicKeyRequestId = 0;
+  Timer? _deriveTimer;
+  bool _skipNextDerive = false;
+  String _lastKeySnapshot = '';
+  String _lastPassphraseSnapshot = '';
+
   bool get _isEdit => widget.identity != null;
   bool get _supported =>
       _authType == AuthType.password || _authType == AuthType.privateKey;
+  bool get _isSshPrivateKey =>
+      _serviceType == ServiceType.ssh && _authType == AuthType.privateKey;
 
   @override
   void initState() {
     super.initState();
-    if (widget.copyFrom != null) _loadCopyCredentials();
+    if (!_isEdit) {
+      _privateKey.addListener(_onKeyInputChanged);
+      _passphrase.addListener(_onKeyInputChanged);
+    }
+    if (widget.copyFrom != null) {
+      _loadCopyCredentials();
+    }
+  }
+
+  void _onKeyInputChanged() {
+    if (_privateKey.text == _lastKeySnapshot &&
+        _passphrase.text == _lastPassphraseSnapshot) {
+      return;
+    }
+    _lastKeySnapshot = _privateKey.text;
+    _lastPassphraseSnapshot = _passphrase.text;
+    if (_skipNextDerive || !_isSshPrivateKey) return;
+    final controller = Get.find<IdentityController>();
+    if (!controller.canGenerateKeyPair) return;
+
+    _deriveTimer?.cancel();
+    if (_privateKey.text.trim().isEmpty) {
+      _publicKeyRequestId++;
+      setState(() {
+        _loadingPublicKey = false;
+        _publicKeyError = null;
+        _publicKeyInfo = null;
+      });
+      return;
+    }
+
+    _deriveTimer = Timer(
+      const Duration(milliseconds: 180),
+      () => unawaited(_deriveCurrentKey()),
+    );
+  }
+
+  Future<void> _deriveCurrentKey() async {
+    final key = _privateKey.text;
+    final passphrase = _passphrase.text;
+    if (key.trim().isEmpty) return;
+    final requestId = ++_publicKeyRequestId;
+    setState(() {
+      _loadingPublicKey = true;
+      _publicKeyError = null;
+    });
+    try {
+      final info = await Get.find<IdentityController>().derivePublicKey(
+        key,
+        passphrase: passphrase.isEmpty ? null : passphrase,
+      );
+      if (!mounted || requestId != _publicKeyRequestId) return;
+      setState(() {
+        _publicKeyInfo = info;
+        _publicKeyError = null;
+      });
+    } on SshEngineException catch (e) {
+      if (!mounted || requestId != _publicKeyRequestId) return;
+      setState(() {
+        _publicKeyInfo = null;
+        _publicKeyError = e.message;
+      });
+    } on Object {
+      if (!mounted || requestId != _publicKeyRequestId) return;
+      setState(() {
+        _publicKeyInfo = null;
+        _publicKeyError = '解析公钥失败，请检查私钥与口令';
+      });
+    } finally {
+      if (mounted && requestId == _publicKeyRequestId) {
+        setState(() => _loadingPublicKey = false);
+      }
+    }
+  }
+
+  Future<void> _openGenerateKeyPairDialog() async {
+    final user = _username.text.trim();
+    final initialComment = user.isEmpty ? 'pagashell' : '$user@pagashell';
+    final generated = await showSshKeyGenerateDialog(
+      context,
+      initialComment: initialComment,
+    );
+    if (!mounted || generated == null) return;
+    _deriveTimer?.cancel();
+    _publicKeyRequestId++;
+    _skipNextDerive = true;
+    try {
+      _privateKey.text = generated.keyPair.privateKeyPem;
+      _passphrase.text = generated.passphrase;
+      _lastKeySnapshot = _privateKey.text;
+      _lastPassphraseSnapshot = _passphrase.text;
+    } finally {
+      _skipNextDerive = false;
+    }
+    if (_isEdit) return;
+    setState(() {
+      _loadingPublicKey = false;
+      _publicKeyError = null;
+      _publicKeyInfo = generated.keyPair.publicKeyInfo;
+    });
   }
 
   Future<void> _loadCopyCredentials() async {
@@ -162,6 +283,9 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
 
   @override
   void dispose() {
+    _deriveTimer?.cancel();
+    _privateKey.removeListener(_onKeyInputChanged);
+    _passphrase.removeListener(_onKeyInputChanged);
     _name.dispose();
     _username.dispose();
     _rdpDomain.dispose();
@@ -358,21 +482,70 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                if (_authType == AuthType.privateKey)
+                if (_authType == AuthType.privateKey) ...[
                   PrivateKeyFields(
                     privateKey: _privateKey,
                     passphrase: _passphrase,
                     preserveExisting: _isEdit,
                     enabled: !_saving && !_loadingCopy,
                     exportName: _name.text,
+                    onGenerateKeyPair:
+                        _serviceType == ServiceType.ssh &&
+                            Get.find<IdentityController>().canGenerateKeyPair
+                        ? () => unawaited(_openGenerateKeyPairDialog())
+                        : null,
                     loadPrivateKey: !_isEdit
                         ? null
                         : () async =>
                               (await Get.find<IdentityController>()
                                       .credentialsOf(widget.identity!))
                                   ?.privateKey,
-                  )
-                else if (_authType == AuthType.password)
+                  ),
+                  if (!_isEdit &&
+                      _isSshPrivateKey &&
+                      (_loadingPublicKey ||
+                          _publicKeyInfo != null ||
+                          _publicKeyError != null)) ...[
+                    const SizedBox(height: 12),
+                    if (_loadingPublicKey)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '正在解析公钥…'.tr,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: shadcn.Theme.of(context)
+                                .colorScheme
+                                .mutedForeground,
+                          ),
+                        ),
+                      )
+                    else if (_publicKeyInfo case final publicKey?)
+                      SshPublicKeyPreviewCard(
+                        key: const ValueKey('identity-public-key-card'),
+                        publicKey: publicKey,
+                        exportName: _name.text.trim().isNotEmpty
+                            ? _name.text.trim()
+                            : (_username.text.trim().isNotEmpty
+                                  ? _username.text.trim()
+                                  : 'id_pagashell'),
+                        saveFile: widget.savePublicKeyFile,
+                      )
+                    else if (_publicKeyError case final keyError?)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          AppTranslations.error(keyError),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: shadcn.Theme.of(context)
+                                .colorScheme
+                                .mutedForeground,
+                          ),
+                        ),
+                      ),
+                  ],
+                ] else if (_authType == AuthType.password)
                   AppTextFormField(
                     key: const ValueKey('identity-password'),
                     controller: _password,

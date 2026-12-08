@@ -8,6 +8,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/hosts/host_controller.dart';
+import '../../application/identities/public_key_deploy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/session/session_layout.dart';
@@ -90,6 +91,7 @@ final class _TabPaletteEntry extends _PaletteEntry {
     SessionKind.fileTransfer => '文件传输'.tr,
     SessionKind.portForward => '端口转发'.tr,
     SessionKind.dynamicProxy => '动态代理'.tr,
+    SessionKind.publicKeyDeploy => '公钥部署'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
     SessionKind.settings => '设置'.tr,
   };
@@ -267,6 +269,16 @@ class _CommandPaletteState extends State<_CommandPalette> {
           keywords: 'new service host server 新建 添加 服务 主机',
           onRun: (ctx) => unawaited(showHostEditDialog(ctx)),
         ),
+        if (Get.isRegistered<PublicKeyDeployController>())
+          _ActionPaletteEntry(
+            id: 'open-public-key-deploy',
+            icon: AppIcons.shieldKey,
+            title: '公钥部署'.tr,
+            keywords:
+                'public key ssh deploy trust authorized_keys 公钥 部署 免密 互信 密钥',
+            onRun: (_) =>
+                Get.find<PublicKeyDeployController>().openDeployCenter(),
+          ),
         _ActionPaletteEntry(
           id: 'open-settings',
           icon: AppIcons.settings,
@@ -828,12 +840,30 @@ class _CommandPaletteState extends State<_CommandPalette> {
           onTap: onTap,
         );
       case _TabPaletteEntry(:final tab, :final session):
-        final statusColor = switch (session.phase) {
-          SessionPhase.ready => StatusColors.ready,
-          SessionPhase.failed => StatusColors.failed,
-          SessionPhase.closed => StatusColors.closed,
-          _ => StatusColors.connecting,
-        };
+        final statusColor =
+            (session.id == SessionController.globalPublicKeyDeploySessionId ||
+                    session.kind == SessionKind.publicKeyDeploy) &&
+                Get.isRegistered<PublicKeyDeployController>()
+            ? () {
+                final deploy = Get.find<PublicKeyDeployController>();
+                if (deploy.isDeploying.value) return StatusColors.connecting;
+                if (deploy.hasActiveRunResults) {
+                  if (deploy.failedRunTargetCount > 0) {
+                    return StatusColors.failed;
+                  }
+                  if (deploy.succeededRunTargetCount > 0 &&
+                      deploy.cancelledRunTargetCount == 0) {
+                    return StatusColors.ready;
+                  }
+                }
+                return StatusColors.closed;
+              }()
+            : switch (session.phase) {
+                SessionPhase.ready => StatusColors.ready,
+                SessionPhase.failed => StatusColors.failed,
+                SessionPhase.closed => StatusColors.closed,
+                _ => StatusColors.connecting,
+              };
         return AppListRow(
           key: ValueKey(
             session.id == tab.selectedSessionId
@@ -850,6 +880,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
               SessionKind.fileTransfer => AppIcons.folderOpen,
               SessionKind.portForward => AppIcons.arrowLeftRight,
               SessionKind.dynamicProxy => AppIcons.proxy,
+              SessionKind.publicKeyDeploy => AppIcons.shieldKey,
               SessionKind.terminal ||
               SessionKind.localTerminal => AppIcons.terminal,
               SessionKind.containerTerminal => AppIcons.container,
@@ -866,9 +897,13 @@ class _CommandPaletteState extends State<_CommandPalette> {
             () {
               final title =
                   session.id == SessionController.globalDynamicProxySessionId
-                  ? '动态代理中心'.tr
+                  ? '动态代理'.tr
                   : session.id == SessionController.globalPortForwardSessionId
-                  ? '端口转发中心'.tr
+                  ? '端口转发'.tr
+                  : session.id ==
+                            SessionController.globalPublicKeyDeploySessionId ||
+                        session.kind == SessionKind.publicKeyDeploy
+                  ? '公钥部署'.tr
                   : session.kind == SessionKind.localTerminal
                   ? '本地终端'.tr
                   : session.title;

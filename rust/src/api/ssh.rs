@@ -595,7 +595,11 @@ pub async fn ssh_validate_private_key(
     load_private_key(private_key, passphrase).await.map(|_| ())
 }
 
-async fn load_private_key(encoded: String, passphrase: Option<String>) -> Result<PrivateKey> {
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn load_private_key(
+    encoded: String,
+    passphrase: Option<String>,
+) -> Result<PrivateKey> {
     if encoded.len() > 1024 * 1024 {
         return Err(anyhow!("私钥文件不能超过 1 MiB"));
     }
@@ -1374,6 +1378,88 @@ pub(crate) async fn read_only_exec(
     )
     .await
     .map_err(|_| anyhow!(policy.timeout))
+    .and_then(|value| value);
+    let _ = tokio::time::timeout(SSH_CLEANUP_TIMEOUT, channel.close()).await;
+    result
+}
+
+/// 远端密钥管理命令执行结果（捕获 stdout、stderr 与退出码）。
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) struct KeyOpsExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: u32,
+}
+
+/// 在既有 SSH 会话上执行受限的非交互命令（用于公钥部署与远端公钥管理）。
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn key_ops_exec(
+    session_id: u32,
+    command: String,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<KeyOpsExecOutput> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let handle = tokio::time::timeout_at(deadline, async {
+        let sessions = SESSIONS.lock().await;
+        Ok::<_, anyhow::Error>(
+            sessions
+                .get(&session_id)
+                .ok_or_else(|| anyhow!("SSH 会话已关闭，请重新连接"))?
+                .handle
+                .clone(),
+        )
+    })
+    .await
+    .map_err(|_| anyhow!("远端密钥操作超时"))??;
+    let mut channel = tokio::time::timeout_at(deadline, async {
+        handle.read().await.channel_open_session().await
+    })
+    .await
+    .map_err(|_| anyhow!("远端密钥操作超时"))?
+    .map_err(|_| anyhow!("无法打开远端执行通道，请检查连接"))?;
+    let result = tokio::time::timeout_at(deadline, async {
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|_| anyhow!("无法执行远端密钥操作，请检查连接"))?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut received = 0usize;
+        let mut exit_status = None;
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Data { data } => {
+                    received = received.saturating_add(data.len());
+                    if received > max_bytes {
+                        return Err(anyhow!("远端返回数据过大，已中止操作"));
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                ChannelMsg::ExtendedData { data, ext } => {
+                    received = received.saturating_add(data.len());
+                    if received > max_bytes {
+                        return Err(anyhow!("远端返回数据过大，已中止操作"));
+                    }
+                    if ext == 1 {
+                        stderr.extend_from_slice(&data);
+                    }
+                }
+                ChannelMsg::Failure => return Err(anyhow!("远端服务器拒绝执行密钥操作")),
+                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        let exit_code = exit_status.ok_or_else(|| anyhow!("远端密钥操作未正常结束，请检查连接"))?;
+        Ok(KeyOpsExecOutput {
+            stdout,
+            stderr,
+            exit_code,
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("远端密钥操作超时"))
     .and_then(|value| value);
     let _ = tokio::time::timeout(SSH_CLEANUP_TIMEOUT, channel.close()).await;
     result

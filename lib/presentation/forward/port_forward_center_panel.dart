@@ -18,13 +18,14 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
+import '../components/connection_tree_select_popup.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
 import '../shell/widgets/host_tree_drag.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 
-/// 全局唯一「端口转发中心」面板（面向左侧「服务」中的 SSH 服务）。
+/// 全局唯一「端口转发」面板（面向左侧「服务」中的 SSH 服务）。
 ///
 /// 关闭该页签仅关闭视图，后台端口转发继续运行；支持从侧栏拖入或下拉添加 SSH 服务、
 /// 跨服务全局搜索与本地端口冲突检测、独立配置持久化以及每张服务卡片独立启停。
@@ -167,86 +168,18 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     unawaited(_runAction(() => _controller.reorderServices(next)));
   }
 
-  void _toggleAddServiceMenu(BuildContext anchorContext) {
-    if (_addServicePopover.hasOpenOverlay) {
-      _addServicePopover.close();
-      return;
-    }
-    final available = _controller.availableServicesToAdd;
-    if (available.isEmpty) return;
-    unawaited(
-      _addServicePopover.show<void>(
-        anchorContext,
-        const shadcn.PopoverConfiguration(
-          widthConstraint: shadcn.PopoverConstraint.flexible,
-          anchorAlignment: Alignment.bottomLeft,
-          alignment: Alignment.topLeft,
-          offset: Offset(0, 4),
-        ),
-        adaptive: false,
-        builder: (context) {
-          final colors = shadcn.Theme.of(context).colorScheme;
-          return shadcn.SurfaceCard(
-            key: const ValueKey('global-forward-add-service-popover'),
-            padding: const EdgeInsets.all(6),
-            child: SizedBox(
-              width: 240,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 260),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 2,
-                    children: [
-                      for (final host in available)
-                        shadcn.GhostButton(
-                          key: ValueKey('global-forward-pick-svc-${host.id}'),
-                          size: shadcn.ButtonSize.small,
-                          alignment: Alignment.centerLeft,
-                          onPressed: () {
-                            _addServicePopover.close();
-                            _handleAddService(host.id);
-                          },
-                          child: Row(
-                            spacing: 6,
-                            children: [
-                              const AppIcon(AppIcons.terminal, size: 13),
-                              Expanded(
-                                child: Text(
-                                  host.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 96),
-                                child: Text(
-                                  host.hostname,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: colors.mutedForeground,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
+  Future<void> _toggleAddServiceMenu(BuildContext anchorContext) async {
+    final id = await toggleConnectionTreeMenu(
+      anchorContext,
+      controller: _addServicePopover,
+      popupKey: const ValueKey('global-forward-add-service-popover'),
+      popup: ConnectionTreeSelectPopup.sshServices(
+        keyPrefix: 'global-forward-add-service',
+        optionKeyPrefix: 'global-forward-pick-svc',
+        candidates: () => _controller.availableServicesToAdd,
       ),
     );
+    if (mounted && id != null) _handleAddService(id);
   }
 
   String? _jumpGatewayLabel(Host host) {
@@ -539,7 +472,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Text(
-                                '松开以加入端口转发中心'.tr,
+                                '松开以加入端口转发'.tr,
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: colors.primary,
@@ -582,7 +515,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             children: [
               const AppIcon(AppIcons.arrowLeftRight, size: 18),
               Text(
-                '端口转发中心'.tr,
+                '端口转发'.tr,
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
@@ -719,7 +652,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
           builder: (anchorContext) => shadcn.OutlineButton(
             key: const ValueKey('global-forward-add-service'),
             size: shadcn.ButtonSize.small,
-            onPressed: () => _toggleAddServiceMenu(anchorContext),
+            onPressed: () => unawaited(_toggleAddServiceMenu(anchorContext)),
             leading: const AppIcon(AppIcons.plus, size: 13),
             child: Text('添加服务'.tr),
           ),
@@ -776,7 +709,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             color: dropping ? colors.primary : colors.mutedForeground,
           ),
           Text(
-            (dropping ? '松开以加入端口转发中心' : '从左侧「服务」栏拖拽 SSH 服务到此处').tr,
+            (dropping ? '松开以加入端口转发' : '从左侧「服务」栏拖拽 SSH 服务到此处').tr,
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 14,
@@ -785,7 +718,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             ),
           ),
           Text(
-            '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在端口转发中心'.tr,
+            '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在此页'.tr,
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12, color: colors.mutedForeground),
           ),

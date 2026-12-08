@@ -194,6 +194,7 @@ class SystemTrayController extends GetxController {
       for (final session in allSessions)
         if (session.kind != SessionKind.portForward &&
             session.kind != SessionKind.dynamicProxy &&
+            session.kind != SessionKind.publicKeyDeploy &&
             session.kind != SessionKind.settings &&
             session.phase.isAlive)
           session,
@@ -337,7 +338,7 @@ class SystemTrayController extends GetxController {
           ),
         SystemTrayMenuItem.action(
           id: actionGlobalForwardOpenCenter,
-          label: '打开端口转发中心…'.tr,
+          label: '打开端口转发…'.tr,
         ),
       ],
     );
@@ -441,7 +442,7 @@ class SystemTrayController extends GetxController {
         const SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.action(
           id: actionGlobalProxyOpenCenter,
-          label: '打开动态代理中心…'.tr,
+          label: '打开动态代理…'.tr,
         ),
         SystemTrayMenuItem.action(
           id: actionGlobalProxyToggle,

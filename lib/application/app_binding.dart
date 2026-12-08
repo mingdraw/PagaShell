@@ -57,6 +57,7 @@ import 'hosts/host_tree_controller.dart';
 import 'identities/identity_controller.dart';
 import 'identities/identity_folder_controller.dart';
 import 'identities/identity_tree_controller.dart';
+import 'identities/public_key_deploy_controller.dart';
 import 'mcp/mcp_server_controller.dart';
 import 'network/app_connect.dart';
 import 'network/app_proxy_resolver.dart';
@@ -284,10 +285,23 @@ class AppBinding extends Bindings {
         repository: identityRepository,
         secretStore: secretStore,
         privateKeyValidator: sshEngine,
+        keyGenerator: sshEngine,
         treeRepository: identityTree,
       ),
       permanent: true,
     );
+    final publicKeyDeploy = Get.put<PublicKeyDeployController>(
+      PublicKeyDeployController(
+        engine: sshEngine,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        knownHosts: knownHosts,
+        sessions: sessions,
+      ),
+      permanent: true,
+    );
+    hosts.addHostRemovingHandler(publicKeyDeploy.handleHostRemoved);
     final credentialFolders = Get.put<IdentityFolderController>(
       IdentityFolderController(
         repository: identityFolders,

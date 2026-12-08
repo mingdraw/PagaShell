@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -6,49 +9,80 @@ import '../theme/app_theme.dart';
 import 'app_icon.dart';
 
 class AppTreeSelectNode {
-  const AppTreeSelectNode({
+  const AppTreeSelectNode({required this.id, required this.child})
+    : children = null;
+
+  const AppTreeSelectNode.folder({
     required this.id,
     required this.child,
-    this.isFolder = false,
+    required List<AppTreeSelectNode> this.children,
   });
 
   final String id;
   final Widget child;
-  final bool isFolder;
+  final List<AppTreeSelectNode>? children;
 }
 
 /// 树弹层统一处理递归、展开和键盘操作；业务侧保留筛选与校验。
 class AppTreeSelectPopup extends StatelessWidget {
   const AppTreeSelectPopup({
     required this.keyPrefix,
-    required this.folderIcon,
-    required this.initialExpanded,
-    required this.selectedFolderId,
-    required this.parentOfFolder,
-    required this.childrenOf,
+    required this.rootsBuilder,
+    this.initialExpanded = const [],
+    this.selectedId,
     this.leadingBuilder,
+    this.optionKeyPrefix,
     super.key,
   });
 
   final String keyPrefix;
-  final AppIcons folderIcon;
   final Iterable<String> initialExpanded;
-  final String? selectedFolderId;
-  final String? Function(String id) parentOfFolder;
-  final Iterable<AppTreeSelectNode> Function(String? parentId) childrenOf;
+  final String? selectedId;
+  final List<AppTreeSelectNode> Function() rootsBuilder;
   final List<Widget> Function()? leadingBuilder;
+  final String? optionKeyPrefix;
 
   @override
   Widget build(BuildContext context) =>
       shadcn.SelectPopup<String>.noVirtualization(
         items: shadcn.SelectItemList(children: [_TreeRows(popup: this)]),
       );
+
+  /// Shares the tree rows with button menus that return an ID through their overlay.
+  Widget buildMenu(BuildContext context, {required Key key}) =>
+      shadcn.SurfaceCard(
+        key: key,
+        padding: const EdgeInsets.all(6),
+        child: SizedBox(
+          width: 240,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 260),
+            child: CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.escape): () =>
+                    unawaited(shadcn.closeOverlay<String>(context)),
+              },
+              child: Focus(
+                autofocus: true,
+                child: SingleChildScrollView(
+                  child: _TreeRows(
+                    popup: this,
+                    onSelected: (id) =>
+                        unawaited(shadcn.closeOverlay<String>(context, id)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
 }
 
 /// 状态在选项 delegate 内部，避免 SelectPopup 的缓存影响展开更新。
 class _TreeRows extends StatefulWidget {
-  const _TreeRows({required this.popup});
+  const _TreeRows({required this.popup, this.onSelected});
   final AppTreeSelectPopup popup;
+  final ValueChanged<String>? onSelected;
 
   @override
   State<_TreeRows> createState() => _TreeRowsState();
@@ -56,51 +90,71 @@ class _TreeRows extends StatefulWidget {
 
 class _TreeRowsState extends State<_TreeRows> {
   late final Set<String> _expanded;
+  bool _initialSelectionRevealed = false;
 
   @override
   void initState() {
     super.initState();
-    final popup = widget.popup;
-    _expanded = popup.initialExpanded.toSet();
-    var parent = popup.selectedFolderId;
-    final visited = <String>{};
-    while (parent != null && visited.add(parent)) {
-      _expanded.add(parent);
-      parent = popup.parentOfFolder(parent);
+    _expanded = widget.popup.initialExpanded.toSet();
+  }
+
+  bool _revealSelection(List<AppTreeSelectNode> nodes, String selectedId) {
+    for (final node in nodes) {
+      final children = node.children;
+      if (children == null) {
+        if (node.id == selectedId) return true;
+      } else if (_revealSelection(children, selectedId)) {
+        _expanded.add(node.id);
+        return true;
+      }
     }
+    return false;
   }
 
   void _toggle(String id) => setState(() {
     if (!_expanded.remove(id)) _expanded.add(id);
   });
 
-  List<Widget> _rows(String? parentId, int depth) {
+  List<Widget> _rows(List<AppTreeSelectNode> nodes, int depth) {
     final popup = widget.popup;
+    final onSelected = widget.onSelected;
     final rows = <Widget>[];
-    for (final node in popup.childrenOf(parentId)) {
-      if (node.isFolder) {
+    final indent = depth.clamp(0, 5) * 14.0;
+    for (final node in nodes) {
+      if (node.children case final children?) {
         final expanded = _expanded.contains(node.id);
         rows.add(
           _FolderOption(
             key: ValueKey('${popup.keyPrefix}-folder-${node.id}'),
-            icon: popup.folderIcon,
-            depth: depth,
+            indent: indent,
             expanded: expanded,
             onToggle: () => _toggle(node.id),
             child: node.child,
           ),
         );
-        if (expanded) rows.addAll(_rows(node.id, depth + 1));
+        if (expanded) rows.addAll(_rows(children, depth + 1));
       } else {
+        final key = ValueKey(
+          '${popup.optionKeyPrefix ?? '${popup.keyPrefix}-option'}-${node.id}',
+        );
+        final child = Padding(
+          padding: EdgeInsetsDirectional.only(start: 18 + indent),
+          child: node.child,
+        );
         rows.add(
-          shadcn.SelectItemButton<String>(
-            key: ValueKey('${popup.keyPrefix}-option-${node.id}'),
-            value: node.id,
-            child: Padding(
-              padding: EdgeInsets.only(left: 18 + depth * 14.0),
-              child: node.child,
-            ),
-          ),
+          onSelected == null
+              ? shadcn.SelectItemButton<String>(
+                  key: key,
+                  value: node.id,
+                  child: child,
+                )
+              : shadcn.GhostButton(
+                  key: key,
+                  size: shadcn.ButtonSize.small,
+                  alignment: AlignmentDirectional.centerStart,
+                  onPressed: () => onSelected(node.id),
+                  child: child,
+                ),
         );
       }
     }
@@ -108,29 +162,33 @@ class _TreeRowsState extends State<_TreeRows> {
   }
 
   @override
-  Widget build(BuildContext context) => Obx(
-    () => Column(
+  Widget build(BuildContext context) => Obx(() {
+    final popup = widget.popup;
+    final roots = popup.rootsBuilder();
+    final selectedId = popup.selectedId;
+    if (!_initialSelectionRevealed && selectedId != null) {
+      _initialSelectionRevealed = _revealSelection(roots, selectedId);
+    }
+    return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [...?widget.popup.leadingBuilder?.call(), ..._rows(null, 0)],
-    ),
-  );
+      children: [...?popup.leadingBuilder?.call(), ..._rows(roots, 0)],
+    );
+  });
 }
 
 /// 文件夹只展开，不进入 Select 的值选择路径；Enter 与鼠标使用同一操作。
 class _FolderOption extends StatelessWidget {
   const _FolderOption({
     required this.child,
-    required this.icon,
-    required this.depth,
+    required this.indent,
     required this.expanded,
     required this.onToggle,
     super.key,
   });
 
   final Widget child;
-  final AppIcons icon;
-  final int depth;
+  final double indent;
   final bool expanded;
   final VoidCallback onToggle;
 
@@ -159,7 +217,7 @@ class _FolderOption extends StatelessWidget {
             alignment: AlignmentDirectional.centerStart,
             onPressed: onToggle,
             child: Padding(
-              padding: EdgeInsets.only(left: depth * 14.0),
+              padding: EdgeInsetsDirectional.only(start: indent),
               child: Row(
                 children: [
                   AppIcon(
@@ -167,7 +225,10 @@ class _FolderOption extends StatelessWidget {
                     size: 16,
                   ),
                   const SizedBox(width: 2),
-                  AppIcon(icon, size: AppTheme.sidebarIconSize),
+                  AppIcon(
+                    expanded ? AppIcons.folderOpen : AppIcons.folder,
+                    size: AppTheme.sidebarIconSize,
+                  ),
                   const SizedBox(width: 6),
                   Expanded(child: child),
                 ],

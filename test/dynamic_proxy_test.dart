@@ -361,7 +361,7 @@ void main() {
       sessions.sessions.single.id,
       SessionController.globalDynamicProxySessionId,
     );
-    expect(sessions.sessions.single.title, '动态代理中心');
+    expect(sessions.sessions.single.title, '动态代理');
     expect(sessions.sessions.single.kind, SessionKind.dynamicProxy);
     expect(sessions.sessions.single.phase, SessionPhase.closed);
     expect(find.byType(DynamicProxyCenterPanel), findsOneWidget);

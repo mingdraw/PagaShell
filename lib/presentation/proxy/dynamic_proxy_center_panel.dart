@@ -24,6 +24,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
+import '../components/connection_tree_select_popup.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/widgets/host_tree_drag.dart';
@@ -33,7 +34,7 @@ import 'proxy_rule_preview_dialog.dart';
 import 'proxy_rules_batch_dialog.dart';
 import 'v2ray_extension_dialog.dart';
 
-/// 全局「动态代理中心」单例面板：统一管理监听入口、系统代理、虚拟网卡及多网关规则分流。
+/// 全局「动态代理」单例面板：统一管理监听入口、系统代理、虚拟网卡及多网关规则分流。
 class DynamicProxyCenterPanel extends StatefulWidget {
   const DynamicProxyCenterPanel({this.active = true, super.key});
 
@@ -276,91 +277,18 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     );
   }
 
-  void _toggleAddGatewayMenu(BuildContext anchorContext) {
-    if (_addGatewayPopover.hasOpenOverlay) {
-      _addGatewayPopover.close();
-      return;
-    }
-    final available = _controller.availableGatewaysToAdd;
-    if (available.isEmpty) return;
-    unawaited(
-      _addGatewayPopover.show<void>(
-        anchorContext,
-        const shadcn.PopoverConfiguration(
-          widthConstraint: shadcn.PopoverConstraint.flexible,
-          anchorAlignment: Alignment.bottomLeft,
-          alignment: Alignment.topLeft,
-          offset: Offset(0, 4),
-        ),
-        adaptive: false,
-        builder: (context) {
-          final colors = shadcn.Theme.of(context).colorScheme;
-          return shadcn.SurfaceCard(
-            key: const ValueKey('global-proxy-add-gateway-popover'),
-            padding: const EdgeInsets.all(6),
-            child: SizedBox(
-              width: 240,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 260),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 2,
-                    children: [
-                      for (final host in available)
-                        shadcn.GhostButton(
-                          key: ValueKey('global-proxy-pick-gw-${host.id}'),
-                          size: shadcn.ButtonSize.small,
-                          alignment: Alignment.centerLeft,
-                          onPressed: () {
-                            _addGatewayPopover.close();
-                            _handleAddGateway(host.id);
-                          },
-                          child: Row(
-                            spacing: 6,
-                            children: [
-                              const AppIcon(AppIcons.network, size: 13),
-                              Expanded(
-                                child: Text(
-                                  host.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                  vertical: 1,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: colors.muted,
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: Text(
-                                  host.gatewayType.label,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: colors.mutedForeground,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
+  Future<void> _toggleAddGatewayMenu(BuildContext anchorContext) async {
+    final id = await toggleConnectionTreeMenu(
+      anchorContext,
+      controller: _addGatewayPopover,
+      popupKey: const ValueKey('global-proxy-add-gateway-popover'),
+      popup: ConnectionTreeSelectPopup.gateways(
+        keyPrefix: 'global-proxy-add-gateway',
+        optionKeyPrefix: 'global-proxy-pick-gw',
+        candidates: () => _controller.availableGatewaysToAdd,
       ),
     );
+    if (mounted && id != null) _handleAddGateway(id);
   }
 
   void _moveGateway(String draggedId, String targetId, {required bool after}) {
@@ -598,7 +526,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Text(
-                                '松开以加入动态代理中心'.tr,
+                                '松开以加入动态代理'.tr,
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: colors.primary,
@@ -648,7 +576,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
               children: [
                 const AppIcon(AppIcons.proxy, size: 18),
                 Text(
-                  '动态代理中心'.tr,
+                  '动态代理'.tr,
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w600,
@@ -1198,7 +1126,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
           builder: (anchorContext) => shadcn.OutlineButton(
             key: const ValueKey('global-proxy-add-gateway'),
             size: shadcn.ButtonSize.small,
-            onPressed: () => _toggleAddGatewayMenu(anchorContext),
+            onPressed: () => unawaited(_toggleAddGatewayMenu(anchorContext)),
             leading: const AppIcon(AppIcons.plus, size: 13),
             child: Text('添加网关'.tr),
           ),
@@ -1266,7 +1194,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             color: dropping ? colors.primary : colors.mutedForeground,
           ),
           Text(
-            (dropping ? '松开以加入动态代理中心' : '从左侧「网关」栏拖拽网关到此处').tr,
+            (dropping ? '松开以加入动态代理' : '从左侧「网关」栏拖拽网关到此处').tr,
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 14,
@@ -1275,7 +1203,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             ),
           ),
           Text(
-            '也可点击上方「添加网关」选择已保存网关；代理规则统一保存在动态代理中心'.tr,
+            '也可点击上方「添加网关」选择已保存网关；代理规则统一保存在此页'.tr,
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 12, color: colors.mutedForeground),
           ),

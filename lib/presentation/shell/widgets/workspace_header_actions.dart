@@ -4,11 +4,13 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
 import '../../../application/forward/global_port_forward_controller.dart';
+import '../../../application/identities/public_key_deploy_controller.dart';
 import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session_controller.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../forward/port_forward_header_button.dart';
+import '../../identities/public_key_deploy_header_button.dart';
 import '../../proxy/dynamic_proxy_header_button.dart';
 import '../../theme/app_theme.dart';
 import 'window_controls.dart';
@@ -26,11 +28,15 @@ class WorkspaceHeaderActions extends StatelessWidget {
 
   static bool get _hasProxy => Get.isRegistered<GlobalDynamicProxyController>();
 
+  static bool get _hasPublicKeyDeploy =>
+      Get.isRegistered<PublicKeyDeployController>();
+
   static double get width =>
       AppTheme.windowToolbarButtonSize *
       ((_hasLocalTerminal ? 1 : 0) +
           (_hasForward ? 1 : 0) +
-          (_hasProxy ? 1 : 0));
+          (_hasProxy ? 1 : 0) +
+          (_hasPublicKeyDeploy ? 1 : 0));
 
   @override
   Widget build(BuildContext context) => Row(
@@ -51,6 +57,8 @@ class WorkspaceHeaderActions extends StatelessWidget {
         const WindowHeaderButton(child: PortForwardHeaderButton()),
       if (_hasProxy)
         const WindowHeaderButton(child: DynamicProxyHeaderButton()),
+      if (_hasPublicKeyDeploy)
+        const WindowHeaderButton(child: PublicKeyDeployHeaderButton()),
     ],
   );
 }

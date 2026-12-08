@@ -50,6 +50,7 @@ AppIcons? _menuIcon(Object? action) => switch (action) {
   'stop' => AppIcons.square,
   'new-folder' || 'new-subfolder' => AppIcons.folderPlus,
   'new-identity' => AppIcons.fileKey,
+  'deploy-public-key' => AppIcons.shieldKey,
   'edit' || 'rename' => AppIcons.pencil,
   'copy' => AppIcons.copy,
   'export' => AppIcons.fileExport,

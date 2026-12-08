@@ -14,7 +14,7 @@ import '../components/export_file.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 
-/// 从文件或剪贴板原样载入私钥；只在表单控制器中保存内容。
+/// 从文件、剪贴板或本地密钥生成器载入私钥；只在表单控制器中保存内容。
 class PrivateKeyFields extends StatefulWidget {
   const PrivateKeyFields({
     required this.privateKey,
@@ -25,6 +25,8 @@ class PrivateKeyFields extends StatefulWidget {
     this.loadPrivateKey,
     this.exportName = 'id_pagashell',
     this.saveFile = saveExportFile,
+    this.onGenerateKeyPair,
+    this.generating = false,
     super.key,
   });
 
@@ -36,6 +38,8 @@ class PrivateKeyFields extends StatefulWidget {
   final Future<String?> Function()? loadPrivateKey;
   final String exportName;
   final Future<bool> Function(Uint8List, String) saveFile;
+  final VoidCallback? onGenerateKeyPair;
+  final bool generating;
 
   @override
   State<PrivateKeyFields> createState() => _PrivateKeyFieldsState();
@@ -48,14 +52,65 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
   bool _pasting = false;
   bool _exporting = false;
   bool _obscurePassphrase = true;
+  bool _updatingInternally = false;
+  late String _lastPrivateKeyText;
   String? _filename;
   String? _error;
 
   bool get _enabled =>
-      widget.enabled && !_importing && !_pasting && !_exporting;
+      widget.enabled &&
+      !widget.generating &&
+      !_importing &&
+      !_pasting &&
+      !_exporting;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastPrivateKeyText = widget.privateKey.text;
+    widget.privateKey.addListener(_onPrivateKeyChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant PrivateKeyFields oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.privateKey != widget.privateKey) {
+      oldWidget.privateKey.removeListener(_onPrivateKeyChanged);
+      _lastPrivateKeyText = widget.privateKey.text;
+      widget.privateKey.addListener(_onPrivateKeyChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.privateKey.removeListener(_onPrivateKeyChanged);
+    super.dispose();
+  }
+
+  void _onPrivateKeyChanged() {
+    final current = widget.privateKey.text;
+    if (current == _lastPrivateKeyText) return;
+    _lastPrivateKeyText = current;
+    if (_updatingInternally) return;
+    if (_filename != null || _error != null) {
+      setState(() {
+        _filename = null;
+        _error = null;
+      });
+    }
+    if (_keyField.currentState?.hasError ?? false) {
+      _keyField.currentState!.validate();
+    }
+  }
 
   void _replaceKey(String contents, {String? filename}) {
-    widget.privateKey.text = contents;
+    _updatingInternally = true;
+    try {
+      widget.privateKey.text = contents;
+      _lastPrivateKeyText = contents;
+    } finally {
+      _updatingInternally = false;
+    }
     setState(() {
       _filename = filename;
       _error = null;
@@ -175,6 +230,8 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
             listenable: widget.privateKey,
             builder: (context, _) {
               final hasKey = widget.privateKey.text.trim().isNotEmpty;
+              final canExport = widget.loadPrivateKey != null || hasKey;
+              final hasConfiguredKey = hasKey || widget.preserveExisting;
               final filename = _filename;
               final description = filename != null
                   ? '已导入：@filename'.trParams({'filename': filename})
@@ -194,56 +251,142 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
                     ),
                   ),
                   const SizedBox(height: 6),
-                  Text(
-                    description,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 8),
-                  CallbackShortcuts(
-                    bindings: {
-                      const SingleActivator(
-                        LogicalKeyboardKey.keyV,
-                        meta: true,
-                        includeRepeats: false,
-                      ): () =>
-                          unawaited(_paste()),
-                      const SingleActivator(
-                        LogicalKeyboardKey.keyV,
-                        control: true,
-                        includeRepeats: false,
-                      ): () =>
-                          unawaited(_paste()),
-                    },
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surface(context),
+                      border: Border.all(
+                        color: field.hasError
+                            ? colors.destructive
+                            : AppTheme.border(context),
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        shadcn.OutlineButton(
-                          onPressed: enabled ? _import : null,
-                          leading: const AppIcon(AppIcons.fileImport, size: 16),
-                          child: Text(_importing ? '读取中…'.tr : '导入私钥文件'.tr),
+                        Row(
+                          children: [
+                            AppIcon(
+                              hasConfiguredKey
+                                  ? AppIcons.shieldCheck
+                                  : AppIcons.fileKey,
+                              size: 15,
+                              color: hasConfiguredKey
+                                  ? StatusColors.ready
+                                  : colors.mutedForeground,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                description,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: hasConfiguredKey
+                                      ? colors.foreground
+                                      : colors.mutedForeground,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        shadcn.OutlineButton(
-                          key: const ValueKey('paste-private-key'),
-                          onPressed: enabled ? _paste : null,
-                          child: Text('粘贴私钥'.tr),
-                        ),
-                        shadcn.OutlineButton(
-                          key: const ValueKey('export-private-key'),
-                          onPressed:
-                              enabled &&
-                                  (widget.loadPrivateKey != null || hasKey)
-                              ? _export
-                              : null,
-                          leading: const AppIcon(AppIcons.fileExport, size: 16),
-                          child: Text(_exporting ? '导出中…'.tr : '导出私钥文件'.tr),
-                        ),
-                        if (hasKey)
-                          shadcn.GhostButton(
-                            onPressed: enabled ? () => _replaceKey('') : null,
-                            child: Text('清空私钥'.tr),
+                        const SizedBox(height: 10),
+                        CallbackShortcuts(
+                          bindings: {
+                            const SingleActivator(
+                              LogicalKeyboardKey.keyV,
+                              meta: true,
+                              includeRepeats: false,
+                            ): () =>
+                                unawaited(_paste()),
+                            const SingleActivator(
+                              LogicalKeyboardKey.keyV,
+                              control: true,
+                              includeRepeats: false,
+                            ): () =>
+                                unawaited(_paste()),
+                          },
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              if (widget.onGenerateKeyPair != null)
+                                shadcn.OutlineButton(
+                                  key: const ValueKey('generate-private-key'),
+                                  size: shadcn.ButtonSize.small,
+                                  onPressed: enabled
+                                      ? widget.onGenerateKeyPair
+                                      : null,
+                                  leading: const AppIcon(
+                                    AppIcons.keyPlus,
+                                    size: 13,
+                                  ),
+                                  child: Text(
+                                    widget.generating ? '生成中…'.tr : '生成密钥对'.tr,
+                                  ),
+                                ),
+                              shadcn.OutlineButton(
+                                key: const ValueKey('paste-private-key'),
+                                size: shadcn.ButtonSize.small,
+                                onPressed: enabled ? _paste : null,
+                                leading: const AppIcon(
+                                  AppIcons.clipboardPaste,
+                                  size: 13,
+                                ),
+                                child: Text('粘贴私钥'.tr),
+                              ),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  shadcn.OutlineButton(
+                                    key: const ValueKey('import-private-key'),
+                                    size: shadcn.ButtonSize.small,
+                                    onPressed: enabled ? _import : null,
+                                    leading: const AppIcon(
+                                      AppIcons.fileImport,
+                                      size: 13,
+                                    ),
+                                    child: Text(
+                                      _importing ? '读取中…'.tr : '导入私钥文件'.tr,
+                                    ),
+                                  ),
+                                  if (canExport)
+                                    shadcn.OutlineButton(
+                                      key: const ValueKey('export-private-key'),
+                                      size: shadcn.ButtonSize.small,
+                                      onPressed: enabled ? _export : null,
+                                      leading: const AppIcon(
+                                        AppIcons.fileExport,
+                                        size: 13,
+                                      ),
+                                      child: Text(
+                                        _exporting ? '导出中…'.tr : '导出私钥文件'.tr,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ],
                           ),
+                        ),
+                        if (hasKey) ...[
+                          const SizedBox(height: 10),
+                          Container(height: 1, color: AppTheme.border(context)),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: AlignmentDirectional.centerEnd,
+                            child: shadcn.GhostButton(
+                              size: shadcn.ButtonSize.small,
+                              onPressed: enabled ? () => _replaceKey('') : null,
+                              leading: const AppIcon(AppIcons.x, size: 14),
+                              child: Text('清空私钥'.tr),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),

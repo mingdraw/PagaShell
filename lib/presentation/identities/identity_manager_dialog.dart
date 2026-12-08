@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -6,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/identities/identity_controller.dart';
+import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
@@ -15,6 +17,7 @@ import '../components/app_text_form_field.dart';
 import '../navigation/app_navigation.dart';
 import '../theme/app_theme.dart';
 import 'identity_edit_dialog.dart';
+import 'public_key_deploy_dialog.dart';
 
 /// 凭证管理：查看 / 检索 / 新建 / 编辑 / 删除可复用的登录凭证。
 Future<void> showIdentityManagerDialog(BuildContext context) {
@@ -172,6 +175,27 @@ class _IdentityManagerDialogState extends State<_IdentityManagerDialog> {
                                 trailing: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
+                                    if (identity.serviceType ==
+                                            ServiceType.ssh &&
+                                        identity.authType ==
+                                            AuthType.privateKey)
+                                      AppIconButton(
+                                        key: ValueKey(
+                                          'identity-manager-deploy-${identity.id}',
+                                        ),
+                                        semanticLabel: '部署公钥'.tr,
+                                        tooltip: '部署公钥'.tr,
+                                        icon: const AppIcon(
+                                          AppIcons.upload,
+                                          size: 16,
+                                        ),
+                                        onPressed: () => unawaited(
+                                          openPublicKeyDeployFromDialog(
+                                            context,
+                                            initialIdentity: identity,
+                                          ),
+                                        ),
+                                      ),
                                     AppIconButton(
                                       semanticLabel: '编辑凭证'.tr,
                                       tooltip: '编辑'.tr,

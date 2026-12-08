@@ -7,7 +7,7 @@ import '../../domain/entities/host.dart';
 import '../../domain/gateways/gateway_chain.dart';
 import '../components/app_icon.dart';
 import '../components/app_select_field.dart';
-import '../components/app_tree_select_popup.dart';
+import '../components/connection_tree_select_popup.dart';
 import '../theme/app_theme.dart';
 
 /// 只保存网关 ID；空值表示直接连接，弹层展开状态与侧栏独立。
@@ -70,62 +70,32 @@ class GatewaySelectField extends StatelessWidget {
             ),
           ),
       ],
-      popupBuilder: (_) {
-        final folders = Get.find<GatewayFolderController>();
-        return AppTreeSelectPopup(
-          keyPrefix: 'gateway',
-          folderIcon: AppIcons.folder,
-          initialExpanded: folders.expanded,
-          selectedFolderId: Get.find<GatewayController>().hosts
-              .where((gateway) => gateway.id == value)
-              .firstOrNull
-              ?.folderId,
-          parentOfFolder: (id) => folders.byId(id)?.parentId,
-          childrenOf: (parent) {
-            final liveGateways = Get.find<GatewayController>().hosts;
-            return [
-              for (final node
-                  in Get.find<GatewayTreeController>().snapshot.childrenOf(
-                    parent,
-                  ))
-                if (node.isFolder)
-                  AppTreeSelectNode(
-                    id: node.folder!.id,
-                    isFolder: true,
-                    child: Text(
-                      node.folder!.name,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  )
-                else if (!excludedGatewayIds.contains(node.host!.id))
-                  AppTreeSelectNode(
-                    id: node.host!.id,
-                    child: _GatewayLabel(
-                      gateway: node.host!,
-                      allGateways: liveGateways,
-                      showChain: showChainInLabel,
-                    ),
-                  ),
-            ];
-          },
-          leadingBuilder: () {
-            final liveGateways = Get.find<GatewayController>().hosts;
-            final unavailable =
-                value != null &&
-                (describeGatewayChain(value!, liveGateways).error != null ||
-                    excludedGatewayIds.contains(value));
-            return [
-              if (unavailable)
-                // 再次选择失效或不可用值，通过 canUnselect 清除绑定。
-                shadcn.SelectItemButton<String>(
-                  key: const ValueKey('gateway-clear-unavailable'),
-                  value: value!,
-                  child: Text('取消网关绑定（直接连接）'.tr),
-                ),
-            ];
-          },
-        );
-      },
+      popupBuilder: (_) => ConnectionTreeSelectPopup.gateways(
+        keyPrefix: 'gateway',
+        selectedId: value,
+        excludedIds: excludedGatewayIds,
+        showEmptyFolders: true,
+        itemBuilder: (gateway) => _GatewayLabel(
+          gateway: gateway,
+          allGateways: gateways,
+          showChain: showChainInLabel,
+        ),
+        leadingBuilder: () {
+          final unavailable =
+              value != null &&
+              (describeGatewayChain(value!, gateways).error != null ||
+                  excludedGatewayIds.contains(value));
+          return [
+            if (unavailable)
+              // 再次选择失效或不可用值，通过 canUnselect 清除绑定。
+              shadcn.SelectItemButton<String>(
+                key: const ValueKey('gateway-clear-unavailable'),
+                value: value!,
+                child: Text('取消网关绑定（直接连接）'.tr),
+              ),
+          ];
+        },
+      ),
       onChanged: onChanged,
       validator: (_) {
         if (selectedError != null) return selectedError.tr;

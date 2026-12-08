@@ -123,7 +123,8 @@ class SessionController extends GetxController {
     final next = <(String, bool), HostSessionActivity>{};
     for (final session in snapshot) {
       if (session.kind == SessionKind.settings ||
-          session.kind == SessionKind.localTerminal) {
+          session.kind == SessionKind.localTerminal ||
+          session.kind == SessionKind.publicKeyDeploy) {
         continue;
       }
       final key = (session.host.id, session.kind == SessionKind.dynamicProxy);
@@ -883,6 +884,9 @@ class SessionController extends GetxController {
     if (kind == SessionKind.portForward || kind == SessionKind.dynamicProxy) {
       throw ArgumentError('请通过端口转发页签手动启动');
     }
+    if (kind == SessionKind.publicKeyDeploy) {
+      throw ArgumentError('请通过公钥部署入口打开标签');
+    }
     if ((kind == SessionKind.containerTerminal ||
             kind == SessionKind.containerLogs) &&
         (dockerTarget == null || host.isDesktop)) {
@@ -944,6 +948,7 @@ class SessionController extends GetxController {
 
   static const globalDynamicProxySessionId = 'global:dynamic-proxy';
   static const globalPortForwardSessionId = 'global:port-forward';
+  static const globalPublicKeyDeploySessionId = 'global:public-key-deploy';
   static const settingsSessionId = 'global:settings';
 
   /// 打开或切换到应用唯一的设置标签。普通入口保留当前分类。
@@ -968,7 +973,7 @@ class SessionController extends GetxController {
 
   void selectSettingsTab(SettingsTab tab) => settingsTab.value = tab;
 
-  /// 打开或切换到全应用唯一的「端口转发中心」标签页。
+  /// 打开或切换到全应用唯一的「端口转发」标签页。
   /// 关闭该标签仅关闭视图，不会停止后台运行的端口转发。
   String openGlobalPortForward() {
     final existing = _find(globalPortForwardSessionId);
@@ -982,7 +987,7 @@ class SessionController extends GetxController {
         id: globalPortForwardSessionId,
         host: Host(
           id: globalPortForwardSessionId,
-          name: '端口转发中心',
+          name: '端口转发',
           hostname: '127.0.0.1',
           username: '',
         ),
@@ -994,7 +999,33 @@ class SessionController extends GetxController {
     return globalPortForwardSessionId;
   }
 
-  /// 打开或切换到全应用唯一的「动态代理中心」标签页。
+  /// 打开或切换到全应用唯一的「公钥部署」标签页。
+  /// 关闭该标签仅关闭视图，不会中止后台正在进行的公钥部署任务。
+  String openGlobalPublicKeyDeploy() {
+    final existing = _find(globalPublicKeyDeploySessionId);
+    if (existing != null) {
+      activate(existing.id);
+      return existing.id;
+    }
+    _runtimes[globalPublicKeyDeploySessionId] = _SessionRuntime();
+    sessions.add(
+      const Session(
+        id: globalPublicKeyDeploySessionId,
+        host: Host(
+          id: globalPublicKeyDeploySessionId,
+          name: '公钥部署',
+          hostname: '',
+          username: '',
+        ),
+        kind: SessionKind.publicKeyDeploy,
+        phase: SessionPhase.closed,
+      ),
+    );
+    _selectSession(globalPublicKeyDeploySessionId);
+    return globalPublicKeyDeploySessionId;
+  }
+
+  /// 打开或切换到全应用唯一的「动态代理」标签页。
   /// 关闭该标签仅关闭视图，不会停止后台运行的全局动态代理。
   String openGlobalDynamicProxy() {
     final existing = _find(globalDynamicProxySessionId);
@@ -1008,7 +1039,7 @@ class SessionController extends GetxController {
         id: globalDynamicProxySessionId,
         host: Host(
           id: globalDynamicProxySessionId,
-          name: '动态代理中心',
+          name: '动态代理',
           hostname: '127.0.0.1',
           username: '',
         ),
@@ -1392,6 +1423,7 @@ class SessionController extends GetxController {
         session == null ||
         session.kind == SessionKind.portForward ||
         session.kind == SessionKind.dynamicProxy ||
+        session.kind == SessionKind.publicKeyDeploy ||
         session.kind == SessionKind.settings ||
         _runtimes[id]?.credentials == null) {
       return false;
@@ -1598,6 +1630,7 @@ class SessionController extends GetxController {
         session == null ||
         session.kind == SessionKind.portForward ||
         session.kind == SessionKind.dynamicProxy ||
+        session.kind == SessionKind.publicKeyDeploy ||
         session.kind == SessionKind.settings ||
         session.phase != SessionPhase.failed ||
         review == null ||
@@ -2485,7 +2518,8 @@ class SessionController extends GetxController {
       );
     }
     _runtimes[id]?.cancelPending();
-    if (session.kind == SessionKind.settings) {
+    if (session.kind == SessionKind.settings ||
+        session.kind == SessionKind.publicKeyDeploy) {
       _forgetClosedRuntime(id);
       return;
     }
@@ -2527,7 +2561,10 @@ class SessionController extends GetxController {
     Session session, {
     bool keepTerminal = false,
   }) async {
-    if (session.kind == SessionKind.settings) return;
+    if (session.kind == SessionKind.settings ||
+        session.kind == SessionKind.publicKeyDeploy) {
+      return;
+    }
     if (session.kind == SessionKind.containerLogs) {
       final runtime = _runtimes[session.id];
       try {

@@ -3,13 +3,11 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/identities/identity_controller.dart';
-import '../../application/identities/identity_folder_controller.dart';
-import '../../application/identities/identity_tree_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../components/app_icon.dart';
 import '../components/app_select_field.dart';
-import '../components/app_tree_select_popup.dart';
+import '../components/connection_tree_select_popup.dart';
 import '../theme/app_theme.dart';
 
 /// 表单只保存凭证 ID；弹层的展开状态与侧栏独立。
@@ -54,38 +52,14 @@ class IdentitySelectField extends StatelessWidget {
                 child: _IdentityLabel(identity: identity),
               ),
           ],
-          popupBuilder: (_) {
-            final folders = Get.find<IdentityFolderController>();
-            return AppTreeSelectPopup(
-              keyPrefix: 'identity',
-              folderIcon: AppIcons.folderKey,
-              initialExpanded: folders.expanded,
-              selectedFolderId: Get.find<IdentityController>()
-                  .byId(selected)
-                  ?.folderId,
-              parentOfFolder: (id) => folders.byId(id)?.parentId,
-              childrenOf: (parent) => [
-                for (final node
-                    in Get.find<IdentityTreeController>().snapshot.childrenOf(
-                      parent,
-                    ))
-                  if (node.isFolder)
-                    AppTreeSelectNode(
-                      id: node.folder!.id,
-                      isFolder: true,
-                      child: Text(
-                        node.folder!.name,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    )
-                  else if (_supported(node.identity!))
-                    AppTreeSelectNode(
-                      id: node.identity!.id,
-                      child: _IdentityLabel(identity: node.identity!),
-                    ),
-              ],
-            );
-          },
+          popupBuilder: (_) => ConnectionTreeSelectPopup.identities(
+            keyPrefix: 'identity',
+            serviceType: serviceType,
+            authTypes: passwordOnly ? const {AuthType.password} : null,
+            showEmptyFolders: true,
+            selectedId: selected,
+            itemBuilder: (identity) => _IdentityLabel(identity: identity),
+          ),
           onChanged: onChanged,
           validator: (id) => identities.any((identity) => identity.id == id)
               ? null

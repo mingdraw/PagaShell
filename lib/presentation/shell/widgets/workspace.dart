@@ -18,6 +18,7 @@ import '../../components/app_icon_button.dart';
 import '../../components/app_list_row.dart';
 import '../../forward/port_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
+import '../../identities/public_key_deploy_center_panel.dart';
 import '../../localization/app_translations.dart';
 import '../../proxy/dynamic_proxy_center_panel.dart';
 import '../../proxy/dynamic_proxy_panel.dart';
@@ -552,6 +553,9 @@ class _SessionView extends StatelessWidget {
     }
     if (session.kind == SessionKind.portForward) {
       return const PortForwardCenterPanel();
+    }
+    if (session.kind == SessionKind.publicKeyDeploy) {
+      return const PublicKeyDeployCenterPanel();
     }
     if (session.kind == SessionKind.dynamicProxy) {
       if (session.id == SessionController.globalDynamicProxySessionId) {

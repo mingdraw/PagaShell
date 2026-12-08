@@ -88,10 +88,13 @@ void main() {
         const ValueKey('global-forward-header-button'),
       );
       final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
+      final deploy = find.byKey(
+        const ValueKey('global-public-key-deploy-header-button'),
+      );
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
       final agentBounds = tester.getRect(agentButton);
       final settingsBounds = tester.getRect(settingsButton);
-      final leftButtons = [sidebarToggle, forward, proxy];
+      final leftButtons = [sidebarToggle, forward, proxy, deploy];
       final leftBounds = leftButtons.map(tester.getRect).toList();
       for (final bounds in [...leftBounds, agentBounds, settingsBounds]) {
         expect(bounds.top, 4);
@@ -104,7 +107,7 @@ void main() {
       for (var i = 1; i < leftBounds.length; i++) {
         expect(leftBounds[i].left, leftBounds[i - 1].right);
       }
-      for (final button in [forward, proxy, settingsButton]) {
+      for (final button in [forward, proxy, deploy, settingsButton]) {
         expect(button, findsOneWidget);
         await tester.drag(button, const Offset(40, 0));
       }
@@ -128,6 +131,7 @@ void main() {
         settingsButton: '设置',
         forward: '端口转发：未运行',
         proxy: '动态代理：未运行',
+        deploy: '公钥部署',
       }.entries) {
         final iconButton = find.descendant(
           of: entry.key,
@@ -183,7 +187,9 @@ void main() {
       sessions.activate('animated-sidebar');
       await tester.pumpAndSettle();
       final toggle = find.byKey(const ValueKey('sidebar-toggle'));
-      final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
+      final deploy = find.byKey(
+        const ValueKey('global-public-key-deploy-header-button'),
+      );
       final sessionList = findAppIconButton('会话列表');
       final fill = find.byKey(const ValueKey('sidebar-toggle-fill'));
       final fade = find.descendant(
@@ -206,7 +212,7 @@ void main() {
         expect(opacity(), greaterThan(0));
         expect(opacity(), lessThan(1));
         expect(tester.state(fill), same(fillState));
-        final toolbarRight = tester.getRect(proxy).right;
+        final toolbarRight = tester.getRect(deploy).right;
         expect(
           tester.getRect(sessionList).left,
           greaterThanOrEqualTo(toolbarRight - 0.5),
@@ -377,8 +383,8 @@ void main() {
         final settingsButton = tester.getRect(
           find.byKey(const ValueKey('app-settings-button')),
         );
-        final proxyButton = tester.getRect(
-          find.byKey(const ValueKey('global-proxy-header-button')),
+        final deployButton = tester.getRect(
+          find.byKey(const ValueKey('global-public-key-deploy-header-button')),
         );
         expect(
           leftToggle.left,
@@ -416,7 +422,7 @@ void main() {
         );
         expect(
           tester.getRect(tab).left,
-          greaterThanOrEqualTo(proxyButton.right),
+          greaterThanOrEqualTo(deployButton.right),
         );
         expect(tester.getRect(tab).right, lessThanOrEqualTo(agentToggle.left));
         expect(findAppIconButton('显示侧边栏').hitTestable(), findsOneWidget);

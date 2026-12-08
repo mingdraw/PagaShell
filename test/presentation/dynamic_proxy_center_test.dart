@@ -259,6 +259,50 @@ void main() {
     );
   }
 
+  testWidgets('添加网关支持目录展开，选择后隐藏已加入网关及空目录', (tester) async {
+    final env = await pumpApp(tester);
+    final folders = Get.find<GatewayFolderController>();
+    final folder = await folders.create(name: '测试网关目录');
+    final gateways = Get.find<GatewayController>();
+    final gateway = gateways.hosts.firstWhere((host) => host.id == 'gw-b');
+    await gateways.save(gateway.copyWith(folderId: folder.id));
+    env.sessions.openGlobalDynamicProxy();
+    await tester.pumpAndSettle();
+
+    final addButton = find.byKey(const ValueKey('global-proxy-add-gateway'));
+    final popover = find.byKey(
+      const ValueKey('global-proxy-add-gateway-popover'),
+    );
+    final folderRow = find.byKey(
+      ValueKey('global-proxy-add-gateway-folder-${folder.id}'),
+    );
+    final option = find.byKey(const ValueKey('global-proxy-pick-gw-gw-b'));
+    await tester.tap(addButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(option, findsNothing);
+    await tester.tap(folderRow);
+    await tester.pump();
+    expect(popover, findsOneWidget);
+    expect(env.globalProxy.orderedGateways, isEmpty);
+    await tester.tap(option);
+    await tester.pumpAndSettle();
+    expect(popover, findsNothing);
+    expect(env.globalProxy.orderedGateways.map((host) => host.id), ['gw-b']);
+    expect(folders.expanded, isEmpty);
+
+    await tester.tap(addButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(folderRow, findsNothing);
+    expect(
+      find.byKey(const ValueKey('global-proxy-pick-gw-gw-a')),
+      findsOneWidget,
+    );
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('顶栏打开动态代理中心默认为空，支持从侧栏拖入网关、独立保存规则、冲突提示、拖拽排序、移出与关标签保活', (
     tester,
   ) async {
@@ -290,7 +334,7 @@ void main() {
       findsNothing,
     );
 
-    // 点击顶栏动态代理按钮直接打开「动态代理中心」页签，不再弹出悬浮窗。
+    // 点击顶栏动态代理按钮直接打开「动态代理」页签，不再弹出悬浮窗。
     await tester.tap(proxyButton);
     await tester.pumpAndSettle();
     expect(
@@ -302,9 +346,7 @@ void main() {
       env.sessions.activeSessionId.value,
       SessionController.globalDynamicProxySessionId,
     );
-    // 页签标题与面板标题均展示「动态代理中心」，不再显示旧标题「动态代理」。
-    expect(find.text('动态代理中心'), findsNWidgets(2));
-    expect(find.text('动态代理'), findsNothing);
+    expect(find.text('动态代理'), findsNWidgets(2));
 
     // 默认没有已加入的网关，展示侧栏拖入空态提示。
     expect(env.globalProxy.orderedGateways, isEmpty);

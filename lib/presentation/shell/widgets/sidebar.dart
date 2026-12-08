@@ -15,6 +15,7 @@ import '../../../application/hosts/host_tree_controller.dart';
 import '../../../application/identities/identity_controller.dart';
 import '../../../application/identities/identity_folder_controller.dart';
 import '../../../application/identities/identity_tree_controller.dart';
+import '../../../application/identities/public_key_deploy_controller.dart';
 import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart' show SessionKind;
 import '../../../application/session/session_controller.dart';
@@ -37,6 +38,7 @@ import '../../configuration/configuration_transfer_dialog.dart';
 import '../../folders/folder_dialogs.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../identities/identity_edit_dialog.dart';
+import '../../identities/public_key_deploy_dialog.dart';
 import '../../navigation/app_notice.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
@@ -857,6 +859,18 @@ class _IdentityTileState extends State<_IdentityTile> {
 
   Future<void> _onAction(String action) async {
     switch (action) {
+      case 'deploy-public-key':
+        if (Get.isRegistered<PublicKeyDeployController>() &&
+            Get.isRegistered<SessionController>()) {
+          Get.find<PublicKeyDeployController>().openDeployCenter(
+            initialIdentity: widget.identity,
+          );
+        } else {
+          await showPublicKeyDeployDialog(
+            context,
+            initialIdentity: widget.identity,
+          );
+        }
       case 'edit':
         await showIdentityEditDialog(context, identity: widget.identity);
       case 'copy':
@@ -876,6 +890,9 @@ class _IdentityTileState extends State<_IdentityTile> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final identity = widget.identity;
     final actions = [
+      if (identity.serviceType == ServiceType.ssh &&
+          identity.authType == AuthType.privateKey)
+        ('deploy-public-key', '部署公钥'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1022,6 +1039,18 @@ class _HostTileState extends State<_HostTile> {
             ),
           );
         }
+      case 'deploy-public-key':
+        if (Get.isRegistered<PublicKeyDeployController>() &&
+            Get.isRegistered<SessionController>()) {
+          Get.find<PublicKeyDeployController>().openDeployCenter(
+            initialSourceHost: widget.host,
+          );
+        } else {
+          await showPublicKeyDeployDialog(
+            context,
+            initialSourceHost: widget.host,
+          );
+        }
       case 'edit':
         await showHostEditDialog(
           context,
@@ -1054,6 +1083,7 @@ class _HostTileState extends State<_HostTile> {
       if (!widget.gateway) ('new-session', '新建会话'.tr),
       if (!widget.gateway && !host.isDesktop) ('open-transfer', '文件传输'.tr),
       if (!widget.gateway && !host.isDesktop) ('port-forward', '端口转发'.tr),
+      if (!widget.gateway && !host.isDesktop) ('deploy-public-key', '公钥部署'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),

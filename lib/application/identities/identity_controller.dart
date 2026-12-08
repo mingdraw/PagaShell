@@ -8,6 +8,7 @@ import '../../domain/entities/identity.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/repositories/identity_tree_repository.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/vault/secret_store.dart';
 
 /// 凭证控制器：管理可复用的密码或私钥登录身份。
@@ -19,13 +20,17 @@ class IdentityController extends GetxController {
     required this._repository,
     required this._secretStore,
     this._privateKeyValidator,
+    this._keyGenerator,
     this._treeRepository,
   });
 
   final IdentityRepository _repository;
   final SecretStore _secretStore;
   final PrivateKeyValidator? _privateKeyValidator;
+  final SshKeyGenerator? _keyGenerator;
   final IdentityTreeRepository? _treeRepository;
+
+  bool get canGenerateKeyPair => _keyGenerator != null;
 
   final RxList<Identity> identities = <Identity>[].obs;
 
@@ -119,6 +124,65 @@ class IdentityController extends GetxController {
       folderId,
       ServiceType.ssh,
     );
+  }
+
+  /// 在本地离线生成新的 SSH 密钥对（私钥仅存于内存，由调用方决定是否保存为凭证）。
+  Future<GeneratedSshKeyPair> generateKeyPair({
+    required SshKeyAlgorithm algorithm,
+    String comment = '',
+    String? passphrase,
+  }) async {
+    final generator = _keyGenerator;
+    if (generator == null) {
+      throw const SshEngineException('当前引擎不支持生成 SSH 密钥对');
+    }
+    final normalizedPassphrase = passphrase == null || passphrase.isEmpty
+        ? null
+        : passphrase;
+    return generator.generateKeyPair(
+      algorithm: algorithm,
+      comment: comment.trim(),
+      passphrase: normalizedPassphrase,
+    );
+  }
+
+  /// 从私钥内容离线派生 OpenSSH 公钥与指纹摘要（不返回私钥原文）。
+  Future<SshPublicKeyInfo> derivePublicKey(
+    String privateKey, {
+    String? passphrase,
+  }) async {
+    final generator = _keyGenerator;
+    if (generator == null) {
+      throw const SshEngineException('当前引擎不支持解析 SSH 公钥');
+    }
+    final key = privateKey.trim();
+    if (key.isEmpty) {
+      throw const SshEngineException('请导入或粘贴私钥');
+    }
+    final normalizedPassphrase = passphrase == null || passphrase.isEmpty
+        ? null
+        : passphrase;
+    return generator.derivePublicKey(key, passphrase: normalizedPassphrase);
+  }
+
+  /// 读取已保存的 SSH 私钥凭证并离线派生公钥摘要；不向调用方返回私钥内容。
+  Future<SshPublicKeyInfo> derivePublicKeyOf(Identity identity) async {
+    if (identity.serviceType != ServiceType.ssh ||
+        identity.authType != AuthType.privateKey) {
+      throw const SshEngineException('仅 SSH 私钥凭证支持查看或部署公钥');
+    }
+    if (_keyGenerator == null) {
+      throw const SshEngineException('当前引擎不支持解析 SSH 公钥');
+    }
+    final credentials = await credentialsOf(identity);
+    final privateKey = credentials?.privateKey;
+    if (credentials == null ||
+        credentials.authType != AuthType.privateKey ||
+        privateKey == null ||
+        privateKey.trim().isEmpty) {
+      throw const SshEngineException('所选私钥凭证的密文缺失，请重新编辑并导入私钥');
+    }
+    return derivePublicKey(privateKey, passphrase: credentials.passphrase);
   }
 
   Future<String> _encodePrivateKey(

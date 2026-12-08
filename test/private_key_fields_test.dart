@@ -254,4 +254,30 @@ void main() {
     expect(saves, 0);
     expect(privateKey.text, isEmpty);
   });
+
+  testWidgets('未载入私钥且无保存私钥时隐藏导出与清空操作，载入后展示', (tester) async {
+    await mount(tester);
+    expect(find.byKey(const ValueKey('export-private-key')), findsNothing);
+    expect(find.text('清空私钥'), findsNothing);
+
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      return call.method == 'Clipboard.getData'
+          ? {'text': 'loaded-private-key'}
+          : null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.tap(find.byKey(const ValueKey('paste-private-key')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('export-private-key')), findsOneWidget);
+    expect(find.text('清空私钥'), findsOneWidget);
+
+    await tester.tap(find.text('清空私钥'));
+    await tester.pumpAndSettle();
+    expect(privateKey.text, isEmpty);
+    expect(find.byKey(const ValueKey('export-private-key')), findsNothing);
+  });
 }

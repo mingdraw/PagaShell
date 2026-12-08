@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
@@ -140,12 +141,14 @@ void main() {
     await gateways.savePassword(jumpGw.id, 'gw-secret');
 
     final hosts = Get.find<HostController>();
-    const svcA = Host(
+    final folder = await Get.find<FolderController>().create(name: '研发服务目录');
+    final svcA = Host(
       id: 'svc-a',
       name: '研发数据库机',
       hostname: 'db-dev.example.test',
       username: 'ops',
       gatewayId: 'gw-jump',
+      folderId: folder.id,
     );
     const svcB = Host(
       id: 'svc-b',
@@ -153,13 +156,14 @@ void main() {
       hostname: 'app-qa.example.test',
       username: 'ops',
     );
-    const svcRdp = Host(
+    final svcRdp = Host(
       id: 'svc-rdp',
       name: 'Windows 桌面',
       hostname: 'win.example.test',
       port: 3389,
       username: 'admin',
       serviceType: ServiceType.rdp,
+      folderId: folder.id,
     );
     await hosts.save(svcA);
     await hosts.savePassword(svcA.id, 'svc-a-secret');
@@ -201,7 +205,7 @@ void main() {
     await tester.tap(forwardButton);
     await tester.pumpAndSettle();
     expect(find.byType(PortForwardCenterPanel), findsOneWidget);
-    expect(find.text('端口转发中心'), findsNWidgets(2));
+    expect(find.text('端口转发'), findsNWidgets(2));
     expect(globalForward.orderedServices, isEmpty);
     expect(find.text('从左侧「服务」栏拖拽 SSH 服务到此处'), findsOneWidget);
 
@@ -215,16 +219,29 @@ void main() {
     );
     expect(popover, findsOneWidget);
     expect(tester.getRect(popover).width, inInclusiveRange(200, 280));
+    final folderRow = find.byKey(
+      ValueKey('global-forward-add-service-folder-${folder.id}'),
+    );
+    final svcAOption = find.byKey(
+      const ValueKey('global-forward-pick-svc-svc-a'),
+    );
+    expect(svcAOption, findsNothing);
+    await tester.tap(folderRow);
+    await tester.pump();
     expect(
       find.byKey(const ValueKey('global-forward-pick-svc-svc-rdp')),
       findsNothing,
     );
-    await tester.tap(
-      find.byKey(const ValueKey('global-forward-pick-svc-svc-a')),
-    );
+    await tester.tap(svcAOption);
     await tester.pumpAndSettle();
     expect(globalForward.orderedServices.map((h) => h.id), ['svc-a']);
     expect(find.text('经 研发跳板'), findsOneWidget);
+    await tester.tap(addButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(folderRow, findsNothing);
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
 
     // 从侧栏悬停点击 svc-b 的快捷端口转发按钮，自动加入并定位展开 svc-b。
     await mouse.moveTo(

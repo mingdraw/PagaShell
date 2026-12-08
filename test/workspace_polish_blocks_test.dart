@@ -325,7 +325,7 @@ void main() {
     const gateway = Host(id: 'gw-1', name: 'bastion', hostname: '10.0.0.2');
     sessions.openGlobalPortForward();
     await tester.pumpAndSettle();
-    expect(find.text('端口转发中心'), findsNWidgets(2));
+    expect(find.text('端口转发'), findsNWidgets(2));
 
     sessions.openProxy(gateway);
     await tester.pumpAndSettle();

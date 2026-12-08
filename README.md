@@ -1,6 +1,6 @@
 # PagaShell
 
-PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理中心、端口转发中心、Linux 运维工具箱与 AI Agent / 本地 MCP 服务**——所有配置与凭据均保存在本机，无需注册账号。
+PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理、端口转发、Linux 运维工具箱与 AI Agent / 本地 MCP 服务**——所有配置与凭据均保存在本机，无需注册账号。
 
 [下载最新版](https://github.com/mingdraw/PagaShell/releases/latest) · [使用指南](docs/user-guide.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/mingdraw/PagaShell/issues)
 
@@ -35,18 +35,18 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
   <img src="docs/images/ops-docker.png" alt="Docker 管理侧板与容器详情检查器" width="49%" />
 </p>
 
-### 3. 全局动态代理中心 & 端口转发中心
+### 3. 全局动态代理 & 端口转发
 
-- **全局动态代理中心**：顶栏与系统托盘直达，全应用统一提供本地 **HTTP(S)** 与 **SOCKS5** 入口，**关闭页签后仍在后台持续运行**。
+- **全局动态代理**：顶栏与系统托盘直达，全应用统一提供本地 **HTTP(S)** 与 **SOCKS5** 入口，**关闭页签后仍在后台持续运行**。
   - **多网关优先级分流**：可同时接入多个 **SSH 网关** 与 **[Page 网关](docs/page-gateway.md)**，通过拖拽调整匹配优先级。
   - **规则管理与热更新**：支持逐条或批量编辑（域名全匹配、前缀、后缀与 IP/CIDR），自动高亮被高优先级覆盖的冲突规则，支持「测试路由」预览命中结果；运行中支持热更新网关、规则与接管方式，无需重连。
   - **失败封闭策略**：某条网关断线时，命中该网关的流量立即返回错误，绝不静默回退直连或串流，并支持在中心单独重连。
   - **系统代理串联与原生虚拟网卡（TUN）**：支持接管系统代理并**串联已有手动系统代理**（停止时还原）；亦可在中心按需安装原生虚拟网卡驱动（Windows Wintun / macOS utun / Linux TUN），配合**分域 DNS** 让未配置代理的终端或客户端透明访问内网域名。
   - **外部客户端联合导出**：支持一键导出 **Clash 扩展脚本** 与 **v2rayN 扩展配置（V2Ray/Xray JSON）**。
-- **端口转发中心**：按 SSH 服务集中管理本地端口映射，支持跨服务搜索与本地端口冲突检测、单服务卡片独立启停，关闭中心页签后转发同样在后台持续运行。
+- **端口转发**：按 SSH 服务集中管理本地端口映射，支持跨服务搜索与本地端口冲突检测、单服务卡片独立启停，关闭页签后转发同样在后台持续运行。
 
 <p align="center">
-  <img src="docs/images/dynamic-proxy-center.png" alt="全局动态代理中心（浅色主题）" width="100%" />
+  <img src="docs/images/dynamic-proxy-center.png" alt="全局动态代理（浅色主题）" width="100%" />
 </p>
 
 ### 4. 双栏 SFTP 文件传输
@@ -110,7 +110,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 | --- | --- |
 | 快速上手与完整操作 | [使用指南](docs/user-guide.md) |
 | 远程桌面 | [RDP 远程桌面](docs/rdp-service.md) · [VNC 与 macOS 屏幕共享](docs/vnc-service.md) |
-| 内网代理与转发 | [全局动态代理中心](docs/dynamic-proxy.md) · [Page 网关部署](docs/page-gateway.md) |
+| 内网代理与转发 | [全局动态代理](docs/dynamic-proxy.md) · [Page 网关部署](docs/page-gateway.md) |
 | AI 与外部工具集成 | [Agent 配置、会话引用与本地 MCP 服务](docs/ai-agent.md) |
 | 本机管理与升级 | [配置导入导出与私钥导出](docs/configuration-transfer.md) · [软件更新](docs/software-updates.md) |
 

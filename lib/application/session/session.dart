@@ -48,6 +48,7 @@ enum SessionKind {
   portForward,
   dynamicProxy,
   remoteDesktop,
+  publicKeyDeploy,
   settings;
 
   bool get isInteractiveTerminal =>
@@ -84,7 +85,11 @@ class Session {
   final String? loginUsername;
 
   String get address {
-    if (kind == SessionKind.localTerminal) return '';
+    if (kind == SessionKind.localTerminal ||
+        kind == SessionKind.settings ||
+        kind == SessionKind.publicKeyDeploy) {
+      return '';
+    }
     final username = loginUsername ?? host.username;
     final user = username.isEmpty ? '' : '$username@';
     final showPort = host.serviceType != ServiceType.ssh || host.port != 22;

@@ -30,6 +30,7 @@ import '../../domain/ssh/network_ports.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/terminal/terminal_frame.dart';
 import '../../domain/vnc/vnc_engine.dart';
 import '../../src/rust/api/agent_ops.dart' as agent;
@@ -40,6 +41,7 @@ import '../../src/rust/api/network_ports.dart' as network_ports;
 import '../../src/rust/api/page.dart' as page;
 import '../../src/rust/api/proxy.dart' as proxy;
 import '../../src/rust/api/ssh.dart' as rust;
+import '../../src/rust/api/ssh_keys.dart' as ssh_keys;
 import '../../src/rust/api/vnc.dart' as vnc;
 import '../terminal/rust_terminal_frame.dart';
 import 'docker_parser.dart';
@@ -69,6 +71,7 @@ class RustSshEngine
     implements
         SshEngine,
         PrivateKeyValidator,
+        SshKeyGenerator,
         DynamicProxyEngine,
         GlobalDynamicProxyEngine {
   const RustSshEngine();
@@ -226,6 +229,55 @@ class RustSshEngine
         privateKey: privateKey,
         passphrase: passphrase,
       );
+    } on Object {
+      throw const SshEngineException('私钥格式无效或口令错误，请检查私钥与口令');
+    }
+  }
+
+  @override
+  Future<GeneratedSshKeyPair> generateKeyPair({
+    required SshKeyAlgorithm algorithm,
+    String comment = '',
+    String? passphrase,
+  }) async {
+    try {
+      final result = await ssh_keys.sshGenerateKeyPair(
+        algorithm: algorithm.wireId,
+        comment: comment,
+        passphrase: passphrase,
+      );
+      return GeneratedSshKeyPair(
+        privateKeyPem: result.privateKeyPem,
+        publicKeyOpenSsh: result.publicKeyOpenssh,
+        fingerprintSha256: result.fingerprintSha256,
+        algorithm: result.algorithm,
+        comment: result.comment,
+      );
+    } on AnyhowException catch (e) {
+      throw SshEngineException(e.message.split('\n').first);
+    } on Object {
+      throw const SshEngineException('生成 SSH 密钥对失败');
+    }
+  }
+
+  @override
+  Future<SshPublicKeyInfo> derivePublicKey(
+    String privateKey, {
+    String? passphrase,
+  }) async {
+    try {
+      final result = await ssh_keys.sshDerivePublicKey(
+        privateKey: privateKey,
+        passphrase: passphrase,
+      );
+      return SshPublicKeyInfo(
+        publicKeyOpenSsh: result.publicKeyOpenssh,
+        fingerprintSha256: result.fingerprintSha256,
+        algorithm: result.algorithm,
+        comment: result.comment,
+      );
+    } on AnyhowException catch (e) {
+      throw SshEngineException(e.message.split('\n').first);
     } on Object {
       throw const SshEngineException('私钥格式无效或口令错误，请检查私钥与口令');
     }
@@ -1439,6 +1491,7 @@ class _RustEngineSession
         DockerComposeActions,
         DockerTerminalSource,
         PortForwardSession,
+        PublicKeyDeploySession,
         TerminalDirectorySource,
         TerminalScreenSource {
   _RustEngineSession(this._sessionId);
@@ -2085,6 +2138,63 @@ class _RustEngineSession
   Future<void> changeMode(String path, int mode) => _guard(
     () => rust.sftpChmod(sessionId: _sessionId, path: path, mode: mode),
   );
+
+  @override
+  Future<PublicKeyDeployStatus> deployPublicKey(String publicKey) =>
+      _guard(() async {
+        if (_closed) throw const SshEngineException('SSH 会话已关闭，请重新连接');
+        final status = await ssh_keys.sshDeployPublicKey(
+          sessionId: _sessionId,
+          publicKey: publicKey,
+        );
+        return switch (status) {
+          'deployed' => PublicKeyDeployStatus.deployed,
+          'already_present' => PublicKeyDeployStatus.alreadyPresent,
+          _ => throw const SshEngineException('远端公钥部署返回了无法识别的结果'),
+        };
+      });
+
+  @override
+  Future<List<RemotePublicKeyEntry>> listRemotePublicKeys() => _guard(() async {
+    if (_closed) throw const SshEngineException('SSH 会话已关闭，请重新连接');
+    final entries = await ssh_keys.sshListRemotePublicKeys(
+      sessionId: _sessionId,
+    );
+    return [
+      for (final entry in entries)
+        RemotePublicKeyEntry(
+          fileName: entry.fileName,
+          remotePath: entry.remotePath,
+          publicKeyOpenSsh: entry.publicKeyOpenssh,
+          fingerprintSha256: entry.fingerprintSha256,
+          algorithm: entry.algorithm,
+          comment: entry.comment,
+        ),
+    ];
+  });
+
+  @override
+  Future<RemotePublicKeyEntry> generateRemoteKeyPair({
+    required SshKeyAlgorithm algorithm,
+    String? fileName,
+    String comment = '',
+  }) => _guard(() async {
+    if (_closed) throw const SshEngineException('SSH 会话已关闭，请重新连接');
+    final entry = await ssh_keys.sshGenerateRemoteKeyPair(
+      sessionId: _sessionId,
+      algorithm: algorithm.wireId,
+      fileName: fileName,
+      comment: comment,
+    );
+    return RemotePublicKeyEntry(
+      fileName: entry.fileName,
+      remotePath: entry.remotePath,
+      publicKeyOpenSsh: entry.publicKeyOpenssh,
+      fingerprintSha256: entry.fingerprintSha256,
+      algorithm: entry.algorithm,
+      comment: entry.comment,
+    );
+  });
 
   /// 把 Rust 进度流包装为 domain 流：
   /// 监听方取消订阅（且传输未结束）时向 Rust 发取消指令，

@@ -12,6 +12,7 @@ import 'package:pagashell/application/hosts/host_tree_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/identities/identity_folder_controller.dart';
 import 'package:pagashell/application/identities/identity_tree_controller.dart';
+import 'package:pagashell/application/identities/public_key_deploy_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
@@ -38,6 +39,7 @@ import 'package:pagashell/domain/repositories/local_file_repository.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/ssh/ssh_public_key.dart';
 import 'package:pagashell/domain/terminal/local_terminal.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
@@ -64,6 +66,7 @@ class InMemoryBinding extends Bindings {
   InMemoryBinding({
     SettingsRepository? settingsRepository,
     this.sshEngine = const _StubEngine(),
+    this.sshKeyGenerator,
     this.localTerminalEngine,
     this.globalProxyEngine,
     this.rdpEngine,
@@ -83,6 +86,7 @@ class InMemoryBinding extends Bindings {
 
   final SettingsRepository settingsRepository;
   final SshEngine sshEngine;
+  final SshKeyGenerator? sshKeyGenerator;
   final LocalTerminalEngine? localTerminalEngine;
   final GlobalDynamicProxyEngine? globalProxyEngine;
   final RdpEngine? rdpEngine;
@@ -256,8 +260,24 @@ class InMemoryBinding extends Bindings {
         privateKeyValidator: sshEngine is PrivateKeyValidator
             ? sshEngine as PrivateKeyValidator
             : null,
+        keyGenerator:
+            sshKeyGenerator ??
+            (sshEngine is SshKeyGenerator
+                ? sshEngine as SshKeyGenerator
+                : null),
       ),
     );
+    final publicKeyDeploy = Get.put(
+      PublicKeyDeployController(
+        engine: sshEngine,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        knownHosts: knownHosts,
+        sessions: sessions,
+      ),
+    );
+    hosts.addHostRemovingHandler(publicKeyDeploy.handleHostRemoved);
     final credentialFolders = Get.put(
       IdentityFolderController(
         repository: identityFolders,
