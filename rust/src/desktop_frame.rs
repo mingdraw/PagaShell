@@ -182,7 +182,7 @@ impl FrameEncoder {
         self.snapshot_pixels(width, height, pixels, after, Some(layout), true)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub fn snapshot_native_opaque(
         &mut self,
         width: u16,

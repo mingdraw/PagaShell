@@ -125,7 +125,7 @@ impl Presenter {
         self.submit_pixels(frame, pixels, 0, 0)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub fn submit_bgra(&self, frame: &mut DesktopFrame, pixels: &[u8]) -> Result<(), ()> {
         self.submit_pixels(frame, pixels, 0, 1)
     }
