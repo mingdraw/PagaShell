@@ -140,7 +140,10 @@ class _Fixture {
     await target.create();
     await File('${target.path}\\version').writeAsString('old');
     await File('${source.path}\\version').writeAsString('new');
-    await File('assets/updater/install_windows.ps1').copy(script.path);
+    final installer = File.fromUri(
+      Platform.script.resolve('../../assets/updater/install_windows.ps1'),
+    );
+    await installer.copy(script.path);
     await file('fixture.zip').writeAsString('fixture archive');
     await writeConfig(parentPid: pid);
   }

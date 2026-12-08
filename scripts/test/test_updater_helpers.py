@@ -13,7 +13,7 @@ import unittest
 import zipfile
 
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 WINDOWS = sys.platform == "win32"
 WATCHER_START_TIMEOUT = 60 if WINDOWS else 15
 

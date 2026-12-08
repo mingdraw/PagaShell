@@ -39,7 +39,13 @@ flutter pub get --enforce-lockfile
 - Swift 或 Rust 原生代码、FFI 接口发生变化时，需要完整退出并重建；原生代码不能通过 Dart 热重载更新。修改 FFI 接口仍须按下面的版本生成桥接代码。
 - `Failed to foreground app; open returned 1` 是 Flutter 调用 macOS 前台化失败的提示；需结合后续 VM Service 是否连接成功判断，不能单凭这一行认定应用崩溃。
 
-代理绕过与重启范围的回归检查：`python3 -m unittest discover -s scripts/tests -p '*_test.py'`。实际调试验收仍需启动 Debug 应用，确认 VM Service 连接以及 `r` / `R` 的执行结果。
+从仓库根目录运行以下命令，验证调试启动和 Pub 镜像设置。
+
+```bash
+python3 -m unittest discover -s scripts/test -p '*_test.py'
+```
+
+实际调试验收仍需启动 Debug 应用，确认 VM Service 连接以及 `r` / `R` 的执行结果。
 
 ## 代码生成与检查
 

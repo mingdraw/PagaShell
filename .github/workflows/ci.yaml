@@ -266,7 +266,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: python scripts/test_updater_helpers.py
+      - run: python scripts/test/test_updater_helpers.py
 
   analyze-and-test:
     if: inputs.helpers_only != true && inputs.windows_proxy_only != true && inputs.windows_tun_only != true && inputs.windows_package_only != true

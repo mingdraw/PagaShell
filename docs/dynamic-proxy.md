@@ -65,7 +65,7 @@ PagaShell 安装包随附原生网卡组件，安装和卸载都在动态代理�
 在对应平台尚未安装虚拟网卡组件的隔离环境中，用管理员终端运行验收脚本。脚本会安装组件，检查默认路由接管、网关控制路由、分域 DNS、CONNECT 原始域名以及停止和进程中断后的清理，最后卸载组件。
 
 ```bash
-python3 scripts/test_tun_native.py --helper <助手可执行文件>
+python3 scripts/test/test_tun_native.py --helper <助手可执行文件>
 ```
 
 用验收包安装虚拟网卡，确认安装后仍未勾选。单独启用虚拟网卡时，用真实 SSH 或 Page 网关访问内网域名和 IP。再同时启用「系统代理」和「串联已有系统代理」，验证代理串联。Windows 上清除 TortoiseGit 的代理设置并拉取 HTTPS 仓库。保持原 VPN 或代理运行，分别验证规则与全局模式、IPv4 与 IPv6、未命中流量及停止后的还原，最后从面板卸载。

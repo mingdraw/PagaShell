@@ -105,10 +105,10 @@ jobs:
       - run: flutter --version
       - run: flutter pub get --enforce-lockfile
       - name: Verify update helper transactions
-        run: python scripts/test_updater_helpers.py
+        run: python scripts/test/test_updater_helpers.py
       - name: Verify Windows update launcher
         if: runner.os == 'Windows'
-        run: dart scripts/test_windows_update_launcher.dart
+        run: dart scripts/test/test_windows_update_launcher.dart
       - name: Validate version
         shell: bash
         run: python scripts/package_release.py --check-version "$RELEASE_TAG"
@@ -180,8 +180,8 @@ jobs:
           PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
           $targetArch = if ($env:PACKAGE_ARCH -eq 'amd64') { 'x64' } else { 'arm64' }
-          ./scripts/test_windows_close.ps1 -Executable "build/windows/$targetArch/runner/Release/pagashell.exe" `
-            -MaxVisibleMilliseconds 1500 -MaxExitMilliseconds 5000
+          dart scripts/test/test_windows_close.dart --executable "build/windows/$targetArch/runner/Release/pagashell.exe" `
+            --max-visible-milliseconds 1500 --max-exit-milliseconds 5000
       - uses: actions/upload-artifact@v4
         if: always() && runner.os == 'Windows'
         with:
