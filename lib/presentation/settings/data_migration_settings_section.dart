@@ -25,12 +25,10 @@ import 'settings_page_layout.dart';
 class DataMigrationSettingsSection extends StatefulWidget {
   const DataMigrationSettingsSection({
     super.key,
-    this.pickSshConfig,
     this.pickImportFiles,
     this.pickImportDirectory,
   });
 
-  final Future<XFile?> Function()? pickSshConfig;
   final Future<List<XFile>> Function(SshImportSource source)? pickImportFiles;
   final Future<String?> Function(SshImportSource source)? pickImportDirectory;
 
@@ -112,10 +110,6 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
 
   Future<List<XFile>> _pickFiles() async {
     if (widget.pickImportFiles case final pick?) return pick(_source);
-    if (widget.pickSshConfig case final legacyPick?) {
-      final file = await legacyPick();
-      return file == null ? const [] : [file];
-    }
     final initialDirectory = await _import.initialDirectoryFor(_source);
     if (_source.supportsMultipleFiles) {
       return openFiles(initialDirectory: initialDirectory);

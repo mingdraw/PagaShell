@@ -180,9 +180,10 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   final _pathFocus = FocusNode();
   final _filterController = TextEditingController();
   final _filterFocus = FocusNode();
-  late List<FileBrowserEntry> _sortedEntries;
+  late List<FileBrowserEntry> _orderedEntries;
+  late List<FileBrowserEntry> _visibleEntries;
   List<FileBrowserEntry>? _selectionSnapshot;
-  _FileSortField? _sortField = _FileSortField.name;
+  _FileSortField _sortField = _FileSortField.name;
   bool _sortAscending = true;
   bool _editingPath = false;
   bool _filtering = false;
@@ -191,7 +192,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   int _focusedIndex = 0;
   int? _collapseSelectionPointer;
   String? _externalHoverPath;
-  final _directoryDropKeys = <String, GlobalKey>{};
   final _fileListDropKey = GlobalKey();
   int? _selectionPointer;
   Offset? _selectionOrigin;
@@ -208,7 +208,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   String get sessionId => widget.sessionId;
   FileBrowserSide get side => widget.side;
   String get cwd => widget.cwd;
-  List<FileBrowserEntry> get entries => _sortedEntries;
+  List<FileBrowserEntry> get entries => _visibleEntries;
   bool get loading => widget.loading;
   String? get error => widget.error;
   VoidCallback get onRefresh => widget.onRefresh;
@@ -235,7 +235,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   @override
   void initState() {
     super.initState();
-    _rebuildSortedEntries();
+    _rebuildOrder();
     _scroll.addListener(_selectionScrolled);
     _focusListWhenActive();
   }
@@ -247,40 +247,46 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     });
   }
 
-  void _rebuildSortedEntries() {
-    _selectionSnapshot = null;
-    final query = _filterQuery.trim().toLowerCase();
-    final filtered = query.isEmpty
-        ? List.of(widget.entries)
-        : [
-            for (final entry in widget.entries)
-              if (entry.lowerName.contains(query)) entry,
-          ];
+  void _rebuildOrder() {
     final field = _sortField;
-    if (field == null) {
-      _sortedEntries = filtered;
-      return;
-    }
     int compareByName(FileBrowserEntry a, FileBrowserEntry b) {
       final lower = a.lowerName.compareTo(b.lowerName);
       return lower != 0 ? lower : a.name.compareTo(b.name);
     }
 
-    _sortedEntries = filtered
+    _orderedEntries = List<FileBrowserEntry>.of(widget.entries)
       ..sort((a, b) {
         if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-        final result = switch (field) {
-          _FileSortField.name => compareByName(a, b),
-          _FileSortField.size =>
-            a.size != b.size ? a.size.compareTo(b.size) : compareByName(a, b),
-          _FileSortField.modified => () {
-            final am = a.modified?.millisecondsSinceEpoch ?? -1;
-            final bm = b.modified?.millisecondsSinceEpoch ?? -1;
-            return am != bm ? am.compareTo(bm) : compareByName(a, b);
-          }(),
+        final primary = switch (field) {
+          _FileSortField.name => 0,
+          _FileSortField.size => a.size.compareTo(b.size),
+          _FileSortField.modified =>
+            (a.modified?.millisecondsSinceEpoch ?? -1).compareTo(
+              b.modified?.millisecondsSinceEpoch ?? -1,
+            ),
         };
+        final result = primary == 0 ? compareByName(a, b) : primary;
         return _sortAscending ? result : -result;
       });
+    _filterEntries(_orderedEntries);
+  }
+
+  void _filterEntries(List<FileBrowserEntry> source) {
+    _selectionSnapshot = null;
+    final query = _filterQuery;
+    _visibleEntries = query.isEmpty
+        ? _orderedEntries
+        : [
+            for (final entry in source)
+              if (entry.lowerName.contains(query)) entry,
+          ];
+  }
+
+  void _pruneSelection() {
+    if (_selected.isEmpty && _anchor == null) return;
+    final paths = entries.map((entry) => entry.path).toSet();
+    _selected.removeWhere((path) => !paths.contains(path));
+    if (!paths.contains(_anchor)) _anchor = null;
   }
 
   void _openFilter() {
@@ -297,21 +303,21 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _filtering = false;
       _filterQuery = '';
       _filterController.clear();
-      _rebuildSortedEntries();
-      final paths = _sortedEntries.map((entry) => entry.path).toSet();
-      _selected.removeWhere((path) => !paths.contains(path));
-      if (!paths.contains(_anchor)) _anchor = null;
+      _filterEntries(_orderedEntries);
     });
     _focus.requestFocus();
   }
 
   void _updateFilter(String value) {
+    final query = value.trim().toLowerCase();
+    if (query == _filterQuery) return;
     setState(() {
-      _filterQuery = value;
-      _rebuildSortedEntries();
-      final paths = _sortedEntries.map((entry) => entry.path).toSet();
-      _selected.removeWhere((path) => !paths.contains(path));
-      if (!paths.contains(_anchor)) _anchor = null;
+      // Continuing a query can only narrow the current results; deleting or
+      // replacing text searches the full ordered directory again.
+      final source = query.startsWith(_filterQuery) ? entries : _orderedEntries;
+      _filterQuery = query;
+      _filterEntries(source);
+      _pruneSelection();
       _focusedIndex = 0;
     });
   }
@@ -330,9 +336,9 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         _sortField = field;
         _sortAscending = field == _FileSortField.name;
       }
-      _rebuildSortedEntries();
+      _rebuildOrder();
       if (_anchor != null) {
-        final index = _sortedEntries.indexWhere((e) => e.path == _anchor);
+        final index = entries.indexWhere((e) => e.path == _anchor);
         if (index >= 0) _focusedIndex = index;
       }
     });
@@ -638,17 +644,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       });
     }
     if (entriesChanged || directoryChanged) {
-      _rebuildSortedEntries();
-      if (!directoryChanged) {
-        final paths = entries.map((entry) => entry.path).toSet();
-        _selected.removeWhere((path) => !paths.contains(path));
-        if (!paths.contains(_anchor)) _anchor = null;
-      }
-      final directories = {
-        for (final entry in entries)
-          if (entry.isDir) entry.path,
-      };
-      _directoryDropKeys.removeWhere((path, _) => !directories.contains(path));
+      _rebuildOrder();
+      if (!directoryChanged) _pruneSelection();
     }
   }
 
@@ -892,22 +889,21 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   }
 
   String _externalDirectory(Offset position) {
+    if (loading || !_scroll.hasClients) return cwd;
     final viewport = _fileListDropKey.currentContext?.findRenderObject();
-    if (viewport is! RenderBox ||
-        !viewport.hasSize ||
-        !viewport.paintBounds.contains(viewport.globalToLocal(position))) {
+    if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize) {
       return cwd;
     }
-    for (final entry in _directoryDropKeys.entries) {
-      final box = entry.value.currentContext?.findRenderObject();
-      if (box is RenderBox &&
-          box.attached &&
-          box.hasSize &&
-          box.paintBounds.contains(box.globalToLocal(position))) {
-        return entry.key;
-      }
+    final local = viewport.globalToLocal(position);
+    if (!viewport.paintBounds.contains(local) ||
+        local.dx < AppTheme.fileSelectionGutter ||
+        local.dx >= viewport.size.width - AppTheme.fileSelectionGutter) {
+      return cwd;
     }
-    return cwd;
+    final index = ((local.dy + _scroll.offset) / _rowHeight).floor();
+    if (index < 0 || index >= entries.length) return cwd;
+    final entry = entries[index];
+    return entry.isDir ? entry.path : cwd;
   }
 
   void _setExternalHover(String? path) {
@@ -1326,7 +1322,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
               else if (entries.isEmpty)
                 Center(
                   child: Text(
-                    (_filterQuery.trim().isNotEmpty ? '无匹配文件' : '空目录').tr,
+                    (_filterQuery.isNotEmpty ? '无匹配文件' : '空目录').tr,
                     style: TextStyle(
                       fontSize: 12,
                       color: colors.mutedForeground,
@@ -1912,7 +1908,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
               }
             },
             builder: (context, candidates, rejected) => ColoredBox(
-              key: _directoryDropKeys.putIfAbsent(entry.path, GlobalKey.new),
               color: candidates.isEmpty && _externalHoverPath != entry.path
                   ? shadcn.Colors.transparent
                   : colors.primary.withValues(alpha: 0.16),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -78,7 +79,7 @@ class SidebarStateView extends State<Sidebar> {
   Timer? _highlightTimer;
   final _searchIndex = ValueNotifier(0);
   List<_SidebarSearchHit> _searchHits = const [];
-  String _searchHitsQuery = '';
+  _SidebarSearchCatalog? _searchCatalog;
   late final _dragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _identityDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _gatewayDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
@@ -491,13 +492,8 @@ class SidebarStateView extends State<Sidebar> {
     }
     final terms = _effectiveSearchTerms(query);
     if (terms.isEmpty) return;
-    // A key event can arrive before the rebuild for a text change.
-    final hits = query == _searchHitsQuery
-        ? _searchHits
-        : _searchSidebar(
-            terms,
-            serviceFilter: _hasActiveFilters ? _hostMatchesFilters : null,
-          );
+    // A key event can arrive before a query or data change rebuilds the list.
+    final hits = _lookupSearch(terms);
     if (hits.isEmpty) return;
     final hit = hits[_searchIndex.value.clamp(0, hits.length - 1)];
     if (hit.identity case final identity?) {
@@ -511,12 +507,35 @@ class SidebarStateView extends State<Sidebar> {
     }
   }
 
-  Widget _searchResults(List<String> terms) {
-    final hits = _searchHits = _searchSidebar(
-      terms,
-      serviceFilter: _hasActiveFilters ? _hostMatchesFilters : null,
+  List<_SidebarSearchHit> _lookupSearch(List<String> terms) {
+    final gateways = Get.isRegistered<GatewayController>()
+        ? Get.find<GatewayController>().hosts()
+        : const <Host>[];
+    final sources = (
+      hosts: _hostController.hosts(),
+      folders: Get.find<FolderController>().folders(),
+      identities: Get.find<IdentityController>().identities(),
+      identityFolders: Get.find<IdentityFolderController>().folders(),
+      gateways: gateways,
+      gatewayFolders: gateways.isEmpty
+          ? const <Folder>[]
+          : Get.find<GatewayFolderController>().folders(),
+      locale: Localizations.maybeLocaleOf(context) ?? Get.locale,
     );
+    var catalog = _searchCatalog;
+    if (catalog == null || !catalog.isCurrent(sources)) {
+      _searchCatalog = catalog = _SidebarSearchCatalog(sources);
+    }
+    return catalog.search(
+      terms,
+      _hasActiveFilters ? _hostMatchesFilters : null,
+    );
+  }
+
+  Widget _searchResults(List<String> terms) {
+    final hits = _searchHits = _lookupSearch(terms);
     if (hits.isEmpty) return _EmptyHint(text: '没有匹配的结果'.tr);
+    final pattern = _searchPattern(terms);
     final headingBySlot = <int, SidebarSection>{};
     final rowBySlot = <int, int>{};
     SidebarSection? section;
@@ -568,7 +587,7 @@ class SidebarStateView extends State<Sidebar> {
           itemCount: hits.length,
           builder: (_, selected) {
             final display = (
-              terms: terms,
+              pattern: pattern,
               detail: hit.detail,
               selected: selected,
             );
@@ -784,10 +803,12 @@ class SidebarStateView extends State<Sidebar> {
               final hashtagMatches = hashtag == null
                   ? const <String>[]
                   : _hashtagMatches(hashtag, catalog).take(6).toList();
-              final counts = _hostController.tagUsageCounts();
               if (hashtagMatches.isEmpty && !_hasActiveFilters) {
                 return const SizedBox.shrink();
               }
+              final counts = hashtagMatches.isEmpty
+                  ? const <String, int>{}
+                  : _hostController.tagUsageCounts();
               final colors = shadcn.Theme.of(context).colorScheme;
               return Column(
                 mainAxisSize: MainAxisSize.min,
@@ -891,9 +912,9 @@ class SidebarStateView extends State<Sidebar> {
               child: Obx(() {
                 final query = _hostController.searchQuery.value;
                 final terms = _effectiveSearchTerms(query);
-                _searchHitsQuery = query;
                 if (terms.isNotEmpty) return _searchResults(terms);
                 _searchHits = const [];
+                _searchCatalog = null;
                 return _tree();
               }),
             ),
@@ -1361,7 +1382,7 @@ class _IdentityTileState extends State<_IdentityTile> {
     final search = widget.search;
     final titleText = _sidebarMatchText(
       identity.name,
-      search?.terms ?? const [],
+      search?.pattern,
       const TextStyle(fontSize: 13),
     );
 
@@ -1677,7 +1698,7 @@ class _HostTileState extends State<_HostTile> {
     final search = widget.search;
     final titleText = _sidebarMatchText(
       host.name,
-      search?.terms ?? const [],
+      search?.pattern,
       const TextStyle(fontSize: 13),
     );
 

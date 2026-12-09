@@ -452,6 +452,35 @@ void main() {
     Get.clearTranslations();
   });
 
+  testWidgets('调整窗口大小只改变前台标签，切回时原终端跟随新尺寸', (tester) async {
+    final (controller, _, _) = await _mount(tester);
+    final first = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final firstView = tester.state<TerminalViewState>(
+      _terminal(controller, first),
+    );
+    final oldSize = firstView.renderTerminal.size;
+
+    final second = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final secondView = tester.state<TerminalViewState>(
+      _terminal(controller, second),
+    );
+    tester.view.physicalSize = const Size(1120, 760);
+    await tester.pumpAndSettle();
+    final resized = secondView.renderTerminal.size;
+    expect(resized.width, lessThan(oldSize.width));
+    expect(firstView.renderTerminal.size, oldSize);
+
+    controller.activate(first);
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<TerminalViewState>(_terminal(controller, first)),
+      same(firstView),
+    );
+    expect(firstView.renderTerminal.size, resized);
+  });
+
   for (final locale in [const Locale('zh', 'CN'), const Locale('en', 'US')]) {
     testWidgets('网络端口工具栏、双栈卡片、端口进程检索和协议过滤，隐藏停止采集 ${locale.languageCode}', (
       tester,

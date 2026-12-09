@@ -180,6 +180,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   /// （[BufferLine.version]）或绘制配置（[TerminalPainter.generation]）
   /// 未变时直接重放，滚动、光标移动和局部输出不再逐格重绘整个视口。
   Map<BufferLine, _LinePicture> _linePictures = Map.identity();
+  Map<BufferLine, _LinePicture> _nextLinePictures = Map.identity();
   int _linePicturesGeneration = 0;
 
   /// 当前缓存的行数，供测试观察。
@@ -209,7 +210,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     for (final entry in _linePictures.values) {
       entry.picture.dispose();
     }
-    _linePictures = Map.identity();
+    _linePictures.clear();
   }
 
   @override
@@ -569,9 +570,11 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       baseY = _painter.snapToPhysicalPixel(baseY);
     }
 
-    final visible = Map<BufferLine, _LinePicture>.identity();
+    final visible = _nextLinePictures;
     for (var i = effectFirstLine; i <= effectLastLine; i++) {
-      final picture = _linePicture(lines[i], visible);
+      final line = lines[i];
+      if (line.storedColumns == 0) continue;
+      final picture = _linePicture(line, visible);
       final y = _painter.snapToPhysicalPixel(i * charHeight + _lineOffset);
       canvas
         ..save()
@@ -581,6 +584,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     }
     // 移出视口或已淘汰的行立即释放。
     _disposeLinePictures();
+    _nextLinePictures = _linePictures;
     _linePictures = visible;
 
     if (_terminal.buffer.absoluteCursorY >= effectFirstLine &&

@@ -240,12 +240,17 @@ class TerminalPainter {
       _paintSolidPowerlineRuns(canvas, offset, line, cellData);
     }
 
-    for (var i = 0; i < line.length; i++) {
+    final stored = line.storedColumns;
+    for (var i = 0; i < stored; i++) {
       line.getCellData(i, cellData);
 
       final charWidth = cellData.content >> CellContent.widthShift;
       final span = charWidth == 2 ? 2 : 1;
       final charCode = cellData.content & CellContent.codepointMask;
+      if (charCode == 0 || cellData.flags & CellFlags.invisible != 0) {
+        i += span - 1;
+        continue;
+      }
       final isSolidPowerline =
           cellData.text == null &&
           span == 1 &&
@@ -321,7 +326,8 @@ class TerminalPainter {
       );
     }
 
-    for (var i = 0; i < line.length; i++) {
+    final stored = line.storedColumns;
+    for (var i = 0; i < stored; i++) {
       line.getCellData(i, cellData);
       final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
       if (!hasSolidPowerline &&
@@ -357,7 +363,8 @@ class TerminalPainter {
 
     // 左衔接字形（    等）从右向左绘制：右侧字形先向左侧同色背景微幅搭接，
     // 再由左侧字形的尖端/圆弧覆盖在其上，既消除接缝又绝不切尖。
-    for (var i = line.length - 1; i >= 0; i--) {
+    final stored = line.storedColumns;
+    for (var i = stored - 1; i >= 0; i--) {
       line.getCellData(i, cellData);
       if (cellData.text != null ||
           cellData.flags & CellFlags.invisible != 0 ||
@@ -386,7 +393,7 @@ class TerminalPainter {
     }
 
     // 右衔接字形（    等）从左向右绘制，对称处理。
-    for (var i = 0; i < line.length; i++) {
+    for (var i = 0; i < stored; i++) {
       line.getCellData(i, cellData);
       if (cellData.text != null ||
           cellData.flags & CellFlags.invisible != 0 ||
@@ -426,33 +433,6 @@ class TerminalPainter {
       return null;
     }
     return resolveBackgroundColor(cellData.background);
-  }
-
-  @pragma('vm:prefer-inline')
-  void paintCell(Canvas canvas, Offset offset, CellData cellData) {
-    paintCellBackground(canvas, offset, cellData);
-    paintCellForeground(canvas, offset, cellData);
-  }
-
-  /// Paints the character in the cell represented by [cellData] to [canvas] at
-  /// [offset].
-  @pragma('vm:prefer-inline')
-  void paintCellForeground(Canvas canvas, Offset offset, CellData cellData) {
-    final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
-    final left = snapToPhysicalPixel(offset.dx);
-    final right = snapToPhysicalPixel(offset.dx + _cellSize.width * span);
-    final top = snapToPhysicalPixel(offset.dy);
-    _paintCellForeground(
-      canvas,
-      Offset(left, top),
-      Rect.fromLTRB(left, top, right, top + _cellSize.height),
-      cellData,
-      nerdGlyphRight:
-          cellData.text == null &&
-              _isNerdGlyph(cellData.content & CellContent.codepointMask)
-          ? right
-          : null,
-    );
   }
 
   @pragma('vm:prefer-inline')
@@ -510,10 +490,7 @@ class TerminalPainter {
     double? nerdGlyphRight,
   }) {
     final charCode = cellData.content & CellContent.codepointMask;
-    if (charCode == 0) return;
-
     final cellFlags = cellData.flags;
-    if (cellFlags & CellFlags.invisible != 0) return;
 
     final color = _effectiveForegroundArgb(cellData);
     final cluster = cellData.text;
@@ -636,24 +613,6 @@ class TerminalPainter {
       ..scale(scale)
       ..drawParagraph(paragraph, Offset.zero)
       ..restore();
-  }
-
-  /// Paints the background of a cell represented by [cellData] to [canvas] at
-  /// [offset].
-  @pragma('vm:prefer-inline')
-  void paintCellBackground(Canvas canvas, Offset offset, CellData cellData) {
-    final color = cellBackgroundColor(cellData);
-    if (color == null) return;
-
-    final paint = _backgroundPaint..color = color;
-    final doubleWidth = cellData.content >> CellContent.widthShift == 2;
-    final widthScale = doubleWidth ? 2 : 1;
-    final left = snapToPhysicalPixel(offset.dx);
-    final right = snapToPhysicalPixel(offset.dx + _cellSize.width * widthScale);
-    canvas.drawRect(
-      Rect.fromLTRB(left, offset.dy, right, offset.dy + _cellSize.height),
-      paint,
-    );
   }
 
   /// ARGB32 value of [cellColor]; [fallback] is used for the default color.

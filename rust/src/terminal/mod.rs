@@ -194,6 +194,11 @@ impl TerminalCore {
         self.identities.ensure(alternate, grid.total_lines());
         let metadata = self.identities.screen_mut(alternate);
         let history = grid.history_size() as i32;
+        let colors = self.term.colors();
+        // A remote palette override makes even default cells carry explicit color.
+        let compact =
+            colors[NamedColor::Foreground].is_none() && colors[NamedColor::Background].is_none();
+        let blank = Cell::default();
         let mut lines = Vec::new();
         let scan_from = metadata.take_damage_start();
         // Trimming history can orphan a wrapped first row without changing the
@@ -208,15 +213,23 @@ impl TerminalCore {
             let meta = &mut metadata.rows[at];
             if meta.dirty || meta.wrapped != wrapped {
                 let row = &grid[index];
-                let mut cells = Vec::with_capacity(grid.columns() * 4);
-                let mut clusters = Vec::new();
-                // Do not export padding as text; retain backgrounds/attributes.
-                let text_end = row
-                    .into_iter()
+                let encoded_end = if compact {
+                    row.into_iter()
+                        .rposition(|cell| cell != &blank)
+                        .map_or(0, |i| i + 1)
+                } else {
+                    row.len()
+                };
+                let stored = &row[..Column(encoded_end)];
+                // Styled padding stays in the delta, but is not copied as text.
+                let text_end = stored
+                    .iter()
                     .rposition(|c| c.c != ' ' || c.zerowidth().is_some_and(|z| !z.is_empty()))
                     .map_or(0, |i| i + 1);
-                for (column, cell) in row.into_iter().enumerate() {
-                    encode_cell(cell, column < text_end, self.term.colors(), &mut cells);
+                let mut cells = Vec::with_capacity(stored.len() * 4);
+                let mut clusters = Vec::new();
+                for (column, cell) in stored.iter().enumerate() {
+                    encode_cell(cell, column < text_end, colors, &mut cells);
                     if let Some(extra) = cell.zerowidth().filter(|extra| !extra.is_empty()) {
                         let text: String = std::iter::once(cell.c)
                             .chain(extra.iter().copied())
@@ -368,6 +381,28 @@ mod tests {
         assert_eq!(frame.keep_rows as usize, rows);
         assert!(frame.append_rows.is_empty());
         assert!(frame.lines.is_empty());
+    }
+
+    #[test]
+    fn short_logs_omit_default_padding_but_keep_styled_blank_cells() {
+        let mut core = TerminalCore::new(160, 24, 10_000);
+        core.feed(&b"2026-12-09 INFO request completed\r\n".repeat(10_000));
+        let frame = core.frame().unwrap();
+        let old_bytes = frame.lines.len() * 160 * 16;
+        let encoded_bytes = frame
+            .lines
+            .iter()
+            .map(|line| line.cells.len() * 4)
+            .sum::<usize>();
+        assert_eq!(frame.lines.len(), 10_001);
+        assert_eq!(encoded_bytes, 10_000 * 33 * 16);
+        assert!(encoded_bytes * 4 < old_bytes);
+
+        core.feed(b"\x1b[44m\x1b[K");
+        let frame = core.frame().unwrap();
+        assert_eq!(frame.lines.len(), 1);
+        assert_eq!(frame.lines[0].cells.len(), 160 * 4);
+        assert_eq!(frame.lines[0].cells[159 * 4 + 1], (1 << 25) | 4);
     }
 
     /// Shared native-generated frames exercise the real parser on Rust and the

@@ -43,6 +43,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
     _syncedPort = _mcp.config.port;
     _portController = TextEditingController(text: '$_syncedPort');
     _portController.addListener(_onPortTextChanged);
+    unawaited(_mcp.loadSavedToken());
   }
 
   @override

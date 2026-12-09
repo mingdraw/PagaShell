@@ -589,12 +589,17 @@ class SettingsController extends GetxController {
     return save;
   }
 
-  Future<void> setLanguageCode(String code) async {
+  Future<void> setLanguageCode(
+    String code, {
+    Future<void> Function()? prepare,
+  }) async {
     if (isClosed || savingLanguage.value) return;
     savingLanguage.value = true;
     try {
       if (!isLoaded.value) await ready;
       if (isClosed || languageCode.value == code) return;
+      if (prepare != null) await prepare();
+      if (isClosed) return;
       await _repository.saveLanguageCode(code);
       if (!isClosed) languageCode.value = code;
     } finally {

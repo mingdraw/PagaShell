@@ -6,11 +6,17 @@ class AppBrandIcon extends StatelessWidget {
   final double size;
 
   @override
-  Widget build(BuildContext context) => Image.asset(
-    'assets/branding/app_icon_256.png',
-    width: size,
-    height: size,
-    fit: BoxFit.contain,
-    excludeFromSemantics: true,
-  );
+  Widget build(BuildContext context) {
+    final pixels = size * MediaQuery.devicePixelRatioOf(context);
+    // Welcome and About share one decoded icon per scale tier.
+    final decodeWidth = pixels <= 64 ? 64 : (pixels <= 128 ? 128 : 256);
+    return Image.asset(
+      'assets/branding/app_icon_256.png',
+      width: size,
+      height: size,
+      cacheWidth: decodeWidth,
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
+    );
+  }
 }

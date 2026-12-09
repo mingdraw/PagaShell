@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:drift/drift.dart'
+    show ApplyInterceptor, QueryExecutor, QueryInterceptor;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
@@ -20,7 +22,49 @@ import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 
+class _SettingsReads extends QueryInterceptor {
+  final rowCounts = <int>[];
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) async {
+    final rows = await super.runSelect(executor, statement, args);
+    if (statement.contains('app_settings')) rowCounts.add(rows.length);
+    return rows;
+  }
+}
+
 void main() {
+  test('启动设置的快照不把同表的对话正文读入内存', () async {
+    final reads = _SettingsReads();
+    final db = AppDatabase.forTesting(
+      NativeDatabase.memory().interceptWith(reads),
+    );
+    addTearDown(db.close);
+    final repo = DriftSettingsRepository(db);
+    await repo.saveThemeMode(AppThemeMode.dark);
+    await repo.saveLanguageCode('zh_TW');
+    await db.batch((batch) {
+      batch.insertAll(db.appSettings, [
+        for (var i = 0; i < 128; i++)
+          AppSettingsCompanion.insert(
+            key: 'agent.chat.v1.$i',
+            value: 'x' * 4096,
+          ),
+      ]);
+    });
+    reads.rowCounts.clear();
+    await repo.runWithSnapshot((snapshot) async {
+      expect(await snapshot.readThemeMode(), AppThemeMode.dark);
+      expect(await snapshot.readLanguageCode(), 'zh_TW');
+      expect(await snapshot.readSidebarState(), isA<SidebarState>());
+    });
+    expect(reads.rowCounts, [2]);
+  });
+
   test('设置快照读到同一版本，独立查询可看到并发保存', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

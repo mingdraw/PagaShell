@@ -71,8 +71,9 @@ String _sessionListLabel(Session session) =>
 /// 会话标签与内容容器；内容的生命周期由工作区管理。
 class SessionTabPane extends StatefulWidget {
   const SessionTabPane({
-    required this.sessions,
+    required this.sessionsById,
     required this.tabs,
+    required this.tabsById,
     required this.activeId,
     required this.child,
     this.fullscreen = false,
@@ -80,8 +81,9 @@ class SessionTabPane extends StatefulWidget {
     super.key,
   });
 
-  final List<Session> sessions;
+  final Map<String, Session> sessionsById;
   final List<SessionTab> tabs;
+  final Map<String, SessionTab> tabsById;
   final String? activeId;
   final Widget child;
   final bool fullscreen;
@@ -110,12 +112,18 @@ class _SessionTabPaneState extends State<SessionTabPane> {
   @override
   void didUpdateWidget(SessionTabPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final ids = widget.tabs.map((tab) => tab.id).toList();
-    _tabKeys.removeWhere((id, _) => !ids.contains(id));
-    _tabItems.removeWhere((id, _) => !ids.contains(id));
+    final tabsChanged = !identical(oldWidget.tabs, widget.tabs);
+    if (tabsChanged) {
+      _tabKeys.removeWhere((id, _) => !widget.tabsById.containsKey(id));
+      _tabItems.removeWhere((id, _) => !widget.tabsById.containsKey(id));
+    }
     if (oldWidget.activeId != widget.activeId ||
         oldWidget.fullscreen != widget.fullscreen ||
-        !listEquals(oldWidget.tabs.map((tab) => tab.id).toList(), ids)) {
+        (tabsChanged &&
+            !listEquals(
+              oldWidget.tabsById.keys.toList(),
+              widget.tabsById.keys.toList(),
+            ))) {
       _scheduleReveal();
     }
   }
@@ -288,12 +296,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
 
   Widget _buildPane(BuildContext context, EdgeInsets headerInsets) {
     final tabs = widget.tabs;
-    final allSessionsById = {
-      for (final session in widget.sessions) session.id: session,
-    };
-    final sessionsById = {
-      for (final tab in tabs) tab.id: allSessionsById[tab.selectedSessionId]!,
-    };
+    final allSessionsById = widget.sessionsById;
     final activeId = widget.activeId;
     final paneRadius = AppTheme.sessionPaneRadius(context);
     final controller = Get.find<SessionController>();
@@ -341,7 +344,12 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                     selectedValue: activeId,
                     items: [
                       for (final tab in tabs)
-                        (tab.id, _sessionListLabel(sessionsById[tab.id]!)),
+                        (
+                          tab.id,
+                          _sessionListLabel(
+                            allSessionsById[tab.selectedSessionId]!,
+                          ),
+                        ),
                     ],
                     onSelected: (value) {
                       controller.activateTab(value);
@@ -365,8 +373,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               ),
             ],
             itemBuilder: (context, item, index) {
-              final session = sessionsById[item.data]!;
-              final tab = tabs.firstWhere((tab) => tab.id == item.data);
+              final tab = widget.tabsById[item.data]!;
+              final session = allSessionsById[tab.selectedSessionId]!;
               final tabSessions = [
                 for (final id in tab.sessionIds) ?allSessionsById[id],
               ];

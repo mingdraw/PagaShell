@@ -1,5 +1,3 @@
-import 'package:pagashell/terminal/src/utils/hash_values.dart';
-
 class CellData {
   CellData({
     required this.foreground,
@@ -23,10 +21,6 @@ class CellData {
 
   /// Complete text cluster supplied by an external terminal core, if present.
   String? text;
-
-  int getHash() {
-    return hashValues(foreground, background, flags, content, text);
-  }
 
   @override
   String toString() {

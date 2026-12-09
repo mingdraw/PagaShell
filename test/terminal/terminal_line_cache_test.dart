@@ -12,9 +12,15 @@ const _columns = 20;
 const _rows = 5;
 const _red = CellColor.rgb | 0xFF0000;
 
-TerminalLine _line(int id, String text, {int background = 0, int cells = 0}) {
-  final data = Uint32List(_columns * 4);
-  for (var i = 0; i < _columns; i++) {
+TerminalLine _line(
+  int id,
+  String text, {
+  int background = 0,
+  int cells = 0,
+  int storedColumns = _columns,
+}) {
+  final data = Uint32List(storedColumns * 4);
+  for (var i = 0; i < storedColumns; i++) {
     final char = i < text.length ? text.codeUnitAt(i) : 0;
     data[i * 4 + 1] = i < cells ? background : 0;
     data[i * 4 + 3] = char | (1 << CellContent.widthShift);
@@ -90,7 +96,7 @@ void main() {
         _frame(
           keepRows: 0,
           appendRows: [1],
-          lines: [_line(1, '', background: _red, cells: 10)],
+          lines: [_line(1, '', background: _red, cells: 10, storedColumns: 10)],
         ),
       );
     final focus = FocusNode();
@@ -193,7 +199,7 @@ void main() {
   });
 
   test('Buffer.applyFrame 直接复用新帧 cells 且 getText 正确提取宽字符与组合字符', () {
-    final cells = Uint32List(_columns * 4);
+    final cells = Uint32List(6 * 4);
     // "A中🙂é" -> col 0: 'A'(w1), col 1: '中'(w2), col 3: 🙂(w2), col 5: cluster 'e\u0301'(w1)
     cells[0 * 4 + 3] = 0x41 | (1 << CellContent.widthShift);
     cells[1 * 4 + 3] = 0x4E2D | (2 << CellContent.widthShift);
@@ -217,5 +223,13 @@ void main() {
     expect(row.getText(), 'A中🙂e\u0301');
     expect(row.getText(0, 3), 'A中');
     expect(row.getText(1, 5), '中🙂');
+    expect(row.getText(10, 20), '');
+    expect(row.length, _columns);
+    expect(row.isBlankCell(_columns - 1), isTrue);
+    expect(row.getContent(_columns - 1), 1 << CellContent.widthShift);
+
+    terminal.applyFrame(_frame(lines: [_line(9, '', storedColumns: 0)]));
+    expect(terminal.lines[0], same(row));
+    expect(row.getText(), '');
   });
 }

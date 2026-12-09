@@ -55,13 +55,41 @@ class DriftSettingsRepository
   static const _hostLabelCatalogKey = 'host_label_catalog';
   static const _windowPlacementKey = 'window_placement';
 
+  // app_settings is shared with other repositories, including potentially
+  // large conversation bodies. Fetch only the preferences this repository reads.
+  static const _snapshotKeys = {
+    _themeModeKey,
+    _languageCodeKey,
+    _shortcutOverridesKey,
+    _recentLocalDirectoriesKey,
+    _sidebarStateKey,
+    _terminalAppearanceKey,
+    _closeTerminalOnDisconnectKey,
+    _minimizeToTrayOnCloseKey,
+    _rdpPerformanceModeKey,
+    _rdpHardwareAccelerationKey,
+    _rdpStartFullscreenKey,
+    _sshAgentEndpointKey,
+    _legacyRdpGpuAccelerationKey,
+    _legacyRdpH264HardwareDecodingKey,
+    _automaticUpdatesKey,
+    _proxySettingsKey,
+    _customQuickCommandsKey,
+    _globalDynamicProxyKey,
+    _globalPortForwardKey,
+    _hostLabelCatalogKey,
+    _windowPlacementKey,
+  };
+
   @override
   Future<void> runWithSnapshot(
     Future<void> Function(SettingsRepository snapshot) read,
   ) async {
     final List<AppSetting> rows;
     try {
-      rows = await _db.select(_db.appSettings).get();
+      rows = await (_db.select(
+        _db.appSettings,
+      )..where((setting) => setting.key.isIn(_snapshotKeys))).get();
     } on Exception {
       // Individual readers retain their existing error and fallback behavior.
       return read(this);
@@ -75,7 +103,7 @@ class DriftSettingsRepository
 
   Future<String?> _readSetting(String key) async {
     final snapshot = _snapshot;
-    if (snapshot != null) return snapshot[key];
+    if (snapshot != null && _snapshotKeys.contains(key)) return snapshot[key];
     final row = await (_db.select(
       _db.appSettings,
     )..where((setting) => setting.key.equals(key))).getSingleOrNull();

@@ -67,7 +67,20 @@ impl Mirror {
                     ));
                 }
             }
-            assert_eq!(line.cells, expected, "{context}, row {index}");
+            assert_eq!(line.cells.len() % 4, 0);
+            assert!(line.cells.len() <= expected.len());
+            assert_eq!(
+                line.cells,
+                expected[..line.cells.len()],
+                "{context}, row {index}"
+            );
+            for missing in expected[line.cells.len()..].chunks_exact(4) {
+                assert_eq!(
+                    missing,
+                    [0, 0, 0, 1 << 22],
+                    "{context}, omitted cell in row {index}"
+                );
+            }
             assert_eq!(
                 line.clusters
                     .iter()
@@ -105,6 +118,7 @@ fn incremental_mirror_matches_official_grid_for_screen_operations() {
         "\x1b[?1049hALT\x1b[2J\x1b[Habc",
         "\x1b#8\x1b[?1049l",
         "\x1b]4;1;rgb:12/34/56\x07\x1b[31mred",
+        "\x1b]11;rgb:ab/cd/ef\x07", // default background override must not be elided
         "\x1b[?3h\x1b[?3l",
         "\x1bc",
     ] {

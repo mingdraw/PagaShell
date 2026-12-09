@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:get/get.dart';
 
@@ -16,7 +17,8 @@ class SftpController extends GetxController {
   final Future<SshEngineSession> Function()? reconnect;
   final cwd = ''.obs;
   final recentDirectories = <String>[].obs;
-  final entries = <SftpDirEntry>[].obs;
+  final _entries = Rx<List<SftpDirEntry>>(const []);
+  List<SftpDirEntry> get entries => _entries.value;
   final loading = true.obs;
   final error = RxnString();
   final needsReconnect = false.obs;
@@ -176,16 +178,18 @@ class SftpController extends GetxController {
     loading.value = true;
     error.value = null;
     try {
-      // 不修改引擎返回的原集合；测试与其他调用者也可能持有它。
-      final result = List<SftpDirEntry>.of(await engine.listDir(path))
-        ..removeWhere((entry) => entry.name == '.' || entry.name == '..')
-        ..sort((a, b) {
-          if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-          return a.name.compareTo(b.name);
-        });
+      final listed = await engine.listDir(path);
       if (_disposed || request != _request) return;
+      final result =
+          [
+            for (final entry in listed)
+              if (entry.name != '.' && entry.name != '..') entry,
+          ]..sort((a, b) {
+            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+            return a.name.compareTo(b.name);
+          });
       cwd.value = path;
-      entries.assignAll(result);
+      _entries.value = UnmodifiableListView(result);
       if (recordRecent) recordRecentDirectory(path);
     } on Object catch (e) {
       if (_disposed || request != _request) return;
@@ -252,7 +256,10 @@ class SftpController extends GetxController {
         if (!current()) return null;
         if (e is SshEngineException && e.isConnectionClosed) {
           // 无法刷新失效连接，先从当前列表移除已确认成功的条目。
-          entries.removeWhere((entry) => removed.contains(entry.name));
+          _entries.value = UnmodifiableListView([
+            for (final entry in entries)
+              if (!removed.contains(entry.name)) entry,
+          ]);
           _recordError(e, '远程文件操作失败，请重试');
           return null;
         }

@@ -8,9 +8,13 @@ import 'cell_offset.dart';
 
 /// One native row, retaining its selection anchors while its ID remains alive.
 class BufferLine with IndexedItem {
-  BufferLine(int length, {this.id = 0})
-    : _length = length,
-      _data = Uint32List(length * 4);
+  BufferLine(int length, {Uint32List? cells})
+    : id = 0,
+      _length = length,
+      _data = cells ?? _emptyCells;
+
+  static final _emptyCells = Uint32List(0);
+  static const _blankContent = 1 << CellContent.widthShift;
 
   /// 直接接管新帧分配的只读单元格数据，避免先创建空缓冲再立刻丢弃。
   BufferLine.fromFrame(TerminalLine update, int columns)
@@ -29,17 +33,18 @@ class BufferLine with IndexedItem {
   final _anchors = <CellAnchor>[];
 
   int get length => _length;
+  int get storedColumns => _data.length ~/ 4;
   Uint32List get data => _data;
 
   /// 内容版本，每次 [update] 递增；绘制层据此判断行缓存是否失效。
   int get version => _version;
   int _version = 0;
-  int getForeground(int index) => _data[index * 4];
-  int getBackground(int index) => _data[index * 4 + 1];
-  int getAttributes(int index) => _data[index * 4 + 2];
-  int getContent(int index) => _data[index * 4 + 3];
+  int getContent(int index) {
+    final offset = index * 4 + 3;
+    return offset < _data.length ? _data[offset] : _blankContent;
+  }
+
   int getCodePoint(int index) => getContent(index) & CellContent.codepointMask;
-  int getWidth(int index) => getContent(index) >> CellContent.widthShift;
 
   bool isBlankCell(int index) {
     final codepoint = getCodePoint(index);
@@ -58,11 +63,21 @@ class BufferLine with IndexedItem {
   }
 
   void getCellData(int index, CellData cell) {
-    cell.foreground = getForeground(index);
-    cell.background = getBackground(index);
-    cell.flags = getAttributes(index);
-    cell.content = getContent(index);
-    cell.text = _clusters[index];
+    final offset = index * 4;
+    final data = _data;
+    if (offset < data.length) {
+      cell.foreground = data[offset];
+      cell.background = data[offset + 1];
+      cell.flags = data[offset + 2];
+      cell.content = data[offset + 3];
+      cell.text = _clusters.isEmpty ? null : _clusters[index];
+    } else {
+      cell.foreground = CellColor.normal;
+      cell.background = CellColor.normal;
+      cell.flags = 0;
+      cell.content = _blankContent;
+      cell.text = null;
+    }
   }
 
   String? _cachedText;
@@ -71,10 +86,11 @@ class BufferLine with IndexedItem {
     final start = (from ?? 0).clamp(0, length);
     final end = (to ?? length).clamp(0, length);
     if (start == 0 && end == length && _cachedText != null) return _cachedText!;
+    final storedEnd = end.clamp(0, storedColumns);
     final text = StringBuffer();
     final clusters = _clusters;
     if (clusters.isEmpty) {
-      for (var i = start; i < end; i++) {
+      for (var i = start; i < storedEnd; i++) {
         final content = _data[i * 4 + 3];
         final codepoint = content & CellContent.codepointMask;
         if (codepoint != 0 && i + (content >> CellContent.widthShift) <= end) {
@@ -82,7 +98,7 @@ class BufferLine with IndexedItem {
         }
       }
     } else {
-      for (var i = start; i < end; i++) {
+      for (var i = start; i < storedEnd; i++) {
         final content = _data[i * 4 + 3];
         final codepoint = content & CellContent.codepointMask;
         if (codepoint != 0 && i + (content >> CellContent.widthShift) <= end) {
@@ -103,9 +119,11 @@ class BufferLine with IndexedItem {
   /// Maps a UTF-16 match boundary back to the terminal cell grid.
   int columnForTextOffset(int offset, {bool exclusive = false}) {
     var units = 0;
-    for (var index = 0; index < length; index++) {
-      final codepoint = getCodePoint(index);
-      final width = getWidth(index);
+    final stored = storedColumns;
+    for (var index = 0; index < stored; index++) {
+      final content = _data[index * 4 + 3];
+      final codepoint = content & CellContent.codepointMask;
+      final width = content >> CellContent.widthShift;
       if (codepoint == 0 || index + width > length) continue;
       final end =
           units + (_clusters[index]?.length ?? (codepoint > 0xffff ? 2 : 1));
@@ -137,7 +155,7 @@ class BufferLine with IndexedItem {
 class CellAnchor {
   CellAnchor(int offset, {this._owner}) : _offset = offset;
 
-  int _offset;
+  final int _offset;
   BufferLine? _owner;
   int get x => _offset;
   int get y {
@@ -153,14 +171,6 @@ class CellAnchor {
   BufferLine? get line => _owner;
   bool get attached => _owner?.attached ?? false;
 
-  void reparent(BufferLine owner, int offset) {
-    _owner?._anchors.remove(this);
-    _owner = owner;
-    _owner!._anchors.add(this);
-    _offset = offset;
-  }
-
-  void reposition(int offset) => _offset = offset;
   void dispose() {
     _owner?._anchors.remove(this);
     _owner = null;

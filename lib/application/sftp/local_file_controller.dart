@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:get/get.dart';
 
@@ -13,7 +14,8 @@ class LocalFileController extends GetxController {
   final void Function(String path)? onRecordDirectory;
   final cwd = ''.obs;
   final roots = <String>[].obs;
-  final entries = <LocalFileEntry>[].obs;
+  final _entries = Rx<List<LocalFileEntry>>(const []);
+  List<LocalFileEntry> get entries => _entries.value;
   final loading = true.obs;
   final error = RxnString();
   final permissionDeniedPath = RxnString();
@@ -26,11 +28,14 @@ class LocalFileController extends GetxController {
   /// 系统选择窗口返回时，用于判断是否已有新的目录导航。
   int get navigationRevision => _request;
 
-  List<LocalFileEntry> get visibleEntries => [
-    for (final entry in entries)
-      if (showHidden.value || (!entry.isHidden && !entry.name.startsWith('.')))
-        entry,
-  ];
+  List<LocalFileEntry> get visibleEntries {
+    final all = entries;
+    if (showHidden.value) return all;
+    return [
+      for (final entry in all)
+        if (!entry.isHidden && !entry.name.startsWith('.')) entry,
+    ];
+  }
 
   @override
   void onInit() {
@@ -147,14 +152,15 @@ class LocalFileController extends GetxController {
     error.value = null;
     permissionDeniedPath.value = null;
     try {
-      final result = List<LocalFileEntry>.of(await files.listDirectory(path))
+      final listed = await files.listDirectory(path);
+      if (_disposed || request != _request) return;
+      final result = List<LocalFileEntry>.of(listed)
         ..sort((a, b) {
           if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
           return a.name.compareTo(b.name);
         });
-      if (_disposed || request != _request) return;
       cwd.value = path;
-      entries.assignAll(result);
+      _entries.value = UnmodifiableListView(result);
       if (recordRecent) onRecordDirectory?.call(path);
     } on LocalDirectoryAccessDenied {
       if (!_disposed && request == _request) {

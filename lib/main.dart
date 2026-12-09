@@ -6,14 +6,13 @@ import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'application/app_binding.dart';
-import 'presentation/localization/app_translations.dart';
 import 'presentation/theme/app_theme.dart';
 import 'src/rust/frb_generated.dart';
 
 Future<void> main() async {
   final widgets = WidgetsFlutterBinding.ensureInitialized();
   // 启动初始化互不依赖，并行执行以缩短首帧前的等待。
-  final (_, homeDirectory, _) = await (
+  final (_, homeDirectory) = await (
     // 加载 Rust 引擎动态库并初始化 FFI 桥。
     RustLib.init(),
     // 沙盒内 HOME 是容器目录；由系统账号记录取得真实用户目录。
@@ -21,7 +20,6 @@ Future<void> main() async {
         ? const MethodChannel('pagashell/files')
               .invokeMethod<String>('getUserHomeDirectory')
         : Future<String?>.value(),
-    AppTranslations.load(),
   ).wait;
 
   final window = WindowManager.instance.getCurrent();

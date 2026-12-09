@@ -54,6 +54,27 @@ void main() {
     expect('新建服务'.tr, '新建服务');
   });
 
+  testWidgets('启动只加载所选语言，首次切换繁中后仍回退到简中', (tester) async {
+    await tester.runAsync(() async {
+      AppTranslations.clearCachedCatalogsForTest();
+      try {
+        await AppTranslations.prepareLocale(AppTranslations.defaultLocale);
+        expect(AppTranslations().keys.keys, ['zh_CN']);
+        await AppTranslations.prepareLocale(
+          AppTranslations.traditionalChineseLocale,
+        );
+        AppTranslations.registerLoaded();
+        expect(AppTranslations().keys.keys, ['zh_TW', 'zh_CN']);
+        Get.locale = AppTranslations.traditionalChineseLocale;
+        expect('新建服务'.tr, '新增服務');
+        Get.locale = const Locale('zh');
+        expect('新建服务'.tr, '新建服务');
+      } finally {
+        await AppTranslations.load();
+      }
+    });
+  });
+
   testWidgets('通用设置切换中英文，更新标签、分类和页头并保留用户数据', (tester) async {
     final settings = InMemorySettingsRepository();
     Future<void> mount() => tester.pumpWidget(

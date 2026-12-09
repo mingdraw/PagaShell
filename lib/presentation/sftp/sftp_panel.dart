@@ -121,6 +121,54 @@ class _SftpPanelState extends State<SftpPanel> {
   bool _deletingLocal = false;
   bool _deletingRemote = false;
   final _fileMoves = <FileBrowserSide>{};
+  (List<LocalFileEntry>, bool)? _localEntriesKey;
+  (List<SftpDirEntry>, String, bool)? _remoteEntriesKey;
+  List<FileBrowserEntry> _localRows = const [];
+  List<FileBrowserEntry> _remoteRows = const [];
+
+  // Directory snapshots are immutable. Loading, focus and window resizing can
+  // rebuild the pane without remapping all the files in the directory.
+  List<FileBrowserEntry> get _localEntries {
+    final key = (_local.entries, _local.showHidden.value);
+    if (_localEntriesKey != key) {
+      _localEntriesKey = key;
+      _localRows = [
+        for (final entry in _local.visibleEntries)
+          FileBrowserEntry(
+            name: entry.name,
+            path: entry.path,
+            isDir: entry.isDir,
+            size: entry.size,
+            modified: entry.modified,
+            isSymlink: entry.isSymbolicLink,
+          ),
+      ];
+    }
+    return _localRows;
+  }
+
+  List<FileBrowserEntry> get _remoteEntries {
+    final key = (_browser.entries, _browser.cwd.value, _showRemoteHidden.value);
+    if (_remoteEntriesKey != key) {
+      _remoteEntriesKey = key;
+      final (source, directory, showHidden) = key;
+      _remoteRows = [
+        for (final entry in source)
+          if (showHidden || !entry.name.startsWith('.'))
+            FileBrowserEntry(
+              name: entry.name,
+              path: SftpController.join(directory, entry.name),
+              isDir: entry.isDir,
+              size: entry.size,
+              modified: entry.modified,
+              permissions: entry.permissions,
+              isSymlink: entry.isSymlink,
+              symlinkTarget: entry.symlinkTarget,
+            ),
+      ];
+    }
+    return _remoteRows;
+  }
 
   @override
   void initState() {
@@ -1111,17 +1159,7 @@ class _SftpPanelState extends State<SftpPanel> {
                                 _local.permissionDeniedPath.value == null
                             ? () => _local.error.value = null
                             : null,
-                        entries: [
-                          for (final entry in _local.visibleEntries)
-                            FileBrowserEntry(
-                              name: entry.name,
-                              path: entry.path,
-                              isDir: entry.isDir,
-                              size: entry.size,
-                              modified: entry.modified,
-                              isSymlink: entry.isSymbolicLink,
-                            ),
-                        ],
+                        entries: _localEntries,
                         onNavigate: _navigateLocalDirectory,
                         onPathSubmitted: (path) =>
                             _navigateLocalDirectory(path, recordRecent: true),
@@ -1184,21 +1222,7 @@ class _SftpPanelState extends State<SftpPanel> {
                                 !_browser.needsReconnect.value
                             ? () => _browser.error.value = null
                             : null,
-                        entries: [
-                          for (final entry in _browser.entries)
-                            if (_showRemoteHidden.value ||
-                                !entry.name.startsWith('.'))
-                              FileBrowserEntry(
-                                name: entry.name,
-                                path: _browser.pathOf(entry.name),
-                                isDir: entry.isDir,
-                                size: entry.size,
-                                modified: entry.modified,
-                                permissions: entry.permissions,
-                                isSymlink: entry.isSymlink,
-                                symlinkTarget: entry.symlinkTarget,
-                              ),
-                        ],
+                        entries: _remoteEntries,
                         onNavigate: _browser.navigate,
                         onPathSubmitted: (path) =>
                             _browser.navigate(path, recordRecent: true),

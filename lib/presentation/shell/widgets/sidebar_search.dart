@@ -1,6 +1,6 @@
 part of 'sidebar.dart';
 
-typedef _SearchDisplay = ({List<String> terms, String detail, bool selected});
+typedef _SearchDisplay = ({RegExp pattern, String detail, bool selected});
 
 typedef _SidebarSearchHit = ({
   SidebarSection section,
@@ -10,19 +10,21 @@ typedef _SidebarSearchHit = ({
   Identity? identity,
 });
 
+final _searchWhitespace = RegExp(r'\s+');
+final _trailingSearchWhitespace = RegExp(r'\s$');
+final _searchSeparator = RegExp(r'\s');
+
 List<String> _searchTerms(String query) => query
     .trim()
     .toLowerCase()
-    .split(RegExp(r'\s+'))
+    .split(_searchWhitespace)
     .where((s) => s.isNotEmpty)
     .toSet()
     .toList();
 
 String? _trailingHashtagToken(String query) {
-  if (query.isEmpty || RegExp(r'\s$').hasMatch(query)) return null;
-  final parts = query.trimLeft().split(RegExp(r'\s+'));
-  if (parts.isEmpty) return null;
-  final last = parts.last;
+  if (query.isEmpty || _trailingSearchWhitespace.hasMatch(query)) return null;
+  final last = query.substring(query.lastIndexOf(_searchSeparator) + 1);
   if (!last.startsWith('#')) return null;
   return last.substring(1);
 }
@@ -31,43 +33,92 @@ List<String> _effectiveSearchTerms(String query) {
   final hashtag = _trailingHashtagToken(query);
   if (hashtag == null) return _searchTerms(query);
   final trimmed = query.trimRight();
-  final lastSpace = trimmed.lastIndexOf(RegExp(r'\s'));
+  final lastSpace = trimmed.lastIndexOf(_searchSeparator);
   final withoutTrailing = lastSpace < 0 ? '' : trimmed.substring(0, lastSpace);
   return _searchTerms(withoutTrailing);
 }
 
 String _stripTrailingHashtagToken(String query) {
   final trimmed = query.trimRight();
-  final lastSpace = trimmed.lastIndexOf(RegExp(r'\s'));
+  final lastSpace = trimmed.lastIndexOf(_searchSeparator);
   if (lastSpace < 0) return '';
   return '${trimmed.substring(0, lastSpace).trimRight()} ';
 }
 
-List<_SidebarSearchHit> _searchSidebar(
-  List<String> terms, {
-  bool Function(Host host)? serviceFilter,
-}) {
-  if (terms.isEmpty) return const [];
-  final hits = <_SidebarSearchHit>[];
-  var slot = -1;
-  SidebarSection? previous;
+typedef _SearchSources = ({
+  List<Host> hosts,
+  List<Folder> folders,
+  List<Identity> identities,
+  List<Folder> identityFolders,
+  List<Host> gateways,
+  List<Folder> gatewayFolders,
+  Locale? locale,
+});
 
-  void add(
-    SidebarSection section,
-    String detail, {
-    Host? host,
-    Identity? identity,
-  }) {
-    if (previous != section) slot++;
-    previous = section;
-    hits.add((
-      section: section,
-      slot: ++slot,
-      detail: detail,
-      host: host,
-      identity: identity,
-    ));
+typedef _SearchDocument = ({
+  SidebarSection section,
+  String detail,
+  String text,
+  Host? host,
+  Identity? identity,
+});
+
+class _SidebarSearchCatalog {
+  _SidebarSearchCatalog(_SearchSources data)
+    : _sources = (
+        hosts: data.hosts.toList(),
+        folders: data.folders.toList(),
+        identities: data.identities.toList(),
+        identityFolders: data.identityFolders.toList(),
+        gateways: data.gateways.toList(),
+        gatewayFolders: data.gatewayFolders.toList(),
+        locale: data.locale,
+      ),
+      _documents = _buildDocuments(data);
+
+  final _SearchSources _sources;
+  final List<_SearchDocument> _documents;
+
+  // GetX collections can mutate in place, so keep a snapshot of their items.
+  bool isCurrent(_SearchSources data) =>
+      _sources.locale == data.locale &&
+      listEquals(_sources.hosts, data.hosts) &&
+      listEquals(_sources.folders, data.folders) &&
+      listEquals(_sources.identities, data.identities) &&
+      listEquals(_sources.identityFolders, data.identityFolders) &&
+      listEquals(_sources.gateways, data.gateways) &&
+      listEquals(_sources.gatewayFolders, data.gatewayFolders);
+
+  List<_SidebarSearchHit> search(
+    List<String> terms,
+    bool Function(Host host)? serviceFilter,
+  ) {
+    final hits = <_SidebarSearchHit>[];
+    var slot = -1;
+    SidebarSection? last;
+    for (final row in _documents) {
+      if (serviceFilter != null &&
+          (row.section != SidebarSection.services ||
+              !serviceFilter(row.host!))) {
+        continue;
+      }
+      if (!terms.every(row.text.contains)) continue;
+      if (last != row.section) slot++;
+      last = row.section;
+      hits.add((
+        section: row.section,
+        slot: ++slot,
+        detail: row.detail,
+        host: row.host,
+        identity: row.identity,
+      ));
+    }
+    return hits;
   }
+}
+
+List<_SearchDocument> _buildDocuments(_SearchSources data) {
+  final documents = <_SearchDocument>[];
 
   String directory(Map<String, Folder> folders, String? parentId) {
     final parts = <String>[];
@@ -81,25 +132,23 @@ List<_SidebarSearchHit> _searchSidebar(
     return parts.reversed.join(' / ');
   }
 
-  bool matches(String value) => terms.every(value.toLowerCase().contains);
-
-  final gateways = Get.isRegistered<GatewayController>()
-      ? Get.find<GatewayController>().sorted
-      : const <Host>[];
   final gatewayNames = {
-    for (final gateway in gateways) gateway.id: gateway.name,
+    for (final gateway in data.gateways) gateway.id: gateway.name,
   };
 
-  void matchHosts(
+  void addHosts(
     List<Host> hosts,
     List<Folder> allFolders,
-    SidebarSection section, {
-    bool Function(Host host)? filter,
-  }) {
+    SidebarSection section,
+  ) {
     final folders = {for (final folder in allFolders) folder.id: folder};
-    for (final host in hosts) {
-      if (filter != null && !filter(host)) continue;
-      final path = directory(folders, host.folderId);
+    final paths = <String?, String>{};
+    final ordered = hosts.toList()..sort((a, b) => a.name.compareTo(b.name));
+    for (final host in ordered) {
+      final path = paths.putIfAbsent(
+        host.folderId,
+        () => directory(folders, host.folderId),
+      );
       final via = gatewayNames[host.gatewayId];
       final detail = [
         if (path.isNotEmpty) path,
@@ -111,49 +160,58 @@ List<_SidebarSearchHit> _searchSidebar(
       final typeLabel = section == SidebarSection.gateways
           ? host.gatewayType.label
           : host.serviceType.label;
-      if (matches('${host.searchText} ${host.port} $detail $typeLabel')) {
-        add(section, detail, host: host);
-      }
+      documents.add((
+        section: section,
+        detail: detail,
+        text: '${host.searchText} ${host.port} $detail $typeLabel'
+            .toLowerCase(),
+        host: host,
+        identity: null,
+      ));
     }
   }
 
-  matchHosts(
-    Get.find<HostController>().sorted,
-    Get.find<FolderController>().folders,
-    SidebarSection.services,
-    filter: serviceFilter,
-  );
-  if (serviceFilter == null) {
-    final folders = {
-      for (final folder in Get.find<IdentityFolderController>().folders)
-        folder.id: folder,
-    };
-    final identities = Get.find<IdentityController>().identities.toList()
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-    for (final identity in identities) {
-      final path = directory(folders, identity.folderId);
-      final detail = [
-        if (path.isNotEmpty) path,
-        if (identity.username.isNotEmpty) identity.username,
-        identity.serviceType.label,
-      ].join(' · ');
-      if (matches('${identity.name} $detail')) {
-        add(SidebarSection.identities, detail, identity: identity);
-      }
-    }
-    if (gateways.isNotEmpty) {
-      matchHosts(
-        gateways,
-        Get.find<GatewayFolderController>().folders,
-        SidebarSection.gateways,
-      );
-    }
+  addHosts(data.hosts, data.folders, SidebarSection.services);
+  final folders = {
+    for (final folder in data.identityFolders) folder.id: folder,
+  };
+  final paths = <String?, String>{};
+  final identityNames = {
+    for (final item in data.identities) item.id: item.name.toLowerCase(),
+  };
+  final identities = data.identities.toList()
+    ..sort((a, b) => identityNames[a.id]!.compareTo(identityNames[b.id]!));
+  for (final identity in identities) {
+    final path = paths.putIfAbsent(
+      identity.folderId,
+      () => directory(folders, identity.folderId),
+    );
+    final detail = [
+      if (path.isNotEmpty) path,
+      if (identity.username.isNotEmpty) identity.username,
+      identity.serviceType.label,
+    ].join(' · ');
+    documents.add((
+      section: SidebarSection.identities,
+      detail: detail,
+      text: '${identity.name} $detail'.toLowerCase(),
+      host: null,
+      identity: identity,
+    ));
   }
-  return hits;
+  addHosts(data.gateways, data.gatewayFolders, SidebarSection.gateways);
+  return documents;
 }
 
-Widget _sidebarMatchText(String text, List<String> terms, TextStyle style) {
-  if (terms.isEmpty) {
+RegExp _searchPattern(List<String> terms) => RegExp(
+  (terms.toList()..sort((a, b) => b.length.compareTo(a.length)))
+      .map(RegExp.escape)
+      .join('|'),
+  caseSensitive: false,
+);
+
+Widget _sidebarMatchText(String text, RegExp? pattern, TextStyle style) {
+  if (pattern == null) {
     return Text(
       text,
       maxLines: 1,
@@ -161,12 +219,6 @@ Widget _sidebarMatchText(String text, List<String> terms, TextStyle style) {
       style: style,
     );
   }
-  final pattern = RegExp(
-    (terms.toList()..sort((a, b) => b.length.compareTo(a.length)))
-        .map(RegExp.escape)
-        .join('|'),
-    caseSensitive: false,
-  );
   final spans = <InlineSpan>[];
   var start = 0;
   for (final match in pattern.allMatches(text)) {
@@ -203,7 +255,7 @@ Widget? _searchSubtitle(BuildContext context, _SearchDisplay? search) =>
     ? null
     : _sidebarMatchText(
         search.detail,
-        search.terms,
+        search.pattern,
         TextStyle(
           fontSize: 11,
           color: shadcn.Theme.of(context).colorScheme.mutedForeground,

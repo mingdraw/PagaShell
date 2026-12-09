@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:pagashell/terminal/src/ui/painter.dart';
@@ -141,5 +143,5 @@ BufferLine _previewLine(List<_PreviewRun> runs) {
         if (run.wide) ...[0, 0, 0, 0],
       ],
   ];
-  return BufferLine(cells.length ~/ 4)..data.setAll(0, cells);
+  return BufferLine(cells.length ~/ 4, cells: Uint32List.fromList(cells));
 }

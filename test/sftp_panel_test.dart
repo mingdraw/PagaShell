@@ -2933,6 +2933,44 @@ void main() {
     expect(dyOf('mid.txt'), lessThan(dyOf('big.txt')));
   });
 
+  testWidgets('增减筛选词保留排序，移除已不匹配的选择', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..putFile('/local/log-1.txt', 10)
+      ..putFile('/local/log-2.txt', 30)
+      ..putFile('/local/note.txt', 20);
+    await pumpPanel(tester, files: files);
+    await tester.tap(find.byKey(const ValueKey('sftp-local-sort-size')));
+    await tester.pumpAndSettle();
+    await selectFile(tester, 'local', 'log-1.txt');
+    await tester.tap(find.byKey(const ValueKey('sftp-local-filter-toggle')));
+    await tester.pumpAndSettle();
+    final filter = find.byKey(const ValueKey('sftp-local-filter'));
+    final first = fileIn('local', 'log-1.txt');
+    final second = fileIn('local', 'log-2.txt');
+    Future<void> query(String text) async {
+      await tester.enterText(filter, text);
+      await tester.pumpAndSettle();
+    }
+
+    await query('LOG');
+    expect(
+      find.byKey(const ValueKey('sftp-local-selection-bar')),
+      findsOneWidget,
+    );
+    await query('LOG-2');
+    expect(first, findsNothing);
+    expect(second, findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('sftp-local-selection-bar')),
+      findsNothing,
+    );
+    await query('LOG');
+    expect(tester.getTopLeft(second).dy, lessThan(tester.getTopLeft(first).dy));
+    await query('NOTE');
+    expect(second, findsNothing);
+    expect(fileIn('local', 'note.txt'), findsOneWidget);
+  });
+
   testWidgets('支持路径直达、键盘导航、取消多选与键盘批量删除', (tester) async {
     final files = InMemoryLocalFileRepository()
       ..putFile('/local/a.txt', 120)

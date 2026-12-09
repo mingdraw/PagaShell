@@ -64,7 +64,8 @@ class TerminalLine {
   final int id;
   final bool wrapped;
 
-  /// Foreground, background, attributes and packed codepoint/width per column.
+  /// Foreground, background, attributes and packed codepoint/width per stored
+  /// column. Omitted trailing columns are unstyled blanks of width one.
   final Uint32List cells;
   final Map<int, String> clusters;
 }

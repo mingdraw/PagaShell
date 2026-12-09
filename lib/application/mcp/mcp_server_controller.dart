@@ -82,20 +82,28 @@ class McpServerController extends GetxController {
   Future<void> _initialize() async {
     await _aiSettings.ready;
     if (isClosed || _aiSettings.loadFailed.value) return;
-    try {
-      final savedToken = await _aiSettings.readMcpToken();
-      if (!isClosed && savedToken != null) {
-        token.value = savedToken;
-      }
-    } on Object {
-      // 启动阶段凭据存储尚未就绪时不阻塞界面初始化。
-    }
     if (autoStart && config.enabled && !isClosed) {
       try {
         await _queue(() => _startServerLocked(config.port));
       } on Object {
         // 启动失败时保留 statusError 供设置页展示。
       }
+    }
+  }
+
+  /// The settings page can show the stored token without generating a new one.
+  /// A disabled service does not open the credentials vault when the app starts.
+  Future<void> loadSavedToken() async {
+    await ready;
+    if (isClosed || token.value != null || _aiSettings.loadFailed.value) return;
+    try {
+      await _queue(() async {
+        if (token.value != null) return;
+        final saved = await _aiSettings.readMcpToken();
+        if (!isClosed && saved != null) token.value = saved;
+      });
+    } on Object {
+      // Opening settings remains available even if the vault is locked.
     }
   }
 

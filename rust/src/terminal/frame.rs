@@ -26,7 +26,8 @@ pub struct TerminalLine {
     pub id: u32,
     /// This row continues the preceding row (the xterm renderer convention).
     pub wrapped: bool,
-    /// Four u32s per column: foreground, background, attributes, codepoint/width.
+    /// Four u32s per stored column: foreground, background, attributes, codepoint/width.
+    /// Omitted trailing columns are unstyled blanks of width one.
     pub cells: Vec<u32>,
     pub clusters: Vec<TerminalCluster>,
 }

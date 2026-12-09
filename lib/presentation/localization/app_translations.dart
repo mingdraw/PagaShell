@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -15,6 +16,7 @@ class AppTranslations extends Translations {
     englishLocale,
   ];
   static Map<String, Map<String, String>>? _catalogs;
+  static final _pending = <Locale, Future<void>>{};
 
   /// 沿用已发布版本的 zh、en；其他语言保留地区以区分中文变体。
   static String languageCodeForLocale(Locale locale) =>
@@ -49,9 +51,10 @@ class AppTranslations extends Translations {
       ? traditionalChineseLocale
       : defaultLocale;
 
-  /// 在启动时预读词表，之后的 GetX 查找与语言切换仍是同步的。
+  /// Prepare all catalogs for consumers that need several languages at once.
   static Future<void> load({Future<String> Function(String)? readAsset}) async {
-    final read = readAsset ?? rootBundle.loadString;
+    final read =
+        readAsset ?? (String path) => rootBundle.loadString(path, cache: false);
     final translated = await Future.wait([
       for (final locale in supportedLocales)
         if (locale != defaultLocale) _loadCatalog(locale.toString(), read),
@@ -66,12 +69,79 @@ class AppTranslations extends Translations {
     });
   }
 
+  /// Load only the requested catalog. On a Simplified Chinese launch the
+  /// worker returns just the source keys, without retaining English strings.
+  static Future<void> prepareLocale(Locale locale) {
+    if (_catalogs?.containsKey(locale.toString()) ?? false) {
+      return Future<void>.value();
+    }
+    return _pending.putIfAbsent(
+      locale,
+      () => _loadBundleLocale(locale).whenComplete(() {
+        _pending.remove(locale);
+      }),
+    );
+  }
+
+  static bool hasLocale(Locale locale) =>
+      _catalogs?.containsKey(locale.toString()) ?? false;
+
+  @visibleForTesting
+  static void clearCachedCatalogsForTest() {
+    assert(_pending.isEmpty);
+    _catalogs = null;
+  }
+
+  static Future<void> _loadBundleLocale(Locale locale) async {
+    final keysOnly = locale == defaultLocale;
+    final path = 'assets/locales/${keysOnly ? englishLocale : locale}.json';
+    final bytes = await rootBundle.load(path);
+    final messages = await compute(_decodeBundle, (bytes, path, keysOnly));
+    final current = _catalogs ?? const <String, Map<String, String>>{};
+    final defaultKey = defaultLocale.toString();
+    _catalogs = Map.unmodifiable({
+      for (final MapEntry(:key, :value) in current.entries)
+        if (key != defaultKey) key: value,
+      if (!keysOnly) locale.toString(): messages,
+      defaultKey:
+          current[defaultKey] ??
+          (keysOnly
+              ? messages
+              : Map.unmodifiable({for (final key in messages.keys) key: key})),
+    });
+  }
+
+  static Map<String, String> _decodeBundle((ByteData, String, bool) input) {
+    final (data, path, keysOnly) = input;
+    final bytes = data.buffer.asUint8List(
+      data.offsetInBytes,
+      data.lengthInBytes,
+    );
+    return _parseCatalog(utf8.decode(bytes), path, keysOnly: keysOnly);
+  }
+
+  static void registerLoaded() {
+    final catalogs = _catalogs;
+    if (catalogs == null) return;
+    // GetX uses the last catalog for a language if an exact locale is missing.
+    Get.translations.remove(defaultLocale.toString());
+    Get.addTranslations(catalogs);
+  }
+
   static Future<MapEntry<String, Map<String, String>>> _loadCatalog(
     String locale,
     Future<String> Function(String) readAsset,
   ) async {
     final path = 'assets/locales/$locale.json';
-    final Object? decoded = jsonDecode(await readAsset(path));
+    return MapEntry(locale, _parseCatalog(await readAsset(path), path));
+  }
+
+  static Map<String, String> _parseCatalog(
+    String data,
+    String path, {
+    bool keysOnly = false,
+  }) {
+    final Object? decoded = jsonDecode(data);
     if (decoded is! Map<String, Object?>) {
       throw FormatException('Expected a translation object in $path');
     }
@@ -82,9 +152,9 @@ class AppTranslations extends Translations {
           'Expected a string translation for "$key" in $path',
         );
       }
-      messages[key] = value;
+      messages[key] = keysOnly ? key : value;
     }
-    return MapEntry(locale, Map.unmodifiable(messages));
+    return Map.unmodifiable(messages);
   }
 
   static final _dockerTerminalExitCode = RegExp(

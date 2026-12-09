@@ -296,6 +296,46 @@ void main() {
     });
   });
 
+  testWidgets('同一帧内多块区域交叠，按提交顺序合并且释放中间图集', (tester) async {
+    await tester.runAsync(() async {
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      await surface.apply(
+        RdpFrame(width: 4, height: 3, rgba: solid(4, 3, [255, 255, 255, 255])),
+      );
+      await surface.apply(
+        RdpFrame(
+          width: 4,
+          height: 3,
+          patchWidth: 3,
+          patchHeight: 1,
+          rgba: Uint8List.fromList([
+            255,
+            0,
+            0,
+            255,
+            255,
+            0,
+            0,
+            255,
+            0,
+            0,
+            255,
+            255,
+          ]),
+          tiles: const [
+            RdpTile(x: 1, y: 0, width: 2, height: 1, sourceX: 0, sourceY: 0),
+            RdpTile(x: 2, y: 0, width: 1, height: 1, sourceX: 2, sourceY: 0),
+          ],
+        ),
+      );
+      final expected = solid(4, 3, [255, 255, 255, 255])
+        ..setRange(4, 12, [255, 0, 0, 255, 0, 0, 255, 255]);
+      expect(await readPixels(surface), expected);
+      expect(surface.retainedPixels, 12);
+    });
+  });
+
   testWidgets('解码期间销毁会释放迟到图像，不再通知监听器', (tester) async {
     await tester.runAsync(() async {
       final surface = RdpSurface();

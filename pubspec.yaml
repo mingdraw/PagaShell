@@ -27,7 +27,6 @@ dependencies:
   package_info_plus: ^10.2.2
   path: ^1.9.1
   path_provider: ^2.1.6
-  quiver: ^3.0.0
   rust_lib_pagashell:
     path: rust_builder
   shadcn_flutter: ^0.0.55

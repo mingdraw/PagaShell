@@ -41,6 +41,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
   static const _windowChannel = MethodChannel('pagashell/window');
   late final SettingsController _settings;
   Worker? _themeSync;
+  bool _localeReady = false;
 
   @override
   void initState() {
@@ -49,13 +50,38 @@ class _PagaShellAppState extends State<PagaShellApp> {
       WidgetsBinding.instance.platformDispatcher.locale,
     );
     Get.fallbackLocale = AppTranslations.defaultLocale;
-    Get.addTranslations(AppTranslations().keys);
+    AppTranslations.registerLoaded();
     Get.addPages(AppRoutes.pages);
     (widget.binding ?? AppBinding()).dependencies();
     _settings = Get.find<SettingsController>();
+    final localeReady = _prepareInitialLocale();
     if (widget.onWindowsWindowReady case final ready?) {
-      unawaited(_prepareWindowsWindow().whenComplete(ready));
+      unawaited(
+        Future.wait([localeReady, _prepareWindowsWindow()]).whenComplete(ready),
+      );
     }
+  }
+
+  Future<void> _prepareInitialLocale() async {
+    await _settings.ready;
+    if (!mounted) return;
+    var locale =
+        AppTranslations.localeForLanguageCode(_settings.languageCode.value) ??
+        Get.locale ??
+        AppTranslations.defaultLocale;
+    try {
+      await AppTranslations.prepareLocale(locale);
+    } on Object {
+      // Asset failures should still allow the user to open settings or quit.
+      locale = AppTranslations.defaultLocale;
+    }
+    if (!mounted) return;
+    AppTranslations.registerLoaded();
+    Get.locale = locale;
+    if (Get.isRegistered<SystemTrayController>()) {
+      Get.find<SystemTrayController>().refreshMenu();
+    }
+    setState(() => _localeReady = true);
   }
 
   Future<void> _prepareWindowsWindow() async {
@@ -105,13 +131,16 @@ class _PagaShellAppState extends State<PagaShellApp> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_localeReady) return const SizedBox.shrink();
     return Obx(() {
       // 首帧使用已保存的模式，避免启动时先显示系统主题再跳变。
       if (!_settings.isLoaded.value) return const SizedBox.shrink();
       final savedLocale = AppTranslations.localeForLanguageCode(
         _settings.languageCode.value,
       );
-      if (savedLocale != null && Get.locale != savedLocale) {
+      if (savedLocale != null &&
+          Get.locale != savedLocale &&
+          AppTranslations.hasLocale(savedLocale)) {
         Get.locale = savedLocale;
         if (Get.isRegistered<SystemTrayController>()) {
           Get.find<SystemTrayController>().refreshMenu();

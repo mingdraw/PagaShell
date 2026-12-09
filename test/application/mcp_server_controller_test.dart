@@ -453,6 +453,27 @@ void main() {
       sessions.onClose();
     });
 
+    test('关闭的 MCP 服务启动时不载入已保存的令牌，打开设置仍可读取原令牌', () async {
+      final savedToken = await aiSettings.ensureMcpToken();
+      final disabled = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        knownHosts: knownHosts,
+        serverFactory: const LocalMcpServerFactory(),
+      );
+      addTearDown(disabled.onClose);
+      await disabled.ready;
+      expect(disabled.running.value, isFalse);
+      expect(disabled.token.value, isNull);
+
+      await disabled.loadSavedToken();
+      expect(disabled.running.value, isFalse);
+      expect(disabled.token.value, savedToken);
+    });
+
     test('按需连接已信任主机、拒绝未信任/已变更指纹和无凭据/RDP主机、且绝不泄漏敏感信息', () async {
       expect(mcp.running.value, isFalse);
       await mcp.setEnabled(true);

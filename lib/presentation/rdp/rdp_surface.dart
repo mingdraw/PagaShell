@@ -27,6 +27,22 @@ class _Atlas {
   _Atlas(this.image);
   final ui.Image image;
   int get pixels => image.width * image.height;
+
+  final _tiles = <int, _Tile>{};
+  _AtlasBatch? _batch;
+  bool get isEmpty => _tiles.isEmpty;
+
+  void add(int index, _Tile tile) {
+    _tiles[index] = tile;
+    _batch = null;
+  }
+
+  void remove(int index) {
+    _tiles.remove(index);
+    _batch = null;
+  }
+
+  _AtlasBatch get batch => _batch ??= _AtlasBatch(_tiles.values);
 }
 
 class _Tile {
@@ -37,12 +53,11 @@ class _Tile {
 }
 
 class _AtlasBatch {
-  _AtlasBatch(this.atlas, List<_Tile> tiles)
+  _AtlasBatch(Iterable<_Tile> tiles)
     : transforms = Float32List(tiles.length * 4),
       sources = Float32List(tiles.length * 4) {
-    for (var i = 0; i < tiles.length; i++) {
-      final tile = tiles[i];
-      final offset = i * 4;
+    var offset = 0;
+    for (final tile in tiles) {
       // RSTransform: identity rotation/scale, translation to the output tile.
       transforms[offset] = 1;
       transforms[offset + 2] = tile.destination.left;
@@ -51,16 +66,16 @@ class _AtlasBatch {
       sources[offset + 1] = tile.source.top;
       sources[offset + 2] = tile.source.right;
       sources[offset + 3] = tile.source.bottom;
+      offset += 4;
     }
   }
-  final _Atlas atlas;
   final Float32List transforms;
   final Float32List sources;
 }
 
 /// One upload per native atlas, then GPU source-rectangle draws. Updates must be
-/// applied serially. Unchanged tiles keep their image; no per-update full-screen
-/// Picture.toImage is needed. Retained atlas storage is bounded by compaction.
+/// applied serially. Only changed tile slots and their atlas batches are touched.
+/// Retained atlas storage is bounded by compaction.
 class RdpSurface extends ChangeNotifier {
   int width = 0;
   int height = 0;
@@ -70,7 +85,6 @@ class RdpSurface extends ChangeNotifier {
   _Atlas? _fullAtlas;
   List<_Tile?> _tiles = [];
   final Set<_Atlas> _atlases = {};
-  List<_AtlasBatch> _batches = [];
   // The packed atlas has a one-pixel gutter for bilinear sampling only.
   final _paint = ui.Paint()
     ..filterQuality = ui.FilterQuality.low
@@ -175,9 +189,9 @@ class RdpSurface extends ChangeNotifier {
       final resized = width != frame.width || height != frame.height;
       final columns = (frame.width + _tileSize - 1) ~/ _tileSize;
       final rows = (frame.height + _tileSize - 1) ~/ _tileSize;
-      final next = resized
-          ? List<_Tile?>.filled(columns * rows, null)
-          : _copyTiles(columns, rows);
+      final oldFull = resized ? null : _fullAtlas;
+      // Validate and merge the entire frame before changing the painted surface.
+      final updates = <int, _Tile>{};
       for (final region in regions) {
         final target = Rect.fromLTWH(
           region.x.toDouble(),
@@ -212,11 +226,17 @@ class RdpSurface extends ChangeNotifier {
             if (overlap == destination) {
               // Native atlas entries always cover a complete tile, including
               // the clipped right/bottom edges. This path does no rasterization.
-              next[index] = _Tile(atlas, source, destination);
+              updates[index] = _Tile(atlas, source, destination);
             } else {
               // Single-rectangle providers can also submit sub-tile updates.
               // Only that tile is flattened; native atlas frames skip this path.
-              final previous = next[index];
+              final previous =
+                  updates[index] ??
+                  (oldFull != null
+                      ? _Tile(oldFull, destination, destination)
+                      : resized || _tiles.isEmpty
+                      ? null
+                      : _tiles[index]);
               if (previous == null) throw _invalidFrame;
               final recorder = ui.PictureRecorder();
               final canvas = ui.Canvas(recorder);
@@ -245,7 +265,7 @@ class RdpSurface extends ChangeNotifier {
               final merged = _Atlas(image);
               created.add(merged);
               if (_disposed) return;
-              next[index] = _Tile(
+              updates[index] = _Tile(
                 merged,
                 Rect.fromLTWH(0, 0, destination.width, destination.height),
                 destination,
@@ -254,16 +274,42 @@ class RdpSurface extends ChangeNotifier {
           }
         }
       }
-      // Resizes and the first frame must establish every tile before publishing.
-      if (next.any((tile) => tile == null)) throw _invalidFrame;
+      final tileCount = columns * rows;
+      if (resized || (oldFull == null && _tiles.isEmpty)) {
+        if (updates.length != tileCount) throw _invalidFrame;
+        _clearAtlases();
+        _tiles = List<_Tile?>.filled(tileCount, null);
+      } else if (oldFull != null) {
+        // Expand the full image into tile references exactly once, on the first
+        // patch. Further patches update the same slots in place.
+        _tiles = List<_Tile?>.filled(tileCount, null);
+        _fullAtlas = null;
+        for (var index = 0; index < tileCount; index++) {
+          if (updates.containsKey(index)) continue;
+          final x = index % columns * _tileSize;
+          final y = index ~/ columns * _tileSize;
+          final rect = Rect.fromLTWH(
+            x.toDouble(),
+            y.toDouble(),
+            math.min(_tileSize, width - x).toDouble(),
+            math.min(_tileSize, height - y).toDouble(),
+          );
+          _putTile(index, _Tile(oldFull, rect, rect));
+        }
+        if (oldFull.isEmpty) {
+          _atlases.remove(oldFull);
+          oldFull.image.dispose();
+        }
+      }
+      for (final MapEntry(:key, :value) in updates.entries) {
+        _putTile(key, value);
+      }
       width = frame.width;
       height = frame.height;
-      _fullAtlas = null;
-      _tiles = next;
-      _atlases.addAll(created);
+      for (final atlas in created) {
+        if (!_atlases.contains(atlas)) atlas.image.dispose();
+      }
       transferred = true;
-      _releaseUnused();
-      _rebuildBatches();
       // Small atlases can stay below the pixel limit while adding many draws.
       if (_atlases.length > 16 || retainedPixels > width * height * 3) {
         await _compact();
@@ -281,20 +327,18 @@ class RdpSurface extends ChangeNotifier {
     }
   }
 
-  List<_Tile?> _copyTiles(int columns, int rows) {
-    final full = _fullAtlas;
-    if (full == null) return List<_Tile?>.of(_tiles);
-    return List<_Tile?>.generate(columns * rows, (index) {
-      final x = index % columns * _tileSize;
-      final y = index ~/ columns * _tileSize;
-      final rect = Rect.fromLTWH(
-        x.toDouble(),
-        y.toDouble(),
-        math.min(_tileSize, width - x).toDouble(),
-        math.min(_tileSize, height - y).toDouble(),
-      );
-      return _Tile(full, rect, rect);
-    });
+  void _putTile(int index, _Tile tile) {
+    final previous = _tiles[index]?.atlas;
+    if (previous != null && previous != tile.atlas) {
+      previous.remove(index);
+      if (previous.isEmpty) {
+        _atlases.remove(previous);
+        previous.image.dispose();
+      }
+    }
+    _tiles[index] = tile;
+    tile.atlas.add(index, tile);
+    _atlases.add(tile.atlas);
   }
 
   void _setFullAtlas(_Atlas atlas) {
@@ -310,28 +354,6 @@ class RdpSurface extends ChangeNotifier {
     _atlases.clear();
     _fullAtlas = null;
     _tiles = [];
-    _batches = [];
-  }
-
-  void _releaseUnused() {
-    final used = {
-      for (final tile in _tiles)
-        if (tile != null) tile.atlas,
-    };
-    for (final atlas in _atlases.difference(used)) {
-      atlas.image.dispose();
-    }
-    _atlases.removeWhere((atlas) => !used.contains(atlas));
-  }
-
-  void _rebuildBatches() {
-    final groups = <_Atlas, List<_Tile>>{};
-    for (final tile in _tiles) {
-      if (tile != null) (groups[tile.atlas] ??= []).add(tile);
-    }
-    _batches = [
-      for (final entry in groups.entries) _AtlasBatch(entry.key, entry.value),
-    ];
   }
 
   Future<void> _compact() async {
@@ -362,9 +384,10 @@ class RdpSurface extends ChangeNotifier {
     }
     // Submit one sprite batch per retained atlas instead of crossing into the
     // engine separately for every 128-pixel tile.
-    for (final batch in _batches) {
+    for (final atlas in _atlases) {
+      final batch = atlas.batch;
       canvas.drawRawAtlas(
-        batch.atlas.image,
+        atlas.image,
         batch.transforms,
         batch.sources,
         null,

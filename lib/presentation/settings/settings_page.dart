@@ -1009,7 +1009,13 @@ class _GeneralSettings extends StatelessWidget {
                             value,
                           );
                           try {
-                            await settings.setLanguageCode(code);
+                            await settings.setLanguageCode(
+                              code,
+                              prepare: () async {
+                                await AppTranslations.prepareLocale(value);
+                                AppTranslations.registerLoaded();
+                              },
+                            );
                             if (settings.languageCode.value != code) return;
                             await Get.updateLocale(value);
                             if (Get.isRegistered<SystemTrayController>()) {

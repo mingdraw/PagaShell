@@ -9,14 +9,13 @@ import 'range_line.dart';
 
 /// Incremental read model. Row lifetime/order is supplied by the Rust core.
 class Buffer {
-  Buffer(this.terminal, {required this.isAltBuffer}) {
+  Buffer(this.terminal) {
     for (var i = 0; i < terminal.viewHeight; i++) {
       lines.push(BufferLine(terminal.viewWidth));
     }
   }
 
   final Terminal terminal;
-  final bool isAltBuffer;
   late final lines = IndexAwareCircularBuffer<BufferLine>(
     terminal.maxLines + 1024,
   );
@@ -69,7 +68,6 @@ class Buffer {
   CellAnchor createAnchor(int x, int y) => lines[y].createAnchor(x);
   CellAnchor createAnchorFromOffset(CellOffset offset) =>
       createAnchor(offset.x, offset.y);
-  CellAnchor createAnchorFromCursor() => createAnchor(cursorX, absoluteCursorY);
 
   static final defaultWordSeparators = <int>{
     0,

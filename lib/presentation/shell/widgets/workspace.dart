@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/rendering.dart' show RenderOffstage;
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -175,23 +176,23 @@ class _WorkspaceState extends State<Workspace> {
 
         var index = tabs.indexWhere((tab) => tab.id == activeId);
         if (index < 0) index = 0;
-        // 会话数量不变时也可能发生替换，始终按 ID 清理已关闭会话的缓存。
-        final ids = {for (final s in sessions) s.id};
-        _views.removeWhere((id, _) => !ids.contains(id));
-        _paneKeys.removeWhere((id, _) => !ids.contains(id));
-        _terminalHostKeys.removeWhere((id, _) => !ids.contains(id));
-        final tabIds = tabs.map((tab) => tab.id).toSet();
-        _tabViews.removeWhere((id, _) => !tabIds.contains(id));
         final sessionsById = {
           for (final session in sessions) session.id: session,
         };
+        // 会话数量不变时也可能发生替换，始终按 ID 清理已关闭会话的缓存。
+        _views.removeWhere((id, _) => !sessionsById.containsKey(id));
+        _paneKeys.removeWhere((id, _) => !sessionsById.containsKey(id));
+        _terminalHostKeys.removeWhere((id, _) => !sessionsById.containsKey(id));
+        final tabsById = {for (final tab in tabs) tab.id: tab};
+        _tabViews.removeWhere((id, _) => !tabsById.containsKey(id));
 
         return RdpCertificatePrompts(
           sessions: sessions,
           controller: controller,
           child: SessionTabPane(
-            sessions: sessions,
+            sessionsById: sessionsById,
             tabs: tabs,
+            tabsById: tabsById,
             activeId: activeId,
             fullscreen: fullscreen,
             onLocateService: widget.onLocateService,
@@ -203,7 +204,7 @@ class _WorkspaceState extends State<Workspace> {
                       fit: StackFit.expand,
                       children: [
                         for (var i = 0; i < tabs.length; i++)
-                          Offstage(
+                          _WorkspaceOffstage(
                             key: ValueKey(tabs[i].id),
                             offstage: i != index,
                             child: _tabView(tabs[i], [
@@ -218,6 +219,32 @@ class _WorkspaceState extends State<Workspace> {
         );
       }),
     );
+  }
+}
+
+/// Keep mounted tabs at their previous viewport size while hidden. A window or
+/// sidebar resize only has to lay out the visible tab's subtree.
+class _WorkspaceOffstage extends Offstage {
+  const _WorkspaceOffstage({super.key, required super.offstage, super.child});
+
+  @override
+  RenderOffstage createRenderObject(BuildContext context) =>
+      _RenderWorkspaceOffstage(offstage: offstage);
+}
+
+class _RenderWorkspaceOffstage extends RenderOffstage {
+  _RenderWorkspaceOffstage({required super.offstage});
+
+  BoxConstraints? _lastChildConstraints;
+
+  @override
+  void performLayout() {
+    if (offstage) {
+      child?.layout(_lastChildConstraints ??= constraints);
+    } else {
+      _lastChildConstraints = constraints;
+      super.performLayout();
+    }
   }
 }
 
