@@ -66,6 +66,20 @@ void main() {
 
     final row = find.byKey(const ValueKey('sidebar-host-row-h1'));
     final tagsContainer = find.byKey(const ValueKey('sidebar-host-tags-h1'));
+    final rowSize = tester.getSize(row);
+    expect(tagsContainer, findsNothing);
+    final focus = tester
+        .widget<FocusableActionDetector>(
+          find
+              .descendant(
+                of: row,
+                matching: find.byType(FocusableActionDetector),
+              )
+              .first,
+        )
+        .focusNode!;
+    focus.requestFocus();
+    await tester.pumpAndSettle();
     expect(tagsContainer, findsOneWidget);
     expect(
       find.descendant(of: tagsContainer, matching: find.text('prod')),
@@ -93,6 +107,8 @@ void main() {
     );
     expect(hostIcon.color, const Color(0xFF2563EB));
 
+    focus.unfocus();
+    await tester.pumpAndSettle();
     // Hover 时快捷操作显示，行内标签胶囊保持可见且自适应不溢出
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);
@@ -101,10 +117,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('host-quick-edit-h1')), findsOneWidget);
     expect(tagsContainer, findsOneWidget);
+    expect(tester.getSize(row), rowSize);
 
     await mouse.moveTo(Offset.zero);
     await tester.pumpAndSettle();
-    expect(tagsContainer, findsOneWidget);
+    expect(tagsContainer, findsNothing);
 
     // 文件夹内默认宽度（264px）悬停带淡色多标签主机：标签保持靠左紧贴主机名，且零溢出
     final selfFolder = await Get.find<FolderController>().create(name: '自用');
@@ -122,9 +139,7 @@ void main() {
     await tester.tap(find.text('自用'));
     await tester.pumpAndSettle();
     final aliyunTags = find.byKey(const ValueKey('sidebar-host-tags-h-aliyun'));
-    final titleRect = tester.getRect(find.text('Aliyun'));
-    final tagsRect = tester.getRect(aliyunTags);
-    expect(tagsRect.left - titleRect.right, lessThanOrEqualTo(16));
+    expect(aliyunTags, findsNothing);
 
     await mouse.moveTo(
       tester.getCenter(find.byKey(const ValueKey('sidebar-host-row-h-aliyun'))),
@@ -142,12 +157,27 @@ void main() {
       lessThanOrEqualTo(16),
     );
 
-    // 实际缩到侧栏最小宽度，目录内的标签和悬停快捷按钮也应能共存。
+    // 这段宽度原先只显示首个标签，漏掉剩余数量。
     await mouse.moveTo(Offset.zero);
     await tester.pumpAndSettle();
-    await Get.find<SettingsController>().setSidebarWidth(
-      AppTheme.sidebarMinWidth,
+    final settings = Get.find<SettingsController>();
+    await settings.setSidebarWidth(240);
+    await tester.pumpAndSettle();
+    await mouse.moveTo(tester.getCenter(find.text('Aliyun')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: aliyunTags, matching: find.text('prod')),
+      findsOneWidget,
     );
+    expect(
+      find.descendant(of: aliyunTags, matching: find.text('+2')),
+      findsOneWidget,
+    );
+
+    // 侧栏最窄时仍能显示汇总，并保留快捷按钮。
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    await settings.setSidebarWidth(AppTheme.sidebarMinWidth);
     await tester.pumpAndSettle();
     expect(
       tester.getSize(find.byKey(const ValueKey('sidebar-viewport'))).width,
@@ -167,7 +197,10 @@ void main() {
       find.byKey(const ValueKey('host-quick-edit-h-aliyun')).hitTestable(),
       findsOneWidget,
     );
-    expect(aliyunTags, findsOneWidget);
+    expect(
+      find.descendant(of: aliyunTags, matching: find.text('+3')),
+      findsOneWidget,
+    );
     expect(
       tester.getRect(aliyunTags).right,
       lessThan(tester.getRect(sftp).left),
@@ -214,6 +247,13 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('核心集群'));
+    await tester.pumpAndSettle();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(
+      tester.getCenter(find.byKey(const ValueKey('sidebar-host-row-h1'))),
+    );
     await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
@@ -318,7 +358,9 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const ValueKey('quick-labels-save')));
+    final save = find.byKey(const ValueKey('quick-labels-save')).hitTestable();
+    expect(save, findsOneWidget);
+    await tester.tap(save);
     await tester.pumpAndSettle();
 
     final updated = await hosts.findSaved('h1');

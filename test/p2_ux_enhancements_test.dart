@@ -261,6 +261,10 @@ void main() {
       find.descendant(of: tags, matching: find.text('infra')),
       findsOneWidget,
     );
+
+    sessions.openSettings();
+    await tester.pumpAndSettle();
+    expect(tags, findsNothing);
   });
 
   testWidgets('侧栏按协议搜索时只匹配服务或网关的实际协议', (tester) async {

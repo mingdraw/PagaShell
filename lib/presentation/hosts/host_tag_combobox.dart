@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart' show LogicalKeyboardKey, TextInputAction;
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -39,8 +42,14 @@ class HostTagCombobox extends StatefulWidget {
 }
 
 class _HostTagComboboxState extends State<HostTagCombobox> {
+  static const _optionHeight = 34.0;
+  static const _maxVisibleOptions = 6;
+  static const _popoverPadding = 6.0;
+
   final _inputFocusNode = FocusNode();
   final _tapRegionGroupId = Object();
+  final _popover = shadcn.OverlayController();
+  final _popoverRevision = ValueNotifier(0);
   bool _dropdownOpen = false;
   late String _lastQuery = _plainTextQuery();
   late List<String> _lastChips = _activeChips();
@@ -71,6 +80,8 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
     _inputFocusNode.removeListener(_onInputFocusChanged);
     _inputFocusNode.dispose();
     widget.controller.removeListener(_onControllerChanged);
+    _popover.dispose();
+    _popoverRevision.dispose();
     super.dispose();
   }
 
@@ -126,8 +137,10 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
 
   void _onInputFocusChanged() {
     if (!mounted) return;
-    if (_inputFocusNode.hasFocus && widget.enabled && _canShowDropdown()) {
-      if (!_dropdownOpen) setState(() => _dropdownOpen = true);
+    if (!_inputFocusNode.hasFocus || !widget.enabled) {
+      _closeDropdown();
+    } else {
+      setState(() => _dropdownOpen = true);
     }
   }
 
@@ -172,6 +185,7 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
       current.add(normalized);
     }
     _replaceChips(current, clearPlainText: true);
+    _closeDropdown();
     _inputFocusNode.requestFocus();
   }
 
@@ -179,9 +193,139 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
     if (_dropdownOpen && mounted) {
       setState(() => _dropdownOpen = false);
     }
+    _popover.close();
     if (unfocus && _inputFocusNode.hasFocus) {
       _inputFocusNode.unfocus();
     }
+  }
+
+  void _syncPopover() {
+    if (!mounted) return;
+    if (!_dropdownOpen ||
+        !_inputFocusNode.hasFocus ||
+        !widget.enabled ||
+        !_canShowDropdown()) {
+      _popover.close();
+      return;
+    }
+    if (_popover.hasOpenOverlay) {
+      _popoverRevision.value++;
+      return;
+    }
+    unawaited(
+      _popover.show<void>(
+        context,
+        shadcn.PopoverConfiguration(
+          anchor: shadcn.LinkedAnchor(this),
+          widthConstraint: shadcn.PopoverConstraint.anchorFixedSize,
+          anchorAlignment: Alignment.bottomCenter,
+          alignment: Alignment.topCenter,
+          offset: const Offset(0, 4),
+          modal: false,
+          dismissBackdropFocus: false,
+          regionGroupId: _tapRegionGroupId,
+        ),
+        adaptive: false,
+        builder: (_) => ListenableBuilder(
+          listenable: _popoverRevision,
+          builder: (context, _) => _buildPopover(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPopover(BuildContext context) {
+    if (!mounted) return const SizedBox.shrink();
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final query = _plainTextQuery();
+    final lowerQuery = query.toLowerCase();
+    final known = [
+      for (final tag in widget.availableTags)
+        if (lowerQuery.isEmpty || tag.toLowerCase().contains(lowerQuery)) tag,
+    ];
+    final selected = _activeChips().toSet();
+    final canCreateNew =
+        query.isNotEmpty &&
+        !selected.contains(query) &&
+        !widget.availableTags.contains(query);
+    final optionCount = known.length + (canCreateNew ? 1 : 0);
+
+    return shadcn.SurfaceCard(
+      key: const ValueKey('host-tags-dropdown-panel'),
+      padding: const EdgeInsets.all(_popoverPadding),
+      child: optionCount == 0
+          ? Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Text(
+                '没有匹配的已有标签'.tr,
+                style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+              ),
+            )
+          : SizedBox(
+              height: math.min(
+                math.min(optionCount, _maxVisibleOptions) * _optionHeight,
+                MediaQuery.sizeOf(context).height * 0.4,
+              ),
+              child: ListView.builder(
+                key: ValueKey(query),
+                primary: false,
+                padding: EdgeInsets.zero,
+                itemExtent: _optionHeight,
+                itemCount: optionCount,
+                itemBuilder: (context, index) {
+                  if (index == known.length) {
+                    return AppListRow(
+                      key: const ValueKey('host-tags-create-option'),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                      onTap: () => _createNewTag(query),
+                      leading: AppIcon(
+                        AppIcons.plus,
+                        size: 13,
+                        color: colors.primary,
+                      ),
+                      title: Text(
+                        '新建标签 "@tag"'.trParams({'tag': query}),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: colors.primary,
+                        ),
+                      ),
+                    );
+                  }
+
+                  final tag = known[index];
+                  final checked = selected.contains(tag);
+                  return AppListRow(
+                    key: ValueKey('host-tags-option-$tag'),
+                    selected: checked,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    onTap: () => _toggleTag(tag),
+                    leading: SizedBox.square(
+                      dimension: 14,
+                      child: checked
+                          ? AppIcon(
+                              AppIcons.check,
+                              size: 13,
+                              color: colors.primary,
+                            )
+                          : null,
+                    ),
+                    title: Align(
+                      alignment: Alignment.centerLeft,
+                      child: HostTagPill(
+                        label: tag,
+                        colorValue: widget.colorOfTag(tag),
+                        count: widget.tagCounts[tag],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+    );
   }
 
   Widget _buildSelectedChip(BuildContext context, String tag) {
@@ -209,62 +353,51 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
         tag,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(color: colors.foreground),
+        style: TextStyle(
+          fontSize: AppTheme.inputFontSize,
+          color: colors.foreground,
+        ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final query = _plainTextQuery();
-    final lowerQuery = query.toLowerCase();
-    final known = [
-      for (final tag in widget.availableTags)
-        if (lowerQuery.isEmpty || tag.toLowerCase().contains(lowerQuery)) tag,
-    ];
-    final selected = _activeChips().toSet();
-    final canCreateNew =
-        query.isNotEmpty &&
-        !selected.contains(query) &&
-        !widget.availableTags.contains(query);
-    final showPanel =
-        widget.enabled &&
-        _dropdownOpen &&
-        (known.isNotEmpty || canCreateNew || query.isNotEmpty);
+    if (_dropdownOpen || _popover.hasOpenOverlay) {
+      // 等输入框布局完成后再打开或更新弹层。
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncPopover());
+    }
+    final hasChips = _activeChips().isNotEmpty;
 
     return TapRegion(
       groupId: _tapRegionGroupId,
       onTapOutside: (_) => _closeDropdown(unfocus: true),
-      child: Focus(
-        skipTraversal: true,
-        onFocusChange: (hasFocus) {
-          if (!hasFocus) _closeDropdown();
+      child: CallbackShortcuts(
+        bindings: {
+          if (_dropdownOpen && _canShowDropdown())
+            const SingleActivator(LogicalKeyboardKey.escape): () =>
+                _closeDropdown(),
         },
-        child: CallbackShortcuts(
-          bindings: {
-            if (_dropdownOpen)
-              const SingleActivator(LogicalKeyboardKey.escape): () =>
-                  _closeDropdown(),
-          },
-          child: Semantics(
-            key: widget.inputKey,
-            label: widget.label,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.label != null) ...[
-                  Text(
-                    widget.label!,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                    ),
+        child: Semantics(
+          key: widget.inputKey,
+          label: widget.label,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (widget.label != null) ...[
+                Text(
+                  widget.label!,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
                   ),
-                  const SizedBox(height: 6),
-                ],
-                Listener(
+                ),
+                const SizedBox(height: 6),
+              ],
+              shadcn.OverlayAnchor(
+                anchor: this,
+                child: Listener(
                   behavior: HitTestBehavior.translucent,
                   onPointerDown: (_) {
                     if (widget.enabled &&
@@ -290,131 +423,32 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
                       textInputAction: TextInputAction.done,
                       style: const TextStyle(fontSize: AppTheme.inputFontSize),
                       // 给胶囊留足行高，并均分额外的上下间距。
-                      strutStyle: selected.isEmpty
-                          ? null
-                          : const StrutStyle(
+                      strutStyle: hasChips
+                          ? const StrutStyle(
                               height:
                                   AppTheme.inputMinHeight /
                                   AppTheme.inputFontSize,
                               leadingDistribution: TextLeadingDistribution.even,
                               forceStrutHeight: false,
-                            ),
+                            )
+                          : null,
                       placeholder: Text(
                         (widget.placeholder ?? '选择已有标签或输入新标签后按回车').tr,
                       ),
                       chipBuilder: _buildSelectedChip,
                       onChipSubmitted: (text) {
                         final tag = normalizeHostTagName(text);
-                        return tag.isEmpty || _activeChips().contains(tag)
-                            ? null
-                            : tag;
+                        if (tag.isEmpty || _activeChips().contains(tag)) {
+                          return null;
+                        }
+                        _closeDropdown();
+                        return tag;
                       },
                     ),
                   ),
                 ),
-                if (showPanel) ...[
-                  const SizedBox(height: 6),
-                  Container(
-                    key: const ValueKey('host-tags-dropdown-panel'),
-                    constraints: const BoxConstraints(maxHeight: 168),
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: AppTheme.surface(context),
-                      border: Border.all(color: AppTheme.border(context)),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: known.isEmpty && !canCreateNew
-                        ? Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
-                            child: Text(
-                              '没有匹配的已有标签'.tr,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: colors.mutedForeground,
-                              ),
-                            ),
-                          )
-                        : SingleChildScrollView(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                for (final tag in known)
-                                  AppListRow(
-                                    key: ValueKey('host-tags-option-$tag'),
-                                    minHeight: 28,
-                                    selected: selected.contains(tag),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
-                                    ),
-                                    onTap: () => _toggleTag(tag),
-                                    leading: SizedBox.square(
-                                      dimension: 14,
-                                      child: selected.contains(tag)
-                                          ? AppIcon(
-                                              AppIcons.check,
-                                              size: 13,
-                                              color: colors.primary,
-                                            )
-                                          : null,
-                                    ),
-                                    title: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: HostTagPill(
-                                        label: tag,
-                                        colorValue: widget.colorOfTag(tag),
-                                        showColorDot: false,
-                                        count: widget.tagCounts[tag],
-                                      ),
-                                    ),
-                                  ),
-                                if (canCreateNew) ...[
-                                  if (known.isNotEmpty)
-                                    Container(
-                                      height: 1,
-                                      margin: const EdgeInsets.symmetric(
-                                        vertical: 4,
-                                      ),
-                                      color: AppTheme.border(context),
-                                    ),
-                                  AppListRow(
-                                    key: const ValueKey(
-                                      'host-tags-create-option',
-                                    ),
-                                    minHeight: 28,
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
-                                    ),
-                                    onTap: () => _createNewTag(query),
-                                    leading: AppIcon(
-                                      AppIcons.plus,
-                                      size: 13,
-                                      color: colors.primary,
-                                    ),
-                                    title: Text(
-                                      '新建标签 "@tag"'.trParams({'tag': query}),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w500,
-                                        color: colors.primary,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                  ),
-                ],
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),

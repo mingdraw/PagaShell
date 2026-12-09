@@ -1569,6 +1569,7 @@ class _ActiveColorFilterChip extends StatelessWidget {
 class _HostTileState extends State<_HostTile> {
   final _doubleTap = _DoubleTapTracker();
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   void dispose() {
@@ -1674,21 +1675,6 @@ class _HostTileState extends State<_HostTile> {
       color: host.colorValue != null ? Color(host.colorValue!) : colors.primary,
     );
     final search = widget.search;
-    final cleanTags = !widget.gateway
-        ? [
-            for (final raw in host.tags)
-              if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty)
-                tag,
-          ]
-        : const <String>[];
-    final orderedTags = widget.activeFilterTags.isEmpty || cleanTags.length <= 1
-        ? cleanTags
-        : [
-            for (final tag in cleanTags)
-              if (widget.activeFilterTags.contains(tag)) tag,
-            for (final tag in cleanTags)
-              if (!widget.activeFilterTags.contains(tag)) tag,
-          ];
     final titleText = _sidebarMatchText(
       host.name,
       search?.terms ?? const [],
@@ -1697,7 +1683,7 @@ class _HostTileState extends State<_HostTile> {
 
     Widget buildHostTitle({
       required bool showQuickActions,
-      required bool showStatus,
+      required bool showTags,
     }) {
       if (widget.gateway) {
         return _titleWithLabel(
@@ -1707,39 +1693,45 @@ class _HostTileState extends State<_HostTile> {
           labelKey: ValueKey('gateway-type-${host.id}'),
         );
       }
-      if (!showStatus || search != null || orderedTags.isEmpty) {
-        return titleText;
-      }
+      if (!showTags || host.tags.isEmpty) return titleText;
+
+      final cleanTags = [
+        for (final raw in host.tags)
+          if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty) tag,
+      ];
+      if (cleanTags.isEmpty) return titleText;
+      final orderedTags =
+          widget.activeFilterTags.isEmpty || cleanTags.length <= 1
+          ? cleanTags
+          : [
+              for (final tag in cleanTags)
+                if (widget.activeFilterTags.contains(tag)) tag,
+              for (final tag in cleanTags)
+                if (!widget.activeFilterTags.contains(tag)) tag,
+            ];
+      const pillGap = 4.0;
 
       Widget buildPills(
         HostLabelCatalog catalog, {
         required int maxVisible,
         required double pillMaxWidth,
-        required bool allowOverflowPill,
       }) {
-        final visible = maxVisible <= 0
-            ? const <String>[]
-            : orderedTags.take(maxVisible).toList(growable: false);
-        final overflow = orderedTags.length - visible.length;
-        final tooltipAll = !allowOverflowPill && orderedTags.length > 1
-            ? orderedTags.join(' · ')
-            : null;
+        final overflow = orderedTags.length - maxVisible;
         return KeyedSubtree(
           key: ValueKey('sidebar-host-tags-${host.id}'),
           child: Row(
             mainAxisSize: MainAxisSize.min,
-            spacing: 4,
+            spacing: pillGap,
             children: [
-              for (final tag in visible)
+              for (final tag in orderedTags.take(maxVisible))
                 HostTagPill(
                   label: tag,
                   colorValue: catalog.tagColorOf(tag),
                   compact: true,
                   selected: widget.activeFilterTags.contains(tag),
                   maxWidth: pillMaxWidth,
-                  tooltip: tooltipAll,
                 ),
-              if (allowOverflowPill && overflow > 0)
+              if (overflow > 0)
                 HostTagOverflowPill(
                   overflowCount: overflow,
                   allTags: orderedTags,
@@ -1753,44 +1745,38 @@ class _HostTileState extends State<_HostTile> {
       const gap = 6.0;
       const preferredTitleWidth = 44.0;
       const compactTitleWidth = 16.0;
-      const minPillWidth = 32.0;
-      const overflowWidth = 28.0;
+      const minPillWidth = 36.0;
       return LayoutBuilder(
-        builder: (_, constraints) {
-          // 目录缩进和快捷按钮占去空间时，仍尽量保留 +N 和省略后的服务名。
-          if (constraints.maxWidth < gap + compactTitleWidth + overflowWidth) {
-            return titleText;
-          }
+        builder: (context, constraints) {
+          final compactBudget = constraints.maxWidth - gap - compactTitleWidth;
           final tagsBudget = (constraints.maxWidth - gap - preferredTitleWidth)
               .clamp(0.0, constraints.maxWidth * 0.62);
-
           final count = orderedTags.length;
+          double overflowWithGap(int hidden) => hidden > 0
+              ? pillGap + HostTagOverflowPill.widthFor(context, hidden)
+              : 0;
+          final twoTagExtras = pillGap + overflowWithGap(count - 2);
+          final oneTagExtras = overflowWithGap(count - 1);
+          final oneTagMinBudget = minPillWidth + oneTagExtras;
+          // 标题空间紧张时，先省略服务名，给首个标签和 +N 腾出空间。
+          final oneTagBudget = math.max(
+            tagsBudget,
+            math.min(compactBudget, oneTagMinBudget),
+          );
+
           final int maxVisible;
-          final bool allowOverflowPill;
           final double pillMaxWidth;
-          final twoTagMinBudget = count > 2 ? 104.0 : 76.0;
-          if (count >= 2 && tagsBudget >= twoTagMinBudget) {
+          if (count >= 2 && tagsBudget >= 2 * minPillWidth + twoTagExtras) {
             maxVisible = 2;
-            allowOverflowPill = true;
-            final extraWidth = count > 2 ? overflowWidth + 8.0 : 4.0;
-            pillMaxWidth = ((tagsBudget - extraWidth) / 2).clamp(
-              minPillWidth,
-              72.0,
-            );
-          } else if (count > 1 && tagsBudget >= 68.0) {
+            pillMaxWidth = math.min((tagsBudget - twoTagExtras) / 2, 72.0);
+          } else if (oneTagBudget >= oneTagMinBudget) {
             maxVisible = 1;
-            allowOverflowPill = true;
-            pillMaxWidth = (tagsBudget - overflowWidth - 4.0).clamp(
-              minPillWidth,
-              76.0,
-            );
-          } else if (tagsBudget >= 36.0) {
-            maxVisible = 1;
-            allowOverflowPill = false;
-            pillMaxWidth = tagsBudget.clamp(36.0, 76.0);
+            pillMaxWidth = math.min(oneTagBudget - oneTagExtras, 76.0);
           } else {
+            if (compactBudget < HostTagOverflowPill.widthFor(context, count)) {
+              return titleText;
+            }
             maxVisible = 0;
-            allowOverflowPill = true;
             pillMaxWidth = 0.0;
           }
 
@@ -1800,14 +1786,12 @@ class _HostTileState extends State<_HostTile> {
                     Get.find<SettingsController>().hostLabelCatalog.value,
                     maxVisible: maxVisible,
                     pillMaxWidth: pillMaxWidth,
-                    allowOverflowPill: allowOverflowPill,
                   ),
                 )
               : buildPills(
                   const HostLabelCatalog.empty(),
                   maxVisible: maxVisible,
                   pillMaxWidth: pillMaxWidth,
-                  allowOverflowPill: allowOverflowPill,
                 );
 
           return Row(
@@ -1860,7 +1844,8 @@ class _HostTileState extends State<_HostTile> {
           : baseIcon,
       title: buildHostTitle(
         showQuickActions: showQuickActions,
-        showStatus: showStatus,
+        showTags:
+            showStatus && search == null && (_hovered || active || _focused),
       ),
       trailing: showQuickActions
           ? Row(
@@ -2023,7 +2008,16 @@ class _HostTileState extends State<_HostTile> {
       },
       child: shadcn.ContextMenu(
         items: appMenuItems(actions, _onMenuAction),
-        child: row,
+        child: widget.gateway || search != null
+            ? row
+            : Focus(
+                canRequestFocus: false,
+                includeSemantics: false,
+                onFocusChange: (focused) {
+                  if (_focused != focused) setState(() => _focused = focused);
+                },
+                child: row,
+              ),
       ),
     );
 

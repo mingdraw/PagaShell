@@ -12,7 +12,6 @@ class HostTagPill extends StatelessWidget {
     required this.label,
     this.colorValue,
     this.compact = false,
-    this.showColorDot = true,
     this.selected = false,
     this.count,
     this.onTap,
@@ -25,13 +24,14 @@ class HostTagPill extends StatelessWidget {
   final String label;
   final int? colorValue;
   final bool compact;
-  final bool showColorDot;
   final bool selected;
   final int? count;
   final VoidCallback? onTap;
   final VoidCallback? onRemove;
   final double? maxWidth;
   final String? tooltip;
+
+  static final _hanText = RegExp(r'\p{Script=Han}', unicode: true);
 
   @override
   Widget build(BuildContext context) {
@@ -44,6 +44,17 @@ class HostTagPill extends StatelessWidget {
     final foregroundColor = selected && colorValue == null
         ? colors.primary
         : style.foreground;
+    final labelText = Text(
+      label,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: compact ? 10 : 11,
+        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+        height: 1.1,
+        color: foregroundColor,
+      ),
+    );
 
     final pill = Container(
       height: compact ? 18 : 22,
@@ -57,28 +68,14 @@ class HostTagPill extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!compact && showColorDot && colorValue != null) ...[
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: Color(colorValue!),
-                shape: BoxShape.circle,
-              ),
-              child: const SizedBox.square(dimension: 6),
-            ),
-            const SizedBox(width: 5),
-          ],
           Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: compact ? 10 : 11,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                height: 1.1,
-                color: foregroundColor,
-              ),
-            ),
+            // 小字号汉字的字形略偏上，只调整绘制位置以保留胶囊高度。
+            child: _hanText.hasMatch(label)
+                ? Transform.translate(
+                    offset: const Offset(0, 1),
+                    child: labelText,
+                  )
+                : labelText,
           ),
           if (count != null) ...[
             const SizedBox(width: 4),
@@ -139,6 +136,31 @@ class HostTagOverflowPill extends StatelessWidget {
   final int overflowCount;
   final List<String> allTags;
 
+  static const _padding = EdgeInsets.symmetric(horizontal: 5);
+  static const _textStyle = TextStyle(
+    fontSize: 10,
+    fontWeight: FontWeight.w500,
+    height: 1.1,
+  );
+
+  /// Measure the count before reserving space next to the quick actions.
+  static double widthFor(BuildContext context, int count) {
+    var style = DefaultTextStyle.of(context).style.merge(_textStyle);
+    if (MediaQuery.boldTextOf(context)) {
+      style = style.copyWith(fontWeight: FontWeight.bold);
+    }
+    final painter = TextPainter(
+      text: TextSpan(text: '+$count', style: style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width.ceilToDouble() + _padding.horizontal + 2;
+    painter.dispose();
+    return width;
+  }
+
   @override
   Widget build(BuildContext context) {
     final style = AppTheme.hostTagStyle(context, null);
@@ -146,7 +168,7 @@ class HostTagOverflowPill extends StatelessWidget {
       tooltip: (_) => shadcn.TooltipContainer(child: Text(allTags.join(' · '))),
       child: Container(
         height: 18,
-        padding: const EdgeInsets.symmetric(horizontal: 5),
+        padding: _padding,
         decoration: BoxDecoration(
           color: style.background,
           border: Border.all(color: style.border),
@@ -155,12 +177,8 @@ class HostTagOverflowPill extends StatelessWidget {
         child: Center(
           child: Text(
             '+$overflowCount',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w500,
-              height: 1.1,
-              color: style.foreground,
-            ),
+            maxLines: 1,
+            style: _textStyle.copyWith(color: style.foreground),
           ),
         ),
       ),

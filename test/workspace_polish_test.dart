@@ -100,18 +100,7 @@ void main() {
     expect(find.byKey(const ValueKey('host-quick-edit-h1')), findsNothing);
     expect(find.byKey(const ValueKey('host-quick-sftp-h1')), findsNothing);
     final tags = find.byKey(const ValueKey('sidebar-host-tags-h1'));
-    expect(tags, findsOneWidget);
-    expect(
-      find.descendant(of: tags, matching: find.text('prod')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: tags,
-        matching: find.text('payments-api-blue-green-canary'),
-      ),
-      findsOneWidget,
-    );
+    expect(tags, findsNothing);
 
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);
@@ -125,15 +114,9 @@ void main() {
     // 悬停出现快捷操作按钮时，行内标签胶囊保持可见并自适应缩容，不发生溢出。
     expect(tags, findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('host-quick-edit-h1')));
-    await tester.pumpAndSettle();
-    expect(find.byType(HostEditDialog), findsOneWidget);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
-
     await mouse.moveTo(tester.getCenter(find.text('db-prod')));
     await tester.pumpAndSettle();
-    expect(tags, findsOneWidget);
+    expect(tags, findsNothing);
     expect(find.byKey(const ValueKey('sidebar-host-tags-h2')), findsNothing);
 
     final detector = tester.widget<FocusableActionDetector>(
@@ -147,6 +130,28 @@ void main() {
     detector.focusNode!.requestFocus();
     await tester.pumpAndSettle();
     expect(tags, findsOneWidget);
+    expect(
+      find.descendant(of: tags, matching: find.text('prod')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: tags,
+        matching: find.text('payments-api-blue-green-canary'),
+      ),
+      findsOneWidget,
+    );
+    detector.focusNode!.unfocus();
+    await tester.pumpAndSettle();
+    expect(tags, findsNothing);
+
+    await mouse.moveTo(tester.getCenter(find.text('web-prod')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-quick-edit-h1')));
+    await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('欢迎页展示最近连接卡片，点击后直接打开会话', (tester) async {

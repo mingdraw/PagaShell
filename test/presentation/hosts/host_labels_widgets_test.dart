@@ -113,12 +113,16 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('host-tags-create-option')));
     await tester.pumpAndSettle();
     expect(controller.chips, ['prod', 'staging']);
+    final panel = find.byKey(const ValueKey('host-tags-dropdown-panel'));
+    expect(panel, findsNothing);
 
     // 也保留原生回车录入 Chip
     await tester.enterText(inputFinder, '${currentText()}edge');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(controller.chips, ['prod', 'staging', 'edge']);
+    expect(panel, findsNothing);
+    expect(tester.widget<EditableText>(inputFinder).focusNode.hasFocus, isTrue);
   });
 
   testWidgets('HostTagCombobox 换行后标签不重叠，输入框上下留白一致', (tester) async {
@@ -157,6 +161,80 @@ void main() {
     );
   });
 
+  testWidgets('标签弹层不改变下方表单位置，靠近底部时上翻并支持长列表滚动', (tester) async {
+    tester.view.physicalSize = const Size(800, 540);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final controller = shadcn.ChipEditingController<String>();
+    addTearDown(controller.dispose);
+    final tags = List.generate(100, (index) => 'service-$index');
+    const followingOption = ValueKey('following-option');
+
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: shadcn.Scaffold(
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  HostTagCombobox(
+                    controller: controller,
+                    availableTags: tags,
+                    colorOfTag: (_) => null,
+                  ),
+                  const SizedBox(height: 12),
+                  const SizedBox(key: followingOption, height: 24),
+                  const SizedBox(height: 12),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final field = find.byType(shadcn.ChipInput<String>);
+    final next = find.byKey(followingOption);
+    final panel = find.byKey(const ValueKey('host-tags-dropdown-panel'));
+    final input = find.byType(EditableText);
+    final nextBefore = tester.getRect(next);
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+
+    expect(tester.getRect(next), nextBefore);
+    final panelRect = tester.getRect(panel);
+    expect(panelRect.width, closeTo(tester.getSize(field).width, 1));
+    expect(panelRect.bottom, lessThanOrEqualTo(tester.getTopLeft(field).dy));
+    expect(panelRect.top, greaterThanOrEqualTo(0));
+    expect(panelRect.height, lessThanOrEqualTo(220));
+
+    final last = find.byKey(const ValueKey('host-tags-option-service-99'));
+    expect(last, findsNothing);
+    await tester.scrollUntilVisible(
+      last,
+      140,
+      scrollable: find.descendant(of: panel, matching: find.byType(Scrollable)),
+    );
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(controller.chips, ['service-99']);
+    expect(tester.widget<EditableText>(input).focusNode.hasFocus, isTrue);
+    expect(panel, findsOneWidget);
+
+    await tester.enterText(input, '${controller.text}service-7');
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('host-tags-option-service-7')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(last, findsNothing);
+  });
+
   testWidgets('HostTagCombobox 取消/删除标签后可再次勾选，失焦或点击外部自动收起下拉框', (tester) async {
     final controller = shadcn.ChipEditingController<String>();
     final otherController = TextEditingController();
@@ -177,7 +255,7 @@ void main() {
                   availableTags: const ['prod', 'gpu'],
                   colorOfTag: (tag) => tag == 'prod' ? 0xFFDC2626 : null,
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 120),
                 shadcn.TextField(
                   key: const ValueKey('outside-input'),
                   controller: otherController,
