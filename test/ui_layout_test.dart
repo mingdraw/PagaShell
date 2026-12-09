@@ -410,16 +410,14 @@ void main() {
 
   for (final locale in AppTranslations.supportedLocales) {
     for (final size in [const Size(800, 600), const Size(1280, 800)]) {
-      testWidgets('${locale.languageCode} $size 欢迎页、快速连接与表单无溢出，操作可见', (
-        tester,
-      ) async {
+      testWidgets('$locale $size 欢迎页、快速连接与表单无溢出，操作可见', (tester) async {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = size;
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
         Get.locale = locale;
         final key = GlobalKey();
-        final prefix = '${locale.languageCode}-${size.width.toInt()}';
+        final prefix = '${locale.toLanguageTag()}-${size.width.toInt()}';
         await tester.pumpWidget(
           RepaintBoundary(
             key: key,

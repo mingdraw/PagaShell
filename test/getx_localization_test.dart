@@ -44,6 +44,14 @@ void main() {
     Get.locale = AppTranslations.englishLocale;
     expect('新建服务'.tr, 'New service');
     expect('未提供英文译文的词条'.tr, '未提供英文译文的词条');
+    Get.locale = AppTranslations.traditionalChineseLocale;
+    expect('新建服务'.tr, '新增服務');
+    expect(
+      AppTranslations.error('无法监听本地代理端口 1080'),
+      '無法監聽本機代理連接埠 1080，請確認連接埠是否已被占用，或檢查權限',
+    );
+    Get.locale = const Locale('zh');
+    expect('新建服务'.tr, '新建服务');
   });
 
   testWidgets('通用设置切换中英文，更新标签、分类和页头并保留用户数据', (tester) async {
@@ -134,6 +142,76 @@ void main() {
     expect(tester.widget<Text>(heading).data, '通用');
     expect(settings.languageCode, 'zh');
     expect(Get.find<HostController>(), same(restartedController));
+  });
+
+  testWidgets('设置可切换到繁体中文并在重启后恢复', (tester) async {
+    final settings = InMemorySettingsRepository(languageCode: 'zh');
+    Future<void> mount() => tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(settingsRepository: settings),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await mount();
+    await tester.pumpAndSettle();
+    await tester.tap(findAppIconButton('设置'));
+    await tester.pumpAndSettle();
+    final selector = find.byType(shadcn.Select<Locale>);
+    await tester.tap(selector);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('繁體中文').last);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+    await tester.pumpAndSettle();
+    expect(settings.languageCode, 'zh_TW');
+    expect(find.text('服務'), findsOneWidget);
+    expect(find.text('憑證'), findsOneWidget);
+    expect(find.text('語言'), findsOneWidget);
+    expect(
+      shadcn.ShadcnLocalizations.of(tester.element(find.text('服務')))
+          .formNotEmpty,
+      '此欄位不能為空',
+    );
+    await closeSettingsTab(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    Get.reset();
+    Get.locale = AppTranslations.defaultLocale;
+    await mount();
+    await tester.pumpAndSettle();
+    expect(Get.locale, AppTranslations.traditionalChineseLocale);
+    expect(find.text('服務'), findsOneWidget);
+    await tester.tap(findAppIconButton('設定'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<shadcn.Select<Locale>>(selector).value,
+      AppTranslations.traditionalChineseLocale,
+    );
+  });
+
+  testWidgets('首次启动识别系统繁体，保存的简体设置优先', (tester) async {
+    final dispatcher = tester.binding.platformDispatcher;
+    dispatcher.localeTestValue = const Locale.fromSubtags(
+      languageCode: 'zh',
+      scriptCode: 'Hant',
+      countryCode: 'HK',
+    );
+    addTearDown(dispatcher.clearLocaleTestValue);
+    for (final (code, label) in [(null, '服務'), ('zh', '服务')]) {
+      Get.locale = null;
+      await tester.pumpWidget(
+        PagaShellApp(
+          binding: InMemoryBinding(
+            settingsRepository: InMemorySettingsRepository(languageCode: code),
+          ),
+          platform: TargetPlatform.macOS,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(label), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      Get.reset();
+    }
   });
 
   testWidgets('切换语言保留打开的表单与输入，校验使用当前语言', (tester) async {

@@ -982,19 +982,19 @@ class _GeneralSettings extends StatelessWidget {
                 AppSelectField<Locale>(
                   label: '语言'.tr,
                   initialValue:
-                      AppTranslations.supportedLocales
-                          .where(
-                            (locale) =>
-                                locale.languageCode ==
-                                settings.languageCode.value,
-                          )
-                          .firstOrNull ??
+                      AppTranslations.localeForLanguageCode(
+                        settings.languageCode.value,
+                      ) ??
                       Get.locale ??
                       AppTranslations.defaultLocale,
                   items: const [
                     AppSelectOption(
                       value: AppTranslations.defaultLocale,
                       child: Text('简体中文'),
+                    ),
+                    AppSelectOption(
+                      value: AppTranslations.traditionalChineseLocale,
+                      child: Text('繁體中文'),
                     ),
                     AppSelectOption(
                       value: AppTranslations.englishLocale,
@@ -1005,12 +1005,12 @@ class _GeneralSettings extends StatelessWidget {
                       ? null
                       : (value) async {
                           if (value == null) return;
+                          final code = AppTranslations.languageCodeForLocale(
+                            value,
+                          );
                           try {
-                            await settings.setLanguageCode(value.languageCode);
-                            if (settings.languageCode.value !=
-                                value.languageCode) {
-                              return;
-                            }
+                            await settings.setLanguageCode(code);
+                            if (settings.languageCode.value != code) return;
                             await Get.updateLocale(value);
                             if (Get.isRegistered<SystemTrayController>()) {
                               Get.find<SystemTrayController>().refreshMenu();

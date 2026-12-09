@@ -66,7 +66,7 @@ flutter_rust_bridge_codegen generate
 
 ## 翻译贡献 Translations
 
-词表位于 [`assets/locales/`](assets/locales/)，每种翻译语言一个 UTF-8 JSON 文件，例如 [`en_US.json`](assets/locales/en_US.json)。协作者只需修改右侧的译文，保留左侧中文原文和 `@name`、`@count` 等参数名；简体中文直接显示原文，无需重复维护词表。
+词表位于 [`assets/locales/`](assets/locales/)，每种翻译语言一个 UTF-8 JSON 文件，目前有英文 [`en_US.json`](assets/locales/en_US.json) 和繁体中文 [`zh_TW.json`](assets/locales/zh_TW.json)。协作者只需修改右侧的译文，保留左侧简体中文原文和 `@name`、`@count` 等参数名；简体中文直接显示原文，无需重复维护词表。
 
 Edit the JSON values and keep the original keys and placeholders. For a new language, copy `en_US.json` to a file named for the target locale, such as `ja_JP.json`, then translate the values. A maintainer can register the locale and add it to the language picker. Missing entries fall back to the original Chinese text.
 

@@ -45,7 +45,9 @@ class _PagaShellAppState extends State<PagaShellApp> {
   @override
   void initState() {
     super.initState();
-    Get.locale ??= AppTranslations.defaultLocale;
+    Get.locale ??= AppTranslations.initialLocaleForDevice(
+      WidgetsBinding.instance.platformDispatcher.locale,
+    );
     Get.fallbackLocale = AppTranslations.defaultLocale;
     Get.addTranslations(AppTranslations().keys);
     Get.addPages(AppRoutes.pages);
@@ -106,10 +108,9 @@ class _PagaShellAppState extends State<PagaShellApp> {
     return Obx(() {
       // 首帧使用已保存的模式，避免启动时先显示系统主题再跳变。
       if (!_settings.isLoaded.value) return const SizedBox.shrink();
-      final languageCode = _settings.languageCode.value;
-      final savedLocale = AppTranslations.supportedLocales
-          .where((locale) => locale.languageCode == languageCode)
-          .firstOrNull;
+      final savedLocale = AppTranslations.localeForLanguageCode(
+        _settings.languageCode.value,
+      );
       if (savedLocale != null && Get.locale != savedLocale) {
         Get.locale = savedLocale;
         if (Get.isRegistered<SystemTrayController>()) {

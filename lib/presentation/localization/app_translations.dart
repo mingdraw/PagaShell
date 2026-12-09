@@ -7,9 +7,47 @@ import 'package:get/get.dart';
 /// 注册 `assets/locales/` 下的语言词表；中文原文作为键，动态值使用 trParams。
 class AppTranslations extends Translations {
   static const defaultLocale = Locale('zh', 'CN');
+  static const traditionalChineseLocale = Locale('zh', 'TW');
   static const englishLocale = Locale('en', 'US');
-  static const supportedLocales = [defaultLocale, englishLocale];
+  static const supportedLocales = [
+    defaultLocale,
+    traditionalChineseLocale,
+    englishLocale,
+  ];
   static Map<String, Map<String, String>>? _catalogs;
+
+  /// 沿用已发布版本的 zh、en；其他语言保留地区以区分中文变体。
+  static String languageCodeForLocale(Locale locale) =>
+      locale == defaultLocale || locale == englishLocale
+      ? locale.languageCode
+      : locale.toString();
+
+  static Locale? localeForLanguageCode(String? code) {
+    if (code == null) return null;
+    final normalized = code.toLowerCase().replaceAll('-', '_');
+    final exact = supportedLocales
+        .where((locale) => locale.toString().toLowerCase() == normalized)
+        .firstOrNull;
+    if (exact != null) return exact;
+    final parts = normalized.split('_');
+    return switch (parts.first) {
+      'zh' when parts.contains('hant') => traditionalChineseLocale,
+      'zh'
+          when !parts.contains('hans') &&
+              parts.any(const {'tw', 'hk', 'mo'}.contains) =>
+        traditionalChineseLocale,
+      'zh' => defaultLocale,
+      'en' => englishLocale,
+      _ => null,
+    };
+  }
+
+  /// 首次启动时识别系统繁体中文，其余使用原有的简体中文默认值。
+  static Locale initialLocaleForDevice(Locale? deviceLocale) =>
+      localeForLanguageCode(deviceLocale?.toLanguageTag()) ==
+          traditionalChineseLocale
+      ? traditionalChineseLocale
+      : defaultLocale;
 
   /// 在启动时预读词表，之后的 GetX 查找与语言切换仍是同步的。
   static Future<void> load({Future<String> Function(String)? readAsset}) async {
@@ -19,11 +57,12 @@ class AppTranslations extends Translations {
         if (locale != defaultLocale) _loadCatalog(locale.toString(), read),
     ]);
     _catalogs = Map.unmodifiable({
+      ...Map.fromEntries(translated),
+      // GetX 按语言回退时采用最后匹配的词表，zh 仍默认显示简体中文。
       defaultLocale.toString(): Map<String, String>.unmodifiable({
         for (final catalog in translated)
           for (final key in catalog.value.keys) key: key,
       }),
-      ...Map.fromEntries(translated),
     });
   }
 
