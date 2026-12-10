@@ -8,6 +8,7 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/terminal/local_terminal.dart';
+import 'package:pagashell/domain/terminal/terminal_history.dart';
 
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
@@ -25,10 +26,13 @@ class _LocalEngine implements LocalTerminalEngine {
   }
 }
 
-class _LocalProcess implements LocalTerminalProcess {
+class _LocalProcess implements LocalTerminalProcess, TerminalHistorySource {
   final output = StreamController<String>();
   final writes = <String>[];
   int closes = 0;
+
+  @override
+  Future<List<String>> readTerminalHistory() async => ['git status'];
 
   @override
   Stream<TerminalFrame> startTerminalShell({
@@ -78,7 +82,7 @@ void main() {
     expect(first.engineSession, isNull);
     expect(sessions.canSendCommandToSession(first.id), isFalse);
     expect(sessions.canOpenFileTransfer(first.id), isFalse);
-    expect(find.byKey(const ValueKey('toolbar-status')), findsNothing);
+    expect(find.byKey(const ValueKey('terminal-toolbar-status')), findsNothing);
     expect(sessions.recentHostIds, isEmpty);
     await tester.tap(find.byType(TerminalView));
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -91,12 +95,47 @@ void main() {
       sessions.insertTextToSession(first.id, 'pwd', allowLocal: true),
       TerminalInsertResult.inserted,
     );
+    expect(
+      sessions.insertTextToSession(first.id, 'echo\tword', allowLocal: true),
+      TerminalInsertResult.requiresBracketedPaste,
+    );
+    final historyButton = find.byKey(
+      const ValueKey('terminal-toolbar-history'),
+    );
+    final historyPanel = find.byKey(const ValueKey('terminal-history-panel'));
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(historyPanel).left,
+      greaterThanOrEqualTo(tester.getRect(find.byType(TerminalView)).right),
+    );
+    await tester.tap(find.text('git status'));
+    await tester.pumpAndSettle();
+    expect(engine.processes.single.writes, ['\r', 'pwd', 'git status']);
+    expect(historyPanel, findsOneWidget);
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
+    expect(historyPanel, findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('terminal-split-horizontal')));
     await tester.pumpAndSettle();
     final second = sessions.activeSession!;
     expect(sessions.tabs.single.sessionIds, [first.id, second.id]);
     expect(engine.processes, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('terminal-input-sync')));
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('git status'));
+    await tester.pumpAndSettle();
+    expect(engine.processes.first.writes, [
+      '\r',
+      'pwd',
+      'git status',
+      'git status',
+    ]);
+    expect(engine.processes.last.writes, ['git status']);
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
     await engine.processes[1].output.close();
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pumpAndSettle();

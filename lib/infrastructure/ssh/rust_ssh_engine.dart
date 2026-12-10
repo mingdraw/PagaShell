@@ -33,6 +33,7 @@ import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/terminal/terminal_frame.dart';
+import '../../domain/terminal/terminal_history.dart';
 import '../../domain/vnc/vnc_engine.dart';
 import '../../src/rust/api/agent_ops.dart' as agent;
 import '../../src/rust/api/desktop.dart' as desktop;
@@ -55,6 +56,7 @@ import 'rust_transfer_stream.dart';
 import 'server_profile_parser.dart';
 import 'server_status_parser.dart';
 import 'terminal_directory_query.dart';
+import 'terminal_history_query.dart';
 
 page.PageGateway _pageSettings(SshGateway gateway) => page.PageGateway(
   serverHost: gateway.host.hostname,
@@ -1534,6 +1536,7 @@ class _RustEngineSession
         PortForwardSession,
         PublicKeyDeploySession,
         TerminalDirectorySource,
+        TerminalHistorySource,
         TerminalScreenSource {
   _RustEngineSession(this._sessionId);
 
@@ -1969,6 +1972,9 @@ class _RustEngineSession
   @override
   Future<String?> readTerminalDirectory() async =>
       _closed ? null : queryTerminalDirectory(this);
+
+  @override
+  Future<List<String>> readTerminalHistory() => queryTerminalHistory(this);
 
   @override
   Stream<TerminalFrame> startTerminalShell({

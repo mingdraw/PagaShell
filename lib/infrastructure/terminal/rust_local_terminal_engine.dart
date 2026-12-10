@@ -4,7 +4,9 @@ import 'dart:typed_data';
 
 import '../../domain/terminal/local_terminal.dart';
 import '../../domain/terminal/terminal_frame.dart';
+import '../../domain/terminal/terminal_history.dart';
 import '../../src/rust/api/local_terminal.dart' as native;
+import 'local_terminal_history.dart';
 import 'rust_terminal_frame.dart';
 
 class RustLocalTerminalEngine implements LocalTerminalEngine {
@@ -19,7 +21,8 @@ class RustLocalTerminalEngine implements LocalTerminalEngine {
   );
 }
 
-class _RustLocalTerminal implements LocalTerminalProcess {
+class _RustLocalTerminal
+    implements LocalTerminalProcess, TerminalHistorySource {
   _RustLocalTerminal(this._id);
 
   static const _chunkSize = 65536;
@@ -29,6 +32,9 @@ class _RustLocalTerminal implements LocalTerminalProcess {
   bool _resizing = false;
   (int, int)? _size;
   Future<void>? _closing;
+
+  @override
+  Future<List<String>> readTerminalHistory() => readLocalTerminalHistory();
 
   @override
   Stream<TerminalFrame> startTerminalShell({

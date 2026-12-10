@@ -14,7 +14,6 @@ import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/terminal_appearance.dart';
-import '../../domain/terminal/quick_command.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
@@ -31,6 +30,7 @@ import 'quick_commands_panel.dart';
 import 'server_status_panel.dart';
 import 'terminal_appearance_style.dart';
 import 'terminal_bottom_panel.dart';
+import 'terminal_history_panel.dart';
 import 'terminal_pane_zoom_intent.dart';
 import 'terminal_side_panel.dart';
 
@@ -41,7 +41,7 @@ typedef _InspectorSelection = ({
   OperationsDetailsBuilder build,
 });
 
-/// 一个 SSH 标签内的工具栏、窗格树与页签独立的监控面板。
+/// 终端标签内的工具栏、窗格树与页签独立的侧面板。
 class TerminalTabWorkspace extends StatefulWidget {
   const TerminalTabWorkspace({
     required this.tab,
@@ -66,9 +66,16 @@ class TerminalTabWorkspace extends StatefulWidget {
 class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   final _splitKeys = <String, GlobalKey>{};
   final _mountedPanels = <(String, TerminalSidePanelKind)>{};
+  final _historySearchFocus = FocusNode(debugLabel: 'Terminal history search');
   String? _zoomed;
   bool _quickCommandsExpanded = false;
   _InspectorSelection? _inspector;
+
+  @override
+  void dispose() {
+    _historySearchFocus.dispose();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(TerminalTabWorkspace oldWidget) {
@@ -438,26 +445,101 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     if (!next) widget.onFocusSession?.call(selectedSessionId);
   }
 
-  void _insertQuickCommand(
+  void _insertTerminalText(
     SessionController controller,
     Session selected,
-    QuickCommand command,
-  ) {
+    String text, {
+    bool syncInput = false,
+  }) {
+    final syncing = syncInput && controller.isInputSyncEnabled(widget.tab.id);
     final result = controller.insertTextToSession(
       selected.id,
-      command.command,
+      text,
       allowLocal: true,
+      syncInput: syncInput,
     );
     switch (result) {
       case TerminalInsertResult.inserted:
         widget.onFocusSession?.call(selected.id);
       case TerminalInsertResult.unavailable:
-        AppNotice.error('当前终端未就绪，无法填入指令');
+        AppNotice.error(syncing ? '同步窗格不可用，请检查后重试' : '当前终端未就绪，无法填入指令');
       case TerminalInsertResult.requiresBracketedPaste:
-        AppNotice.error('当前终端未启用括号粘贴，请复制后分行检查并粘贴');
+        AppNotice.error(
+          syncing
+              ? '所有同步窗格都需启用括号粘贴，才能填入多行或含 Tab 的命令'
+              : '当前终端未启用括号粘贴，请复制后分行检查并粘贴',
+        );
       case TerminalInsertResult.invalidText:
         AppNotice.error('文本为空或包含终端控制字符，无法填入');
     }
+  }
+
+  Widget _historyButton(
+    SessionController controller,
+    Session selected, {
+    required bool visible,
+    required bool canExpand,
+    required VoidCallback toggle,
+  }) => _toolbarButton(
+    name: 'toolbar-history',
+    label: (visible ? '折叠命令历史' : '展开命令历史').tr,
+    tooltip: '命令历史'.tr,
+    icon: AppIcons.history,
+    selected: visible,
+    onPressed:
+        canExpand &&
+            (visible || controller.terminalHistorySource(selected.id) != null)
+        ? () {
+            toggle();
+            if (visible) {
+              widget.onFocusSession?.call(selected.id);
+            } else {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && widget.active) {
+                  _historySearchFocus.requestFocus();
+                }
+              });
+            }
+          }
+        : null,
+  );
+
+  Widget _terminalHistoryPanel(
+    SessionController controller,
+    Session selected, {
+    required bool visible,
+  }) {
+    final source = controller.terminalHistorySource(selected.id);
+    final paneLabel = widget.sessions.length < 2
+        ? null
+        : '窗格 @index/@total'.trParams({
+            'index': '${widget.sessions.indexOf(selected) + 1}',
+            'total': '${widget.sessions.length}',
+          });
+    return Obx(
+      () => TerminalHistoryPanel(
+        source: source,
+        active: widget.active && visible,
+        inputSyncEnabled: controller.isInputSyncEnabled(widget.tab.id),
+        searchFocusNode: _historySearchFocus,
+        targetLabel: paneLabel == null
+            ? null
+            : '${_displayTitle(selected)} · $paneLabel',
+        onSelectCommand: (command) {
+          final active = controller.activeSession;
+          if (widget.active &&
+              visible &&
+              active?.id == selected.id &&
+              identical(active?.terminal, selected.terminal) &&
+              identical(
+                controller.terminalHistorySource(selected.id),
+                source,
+              )) {
+            _insertTerminalText(controller, selected, command, syncInput: true);
+          }
+        },
+      ),
+    );
   }
 
   Widget _quickCommandsButton({
@@ -492,7 +574,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     panelBuilder: (context, visible) => QuickCommandsPanel(
       targetLabel: widget.sessions.length > 1 ? _displayTitle(selected) : null,
       onSelectCommand: (command) =>
-          _insertQuickCommand(controller, selected, command),
+          _insertTerminalText(controller, selected, command.command),
       onClose: () {
         if (_quickCommandsExpanded) {
           setState(() => _quickCommandsExpanded = false);
@@ -526,8 +608,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     };
     final selected = sessions[widget.tab.selectedSessionId]!;
     final controller = Get.find<SessionController>();
-    if (selected.kind == SessionKind.containerTerminal ||
-        selected.kind == SessionKind.localTerminal) {
+    if (selected.kind == SessionKind.containerTerminal) {
       return LayoutBuilder(
         builder: (context, constraints) {
           final contentHeight = math.max(
@@ -561,11 +642,13 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         },
       );
     }
-    final statusSource = controller.serverStatusSource(widget.tab.id);
-    final processSource = controller.processManagerSource(widget.tab.id);
-    final dockerSource = controller.dockerManagerSource(widget.tab.id);
-    final portsSource = controller.networkPortsSource(widget.tab.id);
-    final firewallSource = controller.firewallSource(widget.tab.id);
+    final ssh = selected.kind == SessionKind.terminal;
+    final tabId = widget.tab.id;
+    final statusSource = ssh ? controller.serverStatusSource(tabId) : null;
+    final processSource = ssh ? controller.processManagerSource(tabId) : null;
+    final dockerSource = ssh ? controller.dockerManagerSource(tabId) : null;
+    final portsSource = ssh ? controller.networkPortsSource(tabId) : null;
+    final firewallSource = ssh ? controller.firewallSource(tabId) : null;
     return LayoutBuilder(
       builder: (context, constraints) {
         final contentHeight = math.max(
@@ -583,11 +666,14 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           onPanelChanged: _closeInspector,
           onResizeEnd: (width) => _savePanelSize(width, bottom: false),
           panelBuilder: (context, panel, visible) =>
-              _monitoringPanels(controller, selected, panel, visible),
-          toolbarBuilder: (context, panel, canExpand, toggle) =>
-              _toolbar(selected, palette, [
-                ..._splitButtons(controller, selected),
-                _toolbarDivider(palette),
+              _sidePanelContents(controller, selected, panel, visible),
+          toolbarBuilder: (context, panel, canExpand, toggle) => _toolbar(
+            selected,
+            palette,
+            [
+              ..._splitButtons(controller, selected),
+              _toolbarDivider(palette),
+              if (ssh) ...[
                 _toolbarButton(
                   name: 'open-sftp',
                   label: '文件传输'.tr,
@@ -598,10 +684,20 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                   icon: AppIcons.folderOpen,
                 ),
                 const SizedBox(width: 4),
-                _quickCommandsButton(
-                  canExpand: canExpandBottom,
-                  selectedSessionId: selected.id,
-                ),
+              ],
+              _quickCommandsButton(
+                canExpand: canExpandBottom,
+                selectedSessionId: selected.id,
+              ),
+              const SizedBox(width: 4),
+              _historyButton(
+                controller,
+                selected,
+                visible: panel == TerminalSidePanelKind.history,
+                canExpand: canExpand,
+                toggle: () => toggle(TerminalSidePanelKind.history),
+              ),
+              if (ssh) ...[
                 _toolbarDivider(palette),
                 _toolbarButton(
                   name: 'toolbar-docker',
@@ -692,7 +788,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                       : null,
                   icon: AppIcons.statusOverview,
                 ),
-              ]),
+              ],
+            ],
+          ),
           terminal: _terminalWithBottomPanel(
             controller,
             selected,
@@ -705,10 +803,36 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     );
   }
 
-  Widget _monitoringPanels(
+  Widget _sidePanelContents(
     SessionController controller,
     Session selected,
     TerminalSidePanelKind panel,
+    bool visible,
+  ) {
+    final historySelected = panel == TerminalSidePanelKind.history;
+    if (selected.kind == SessionKind.localTerminal) {
+      return _terminalHistoryPanel(controller, selected, visible: visible);
+    }
+    return IndexedStack(
+      index: historySelected ? 1 : 0,
+      sizing: StackFit.expand,
+      children: [
+        _monitoringPanels(
+          controller,
+          selected,
+          historySelected ? null : panel,
+          visible && !historySelected,
+        ),
+        if (historySelected)
+          _terminalHistoryPanel(controller, selected, visible: visible),
+      ],
+    );
+  }
+
+  Widget _monitoringPanels(
+    SessionController controller,
+    Session selected,
+    TerminalSidePanelKind? panel,
     bool visible,
   ) {
     final byHost = <String, Session>{
@@ -734,7 +858,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   Widget _hostPanel(
     SessionController controller,
     Session session,
-    TerminalSidePanelKind panel, {
+    TerminalSidePanelKind? panel, {
     required bool visible,
     required bool selectedHost,
     required bool showTarget,
@@ -742,7 +866,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     final tabId = widget.tab.id;
     final hostId = session.host.id;
     final active = widget.active && visible;
-    if (visible) _mountedPanels.add((hostId, panel));
+    if (visible && panel != null) _mountedPanels.add((hostId, panel));
     bool mounted(TerminalSidePanelKind kind) =>
         _mountedPanels.contains((hostId, kind));
     return ExcludeFocus(
@@ -771,7 +895,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             ),
           Expanded(
             child: IndexedStack(
-              index: panel.index,
+              index: panel?.index,
               sizing: StackFit.expand,
               children: [
                 mounted(TerminalSidePanelKind.status)

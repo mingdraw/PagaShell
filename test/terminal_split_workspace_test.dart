@@ -24,6 +24,7 @@ import 'package:pagashell/domain/ssh/network_ports.dart';
 import 'package:pagashell/domain/ssh/process_manager.dart';
 import 'package:pagashell/domain/ssh/server_status.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/terminal/terminal_history.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
@@ -62,11 +63,22 @@ class _Session extends FakeSftpSession
         DockerLogsSource,
         DockerContainerActions,
         DockerImageActions,
-        TerminalDirectorySource {
+        TerminalDirectorySource,
+        TerminalHistorySource {
   Future<String?>? terminalDirectory;
+  List<String> history = const [];
+  Completer<List<String>>? historyGate;
+  int historyReads = 0;
 
   @override
   Future<String?> readTerminalDirectory() async => await terminalDirectory;
+
+  @override
+  Future<List<String>> readTerminalHistory() async {
+    historyReads++;
+    if (historyGate case final gate?) return gate.future;
+    return history;
+  }
 
   int portReads = 0;
   Object? portsFailure;
@@ -1616,6 +1628,101 @@ void main() {
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('命令历史从右侧展开，跟随当前窗格和同步输入开关', (tester) async {
+    final (controller, engine, captureKey) = await _mount(tester);
+    final first = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('split-horizontal'));
+    await tester.pumpAndSettle();
+    final second = controller.activeSessionId.value!;
+    engine.sessions.first.history = ['git status --short', 'pwd'];
+    engine.sessions.last.history = ['git branch'];
+    await tester.tap(_terminal(controller, first));
+    await tester.pumpAndSettle();
+    await tester.tap(_button('input-sync'));
+    await tester.pumpAndSettle();
+    expect(controller.isInputSyncEnabled(controller.tabs.single.id), isTrue);
+
+    final panel = find.byKey(const ValueKey('terminal-history-panel'));
+    final rightEdge = tester.getRect(_pane(second)).right;
+    await tester.tap(_button('toolbar-history'));
+    await tester.pumpAndSettle();
+    expect(Get.isDialogOpen, isNot(true));
+    const syncHint = '同步输入已开启。点击填入本页签的所有窗格，按回车执行。';
+    expect(find.text(syncHint.tr), findsOneWidget);
+    final panelBounds = tester.getRect(panel);
+    expect(panelBounds.left, greaterThan(tester.getRect(_pane(second)).right));
+    expect(panelBounds.right, closeTo(rightEdge, 1));
+    expect(
+      find.byKey(const ValueKey('terminal-side-panel-dragger')),
+      findsOneWidget,
+    );
+    expect(engine.sessions.map((session) => session.historyReads), [1, 0]);
+    expect(engine.sessions.every((session) => session.written.isEmpty), isTrue);
+    expect(find.text('git branch'), findsNothing);
+    final search = find.descendant(
+      of: find.byKey(const ValueKey('terminal-history-search')),
+      matching: find.byType(EditableText),
+    );
+    expect(
+      tester.widget<EditableText>(search).focusNode.hasPrimaryFocus,
+      isTrue,
+    );
+    await _capture(tester, captureKey, 'terminal-command-history');
+    await tester.enterText(search, 'GIT');
+    await tester.pumpAndSettle();
+    expect(find.text('pwd'), findsNothing);
+    await tester.tap(find.text('git status --short'));
+    await tester.pumpAndSettle();
+    expect(panel, findsOneWidget);
+    expect(engine.sessions.first.written, ['git status --short']);
+    expect(engine.sessions.last.written, ['git status --short']);
+    expect(
+      tester
+          .widget<TerminalView>(_terminal(controller, first))
+          .focusNode!
+          .hasPrimaryFocus,
+      isTrue,
+    );
+
+    final lateHistory = Completer<List<String>>();
+    engine.sessions.first.historyGate = lateHistory;
+    await tester.tap(find.byKey(const ValueKey('terminal-history-refresh')));
+    await tester.pump();
+    expect(find.text('git status --short'), findsNothing);
+    await tester.tap(_terminal(controller, second));
+    await tester.pumpAndSettle();
+    expect(controller.activeSessionId.value, second);
+    lateHistory.complete(['git log']);
+    await tester.pumpAndSettle();
+    expect(engine.sessions.map((session) => session.historyReads), [2, 1]);
+    expect(find.text('git log'), findsNothing);
+    await tester.tap(_button('input-sync'));
+    await tester.pumpAndSettle();
+    expect(find.text(syncHint.tr), findsNothing);
+    await tester.tap(find.text('git branch'));
+    await tester.pumpAndSettle();
+    expect(engine.sessions.first.written, ['git status --short']);
+    expect(engine.sessions.last.written, ['git status --short', 'git branch']);
+
+    await tester.tap(_button('toolbar-status'));
+    await tester.pumpAndSettle();
+    final statusPanel = find.byKey(const ValueKey('server-status-details'));
+    expect(panel, findsNothing);
+    expect(tester.getRect(statusPanel), panelBounds);
+    await tester.tap(_button('toolbar-history'));
+    await tester.pumpAndSettle();
+    expect(statusPanel, findsNothing);
+    expect(tester.getRect(panel), panelBounds);
+    await tester.tap(_button('toolbar-history'));
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    expect(tester.getRect(_pane(second)).right, closeTo(rightEdge, 1));
+
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('拖动分隔条通知远端尺寸，嵌套、切换和关闭窗格保留比例及终端状态', (tester) async {
     final (controller, engine, _) = await _mount(tester);

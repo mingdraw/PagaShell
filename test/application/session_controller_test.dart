@@ -1495,6 +1495,54 @@ void main() {
       expect(engine.created.first.closes, 0);
     });
 
+    test('同步填入按各窗格粘贴模式编码，多行指令先检查所有目标', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.closeAll);
+      await controller.open(_host, _credentials);
+      final first = await controller.open(_host, _credentials);
+      final focused = (await controller.splitTerminal(
+        first,
+        SessionSplitAxis.horizontal,
+      ))!;
+      final [background, sibling, source] = engine.created;
+      final sourceTerminal = controller.activeSession!.terminal!;
+      sourceTerminal.applyFrame(
+        source._terminalFixture!.setBracketedPaste(true),
+      );
+      controller.toggleInputSync(controller.activeTabId!);
+      final siblingTerminal = controller.sessions
+          .firstWhere((session) => session.id == first)
+          .terminal!;
+
+      const multiline = 'echo one\necho two';
+      expect(
+        controller.insertTextToSession(focused, multiline, syncInput: true),
+        TerminalInsertResult.requiresBracketedPaste,
+      );
+      expect(source.written, isEmpty);
+      expect(sibling.written, isEmpty);
+
+      expect(
+        controller.insertTextToSession(focused, 'pwd\n', syncInput: true),
+        TerminalInsertResult.inserted,
+      );
+      expect(source.written, ['\x1b[200~pwd\x1b[201~']);
+      expect(sibling.written, ['pwd']);
+
+      siblingTerminal.applyFrame(
+        sibling._terminalFixture!.setBracketedPaste(true),
+      );
+      expect(
+        controller.insertTextToSession(focused, multiline, syncInput: true),
+        TerminalInsertResult.inserted,
+      );
+      const wrapped = '\x1b[200~$multiline\x1b[201~';
+      expect(source.written.last, wrapped);
+      expect(sibling.written.last, wrapped);
+      expect(background.written, isEmpty);
+    });
+
     test('关闭当前激活标签时激活邻位标签，并释放引擎会话', () async {
       final engine = _FakeEngine();
       final controller = SessionController(engine: engine);

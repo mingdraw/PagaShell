@@ -21,6 +21,7 @@ import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/terminal/local_terminal.dart';
+import '../../domain/terminal/terminal_history.dart';
 import '../../domain/vnc/vnc_engine.dart';
 import '../transfer/transfer_controller.dart';
 import 'server_status_connection.dart';
@@ -576,6 +577,19 @@ class SessionController extends GetxController {
 
   bool canSendCommandToSession(String id) => _commandTerminal(id) != null;
 
+  TerminalHistorySource? terminalHistorySource(String id) {
+    final session = _find(id);
+    if (_disposed || session == null || session.phase != SessionPhase.ready) {
+      return null;
+    }
+    final source = switch (session.kind) {
+      SessionKind.terminal => session.engineSession,
+      SessionKind.localTerminal => _runtimes[id]?.localTerminal,
+      _ => null,
+    };
+    return source is TerminalHistorySource ? source : null;
+  }
+
   bool isInputSyncEnabled(String tabId) => _inputSync.value?.tabId == tabId;
 
   Map<String, Terminal>? _inputTargets(String tabId) {
@@ -614,29 +628,32 @@ class SessionController extends GetxController {
   List<String> inputSyncPaneNames(String sourceId) {
     final sync = _inputSync.value;
     if (sync == null || activeSessionId.value != sourceId) return const [];
-    final live = _inputTargets(sync.tabId);
-    if (live == null || !_matchesInputTargets(sync.targets, live)) {
-      return const [];
-    }
+    final live = _liveInputSyncTargets(sync);
+    if (live == null) return const [];
     return [for (final id in live.keys) _find(id)!.title];
   }
 
-  bool _matchesInputTargets(
-    Map<String, Terminal> expected,
-    Map<String, Terminal> live,
-  ) =>
-      expected.length == live.length &&
-      live.entries.every(
-        (entry) => identical(entry.value, expected[entry.key]),
-      );
+  Map<String, Terminal>? _liveInputSyncTargets(
+    ({String tabId, Map<String, Terminal> targets}) sync,
+  ) {
+    final live = _inputTargets(sync.tabId);
+    if (live == null ||
+        live.length != sync.targets.length ||
+        !live.entries.every(
+          (entry) => identical(entry.value, sync.targets[entry.key]),
+        )) {
+      return null;
+    }
+    return live;
+  }
 
   /// Only keyboard, IME and accepted paste from the selected view use this path.
   /// Re-encode keys and bracketed paste for each terminal's own input modes.
   void syncUserInput(String sourceId, void Function(Terminal) send) {
     final sync = _inputSync.value;
     if (sync == null || activeSessionId.value != sourceId) return;
-    final live = _inputTargets(sync.tabId);
-    if (live == null || !_matchesInputTargets(sync.targets, live)) {
+    final live = _liveInputSyncTargets(sync);
+    if (live == null) {
       _inputSync.value = null;
       return;
     }
@@ -674,11 +691,13 @@ class SessionController extends GetxController {
     }
   }
 
-  /// 去除末尾换行；仅在远端启用括号粘贴时填入带内部换行的文本。
+  /// 去除末尾换行；内部换行和 Tab 需要括号粘贴，避免被识别为按键。
+  /// 用户通过历史面板填入时可跟随当前标签的同步输入开关。
   TerminalInsertResult insertTextToSession(
     String sessionId,
     String text, {
     bool allowLocal = false,
+    bool syncInput = false,
   }) {
     final selected = _find(sessionId);
     final terminal =
@@ -698,13 +717,32 @@ class SessionController extends GetxController {
         RegExp(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]').hasMatch(cleaned)) {
       return TerminalInsertResult.invalidText;
     }
-    if (cleaned.contains('\n') && !terminal.bracketedPasteMode) {
+    final sync = syncInput && activeSessionId.value == sessionId
+        ? _inputSync.value
+        : null;
+    final targets = [terminal];
+    if (sync != null) {
+      final live = _liveInputSyncTargets(sync);
+      if (live == null) {
+        stopInputSync(sync.tabId);
+        return TerminalInsertResult.unavailable;
+      }
+      for (final entry in live.entries) {
+        if (entry.key != sessionId) targets.add(entry.value);
+      }
+    }
+    // Validate every target before writing to any of them.
+    if ((cleaned.contains('\n') || cleaned.contains('\t')) &&
+        targets.any((target) => !target.bracketedPasteMode)) {
       return TerminalInsertResult.requiresBracketedPaste;
     }
     try {
-      terminal.paste(cleaned);
+      for (final target in targets) {
+        target.paste(cleaned);
+      }
       return TerminalInsertResult.inserted;
     } on Object {
+      if (sync != null) stopInputSync(sync.tabId);
       return TerminalInsertResult.unavailable;
     }
   }
