@@ -637,13 +637,13 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       }
     }
 
-    if (_controller.selection != null) {
-      _paintSelection(
-        canvas,
-        _controller.selection!,
-        effectFirstLine,
-        effectLastLine,
-      );
+    final selection = _controller.selection;
+    if (selection != null && !selection.isCollapsed) {
+      canvas
+        ..save()
+        ..translate(baseX, baseY);
+      _paintSelection(canvas, selection, effectFirstLine, effectLastLine);
+      canvas.restore();
     }
   }
 
@@ -683,11 +683,24 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     int firstLine,
     int lastLine,
   ) {
+    final fill = _painter.theme.selectionOverlay;
+    final cellWidth = _painter.cellSize.width;
     for (final segment in selection.toSegments(
       firstLine: firstLine,
       lastLine: lastLine,
     )) {
-      _paintSegment(canvas, segment, _painter.theme.selection);
+      final start = segment.start ?? 0;
+      final end = segment.end ?? _terminal.viewWidth;
+      if (start >= end) continue;
+      final y = _painter.snapToPhysicalPixel(
+        segment.line * lineHeight + _lineOffset,
+      );
+      _painter.paintHighlight(
+        canvas,
+        Offset(start * cellWidth, y),
+        end - start,
+        fill,
+      );
     }
   }
 

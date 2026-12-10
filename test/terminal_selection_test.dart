@@ -91,7 +91,7 @@ Future<(int, int)?> _highlightRows(WidgetTester tester, GlobalKey key) async {
       .renderTerminal;
   final theme = tester.widget<TerminalView>(find.byType(TerminalView)).theme;
   final selection = Color.alphaBlend(
-    theme.selection,
+    theme.selectionOverlay,
     theme.background,
   ).toARGB32();
   // 在每行文本末尾之后的空白处取样，检查当前配色的选区颜色。
@@ -128,6 +128,101 @@ Future<(int, int)?> _highlightRows(WidgetTester tester, GlobalKey key) async {
 }
 
 void main() {
+  testWidgets('拖选时保留普通和 ANSI 字形，选区边缘与底色一致', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final terminal = Terminal()..writeText('');
+    final focus = FocusNode();
+    final capture = GlobalKey();
+    addTearDown(focus.dispose);
+    addTearDown(terminal.dispose);
+    await tester.pumpWidget(_terminalApp(terminal, focus, captureKey: capture));
+    await tester.pumpAndSettle();
+    terminal
+      ..writeText(' ABC')
+      ..writeText(
+        'DEF',
+        foreground: CellColor.rgb | 0xFFE090,
+        background: CellColor.rgb | 0x6B1838,
+      )
+      ..writeText('    \r\nready');
+    await tester.pumpAndSettle();
+    final render = tester
+        .state<TerminalViewState>(find.byType(TerminalView))
+        .renderTerminal;
+    final boundary =
+        capture.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final origin = boundary.globalToLocal(
+      render.localToGlobal(render.getOffset(const CellOffset(0, 0))),
+    );
+    final cellSize = render.cellSize;
+    final recorded = render.linePictureRecordCount;
+
+    Future<({int plain, int styled, int fill, int left, int right})>
+    sample() async => (await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      try {
+        final pixels = (await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        ))!;
+        int x(double column) => (origin.dx + cellSize.width * column).round();
+        int green(int x, int y) =>
+            pixels.getUint8((y * image.width + x) * 4 + 1);
+        int contrast(int column) {
+          var dark = 255;
+          var bright = 0;
+          for (var y = origin.dy.ceil(); y < origin.dy + cellSize.height; y++) {
+            for (var dx = x(column.toDouble()); dx < x(column + 1.0); dx++) {
+              final value = green(dx, y);
+              if (value < dark) dark = value;
+              if (value > bright) bright = value;
+            }
+          }
+          return bright - dark;
+        }
+
+        final centerY = (origin.dy + cellSize.height / 2).floor();
+        return (
+          plain: contrast(2),
+          styled: contrast(5),
+          fill: green(x(8.5), centerY),
+          left: green(x(0), centerY),
+          right: green(x(10) - 1, centerY),
+        );
+      } finally {
+        image.dispose();
+      }
+    }))!;
+
+    final before = await sample();
+    expect(before.plain, greaterThan(100));
+    expect(before.styled, greaterThan(100));
+    for (final forward in [true, false]) {
+      final mouse = await tester.startGesture(
+        _cellPosition(tester, forward ? 0 : 9, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveTo(_cellPosition(tester, forward ? 9 : 0, 0));
+      await tester.pump();
+      final after = await sample();
+      await mouse.up();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(after.plain, greaterThan(before.plain / 2));
+      expect(after.styled, greaterThan(before.styled / 2));
+      expect(after.fill, greaterThan(before.fill + 10));
+      expect(after.left, closeTo(after.fill, 1));
+      expect(after.right, closeTo(after.fill, 1));
+      expect(
+        _selection(tester).selection!.end,
+        CellOffset(forward ? 10 : 0, 0),
+      );
+      expect(render.linePictureRecordCount, recorded);
+    }
+  });
+
   testWidgets('三击选中完整的一行', (tester) async {
     final terminal = await _openTerminal(tester);
     final cell = _cellPosition(tester, 2, 72);

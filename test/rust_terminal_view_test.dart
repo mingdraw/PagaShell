@@ -34,7 +34,7 @@ Future<(int, int)> _paintedRows(
       .renderTerminal;
   final theme = tester.widget<TerminalView>(find.byType(TerminalView)).theme;
   final color = Color.alphaBlend(
-    selection ? theme.selection : theme.cursor,
+    selection ? theme.selectionOverlay : theme.cursor,
     theme.background,
   ).toARGB32();
   final x = boundary

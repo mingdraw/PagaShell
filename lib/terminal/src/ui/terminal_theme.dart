@@ -30,6 +30,11 @@ class TerminalTheme {
   final Color cursor;
   final Color selection;
 
+  /// Selection overlays the cached row, so leave the glyphs and ANSI
+  /// backgrounds visible even when the palette specifies an opaque color.
+  Color get selectionOverlay =>
+      selection.a > .4 ? selection.withValues(alpha: .4) : selection;
+
   final Color foreground;
   final Color background;
 
