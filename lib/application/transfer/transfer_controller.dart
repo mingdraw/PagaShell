@@ -69,6 +69,10 @@ class TransferTask {
   final RxDouble bytesPerSecond = 0.0.obs;
   final RxnString error = RxnString();
   final RxBool retrying = false.obs;
+  final RxBool verifyingResume = false.obs;
+
+  bool get connectionInterrupted =>
+      error.value == SshEngineException.connectionClosedMessage;
 
   bool _didTransfer = false;
 
@@ -188,6 +192,10 @@ class TransferController extends GetxController {
       return;
     }
     _applyProgress(task, progress);
+    if (task.verifyingResume.value) {
+      task.verifyingResume.value = false;
+      _startRate(task);
+    }
     _progressTimers[task.id] = Timer(
       progressInterval,
       () => _onProgressTick(task),
@@ -218,6 +226,7 @@ class TransferController extends GetxController {
   }
 
   void _finishRate(TransferTask task) {
+    task.verifyingResume.value = false;
     task.bytesPerSecond.value = 0;
     _rateSamples.remove(task.id);
     if (_rateSamples.isEmpty) {
@@ -365,6 +374,10 @@ class TransferController extends GetxController {
   }) {
     Stream<SftpTransferProgress> open() {
       request.started = true;
+      if (resume && !task.isDirectory) {
+        _finishRate(task);
+        task.verifyingResume.value = true;
+      }
       return request.open(request.engine, resume);
     }
 
@@ -488,7 +501,13 @@ class TransferController extends GetxController {
           task.status.value = TransferStatus.cancelled;
           _requests.remove(task.id);
         } else {
-          task.error.value = _errorMessage(e);
+          if (e is SshEngineException && e.isConnectionClosed) {
+            _disconnectedSessions.add(task.sessionId);
+            _limiters[task.sessionId]?.pause();
+            task.error.value = SshEngineException.connectionClosedMessage;
+          } else {
+            task.error.value = _errorMessage(e);
+          }
           task.status.value = TransferStatus.failed;
         }
         _finishRate(task);
@@ -513,12 +532,12 @@ class TransferController extends GetxController {
     );
   }
 
-  bool canRetry(TransferTask task) =>
+  bool canRetry(TransferTask task, {bool canReconnect = false}) =>
       !_disposed &&
-      !_disconnectedSessions.contains(task.sessionId) &&
+      (canReconnect || !_disconnectedSessions.contains(task.sessionId)) &&
       _requests.containsKey(task.id);
 
-  /// 重连前等待旧传输收尾，保留失败记录与请求，供新连接手动重试。
+  /// 重连前等待旧传输收尾，保留中断任务供新连接继续。
   Future<void> interruptSession(String sessionId) async {
     _disconnectedSessions.add(sessionId);
     _limiters[sessionId]?.pause();
@@ -549,11 +568,16 @@ class TransferController extends GetxController {
 
   void bindSession(String sessionId, SshEngineSession engine) {
     if (_disposed || _closingSessions.contains(sessionId)) return;
-    for (final task in tasksOf(sessionId)) {
+    final sessionTasks = tasksOf(sessionId);
+    for (final task in sessionTasks) {
       _requests[task.id]?.engine = engine;
     }
-    _disconnectedSessions.remove(sessionId);
+    final interrupted = _disconnectedSessions.remove(sessionId);
     _limiters[sessionId]?.resume();
+    if (!interrupted) return;
+    for (final task in sessionTasks.reversed) {
+      if (task.connectionInterrupted) unawaited(retry(task.id));
+    }
   }
 
   /// 失败任务从已校验的位置续传，防止连点及同一目标的并行写入。
@@ -603,8 +627,10 @@ class TransferController extends GetxController {
       release = await request.acquireSource?.call();
       if (!current() || targetBusy()) return;
       final resume = request.started;
-      task.transferred.value = 0;
-      task.total.value = 0;
+      if (!resume) {
+        task.transferred.value = 0;
+        task.total.value = 0;
+      }
       task.currentPath.value = task.kind == TransferKind.upload
           ? task.localPath
           : task.remotePath;

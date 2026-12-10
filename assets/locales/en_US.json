@@ -1379,6 +1379,7 @@
   "服务状态输出格式无效": "Invalid service status output",
   "文件传输": "File transfer",
   "重试传输": "Retry transfer",
+  "正在校验断点": "Checking partial file",
   "最小化": "Minimize",
   "最大化 / 还原": "Maximize / Restore",
   "最大化": "Maximize",

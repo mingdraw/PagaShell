@@ -929,7 +929,8 @@ async fn resumed_transfers_create_missing_targets_without_truncating_other_files
 
 #[tokio::test]
 async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
-    let bytes = payload(TRANSFER_CHUNK * 2 + 17);
+    let checkpoint = PROGRESS_EMIT_EVERY as usize * 2;
+    let bytes = payload(checkpoint + TRANSFER_CHUNK + 17);
     for upload in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("interrupted.bin");
@@ -938,8 +939,8 @@ async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
         }
         let (first, state) = transfer_fixture(
             Options {
-                fail_write_after: upload.then_some(TRANSFER_CHUNK),
-                fail_read_after: (!upload).then_some(TRANSFER_CHUNK),
+                fail_write_after: upload.then_some(checkpoint),
+                fail_read_after: (!upload).then_some(checkpoint),
                 ..Options::default()
             },
             if upload { Vec::new() } else { bytes.clone() },
@@ -963,12 +964,13 @@ async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
         } else {
             tokio::fs::read(&path).await.unwrap()
         };
-        assert_eq!(partial, bytes[..TRANSFER_CHUNK]);
+        assert_eq!(partial, bytes[..checkpoint]);
         let (second, state) = transfer_fixture(
             Options::default(),
             if upload { partial } else { bytes.clone() },
         )
         .await;
+        let progress = StdMutex::new(Vec::new());
         transfer_file(
             second,
             &CancellationToken::new(),
@@ -978,10 +980,14 @@ async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
                 upload,
                 resume: true,
             },
-            &|_| {},
+            &|event| progress.lock().unwrap().push(event),
         )
         .await
         .unwrap();
+        assert_eq!(
+            progress.lock().unwrap().first().unwrap().transferred,
+            checkpoint as u64,
+        );
         assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
         assert_eq!(*state.bytes.lock().unwrap(), bytes);
         if upload {
@@ -990,7 +996,7 @@ async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|&offset| offset >= TRANSFER_CHUNK as u64));
+                .all(|&offset| offset >= checkpoint as u64));
         }
     }
 }

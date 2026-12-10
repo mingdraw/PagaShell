@@ -124,6 +124,15 @@ class SftpController extends GetxController {
     loading.value = false;
   }
 
+  /// 传输可能先于目录请求检测到连接中断。
+  void markConnectionClosed() {
+    if (_disposed || needsReconnect.value || reconnecting.value) return;
+    _request++;
+    needsReconnect.value = true;
+    error.value = SshEngineException.connectionClosedMessage;
+    loading.value = false;
+  }
+
   Future<void> _reconnect() async {
     final connect = reconnect;
     if (connect == null || reconnecting.value) return;

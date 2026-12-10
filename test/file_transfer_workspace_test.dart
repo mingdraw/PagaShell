@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -12,6 +13,7 @@ import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -34,7 +36,7 @@ class _Engine implements SshEngine {
   _Engine(this.localFiles);
 
   final InMemoryLocalFileRepository localFiles;
-  final sessions = <FakeSftpSession>[];
+  final sessions = <_TransferSession>[];
 
   @override
   Future<SshEngineSession> connect(
@@ -44,9 +46,29 @@ class _Engine implements SshEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
   }) async {
-    final session = FakeSftpSession(localFiles: localFiles);
+    final session = _TransferSession(localFiles: localFiles);
     sessions.add(session);
     return session;
+  }
+}
+
+class _TransferSession extends FakeSftpSession {
+  _TransferSession({required super.localFiles});
+
+  StreamController<SftpTransferProgress>? pendingDownload;
+  final resumedDownloads = <(String, String)>[];
+
+  @override
+  Stream<SftpTransferProgress> download(String remotePath, String localPath) =>
+      pendingDownload?.stream ?? super.download(remotePath, localPath);
+
+  @override
+  Stream<SftpTransferProgress> downloadResuming(
+    String remotePath,
+    String localPath,
+  ) {
+    resumedDownloads.add((remotePath, localPath));
+    return super.download(remotePath, localPath);
   }
 }
 
@@ -348,6 +370,71 @@ void main() {
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   });
+
+  for (final refresh in [false, true]) {
+    testWidgets('SFTP 下载中断后${refresh ? '刷新远程目录' : '重试该任务'}即可恢复原任务', (
+      tester,
+    ) async {
+      final (engine, _) = await pumpApp(tester);
+      await menuAction(tester, '文件传输');
+      final sessions = Get.find<SessionController>();
+      final transfers = Get.find<TransferController>();
+      final first = engine.sessions.single;
+      final progress = StreamController<SftpTransferProgress>(
+        onCancel: () async {},
+      );
+      first.pendingDownload = progress;
+      await tester.tap(find.text('readme.txt'));
+      await tester.pumpAndSettle();
+      await tester.tap(findAppIconButton('下载所选文件'));
+      await tester.pumpAndSettle();
+      final task = transfers.tasks.single;
+      progress.add(const SftpTransferProgress(transferred: 12, total: 42));
+      progress.addError(const SshEngineException('Channel send error'));
+      await tester.pumpAndSettle();
+      unawaited(progress.close());
+      expect(task.status.value, TransferStatus.failed);
+      expect(task.transferred.value, 12);
+      expect(
+        find.text(SshEngineException.connectionClosedMessage),
+        findsOneWidget,
+      );
+      if (refresh) {
+        await tester.tap(
+          find.descendant(
+            of: find.byWidgetPredicate(
+              (widget) =>
+                  widget is FileBrowserPane &&
+                  widget.side == FileBrowserSide.remote,
+            ),
+            matching: findAppIconButton('刷新'),
+          ),
+        );
+      } else {
+        await tester.tap(
+          find.byKey(const ValueKey('sftp-transfer-header-toggle')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(findAppIconButton('重试传输'));
+      }
+      await tester.pumpAndSettle();
+      expect(engine.sessions, hasLength(2));
+      expect(engine.sessions.last.resumedDownloads, [
+        (task.remotePath, task.localPath),
+      ]);
+      expect(first.closes, 1);
+      expect(transfers.tasks, [task]);
+      expect(task.status.value, TransferStatus.done);
+      expect(task.transferred.value, 42);
+      expect(
+        find.text(SshEngineException.connectionClosedMessage),
+        findsNothing,
+      );
+      await tester.runAsync(sessions.closeAll);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('标签支持向左右拖到邻项前后，保持选中项及终端和传输页面状态', (tester) async {
     final (engine, key) = await pumpApp(tester);

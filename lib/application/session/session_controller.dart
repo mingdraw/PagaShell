@@ -1617,16 +1617,27 @@ class SessionController extends GetxController {
     SshCredentials credentials,
   ) async {
     final id = previous.id;
+    final username = credentials.username ?? host.username;
+    final sameDestination =
+        previous.host.hostname == host.hostname &&
+        previous.host.port == host.port &&
+        previous.host.gatewayId == host.gatewayId &&
+        previous.host.gatewayType == host.gatewayType &&
+        previous.loginUsername == username;
     _update(
       id,
       (s) => s.copyWith(
         host: host,
-        loginUsername: credentials.username ?? host.username,
+        loginUsername: username,
         phase: SessionPhase.reconnecting,
       ),
     );
     try {
-      await _transfers?.interruptSession(id);
+      if (sameDestination) {
+        await _transfers?.interruptSession(id);
+      } else {
+        await _transfers?.cancelSession(id);
+      }
       try {
         await previous.engineSession!.close();
       } on Object {

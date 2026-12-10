@@ -865,6 +865,9 @@ class _SftpPanelState extends State<SftpPanel> {
     final local = _local;
     void finish(TransferStatus status) {
       if (!mounted || browser != _browser || local != _local) return;
+      if (status == TransferStatus.failed && task.connectionInterrupted) {
+        browser.markConnectionClosed();
+      }
       final completed = status == TransferStatus.done && task.didTransfer;
       if (task.kind == TransferKind.upload) {
         if (completed) browser.recordRecentDirectory(destination);
@@ -892,6 +895,34 @@ class _SftpPanelState extends State<SftpPanel> {
       finish(status);
     });
     _transferWorkers.add(worker);
+  }
+
+  bool _canRetryTransfer(TransferTask task) =>
+      !widget.session.phase.isBusy &&
+      !_browser.reconnecting.value &&
+      Get.find<TransferController>().canRetry(
+        task,
+        canReconnect: widget.onReconnect != null,
+      );
+
+  Future<void> _retryTransfers(List<TransferTask> tasks) async {
+    final browser = _browser;
+    final pending = tasks.where(_canRetryTransfer).toList();
+    if (pending.isEmpty) return;
+    if (pending.any((task) => task.connectionInterrupted)) {
+      browser.markConnectionClosed();
+    }
+    if (browser.needsReconnect.value) {
+      // Rebinding the session restarts the interrupted tasks. Retry other
+      // failures only if the user included them in this action.
+      pending.removeWhere((task) => task.connectionInterrupted);
+      await browser.refreshDirectory();
+      if (!mounted || browser != _browser || browser.needsReconnect.value) {
+        return;
+      }
+    }
+    final controller = Get.find<TransferController>();
+    await Future.wait(pending.map((task) => controller.retry(task.id)));
   }
 
   Future<void> _mkdirLocal() async {
@@ -1269,6 +1300,8 @@ class _SftpPanelState extends State<SftpPanel> {
                 sessionId: widget.session.id,
                 expanded: _transferExpanded,
                 onToggle: _toggleTransferExpanded,
+                canRetry: _canRetryTransfer,
+                onRetry: (tasks) => unawaited(_retryTransfers(tasks)),
               ),
             ),
           ],
@@ -1346,11 +1379,15 @@ class _TransferStrip extends StatelessWidget {
     required this.sessionId,
     required this.expanded,
     required this.onToggle,
+    required this.canRetry,
+    required this.onRetry,
   });
 
   final String sessionId;
   final bool expanded;
   final VoidCallback onToggle;
+  final bool Function(TransferTask) canRetry;
+  final ValueChanged<List<TransferTask>> onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -1372,7 +1409,7 @@ class _TransferStrip extends StatelessWidget {
             (task) =>
                 task.status.value == TransferStatus.failed &&
                 !task.retrying.value &&
-                controller.canRetry(task),
+                canRetry(task),
           )
           .toList();
       final activeCount = running + queued;
@@ -1520,11 +1557,7 @@ class _TransferStrip extends StatelessWidget {
                           semanticLabel: '全部重试'.tr,
                           tooltip: '全部重试'.tr,
                           icon: const AppIcon(AppIcons.rotateCw, size: 14),
-                          onPressed: () {
-                            for (final task in retryableFailed) {
-                              unawaited(controller.retry(task.id));
-                            }
-                          },
+                          onPressed: () => onRetry(retryableFailed),
                         ),
                       if (activeCount > 0)
                         AppIconButton.text(
@@ -1623,7 +1656,11 @@ class _TransferStrip extends StatelessWidget {
                         itemBuilder: (_, index) => SizedBox(
                           key: ValueKey('sftp-transfer-row-${tasks[index].id}'),
                           height: AppTheme.transferProgressRowHeight,
-                          child: _TransferRow(task: tasks[index]),
+                          child: _TransferRow(
+                            task: tasks[index],
+                            canRetry: canRetry,
+                            onRetry: (task) => onRetry([task]),
+                          ),
                         ),
                       ),
               ),
@@ -1635,9 +1672,15 @@ class _TransferStrip extends StatelessWidget {
 }
 
 class _TransferRow extends StatelessWidget {
-  const _TransferRow({required this.task});
+  const _TransferRow({
+    required this.task,
+    required this.canRetry,
+    required this.onRetry,
+  });
 
   final TransferTask task;
+  final bool Function(TransferTask) canRetry;
+  final ValueChanged<TransferTask> onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -1674,6 +1717,7 @@ class _TransferRow extends StatelessWidget {
         final total = task.total.value;
         String? runningDetail() {
           if (status != TransferStatus.running) return null;
+          if (task.verifyingResume.value) return '正在校验断点'.tr;
           final transferred = task.transferred.value;
           final speed = task.bytesPerSecond.value;
           final fraction = task.fraction;
@@ -1720,8 +1764,8 @@ class _TransferRow extends StatelessWidget {
                 TransferStatus.queued ||
                 TransferStatus.running => () => controller.cancel(task.id),
                 TransferStatus.failed
-                    when !task.retrying.value && controller.canRetry(task) =>
-                  () => controller.retry(task.id),
+                    when !task.retrying.value && canRetry(task) =>
+                  () => onRetry(task),
                 _ => null,
               },
             ),

@@ -308,8 +308,14 @@ static SESSIONS: LazyLock<Mutex<HashMap<u32, SessionEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
+#[derive(Clone)]
+struct TransferCancellation {
+    cancel: CancellationToken,
+    finished: CancellationToken,
+}
+
 /// 进行中传输的取消标志表，键为 Dart 侧分配的 transfer_id。
-static TRANSFER_CANCELS: LazyLock<Mutex<HashMap<u32, CancellationToken>>> =
+static TRANSFER_CANCELS: LazyLock<Mutex<HashMap<u32, TransferCancellation>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 未认证的握手结果。确认指纹后只能在这条连接上认证，避免二次连接竞态。
@@ -2497,10 +2503,12 @@ fn remove_dir_recursive<'a>(
     })
 }
 
-/// 请求取消一个进行中的传输；无此传输时为无操作。
+/// 取消传输并等待文件句柄和缓冲区收尾，才允许重连使用同一目标。
 pub async fn sftp_cancel_transfer(transfer_id: u32) -> Result<()> {
-    if let Some(cancel) = TRANSFER_CANCELS.lock().await.get(&transfer_id) {
-        cancel.cancel();
+    let transfer = TRANSFER_CANCELS.lock().await.get(&transfer_id).cloned();
+    if let Some(transfer) = transfer {
+        transfer.cancel.cancel();
+        transfer.finished.cancelled().await;
     }
     Ok(())
 }
@@ -2535,7 +2543,7 @@ pub async fn sftp_download(
     unregister_transfer(transfer_id).await;
     // FRB 的调用 Result 与进度流是两条通道，错误必须发到进度流。
     if let Err(error) = result {
-        let _ = progress.add_error(error);
+        let _ = progress.add_error(sftp_transfer_error(session_id, error).await);
     }
 }
 
@@ -2684,8 +2692,6 @@ async fn download_inner(
         if meta.size.is_some_and(|size| offset > size) {
             return Err(resume_mismatch());
         }
-        let mut checked = 0;
-        let mut last_emit = 0;
         let mut local_bytes = vec![0; sftp.read_len as usize];
         let reads = sftp.read_range(cancel, &remote, 0, offset);
         tokio::pin!(reads);
@@ -2696,15 +2702,6 @@ async fn download_inner(
                 .await
                 .context("读取续传目标文件失败")?;
             anyhow::ensure!(bytes == target, resume_mismatch());
-            checked += bytes.len() as u64;
-            if checked - last_emit >= PROGRESS_EMIT_EVERY || checked == offset {
-                last_emit = checked;
-                progress(TransferProgress {
-                    transferred: checked,
-                    total,
-                    completed: false,
-                });
-            }
         }
         let after = local.metadata().await.context("读取本地文件信息失败")?;
         let source = transfer_io(cancel, sftp.session.stat(remote_path))
@@ -2714,6 +2711,11 @@ async fn download_inner(
         if local_changed(&before, &after) || remote_changed(&meta, &source) {
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
+        progress(TransferProgress {
+            transferred: offset,
+            total,
+            completed: false,
+        });
         offset
     } else {
         0
@@ -2817,7 +2819,7 @@ pub async fn sftp_upload(
     .await;
     unregister_transfer(transfer_id).await;
     if let Err(error) = result {
-        let _ = progress.add_error(error);
+        let _ = progress.add_error(sftp_transfer_error(session_id, error).await);
     }
 }
 
@@ -2883,7 +2885,7 @@ async fn upload_inner(
         if offset > total {
             return Err(resume_mismatch());
         }
-        verify_resume_prefix(cancel, &mut local, &mut remote, offset, total, progress).await?;
+        verify_resume_prefix(cancel, &mut local, &mut remote, offset).await?;
         let source_after = local.metadata().await.context("读取本地文件信息失败")?;
         let target_after = transfer_io(cancel, sftp.metadata(remote_path))
             .await
@@ -2893,6 +2895,11 @@ async fn upload_inner(
         {
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
+        progress(TransferProgress {
+            transferred: offset,
+            total,
+            completed: false,
+        });
         offset
     } else {
         0
@@ -2952,6 +2959,28 @@ fn resume_mismatch() -> anyhow::Error {
     anyhow!("续传文件与源文件不一致，请重新发起传输并确认覆盖")
 }
 
+async fn sftp_transfer_error(session_id: u32, error: anyhow::Error) -> anyhow::Error {
+    if error.to_string() == SSH_CONNECTION_CLOSED {
+        return error;
+    }
+    if error.is::<TransferTimeout>() || sftp_channel_failed(&error) {
+        return error.context(SSH_CONNECTION_CLOSED);
+    }
+    let handle = SESSIONS
+        .lock()
+        .await
+        .get(&session_id)
+        .map(|session| session.handle.clone());
+    let closed = match handle {
+        Some(handle) => handle.read().await.is_closed(),
+        None => true,
+    };
+    if closed {
+        return error.context(SSH_CONNECTION_CLOSED);
+    }
+    error
+}
+
 fn local_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.len() != after.len() || before.modified().ok() != after.modified().ok()
 }
@@ -2973,13 +3002,10 @@ async fn verify_resume_prefix(
     source: &mut (impl tokio::io::AsyncRead + Unpin),
     target: &mut (impl tokio::io::AsyncRead + Unpin),
     offset: u64,
-    total: u64,
-    progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
     let mut source_buf = vec![0u8; TRANSFER_CHUNK];
     let mut target_buf = vec![0u8; TRANSFER_CHUNK];
     let mut checked = 0;
-    let mut last_emit = 0;
     while checked < offset {
         let len = (offset - checked).min(TRANSFER_CHUNK as u64) as usize;
         tokio::try_join!(
@@ -2998,29 +3024,26 @@ async fn verify_resume_prefix(
             return Err(resume_mismatch());
         }
         checked += len as u64;
-        if checked - last_emit >= PROGRESS_EMIT_EVERY || checked == offset {
-            last_emit = checked;
-            progress(TransferProgress {
-                transferred: checked,
-                total,
-                completed: false,
-            });
-        }
     }
     Ok(())
 }
 
 async fn register_transfer(transfer_id: u32) -> CancellationToken {
     let flag = CancellationToken::new();
-    TRANSFER_CANCELS
-        .lock()
-        .await
-        .insert(transfer_id, flag.clone());
+    TRANSFER_CANCELS.lock().await.insert(
+        transfer_id,
+        TransferCancellation {
+            cancel: flag.clone(),
+            finished: CancellationToken::new(),
+        },
+    );
     flag
 }
 
 async fn unregister_transfer(transfer_id: u32) {
-    TRANSFER_CANCELS.lock().await.remove(&transfer_id);
+    if let Some(transfer) = TRANSFER_CANCELS.lock().await.remove(&transfer_id) {
+        transfer.finished.cancel();
+    }
 }
 
 async fn shell_tx(session_id: u32) -> Result<mpsc::Sender<ShellCmd>> {

@@ -117,7 +117,7 @@ class _RetrySession extends _FakeTransferSession {
 
 void main() {
   for (final upload in [true, false]) {
-    test('${upload ? '上传' : '下载'}重连等待旧任务收尾，保留记录并使用新连接重试', () async {
+    test('${upload ? '上传' : '下载'}重连等待旧任务收尾，再用新连接续传原任务', () async {
       final controller = TransferController();
       final old = _RetrySession();
       final replacement = _RetrySession();
@@ -148,6 +148,10 @@ void main() {
         remotePath: '/remote/b',
       );
       old.attempts.single.onCancel = () => cleanup.future;
+      old.attempts.single.add(
+        const SftpTransferProgress(transferred: 20, total: 100),
+      );
+      await Future<void>.delayed(Duration.zero);
       var finished = false;
       final interrupted = controller.interruptSession('s1').then((_) {
         finished = true;
@@ -163,21 +167,27 @@ void main() {
       cleanup.complete();
       await interrupted;
       controller.bindSession('s1', replacement);
-      expect(controller.canRetry(task), isTrue);
-      expect(replacement.attempts, isEmpty);
-      await controller.retry(task.id);
+      await Future<void>.delayed(Duration.zero);
       expect(replacement.targets, [('/local/a', '/remote/a')]);
+      expect(replacement.resumes, [true]);
       expect(old.attempts, hasLength(1));
       expect(task.status.value, TransferStatus.running);
+      expect(task.transferred.value, 20);
+      expect(task.total.value, 100);
+      expect(task.verifyingResume.value, isTrue);
       replacement.attempts.single.add(
-        const SftpTransferProgress(transferred: 100, total: 100),
+        const SftpTransferProgress(transferred: 25, total: 100),
       );
+      await Future<void>.delayed(Duration.zero);
+      expect(task.transferred.value, 25);
+      expect(task.verifyingResume.value, isFalse);
+      expect(task.bytesPerSecond.value, 0);
       await replacement.attempts.single.close();
       await Future<void>.delayed(Duration.zero);
       expect(task.status.value, TransferStatus.done);
     });
 
-    test('${upload ? '上传' : '下载'}失败后原任务重试，清零进度错误且连点只启动一次', () async {
+    test('${upload ? '上传' : '下载'}失败后原任务重试，保留进度且连点只启动一次', () async {
       final controller = TransferController();
       final session = _RetrySession();
       addTearDown(controller.onClose);
@@ -211,8 +221,8 @@ void main() {
       expect(session.resumes, [false, true]);
       expect(task.status.value, TransferStatus.running);
       expect(task.error.value, isNull);
-      expect(task.transferred.value, 0);
-      expect(task.total.value, 0);
+      expect(task.transferred.value, 20);
+      expect(task.total.value, 100);
       expect(task.bytesPerSecond.value, 0);
       session.attempts.last.add(
         const SftpTransferProgress(transferred: 100, total: 100),
@@ -298,6 +308,15 @@ void main() {
     addTearDown(controller.onClose);
     addTearDown(old.dispose);
     addTearDown(replacement.dispose);
+    final failed = controller.startDownload(
+      sessionId: 's',
+      engineSession: old,
+      localPath: '/local/denied',
+      remotePath: '/remote/denied',
+    );
+    old.attempts.single.addError(const SshEngineException('没有访问权限'));
+    await Future<void>.delayed(Duration.zero);
+    expect(failed.status.value, TransferStatus.failed);
     final first = controller.startDownload(
       sessionId: 's',
       engineSession: old,
@@ -310,23 +329,25 @@ void main() {
       localPath: '/local/b',
       remotePath: '/remote/b',
     );
-    expect(old.attempts, hasLength(1));
+    expect(old.attempts, hasLength(2));
     expect(queued.status.value, TransferStatus.queued);
     await controller.interruptSession('s');
     expect(first.status.value, TransferStatus.failed);
     expect(queued.status.value, TransferStatus.failed);
     controller.bindSession('s', replacement);
-    await controller.retry(queued.id);
-    await controller.retry(first.id);
-    expect(replacement.resumes, [false]);
-    expect(first.status.value, TransferStatus.queued);
+    await Future<void>.delayed(Duration.zero);
+    expect(replacement.resumes, [true]);
+    expect(first.status.value, TransferStatus.running);
+    expect(queued.status.value, TransferStatus.queued);
     replacement.attempts.first.add(
       const SftpTransferProgress(transferred: 1, total: 1),
     );
     await replacement.attempts.first.close();
     await Future<void>.delayed(Duration.zero);
-    expect(replacement.resumes, [false, true]);
-    expect(first.status.value, TransferStatus.running);
+    expect(replacement.resumes, [true, false]);
+    expect(queued.status.value, TransferStatus.running);
+    expect(failed.status.value, TransferStatus.failed);
+    expect(failed.error.value, '没有访问权限');
   });
 
   test('排队上传的权限只在获得并发位置时重新获取', () async {
