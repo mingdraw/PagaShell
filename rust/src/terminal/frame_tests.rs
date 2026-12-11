@@ -74,7 +74,12 @@ impl Mirror {
                 expected[..line.cells.len()],
                 "{context}, row {index}"
             );
-            for missing in expected[line.cells.len()..].chunks_exact(4) {
+            let (omitted, remainder) = expected[line.cells.len()..].as_chunks::<4>();
+            assert!(
+                remainder.is_empty(),
+                "{context}, partial cell in row {index}"
+            );
+            for &missing in omitted {
                 assert_eq!(
                     missing,
                     [0, 0, 0, 1 << 22],
