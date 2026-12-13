@@ -42,6 +42,155 @@ async fn tight_fill_copy_and_palette_modes_preserve_pixels() {
 }
 
 #[tokio::test]
+async fn tight_fill_preserves_wire_order_and_falls_back_for_rgb565() {
+    let mut decoder = TightDecoder::with_pool(RectanglePool::default(), true);
+    let rect = Rect {
+        x: 3,
+        y: 1,
+        width: 2,
+        height: 1,
+    };
+    let jpeg = decoder
+        .decode(
+            &PixelFormat::bgra(),
+            &rect,
+            &mut &[0x8f, 3, 2, 1][..],
+            &|event| {
+                assert!(
+                    matches!(event, VncEvent::Fill(r, [1, 2, 3, 255]) if r.x == 3 && r.width == 2)
+                );
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!jpeg);
+    decoder
+        .decode(
+            &PixelFormat::rgb565(),
+            &rect,
+            &mut &[0x80, 31, 0][..],
+            &|event| {
+                assert!(matches!(event, VncEvent::RawImage(_, p) if p == [31, 0, 31, 0]));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hextile_defers_only_uniform_tiles_and_keeps_foreground_state() {
+    let mut decoder = HextileDecoder::new(RectanglePool::default(), true);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 17,
+        height: 17,
+    };
+    let bg = [1, 2, 3, 0];
+    let fg = [9, 8, 7, 0];
+    // A foreground declared on the first tile can be used on the last one.
+    for tail in [
+        &[0][..],
+        &[8, 1, 0, 0],
+        &[1, 9, 8, 7, 0],
+        &[2, 9, 8, 7, 0],
+        &[8, 1, 0],
+    ] {
+        let wire = [&[6][..], &bg, &fg, &[0, 0], tail].concat();
+        let seen = Mutex::new(Vec::new());
+        let result = decoder
+            .decode(
+                &PixelFormat::bgra(),
+                &rect,
+                &mut wire.as_slice(),
+                &|event| {
+                    seen.lock().unwrap().push(event);
+                    async { Ok(()) }
+                },
+            )
+            .await;
+        let events = seen.into_inner().unwrap();
+        if tail.len() == 3 {
+            assert!(result.is_err() && events.is_empty());
+            continue;
+        }
+        result.unwrap();
+        if tail == [0] {
+            assert!(matches!(events.as_slice(), [VncEvent::Fill(_, c)] if *c == bg));
+        } else {
+            let mut expected = bg.repeat(17 * 17 - 1);
+            expected.extend(fg);
+            assert!(matches!(events.as_slice(), [VncEvent::RawImage(_, p)] if *p == expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn tight_binary_palette_restarts_each_odd_width_row_in_both_pixel_sizes() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 9,
+        height: 2,
+    };
+    for (format, wire, palette) in [
+        (
+            PixelFormat::bgra(),
+            vec![1, 2, 3, 4, 5, 6],
+            vec![3, 2, 1, 255, 6, 5, 4, 255],
+        ),
+        (PixelFormat::rgb565(), vec![1, 2, 3, 4], vec![1, 2, 3, 4]),
+    ] {
+        let mut data = vec![0x40, 1, 1];
+        data.extend(wire);
+        data.extend([0x55, 0x7f, 0xaa, 0x80]);
+        let bpp = usize::from(format.bits_per_pixel / 8);
+        let expected = palette.repeat(9);
+        TightDecoder::new()
+            .decode(&format, &rect, &mut data.as_slice(), &|event| {
+                let VncEvent::RawImage(_, pixels) = event else {
+                    panic!("expected pixels")
+                };
+                assert_eq!(pixels.len(), 18 * bpp);
+                assert_eq!(pixels, expected);
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tight_256_color_palette_accepts_the_last_entry_in_rgb565() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 3,
+        height: 1,
+    };
+    let mut data = vec![0x40, 1, 255];
+    for index in 0..=255u8 {
+        data.extend([index, !index]);
+    }
+    data.extend([255, 0, 120]);
+    TightDecoder::new()
+        .decode(
+            &PixelFormat::rgb565(),
+            &rect,
+            &mut data.as_slice(),
+            &|event| {
+                assert!(matches!(event, VncEvent::RawImage(_, pixels)
+                if pixels == [255, 0, 0, 255, 120, 135]));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn tight_jpeg_checks_dimensions_and_decodes_into_the_wire_layout() {
     let jpeg = include_bytes!("tests/tight-8x8.jpg");
     let mut bytes = vec![
@@ -142,6 +291,65 @@ async fn tight_basic_stream_survives_multiple_rectangles_and_resets_on_request()
 }
 
 #[tokio::test]
+async fn tight_rgb_crosses_inflate_boundaries_and_keeps_channel_order() {
+    use flate2::{Compress, Compression, FlushCompress};
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 511,
+        height: 45,
+    };
+    let count = usize::from(rect.width) * usize::from(rect.height);
+    let rgb: Vec<u8> = (0..count * 3).map(|i| (i * 73) as u8).collect();
+    let mut compressed = Vec::with_capacity(rgb.len() + 512);
+    Compress::new(Compression::fast(), true)
+        .compress_vec(&rgb, &mut compressed, FlushCompress::Sync)
+        .unwrap();
+    let len = compressed.len();
+    assert!((128..16384).contains(&len));
+    let mut data = vec![1, 128 | (len as u8 & 127), (len >> 7) as u8];
+    data.extend(compressed);
+    for (shifts, big, order) in [
+        ([16, 8, 0], 0, [2, 1, 0, 3]),
+        ([0, 8, 16], 0, [0, 1, 2, 3]),
+        ([8, 16, 24], 1, [2, 1, 0, 3]),
+        ([24, 16, 8], 1, [0, 1, 2, 3]),
+        ([16, 8, 0], 1, [3, 0, 1, 2]),
+    ] {
+        let mut format = PixelFormat::bgra();
+        [format.red_shift, format.green_shift, format.blue_shift] = shifts;
+        format.big_endian_flag = big;
+        TightDecoder::new()
+            .decode(&format, &rect, &mut data.as_slice(), &|event| {
+                let VncEvent::RawImage(_, pixels) = event else {
+                    panic!("expected pixels")
+                };
+                assert_eq!(pixels.len(), count * 4);
+                for (&[r, g, b], &dst) in
+                    rgb.as_chunks::<3>().0.iter().zip(pixels.as_chunks::<4>().0)
+                {
+                    assert_eq!(dst, order.map(|i| [r, g, b, 255][i]));
+                }
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+    }
+    for height in [44, 46] {
+        let wrong = Rect { height, ..rect };
+        let result = TightDecoder::new()
+            .decode(
+                &PixelFormat::rgba(),
+                &wrong,
+                &mut data.as_slice(),
+                &|_| async { panic!("size mismatch must not publish a frame") },
+            )
+            .await;
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
 async fn tight_gradient_preserves_big_endian_pixels_and_rejects_a_truncated_stream() {
     let mut format = PixelFormat::bgra();
     format.big_endian_flag = 1;
@@ -189,7 +397,7 @@ async fn hextile_reuses_colors_across_tiles_and_validates_edge_subrectangles() {
         height: 1,
     };
     let format = PixelFormat::rgb565();
-    let mut decoder = HextileDecoder::new(RectanglePool::default());
+    let mut decoder = HextileDecoder::new(RectanglePool::default(), false);
     let output = Mutex::new(Vec::new());
     let tile_bytes = [
         14, 0, 0, 0, 0xf8, 1, 0xf0, 0, // Black and one red pixel at (15, 0).

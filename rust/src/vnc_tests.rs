@@ -63,7 +63,7 @@ async fn read_encodings(stream: &mut TcpStream) -> Vec<i32> {
     result
 }
 
-fn raw_frame(x: u16, width: u16, pixels: &[u8]) -> Vec<u8> {
+pub(crate) fn raw_frame(x: u16, width: u16, pixels: &[u8]) -> Vec<u8> {
     encoded_frame(0, x, width, pixels)
 }
 
@@ -100,7 +100,7 @@ async fn read_client_body(stream: &mut TcpStream, kind: u8) -> std::io::Result<V
     Ok(bytes)
 }
 
-async fn server(
+pub(crate) async fn server(
     minor: u8,
     password: bool,
 ) -> (
@@ -140,7 +140,7 @@ async fn next_rfb_message(events: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<
         .unwrap()
 }
 
-async fn next_frame(id: u32, after: u32, expected: &[u8]) -> DesktopFrame {
+pub(crate) async fn next_frame(id: u32, after: u32, expected: &[u8]) -> DesktopFrame {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut sequence = after;
         loop {
@@ -264,6 +264,261 @@ async fn legacy_frame_polls_only_request_updates_on_demand() {
 }
 
 #[tokio::test]
+async fn raw_copyrect_and_persistent_zrle_share_the_same_framebuffer() {
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands
+        .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+        .unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+
+    // Two Z_SYNC_FLUSH chunks from one zlib stream. Each uses the same
+    // red/blue BGR palette with opposite packed indices (0x80, then 0x40).
+    let blue_red = [
+        0, 0, 0, 16, 120, 156, 98, 98, 96, 248, 255, 159, 129, 161, 1, 0, 0, 0, 255, 255,
+    ];
+    let red_blue = [0, 0, 0, 10, 98, 130, 208, 14, 0, 0, 0, 0, 255, 255];
+    let mut sequence = first.sequence;
+    for (message, expected) in [
+        (
+            encoded_frame(1, 1, 1, &[0, 0, 0, 0]),
+            [255, 0, 0, 255, 255, 0, 0, 255],
+        ),
+        (
+            encoded_frame(16, 0, 2, &blue_red),
+            [0, 0, 255, 255, 255, 0, 0, 255],
+        ),
+        (
+            encoded_frame(1, 1, 1, &[0, 0, 0, 0]),
+            [0, 0, 255, 255, 0, 0, 255, 255],
+        ),
+        (
+            encoded_frame(16, 0, 2, &red_blue),
+            [255, 0, 0, 255, 0, 0, 255, 255],
+        ),
+    ] {
+        let pending = tokio::spawn(frame(id, sequence));
+        assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+        commands.send(message).unwrap();
+        let update = pending.await.unwrap().unwrap().unwrap();
+        assert_ne!(update.sequence, sequence);
+        assert_eq!(update.rgba, expected);
+        sequence = update.sequence;
+    }
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[test]
+fn visible_pull_absorbs_timer_slip_without_catching_up_after_a_stall() {
+    let start = Instant::now();
+    let mut refresh = RefreshPipeline::new(start);
+    let late = Duration::from_millis(3);
+    // The frame can have been delivered while waiting for the next request.
+    for frame in 1..=120 {
+        refresh.unconsumed = frame % 2;
+        let wake = refresh.next_refresh_at + late;
+        refresh.next_refresh_at = refresh.pace_pull(wake, QualityTier::High, false);
+        assert_eq!(
+            refresh.next_refresh_at,
+            start + FRAME_INTERVAL * u32::from(frame)
+        );
+    }
+    let stalled = refresh.next_refresh_at + FRAME_INTERVAL;
+    assert_eq!(
+        refresh.pace_pull(stalled, QualityTier::High, false),
+        stalled + FRAME_INTERVAL
+    );
+    let wake = refresh.next_refresh_at + late;
+    for tier in [QualityTier::Balanced, QualityTier::Low] {
+        assert_eq!(
+            refresh.pace_pull(wake, tier, false),
+            wake + vnc_frame_interval(tier)
+        );
+    }
+    refresh.unconsumed = 2;
+    assert_eq!(
+        refresh.pace_pull(wake, QualityTier::High, false),
+        wake + FRAME_INTERVAL
+    );
+}
+
+#[test]
+fn observing_a_hidden_tab_clears_input_even_when_another_event_woke_the_loop() {
+    let start = Instant::now();
+    let (sender, mut receiver) = watch::channel(Some(true));
+    let mut refresh = RefreshPipeline::new(start);
+    assert_eq!(refresh.observe_viewer(&mut receiver), Some(true));
+    sender.send_replace(Some(false));
+    // The input branch completed before changed() was polled.
+    refresh.input_until = Some(start + FRAME_INTERVAL * 2);
+    refresh.input_refresh_at = Some(start + FRAME_INTERVAL / 2);
+    refresh.activity.total = 1;
+    refresh.activity.slow = 1;
+    assert_eq!(refresh.observe_viewer(&mut receiver), Some(false));
+    assert!(!receiver.has_changed().unwrap());
+    sender.send_replace(Some(true));
+    assert_eq!(refresh.observe_viewer(&mut receiver), Some(true));
+    assert!(refresh.input_until.is_none());
+    assert!(refresh.input_refresh_at.is_none());
+    assert!(!refresh.activity.roll());
+}
+
+#[test]
+fn recent_input_advances_only_consumed_high_quality_pulls_with_pixels() {
+    let start = Instant::now();
+    let pixels = ::vnc::FrameStats {
+        pixel_rects: 1,
+        ..Default::default()
+    };
+    let mut refresh = RefreshPipeline::new(start);
+    let regular = start + FRAME_INTERVAL;
+    refresh.input_until = Some(start + FRAME_INTERVAL * 2);
+    refresh.next_refresh_at = regular;
+    refresh.completed(pixels);
+    refresh.delivered();
+    refresh.pace_pull(start, QualityTier::High, false);
+    assert_eq!(refresh.next_refresh_at, regular, "initial full request");
+    refresh.pull = Pull::Incremental(start);
+    assert!(refresh.refresh_deadline(true, false).is_none());
+    refresh.mark_dirty();
+    refresh.completed(pixels);
+    refresh.pace_pull(start, QualityTier::High, false);
+    assert_eq!(refresh.next_refresh_at, regular, "not consumed");
+    refresh.delivered();
+    for tier in [QualityTier::Low, QualityTier::Balanced] {
+        refresh.pace_pull(start, tier, false);
+        assert_eq!(refresh.next_refresh_at, regular);
+    }
+    refresh.pace_pull(start, QualityTier::High, false);
+    assert_eq!(refresh.next_refresh_at, start + FRAME_INTERVAL / 2);
+    refresh.pace_pull(start, QualityTier::High, false);
+    assert_eq!(refresh.next_refresh_at, start + FRAME_INTERVAL / 2);
+    // Late timer wakeups do not accumulate on the 8 ms cadence.
+    let late = start + Duration::from_millis(11);
+    refresh.pull = Pull::Incremental(late);
+    refresh.next_refresh_at = refresh.pace_pull(late, QualityTier::High, false);
+    refresh.completed(pixels);
+    refresh.pace_pull(late, QualityTier::High, false);
+    assert_eq!(refresh.next_refresh_at, regular);
+    refresh.pull = Pull::Incremental(regular);
+    refresh.next_refresh_at = regular + FRAME_INTERVAL;
+    refresh.completed(Default::default());
+    refresh.pace_pull(regular, QualityTier::High, false);
+    assert_eq!(
+        refresh.next_refresh_at,
+        regular + FRAME_INTERVAL,
+        "empty reply"
+    );
+    let quiet = start + Duration::from_millis(40);
+    refresh.pull = Pull::Incremental(quiet);
+    refresh.next_refresh_at = quiet + FRAME_INTERVAL;
+    refresh.completed(pixels);
+    refresh.pace_pull(quiet, QualityTier::High, false);
+    assert_eq!(
+        refresh.next_refresh_at,
+        quiet + FRAME_INTERVAL,
+        "input expired"
+    );
+}
+
+#[test]
+fn payload_prefetch_reserves_two_slots_and_keeps_request_times_separate() {
+    let sent = Instant::now();
+    let mut pipeline = RefreshPipeline::new(sent);
+    pipeline.has_base = true;
+    assert!(pipeline.payload_deadline(QualityTier::High).is_none());
+    pipeline.pull = Pull::Receiving { sent, next: None };
+    let next = sent + FRAME_INTERVAL;
+    pipeline.next_refresh_at = next;
+    for tier in [QualityTier::Low, QualityTier::Balanced] {
+        assert!(pipeline.payload_deadline(tier).is_none());
+    }
+    for push in [
+        PushUpdates::Ready,
+        PushUpdates::Active,
+        PushUpdates::Stopping(next),
+        PushUpdates::UnconfirmedStop,
+    ] {
+        pipeline.push = push;
+        assert!(pipeline.payload_deadline(QualityTier::High).is_none());
+    }
+    pipeline.push = PushUpdates::PullOnly;
+    pipeline.need_full_refresh = true;
+    assert!(pipeline.payload_deadline(QualityTier::High).is_none());
+    pipeline.need_full_refresh = false;
+    pipeline.unconsumed = 1;
+    assert!(pipeline.payload_deadline(QualityTier::High).is_none());
+    pipeline.unconsumed = 0;
+    assert_eq!(pipeline.payload_deadline(QualityTier::High), Some(next));
+    assert!(matches!(pipeline.request(next), X11Event::Refresh));
+    assert_eq!(pipeline.pull.sent_at(), Some(sent));
+    assert!(pipeline.payload_deadline(QualityTier::High).is_none());
+    pipeline.mark_dirty();
+    pipeline.completed(::vnc::FrameStats {
+        pixel_rects: 1,
+        ..Default::default()
+    });
+    assert_eq!(pipeline.pull.sent_at(), Some(next));
+    assert!(pipeline.input_refresh_at.is_none());
+    assert!(pipeline.refresh_deadline(true, false).is_none());
+    pipeline.mark_dirty();
+    pipeline.completed(Default::default());
+    assert!(matches!(pipeline.pull, Pull::Idle));
+    assert_eq!(pipeline.unconsumed, MAX_UNCONSUMED_UPDATES);
+    assert!(pipeline.refresh_deadline(true, false).is_none());
+}
+
+#[test]
+fn interactive_pull_only_recovers_two_missed_high_quality_intervals() {
+    let start = Instant::now();
+    let idle = start + Duration::from_secs(10);
+    let mut refresh = RefreshPipeline::new(start);
+    refresh.pull = Pull::Idle;
+    refresh.unconsumed = 1;
+    for next in [idle - FRAME_INTERVAL, idle, idle + FRAME_INTERVAL] {
+        refresh.next_refresh_at = refresh.pace_pull(idle, QualityTier::High, true);
+        assert_eq!(refresh.refresh_deadline(true, false), Some(next));
+        assert_eq!(refresh.refresh_deadline(false, false), None);
+        assert_eq!(refresh.refresh_deadline(true, true), None);
+    }
+    assert_eq!(
+        refresh.pace_pull(idle, QualityTier::High, true),
+        idle + FRAME_INTERVAL
+    );
+    assert_eq!(refresh.next_refresh_at, idle + FRAME_INTERVAL / 2);
+    for (tier, small, pending) in [
+        (QualityTier::High, false, 1),
+        (QualityTier::High, true, 0),
+        (QualityTier::High, true, 2),
+        (QualityTier::Balanced, true, 1),
+        (QualityTier::Low, true, 1),
+    ] {
+        refresh.next_refresh_at = start;
+        refresh.unconsumed = pending;
+        refresh.next_refresh_at = refresh.pace_pull(idle, tier, small);
+        assert_eq!(refresh.next_refresh_at, idle + vnc_frame_interval(tier));
+    }
+    assert_eq!(
+        refresh.refresh_deadline(true, false),
+        Some(idle + Duration::from_millis(50))
+    );
+    refresh.pull = Pull::Incremental(idle);
+    assert_eq!(refresh.refresh_deadline(true, false), None);
+}
+
+#[tokio::test]
 async fn visible_stream_prefetches_two_updates_and_coalesces_damage_when_paused() {
     use crate::desktop_frame_stream as stream;
 
@@ -288,8 +543,18 @@ async fn visible_stream_prefetches_two_updates_and_coalesces_damage_when_paused(
     let first = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
     assert!(viewer.delivered(first.sequence));
 
-    // No new viewer credit yet. The RFB pipeline can pull two responses.
+    // A zero-rectangle RFB update ends the in-flight request without taking
+    // a prefetch slot. More than two such replies must not stall the stream.
     assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    let started = Instant::now();
+    for _ in 0..4 {
+        commands.send(vec![0, 0, 0, 0]).unwrap();
+        assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    }
+    // Allow one timer to have elapsed already and one interval of jitter.
+    assert!(started.elapsed() >= FRAME_INTERVAL * 2);
+
+    // No new viewer credit yet. The RFB pipeline can pull two pixel updates.
     commands.send(raw_frame(0, 1, &[255, 0, 0, 0])).unwrap();
     assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
     commands.send(raw_frame(1, 1, &[255, 255, 255, 0])).unwrap();
@@ -321,6 +586,64 @@ async fn visible_stream_prefetches_two_updates_and_coalesces_damage_when_paused(
     .await;
     assert!(viewer.delivered(resumed.sequence));
     assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    stream::stop(id, Some(token));
+    disconnect(id).await;
+    drop(commands);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn payload_can_overlap_one_pull_but_both_must_finish_before_rgb565() {
+    use crate::desktop_frame_stream as stream;
+
+    let (port, commands, mut events, worker) = server(8, false).await;
+    let id = connect(
+        "127.0.0.1".into(),
+        port,
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let token = stream::open(id);
+    stream::consume(id, token, 0);
+    let header = |encoding| {
+        let mut bytes = encoded_frame(encoding, 0, 128, &[]);
+        bytes[10..12].copy_from_slice(&128_u16.to_be_bytes());
+        bytes
+    };
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands.send(header(-223)).unwrap(); // DesktopSize
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands.send(header(0)).unwrap();
+    commands.send([0, 0, 255, 0].repeat(128 * 128)).unwrap();
+    let first = next_frame(id, 0, &[255, 0, 0, 255]).await;
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+
+    let pending = tokio::spawn(frame(id, first.sequence));
+    commands.send(header(0)).unwrap();
+    // The server has not sent any pixels yet.
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 1]);
+    assert!(!pending.is_finished());
+    set_quality_mode(id, QUALITY_MODE_LOW).await.unwrap();
+    commands.send([0, 255, 0, 0].repeat(128 * 128)).unwrap();
+    let second = pending.await.unwrap().unwrap().unwrap();
+    assert_eq!(&second.rgba[..4], &[0, 255, 0, 255]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), events.recv())
+            .await
+            .is_err()
+    );
+    commands.send(raw_frame(0, 1, &[255, 0, 0, 0])).unwrap();
+    let format = next_rfb_message(&mut events).await;
+    assert_eq!((format[0], format[4]), (0, 16));
+    assert_eq!(next_rfb_message(&mut events).await[0], 2);
+    assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+    commands.send(header(0)).unwrap();
+    commands.send([0xff, 0xff].repeat(128 * 128)).unwrap();
+    let _ = next_frame(id, second.sequence, &[255; 4]).await;
     stream::stop(id, Some(token));
     disconnect(id).await;
     drop(commands);
@@ -587,6 +910,264 @@ fn framebuffer_handles_overlapping_copy_resync_and_rejects_invalid_rectangles() 
 }
 
 #[test]
+fn copy_rect_uses_the_original_rows_for_full_and_partial_scrolls() {
+    for (sx, sy, dx, dy, width) in [
+        (0, 0, 0, 1, 7),
+        (0, 1, 0, 0, 7),
+        (0, 0, 2, 1, 5),
+        (2, 1, 0, 0, 5),
+    ] {
+        let mut image = Framebuffer::default();
+        image.resize(7, 5).unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: 7,
+            height: 5,
+        };
+        let source: Vec<_> = (0..35u8).flat_map(|i| [i, i + 10, i + 20, 0]).collect();
+        image.blit(full, &source).unwrap();
+        let original = image.pixels.clone();
+        let mut expected = (*original).clone();
+        let rect = |x, y| Rect {
+            x,
+            y,
+            width,
+            height: 4,
+        };
+        image.copy(rect(dx, dy), rect(sx, sy)).unwrap();
+        for row in 0..4 {
+            let from = usize::from((sy + row) * 7 + sx) * 4;
+            let to = usize::from((dy + row) * 7 + dx) * 4;
+            let len = usize::from(width) * 4;
+            expected[to..to + len].copy_from_slice(&original[from..from + len]);
+        }
+        assert_eq!(image.pixels.as_ref(), &expected);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn scrolling_matches_an_immutable_source_for_every_row_origin_and_overlap() {
+    const W: u16 = 5;
+    let mut image = Framebuffer {
+        used_texture: true,
+        ..Default::default()
+    };
+    for h in 1..=13 {
+        image.resize(W, h).unwrap();
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: W,
+            height: h,
+        };
+        let pixels: Vec<_> = (0..W * h).flat_map(|n| [n as u8, 2, 13, 255]).collect();
+        for first in 0..h {
+            for height in 1..=h {
+                for sy in 0..=h - height {
+                    for dy in 0..=h - height {
+                        let mut expected = pixels.clone();
+                        let start = usize::from(sy * W) * 4;
+                        let len = usize::from(height * W) * 4;
+                        let dest = usize::from(dy * W) * 4;
+                        expected[dest..dest + len].copy_from_slice(&pixels[start..start + len]);
+                        image.first_row = first;
+                        image.blit(screen, &pixels).unwrap();
+                        image
+                            .copy(
+                                Rect {
+                                    y: dy,
+                                    height,
+                                    ..screen
+                                },
+                                Rect {
+                                    y: sy,
+                                    height,
+                                    ..screen
+                                },
+                            )
+                            .unwrap();
+                        let origin = if height > h / 2 {
+                            (first + h + sy - dy) % h
+                        } else {
+                            first
+                        };
+                        assert_eq!(image.first_row, origin);
+                        assert_eq!(
+                            image.frame(0).unwrap().rgba,
+                            expected,
+                            "{h} {first} {height} {sy} {dy}"
+                        );
+                        assert_eq!(image.first_row, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn wrapped_rows_survive_partial_copies_format_switches_detach_and_resize() {
+    let mut linear = Framebuffer::default();
+    let mut native = Framebuffer {
+        used_texture: true,
+        ..Default::default()
+    };
+    let rect = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    for image in [&mut linear, &mut native] {
+        image.resize(9, 11).unwrap();
+        let pixels: Vec<_> = (0..99u8).flat_map(|v| [v, v + 1, 6, 0]).collect();
+        image.blit(rect(0, 0, 9, 11), &pixels).unwrap();
+        image.encoder.snapshot_source(9, 11, 0);
+        image.copy(rect(0, 0, 9, 7), rect(0, 4, 9, 7)).unwrap();
+        image.fill(rect(4, 6, 3, 4), [57, 43, 109, 0]).unwrap();
+        image.copy(rect(2, 4, 7, 7), rect(1, 2, 7, 7)).unwrap();
+        image.copy(rect(0, 3, 6, 7), rect(2, 4, 6, 7)).unwrap();
+        image.pixel_format = WirePixelFormat::Rgb565Le;
+        image.blit(rect(5, 6, 3, 3), &[0, 248].repeat(9)).unwrap();
+        image.pixel_format = WirePixelFormat::TrueColor16 {
+            big_endian: true,
+            r_max: 31,
+            g_max: 31,
+            b_max: 31,
+            r_shift: 10,
+            g_shift: 5,
+            b_shift: 0,
+        };
+        image.blit(rect(0, 5, 2, 4), &[3, 224].repeat(8)).unwrap();
+        image.encoder.snapshot_source(9, 11, 1);
+        image.blit(rect(8, 7, 1, 1), &[124, 0]).unwrap();
+    }
+    assert_eq!(native.first_row, 4);
+    let old = Arc::clone(&native.pixels);
+    let request = FrameRequest {
+        after: 2,
+        texture_session: None,
+        reply: oneshot::channel().0,
+    };
+    let frame = native
+        .frame_for_request(&request, false, &mut ImageLease::default())
+        .frame;
+    assert_eq!(frame.rgba, linear.frame(0).unwrap().rgba);
+    assert!(frame.tiles.is_empty() && !native.used_texture && native.first_row == 0);
+    assert!(!Arc::ptr_eq(&native.pixels, &old));
+    native.used_texture = true;
+    native.copy(rect(0, 1, 9, 10), rect(0, 0, 9, 10)).unwrap();
+    assert_eq!(native.first_row, 10);
+    native.resize(4, 3).unwrap();
+    assert_eq!(native.first_row, 0);
+    assert_eq!(native.frame(0).unwrap().rgba, [0, 0, 0, 255].repeat(12));
+}
+
+#[test]
+fn true_color_blit_preserves_neighbors_and_ignores_padding_in_all_byte_orders() {
+    let rect = Rect {
+        x: 1,
+        y: 1,
+        width: 37,
+        height: 3,
+    };
+    let source: Vec<u8> = (0..37 * 3 * 4 + 1).map(|i| (i * 73 + 17) as u8).collect();
+    let pixels = &source[1..];
+    for r in 0..4 {
+        for g in 0..4 {
+            for b in 0..4 {
+                if r == g || r == b || g == b {
+                    continue;
+                }
+                let order = PixelOrder {
+                    r,
+                    g,
+                    b,
+                    a: 6 - r - g - b,
+                };
+                let mut image = Framebuffer {
+                    pixel_format: WirePixelFormat::TrueColor32(order),
+                    ..Default::default()
+                };
+                image.resize(41, 5).unwrap();
+                let mut native = (*image.pixels).clone();
+                let mut rgba = native.clone();
+                for (i, src) in pixels.chunks_exact(4).enumerate() {
+                    let offset = ((i / 37 + 1) * 41 + i % 37 + 1) * 4;
+                    native[offset..offset + 4]
+                        .copy_from_slice(&framebuffer_pixel(src[r], src[g], src[b]));
+                    rgba[offset..offset + 4].copy_from_slice(&[src[r], src[g], src[b], 255]);
+                }
+                image.blit(rect, pixels).unwrap();
+                assert_eq!(*image.pixels, native, "{order:?}");
+                assert_eq!(image.frame(0).unwrap().rgba, rgba, "{order:?}");
+                let lease = Arc::clone(&image.pixels);
+                let color = [2, 43, 89, 137];
+                image.apply(VncEvent::Fill(rect, color)).unwrap();
+                assert_eq!(*lease, native);
+                let filled = Arc::clone(&image.pixels);
+                image.blit(rect, pixels).unwrap();
+                image.blit(rect, &color.repeat(37 * 3)).unwrap();
+                assert_eq!(image.pixels, filled, "{order:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_join_touching_same_color_rectangles_without_crossing_frame_or_copy_events() {
+    let fill = |x, y, width, color| {
+        VncEvent::Fill(
+            Rect {
+                x,
+                y,
+                width,
+                height: 2,
+            },
+            [color; 4],
+        )
+    };
+    let mut first = fill(1, 2, 3, 7);
+    assert!(!join_fills(&mut first, &fill(5, 2, 1, 7)));
+    assert!(!join_fills(&mut first, &fill(4, 2, 1, 8)));
+    assert!(!join_fills(&mut first, &fill(4, 3, 1, 7)));
+    assert!(join_fills(&mut first, &fill(4, 2, 2, 7)));
+    assert!(!join_fills(&mut first, &fill(1, 4, 4, 7)));
+    assert!(join_fills(&mut first, &fill(1, 4, 5, 7)));
+    let VncEvent::Fill(r, _) = first else {
+        panic!()
+    };
+    assert_eq!((r.x, r.y, r.width, r.height), (1, 2, 5, 4));
+    assert!(!join_fills(&mut first, &VncEvent::Copy(r, r)));
+    assert!(!join_fills(
+        &mut first,
+        &VncEvent::FrameComplete(Default::default())
+    ));
+}
+
+#[test]
+fn invalid_solid_rectangles_leave_the_frame_intact() {
+    let mut image = Framebuffer::default();
+    image.resize(5, 3).unwrap();
+    let first = image.frame(0).unwrap();
+    let rect = Rect {
+        x: 1,
+        y: 2,
+        width: 4,
+        height: 1,
+    };
+    assert!(image.fill(Rect { x: 2, ..rect }, [1; 4]).is_err());
+    assert!(image.fill(Rect { height: 0, ..rect }, [1; 4]).is_err());
+    image.pixel_format = WirePixelFormat::Rgb565Le;
+    assert!(image.fill(rect, [1; 4]).is_err());
+    assert!(!image.ready(first.sequence));
+    assert_eq!(image.frame(0).unwrap().rgba, first.rgba);
+}
+
+#[test]
 fn sparse_vnc_rectangles_pack_their_tiles_without_reuploading_the_desktop() {
     let mut image = Framebuffer::default();
     image.resize(512, 256).unwrap();
@@ -620,9 +1201,9 @@ fn sparse_vnc_rectangles_pack_their_tiles_without_reuploading_the_desktop() {
             .iter()
             .map(|tile| (tile.x, tile.y))
             .collect::<Vec<_>>(),
-        [(0, 0), (384, 128)]
+        [(2, 1), (499, 199)]
     );
-    assert!(atlas.rgba.len() < first.rgba.len());
+    assert!(atlas.rgba.len() <= 2 * 7 * 5 * 4);
     for (x, y, color) in [(3, 2, [255, 0, 0, 255]), (500, 200, [0, 0, 255, 255])] {
         let tile = atlas
             .tiles

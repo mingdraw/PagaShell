@@ -20,7 +20,7 @@ use crate::api::desktop::{
     DesktopClipboardEvent, DesktopCursor, DesktopFrame, DesktopNetworkStats,
 };
 use crate::api::vnc::VncInputEvent;
-use crate::desktop::Transport;
+use crate::desktop::{ImageLease, Transport};
 use crate::desktop_frame::{FrameEncoder, OpaquePixels};
 use crate::desktop_frame_stream::ProducerVisibility;
 use crate::desktop_network::{
@@ -33,7 +33,7 @@ use quality::WireQuality;
 
 #[cfg(test)]
 #[path = "vnc_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -333,6 +333,11 @@ struct Session {
 
 struct FrameReply {
     frame: DesktopFrame,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    source: Option<(
+        crate::desktop_texture::Presenter,
+        crate::desktop_texture::Source,
+    )>,
     #[cfg(windows)]
     is_bgra: bool,
 }
@@ -493,6 +498,7 @@ impl WirePixelFormat {
 struct Framebuffer {
     width: u16,
     height: u16,
+    first_row: u16,
     pixels: Arc<Vec<u8>>,
     pixel_format: WirePixelFormat,
     encoder: FrameEncoder,
@@ -505,6 +511,7 @@ impl Default for Framebuffer {
         Self {
             width: 0,
             height: 0,
+            first_row: 0,
             pixels: Arc::default(),
             pixel_format: WirePixelFormat::TrueColor32(PixelOrder::RGBA),
             encoder: FrameEncoder::new(0, 0),
@@ -525,6 +532,7 @@ impl Framebuffer {
         }
         self.width = width;
         self.height = height;
+        self.first_row = 0;
         let mut pixels = vec![0; count * 4];
         for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
@@ -541,6 +549,24 @@ impl Framebuffer {
             && u32::from(r.y) + u32::from(r.height) <= u32::from(self.height)
     }
 
+    // A vertical scroll may move the logical top of the desktop. A rectangle
+    // is at most one screen tall, so its rows cross the seam at most once.
+    fn row_offsets(&self, x: u16, y: u16) -> impl Fn(usize) -> usize {
+        let width = usize::from(self.width);
+        let height = usize::from(self.height);
+        let start = usize::from(self.first_row + y);
+        let start = if start < height {
+            start
+        } else {
+            start - height
+        };
+        move |row| {
+            let y = start + row;
+            let physical = if y < height { y } else { y - height };
+            physical * width + usize::from(x)
+        }
+    }
+
     fn blit(&mut self, r: Rect, pixels: &[u8]) -> Result<()> {
         let src_bpp = self.pixel_format.bytes_per_pixel();
         if !self.valid(r) || pixels.len() != usize::from(r.width) * usize::from(r.height) * src_bpp
@@ -549,80 +575,55 @@ impl Framebuffer {
         }
         let dst_stride = usize::from(r.width) * 4;
         let src_stride = usize::from(r.width) * src_bpp;
-        let fb_width = usize::from(self.width);
-        // The native callback borrows this allocation synchronously. Only a
-        // timed-out callback can still have a lease when we start writing again.
+        let position = self.row_offsets(r.x, r.y);
+        // A callback that outlives the short write deferral keeps its old pixels.
         let fb_pixels = Arc::make_mut(&mut self.pixels);
         match self.pixel_format {
-            WirePixelFormat::TrueColor32(order) if order == FRAMEBUFFER_ORDER => {
-                for (row, source) in pixels.chunks_exact(src_stride).enumerate() {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let target = &mut fb_pixels[offset..offset + dst_stride];
-                    target.copy_from_slice(source);
-                    for pixel in target.as_chunks_mut::<4>().0 {
-                        pixel[3] = 255;
-                    }
-                }
-            }
-            WirePixelFormat::TrueColor32(PixelOrder::RGBA) => {
-                for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = fb_pixels[offset..offset + dst_stride]
-                        .as_chunks_mut::<4>()
-                        .0;
-                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
-                        .as_chunks::<4>()
-                        .0;
-                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
-                        *dst = framebuffer_pixel(src[0], src[1], src[2]);
-                    }
-                }
-            }
-            WirePixelFormat::TrueColor32(PixelOrder::BGRA) => {
-                for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = fb_pixels[offset..offset + dst_stride]
-                        .as_chunks_mut::<4>()
-                        .0;
-                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
-                        .as_chunks::<4>()
-                        .0;
-                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
-                        *dst = framebuffer_pixel(src[2], src[1], src[0]);
-                    }
-                }
-            }
-            WirePixelFormat::TrueColor32(PixelOrder::XRGB_BE) => {
-                for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = fb_pixels[offset..offset + dst_stride]
-                        .as_chunks_mut::<4>()
-                        .0;
-                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
-                        .as_chunks::<4>()
-                        .0;
-                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
-                        *dst = framebuffer_pixel(src[1], src[2], src[3]);
-                    }
-                }
-            }
             WirePixelFormat::TrueColor32(order) => {
-                for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
-                    let dst_row = fb_pixels[offset..offset + dst_stride]
+                for (row, source) in pixels.chunks_exact(src_stride).enumerate() {
+                    let offset = position(row) * 4;
+                    let target = &mut fb_pixels[offset..offset + dst_stride];
+                    let pairs = target
                         .as_chunks_mut::<4>()
-                        .0;
-                    let src_row = pixels[row * src_stride..(row + 1) * src_stride]
-                        .as_chunks::<4>()
-                        .0;
-                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
-                        *dst = framebuffer_pixel(src[order.r], src[order.g], src[order.b]);
+                        .0
+                        .iter_mut()
+                        .zip(source.as_chunks::<4>().0);
+                    // Write each opaque pixel once. The byte conversions are
+                    // alignment-independent and let LLVM vectorize whole rows.
+                    const ALPHA: u32 = 0xff00_0000;
+                    match order {
+                        o if o == FRAMEBUFFER_ORDER => {
+                            for (dst, src) in pairs {
+                                *dst = (u32::from_le_bytes(*src) | ALPHA).to_le_bytes();
+                            }
+                        }
+                        PixelOrder::RGBA | PixelOrder::BGRA => {
+                            for (dst, src) in pairs {
+                                *dst = (u32::from_be_bytes(*src).rotate_right(8) | ALPHA)
+                                    .to_le_bytes();
+                            }
+                        }
+                        PixelOrder::XRGB_BE => {
+                            for (dst, src) in pairs {
+                                let rgb = if FRAMEBUFFER_ORDER == PixelOrder::BGRA {
+                                    u32::from_be_bytes(*src)
+                                } else {
+                                    u32::from_le_bytes(*src).rotate_right(8)
+                                };
+                                *dst = (rgb | ALPHA).to_le_bytes();
+                            }
+                        }
+                        _ => {
+                            for (dst, src) in pairs {
+                                *dst = framebuffer_pixel(src[order.r], src[order.g], src[order.b]);
+                            }
+                        }
                     }
                 }
             }
             WirePixelFormat::Rgb565Le => {
                 for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
+                    let offset = position(row) * 4;
                     let dst_row = fb_pixels[offset..offset + dst_stride]
                         .as_chunks_mut::<4>()
                         .0;
@@ -653,7 +654,7 @@ impl Framebuffer {
             } => {
                 let (rm, gm, bm) = (u32::from(r_max), u32::from(g_max), u32::from(b_max));
                 for row in 0..usize::from(r.height) {
-                    let offset = ((usize::from(r.y) + row) * fb_width + usize::from(r.x)) * 4;
+                    let offset = position(row) * 4;
                     let dst_row = fb_pixels[offset..offset + dst_stride]
                         .as_chunks_mut::<4>()
                         .0;
@@ -678,6 +679,25 @@ impl Framebuffer {
         Ok(())
     }
 
+    fn fill(&mut self, r: Rect, color: [u8; 4]) -> Result<()> {
+        let WirePixelFormat::TrueColor32(order) = self.pixel_format else {
+            bail!("VNC 画面数据无效");
+        };
+        if !self.valid(r) {
+            bail!("VNC 画面数据无效");
+        }
+        let pixel = framebuffer_pixel(color[order.r], color[order.g], color[order.b]);
+        let width = usize::from(r.width);
+        let position = self.row_offsets(r.x, r.y);
+        let pixels = Arc::make_mut(&mut self.pixels).as_chunks_mut::<4>().0;
+        for row in 0..usize::from(r.height) {
+            let offset = position(row);
+            pixels[offset..offset + width].fill(pixel);
+        }
+        self.encoder.damage_region(r.x, r.y, r.width, r.height);
+        Ok(())
+    }
+
     fn copy(&mut self, dst: Rect, src: Rect) -> Result<()> {
         if !self.valid(src)
             || !self.valid(dst)
@@ -686,19 +706,43 @@ impl Framebuffer {
         {
             bail!("VNC 画面数据无效");
         }
-        let stride = usize::from(self.width) * 4;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let scroll = self.used_texture
+            && src.width == self.width
+            && src.y != dst.y
+            && src.height > self.height / 2;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let scroll = false;
+        // For a large vertical scroll, leave the copied rows in place. Move
+        // the complementary run (footer then header) by the opposite delta.
+        // Its length plus the shift fits in one screen, even across the seam.
+        let (sy, dy, rows, reverse) = if scroll {
+            (
+                dst.y + dst.height,
+                src.y + src.height,
+                self.height - src.height,
+                src.y > dst.y,
+            )
+        } else {
+            (src.y, dst.y, src.height, dst.y > src.y)
+        };
+        let source = self.row_offsets(src.x, sy);
+        let target = self.row_offsets(dst.x, dy);
         let bytes = usize::from(src.width) * 4;
+        let (rows, bytes) = if !scroll && self.first_row == 0 && reverse && src.width == self.width
+        {
+            (1, bytes * usize::from(rows))
+        } else {
+            (rows, bytes)
+        };
         let pixels = Arc::make_mut(&mut self.pixels);
-        for at in 0..src.height {
-            // A downward overlapping copy must start at the bottom row.
-            let row = if dst.y > src.y {
-                src.height - at - 1
-            } else {
-                at
-            };
-            let from = usize::from(src.y + row) * stride + usize::from(src.x) * 4;
-            let to = usize::from(dst.y + row) * stride + usize::from(dst.x) * 4;
-            pixels.copy_within(from..from + bytes, to);
+        for at in 0..rows {
+            let row = usize::from(if reverse { rows - at - 1 } else { at });
+            let from = source(row) * 4;
+            pixels.copy_within(from..from + bytes, target(row) * 4);
+        }
+        if scroll {
+            self.first_row = (self.first_row + self.height + src.y - dst.y) % self.height;
         }
         self.encoder
             .damage_region(dst.x, dst.y, dst.width, dst.height);
@@ -715,6 +759,7 @@ impl Framebuffer {
                 }
             }
             VncEvent::RawImage(r, pixels) => self.blit(r, &pixels)?,
+            VncEvent::Fill(r, color) => self.fill(r, color)?,
             VncEvent::Copy(dst, src) => self.copy(dst, src)?,
             VncEvent::SetCursor(r, mut rgba) => {
                 if rgba.len() != usize::from(r.width) * usize::from(r.height) * 4 {
@@ -749,6 +794,11 @@ impl Framebuffer {
 
     fn frame(&mut self, after: u32) -> Option<DesktopFrame> {
         self.ready(after).then(|| {
+            if self.first_row != 0 {
+                let start = usize::from(self.first_row) * usize::from(self.width) * 4;
+                Arc::make_mut(&mut self.pixels).rotate_left(start);
+                self.first_row = 0;
+            }
             self.encoder.snapshot_opaque(
                 self.width,
                 self.height,
@@ -773,32 +823,34 @@ impl Framebuffer {
         })
     }
 
-    async fn frame_for_request(&mut self, request: &FrameRequest, trace: bool) -> FrameReply {
+    fn frame_for_request(
+        &mut self,
+        request: &FrameRequest,
+        trace: bool,
+        lease: &mut ImageLease,
+    ) -> FrameReply {
         let after = request.after;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let after = {
-            if let Some(session) = request.texture_session {
-                if let Some(presenter) = crate::desktop_texture::Presenter::for_session(session) {
-                    let start = trace.then(Instant::now);
-                    let frame = self.encoder.snapshot_source(self.width, self.height, after);
-                    trace_snapshot(start);
-                    if let Ok(frame) = crate::desktop_texture::present_source(
-                        session,
-                        presenter,
-                        frame,
-                        Arc::clone(&self.pixels),
-                        FRAMEBUFFER_LAYOUT,
-                    )
-                    .await
-                    {
-                        self.used_texture = true;
-                        return FrameReply { frame };
-                    }
-                    // The encoder advanced, but its base cannot be read by
-                    // Dart. Return fresh RGBA pixels even if the server is idle.
-                    self.used_texture = true;
-                }
+            use crate::desktop_texture::{Presenter, Source};
+            if let Some(presenter) = request.texture_session.and_then(Presenter::for_session) {
+                let start = trace.then(Instant::now);
+                let after = if self.used_texture { after } else { 0 };
+                let frame = self.encoder.snapshot_source(self.width, self.height, after);
+                trace_snapshot(start);
+                self.used_texture = true;
+                let source = Source::Vnc {
+                    pixels: Arc::clone(&self.pixels),
+                    layout: FRAMEBUFFER_LAYOUT,
+                    first_row: self.first_row,
+                    _release: lease.begin(),
+                };
+                return FrameReply {
+                    frame,
+                    source: Some((presenter, source)),
+                };
             }
+            // Switching back to Flutter always requires a complete CPU base.
             if std::mem::take(&mut self.used_texture) {
                 0
             } else {
@@ -806,7 +858,7 @@ impl Framebuffer {
             }
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = request.texture_session;
+        let _ = (request.texture_session, lease);
         let start = trace.then(Instant::now);
         #[cfg(windows)]
         let reply = if request.native_bgra {
@@ -821,6 +873,8 @@ impl Framebuffer {
         #[cfg(not(windows))]
         let reply = FrameReply {
             frame: self.frame(after).expect("ready VNC framebuffer"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            source: None,
         };
         trace_snapshot(start);
         reply
@@ -926,6 +980,8 @@ async fn connect_inner(
                 .set_pixel_format(PixelFormat::rgba())
                 .prefer_server_true_color_32(true)
                 .emit_frame_complete(true)
+                .emit_pixel_payload_start(128 * 128)
+                .emit_fills(true)
                 .measure_frame_bytes(crate::desktop_diagnostics::frame_metrics_enabled())
                 .output_channel_capacity(8)
                 .allow_shared(true)
@@ -1089,9 +1145,44 @@ impl UpdateActivity {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pull {
+    Idle,
+    Full(Instant),
+    Incremental(Instant),
+    // The server is already sending a single pixel rectangle. Only the
+    // next request can still be waiting for a response to begin.
+    Receiving {
+        sent: Instant,
+        next: Option<Instant>,
+    },
+}
+
+impl Pull {
+    fn sent_at(self) -> Option<Instant> {
+        match self {
+            Self::Idle => None,
+            Self::Full(sent) | Self::Incremental(sent) | Self::Receiving { sent, .. } => Some(sent),
+        }
+    }
+
+    fn complete(&mut self) -> Option<Instant> {
+        let sent = self.sent_at();
+        *self = match *self {
+            Self::Receiving {
+                next: Some(next), ..
+            } => Self::Incremental(next),
+            _ => Self::Idle,
+        };
+        sent
+    }
+}
+
 struct RefreshPipeline {
-    sent_at: Option<Instant>,
+    pull: Pull,
     next_refresh_at: Instant,
+    input_refresh_at: Option<Instant>,
+    input_until: Option<Instant>,
     need_full_refresh: bool,
     has_base: bool,
     update_dirty: bool,
@@ -1108,8 +1199,10 @@ impl RefreshPipeline {
     fn new(now: Instant) -> Self {
         Self {
             // The library queues the first full request during connect.
-            sent_at: Some(now),
+            pull: Pull::Full(now),
             next_refresh_at: now,
+            input_refresh_at: None,
+            input_until: None,
             need_full_refresh: false,
             has_base: false,
             update_dirty: false,
@@ -1129,10 +1222,18 @@ impl RefreshPipeline {
     }
 
     fn completed(&mut self, stats: ::vnc::FrameStats) {
-        let sent_at = self.sent_at.take();
+        let sent_at = self.pull.complete();
         self.observed_jpeg |= stats.tight_jpeg_rects != 0;
+        self.input_refresh_at = None;
         if self.has_base && stats.pixel_rects != 0 && self.push != PushUpdates::UnconfirmedStop {
             self.activity.record(Instant::now(), sent_at, self.push);
+            // Use the planned cadence, allowing at most 4 ms of timer slip.
+            // Keep this absolute so repeated input cannot advance it twice.
+            if matches!(self.pull, Pull::Idle) {
+                self.input_refresh_at = sent_at.map(|sent| {
+                    (self.next_refresh_at - FRAME_INTERVAL / 2).max(sent + FRAME_INTERVAL / 4)
+                });
+            }
         }
         self.has_base = true;
         if std::mem::take(&mut self.update_dirty) {
@@ -1154,15 +1255,85 @@ impl RefreshPipeline {
         self.dirty_since = None;
     }
 
+    fn observe_viewer(&mut self, receiver: &mut watch::Receiver<Option<bool>>) -> Option<bool> {
+        // Input or a frame may win select! at the same time the tab hides.
+        // Clear activity where the watch value is actually marked as seen.
+        let viewer = *receiver.borrow_and_update();
+        if viewer == Some(false) {
+            self.activity = UpdateActivity::default();
+            self.input_until = None;
+            self.input_refresh_at = None;
+        }
+        viewer
+    }
+
     fn refresh_deadline(&self, visible: bool, format_change_pending: bool) -> Option<Instant> {
         // An incremental response can be held while the remote is idle. Do
         // not retry by queuing ambiguous requests across a SetPixelFormat.
         (visible
-            && self.sent_at.is_none()
+            && matches!(self.pull, Pull::Idle)
             && !self.push.draining()
             && !format_change_pending
             && self.unconsumed < MAX_UNCONSUMED_UPDATES)
             .then_some(self.next_refresh_at)
+    }
+
+    fn payload_deadline(&self, tier: QualityTier) -> Option<Instant> {
+        // Reserve both slots for this response and the one we request.
+        (matches!(self.pull, Pull::Receiving { next: None, .. })
+            && matches!(self.push, PushUpdates::Unknown | PushUpdates::PullOnly)
+            && tier == QualityTier::High
+            && self.has_base
+            && !self.need_full_refresh
+            && self.unconsumed == 0)
+            .then_some(self.next_refresh_at)
+    }
+
+    fn request(&mut self, now: Instant) -> X11Event {
+        if let Pull::Receiving { next, .. } = &mut self.pull {
+            *next = Some(now);
+        } else if std::mem::take(&mut self.need_full_refresh) {
+            self.pull = Pull::Full(now);
+            return X11Event::FullRefresh;
+        } else {
+            self.pull = Pull::Incremental(now);
+        }
+        X11Event::Refresh
+    }
+
+    fn pace_pull(&mut self, now: Instant, tier: QualityTier, interactive: bool) -> Instant {
+        let interval = vnc_frame_interval(tier);
+        if tier != QualityTier::High || self.unconsumed > 1 {
+            return now + interval;
+        }
+        // The viewer requested another frame after consuming the last one.
+        // An input can arrive while the previous reply is still in flight.
+        if self.unconsumed == 0 && self.input_until.is_some_and(|until| now <= until) {
+            if let Some(at) = self.input_refresh_at {
+                self.next_refresh_at = self.next_refresh_at.min(at);
+            }
+        }
+        if !interactive || self.unconsumed == 0 {
+            // A timer often wakes a few milliseconds late. Keep the original
+            // cadence without catching up after a long decode or viewer stall.
+            let late = now.saturating_duration_since(self.next_refresh_at);
+            return if late <= interval / 4 {
+                now - late + interval
+            } else {
+                now + interval
+            };
+        }
+        // The viewer is ready for a complete, small update. Halve the
+        // high-quality pull interval once, before delivery clears the damage.
+        if self.next_refresh_at > now {
+            self.next_refresh_at -= FRAME_INTERVAL / 2;
+        }
+        // A peer can hold an incremental request indefinitely. Reclaim at
+        // most two missed intervals and never accrue credit on empty replies.
+        let carry = now
+            .saturating_duration_since(self.next_refresh_at)
+            .min(interval * 2);
+        now - carry + interval
     }
 }
 
@@ -1176,6 +1347,7 @@ async fn run(
     #[cfg(any(windows, test))] mut probes: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     let mut image = Framebuffer::default();
+    let mut lease = ImageLease::default();
     let mut held = HeldInputs::default();
     let mut pending: Option<FrameRequest> = None;
     let mut refresh = RefreshPipeline::new(Instant::now());
@@ -1206,9 +1378,12 @@ async fn run(
             let frame_ready = pending
                 .as_ref()
                 .is_some_and(|request| image.ready(request.after));
-            let viewer = *visibility.receiver.borrow_and_update();
+            let viewer = refresh.observe_viewer(&mut visibility.receiver);
             let visible = viewer.unwrap_or(pending.is_some() && !frame_ready);
-            let can_deliver = frame_ready && viewer != Some(false);
+            // Keep input, cancellation and refresh timers live during upload.
+            // Only image writes, format changes and another snapshot must wait.
+            let leased = lease.active();
+            let can_deliver = !leased && frame_ready && viewer != Some(false);
             let now = Instant::now();
             if matches!(refresh.push, PushUpdates::Stopping(deadline) if deadline <= now) {
                 // Try pull requests again if a faulty peer omits the stop
@@ -1229,7 +1404,7 @@ async fn run(
                 refresh.push = PushUpdates::Stopping(Instant::now() + INPUT_TIMEOUT);
                 refresh.activity.last_push = None;
             }
-            if change_format && refresh.sent_at.is_none() && refresh.push.can_switch_format() {
+            if !leased && change_format && matches!(refresh.pull, Pull::Idle) && refresh.push.can_switch_format() {
                 // EndOfContinuousUpdates is ordered after the last pushed
                 // update. For pull mode also drain any queued events first.
                 if let Some(event) = client.poll_event().await? {
@@ -1251,29 +1426,34 @@ async fn run(
             }
             let format_pending = active_quality.format != desired.format
                 && refresh.push != PushUpdates::UnconfirmedStop;
-            let fetch = refresh.refresh_deadline(visible, format_pending);
+            let mut fetch = refresh.refresh_deadline(visible, format_pending);
+            let mut next_refresh = now + vnc_frame_interval(tier);
+            if fetch.is_some() && viewer == Some(true) && pending.is_some()
+                && !refresh.need_full_refresh && refresh.push != PushUpdates::Ready
+            {
+                next_refresh = refresh.pace_pull(now, tier, can_deliver && image.encoder.small_update());
+                fetch = Some(refresh.next_refresh_at);
+            } else if viewer == Some(true) && pending.is_some() && !frame_ready && !format_pending
+                && matches!(refresh.pull, Pull::Receiving { .. })
+            {
+                fetch = refresh.payload_deadline(tier);
+            }
             // Start the next request before preparing the frame for the viewer.
             // The transport can receive that response while native upload runs.
             if fetch.is_some_and(|deadline| deadline <= now) {
-                let frame_interval = vnc_frame_interval(tier);
                 if refresh.push == PushUpdates::Ready && viewer == Some(true)
                     && refresh.has_base && !refresh.need_full_refresh
                 {
                     update_control(&session, client.set_continuous_updates(true)).await?;
                     refresh.push = PushUpdates::Active;
                 } else {
-                    let event = if std::mem::take(&mut refresh.need_full_refresh) {
-                        X11Event::FullRefresh
-                    } else {
-                        X11Event::Refresh
-                    };
-                    refresh.sent_at = Some(now);
+                    let event = refresh.request(now);
                     tokio::select! {
                         _ = session.cancel.cancelled() => return Ok(()),
                         result = send(&client, event) => result?,
                     }
                 }
-                refresh.next_refresh_at = now + frame_interval;
+                refresh.next_refresh_at = next_refresh;
             }
             let partial = if can_deliver {
                 refresh.dirty_since.map(|since| since + PARTIAL_FLUSH)
@@ -1281,13 +1461,13 @@ async fn run(
                 None
             };
             if can_deliver
-                && ((refresh.sent_at.is_none() && !refresh.push.draining())
+                && ((matches!(refresh.pull, Pull::Idle) && !refresh.push.draining())
                     || (refresh.has_base && !refresh.update_dirty)
                     || partial.is_some_and(|deadline| deadline <= now))
             {
                 let request = pending.take().expect("ready VNC frame request");
                 if !request.reply.is_closed() {
-                    let frame = image.frame_for_request(&request, refresh.trace).await;
+                    let frame = image.frame_for_request(&request, refresh.trace, &mut lease);
                     refresh.delivered();
                     if request.reply.send(frame).is_ok() {
                         tracker.record_frame_delivered();
@@ -1312,11 +1492,8 @@ async fn run(
             let next_probe = std::future::pending::<Option<oneshot::Sender<()>>>();
             tokio::select! {
                 _ = session.cancel.cancelled() => return Ok(()),
-                _ = visibility.receiver.changed() => {
-                    if *visibility.receiver.borrow() == Some(false) {
-                        refresh.activity = UpdateActivity::default();
-                    }
-                },
+                _ = lease.released(), if leased => {},
+                _ = visibility.receiver.changed() => {},
                 probe = next_probe => {
                     if let Some(reply) = probe {
                         let _ = reply.send(());
@@ -1338,7 +1515,7 @@ async fn run(
                             tracker.observe_tcp_sample(sample);
                         }
                     }
-                    let frame_backlog = if let Some(sent) = refresh.sent_at
+                    let frame_backlog = if let Some(sent) = refresh.pull.sent_at()
                         .filter(|_| viewer != Some(false) && pending.is_some())
                     {
                         let elapsed = sent.elapsed();
@@ -1357,17 +1534,25 @@ async fn run(
                     tier = quality_tier_from_u8(outcome.stats.quality_tier);
                     session.network_stats.send_replace(outcome.stats);
                 }
-                event = client.recv_event() => {
-                    let mut completed =
-                        accept_event(&mut image, &session, &mut refresh, event?).await?;
+                event = client.recv_event(), if !leased => {
+                    let mut next = Some(event?);
                     for _ in 0..256 {
-                        if completed {
-                            break;
+                        let Some(mut current) = next.take() else { break };
+                        if matches!(current, VncEvent::Fill(..)) {
+                            // Tight splits wide areas. Only look ahead for a solid
+                            // color, never wait for a second tile or hold two bitmaps.
+                            next = client.poll_event().await?;
+                            if next.as_ref().is_some_and(|e| join_fills(&mut current, e)) {
+                                next = Some(current);
+                                continue;
+                            }
+                            accept_event(&mut image, &session, &mut refresh, current).await?;
+                        } else if !accept_event(&mut image, &session, &mut refresh, current).await? {
+                            next = client.poll_event().await?;
                         }
-                        let Some(next) = client.poll_event().await? else {
-                            break;
-                        };
-                        completed = accept_event(&mut image, &session, &mut refresh, next).await?;
+                    }
+                    if let Some(last) = next {
+                        accept_event(&mut image, &session, &mut refresh, last).await?;
                     }
                 }
                 request = frames.recv() => pending = request,
@@ -1378,7 +1563,13 @@ async fn run(
                             _ = reply.closed() => None,
                             result = apply_input_command(&client, &mut held, command) => Some(result),
                         };
-                        if !matches!(&result, Some(Ok(()))) {
+                        if matches!(&result, Some(Ok(()))) {
+                            if viewer == Some(true) && tier == QualityTier::High && !format_pending
+                                && matches!(refresh.push, PushUpdates::Unknown | PushUpdates::PullOnly)
+                            {
+                                refresh.input_until = Some(Instant::now() + FRAME_INTERVAL * 2);
+                            }
+                        } else {
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(200),
                                 held.release_transient(&client),
@@ -1443,6 +1634,24 @@ impl HeldInputs {
     }
 }
 
+fn join_fills(current: &mut VncEvent, next: &VncEvent) -> bool {
+    let (VncEvent::Fill(a, color), VncEvent::Fill(b, other)) = (current, next) else {
+        return false;
+    };
+    if color != other {
+        return false;
+    }
+    // Both rectangles have already been clipped to the same negotiated screen.
+    if a.y == b.y && a.height == b.height && a.x + a.width == b.x {
+        a.width += b.width;
+    } else if a.x == b.x && a.width == b.width && a.y + a.height == b.y {
+        a.height += b.height;
+    } else {
+        return false;
+    }
+    true
+}
+
 async fn accept_event(
     image: &mut Framebuffer,
     session: &Session,
@@ -1450,6 +1659,13 @@ async fn accept_event(
     event: VncEvent,
 ) -> Result<bool> {
     match event {
+        VncEvent::PixelPayloadStart => {
+            if let Pull::Incremental(sent) = refresh.pull {
+                refresh.pull = Pull::Receiving { sent, next: None };
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         VncEvent::FrameComplete(stats) => {
             refresh.completed(stats);
             return Ok(true);
@@ -1493,18 +1709,23 @@ async fn accept_event(
             image.apply(VncEvent::DesktopUpdate(update))?;
             return Ok(false);
         }
-        VncEvent::RawImage(rect, pixels) => {
+        VncEvent::RawImage(..) | VncEvent::Fill(..) | VncEvent::Copy(..) => {
             let started = refresh.trace.then(Instant::now);
-            let result = image.blit(rect, &pixels);
+            let result = if let VncEvent::RawImage(rect, pixels) = event {
+                let result = image.blit(rect, &pixels);
+                session.client.recycle_rect_pixels(pixels);
+                result
+            } else {
+                image.apply(event)
+            };
             if let Some(started) = started {
                 refresh.blit_elapsed += started.elapsed();
             }
-            session.client.recycle_rect_pixels(pixels);
             result?;
             refresh.mark_dirty();
             return Ok(false);
         }
-        VncEvent::Copy(..) | VncEvent::SetCursor(..) => {
+        VncEvent::SetCursor(..) => {
             refresh.mark_dirty();
         }
         _ => {}
@@ -1690,15 +1911,27 @@ pub(crate) async fn request_frame(
     after: u32,
     texture_session: Option<u32>,
 ) -> Result<Option<DesktopFrame>> {
-    request_frame_reply(
+    let reply = request_frame_reply(
         id,
         after,
         texture_session,
         #[cfg(windows)]
         false,
     )
-    .await
-    .map(|reply| reply.map(|item| item.frame))
+    .await?;
+    let Some(reply) = reply else { return Ok(None) };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some((presenter, source)) = reply.source {
+        // The long poll and the native upload have separate deadlines. Never
+        // lose a full CPU recovery to the timeout on the original request.
+        if let Ok(frame) =
+            crate::desktop_texture::present_source(id, presenter, reply.frame, source).await
+        {
+            return Ok(Some(frame));
+        }
+        return Ok(request_frame_reply(id, 0, None).await?.map(|r| r.frame));
+    }
+    Ok(Some(reply.frame))
 }
 
 async fn request_frame_reply(

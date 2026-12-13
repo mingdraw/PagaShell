@@ -233,6 +233,7 @@ mod tests {
                 .call(
                     Request::Frame {
                         after: 0,
+                        native: false,
                         mapping: None,
                     },
                     Duration::from_secs(2),

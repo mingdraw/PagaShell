@@ -72,6 +72,21 @@ static inline size_t PagaRdpFrameSourceStride(const PagaRdpFrameView* frame) {
   return frame->source_stride ? frame->source_stride : (size_t)frame->bitmap_width * 4;
 }
 
+// After pixel validation, recognize a complete image with its top row in
+// the middle of the allocation. Both strips are contiguous and unpadded.
+static inline bool PagaRdpFrameIsWrapped(const PagaRdpFrameView* frame) {
+  if (frame->tile_count != 2 || !frame->tiles || frame->source_stride ||
+      frame->bitmap_width != frame->width || frame->bitmap_height != frame->height) {
+    return false;
+  }
+  const PagaRdpTile* top = frame->tiles;
+  const PagaRdpTile* bottom = top + 1;
+  return top->width == frame->width && bottom->width == frame->width &&
+         top->y == 0 && bottom->y == top->height &&
+         top->height + bottom->height == frame->height &&
+         top->source_y == bottom->height && bottom->source_y == 0;
+}
+
 // Pixel frames only. A cursor-only update is handled without touching the
 // backing image.
 static inline bool PagaRdpFrameHasValidPixels(const PagaRdpFrameView* frame) {

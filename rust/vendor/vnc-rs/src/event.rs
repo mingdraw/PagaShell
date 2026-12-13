@@ -82,6 +82,13 @@ pub enum VncEvent {
     /// Raw image data in the order followed by informed PixelFormat
     ///
     RawImage(Rect, ImageData),
+    /// One 32-bit pixel in the negotiated wire order for a solid rectangle.
+    /// Only emitted when [crate::VncConnector::emit_fills] is enabled.
+    Fill(Rect, [u8; 4]),
+    /// The only rectangle in this update has a validated pixel header.
+    /// The payload is still pending. Never use this as a pixel format boundary.
+    /// Opt in with [crate::VncConnector::emit_pixel_payload_start].
+    PixelPayloadStart,
     /// Emitted once all rectangles in a server `FramebufferUpdate` have been decoded
     /// (when enabled via `VncConnector::emit_frame_complete`).
     FrameComplete(FrameStats),

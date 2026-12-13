@@ -398,8 +398,18 @@ impl Worker {
                     (current, Some(offer))
                 }
             };
+            let native = texture_session
+                .and_then(crate::desktop_texture::Presenter::for_session)
+                .is_some();
             match self
-                .call(Request::Frame { after, mapping }, POLL_TIMEOUT)
+                .call(
+                    Request::Frame {
+                        after,
+                        native,
+                        mapping,
+                    },
+                    POLL_TIMEOUT,
+                )
                 .await?
             {
                 reply @ (Reply::Frame(Some(_)) | Reply::BgraFrame(_)) => {
@@ -453,6 +463,13 @@ impl Worker {
                                 }
                             }
                         }
+                    }
+                    if native {
+                        // The presenter vanished during the poll. Recover a
+                        // full image before returning to the Flutter atlas.
+                        after = 0;
+                        buffer = Some(current);
+                        continue;
                     }
                     frame.rgba = if is_bgra {
                         pixels

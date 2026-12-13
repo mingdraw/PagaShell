@@ -1,0 +1,151 @@
+diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
+index 9b4552e..2560d41 100644
+--- a/crates/ironrdp-egfx/src/client.rs
++++ b/crates/ironrdp-egfx/src/client.rs
+@@ -1726,7 +1726,7 @@ impl GraphicsPipelineClient {
+         };
+
+         let (frame_width, frame_height) = decoder
+-            .decode_avc420(stream.data, rgba)
++            .decode_avc420_regions(stream.data, rgba, &stream.rectangles)
+             .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+
+         // Decoded frame must be at least as large as the destination rectangle.
+diff --git a/crates/ironrdp-egfx/src/decode.rs b/crates/ironrdp-egfx/src/decode.rs
+index f46a225..668a6a1 100644
+--- a/crates/ironrdp-egfx/src/decode.rs
++++ b/crates/ironrdp-egfx/src/decode.rs
+@@ -19,6 +19,7 @@
+ //! [1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/5f12c20e-2ea1-4ad1-a2a0-019ee3893731
+
+ use core::fmt;
++use ironrdp_pdu::geometry::ExclusiveRectangle;
+
+ // ============================================================================
+ // Decoded Frame
+@@ -323,6 +324,18 @@ pub trait H264Decoder: Send {
+         Ok(dimensions)
+     }
+
++    /// Decode one complete AVC420 picture, retaining the full RGBA stride.
++    /// Only pixels inside the requested frame-space rectangles will be read.
++    /// An empty list requires the whole picture, including the frame origin.
++    fn decode_avc420_regions(
++        &mut self,
++        data: &[u8],
++        rgba: &mut Vec<u8>,
++        _regions: &[ExclusiveRectangle],
++    ) -> DecoderResult<(u32, u32)> {
++        self.decode_avc420(data, rgba)
++    }
++
+     /// Decode H.264 NAL units like [`H264Decoder::decode`], into the planes of the picture.
+     ///
+     /// The graphics pipeline converts these itself with the color transform MS-RDPEGFX
+@@ -406,7 +419,7 @@ mod openh264_impl {
+     use openh264::formats::YUVSource;
+     use tracing::warn;
+
+-    use super::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame, YuvMatrix};
++    use super::{DecodedFrame, DecoderError, DecoderResult, ExclusiveRectangle, H264Decoder, Yuv420Frame, YuvMatrix};
+
+     /// H.264 decoder backed by Cisco's OpenH264 library
+     ///
+@@ -487,7 +500,13 @@ mod openh264_impl {
+                 .map_err(|e| DecoderError::new("OpenH264 decode failed", e))?
+                 .ok_or_else(|| DecoderError::msg("OpenH264 returned no picture"))
+         }
+-        fn decode_rgba(&mut self, data: &[u8], matrix: YuvMatrix, rgba: &mut Vec<u8>) -> DecoderResult<(u32, u32)> {
++        fn decode_rgba(
++            &mut self,
++            data: &[u8],
++            matrix: YuvMatrix,
++            rgba: &mut Vec<u8>,
++            regions: &[ExclusiveRectangle],
++        ) -> DecoderResult<(u32, u32)> {
+             let yuv = self.decode_picture(data)?;
+
+             let (width, height) = YUVSource::dimensions(&yuv);
+@@ -532,22 +551,79 @@ mod openh264_impl {
+                 width: w32,
+                 height: h32,
+             };
+-            yuv::yuv420_to_rgba(&planar, rgba, rgba_stride, range, standard)
++            convert_regions(&planar, rgba, rgba_stride, range, standard, regions)
+                 .map_err(|e| DecoderError::new("failed to convert YUV420 to RGBA", e))?;
+
+             Ok((w32, h32))
+         }
+     }
+
++    // The decoder still consumes every access unit. Only the color conversion
++    // can skip unchanged parts of the picture. Keep the original plane pitches
++    // and round outwards to whole 2x2 chroma samples before taking subslices.
++    fn convert_regions(
++        image: &yuv::YuvPlanarImage<'_, u8>,
++        rgba: &mut [u8],
++        stride: u32,
++        range: yuv::YuvRange,
++        standard: yuv::YuvStandardMatrix,
++        regions: &[ExclusiveRectangle],
++    ) -> Result<(), yuv::YuvError> {
++        if regions.is_empty() || regions.len() > 128 {
++            return yuv::yuv420_to_rgba(image, rgba, stride, range, standard);
++        }
++        let crops = regions.iter().filter_map(|rect| {
++            let right = u32::from(rect.right).min(image.width);
++            let bottom = u32::from(rect.bottom).min(image.height);
++            if u32::from(rect.left) >= right || u32::from(rect.top) >= bottom {
++                return None;
++            }
++            let x = u32::from(rect.left) & !1;
++            let y = u32::from(rect.top) & !1;
++            let w = right.next_multiple_of(2).min(image.width) - x;
++            let h = bottom.next_multiple_of(2).min(image.height) - y;
++            Some((x, y, w, h))
++        });
++        let area: u64 = crops.clone().map(|(_, _, w, h)| u64::from(w) * u64::from(h)).sum();
++        if area * 2 >= u64::from(image.width) * u64::from(image.height) {
++            return yuv::yuv420_to_rgba(image, rgba, stride, range, standard);
++        }
++        image.check_constraints(yuv::YuvChromaSubsampling::Yuv420)?;
++        for (x, y, width, height) in crops {
++            let x = x as usize;
++            let y = y as usize;
++            let crop = yuv::YuvPlanarImage {
++                y_plane: &image.y_plane[y * image.y_stride as usize + x..],
++                u_plane: &image.u_plane[(y / 2) * image.u_stride as usize + x / 2..],
++                v_plane: &image.v_plane[(y / 2) * image.v_stride as usize + x / 2..],
++                width,
++                height,
++                ..*image
++            };
++            let dst = &mut rgba[y * stride as usize + x * 4..];
++            yuv::yuv420_to_rgba(&crop, dst, stride, range, standard)?;
++        }
++        Ok(())
++    }
++
+     impl H264Decoder for OpenH264Decoder {
+         fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+             let mut rgba = Vec::new();
+-            let (width, height) = self.decode_rgba(data, self.matrix, &mut rgba)?;
++            let (width, height) = self.decode_rgba(data, self.matrix, &mut rgba, &[])?;
+             Ok(DecodedFrame::new(rgba, width, height))
+         }
+
+         fn decode_avc420(&mut self, data: &[u8], rgba: &mut Vec<u8>) -> DecoderResult<(u32, u32)> {
+-            self.decode_rgba(data, YuvMatrix::Bt709Full, rgba)
++            self.decode_rgba(data, YuvMatrix::Bt709Full, rgba, &[])
++        }
++
++        fn decode_avc420_regions(
++            &mut self,
++            data: &[u8],
++            rgba: &mut Vec<u8>,
++            regions: &[ExclusiveRectangle],
++        ) -> DecoderResult<(u32, u32)> {
++            self.decode_rgba(data, YuvMatrix::Bt709Full, rgba, regions)
+         }
+
+         fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {

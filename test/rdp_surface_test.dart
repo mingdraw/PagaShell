@@ -32,6 +32,207 @@ Future<Uint8List> readPixels(RdpSurface surface, {double scale = 1}) async {
 }
 
 void main() {
+  testWidgets('分块首帧允许完整单元，大块仅释放被完全覆盖的旧补丁', (tester) async {
+    await tester.runAsync(() async {
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      const width = 256;
+      const height = 2;
+      const base = [9, 25, 57, 255];
+      final expected = solid(width, height, base);
+      await surface.apply(
+        RdpFrame(
+          width: width,
+          height: height,
+          rgba: expected,
+          tiles: const [
+            RdpTile(
+              x: 0,
+              y: 0,
+              width: 128,
+              height: height,
+              sourceX: 0,
+              sourceY: 0,
+            ),
+            RdpTile(
+              x: 128,
+              y: 0,
+              width: 128,
+              height: height,
+              sourceX: 128,
+              sourceY: 0,
+            ),
+          ],
+        ),
+      );
+      Future<void> write(int x, int count, int value) async {
+        final data = solid(count, 1, [value, 50, 7, 255]);
+        await surface.apply(
+          RdpFrame(
+            width: width,
+            height: height,
+            x: x,
+            patchWidth: count,
+            patchHeight: 1,
+            rgba: data,
+          ),
+        );
+        expected.setRange(x * 4, (x + count) * 4, data);
+      }
+
+      await write(126, 2, 31);
+      await write(129, 3, 85);
+      await write(125, 5, 163);
+      expect(surface.retainedPixels, width * height + 3 + 5);
+      expect(surface.compactions, 0);
+      expect(await readPixels(surface), expected);
+    });
+  });
+
+  testWidgets('稀疏补丁按顺序整批绘制，复用同一区域，缩放时邻接像素和整图一致', (tester) async {
+    await tester.runAsync(() async {
+      const width = 384;
+      const height = 256;
+      const background = [10, 25, 80, 255];
+      final pixels = solid(width, height, background);
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      await surface.apply(RdpFrame(width: width, height: height, rgba: pixels));
+      Future<void> patch(int x, int y, int value) async {
+        final offset = (y * width + x) * 4;
+        pixels.setRange(offset, offset + 4, [value, 23, 165, 255]);
+        final data = Uint8List(5 * 5 * 4);
+        for (var row = 0; row < 5; row++) {
+          final at = ((y + row - 2) * width + x - 2) * 4;
+          data.setRange(row * 20, row * 20 + 20, pixels, at);
+        }
+        await surface.apply(
+          RdpFrame(
+            width: width,
+            height: height,
+            patchWidth: 5,
+            patchHeight: 5,
+            rgba: data,
+            tiles: [
+              RdpTile(
+                x: x - 1,
+                y: y - 1,
+                width: 3,
+                height: 3,
+                sourceX: 1,
+                sourceY: 1,
+              ),
+            ],
+          ),
+        );
+      }
+
+      for (var i = 0; i < 32; i++) {
+        await patch(127, 128, i + 50);
+      }
+      expect(surface.retainedPixels, width * height + 25);
+      expect(surface.compactions, 0);
+      await patch(128, 128, 220);
+      await patch(126, 129, 160);
+      await patch(127, 128, 240);
+      final reference = RdpSurface();
+      addTearDown(reference.dispose);
+      await reference.apply(
+        RdpFrame(width: width, height: height, rgba: pixels),
+      );
+      for (final scale in [1.0, 0.75, 1.5]) {
+        final actual = await readPixels(surface, scale: scale);
+        final expected = await readPixels(reference, scale: scale);
+        if (scale == 1) {
+          expect(actual, expected);
+          continue;
+        }
+        // Filtering from a translated source can round an interpolated RGB
+        // component differently than sampling the entire desktop.
+        expect(actual.length, expected.length);
+        for (var i = 0; i < actual.length; i++) {
+          if (actual[i] == expected[i]) continue;
+          expect(
+            (actual[i] - expected[i]).abs(),
+            lessThanOrEqualTo(i % 4 == 3 ? 0 : 1),
+            reason: 'scale $scale at byte $i',
+          );
+        }
+      }
+      // A legacy, unpadded update still merges over every preceding patch.
+      await surface.apply(
+        RdpFrame(
+          width: width,
+          height: height,
+          x: 126,
+          y: 129,
+          patchWidth: 1,
+          patchHeight: 1,
+          rgba: solid(1, 1, background),
+        ),
+      );
+      final at = (129 * width + 126) * 4;
+      pixels.setRange(at, at + 4, background);
+      expect(await readPixels(surface), pixels);
+    });
+  });
+
+  testWidgets('移动补丁压实后交替更新完整分块和跨边小块，再切换分辨率', (tester) async {
+    await tester.runAsync(() async {
+      const width = 512;
+      const height = 256;
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      final pixels = solid(width, height, [32, 35, 57, 255]);
+      await surface.apply(RdpFrame(width: width, height: height, rgba: pixels));
+      Future<void> fill(int x, int y, int size, List<int> color) async {
+        final padded = size + 2;
+        await surface.apply(
+          RdpFrame(
+            width: width,
+            height: height,
+            patchWidth: padded,
+            patchHeight: padded,
+            rgba: solid(padded, padded, color),
+            tiles: [
+              RdpTile(
+                x: x,
+                y: y,
+                width: size,
+                height: size,
+                sourceX: 1,
+                sourceY: 1,
+              ),
+            ],
+          ),
+        );
+        final row = solid(size, 1, color);
+        for (var i = y; i < y + size; i++) {
+          final offset = (i * width + x) * 4;
+          pixels.setRange(offset, offset + row.length, row);
+        }
+      }
+
+      for (var i = 0; i < 19; i++) {
+        await fill(120 + i * 14, 126, 6, [i, 5, 6, 255]);
+      }
+      expect(surface.compactions, 1);
+      expect(await readPixels(surface), pixels);
+      const blue = [10, 5, 208, 255];
+      for (var i = 0; i < 4; i++) {
+        await fill(256, 128, 128, blue);
+        expect(await readPixels(surface), pixels);
+        await fill(254 + i, 126, 6, [90, i, 30, 255]);
+        expect(await readPixels(surface), pixels);
+      }
+      await surface.apply(
+        RdpFrame(width: 5, height: 3, rgba: solid(5, 3, blue)),
+      );
+      expect(surface.retainedPixels, 15);
+      expect(await readPixels(surface), solid(5, 3, blue));
+    });
+  });
+
   testWidgets('打包图集更新不相邻分块和右下边缘，其余像素保持不变', (tester) async {
     await tester.runAsync(() async {
       final surface = RdpSurface();

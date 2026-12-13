@@ -1,0 +1,357 @@
+diff --git a/rust/vendor/vnc-rs/src/codec/hextile.rs b/rust/vendor/vnc-rs/src/codec/hextile.rs
+index ec5ceab..dc3e874 100644
+--- a/rust/vendor/vnc-rs/src/codec/hextile.rs
++++ b/rust/vendor/vnc-rs/src/codec/hextile.rs
+@@ -110,8 +110,6 @@ async fn read_pixel(input: &mut (impl AsyncRead + Unpin), bpp: usize) -> Result<
+ fn fill(pixels: &mut [u8], stride: usize, width: usize, height: usize, color: &[u8]) {
+     let row_bytes = width * color.len();
+     for y in 0..height {
+-        for pixel in pixels[y * stride..y * stride + row_bytes].chunks_exact_mut(color.len()) {
+-            pixel.copy_from_slice(color);
+-        }
++        super::fill_row(&mut pixels[y * stride..y * stride + row_bytes], color);
+     }
+ }
+diff --git a/rust/vendor/vnc-rs/src/codec/tests.rs b/rust/vendor/vnc-rs/src/codec/tests.rs
+index db6f307..37dff12 100644
+--- a/rust/vendor/vnc-rs/src/codec/tests.rs
++++ b/rust/vendor/vnc-rs/src/codec/tests.rs
+@@ -41,6 +41,69 @@ async fn tight_fill_copy_and_palette_modes_preserve_pixels() {
+     }
+ }
+
++#[tokio::test]
++async fn tight_binary_palette_restarts_each_odd_width_row_in_both_pixel_sizes() {
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 9,
++        height: 2,
++    };
++    for (format, wire, palette) in [
++        (
++            PixelFormat::bgra(),
++            vec![1, 2, 3, 4, 5, 6],
++            vec![3, 2, 1, 255, 6, 5, 4, 255],
++        ),
++        (PixelFormat::rgb565(), vec![1, 2, 3, 4], vec![1, 2, 3, 4]),
++    ] {
++        let mut data = vec![0x40, 1, 1];
++        data.extend(wire);
++        data.extend([0x55, 0x7f, 0xaa, 0x80]);
++        let bpp = usize::from(format.bits_per_pixel / 8);
++        let expected = palette.repeat(9);
++        TightDecoder::new()
++            .decode(&format, &rect, &mut data.as_slice(), &|event| {
++                let VncEvent::RawImage(_, pixels) = event else {
++                    panic!("expected pixels")
++                };
++                assert_eq!(pixels.len(), 18 * bpp);
++                assert_eq!(pixels, expected);
++                async { Ok(()) }
++            })
++            .await
++            .unwrap();
++    }
++}
++
++#[tokio::test]
++async fn tight_256_color_palette_accepts_the_last_entry_in_rgb565() {
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 3,
++        height: 1,
++    };
++    let mut data = vec![0x40, 1, 255];
++    for index in 0..=255u8 {
++        data.extend([index, !index]);
++    }
++    data.extend([255, 0, 120]);
++    TightDecoder::new()
++        .decode(
++            &PixelFormat::rgb565(),
++            &rect,
++            &mut data.as_slice(),
++            &|event| {
++                assert!(matches!(event, VncEvent::RawImage(_, pixels)
++                if pixels == [255, 0, 0, 255, 120, 135]));
++                async { Ok(()) }
++            },
++        )
++        .await
++        .unwrap();
++}
++
+ #[tokio::test]
+ async fn tight_jpeg_checks_dimensions_and_decodes_into_the_wire_layout() {
+     let jpeg = include_bytes!("tests/tight-8x8.jpg");
+@@ -141,6 +204,65 @@ async fn tight_basic_stream_survives_multiple_rectangles_and_resets_on_request()
+     }
+ }
+
++#[tokio::test]
++async fn tight_rgb_crosses_inflate_boundaries_and_keeps_channel_order() {
++    use flate2::{Compress, Compression, FlushCompress};
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 511,
++        height: 45,
++    };
++    let count = usize::from(rect.width) * usize::from(rect.height);
++    let rgb: Vec<u8> = (0..count * 3).map(|i| (i * 73) as u8).collect();
++    let mut compressed = Vec::with_capacity(rgb.len() + 512);
++    Compress::new(Compression::fast(), true)
++        .compress_vec(&rgb, &mut compressed, FlushCompress::Sync)
++        .unwrap();
++    let len = compressed.len();
++    assert!((128..16384).contains(&len));
++    let mut data = vec![1, 128 | (len as u8 & 127), (len >> 7) as u8];
++    data.extend(compressed);
++    for (shifts, big, order) in [
++        ([16, 8, 0], 0, [2, 1, 0, 3]),
++        ([0, 8, 16], 0, [0, 1, 2, 3]),
++        ([8, 16, 24], 1, [2, 1, 0, 3]),
++        ([24, 16, 8], 1, [0, 1, 2, 3]),
++        ([16, 8, 0], 1, [3, 0, 1, 2]),
++    ] {
++        let mut format = PixelFormat::bgra();
++        [format.red_shift, format.green_shift, format.blue_shift] = shifts;
++        format.big_endian_flag = big;
++        TightDecoder::new()
++            .decode(&format, &rect, &mut data.as_slice(), &|event| {
++                let VncEvent::RawImage(_, pixels) = event else {
++                    panic!("expected pixels")
++                };
++                assert_eq!(pixels.len(), count * 4);
++                for (&[r, g, b], &dst) in
++                    rgb.as_chunks::<3>().0.iter().zip(pixels.as_chunks::<4>().0)
++                {
++                    assert_eq!(dst, order.map(|i| [r, g, b, 255][i]));
++                }
++                async { Ok(()) }
++            })
++            .await
++            .unwrap();
++    }
++    for height in [44, 46] {
++        let wrong = Rect { height, ..rect };
++        let result = TightDecoder::new()
++            .decode(
++                &PixelFormat::rgba(),
++                &wrong,
++                &mut data.as_slice(),
++                &|_| async { panic!("size mismatch must not publish a frame") },
++            )
++            .await;
++        assert!(result.is_err());
++    }
++}
++
+ #[tokio::test]
+ async fn tight_gradient_preserves_big_endian_pixels_and_rejects_a_truncated_stream() {
+     let mut format = PixelFormat::bgra();
+diff --git a/rust/vendor/vnc-rs/src/codec/tight.rs b/rust/vendor/vnc-rs/src/codec/tight.rs
+index b93126c..a611390 100644
+--- a/rust/vendor/vnc-rs/src/codec/tight.rs
++++ b/rust/vendor/vnc-rs/src/codec/tight.rs
+@@ -60,9 +60,7 @@ impl Decoder {
+                 input.read_exact(&mut wire[..format.tight_bpp()]).await?;
+                 let color = format.expand(&wire);
+                 let mut image = self.pool.take(count * format.bpp());
+-                for pixel in image.chunks_exact_mut(format.bpp()) {
+-                    pixel.copy_from_slice(&color[..format.bpp()]);
+-                }
++                super::fill_row(&mut image, &color[..format.bpp()]);
+                 image
+             }
+             9 => {
+@@ -77,25 +75,41 @@ impl Decoder {
+                 };
+                 let stream = usize::from(mode & 3);
+                 match filter {
+-                    0 => {
+-                        let data = self
+-                            .read_basic(stream, input, count * format.tight_bpp())
+-                            .await?;
+-                        if format.compact {
+-                            let mut image = self.pool.take(count * format.bpp());
+-                            for (src, dst) in data.chunks_exact(3).zip(image.chunks_exact_mut(4)) {
+-                                dst.copy_from_slice(&format.expand(src));
+-                            }
+-                            self.pool.recycle(data);
+-                            image
++                    0 if format.compact => {
++                        let mut image = self.pool.take(count * 4);
++                        let pixels = image.as_chunks_mut::<4>().0;
++                        if count < 4 {
++                            let mut literal = [0; 9];
++                            let rgb = &mut literal[..count * 3];
++                            input.read_exact(rgb).await?;
++                            format.expand_rgb(rgb, pixels);
+                         } else {
+-                            data
++                            // Expand directly from inflate's buffer. Only a span
++                            // crossing a refill boundary needs a temporary copy.
++                            self.inflate(stream, input, |reader| {
++                                let mut scratch = [0; 1024 * 3];
++                                for chunk in pixels.chunks_mut(1024) {
++                                    let rgb = reader.read_span(&mut scratch[..chunk.len() * 3])?;
++                                    format.expand_rgb(rgb, chunk);
++                                }
++                                Ok(())
++                            })
++                            .await?;
+                         }
++                        image
+                     }
+-                    1 => {
+-                        self.decode_palette(stream, format, width, height, input)
+-                            .await?
+-                    }
++                    0 => self.read_basic(stream, input, count * format.bpp()).await?,
++                    1 => match format.bpp() {
++                        4 => {
++                            self.decode_palette::<4>(stream, format, width, height, input)
++                                .await?
++                        }
++                        2 => {
++                            self.decode_palette::<2>(stream, format, width, height, input)
++                                .await?
++                        }
++                        _ => return Err(VncError::WrongPixelFormat),
++                    },
+                     2 => {
+                         let data = self
+                             .read_basic(stream, input, count * format.tight_bpp())
+@@ -114,7 +128,7 @@ impl Decoder {
+         Ok(mode == 9)
+     }
+
+-    async fn decode_palette(
++    async fn decode_palette<const BPP: usize>(
+         &mut self,
+         stream: usize,
+         format: TightFormat,
+@@ -126,11 +140,11 @@ impl Decoder {
+         if colors < 2 {
+             return Err(VncError::InvalidImageData);
+         }
+-        let mut palette = [[0; 4]; 256];
++        let mut palette = [[0; BPP]; 256];
+         let mut wire = [0; 4];
+         for color in &mut palette[..colors] {
+             input.read_exact(&mut wire[..format.tight_bpp()]).await?;
+-            *color = format.expand(&wire);
++            color.copy_from_slice(&format.expand(&wire)[..BPP]);
+         }
+         let row_len = if colors == 2 {
+             width.div_ceil(8)
+@@ -138,23 +152,17 @@ impl Decoder {
+             width
+         };
+         let data = self.read_basic(stream, input, row_len * height).await?;
+-        let bpp = format.bpp();
+-        let mut image = self.pool.take(width * height * bpp);
+-        for (row, target) in data
+-            .chunks_exact(row_len)
+-            .zip(image.chunks_exact_mut(width * bpp))
+-        {
+-            for (x, pixel) in target.chunks_exact_mut(bpp).enumerate() {
+-                let index = if colors == 2 {
+-                    (row[x / 8] >> (7 - x % 8)) & 1
+-                } else {
+-                    row[x]
+-                };
+-                if usize::from(index) >= colors {
+-                    return Err(VncError::InvalidImageData);
+-                }
+-                pixel.copy_from_slice(&palette[usize::from(index)][..bpp]);
++        let mut image = self.pool.take(width * height * BPP);
++        let pixels = image.as_chunks_mut::<BPP>().0;
++        if colors == 2 {
++            for (row, target) in data
++                .chunks_exact(row_len)
++                .zip(pixels.chunks_exact_mut(width))
++            {
++                super::unpack_indices::<BPP, 8>(target, row, &palette[..2])?;
+             }
++        } else {
++            super::unpack_indices::<BPP, 1>(pixels, &data, &palette[..colors])?;
+         }
+         self.pool.recycle(data);
+         Ok(image)
+@@ -170,21 +178,32 @@ impl Decoder {
+         if len < 12 {
+             input.read_exact(&mut data).await?;
+         } else {
+-            read_compact_block(input, &mut self.compressed).await?;
+-            let mut reader = ZlibReader::with_buffer(
+-                self.streams[stream]
+-                    .take()
+-                    .ok_or(VncError::InvalidImageData)?,
+-                &self.compressed,
+-                std::mem::take(&mut self.inflate_buffer),
+-            );
+-            reader.read_bytes(&mut data)?;
+-            let (decompressor, buffer) = reader.into_parts()?;
+-            self.streams[stream] = Some(decompressor);
+-            self.inflate_buffer = buffer;
++            self.inflate(stream, input, |reader| reader.read_bytes(&mut data))
++                .await?;
+         }
+         Ok(data)
+     }
++
++    async fn inflate(
++        &mut self,
++        stream: usize,
++        input: &mut (impl AsyncRead + Unpin),
++        read: impl FnOnce(&mut ZlibReader<'_>) -> std::io::Result<()>,
++    ) -> Result<(), VncError> {
++        read_compact_block(input, &mut self.compressed).await?;
++        let mut reader = ZlibReader::with_buffer(
++            self.streams[stream]
++                .take()
++                .ok_or(VncError::InvalidImageData)?,
++            &self.compressed,
++            std::mem::take(&mut self.inflate_buffer),
++        );
++        read(&mut reader)?;
++        let (decompressor, buffer) = reader.into_parts()?;
++        self.streams[stream] = Some(decompressor);
++        self.inflate_buffer = buffer;
++        Ok(())
++    }
+ }
+
+ async fn read_compact_block(
+@@ -281,6 +300,27 @@ impl TightFormat {
+         }
+     }
+
++    fn expand_rgb(self, rgb: &[u8], pixels: &mut [[u8; 4]]) {
++        let pairs = pixels.iter_mut().zip(rgb.as_chunks::<3>().0);
++        match (self.shift, self.pf.big_endian_flag) {
++            ([16, 8, 0], 0) | ([8, 16, 24], 1) => {
++                for (dst, &[r, g, b]) in pairs {
++                    *dst = [b, g, r, 255];
++                }
++            }
++            ([0, 8, 16], 0) | ([24, 16, 8], 1) => {
++                for (dst, &[r, g, b]) in pairs {
++                    *dst = [r, g, b, 255];
++                }
++            }
++            _ => {
++                for (dst, src) in pairs {
++                    *dst = self.expand(src);
++                }
++            }
++        }
++    }
++
+     fn components(self, tight: &[u8]) -> [u16; 3] {
+         if self.compact {
+             return [

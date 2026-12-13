@@ -376,8 +376,7 @@ impl VncClient {
             encodings,
             false,
             false,
-            false,
-            false,
+            DecodeOptions::default(),
             None,
         )
         .await
@@ -391,14 +390,13 @@ impl VncClient {
         preferences: impl Into<EncodingPreferences>,
         prefer_server_true_color_32: bool,
         is_apple_server: bool,
-        emit_frame_complete: bool,
-        measure_frame_bytes: bool,
+        options: DecodeOptions,
         output_channel_capacity: Option<usize>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let rect_buffers = codec::RectanglePool::default();
+        let rect_buffers = options.rect_buffers.clone();
         let preferences = preferences.into();
         let encodings = Arc::from(preferences.order.as_slice());
         let inner = VncInner::new(
@@ -407,11 +405,7 @@ impl VncClient {
             pixel_format,
             preferences,
             prefer_server_true_color_32,
-            DecodeOptions {
-                emit_frame_complete,
-                measure_frame_bytes,
-                rect_buffers: rect_buffers.clone(),
-            },
+            options,
             output_channel_capacity,
         )
         .await?;
@@ -745,9 +739,11 @@ where
 }
 
 #[derive(Default)]
-struct DecodeOptions {
-    emit_frame_complete: bool,
-    measure_frame_bytes: bool,
+pub(super) struct DecodeOptions {
+    pub(super) emit_frame_complete: bool,
+    pub(super) payload_start_pixels: Option<u32>,
+    pub(super) measure_frame_bytes: bool,
+    pub(super) emit_fills: bool,
     rect_buffers: codec::RectanglePool,
 }
 
@@ -786,10 +782,12 @@ where
     Fut: Future<Output = Result<(), VncError>>,
 {
     let mut raw_decoder = codec::RawDecoder::new(options.rect_buffers.clone());
-    let mut zrle_decoder = codec::ZrleDecoder::with_pool(options.rect_buffers.clone());
-    let mut tight_decoder = codec::TightDecoder::with_pool(options.rect_buffers.clone());
+    let mut zrle_decoder =
+        codec::ZrleDecoder::with_pool(options.rect_buffers.clone(), options.emit_fills);
+    let mut tight_decoder =
+        codec::TightDecoder::with_pool(options.rect_buffers.clone(), options.emit_fills);
     let mut zlib_decoder = codec::ZlibDecoder::new(options.rect_buffers.clone());
-    let mut hextile_decoder = codec::HextileDecoder::new(options.rect_buffers);
+    let mut hextile_decoder = codec::HextileDecoder::new(options.rect_buffers, options.emit_fills);
     let mut trle_decoder = codec::TrleDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
     let mut screen = unpack_screen(shared_screen.load(Ordering::Acquire));
@@ -847,6 +845,27 @@ where
                     }
 
                     let last_rect = rect.encoding == VncEncoding::LastRectPseudo;
+                    if matches!(
+                        rect.encoding,
+                        VncEncoding::Raw
+                            | VncEncoding::CopyRect
+                            | VncEncoding::Hextile
+                            | VncEncoding::Zlib
+                            | VncEncoding::Tight
+                            | VncEncoding::Trle
+                            | VncEncoding::Zrle
+                    ) {
+                        stats.pixel_rects += 1;
+                        // No later resize in this update. CopyRect has only two coordinates.
+                        if rect_num == 1
+                            && rect.encoding != VncEncoding::CopyRect
+                            && options.payload_start_pixels.is_some_and(|min| {
+                                u32::from(rect.rect.width) * u32::from(rect.rect.height) >= min
+                            })
+                        {
+                            output_func(VncEvent::PixelPayloadStart).await?;
+                        }
+                    }
                     match rect.encoding {
                         VncEncoding::Raw => {
                             raw_decoder
@@ -920,18 +939,6 @@ where
                             // Negotiation is confirmed by server messages, never a rectangle.
                             return Err(VncError::InvalidImageData);
                         }
-                    }
-                    if matches!(
-                        rect.encoding,
-                        VncEncoding::Raw
-                            | VncEncoding::CopyRect
-                            | VncEncoding::Hextile
-                            | VncEncoding::Zlib
-                            | VncEncoding::Tight
-                            | VncEncoding::Trle
-                            | VncEncoding::Zrle
-                    ) {
-                        stats.pixel_rects += 1;
                     }
                     if let Some(end) = stream.bytes {
                         stats.rects += 1;

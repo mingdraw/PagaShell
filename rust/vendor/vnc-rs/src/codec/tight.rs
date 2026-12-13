@@ -12,20 +12,22 @@ pub(crate) struct Decoder {
     compressed: Vec<u8>,
     inflate_buffer: Vec<u8>,
     pool: RectanglePool,
+    emit_fills: bool,
 }
 
 impl Decoder {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_pool(RectanglePool::default())
+        Self::with_pool(RectanglePool::default(), false)
     }
 
-    pub(crate) fn with_pool(pool: RectanglePool) -> Self {
+    pub(crate) fn with_pool(pool: RectanglePool, emit_fills: bool) -> Self {
         Self {
             streams: std::array::from_fn(|_| Some(flate2::Decompress::new(true))),
             compressed: Vec::new(),
             inflate_buffer: Vec::new(),
             pool,
+            emit_fills,
         }
     }
 
@@ -59,10 +61,12 @@ impl Decoder {
                 let mut wire = [0; 4];
                 input.read_exact(&mut wire[..format.tight_bpp()]).await?;
                 let color = format.expand(&wire);
-                let mut image = self.pool.take(count * format.bpp());
-                for pixel in image.chunks_exact_mut(format.bpp()) {
-                    pixel.copy_from_slice(&color[..format.bpp()]);
+                if self.emit_fills && format.bpp() == 4 {
+                    output(VncEvent::Fill(*rect, color)).await?;
+                    return Ok(false);
                 }
+                let mut image = self.pool.take(count * format.bpp());
+                super::fill_row(&mut image, &color[..format.bpp()]);
                 image
             }
             9 => {
@@ -77,25 +81,41 @@ impl Decoder {
                 };
                 let stream = usize::from(mode & 3);
                 match filter {
-                    0 => {
-                        let data = self
-                            .read_basic(stream, input, count * format.tight_bpp())
-                            .await?;
-                        if format.compact {
-                            let mut image = self.pool.take(count * format.bpp());
-                            for (src, dst) in data.chunks_exact(3).zip(image.chunks_exact_mut(4)) {
-                                dst.copy_from_slice(&format.expand(src));
-                            }
-                            self.pool.recycle(data);
-                            image
+                    0 if format.compact => {
+                        let mut image = self.pool.take(count * 4);
+                        let pixels = image.as_chunks_mut::<4>().0;
+                        if count < 4 {
+                            let mut literal = [0; 9];
+                            let rgb = &mut literal[..count * 3];
+                            input.read_exact(rgb).await?;
+                            format.expand_rgb(rgb, pixels);
                         } else {
-                            data
+                            // Expand directly from inflate's buffer. Only a span
+                            // crossing a refill boundary needs a temporary copy.
+                            self.inflate(stream, input, |reader| {
+                                let mut scratch = [0; 1024 * 3];
+                                for chunk in pixels.chunks_mut(1024) {
+                                    let rgb = reader.read_span(&mut scratch[..chunk.len() * 3])?;
+                                    format.expand_rgb(rgb, chunk);
+                                }
+                                Ok(())
+                            })
+                            .await?;
                         }
+                        image
                     }
-                    1 => {
-                        self.decode_palette(stream, format, width, height, input)
-                            .await?
-                    }
+                    0 => self.read_basic(stream, input, count * format.bpp()).await?,
+                    1 => match format.bpp() {
+                        4 => {
+                            self.decode_palette::<4>(stream, format, width, height, input)
+                                .await?
+                        }
+                        2 => {
+                            self.decode_palette::<2>(stream, format, width, height, input)
+                                .await?
+                        }
+                        _ => return Err(VncError::WrongPixelFormat),
+                    },
                     2 => {
                         let data = self
                             .read_basic(stream, input, count * format.tight_bpp())
@@ -114,7 +134,7 @@ impl Decoder {
         Ok(mode == 9)
     }
 
-    async fn decode_palette(
+    async fn decode_palette<const BPP: usize>(
         &mut self,
         stream: usize,
         format: TightFormat,
@@ -126,11 +146,11 @@ impl Decoder {
         if colors < 2 {
             return Err(VncError::InvalidImageData);
         }
-        let mut palette = [[0; 4]; 256];
+        let mut palette = [[0; BPP]; 256];
         let mut wire = [0; 4];
         for color in &mut palette[..colors] {
             input.read_exact(&mut wire[..format.tight_bpp()]).await?;
-            *color = format.expand(&wire);
+            color.copy_from_slice(&format.expand(&wire)[..BPP]);
         }
         let row_len = if colors == 2 {
             width.div_ceil(8)
@@ -138,23 +158,17 @@ impl Decoder {
             width
         };
         let data = self.read_basic(stream, input, row_len * height).await?;
-        let bpp = format.bpp();
-        let mut image = self.pool.take(width * height * bpp);
-        for (row, target) in data
-            .chunks_exact(row_len)
-            .zip(image.chunks_exact_mut(width * bpp))
-        {
-            for (x, pixel) in target.chunks_exact_mut(bpp).enumerate() {
-                let index = if colors == 2 {
-                    (row[x / 8] >> (7 - x % 8)) & 1
-                } else {
-                    row[x]
-                };
-                if usize::from(index) >= colors {
-                    return Err(VncError::InvalidImageData);
-                }
-                pixel.copy_from_slice(&palette[usize::from(index)][..bpp]);
+        let mut image = self.pool.take(width * height * BPP);
+        let pixels = image.as_chunks_mut::<BPP>().0;
+        if colors == 2 {
+            for (row, target) in data
+                .chunks_exact(row_len)
+                .zip(pixels.chunks_exact_mut(width))
+            {
+                super::unpack_indices::<BPP, 8>(target, row, &palette[..2])?;
             }
+        } else {
+            super::unpack_indices::<BPP, 1>(pixels, &data, &palette[..colors])?;
         }
         self.pool.recycle(data);
         Ok(image)
@@ -170,20 +184,31 @@ impl Decoder {
         if len < 12 {
             input.read_exact(&mut data).await?;
         } else {
-            read_compact_block(input, &mut self.compressed).await?;
-            let mut reader = ZlibReader::with_buffer(
-                self.streams[stream]
-                    .take()
-                    .ok_or(VncError::InvalidImageData)?,
-                &self.compressed,
-                std::mem::take(&mut self.inflate_buffer),
-            );
-            reader.read_bytes(&mut data)?;
-            let (decompressor, buffer) = reader.into_parts()?;
-            self.streams[stream] = Some(decompressor);
-            self.inflate_buffer = buffer;
+            self.inflate(stream, input, |reader| reader.read_bytes(&mut data))
+                .await?;
         }
         Ok(data)
+    }
+
+    async fn inflate(
+        &mut self,
+        stream: usize,
+        input: &mut (impl AsyncRead + Unpin),
+        read: impl FnOnce(&mut ZlibReader<'_>) -> std::io::Result<()>,
+    ) -> Result<(), VncError> {
+        read_compact_block(input, &mut self.compressed).await?;
+        let mut reader = ZlibReader::with_buffer(
+            self.streams[stream]
+                .take()
+                .ok_or(VncError::InvalidImageData)?,
+            &self.compressed,
+            std::mem::take(&mut self.inflate_buffer),
+        );
+        read(&mut reader)?;
+        let (decompressor, buffer) = reader.into_parts()?;
+        self.streams[stream] = Some(decompressor);
+        self.inflate_buffer = buffer;
+        Ok(())
     }
 }
 
@@ -278,6 +303,27 @@ impl TightFormat {
             let mut pixel = [0; 4];
             pixel[..self.bpp()].copy_from_slice(&tight[..self.bpp()]);
             pixel
+        }
+    }
+
+    fn expand_rgb(self, rgb: &[u8], pixels: &mut [[u8; 4]]) {
+        let pairs = pixels.iter_mut().zip(rgb.as_chunks::<3>().0);
+        match (self.shift, self.pf.big_endian_flag) {
+            ([16, 8, 0], 0) | ([8, 16, 24], 1) => {
+                for (dst, &[r, g, b]) in pairs {
+                    *dst = [b, g, r, 255];
+                }
+            }
+            ([0, 8, 16], 0) | ([24, 16, 8], 1) => {
+                for (dst, &[r, g, b]) in pairs {
+                    *dst = [r, g, b, 255];
+                }
+            }
+            _ => {
+                for (dst, src) in pairs {
+                    *dst = self.expand(src);
+                }
+            }
         }
     }
 

@@ -83,7 +83,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   Timer? _moveTimer;
   Offset? _move;
   Timer? _wheelTimer;
-  Offset _wheelPosition = Offset.zero;
+  Offset? _wheelPosition;
   double _wheelDeltaX = 0;
   double _wheelDeltaY = 0;
   Offset _position = Offset.zero;
@@ -110,6 +110,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   Offset? _imeAnchor;
   int _openMenus = 0;
   static const _imeTextChunk = 2048;
+  static const _wheelUnit = 120;
+  static const _wheelInterval = Duration(milliseconds: 16);
 
   bool get _appResumed => _lifecycle == AppLifecycleState.resumed;
   bool get _isVnc => widget.session is VncEngineSession;
@@ -516,6 +518,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _move = null;
     _wheelTimer?.cancel();
     _wheelTimer = null;
+    _wheelPosition = null;
     _wheelDeltaX = 0;
     _wheelDeltaY = 0;
     _cursorPosition.value = null;
@@ -684,31 +687,47 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _inputs.addEvent(RdpPointerInput(x, y, flags));
   }
 
-  void _flushMove() {
+  void _flushMove({bool pace = false}) {
     _moveTimer?.cancel();
     _moveTimer = null;
     final position = _move;
     _move = null;
-    if (position != null) _pointer(position, 0x0800);
+    if (position == null) return;
+    _pointer(position, 0x0800);
+    if (pace) {
+      _moveTimer = Timer(
+        Duration(milliseconds: _isVnc ? 16 : 8),
+        () => _flushMove(pace: true),
+      );
+    }
   }
 
-  void _flushWheel() {
+  void _flushWheel({bool pace = false}) {
     _wheelTimer?.cancel();
     _wheelTimer = null;
+    final position = _wheelPosition;
+    _wheelPosition = null;
+    if (position == null) return;
     final dy = _wheelDeltaY.round();
     final dx = _wheelDeltaX.round();
     _wheelDeltaY -= dy;
     _wheelDeltaX -= dx;
-    if (_failed || !_surface.hasImage) return;
-    final x = _wheelPosition.dx.round().clamp(0, _surface.width - 1);
-    final y = _wheelPosition.dy.round().clamp(0, _surface.height - 1);
+    if (_failed || !_surface.hasImage || (dx == 0 && dy == 0)) return;
+    if (pace) {
+      _wheelTimer = Timer(_wheelInterval, () => _flushWheel(pace: true));
+    }
+    final x = position.dx.round().clamp(0, _surface.width - 1);
+    final y = position.dy.round().clamp(0, _surface.height - 1);
+    // VNC rounds each packet up to whole button pulses, at most eight.
+    // RDP encodes the signed amount with eight magnitude bits.
+    final maxStep = _isVnc ? 8 * _wheelUnit : 255;
     _inputs.addWheel(dx, dy, (horizontal, vertical) async {
       var events = <RdpInputEvent>[];
       Future<void> sendAxis(int delta, int axis) async {
         final flags = axis | (delta > 0 ? 0x0100 : 0);
         var remaining = delta.abs();
         while (remaining > 0 && !_failed) {
-          final step = math.min(remaining, 255);
+          final step = math.min(remaining, maxStep);
           events.add(RdpPointerInput(x, y, flags, wheel: step));
           if (events.length == RdpInputQueue.maxBatchSize) {
             await _writeInputs(events);
@@ -729,7 +748,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _position = event.localPosition;
     _cursorPosition.value = _position;
     _move = _position;
-    _moveTimer ??= Timer(Duration(milliseconds: _isVnc ? 16 : 8), _flushMove);
+    // Send the first position now, then sample only the latest move per tick.
+    if (_moveTimer == null) _flushMove(pace: true);
   }
 
   void _button(PointerEvent event, bool down) {
@@ -768,7 +788,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _wheelPosition = event.localPosition;
       _wheelDeltaY += event.scrollDelta.dy;
       _wheelDeltaX += event.scrollDelta.dx;
-      _wheelTimer ??= Timer(const Duration(milliseconds: 16), _flushWheel);
+      if (_wheelTimer != null) return;
+      // Send whole detents immediately. Keep fine scrolling in one batch so
+      // small trackpad deltas do not each produce a VNC button pulse.
+      if (_wheelDeltaX % _wheelUnit == 0 && _wheelDeltaY % _wheelUnit == 0) {
+        _flushWheel(pace: true);
+      } else {
+        _wheelTimer = Timer(_wheelInterval, _flushWheel);
+      }
     });
   }
 

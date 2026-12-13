@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -241,6 +242,117 @@ void main() {
     await session.close();
   });
 
+  for (final vnc in [false, true]) {
+    Future<FakeRdpSession> showDesktop(WidgetTester tester) async {
+      final session = vnc ? FakeVncSession() : FakeRdpSession();
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        ShadcnTestApp(
+          home: RdpDesktopPanel(session: session, active: true, onError: fail),
+        ),
+      );
+      session.output.add(
+        RdpFrame(
+          width: 800,
+          height: 600,
+          rgba: Uint8List(0),
+          patchWidth: 0,
+          patchHeight: 0,
+          textureId: 123,
+        ),
+      );
+      await tester.pump();
+      return session;
+    }
+
+    testWidgets('${vnc ? 'VNC' : 'RDP'} 首次移动立即发送，连续移动限频并在点击前发出末次位置', (
+      tester,
+    ) async {
+      final session = await showDesktop(tester);
+      final interval = Duration(milliseconds: vnc ? 16 : 8);
+      final mouse = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      final center = tester.getCenter(find.byType(Texture));
+      await mouse.addPointer(location: center);
+      await tester.pump(interval);
+      session.pointers.clear();
+      await mouse.moveTo(center + const Offset(10, 0));
+      await tester.pump();
+      expect(session.pointers.map((p) => p.$3), [0x0800]);
+      await mouse.moveTo(center + const Offset(20, 0));
+      final latest = center + const Offset(30, 0);
+      await mouse.moveTo(latest);
+      const tick = Duration(milliseconds: 1);
+      await tester.pump(interval - tick);
+      expect(session.pointers, hasLength(1));
+      await tester.pump(tick);
+      expect(session.pointers, hasLength(2));
+      final box = tester.renderObject<RenderBox>(find.byType(Texture));
+      expect(session.pointers.last.$1, box.globalToLocal(latest).dx.round());
+      final end = center + const Offset(40, 0);
+      await mouse.moveTo(end);
+      await mouse.down(end);
+      await mouse.up();
+      await tester.pump(interval * 2);
+      expect(session.pointers.map((p) => p.$3), [
+        0x0800,
+        0x0800,
+        0x0800,
+        0x9000,
+        0x1000,
+      ]);
+      expect(session.pointers[2].$1, session.pointers.last.$1);
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('${vnc ? 'VNC' : 'RDP'} 滚轮首格立即发送，后续合并并按协议拆分', (tester) async {
+      final session = await showDesktop(tester);
+      final center = tester.getCenter(find.byType(Texture));
+      void scroll(double x, double y) => tester.binding.handlePointerEvent(
+        PointerScrollEvent(position: center, scrollDelta: Offset(x, y)),
+      );
+      Iterable<(int, int)> sent() =>
+          session.pointers.where((p) => p.$4 != 0).map((p) => (p.$3, p.$4));
+      scroll(0, -120);
+      await tester.pump();
+      expect(sent(), [(0x0200, 120)]);
+      for (var i = 0; i < 3; i++) {
+        scroll(0, 120);
+      }
+      await tester.pump(const Duration(milliseconds: 15));
+      expect(sent(), hasLength(1));
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(
+        sent().skip(1),
+        vnc ? [(0x0300, 360)] : [(0x0300, 255), (0x0300, 105)],
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      session.pointers.clear();
+      scroll(-1080, 0);
+      await tester.pump();
+      expect(
+        sent(),
+        vnc
+            ? [(0x0400, 960), (0x0400, 120)]
+            : [for (var i = 0; i < 4; i++) (0x0400, 255), (0x0400, 60)],
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      session.pointers.clear();
+      scroll(0.25, 0.5);
+      scroll(0.25, 0.5);
+      await tester.pump();
+      expect(sent(), isEmpty);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(sent(), [(0x0300, 1), (0x0500, 1)]);
+      await tester.tapAt(center);
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(sent(), hasLength(2));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('待发送鼠标移动被切换标签取消后，返回标签仍继续发送移动', (tester) async {
     final session = FakeRdpSession();
     final errors = <String>[];
@@ -266,7 +378,11 @@ void main() {
     );
     await mouse.addPointer(location: center);
     await mouse.moveTo(center + const Offset(10, 0));
+    await mouse.moveTo(center + const Offset(15, 0));
     await tester.pumpWidget(panel(false));
+    session.pointers.clear();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(session.pointers, isEmpty);
     await tester.pumpWidget(panel(true));
     session.pointers.clear();
     await mouse.moveTo(center + const Offset(20, 0));

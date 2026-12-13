@@ -160,10 +160,17 @@ impl Yuv444Frame {
                 if luma_rows.contains(&row) && luma_left < luma_right {
                     self.y[line + luma_left..line + luma_right].copy_from_slice(&luma[luma_left..luma_right]);
                 }
-                for col in area.left..right {
-                    self.u[line + col] = u[col / 2];
-                    self.v[line + col] = v[col / 2];
-                }
+                let expand = |plane: &mut [u8], src: &[u8]| {
+                    let (pairs, tail) = plane[line + area.left..line + right].as_chunks_mut::<2>();
+                    for (pair, &sample) in pairs.iter_mut().zip(&src[area.left / 2..]) {
+                        *pair = [sample; 2];
+                    }
+                    if let Some(last) = tail.first_mut() {
+                        *last = src[right / 2];
+                    }
+                };
+                expand(&mut self.u, u);
+                expand(&mut self.v, v);
             }
         }
     }
@@ -190,29 +197,52 @@ impl Yuv444Frame {
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub fn to_rgba(&self, rect: &ExclusiveRectangle) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        self.to_rgba_into(rect, &mut rgba);
+        rgba
+    }
+
+    pub(crate) fn to_rgba_into(&self, rect: &ExclusiveRectangle, rgba: &mut Vec<u8>) {
         let right = usize::from(rect.right.min(self.width));
         let bottom = usize::from(rect.bottom.min(self.height));
         let (left, top) = (usize::from(rect.left), usize::from(rect.top));
         if !(left < right && top < bottom) {
-            return Vec::new();
+            rgba.clear();
+            return;
         }
-        let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
-        for row in top..bottom {
-            let line = row * self.stride;
-            for col in left..right {
-                let at = line + col;
-                let (mut u, mut v) = (self.u[at], self.v[at]);
-                if row % 2 == 0 && col % 2 == 0 {
-                    // The block's other three samples are inside the padded planes: `stride` and
-                    // `rows` are even, and so are `row` and `col`.
-                    let below = at + self.stride;
-                    u = reverse_filter(u, self.u[at + 1], self.u[below], self.u[below + 1]);
-                    v = reverse_filter(v, self.v[at + 1], self.v[below], self.v[below + 1]);
-                }
-                rgba.extend_from_slice(&yuv_to_rgba(self.y[at], u, v));
+        let width = right - left;
+        rgba.resize(width * (bottom - top) * 4, 0);
+        let mut row_u = Vec::new();
+        let mut row_v = Vec::new();
+        for (row, dst) in (top..bottom).zip(rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width)) {
+            let start = row * self.stride + left;
+            let end = start + width;
+            let y = &self.y[start..end];
+            let (u, v) = if row % 2 == 0 {
+                // Restore the even columns from whole 2x2 blocks, including
+                // any neighbors just outside a clipped rectangle.
+                let range = (start & !1)..end.next_multiple_of(2);
+                let filter = |plane: &[u8], out: &mut Vec<u8>| {
+                    out.resize(range.len(), 0);
+                    let line = plane[range.clone()].as_chunks::<2>().0;
+                    let below = plane[range.start + self.stride..range.end + self.stride]
+                        .as_chunks::<2>()
+                        .0;
+                    for ((dst, &[a, b]), &[c, d]) in out.as_chunks_mut::<2>().0.iter_mut().zip(line).zip(below) {
+                        *dst = [reverse_filter(a, b, c, d), b];
+                    }
+                };
+                filter(&self.u, &mut row_u);
+                filter(&self.v, &mut row_v);
+                let crop = left % 2..left % 2 + width;
+                (&row_u[crop.clone()], &row_v[crop])
+            } else {
+                (&self.u[start..end], &self.v[start..end])
+            };
+            for i in 0..width {
+                dst[i] = yuv_to_rgba(y[i], u[i], v[i]);
             }
         }
-        rgba
     }
 
     /// Splits the picture into its main and auxiliary views.
@@ -310,15 +340,31 @@ impl Yuv444Frame {
                 let (Some(u), Some(v)) = (view.u_row(row / 2), view.v_row(row / 2)) else {
                     continue;
                 };
-                for col in (area.left + 1..area.right).step_by(2) {
-                    let (Some(&u), Some(&v)) = (u.get(col / 2), v.get(col / 2)) else {
-                        break;
-                    };
-                    self.u[line + col] = u;
-                    self.v[line + col] = v;
-                }
+                self.apply_columns::<2>(line, area, 1, u, v);
             }
         }
+    }
+
+    // Each source sample k maps to column k * STEP + offset. Keep the
+    // original alignment when the rectangle starts inside such a group.
+    fn apply_columns<const STEP: usize>(&mut self, line: usize, area: &Area, offset: usize, u: &[u8], v: &[u8]) {
+        let first = area.left + (offset + STEP - area.left % STEP) % STEP;
+        if first >= area.right {
+            return;
+        }
+        let count = u.len().min(v.len());
+        let write = |plane: &mut [u8], samples: &[u8]| {
+            let dst = &mut plane[line + first..line + area.right];
+            for (pixel, &sample) in dst
+                .iter_mut()
+                .step_by(STEP)
+                .zip(samples[..count].iter().skip(first / STEP))
+            {
+                *pixel = sample;
+            }
+        };
+        write(&mut self.u, u);
+        write(&mut self.v, v);
     }
 
     fn apply_auxiliary_v2(&mut self, view: &Yuv420Frame, area: &Area) {
@@ -327,14 +373,10 @@ impl Yuv444Frame {
         for row in area.top..area.bottom {
             let line = row * self.stride;
             // B4 and B5: odd columns, U on the left half of the auxiliary luma row and V on the right.
-            if let Some(luma) = view.luma_row(row) {
-                for col in (area.left + 1..area.right).step_by(2) {
-                    let (Some(&u), Some(&v)) = (luma.get(col / 2), luma.get(half_width + col / 2)) else {
-                        break;
-                    };
-                    self.u[line + col] = u;
-                    self.v[line + col] = v;
-                }
+            if let Some(luma) = view.luma_row(row)
+                && let Some((u, v)) = luma.split_at_checked(half_width)
+            {
+                self.apply_columns::<2>(line, area, 1, u, v);
             }
             if row % 2 == 0 {
                 continue;
@@ -344,13 +386,10 @@ impl Yuv444Frame {
             let (Some(first), Some(second)) = (view.u_row(row / 2), view.v_row(row / 2)) else {
                 continue;
             };
-            for col in (area.left..area.right).step_by(2) {
-                let source = if col % 4 == 0 { first } else { second };
-                let (Some(&u), Some(&v)) = (source.get(col / 4), source.get(quarter_width + col / 4)) else {
-                    break;
-                };
-                self.u[line + col] = u;
-                self.v[line + col] = v;
+            for (offset, plane) in [(0, first), (2, second)] {
+                if let Some((u, v)) = plane.split_at_checked(quarter_width) {
+                    self.apply_columns::<4>(line, area, offset, u, v);
+                }
             }
         }
     }
@@ -462,4 +501,73 @@ fn clamp_channel(value: i32) -> u8 {
     // The clamped value is its own low byte.
     let [low, ..] = value.clamp(0, 255).to_le_bytes();
     low
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
+        ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn filtered_crops_match_individual_pixels_and_clear_stale_output() {
+        let mut frame = Yuv444Frame::new(35, 19);
+        for (seed, plane) in [13u8, 31, 97]
+            .into_iter()
+            .zip([&mut frame.y, &mut frame.u, &mut frame.v])
+        {
+            for (i, sample) in plane.iter_mut().enumerate() {
+                *sample = i.to_le_bytes()[0].wrapping_mul(seed);
+            }
+        }
+        let mut rgba = Vec::new();
+        for rect in [
+            area(0, 0, 35, 19),
+            area(3, 1, 32, 13),
+            area(34, 18, 40, 21),
+            area(35, 1, 36, 3),
+        ] {
+            let mut expected = Vec::new();
+            for row in rect.top..rect.bottom.min(frame.height) {
+                for col in rect.left..rect.right.min(frame.width) {
+                    let at = usize::from(row) * frame.stride + usize::from(col);
+                    let sample = |p: &[u8]| {
+                        if row % 2 == 1 || col % 2 == 1 {
+                            return p[at];
+                        }
+                        let below = at + frame.stride;
+                        reverse_filter(p[at], p[at + 1], p[below], p[below + 1])
+                    };
+                    expected.extend(yuv_to_rgba(frame.y[at], sample(&frame.u), sample(&frame.v)));
+                }
+            }
+            frame.to_rgba_into(&rect, &mut rgba);
+            assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
+    fn both_layouts_restore_unaligned_chroma_and_keep_uncovered_pixels() {
+        let pixels: Vec<_> = (0..35 * 19 * 4usize)
+            .map(|i| i.to_le_bytes()[0].wrapping_mul(43))
+            .collect();
+        let original = Yuv444Frame::from_rgba(&pixels, 35, 19).unwrap();
+        for layout in [Avc444Layout::V1, Avc444Layout::V2] {
+            let (main, aux) = original.split(layout).unwrap();
+            let mut combined = Yuv444Frame::new(35, 19);
+            for rect in [area(3, 1, 17, 10), area(19, 12, 35, 19)] {
+                combined.apply_main_view(&main, core::slice::from_ref(&rect));
+                combined.apply_auxiliary_view(layout, &aux, core::slice::from_ref(&rect));
+                assert_eq!(combined.to_rgba(&rect), original.to_rgba(&rect));
+            }
+            assert_eq!(combined.to_rgba(&area(0, 0, 1, 1)), [0, 0, 0, 255]);
+        }
+    }
 }

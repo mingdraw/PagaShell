@@ -1,6 +1,6 @@
 use super::{
     auth::{AuthHelper, AuthResult, SecurityType},
-    connection::{EncodingPreferences, VncClient},
+    connection::{DecodeOptions, EncodingPreferences, VncClient},
     security,
 };
 use std::future::Future;
@@ -177,8 +177,7 @@ where
                             },
                             connector.prefer_server_true_color_32,
                             connector.is_apple_server,
-                            connector.emit_frame_complete,
-                            connector.measure_frame_bytes,
+                            connector.decode,
                             connector.output_channel_capacity,
                         )
                         .await?,
@@ -212,8 +211,7 @@ where
     pixel_format: Option<PixelFormat>,
     prefer_server_true_color_32: bool,
     is_apple_server: bool,
-    emit_frame_complete: bool,
-    measure_frame_bytes: bool,
+    decode: DecodeOptions,
     output_channel_capacity: Option<usize>,
     encodings: Vec<VncEncoding>,
     apple_encodings: Option<Vec<VncEncoding>>,
@@ -262,8 +260,7 @@ where
             pixel_format: None,
             prefer_server_true_color_32: false,
             is_apple_server: false,
-            emit_frame_complete: false,
-            measure_frame_bytes: false,
+            decode: DecodeOptions::default(),
             output_channel_capacity: None,
             encodings: Vec::new(),
             apple_encodings: None,
@@ -290,13 +287,27 @@ where
 
     /// Emit [crate::VncEvent::FrameComplete] after each server FramebufferUpdate message.
     pub fn emit_frame_complete(mut self, emit: bool) -> Self {
-        self.emit_frame_complete = emit;
+        self.decode.emit_frame_complete = emit;
+        self
+    }
+
+    /// Emit [crate::VncEvent::PixelPayloadStart] before decoding a single
+    /// pixel rectangle with at least this many pixels. Disabled by default.
+    pub fn emit_pixel_payload_start(mut self, min_pixels: u32) -> Self {
+        self.decode.payload_start_pixels = Some(min_pixels);
+        self
+    }
+
+    /// Deliver solid 32-bit rectangles as [crate::VncEvent::Fill] instead of
+    /// expanding them into a [crate::VncEvent::RawImage] in the decoder.
+    pub fn emit_fills(mut self, enabled: bool) -> Self {
+        self.decode.emit_fills = enabled;
         self
     }
 
     /// Count wire bytes and encoding usage in FrameComplete events.
     pub fn measure_frame_bytes(mut self, enabled: bool) -> Self {
-        self.measure_frame_bytes = enabled;
+        self.decode.measure_frame_bytes = enabled;
         self
     }
 

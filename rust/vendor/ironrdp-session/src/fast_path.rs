@@ -460,7 +460,7 @@ impl Processor {
         bitmap_update: BitmapUpdateData<'_>,
     ) -> SessionResult<Vec<UpdateKind>> {
         let mut buf = Vec::new();
-        let mut update_kind = UpdateKind::None;
+        let mut updates = Vec::new();
 
         for update in bitmap_update.rectangles {
             trace!("{update:?}");
@@ -497,16 +497,39 @@ impl Processor {
                     // structure ([MS-RDPEGDI] section 2.2.2.5.1).
                     debug!("32 bpp compressed RDP6_BITMAP_STREAM");
 
-                    match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
-                        update.bitmap_data,
-                        &mut buf,
-                        usize::from(update.width),
-                        usize::from(update.height),
-                    ) {
-                        // RDP6 bitmap streams are bottom-up, so reverse them while decoding to
-                        // keep the framebuffer top-down. This matches FreeRDP's GDI frontend,
-                        // which passes `vFlip = TRUE` to its planar bitmap decoder.
-                        Ok(()) => apply_bitmap(image.apply_rgb24(&buf, &update_rectangle, update.width, true))?,
+                    let size = (usize::from(update.width), usize::from(update.height));
+                    let target = image.direct_rgba_target();
+                    let direct = target.is_some();
+                    let decoded = if let Some((pixels, width, _)) = target {
+                        // bitmap_destination validated the bounds and the source
+                        // height. Skip padded columns and write each row just once.
+                        let pitch = usize::from(width) * 4;
+                        let start = usize::from(update_rectangle.top) * pitch + usize::from(update_rectangle.left) * 4;
+                        self.bitmap_stream_decoder.decode_bottom_up_rgba(
+                            update.bitmap_data,
+                            size,
+                            &mut pixels[start..],
+                            pitch,
+                            usize::from(update_rectangle.width()),
+                        )
+                    } else {
+                        // Keep software cursor compositing and non-RGBA conversion.
+                        self.bitmap_stream_decoder.decode_bitmap_stream_to_rgba32(
+                            update.bitmap_data,
+                            &mut buf,
+                            size.0,
+                            size.1,
+                            false,
+                        )
+                    };
+                    match decoded {
+                        Ok(()) if direct => Some(update_rectangle),
+                        Ok(()) => apply_bitmap(image.apply_rgb32_bitmap(
+                            &buf,
+                            PixelFormat::RgbA32,
+                            &update_rectangle,
+                            update.width,
+                        ))?,
                         Err(err) => {
                             warn!("Invalid RDP6_BITMAP_STREAM: {err}");
                             None
@@ -560,10 +583,11 @@ impl Processor {
                 let row_bytes = width * bytes_per_pixel;
                 let padded_row_bytes = (row_bytes + 3) & !3;
 
-                if padded_row_bytes != row_bytes {
+                let pixels = if padded_row_bytes == row_bytes {
+                    update.bitmap_data
+                } else {
                     // Strip only byte padding; the tightly packed rows still retain
                     // `update.width` pixels and therefore their source stride.
-                    buf.clear();
                     for row in update
                         .bitmap_data
                         .chunks_exact(padded_row_bytes)
@@ -572,69 +596,60 @@ impl Processor {
                         buf.extend_from_slice(&row[..row_bytes]);
                     }
 
-                    match update.bits_per_pixel {
-                        8 => apply_bitmap(image.apply_rgb8_with_palette(
-                            &buf,
-                            &update_rectangle,
-                            self.palette.colors(),
-                            update.width,
-                        ))?,
-                        15 => apply_bitmap(image.apply_rgb15_bitmap(&buf, &update_rectangle, update.width))?,
-                        16 => apply_bitmap(image.apply_rgb16_bitmap(&buf, &update_rectangle, update.width))?,
-                        24 => apply_bitmap(image.apply_bgr24_bitmap(&buf, &update_rectangle, update.width))?,
-                        32 => apply_bitmap(image.apply_rgb32_bitmap(
-                            &buf,
-                            PixelFormat::BgrX32,
-                            &update_rectangle,
-                            update.width,
-                        ))?,
-                        _ => {
-                            warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
-                            None
-                        }
-                    }
-                } else {
-                    match update.bits_per_pixel {
-                        8 => apply_bitmap(image.apply_rgb8_with_palette(
-                            update.bitmap_data,
-                            &update_rectangle,
-                            self.palette.colors(),
-                            update.width,
-                        ))?,
-                        15 => {
-                            apply_bitmap(image.apply_rgb15_bitmap(update.bitmap_data, &update_rectangle, update.width))?
-                        }
-                        16 => {
-                            apply_bitmap(image.apply_rgb16_bitmap(update.bitmap_data, &update_rectangle, update.width))?
-                        }
-                        24 => {
-                            apply_bitmap(image.apply_bgr24_bitmap(update.bitmap_data, &update_rectangle, update.width))?
-                        }
-                        32 => apply_bitmap(image.apply_rgb32_bitmap(
-                            update.bitmap_data,
-                            PixelFormat::BgrX32,
-                            &update_rectangle,
-                            update.width,
-                        ))?,
-                        _ => {
-                            warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
-                            None
-                        }
+                    &buf
+                };
+                match update.bits_per_pixel {
+                    8 => apply_bitmap(image.apply_rgb8_with_palette(
+                        pixels,
+                        &update_rectangle,
+                        self.palette.colors(),
+                        update.width,
+                    ))?,
+                    15 => apply_bitmap(image.apply_rgb15_bitmap(pixels, &update_rectangle, update.width))?,
+                    16 => apply_bitmap(image.apply_rgb16_bitmap(pixels, &update_rectangle, update.width))?,
+                    24 => apply_bitmap(image.apply_bgr24_bitmap(pixels, &update_rectangle, update.width))?,
+                    32 => apply_bitmap(image.apply_rgb32_bitmap(
+                        pixels,
+                        PixelFormat::BgrX32,
+                        &update_rectangle,
+                        update.width,
+                    ))?,
+                    _ => {
+                        warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
+                        None
                     }
                 }
             };
 
-            if let Some(update_rectangle) = applied_rectangle {
-                match update_kind {
-                    UpdateKind::Region(current) => update_kind = UpdateKind::Region(current.union(&update_rectangle)),
-                    _ => update_kind = UpdateKind::Region(update_rectangle),
+            if let Some(rect) = applied_rectangle {
+                // A single bitmap PDU can touch opposite corners of the desktop.
+                // Combine contiguous runs of tiles, but keep gaps out of the damage.
+                // Bound the list even for a highly fragmented server update.
+                let at_limit = updates.len() >= 1024;
+                if let Some(UpdateKind::Region(last)) = updates.last_mut()
+                    && (at_limit
+                        || (rect.top == last.top
+                            && rect.bottom == last.bottom
+                            && rect.left <= last.right.saturating_add(1)
+                            && last.left <= rect.right.saturating_add(1))
+                        || (rect.left == last.left
+                            && rect.right == last.right
+                            && rect.top <= last.bottom.saturating_add(1)
+                            && last.top <= rect.bottom.saturating_add(1)))
+                {
+                    *last = last.union(&rect);
+                } else {
+                    updates.push(UpdateKind::Region(rect));
                 }
             } else {
                 self.request_bitmap_recovery();
             }
         }
 
-        Ok(vec![update_kind])
+        if updates.is_empty() {
+            updates.push(UpdateKind::None);
+        }
+        Ok(updates)
     }
 
     /// Process a pointer update, shared between fast-path and slow-path pipelines.
@@ -1285,6 +1300,50 @@ mod tests {
             assert_eq!(pixel(0, 1), [30, 31, 32, 255], "RLE: {rle}");
             assert_eq!(pixel(1, 1), [40, 41, 42, 255], "RLE: {rle}");
         }
+    }
+
+    #[test]
+    fn padded_planar_update_writes_only_its_visible_columns_and_recovers_on_truncation() {
+        let mut processor = ProcessorBuilder {
+            io_channel_id: 0,
+            user_channel_id: 0,
+            share_id: 0,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut image = DecodedImage::new_opaque_rgba(5, 3);
+        let mut data = [0; 128];
+        let wire: Vec<_> = (1..=8).flat_map(|i| [i, i + 10, i + 20]).collect();
+        let len = BitmapStreamEncoder::new(4, 2)
+            .encode_bitmap::<RgbChannels>(&wire, &mut data, true)
+            .unwrap();
+        let update = |size| BitmapUpdateData {
+            rectangles: vec![BitmapData {
+                rectangle: InclusiveRectangle {
+                    left: 2,
+                    top: 1,
+                    right: 4,
+                    bottom: 2,
+                },
+                width: 4,
+                height: 2,
+                bits_per_pixel: 32,
+                compression_flags: Compression::BITMAP_COMPRESSION,
+                compressed_data_header: None,
+                bitmap_data: &data[..size],
+            }],
+        };
+        processor.process_bitmap_update(&mut image, update(len)).unwrap();
+        assert!(!processor.take_bitmap_recovery_request());
+        let mut expected = [0, 0, 0, 255].repeat(15);
+        for (idx, value) in [(7, 5), (8, 6), (9, 7), (12, 1), (13, 2), (14, 3)] {
+            expected[idx * 4..idx * 4 + 4].copy_from_slice(&[value, value + 10, value + 20, 255]);
+        }
+        assert_eq!(image.data(), expected);
+        processor.process_bitmap_update(&mut image, update(len - 1)).unwrap();
+        assert!(processor.take_bitmap_recovery_request());
+        assert_eq!(image.data(), expected);
     }
 
     #[test]

@@ -344,8 +344,11 @@ async fn emits_frame_complete_and_coalesces_batch_inputs_without_client_lock() {
         vec![VncEncoding::Raw],
         true,
         false,
-        true,
-        true,
+        DecodeOptions {
+            emit_frame_complete: true,
+            measure_frame_bytes: true,
+            ..DecodeOptions::default()
+        },
         Some(32),
     )
     .await
@@ -444,21 +447,31 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
         stream,
         true,
         Some(PixelFormat::rgba()),
-        vec![VncEncoding::Raw, VncEncoding::CursorPseudo],
+        vec![
+            VncEncoding::Raw,
+            VncEncoding::CursorPseudo,
+            VncEncoding::Tight,
+            VncEncoding::CopyRect,
+        ],
         true,
         false,
-        true,
-        false,
+        DecodeOptions {
+            emit_frame_complete: true,
+            measure_frame_bytes: true,
+            emit_fills: true,
+            payload_start_pixels: Some(2),
+            ..DecodeOptions::default()
+        },
         Some(32),
     )
     .await
     .unwrap();
-    // ClientInit (1) + SetEncodings (12) + initial FramebufferUpdateRequest (10).
-    let mut init = [0u8; 23];
+    // ClientInit (1) + SetEncodings (20) + initial FramebufferUpdateRequest (10).
+    let mut init = [0u8; 31];
     server.read_exact(&mut init).await.unwrap();
 
     // First frame in 32-bit RGBA.
-    let mut frame32 = rect_header(
+    let frame32 = rect_header(
         Rect {
             x: 0,
             y: 0,
@@ -467,7 +480,6 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
         },
         0,
     );
-    frame32.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
     server.write_all(&frame32).await.unwrap();
 
     assert!(matches!(
@@ -479,12 +491,55 @@ async fn set_pixel_format_switches_between_32bit_and_rgb565_cleanly() {
         VncEvent::SetPixelFormat(pf) if pf.bits_per_pixel == 32
     ));
     assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), client.recv_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        VncEvent::PixelPayloadStart
+    ));
+    server
+        .write_all(&[255, 0, 0, 255, 0, 255, 0, 255])
+        .await
+        .unwrap();
+    assert!(matches!(
         client.recv_event().await.unwrap(),
         VncEvent::RawImage(_, bytes) if bytes.len() == 8
     ));
     assert!(matches!(
         client.recv_event().await.unwrap(),
         VncEvent::FrameComplete(_)
+    ));
+
+    // CopyRect must observe the just-painted pixel before the format switch.
+    let pixel = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let mut update = rect_header(pixel, VncEncoding::Tight.into());
+    update[3] = 2;
+    update.extend([0x80, 20, 10, 30]);
+    update
+        .extend_from_slice(&rect_header(Rect { x: 1, ..pixel }, VncEncoding::CopyRect.into())[4..]);
+    update.extend([0; 4]);
+    server.write_all(&update).await.unwrap();
+    assert!(matches!(client.recv_event().await.unwrap(),
+        VncEvent::Fill(r, [20, 10, 30, 255]) if r.x == 0));
+    assert!(matches!(client.recv_event().await.unwrap(),
+        VncEvent::Copy(dst, src) if dst.x == 1 && src.x == 0));
+    assert!(matches!(
+        client.recv_event().await.unwrap(),
+        VncEvent::FrameComplete(FrameStats {
+            rx_bytes: 36,
+            pixel_rects: 2,
+            tight_rects: 1,
+            tight_bytes: 16,
+            tight_jpeg_rects: 0,
+            copyrect_rects: 1,
+            copyrect_bytes: 16,
+            ..
+        })
     ));
 
     // Switch to 16-bit RGB565 and request a full refresh.

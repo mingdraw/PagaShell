@@ -296,7 +296,12 @@ gboolean MarkGlFrame(gpointer data) {
 void CopyFullFrame(const PagaRdpFrameView& frame, std::vector<uint8_t>& rgba) {
   const size_t row_bytes = size_t{frame.width} * 4;
   const size_t stride = PagaRdpFrameSourceStride(&frame);
-  if (stride == row_bytes) {
+  if (PagaRdpFrameIsWrapped(&frame)) {
+    const auto* top = frame.rgba + frame.tiles[0].source_y * stride;
+    rgba.reserve(frame.rgba_len);
+    rgba.assign(top, frame.rgba + frame.rgba_len);
+    rgba.insert(rgba.end(), frame.rgba, top);
+  } else if (stride == row_bytes) {
     rgba.assign(frame.rgba, frame.rgba + frame.rgba_len);
   } else {
     rgba.resize(row_bytes * frame.height);
@@ -315,7 +320,7 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
   if (frame->rgba_len == 0) return state.logical_width != 0;
   if (!PagaRdpFrameHasValidPixels(frame) ||
       frame->pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
-  const bool full = PagaRdpFrameIsFull(frame);
+  const bool full = PagaRdpFrameIsFull(frame) || PagaRdpFrameIsWrapped(frame);
   const bool resized =
       state.logical_width != frame->width || state.logical_height != frame->height;
   if (resized && !full) return false;
@@ -441,7 +446,7 @@ bool Submit(void* context, const PagaRdpFrameView* frame) {
   if (frame->rgba_len == 0) return state.latest != nullptr;
   if (!PagaRdpFrameHasValidPixels(frame) ||
       frame->pixel_format != PAGA_RDP_PIXEL_RGBA8888) return false;
-  const bool full = PagaRdpFrameIsFull(frame);
+  const bool full = PagaRdpFrameIsFull(frame) || PagaRdpFrameIsWrapped(frame);
   const bool resized = !state.latest || state.latest->width != frame->width ||
                        state.latest->height != frame->height;
   if (resized && !full) return false;

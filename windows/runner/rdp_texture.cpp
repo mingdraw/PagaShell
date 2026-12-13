@@ -13,6 +13,7 @@
 #include <emmintrin.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -152,6 +153,19 @@ struct SharedD3D11Device {
   }
 };
 
+// Every slot needs at most one GPU copy to catch up. Union only the changes
+// since that slot's last submission, independently of raster publication.
+void IncludeDamage(D3D11_BOX& bounds, const D3D11_BOX& box) {
+  if (bounds.right == 0) {
+    bounds = box;
+    return;
+  }
+  bounds.left = (std::min)(bounds.left, box.left);
+  bounds.top = (std::min)(bounds.top, box.top);
+  bounds.right = (std::max)(bounds.right, box.right);
+  bounds.bottom = (std::max)(bounds.bottom, box.bottom);
+}
+
 struct Snapshot {
   ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11RenderTargetView> target;
@@ -159,6 +173,7 @@ struct Snapshot {
   UINT width = 0;
   UINT height = 0;
   UINT64 fence_value = 0;
+  D3D11_BOX missing{};  // Read and written only under upload_mutex_.
   std::atomic_bool exported{false};
   std::atomic<uint64_t> exported_epoch{0};
 };
@@ -296,6 +311,7 @@ class TextureState {
       }
       if (!SignalAndFlushLocked(destination.get())) return false;
     }
+    RecordDamage(destination.get(), {0, 0, 0, surface.width, surface.height, 1});
     return CompleteUpload(std::move(destination), true);
   }
 
@@ -306,17 +322,18 @@ class TextureState {
     if (upload_failed_) return false;
     if (frame.rgba_len == 0) return submitted_ != nullptr;
     if (!PagaRdpFrameHasValidPixels(&frame)) return false;
+    // Device recovery discards the old pool and its backing images.
+    if (!InitializeDevice()) return false;
     const bool full = PagaRdpFrameIsFull(&frame);
     auto previous = submitted_;
     const bool resized = !previous || previous->width != frame.width ||
                          previous->height != frame.height;
     if (resized && !full) return false;
-    if (!InitializeDevice()) return false;
-
     if (!ReserveUpload()) return false;
     auto next = AcquireCpuSlot(frame.width, frame.height, previous.get());
     if (!next) return false;
 
+    D3D11_BOX changed{};
     {
       std::lock_guard<std::mutex> dev_lock(shared_device_->context_mutex);
       if (shared_device_->generation != device_generation_ ||
@@ -325,13 +342,23 @@ class TextureState {
         return false;
       }
       if (full) {
+        changed = {0, 0, 0, frame.width, frame.height, 1};
         UploadPixelsLocked(next->texture.Get(), frame, nullptr, 0, 0,
                            frame.width, frame.height);
       } else {
-        // Copy the previous submission even if it is not yet visible. Both
-        // copies are ordered by the same D3D11 immediate context.
-        shared_device_->context->CopyResource(next->texture.Get(),
-                                              previous->texture.Get());
+        // The same immediate context orders all these commands, even when
+        // the previous submission is still waiting for its fence.
+        const auto& missing = next->missing;
+        const auto& first = frame.tiles[0];
+        const bool replaced =
+            first.x <= missing.left && first.y <= missing.top &&
+            static_cast<UINT>(first.x) + first.width >= missing.right &&
+            static_cast<UINT>(first.y) + first.height >= missing.bottom;
+        if (missing.right != 0 && !replaced) {
+          shared_device_->context->CopySubresourceRegion(
+              next->texture.Get(), 0, missing.left, missing.top, 0,
+              previous->texture.Get(), 0, &missing);
+        }
         for (size_t i = 0; i < frame.tile_count; ++i) {
           const auto& tile = frame.tiles[i];
           const D3D11_BOX box{tile.x,
@@ -340,12 +367,14 @@ class TextureState {
                               static_cast<UINT>(tile.x) + tile.width,
                               static_cast<UINT>(tile.y) + tile.height,
                               1};
+          IncludeDamage(changed, box);
           UploadPixelsLocked(next->texture.Get(), frame, &box, tile.source_x,
                              tile.source_y, tile.width, tile.height);
         }
       }
       if (!SignalAndFlushLocked(next.get())) return false;
     }
+    RecordDamage(next.get(), changed);
 
     // Wait for first paint and geometry changes so the metadata cannot
     // advertise a new size while Flutter still sees the previous size.
@@ -357,6 +386,13 @@ class TextureState {
   }
 
  private:
+  void RecordDamage(Snapshot* next, const D3D11_BOX& changed) {
+    for (const auto& slot : cpu_pool_) {
+      if (slot && slot.get() != next) IncludeDamage(slot->missing, changed);
+    }
+    next->missing = {};
+  }
+
   void UploadPixelsLocked(ID3D11Texture2D* texture, const FrameView& frame,
                           const D3D11_BOX* box, UINT source_x, UINT source_y,
                           UINT width, UINT height) {
@@ -456,6 +492,9 @@ class TextureState {
     next->fence_value = ++fence_value_;
     if (FAILED(shared_device_->fenced_context->Signal(fence_.Get(),
                                                       next->fence_value))) {
+      // Writes were already queued, but this frame won't become submitted_.
+      // A later successful fence may make the slot eligible for reuse.
+      next->missing = {0, 0, 0, next->width, next->height, 1};
       return false;
     }
     shared_device_->context->Flush();
@@ -496,6 +535,7 @@ class TextureState {
     }
     snap->width = width;
     snap->height = height;
+    snap->missing = {0, 0, 0, width, height, 1};
     return snap;
   }
 

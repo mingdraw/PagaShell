@@ -1,0 +1,12 @@
+diff --git a/crates/ironrdp-session/src/image.rs b/crates/ironrdp-session/src/image.rs
+index e3ef39e..f73e823 100644
+--- a/crates/ironrdp-session/src/image.rs
++++ b/crates/ironrdp-session/src/image.rs
+@@ -12,6 +12,7 @@ use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult,
+
+ const TILE_SIZE: u16 = 64;
+
++#[derive(Clone)]
+ pub struct DecodedImage {
+     pixel_format: PixelFormat,
+     opaque_rgba: bool,

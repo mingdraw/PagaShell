@@ -835,13 +835,21 @@ pub(crate) async fn frame_stream_end(id: u32) -> anyhow::Error {
     }
 }
 
-pub(crate) async fn frame_delivery(id: u32, after: u32) -> Result<Option<FrameDelivery>> {
+pub(crate) async fn frame_delivery(
+    id: u32,
+    after: u32,
+    native: bool,
+) -> Result<Option<FrameDelivery>> {
     let entry = session(id).await?;
     let (reply, receiver) = oneshot::channel();
     let wait = async {
         entry
             .frames
-            .send(FrameRequest { after, reply })
+            .send(FrameRequest {
+                after,
+                native,
+                reply,
+            })
             .await
             .map_err(|_| ())?;
         receiver.await.map(Some).map_err(|_| ())
@@ -861,7 +869,7 @@ pub(crate) async fn frame_delivery(id: u32, after: u32) -> Result<Option<FrameDe
 
 #[cfg(test)]
 pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
-    Ok(frame_delivery(id, after)
+    Ok(frame_delivery(id, after, false)
         .await?
         .map(|delivery| delivery.frame))
 }
@@ -1378,6 +1386,62 @@ fn display_change_error(
     }
 }
 
+// Only defer writes to the leased image. ACKs and other session control
+// remain live. After one 120 Hz interval a slow callback keeps the old Arc
+// and the next writer gets a private copy instead of stalling the protocol.
+#[derive(Default)]
+pub(crate) struct ImageLease(Option<(Instant, oneshot::Receiver<()>)>);
+
+impl ImageLease {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn begin(&mut self) -> oneshot::Sender<()> {
+        let (release, released) = oneshot::channel();
+        self.0 = Some((Instant::now() + Duration::from_millis(8), released));
+        release
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn snapshot(
+        &mut self,
+        encoder: &mut FrameEncoder,
+        image: &Arc<ironrdp::session::image::DecodedImage>,
+        after: u32,
+        native: bool,
+    ) -> FrameDelivery {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if native && image.is_opaque_rgba() {
+            return FrameDelivery {
+                frame: encoder.snapshot_source(image.width(), image.height(), after),
+                gpu: None,
+                source: Some(crate::desktop_texture::Source::Rdp {
+                    image: Arc::clone(image),
+                    _release: self.begin(),
+                }),
+            };
+        }
+        FrameDelivery {
+            frame: if native {
+                encoder.snapshot_native(image, after)
+            } else {
+                encoder.snapshot(image, after)
+            },
+            gpu: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            source: None,
+        }
+    }
+
+    pub(crate) async fn released(&mut self) {
+        if let Some((until, released)) = &mut self.0 {
+            let _ = tokio::time::timeout_at(*until, released).await;
+            self.0 = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stage(
     result: connector::ConnectionResult,
@@ -1416,7 +1480,8 @@ async fn run_stage(
     let mut egfx_used = false;
     let initial_network = result.network_characteristics;
     let activation_factory = result.activation_factory;
-    let mut image = crate::rdp::new_image(result.desktop_size)?;
+    let mut image = Arc::new(crate::rdp::new_image(result.desktop_size)?);
+    let mut lease = ImageLease::default();
     let mut recovery = RedrawRecovery::new(RedrawMethod::select(
         result.refresh_rect_support,
         result.suppress_output_support,
@@ -1518,7 +1583,9 @@ async fn run_stage(
         }
         waiting.retain(|request| !request.reply.is_closed());
         let waiting_for_gpu_fallback = !gpu_disabled && *gpu_disable.borrow();
-        let can_render = availability.ready
+        let leased = lease.active();
+        let can_render = !leased
+            && availability.ready
             && !graphics_resetting
             && !reactivation_pending
             && !waiting_for_gpu_fallback
@@ -1539,9 +1606,11 @@ async fn run_stage(
         );
         let decoding = decode.start_next();
         let decoder_idle = !decoding && decode.idle();
-        let can_read = !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
+        let can_read =
+            !leased && !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
         let outputs = tokio::select! {
                 _ = cancel.changed() => break,
+                _ = lease.released(), if leased => continue,
                 transport = async { udp_attempt.as_mut().unwrap().1.as_mut().await }, if udp_attempt.is_some() => {
                     let (id, _) = udp_attempt.take().unwrap();
                     udp.transport = transport;
@@ -1639,6 +1708,8 @@ async fn run_stage(
                             FrameDelivery {
                                 frame,
                                 gpu: Some(gpu_frame),
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                source: None,
                             }
                         } else if gpu_compositing {
                             // A cursor-only frame or a restarted viewer can still
@@ -1647,12 +1718,11 @@ async fn run_stage(
                             FrameDelivery {
                                 frame: encoder.snapshot_gpu(image.width(), image.height(), request.after),
                                 gpu: None,
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                source: None,
                             }
                         } else {
-                            FrameDelivery {
-                                frame: encoder.snapshot(&image, request.after),
-                                gpu: None,
-                            }
+                            lease.snapshot(&mut encoder, &image, request.after, request.native)
                         };
                         let sequence = delivery.frame.sequence;
                         let delivered_gpu = delivery.gpu.is_some();
@@ -1696,11 +1766,11 @@ async fn run_stage(
                 _ = std::future::ready(()), if reactivation_pending && decoder_idle => {
                     vec![ActiveStageOutput::DeactivateAll]
                 }
-                result = decode.complete(), if decoding => {
+                result = decode.complete(), if decoding && !leased => {
                     let decoded = result?;
                     let gfx = decode.client_mut();
                     let was_gpu = gpu_compositing;
-                    let composited = ironrdp::session::composite_graphics_pipeline(gfx, &mut image)?;
+                    let composited = ironrdp::session::composite_graphics_pipeline(gfx, Arc::make_mut(&mut image))?;
                     transitions = graphics.take_transitions();
                     let current_channel = graphics_channel_id(&stage) == Some(decoded.channel);
                     gpu_compositing = current_channel && gfx.is_active() && gfx.has_gpu_compositor();
@@ -1744,7 +1814,7 @@ async fn run_stage(
                 packet = reader.read(), if can_read => {
                     let Packet { action, bytes, received_at } = packet.context("RDP 数据接收失败")?;
                     tracker.record_rx_bytes(bytes.len());
-                    let outputs = diagnostics.process(|| stage.process(&mut image, action, &bytes, received_at))?;
+                    let outputs = diagnostics.process(|| stage.process(Arc::make_mut(&mut image), action, &bytes, received_at))?;
                     if stage.take_bitmap_recovery_request() {
                         recovery.schedule();
                     }
@@ -1775,7 +1845,7 @@ async fn run_stage(
                         continue;
                     }
                     let (batch, outputs) = diagnostics.process(|| {
-                        stage.process_dvc_tunnel(&mut image, SoftSyncTunnelType::RELIABLE_UDP, &message.data)
+                        stage.process_dvc_tunnel(Arc::make_mut(&mut image), SoftSyncTunnelType::RELIABLE_UDP, &message.data)
                     })?;
                     send_dvc(&mut stage, writer, &udp, batch, true).await?;
                     outputs
@@ -1926,7 +1996,7 @@ async fn run_stage(
                                 ..
                             } = activation.connection_activation_state()
                             {
-                                image = crate::rdp::new_image(desktop_size)?;
+                                image = Arc::new(crate::rdp::new_image(desktop_size)?);
                                 if !stage.reactivate(
                                     activation.io_channel_id(),
                                     activation.user_channel_id(),
@@ -3289,6 +3359,8 @@ mod tests {
                     texture_id: None,
                 },
                 gpu: None,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                source: None,
             })
             .is_ok());
         let latest = polling.await.unwrap().unwrap().unwrap();

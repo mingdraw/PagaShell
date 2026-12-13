@@ -11,7 +11,7 @@ import XCTest
 @MainActor
 class RunnerTests: XCTestCase {
 
-  func testVncDamageUpdatesRecycledSurfaceAndFallsBackWhenHistoryExpires() throws {
+  func testDesktopDamageRecoversMissingPatchesAndExpiresOldSurfaces() throws {
     func surface() throws -> IOSurfaceRef {
       var buffer: CVPixelBuffer?
       let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
@@ -23,18 +23,53 @@ class RunnerTests: XCTestCase {
     }
     let first = try surface()
     let second = try surface()
-    let a = VncTextureDamage.Tile(x: 0, y: 0, width: 32, height: 32)
-    let b = VncTextureDamage.Tile(x: 32, y: 0, width: 32, height: 32)
-    var history = VncTextureDamage()
+    let a = DesktopTextureDamage.Tile(x: 0, y: 0, width: 32, height: 32)
+    let b = DesktopTextureDamage.Tile(x: 32, y: 0, width: 32, height: 32)
+    var history = DesktopTextureDamage()
     history.record(first, damage: [], full: true)
-    XCTAssertNil(history.pending(on: second, current: [a], full: false))
+    XCTAssertNil(history.missing(on: second, replacing: [a]))
     history.record(second, damage: [a], full: false)
-    XCTAssertEqual(history.pending(on: first, current: [a, b], full: false), [a, b])
-    XCTAssertEqual(history.pending(on: second, current: [b], full: false), [b])
+    XCTAssertEqual(history.missing(on: first, replacing: [b]), [a])
+    XCTAssertEqual(history.missing(on: first, replacing: [a]), [])
+    XCTAssertEqual(history.missing(on: second, replacing: [b]), [])
+    history.record(second, damage: [b], full: false)
+    XCTAssertEqual(history.missing(on: first, replacing: [a]), [b])
+    XCTAssertEqual(history.missing(on: first, replacing: []), [b, a])
+    history.record(second, damage: [b], full: false)
+    XCTAssertEqual(history.missing(on: first, replacing: []), [b, a])
+    let inset = DesktopTextureDamage.Tile(x: 2, y: 4, width: 26, height: 20)
+    let missing = try XCTUnwrap(history.missing(on: first, replacing: [inset]))
+    for y in 0..<64 {
+      for x in 0..<64 {
+        let count = (missing + [inset]).filter {
+          ($0.x..<($0.x + $0.width)).contains(x) && ($0.y..<($0.y + $0.height)).contains(y)
+        }.count
+        XCTAssertEqual(count, y < 32 ? 1 : 0)
+      }
+    }
+    let large = DesktopTextureDamage.Tile(x: 0, y: 0, width: 64, height: 50)
+    history.record(second, damage: [large], full: false)
+    XCTAssertNil(history.missing(on: first, replacing: []))
     for _ in 0..<8 { history.record(second, damage: [b], full: false) }
-    XCTAssertNil(history.pending(on: first, current: [a], full: false))
+    XCTAssertNil(history.missing(on: first, replacing: [a]))
     history.record(first, damage: [], full: true)
-    XCTAssertNil(history.pending(on: second, current: [a], full: false))
+    XCTAssertNil(history.missing(on: second, replacing: [a]))
+    history.forget(first)
+    XCTAssertNil(history.missing(on: first, replacing: [b]))
+
+    // A moving window can cover parts of two older patches. The separate
+    // marker is redrawn in both frames and needs no recovery.
+    let marker = DesktopTextureDamage.Tile(x: 52, y: 60, width: 4, height: 2)
+    let window = DesktopTextureDamage.Tile(x: 8, y: 0, width: 48, height: 32)
+    history.record(first, damage: [], full: true)
+    history.record(second, damage: [a, b, marker], full: false)
+    XCTAssertEqual(history.missing(on: first, replacing: [marker, window]), [
+      DesktopTextureDamage.Tile(x: 0, y: 0, width: 8, height: 32),
+      DesktopTextureDamage.Tile(x: 56, y: 0, width: 8, height: 32),
+    ])
+    // Fragmented updates keep the complete history without clipping.
+    let many = Array(repeating: marker, count: 8) + [window]
+    XCTAssertEqual(history.missing(on: first, replacing: many), [a, b, marker])
   }
 
   func testTitleBarLeavesContentInteractiveAndButtonsCenteredAfterResize() throws {

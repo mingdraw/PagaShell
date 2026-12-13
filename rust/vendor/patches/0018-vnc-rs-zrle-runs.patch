@@ -1,0 +1,311 @@
+diff --git a/rust/vendor/vnc-rs/src/codec/zrle.rs b/rust/vendor/vnc-rs/src/codec/zrle.rs
+index 16436c7..c465d5a 100644
+--- a/rust/vendor/vnc-rs/src/codec/zrle.rs
++++ b/rust/vendor/vnc-rs/src/codec/zrle.rs
+@@ -6,20 +6,22 @@ use tracing::error;
+ use super::{fill_row, unpack_indices, zlib::ZlibReader, RectanglePool};
+
+ #[inline]
+-fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
+-    let mut run_length_part;
++fn read_run_length(
++    reader: &mut ZlibReader,
++    mut part: u8,
++    remaining: usize,
++) -> Result<usize, VncError> {
+     let mut run_length = 1;
+     loop {
+-        run_length_part = reader.read_u8()?;
+-        run_length += run_length_part as usize;
++        run_length += usize::from(part);
+         if run_length > remaining {
+             return Err(VncError::InvalidImageData);
+         }
+-        if 255 != run_length_part {
+-            break;
++        if part != 255 {
++            return Ok(run_length);
+         }
++        part = reader.read_u8()?;
+     }
+-    Ok(run_length)
+ }
+
+ #[inline]
+@@ -33,14 +35,6 @@ fn read_true_color(
+     Ok(buf)
+ }
+
+-#[inline]
+-fn palette_color(palette: &[u8], bpp: usize, index: u8) -> Result<&[u8], VncError> {
+-    let start = usize::from(index) * bpp;
+-    palette
+-        .get(start..start + bpp)
+-        .ok_or(VncError::InvalidImageData)
+-}
+-
+ struct Tile<'a> {
+     pixels: &'a mut [u8],
+     stride: usize,
+@@ -49,7 +43,7 @@ struct Tile<'a> {
+ }
+
+ impl Tile<'_> {
+-    fn rows(&mut self) -> impl Iterator<Item = &mut [u8]> {
++    fn rows(&mut self) -> impl ExactSizeIterator<Item = &mut [u8]> {
+         let row_bytes = self.width * self.bpp;
+         self.pixels
+             .chunks_mut(self.stride)
+@@ -84,15 +78,62 @@ impl Tile<'_> {
+         Ok(())
+     }
+
+-    fn fill_run(&mut self, mut offset: usize, mut len: usize, color: &[u8]) {
+-        while len != 0 {
+-            let column = offset % self.width;
+-            let count = len.min(self.width - column);
+-            let start = offset / self.width * self.stride + column * self.bpp;
+-            fill_row(&mut self.pixels[start..start + count * self.bpp], color);
+-            offset += count;
+-            len -= count;
++    fn runs<const BPP: usize>(
++        &mut self,
++        reader: &mut ZlibReader<'_>,
++        palette: &[u8],
++        alpha_first: bool,
++        wire_bytes: usize,
++    ) -> Result<(), VncError> {
++        let colors = palette.as_chunks::<BPP>().0;
++        let width = self.width;
++        let mut rows = self.rows();
++        let mut remaining = width * rows.len();
++        let mut dst: &mut [[u8; BPP]] = &mut [];
++        while remaining > 0 {
++            let (color, mut count) = if colors.is_empty() {
++                let mut color = [255; BPP];
++                // A compact 32-bit pixel and the first length byte form one word.
++                let first = if wire_bytes == 3 {
++                    let mut buf = [0; 4];
++                    let word = reader.read_span(&mut buf)?;
++                    let start = usize::from(alpha_first);
++                    color[start..start + 3].copy_from_slice(&word[..3]);
++                    word[3]
++                } else {
++                    reader.read_bytes(&mut color)?;
++                    reader.read_u8()?
++                };
++                (color, read_run_length(reader, first, remaining)?)
++            } else {
++                let code = reader.read_u8()?;
++                let color = *colors
++                    .get(usize::from(code & 0x7f))
++                    .ok_or(VncError::InvalidImageData)?;
++                let count = if code < 128 {
++                    1
++                } else {
++                    let first = reader.read_u8()?;
++                    read_run_length(reader, first, remaining)?
++                };
++                (color, count)
++            };
++            remaining -= count;
++            // A run can span multiple rows, but it cannot enter the next tile.
++            while count > dst.len() {
++                dst.fill(color);
++                count -= dst.len();
++                dst = rows
++                    .next()
++                    .ok_or(VncError::InvalidImageData)?
++                    .as_chunks_mut::<BPP>()
++                    .0;
++            }
++            let (head, tail) = dst.split_at_mut(count);
++            head.fill(color);
++            dst = tail;
+         }
++        Ok(())
+     }
+ }
+
+@@ -187,7 +228,6 @@ impl Decoder {
+             while x < rect.width {
+                 let width = (rect.width - x).min(64);
+                 let (w, h) = (usize::from(width), usize::from(height));
+-                let pixel_count = w * h;
+                 let start = usize::from(y) * rect_stride + usize::from(x) * bpp;
+                 let end = start + (h - 1) * rect_stride + w * bpp;
+                 let mut tile = Tile {
+@@ -240,33 +280,17 @@ impl Decoder {
+                         1 => tile.indexed::<1>(&mut reader, &self.palette)?,
+                         _ => return Err(VncError::WrongPixelFormat),
+                     },
+-                    (true, 0) => {
+-                        // True Color RLE
+-                        let mut count = 0;
+-                        while count < pixel_count {
+-                            let px = read_true_color(&mut reader, alpha_at_first, compressed_bpp)?;
+-                            let run_length = read_run_length(&mut reader, pixel_count - count)?;
+-                            tile.fill_run(count, run_length, &px[..bpp]);
+-                            count += run_length;
+-                        }
+-                    }
+-                    (true, 2..=127) => {
+-                        // Indexed RLE
+-                        let mut count = 0;
+-                        while count < pixel_count {
+-                            let control = reader.read_u8()?;
+-                            let longer_than_one = control & 0x80 > 0;
+-                            let index = control & 0x7f;
+-                            let run_length = if longer_than_one {
+-                                read_run_length(&mut reader, pixel_count - count)?
+-                            } else {
+-                                1
+-                            };
+-                            let color = palette_color(&self.palette, bpp, index)?;
+-                            tile.fill_run(count, run_length, color);
+-                            count += run_length;
+-                        }
+-                    }
++                    (true, 0 | 2..=127) => match bpp {
++                        4 => tile.runs::<4>(
++                            &mut reader,
++                            &self.palette,
++                            alpha_at_first,
++                            compressed_bpp,
++                        )?,
++                        2 => tile.runs::<2>(&mut reader, &self.palette, false, 2)?,
++                        1 => tile.runs::<1>(&mut reader, &self.palette, false, 1)?,
++                        _ => return Err(VncError::WrongPixelFormat),
++                    },
+                     (rle, pal) => {
+                         error!("ZRLE subencoding error {:?}", (rle, pal));
+                         return Err(VncError::InvalidImageData);
+diff --git a/rust/vendor/vnc-rs/src/codec/zrle/tests.rs b/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
+index 5c4699f..0f3562e 100644
+--- a/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
++++ b/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
+@@ -20,6 +20,7 @@ async fn malformed_palette_index_and_runs_return_errors() {
+     for data in [
+         vec![3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xc0],
+         vec![128, 1, 2, 3, 1],
++        vec![128, 1, 2, 3],
+         vec![130, 1, 2, 3, 4, 5, 6, 128, 1],
+         vec![130, 1, 2, 3, 4, 5, 6, 2],
+         vec![129, 1, 2, 3],
+@@ -90,6 +91,116 @@ async fn valid_modes_and_persistent_compression_preserve_pixels() {
+     }
+ }
+
++#[tokio::test]
++async fn runs_cross_rows_and_stop_at_the_next_tile_in_all_pixel_formats() {
++    let mut indexed = PixelFormat::default();
++    indexed.bits_per_pixel = 8;
++    indexed.depth = 8;
++    indexed.true_color_flag = 0;
++    let mut big = PixelFormat::rgba();
++    big.big_endian_flag = 1;
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 67,
++        height: 5,
++    };
++    for format in [indexed, PixelFormat::rgb565(), PixelFormat::rgba(), big] {
++        let bpp = usize::from(format.bits_per_pixel / 8);
++        let wire = bpp.min(3);
++        let colors = [[1, 2, 3], [11, 12, 13], [21, 22, 23]];
++        let mut data = vec![130];
++        for color in &colors[..2] {
++            data.extend_from_slice(&color[..wire]);
++        }
++        // First tile: 267 of index 1, a literal 0 and 52 more of index 1.
++        data.extend_from_slice(&[129, 255, 11, 0, 129, 51]);
++        data.push(128);
++        data.extend_from_slice(&colors[2][..wire]);
++        data.push(14); // One true-color run across all five short rows.
++        let packet = compress(
++            &mut flate2::Compress::new(flate2::Compression::fast(), true),
++            &data,
++        );
++        Decoder::new()
++            .decode(&format, &rect, &mut packet.as_slice(), &|event| {
++                let VncEvent::RawImage(_, pixels) = event else {
++                    panic!("missing pixels")
++                };
++                let mut expected = Vec::new();
++                for y in 0..5 {
++                    for x in 0..67 {
++                        let index = if x >= 64 {
++                            2
++                        } else {
++                            usize::from(y * 64 + x != 267)
++                        };
++                        if bpp == 4 && format.big_endian_flag != 0 {
++                            expected.push(255);
++                        }
++                        expected.extend_from_slice(&colors[index][..wire]);
++                        if bpp == 4 && format.big_endian_flag == 0 {
++                            expected.push(255);
++                        }
++                    }
++                }
++                assert_eq!(pixels, expected);
++                async { Ok(()) }
++            })
++            .await
++            .unwrap();
++    }
++}
++
++#[tokio::test]
++async fn compact_run_crosses_refill_and_long_run_cannot_overflow_a_tile() {
++    let rect = Rect {
++        x: 0,
++        y: 0,
++        width: 192,
++        height: 64,
++    };
++    let mut raw = Vec::new();
++    // The last four-byte word of tile two straddles the 32 KiB read buffer.
++    for n in [1, 2] {
++        raw.push(128);
++        raw.extend_from_slice(&[n, 4, 5, 0].repeat(4096));
++    }
++    raw.extend_from_slice(&[128, 3, 4, 5]);
++    raw.extend_from_slice(&[255; 16]);
++    // 1 + 16 * 255 + 15 fills exactly one 64x64 tile.
++    for last in [15, 16] {
++        raw.push(last);
++        let packet = compress(
++            &mut flate2::Compress::new(flate2::Compression::fast(), true),
++            &raw,
++        );
++        let result = Decoder::new()
++            .decode(
++                &PixelFormat::rgba(),
++                &rect,
++                &mut packet.as_slice(),
++                &|event| {
++                    assert_eq!(last, 15);
++                    let VncEvent::RawImage(_, pixels) = event else {
++                        panic!("missing pixels")
++                    };
++                    for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
++                        assert_eq!(*px, [(i % 192 / 64 + 1) as u8, 4, 5, 255]);
++                    }
++                    async { Ok(()) }
++                },
++            )
++            .await;
++        if last == 15 {
++            result.unwrap();
++        } else {
++            assert!(matches!(result, Err(VncError::InvalidImageData)));
++        }
++        raw.pop();
++    }
++}
++
+ #[tokio::test]
+ async fn indexed_tiles_preserve_row_padding_and_screen_stride_in_all_pixel_widths() {
+     let mut indexed = PixelFormat::default();

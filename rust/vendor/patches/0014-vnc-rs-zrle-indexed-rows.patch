@@ -1,0 +1,221 @@
+diff --git a/rust/vendor/vnc-rs/src/codec/mod.rs b/rust/vendor/vnc-rs/src/codec/mod.rs
+index 99bda47..e2fb33d 100644
+--- a/rust/vendor/vnc-rs/src/codec/mod.rs
++++ b/rust/vendor/vnc-rs/src/codec/mod.rs
+@@ -16,6 +16,45 @@ pub(crate) use trle::Decoder as TrleDecoder;
+ pub(crate) use zlib_rect::Decoder as ZlibDecoder;
+ pub(crate) use zrle::Decoder as ZrleDecoder;
+
++#[inline]
++fn fill_row(row: &mut [u8], color: &[u8]) {
++    match color {
++        &[a, b, c, d] => row.as_chunks_mut::<4>().0.fill([a, b, c, d]),
++        &[a, b] => row.as_chunks_mut::<2>().0.fill([a, b]),
++        &[a] => row.fill(a),
++        _ => unreachable!("validated pixel width"),
++    }
++}
++
++// Tight and ZRLE both store the first pixel in the high bits. Only decode
++// the used indices in the last byte because each row is padded separately.
++#[inline]
++fn unpack_indices<const BPP: usize, const N: usize>(
++    pixels: &mut [[u8; BPP]],
++    packed: &[u8],
++    colors: &[[u8; BPP]],
++) -> Result<(), crate::VncError> {
++    let bits = 8 / N;
++    let mask = u8::MAX >> (8 - bits);
++    let color = |byte: u8, i: usize| {
++        let index = (byte >> ((N - 1 - i) * bits)) & mask;
++        colors
++            .get(usize::from(index))
++            .copied()
++            .ok_or(crate::VncError::InvalidImageData)
++    };
++    let (groups, tail) = pixels.as_chunks_mut::<N>();
++    for (group, &byte) in groups.iter_mut().zip(packed) {
++        for (i, pixel) in group.iter_mut().enumerate() {
++            *pixel = color(byte, i)?;
++        }
++    }
++    for (i, pixel) in tail.iter_mut().enumerate() {
++        *pixel = color(packed[groups.len()], i)?;
++    }
++    Ok(())
++}
++
+ fn initialized_vec(len: usize) -> Vec<u8> {
+     vec![0; len]
+ }
+diff --git a/rust/vendor/vnc-rs/src/codec/zrle.rs b/rust/vendor/vnc-rs/src/codec/zrle.rs
+index fd2df4f..16436c7 100644
+--- a/rust/vendor/vnc-rs/src/codec/zrle.rs
++++ b/rust/vendor/vnc-rs/src/codec/zrle.rs
+@@ -3,7 +3,7 @@ use std::future::Future;
+ use tokio::io::{AsyncRead, AsyncReadExt};
+ use tracing::error;
+
+-use super::{zlib::ZlibReader, RectanglePool};
++use super::{fill_row, unpack_indices, zlib::ZlibReader, RectanglePool};
+
+ #[inline]
+ fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
+@@ -41,16 +41,6 @@ fn palette_color(palette: &[u8], bpp: usize, index: u8) -> Result<&[u8], VncErro
+         .ok_or(VncError::InvalidImageData)
+ }
+
+-#[inline]
+-fn fill_row(row: &mut [u8], color: &[u8]) {
+-    match color {
+-        &[a, b, c, d] => row.as_chunks_mut::<4>().0.fill([a, b, c, d]),
+-        &[a, b] => row.as_chunks_mut::<2>().0.fill([a, b]),
+-        &[a] => row.fill(a),
+-        _ => unreachable!("validated pixel width"),
+-    }
+-}
+-
+ struct Tile<'a> {
+     pixels: &'a mut [u8],
+     stride: usize,
+@@ -66,6 +56,34 @@ impl Tile<'_> {
+             .map(move |row| &mut row[..row_bytes])
+     }
+
++    fn indexed<const BPP: usize>(
++        &mut self,
++        reader: &mut ZlibReader<'_>,
++        palette: &[u8],
++    ) -> Result<(), VncError> {
++        let colors = palette.as_chunks::<BPP>().0;
++        match colors.len() {
++            2 => self.unpack::<BPP, 8>(reader, colors),
++            3..=4 => self.unpack::<BPP, 4>(reader, colors),
++            5..=16 => self.unpack::<BPP, 2>(reader, colors),
++            _ => Err(VncError::InvalidImageData),
++        }
++    }
++
++    fn unpack<const BPP: usize, const N: usize>(
++        &mut self,
++        reader: &mut ZlibReader<'_>,
++        colors: &[[u8; BPP]],
++    ) -> Result<(), VncError> {
++        let len = self.width.div_ceil(N);
++        let mut scratch = [0; 32];
++        for row in self.rows() {
++            let packed = reader.read_span(&mut scratch[..len])?;
++            unpack_indices::<BPP, N>(row.as_chunks_mut::<BPP>().0, packed, colors)?;
++        }
++        Ok(())
++    }
++
+     fn fill_run(&mut self, mut offset: usize, mut len: usize, color: &[u8]) {
+         while len != 0 {
+             let column = offset % self.width;
+@@ -216,26 +234,12 @@ impl Decoder {
+                             fill_row(row, color);
+                         }
+                     }
+-                    (false, 2..=16) => {
+-                        // Indexed pixels
+-                        let bits_per_index = match palette_size {
+-                            2 => 1,
+-                            3..=4 => 2,
+-                            5..=16 => 4,
+-                            _ => unreachable!(),
+-                        };
+-                        let mask = (1 << bits_per_index) - 1;
+-                        let row_len = (w * bits_per_index).div_ceil(8);
+-                        for row in tile.rows() {
+-                            let packed = reader.read_span(&mut scratch[..row_len])?;
+-                            for (column, pixel) in row.chunks_exact_mut(bpp).enumerate() {
+-                                let bit = column * bits_per_index;
+-                                let index =
+-                                    (packed[bit / 8] >> (8 - bits_per_index - bit % 8)) & mask;
+-                                pixel.copy_from_slice(palette_color(&self.palette, bpp, index)?);
+-                            }
+-                        }
+-                    }
++                    (false, 2..=16) => match bpp {
++                        4 => tile.indexed::<4>(&mut reader, &self.palette)?,
++                        2 => tile.indexed::<2>(&mut reader, &self.palette)?,
++                        1 => tile.indexed::<1>(&mut reader, &self.palette)?,
++                        _ => return Err(VncError::WrongPixelFormat),
++                    },
+                     (true, 0) => {
+                         // True Color RLE
+                         let mut count = 0;
+diff --git a/rust/vendor/vnc-rs/src/codec/zrle/tests.rs b/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
+index 0c5da5c..5c4699f 100644
+--- a/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
++++ b/rust/vendor/vnc-rs/src/codec/zrle/tests.rs
+@@ -90,6 +90,68 @@ async fn valid_modes_and_persistent_compression_preserve_pixels() {
+     }
+ }
+
++#[tokio::test]
++async fn indexed_tiles_preserve_row_padding_and_screen_stride_in_all_pixel_widths() {
++    let mut indexed = PixelFormat::default();
++    indexed.bits_per_pixel = 8;
++    indexed.depth = 8;
++    indexed.true_color_flag = 0;
++    let rect = Rect {
++        x: 5,
++        y: 3,
++        width: 75,
++        height: 3,
++    };
++    for format in [indexed, PixelFormat::rgb565(), PixelFormat::rgba()] {
++        let bpp = usize::from(format.bits_per_pixel / 8);
++        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
++        let mut decoder = Decoder::new();
++        for count in 2..=16u8 {
++            let bits = match count {
++                2 => 1,
++                3..=4 => 2,
++                _ => 4,
++            };
++            let mut raw = Vec::new();
++            let mut expected = vec![0; 75 * 3 * bpp];
++            for (left, width) in [(0, 64usize), (64, 11)] {
++                raw.push(count);
++                let palette: Vec<_> = (0..count).map(|i| [i, i + 27, i + 64, 255]).collect();
++                for color in &palette {
++                    raw.extend_from_slice(&color[..bpp.min(3)]);
++                }
++                for y in 0..3 {
++                    // Padding is all ones, including invalid indices for short palettes.
++                    let mut row = vec![0xff; (width * bits).div_ceil(8)];
++                    for x in 0..width {
++                        let index = (left + x + y) % usize::from(count);
++                        let shift = 8 - bits - (x * bits) % 8;
++                        let byte = &mut row[x * bits / 8];
++                        *byte &= !(((1 << bits) - 1) << shift);
++                        *byte |= (index as u8) << shift;
++                        let dst = (y * 75 + left + x) * bpp;
++                        expected[dst..dst + bpp].copy_from_slice(&palette[index][..bpp]);
++                    }
++                    raw.extend(row);
++                }
++            }
++            let packet = compress(&mut compressor, &raw);
++            let result = Mutex::new(None);
++            decoder
++                .decode(&format, &rect, &mut packet.as_slice(), &|event| {
++                    *result.lock().unwrap() = Some(event);
++                    async { Ok(()) }
++                })
++                .await
++                .unwrap();
++            let Some(VncEvent::RawImage(_, pixels)) = result.into_inner().unwrap() else {
++                panic!("expected indexed pixels");
++            };
++            assert_eq!(pixels, expected, "{count} colors at {bpp} bytes per pixel");
++        }
++    }
++}
++
+ #[tokio::test]
+ async fn multi_tile_zrle_rect_coalesces_into_single_raw_image_with_exact_layout() {
+     let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);

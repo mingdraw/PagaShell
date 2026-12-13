@@ -303,17 +303,43 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
     if crate::vnc::is_session(session_id).await {
         return super::vnc::frame_once(session_id, after_sequence).await;
     }
-    let delivery = crate::desktop::frame_delivery(session_id, after_sequence).await?;
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    let native = crate::desktop_texture::Presenter::for_session(session_id).is_some();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let native = false;
+    let delivery = crate::desktop::frame_delivery(session_id, after_sequence, native).await?;
     let frame = match delivery {
         None => None,
-        Some(crate::desktop_frame::FrameDelivery { frame, gpu }) => {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Some(crate::desktop_frame::FrameDelivery {
+            frame,
+            source: Some(source),
+            ..
+        }) => {
+            use crate::desktop_texture::{present_source, Presenter};
+            if let Some(presenter) = Presenter::for_session(session_id) {
+                if let Ok(frame) = present_source(session_id, presenter, frame, source).await {
+                    return Ok(Some(frame));
+                }
+            } else {
+                drop(source);
+            }
+            // The texture can disappear while a long poll is in progress.
+            // A borrowed frame never contains a usable Flutter base.
+            crate::desktop::frame_delivery(session_id, 0, false)
+                .await?
+                .map(|d| d.frame)
+        }
+        Some(crate::desktop_frame::FrameDelivery { frame, gpu, .. }) => {
             #[cfg(any(windows, target_os = "macos"))]
             let presented = if let Some(gpu) = gpu {
                 match crate::desktop_texture::present_gpu(session_id, frame, gpu).await {
                     Ok(frame) => Ok(frame),
                     Err(()) => {
                         crate::desktop::disable_gpu(session_id).await;
-                        let Some(cpu) = crate::desktop::frame_delivery(session_id, 0).await? else {
+                        let Some(cpu) =
+                            crate::desktop::frame_delivery(session_id, 0, false).await?
+                        else {
                             return Ok(None);
                         };
                         crate::desktop_texture::present(session_id, cpu.frame).await
@@ -333,8 +359,10 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
                 Ok(frame)
             };
             match presented {
-                Ok(frame) => Some(frame),
-                Err(()) => crate::desktop::frame_delivery(session_id, 0)
+                Ok(frame) if !native || frame.texture_id.is_some() => Some(frame),
+                // The texture can be detached while the long poll is waiting.
+                // Never send a packed texture patch to Dart's tiled renderer.
+                _ => crate::desktop::frame_delivery(session_id, 0, false)
                     .await?
                     .map(|d| d.frame),
             }

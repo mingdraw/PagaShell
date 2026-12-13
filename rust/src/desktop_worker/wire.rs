@@ -83,6 +83,8 @@ pub(super) enum Request {
     DisableGpu,
     Frame {
         after: u32,
+        #[serde(default)]
+        native: bool,
         mapping: Option<MapOffer>,
     },
     Input {
@@ -203,9 +205,15 @@ fn u32_le(source: &mut &[u8]) -> io::Result<u32> {
 
 fn encode_request(packet: &Packet<Request>) -> io::Result<Option<Vec<u8>>> {
     let out = match &packet.body {
-        Request::Frame { after, mapping } => {
+        Request::Frame {
+            after,
+            native,
+            mapping,
+        } => {
             let mut out = Vec::with_capacity(23);
-            out.extend([BINARY_REQUEST, 1]);
+            // Tag 1 requests a Flutter atlas. Tag 4 permits tightly packed
+            // texture patches without filtering gutters.
+            out.extend([BINARY_REQUEST, if *native { 4 } else { 1 }]);
             out.extend(packet.id.to_le_bytes());
             out.extend(after.to_le_bytes());
             if let Some(map) = mapping {
@@ -256,12 +264,12 @@ fn encode_request(packet: &Packet<Request>) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn decode_request(mut input: &[u8]) -> io::Result<Packet<Request>> {
-    let [BINARY_REQUEST, tag @ 1..=3] = number(&mut input)? else {
+    let [BINARY_REQUEST, tag @ 1..=4] = number(&mut input)? else {
         return Err(invalid());
     };
     let id = u32_le(&mut input)?;
     let body = match tag {
-        1 => {
+        1 | 4 => {
             let after = u32_le(&mut input)?;
             let [has_map] = number(&mut input)?;
             let mapping = match has_map {
@@ -273,7 +281,11 @@ fn decode_request(mut input: &[u8]) -> io::Result<Packet<Request>> {
                 }
                 _ => return Err(invalid()),
             };
-            Request::Frame { after, mapping }
+            Request::Frame {
+                after,
+                native: tag == 4,
+                mapping,
+            }
         }
         2 => {
             let count = usize::from(short(&mut input)?);
@@ -902,6 +914,7 @@ mod tests {
         let requests = [
             Request::Frame {
                 after: 9,
+                native: true,
                 mapping: Some(MapOffer {
                     handle: 0x1234_5678_9abc_def0,
                     capacity: 4096,
@@ -909,6 +922,7 @@ mod tests {
             },
             Request::Frame {
                 after: 10,
+                native: false,
                 mapping: None,
             },
             Request::InputBatch(vec![DesktopInputEvent {
@@ -943,6 +957,7 @@ mod tests {
                 id: 1,
                 body: Request::Frame {
                     after: 9,
+                    native: true,
                     mapping: Some(MapOffer {
                         handle: 0x1234_5678_9abc_def0,
                         capacity: 4096,
@@ -956,6 +971,7 @@ mod tests {
                 id: 2,
                 body: Request::Frame {
                     after: 10,
+                    native: false,
                     mapping: None,
                 },
             }

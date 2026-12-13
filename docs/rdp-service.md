@@ -114,11 +114,14 @@ cargo test --manifest-path rust/Cargo.toml --locked desktop_clipboard
 - 首条布局请求至少等到收到 Display Control 能力后的 500 毫秒再发送；先发送已排队的图形帧确认，切换期间及时确认新收到的帧，并暂缓恢复重绘。Windows 图形重置或编码错误（`0x112E` / `0x112F`）会保留错误码供界面处理。
 - 自动降档和手动画质切换只调整帧确认节奏和本地显示，保持连接时协商的 EGFX 编码能力，降低弱网下因图形通道重新协商而断开的风险。
 - IronRDP 声明 TLS 与 NLA/CredSSP，按服务端选择建立加密连接；NLA 使用 NTLM 密码认证。协议声明见[微软 RDP 协商规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/902b090b-9cb3-4efc-92bf-ee13373371e3)。
-- Rust 按显示端需求累计精确变化区域，以 128×128 分块打包；相距较远的小更新不会复制中间未变化的画面。图集路径通过 FRB DCO 传递像素。RDP 画布在写入时保持不透明，整屏和分块快照可以直接复制颜色与 Alpha；光标与窗口表面的透明度按各自的规则保留。RDP 在请求和更新都就绪时交付，Windows 会话期间使用 1 毫秒定时器粒度。
+- Rust 按显示端需求累计画面变化。传统 RDP 的 Fast-Path 和 Slow-Path 位图更新保留同一条消息中的分散矩形，将连续同行或同列的相邻块合并。每条位图更新最多输出 1,024 个区域，超出部分并入末项的包围框。原生纹理可以按实际区域提交。Flutter 回退通过 FRB DCO 传递 RGBA，优先打包连续矩形和稀疏小块，过于零散或打包收益不足时使用 128 × 128 分块或整图。RDP 画布在写入时保持不透明，光标与窗口表面保留各自的透明度。Windows 会话期间使用 1 毫秒定时器粒度。
+- RDP6 压缩位图逐行解开颜色平面，传统位图、GDI 缓存和 EGFX 直接生成不透明 RGBA。按源位图的行宽处理填充列，按目标矩形裁剪，保留各路径的行方向。实测区分[实时编码与预编码回放](performance.md#desktop-planar-20261213)。
+- 传统 RDP6 位图校验完所有颜色平面后，可直接反向逐行写入 RGBA 桌面。软件光标覆盖画面或目标为其他像素格式时保留中间缓冲。同一平面内，只有整行压缩字节与已验证的零差分行完全一致时，才复制上一行。见[单次位图与连续按键实测](performance.md#desktop-pitch-20261213)。
+- EGFX 软件合成时，同一画布内的单目标滚动按覆盖方向移动，跨画布按源行宽读取实际可见的像素。同一画布有多个目标位置时保留源快照，以免前一次复制破坏后续输入。纯色矩形按行填充。见 [4K 滚动与填色实测](performance.md#desktop-paint-20261213)。
 - RDP 建连后等待有效图形。EGFX 重置后丢弃旧画面排队的重绘请求，等有像素内容的 `EndFrame` 再替换画面。ClearCodec 保留未覆盖的底图像素。传统位图丢弃、可检测的 EGFX 解码丢弃和图形缓存缺失会按服务器能力触发限流重绘。
 - 鼠标形状与桌面像素分开，本地显示指针。键鼠事件成批发送，保留按下、释放及剪贴板同步顺序。TLS 读取、FastPath 输入发送和图形解码各有独立任务；读取使用有界队列移交原协议包。连接串行写入，分辨率重激活期间暂停用户输入发送。断开时补发已发送按键和按钮的释放。
-- Flutter 整帧直接绘制单张图像，局部更新使用 `drawRawAtlas` 按图集批量提交 GPU 绘制，保留未变分块。缩放统一使用[双线性采样](https://api.flutter.dev/flutter/dart-ui/FilterQuality.html)，匹配一像素补边。图集超过 16 张或保留像素超过桌面的三倍时压实；压实期间会额外生成一张完整图像。后台标签或应用暂停时停止请求和上传。
-- 桌面协商 32 位位图、RemoteFX、64 KB bulk compression、EGFX V10 和 AVC444/v2，并支持标准大小的 EGFX 位图缓存。AVC420 的 YUV 转换、Progressive 像素及 ClearCodec 补丁复用缓冲；Progressive 只跳过解码失败的块。多数 EndFrame 直接从合成表面写入桌面画布，批次里需要保留中间画面时仍使用像素快照。逆 DWT 和 YUV 转换可使用宿主支持的 SIMD。
+- Flutter 依次绘制底图和不透明补丁。整屏和单个矩形直接绘制，多个矩形用 `drawRawAtlas` 批量绘制。精确补丁同时重绘变化区域相邻的一圈像素，外加一像素取样边框，供[双线性采样](https://api.flutter.dev/flutter/dart-ui/FilterQuality.html)使用。新补丁完整覆盖旧批次时释放旧图。超过 16 张或三屏像素时压实成单张图，期间额外生成一张完整图像。后台标签或应用暂停时停止请求和上传。见 [4K 图集与离屏绘制实测](performance.md#desktop-atlas-20261213)。
+- 桌面协商 32 位位图、RemoteFX、64 KB bulk compression、EGFX V10 和 AVC444/v2，并支持标准大小的 EGFX 位图缓存。AVC420 和 AVC444 的软件转换共用一个最多保留 72 MiB 的 RGBA 缓冲。AVC444 按列合并主辅图像的色度，先还原偶数行的色度，再逐行转换颜色。参见 [4K AVC444 软件解码实测](performance.md#desktop-avc444-20261213)。Progressive 像素及 ClearCodec 补丁复用缓冲，Progressive 只跳过解码失败的块。多数 EndFrame 直接从合成表面写入桌面画布，批次里需要保留中间画面时仍使用像素快照。逆 DWT 和 YUV 转换可使用宿主支持的 SIMD。
 - 帧确认保持 EndFrame 顺序，优先在显示端请求下一帧时发出，达到画质档位的等待上限或积压阈值也会发送。队列深度沿用 [EGFX 字节定义](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0241e258-77ef-4a58-b426-5039ed6296ce)，按当前处理批次报告尚未解码的图形字节，不用画质档位估算。
 - 收到服务器图形断开码时，「复制错误信息」附带 `[RDP-GFX …]`：协商版本、当前布局收到的编码、尺寸、最近布局/重绘/重置的相对时刻、图形更新丢弃计数和是否使用 UDP。网络延迟和丢包率可从工具栏的网络状态查看。诊断字段只在当前会话内保留。
 - 性能验收使用 Profile 或 Release 构建。`--dart-define=PAGASHELL_RDP_PERFORMANCE=true` 可设置性能模式的初始值。实际帧率由编码、网络、远端负载和显示端消费共同决定。原生库与桥接接口变更后必须退出应用并完整重建。
@@ -174,24 +177,28 @@ flutter test integration_test/rdp_rendering_performance_test.dart -d macos
 没有保存的选择时，仍接受 `--dart-define=PAGASHELL_RDP_PERFORMANCE=true` 作为性能模式初始值，接受 `PAGASHELL_RDP_GPU=1`（或 `--dart-define=PAGASHELL_RDP_GPU=true`）或 `PAGASHELL_RDP_HWDEC=1` 作为硬件加速初始值；保存值优先于启动参数。排查驱动兼容问题时，可通过 `PAGASHELL_RDP_GPU=0` 或 `PAGASHELL_RDP_HWDEC=0` 单独关闭 GPU 合成或 H.264 硬解。旧版两项硬件设置中任一开启会映射到新的「硬件加速」。
 
 - **默认呈现**：Windows、macOS 和 Linux 都尝试使用原生外部纹理。CPU 解码的像素由 Rust 提交给宿主，Flutter 只接收画面尺寸、纹理 ID 和光标；设置 `PAGASHELL_RDP_TEXTURE=0` 可回退 Flutter 图集。
-- **帧交付**：每个 RDP 页签使用一条持久流，消费当前帧后发下一帧许可；隐藏或最小化时暂缓申请，Rust 保留合并后的脏块。Windows 工作进程使用二进制帧头和共享内存，控制消息沿用 JSON。
-- **Windows**：CPU 上传提交 D3D11 fence 后可以继续处理后续帧，纹理完成后才通知 Flutter。硬件模式的工作进程在相同适配器上合成，通过 DXGI 共享表面传给主进程；主进程在 GPU 上拷贝到自己的呈现纹理，在读完共享表面前保留工作进程槽位。Flutter 的描述符释放发生在绑定后，已经交给 Flutter 的底层纹理不会被覆写。
-- **macOS**：CPU 路径用 Metal 将上一张 `CVPixelBuffer` 拷到新的池槽位，CPU 只转换脏块；Metal 拷贝不可用时使用 CPU 拷贝。硬件模式的 Metal 合成器复用上传页，最多允许三个命令批次在途，完成时才允许提交 `IOSurface` 画面。
+- **帧交付** 每个页签使用一条持久流，消费当前帧后发下一帧许可。隐藏或最小化时暂缓申请。原生纹理优先提交精确矩形，最多记录 1,024 个。重叠过多时回到瓦片，首帧、改尺寸和序列失步时重建完整底图。Flutter 回退保持 128 × 128 瓦片与一像素采样边框。
+- **进程内 CPU 上传** macOS 和 Linux 可从不透明 RGBA 解码图像中直接读取变化区域，省去 Rust 组装中间图集或复制整屏的步骤。显示端持有图像时，协议循环最多推迟约 8 毫秒再处理会写入画面的数据，期间仍能发送帧确认。若回调仍在读旧图，下一次写入会复制一份独立图像。上传超时仍为 500 毫秒，失败或纹理已解绑时重新取完整 CPU 画面。见[原生纹理与滚屏复测](performance.md#desktop-source-20261213)。
+- **Windows** 工作进程使用二进制帧头和共享内存。CPU 上传时，每个可复用的 D3D11 纹理只从上一次提交补回它错过的矩形包围盒。新补丁完全覆盖该范围时跳过复制。仍以 fence、发布代数和外部引用约束槽位复用。硬件合成通过 DXGI 共享表面传给主进程，主进程在 GPU 上拷贝到呈现纹理，并在读完前保留工作进程槽位。
+- **macOS** CPU 路径轮换使用最多五个 IOSurface，只写未被占用的槽位。最近八次更新用来补齐落后的局部像素。历史失效时从最新底图恢复，外部 GPU 帧会清空旧的 CPU 历史。硬件模式的 Metal 合成器仍允许三个命令批次在途。
+- **AVC420 软件解码** OpenH264 完整解码每个参考画面。存在稀疏矩形时，按原始行跨度只将覆盖区域向外对齐至 2 × 2 色度采样后转成 RGBA。区域缺失、超过 128 个或累计覆盖达到半屏时转换整图。AVC444 和原生硬件解码沿用既有路径。
 - **Linux**：优先通过 `FlTextureGL` 用 `glTexSubImage2D` 上传脏块；不可用时尝试 `FlPixelBufferTexture`。GL 名字在所属上下文删除，关闭引擎也会释放剩余资源。
 - **硬解与回退**：远端使用 H.264 时，Windows 探测 Media Foundation/DXVA 与 NV12 支持，macOS 尝试 VideoToolbox，Linux 尝试 FFmpeg VA-API。硬解中断时请求重绘并尝试用 OpenH264 恢复。GPU 合成或提交失败时，优先回到 CPU 解码与外部纹理；外部纹理也失败时才使用 Flutter 图集。
 
 ### GDI 缓存和传输选项
 
 - 非 EGFX 服务端默认启用传统 MS-RDPEGDI 绘图指令与客户端缓存：协商 `Order`、`BitmapCacheRev2`（32 MiB 上限）、`GlyphCache` + 片段缓存（8 MiB 上限）与 `OffscreenBitmapCache`（7.5 MiB / 100 项声明，16 MiB 上限），支持 `DstBlt` / `PatBlt` / `ScrBlt` / `OpaqueRect` / `MultiOpaqueRect` / `MemBlt` / `FastIndex` / `FastGlyph` / `GlyphIndex` / `SwitchSurface` / `CreateOffscreenBitmap`，重激活时自动清空缓存。如需排查兼容问题，可设置 `PAGASHELL_RDP_GDI_CACHE=0` 关闭声明。
+- `ScrBlt` 按重叠方向处理扫描行，同一行内允许水平重叠。`MemBlt` 读取缓存时共享像素，源和目标为同一离屏位图时保留写入前的内容。与 VNC 共用的帧编码器会合并互相包含的区域及整边对齐的连续条带。见[滚屏、拖窗与离屏缓存实测](performance.md#desktop-scroll-20261213)。
 - 直连默认协商可靠 UDP Multitransport，探测限时 1.8 秒，辅助通道须使用与 TCP 相同的已核验证书。协商失败或迁移前掉线时继续走 TCP；[Soft-Sync 迁移](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/b64bcbe9-569f-4cec-906d-b02659aee043)后若通道关闭或连续重传无响应，应用提示重新连接。空闲连接仍由协议保活判定。SSH 和 Page 网关走 TCP；可用 `PAGASHELL_RDP_UDP=0` 强制直连走 TCP。
-- Windows 默认启用原生光标，创建失败时使用 Flutter 位图，可用 `PAGASHELL_RDP_NATIVE_CURSOR=0` 关闭。指针移动按 8 毫秒合并，键鼠边沿仍保持原有顺序。
+- Windows 默认启用原生光标，创建失败时使用 Flutter 位图，可用 `PAGASHELL_RDP_NATIVE_CURSOR=0` 关闭。鼠标停止后首次移动立即入队，连续移动每 8 毫秒取最新位置。点击和滚动前先发送待处理的位置。
+- 滚轮空闲后，水平和垂直累计量都是整格（每格 120 单位）时立即入队。细小增量与后续连续滚动按 16 毫秒合并，保留舍入余量。RDP 每个滚轮事件最多携带 255 单位。见 [滚轮回显实测](performance.md#desktop-wheel-20261213)。
 - EGFX 图形消息默认在每个会话的单个解码任务中依序处理。读取和输入独立推进，解码积压时限制网络读入量；分辨率重激活前会处理完旧图形消息。`PAGASHELL_RDP_ASYNC_DECODE=0` 可切回会话循环内解码。
 - 显式设置 `PAGASHELL_RDP_BITMAP_CACHE=1` 后，CPU 合成路径可在重连时向支持 EGFX 持久缓存的远端提供位图索引。缓存以 AES-GCM 写入应用缓存目录 `rdp_bitmap_cache`，密钥由系统安全存储保护。按地址、端口、证书和账户隔离，同一地址和端口最多 32 MiB，总计最多 128 MiB。密钥或磁盘不可用时跳过缓存；关闭应用后可删除该目录。
 - 本地 IronRDP 补丁（含 ClearCodec 覆盖率修复、EGFX GPU 合成挂钩、原生解码与 GPU 合成器、传统 GDI 缓存与绘图指令、UDP 固定证书配置）均基于上游 `85e88c2` 整理并导出为统一补丁文件，见 [`rust/vendor/README.md`](../rust/vendor/README.md) 与 `rust/vendor/patches/`。
 
 ### 性能对照与现场验收
 
-- 2026-12-03 本机 macOS 合成缓冲测试（各 80 个样本）：4K 拷贝阶段 P95 的上传线程 CPU 时间从约 616 µs 降到 31 µs，墙钟时间从 616 µs 降到 474 µs；1440p 的线程 CPU 时间从约 220 µs 降到 44 µs，墙钟时间从 221 µs 增到 793 µs。该测试只测复制旧缓冲，未包含脏块转换、网络、解码或显示。
+- 2026-12-13 的 [4K 纹理和解码对照](performance.md#desktop-native-20261213)分别测量 CPU 脏区提交与 AVC420 解码。原先同步复制整张旧缓冲的 Metal 测试只代表旧实现。
 - 在同一客户端、远端和分辨率下使用 Profile 或 Release。保持目标页签可见，逐项比较默认路径与 `PAGASHELL_RDP_TEXTURE=0`、硬件加速开关和 `PAGASHELL_RDP_UDP=0`。每次更改设置后重连。
 - 设置 `PAGASHELL_RDP_TRACE_FRAMES=1` 并采集应用的 stderr，可查看 `decode_ms`、`upload_ms` 和每 120 个交付间隔的 `present_interval_p95_ms`。后者测量 Flutter 收到帧元数据的间隔；实际屏幕帧率与输入到呈现延迟需结合系统工具测量。记录主进程和 Windows 工作进程的 CPU、GPU、内存与 `DesktopNetworkStats.fps`。
 - 场景覆盖静态桌面光标闪烁、窗口拖拽、快速滚屏、1080p/60 视频、调整分辨率、锁屏重连及 50 ms RTT/1% 丢包。Windows 在 125%/150% 缩放、Intel/AMD/NVIDIA 和虚拟机上核验光标热点、焦点恢复和黑块；Linux 核验 GL 增量上传、关闭和重连。加密缓存需用同一账户二次连接确认导入与命中。这些现场场景与自动回归分开记录。

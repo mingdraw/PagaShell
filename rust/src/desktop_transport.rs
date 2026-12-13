@@ -639,6 +639,106 @@ mod tests {
         assert!(error.to_string().ends_with("(0x0000112F)"));
     }
 
+    fn bitmap_payload(points: impl IntoIterator<Item = (u16, u16)>) -> Vec<u8> {
+        use ironrdp::pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+        use ironrdp::pdu::geometry::InclusiveRectangle;
+
+        encode_vec(&BitmapUpdateData {
+            rectangles: points
+                .into_iter()
+                .map(|(left, top)| BitmapData {
+                    rectangle: InclusiveRectangle {
+                        left,
+                        top,
+                        right: left + 3,
+                        bottom: top,
+                    },
+                    width: 4,
+                    height: 1,
+                    bits_per_pixel: 24,
+                    compression_flags: Compression::empty(),
+                    compressed_data_header: None,
+                    bitmap_data: &[3, 2, 1, 3, 2, 1, 3, 2, 1, 3, 2, 1],
+                })
+                .collect(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn fast_path_bitmap_keeps_distant_regions_and_merges_neighboring_tiles() {
+        use ironrdp::pdu::fast_path::{EncryptionFlags, FastPathHeader, UpdateCode};
+        use ironrdp::pdu::geometry::InclusiveRectangle;
+
+        let mut stage = test_stage();
+        let mut image = crate::rdp::new_image(ironrdp::connector::DesktopSize {
+            width: 1024,
+            height: 768,
+        })
+        .unwrap();
+        let payload = bitmap_payload([(0, 0), (4, 0), (1020, 767), (1020, 766)]);
+        let header = FastPathHeader::new(EncryptionFlags::empty(), payload.len() + 3);
+        let mut packet = encode_vec(&header).unwrap();
+        packet.push(UpdateCode::Bitmap.as_u8());
+        packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        packet.extend(payload);
+        stage
+            .process(&mut image, Action::FastPath, &packet, None)
+            .unwrap();
+        assert_eq!(
+            stage.take_damage_regions(),
+            [
+                InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 7,
+                    bottom: 0,
+                },
+                InclusiveRectangle {
+                    left: 1020,
+                    top: 766,
+                    right: 1023,
+                    bottom: 767,
+                }
+            ]
+        );
+        assert_eq!(&image.data()[28..32], &[1, 2, 3, 255]);
+        assert_eq!(&image.data()[32..36], &[0, 0, 0, 255]);
+        assert_eq!(image.data().last_chunk::<4>().unwrap(), &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn slow_path_bitmap_caps_damage_without_losing_the_last_rectangle() {
+        use ironrdp::pdu::geometry::InclusiveRectangle;
+
+        let mut stage = test_stage();
+        let mut image = crate::rdp::new_image(ironrdp::connector::DesktopSize {
+            width: 1024,
+            height: 17,
+        })
+        .unwrap();
+        // The 1025th rectangle starts a new row, far from the preceding one.
+        let payload = bitmap_payload((0..=1024).map(|i| (i % 128 * 8, i / 128 * 2)));
+        let packet = encode_raw_share_data_pdu(1003, 0x10001, 0x02, 0, &payload);
+        stage
+            .process(&mut image, Action::X224, &packet, None)
+            .unwrap();
+        let regions = stage.take_damage_regions();
+        assert_eq!(regions.len(), 1024);
+        assert_eq!(
+            regions[1023],
+            InclusiveRectangle {
+                left: 0,
+                top: 14,
+                right: 1019,
+                bottom: 16,
+            }
+        );
+        let last_row = &image.data()[16 * 1024 * 4..];
+        assert_eq!(&last_row[..4], &[1, 2, 3, 255]);
+        assert_eq!(&last_row[16..20], &[0, 0, 0, 255]);
+    }
+
     #[tokio::test]
     async fn activation_step_replays_post_demand_active_glyph_cache_orders() {
         use ironrdp::pdu::fast_path::{

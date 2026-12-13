@@ -12,6 +12,7 @@ use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult,
 
 const TILE_SIZE: u16 = 64;
 
+#[derive(Clone)]
 pub struct DecodedImage {
     pixel_format: PixelFormat,
     opaque_rgba: bool,
@@ -910,6 +911,7 @@ impl DecodedImage {
         Ok(update_rectangle)
     }
 
+    #[cfg(any(test, feature = "qoi"))]
     fn apply_rgb24_iter<'a, I>(
         &mut self,
         rgb24: I,
@@ -955,6 +957,7 @@ impl DecodedImage {
         Ok(update_rectangle)
     }
 
+    #[cfg(any(test, feature = "qoi"))]
     pub(crate) fn apply_rgb24(
         &mut self,
         rgb24: &[u8],
@@ -1096,6 +1099,19 @@ impl DecodedImage {
         let image_width = usize::from(self.width);
         let rectangle_width = usize::from(update_rectangle.width());
         let source_width = usize::from(source_width);
+        if source_width < rectangle_width {
+            return Err(SessionError::new(
+                "ApplyBitmap",
+                SessionErrorKind::InvalidBitmapSourceLength,
+            ));
+        }
+        if format == PixelFormat::RgbA32 {
+            let rows = rgb32
+                .chunks_exact(source_width * SRC_COLOR_DEPTH)
+                .rev()
+                .map(|row| &row[..rectangle_width * SRC_COLOR_DEPTH]);
+            return self.apply_rgba32_iter(rows, update_rectangle);
+        }
         let rectangle_height = usize::from(update_rectangle.height());
         let top = usize::from(update_rectangle.top);
         let left = usize::from(update_rectangle.left);
@@ -1213,6 +1229,39 @@ mod tests {
         assert_eq!(pixel(&image, 1, 1), [13, 14, 15, 255]);
         assert_eq!(pixel(&image, 2, 1), [16, 17, 18, 255]);
         assert_eq!(pixel(&image, 3, 1), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn planar_rgba_crops_padded_bottom_up_rows_at_an_offset() {
+        let area = InclusiveRectangle {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 2,
+        };
+        let src = (0..8u8).flat_map(|i| [i, i + 10, i + 40, 255]).collect::<Vec<_>>();
+        for mut image in [
+            DecodedImage::new_opaque_rgba(5, 4),
+            DecodedImage::new(PixelFormat::BgrA32, 5, 4),
+        ] {
+            let untouched = pixel(&image, 4, 1);
+            image.apply_rgb32_bitmap(&src, PixelFormat::RgbA32, &area, 4).unwrap();
+            for (x, y, i) in [(1, 1, 4), (3, 1, 6), (1, 2, 0), (3, 2, 2)] {
+                let expected = if image.is_opaque_rgba() {
+                    [i, i + 10, i + 40, 255]
+                } else {
+                    [i + 40, i + 10, i, 255]
+                };
+                assert_eq!(pixel(&image, x, y), expected);
+            }
+            assert_eq!(pixel(&image, 4, 1), untouched);
+            assert_eq!(pixel(&image, 0, 2), untouched);
+            assert!(
+                image
+                    .apply_rgb32_bitmap(&src[..16], PixelFormat::RgbA32, &area, 2)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

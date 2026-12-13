@@ -324,7 +324,14 @@ async fn invoke(
         (SessionKind::Rdp(session_id), Request::DisableGpu) => {
             desktop::disable_gpu(session_id).await;
         }
-        (session, Request::Frame { after, mapping }) => {
+        (
+            session,
+            Request::Frame {
+                after,
+                native,
+                mapping,
+            },
+        ) => {
             let mut target = target.lock().await;
             // A retry with after=0 can follow a failed or timed out copy.
             // Only the acknowledged frame permits the writer to reuse its slot.
@@ -340,16 +347,23 @@ async fn invoke(
             }
             let (mut frame, gpu, is_bgra) = match session {
                 SessionKind::Rdp(session_id) => {
-                    let Some(delivery) = desktop::frame_delivery(session_id, after).await? else {
+                    let Some(delivery) = desktop::frame_delivery(session_id, after, native).await?
+                    else {
                         return Ok(Reply::Frame(None));
                     };
                     (delivery.frame, delivery.gpu, false)
                 }
-                SessionKind::Vnc(session_id) => {
+                SessionKind::Vnc(session_id) if native => {
                     let Some((frame, is_bgra)) = vnc::frame_native(session_id, after).await? else {
                         return Ok(Reply::Frame(None));
                     };
                     (frame, None, is_bgra)
+                }
+                SessionKind::Vnc(session_id) => {
+                    let Some(frame) = vnc::frame(session_id, after).await? else {
+                        return Ok(Reply::Frame(None));
+                    };
+                    (frame, None, false)
                 }
             };
             if let Some(gpu_frame) = gpu {

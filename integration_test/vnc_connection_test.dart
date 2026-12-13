@@ -45,7 +45,8 @@ void main() {
         Platform.environment['PAGASHELL_RDP_TEXTURE'] ??
         const String.fromEnvironment('PAGASHELL_RDP_TEXTURE');
     final expectTexture = textureSetting != '0' && textureSetting != 'false';
-    final checkWindowsTexture = Platform.isWindows && expectTexture;
+    final checkTexture =
+        (Platform.isWindows || Platform.isMacOS) && expectTexture;
     final textureKey = GlobalKey();
     final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     Socket? peer;
@@ -115,12 +116,13 @@ void main() {
           };
           final body = await reader.read(length);
           if (kind == 3) {
-            expect(body.first, 1); // Incremental request.
+            // The socket can receive a prefetch during an asynchronous pump.
+            expectSync(body.first, 1); // Incremental request.
             incrementalRequests++;
             if (!prefetched.isCompleted) prefetched.complete();
           } else {
             inputs.add([kind, ...body]);
-            if (inputs.length == 4 && !inputReceived.isCompleted) {
+            if (inputs.length == 26 && !inputReceived.isCompleted) {
               inputReceived.complete(inputs.toList());
             }
           }
@@ -164,7 +166,7 @@ void main() {
         expect(frame.textureId, isNotNull);
         expect(frame.rgba, isEmpty);
         expect((frame.patchWidth, frame.patchHeight), (0, 0));
-        if (checkWindowsTexture) {
+        if (checkTexture) {
           // Crop two pixels from the real external texture at its source scale.
           // A registered texture may still be black if ANGLE rejects the handle.
           await tester.pumpWidget(
@@ -231,7 +233,7 @@ void main() {
         expect(delta.textureId, frame.textureId);
         expect(delta.rgba, isEmpty);
         expect(delta.tiles, isEmpty);
-        if (checkWindowsTexture) {
+        if (checkTexture) {
           await _expectTexturePixels(tester, textureKey, [
             17,
             34,
@@ -242,18 +244,66 @@ void main() {
             0,
             255,
           ]);
+          // Recycle the native buffers. Every patch must preserve the other
+          // pixel, including changes written to another slot in the meantime.
+          final expected = [17, 34, 56, 255, 0, 255, 0, 255];
+          for (var i = 1; i <= 10; i++) {
+            final x = i % 2;
+            final update = frames.moveNext();
+            peer!.add([
+              0,
+              0,
+              0,
+              1,
+              0,
+              x,
+              0,
+              0,
+              0,
+              1,
+              0,
+              1,
+              0,
+              0,
+              0,
+              0,
+              i + 17,
+              i + 43,
+              i + 81,
+              0,
+            ]);
+            expect(await update.timeout(const Duration(seconds: 5)), isTrue);
+            expect(frames.current.textureId, frame.textureId);
+            expected.setRange(x * 4, x * 4 + 3, [i + 81, i + 43, i + 17]);
+            await _expectTexturePixels(tester, textureKey, expected);
+          }
           await tester.pumpWidget(const SizedBox.shrink());
         }
       } else {
         final tile = delta.tiles.single;
         final offset = (tile.sourceY * delta.patchWidth + tile.sourceX) * 4;
         expect((tile.x, tile.y), (0, 0));
-        expect(delta.rgba.sublist(offset, offset + 4), [17, 34, 56, 255]);
+        expect((tile.width, tile.height), (2, 2));
+        expect((delta.patchWidth, delta.patchHeight), (4, 4));
+        expect(delta.rgba.sublist(offset, offset + 8), [
+          17,
+          34,
+          56,
+          255,
+          0,
+          255,
+          0,
+          255,
+        ]);
       }
       await frames.cancel();
       await desktop.keySymbol(0xff51, down: true);
       await desktop.keySymbol(0xff51, down: false);
       await desktop.pointer(1, 0, 0x9000);
+      await (desktop as RdpBatchInputSession).inputBatch(const [
+        RdpPointerInput(1, 0, 0x0300, wheel: 360),
+        RdpPointerInput(1, 0, 0x0400, wheel: 960),
+      ]);
       await desktop.pointer(1, 0, 0x1000);
       final inputs = await inputReceived.future.timeout(
         const Duration(seconds: 5),
@@ -262,6 +312,11 @@ void main() {
         [4, 1, 0, 0, 0, 0, 0xff, 0x51],
         [4, 0, 0, 0, 0, 0, 0xff, 0x51],
         [5, 1, 0, 1, 0, 0],
+        // Three vertical and eight horizontal pulses preserve button 1.
+        for (final mask in [...List.filled(3, 16), ...List.filled(8, 32)]) ...[
+          [5, mask | 1, 0, 1, 0, 0],
+          [5, 1, 0, 1, 0, 0],
+        ],
         [5, 0, 0, 1, 0, 0],
       ]);
       expect(await desktop.resize(1024, 768), isFalse);

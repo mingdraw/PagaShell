@@ -33,6 +33,60 @@ mod tests {
             .unwrap();
 
         assert_eq!(actual.as_slice(), expected_buffer.as_slice());
+
+        // The session and EGFX read the same color planes in opposite row orders.
+        let mut decoder = BitmapStreamDecoder::default();
+        for flip in [false, true] {
+            let mut rgba = vec![123];
+            decoder
+                .decode_bitmap_stream_to_rgba32(pdu, &mut rgba, width, height, flip)
+                .unwrap();
+            assert_eq!(rgba[0], 123);
+            assert_eq!(rgba.len(), 1 + width * height * 4);
+            for (idx, pixel) in rgba[1..].as_chunks::<4>().0.iter().enumerate() {
+                let row = if flip { height - 1 - idx / width } else { idx / width };
+                let start = (row * width + idx % width) * 3;
+                assert_eq!(&pixel[..3], &expected_buffer[start..start + 3]);
+                assert_eq!(pixel[3], 255);
+            }
+            if flip {
+                // Unaligned start, crop the last source column, and end at
+                // the last visible byte rather than a full stride.
+                let row_bytes = (width - 1) * 4;
+                let stride = row_bytes + 9;
+                let mut target = vec![73; (height - 1) * stride + row_bytes + 1];
+                decoder
+                    .decode_bottom_up_rgba(pdu, (width, height), &mut target[1..], stride, width - 1)
+                    .unwrap();
+                assert_eq!(target[0], 73);
+                for (src, dst) in rgba[1..].chunks_exact(width * 4).zip(target[1..].chunks(stride)) {
+                    assert_eq!(&dst[..row_bytes], &src[..row_bytes]);
+                    assert!(dst[row_bytes..].iter().all(|&b| b == 73));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_plane_or_stride_does_not_partially_paint_the_desktop() {
+        let pdu = include_bytes!("../test_assets/64x24_argb_rle.bin");
+        let mut decoder = BitmapStreamDecoder::default();
+        let mut image = [37; 64 * 24 * 4];
+        for (data, pitch, cols) in [
+            (&pdu[..pdu.len() / 2], 256, 64),
+            (&pdu[..], 256, 65),
+            (pdu, 255, 64),
+            (pdu, 257, 64),
+            (pdu, usize::MAX, 64),
+            (pdu, 256, 0),
+        ] {
+            assert!(
+                decoder
+                    .decode_bottom_up_rgba(data, (64, 24), &mut image, pitch, cols)
+                    .is_err()
+            );
+            assert_eq!(image, [37; 64 * 24 * 4]);
+        }
     }
 
     #[test]

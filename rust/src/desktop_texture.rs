@@ -240,29 +240,102 @@ pub(crate) async fn present(session: u32, frame: DesktopFrame) -> Result<Desktop
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) enum Source {
+    Rdp {
+        image: Arc<ironrdp::session::image::DecodedImage>,
+        // Dropped after the pixel reference, including on cancellation.
+        _release: tokio::sync::oneshot::Sender<()>,
+    },
+    Vnc {
+        pixels: Arc<Vec<u8>>,
+        layout: crate::desktop_frame::OpaquePixels,
+        first_row: u16,
+        _release: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+// Describe wrapped rows as an ordinary atlas. Split only rectangles that
+// cross the end of the allocation. All coordinates on screen stay logical.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wrap_rows(frame: &mut DesktopFrame, first: u16) {
+    if frame.tiles.is_empty() {
+        frame.tiles.push(DesktopTile {
+            x: 0,
+            y: 0,
+            width: frame.width,
+            height: frame.height,
+            source_x: 0,
+            source_y: 0,
+        });
+    }
+    for index in 0..frame.tiles.len() {
+        let tile = &mut frame.tiles[index];
+        tile.source_y = (tile.y + first) % frame.height;
+        let rows = frame.height - tile.source_y;
+        if rows < tile.height {
+            let rest = DesktopTile {
+                y: tile.y + rows,
+                source_y: 0,
+                height: tile.height - rows,
+                ..*tile
+            };
+            tile.height = rows;
+            frame.tiles.push(rest);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn present_source(
     session: u32,
     presenter: Presenter,
     mut frame: DesktopFrame,
-    framebuffer: Arc<Vec<u8>>,
-    layout: crate::desktop_frame::OpaquePixels,
+    source: Source,
 ) -> Result<DesktopFrame, ()> {
+    use crate::desktop_frame::OpaquePixels;
     let stride = u32::from(frame.bitmap_width) * 4;
-    let format = match layout {
-        crate::desktop_frame::OpaquePixels::Rgba => 0,
-        #[cfg(any(target_os = "macos", windows))]
-        crate::desktop_frame::OpaquePixels::Bgra => 1,
-    };
-    run_upload(session, true, move || {
-        let pixels = if stride == 0 {
-            &[][..]
+    let target = Arc::clone(&presenter.0);
+    let vnc = matches!(source, Source::Vnc { .. });
+    let result = run_upload_inner(session, false, vnc, move || {
+        let (pixels, layout, first_row) = match &source {
+            Source::Rdp { image, .. } => (image.data(), OpaquePixels::Rgba, 0),
+            Source::Vnc {
+                pixels,
+                layout,
+                first_row,
+                ..
+            } => (pixels.as_slice(), *layout, *first_row),
+        };
+        let format = match layout {
+            OpaquePixels::Rgba => 0,
+            #[cfg(target_os = "macos")]
+            OpaquePixels::Bgra => 1,
+        };
+        let pixels = if stride == 0 { &[][..] } else { pixels };
+        let stride = if first_row != 0 && stride != 0 {
+            wrap_rows(&mut frame, first_row);
+            0
         } else {
-            framebuffer.as_slice()
+            stride
         };
         presenter.submit_pixels(&mut frame, pixels, stride, format)?;
         Ok(frame)
     })
-    .await
+    .await;
+    // A callback can finish after detach and even a new registration with
+    // the same numeric ID. Never publish or remove a replacement's texture.
+    let mut consumers = CONSUMERS.lock().map_err(|_| ())?;
+    if !consumers
+        .get(&session)
+        .is_some_and(|c| Arc::ptr_eq(c, &target))
+    {
+        return Err(());
+    }
+    if result.is_err() {
+        consumers.remove(&session);
+    }
+    drop(consumers);
+    result
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -356,6 +429,8 @@ mod tests {
     struct Probe {
         calls: AtomicUsize,
         releases: AtomicUsize,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        address: AtomicUsize,
     }
 
     unsafe extern "C" fn submit(context: *mut c_void, frame: *const FrameView) -> bool {
@@ -409,6 +484,319 @@ mod tests {
         let fallback = present(session, frame(2)).await.unwrap();
         assert!(fallback.texture_id.is_none());
         assert_eq!(fallback.rgba, [0, 0, 0, 255, 42, 0, 0, 255]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn wrapped_atlas_preserves_exact_damage_and_row_order() {
+        use crate::desktop_frame::FrameEncoder;
+        for first in 1..13 {
+            let mut encoder = FrameEncoder::new(15, 13);
+            let mut base = encoder.snapshot_source(15, 13, 0);
+            wrap_rows(&mut base, first);
+            assert_eq!(base.tiles.len(), 2);
+            let mut after = base.sequence;
+            for y in 0..13 {
+                for height in 1..=13 - y {
+                    encoder.damage_region(3, y, 7, height);
+                    let mut frame = encoder.snapshot_source(15, 13, after);
+                    after = frame.sequence;
+                    wrap_rows(&mut frame, first);
+                    let mut next = y;
+                    for tile in frame.tiles {
+                        assert_eq!((tile.x, tile.y, tile.width, tile.source_x), (3, next, 7, 3));
+                        assert_eq!(tile.source_y, (next + first) % 13);
+                        assert!(tile.height > 0 && tile.source_y + tile.height <= 13);
+                        next += tile.height;
+                    }
+                    assert_eq!(next, y + height);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn rdp_borrows_the_original_image_and_recovers_on_skipped_or_failed_upload() {
+        use crate::api::desktop::DesktopCursor;
+        use crate::desktop::ImageLease;
+        use crate::desktop_frame::FrameEncoder;
+        use ironrdp::session::image::DecodedImage;
+
+        unsafe extern "C" fn inspect(context: *mut c_void, view: *const FrameView) -> bool {
+            let probe = unsafe { &*context.cast::<Probe>() };
+            let view = unsafe { &*view };
+            let index = probe.calls.fetch_add(1, Ordering::Relaxed);
+            if index == 3 {
+                return view.rgba_len == 0 && view.tile_count == 0 && view.source_stride == 0;
+            }
+            if view.rgba as usize != probe.address.load(Ordering::Relaxed)
+                || view.source_stride != 128
+                || view.rgba_len != 128 * 16
+                || view.pixel_format != 0
+            {
+                return false;
+            }
+            match index {
+                0 | 2 => view.tile_count == 0,
+                1 if view.tile_count == 1 => {
+                    let t = unsafe { &*view.tiles };
+                    (t.x, t.y, t.source_x, t.source_y, t.width, t.height) == (8, 3, 8, 3, 2, 4)
+                }
+                _ => false,
+            }
+        }
+
+        let session = u32::MAX - 2;
+        let mut image = Arc::new(DecodedImage::new_opaque_rgba(32, 16));
+        let probe = Arc::new(Probe::default());
+        let address = image.data().as_ptr() as usize;
+        probe.address.store(address, Ordering::Relaxed);
+        let context = Arc::into_raw(Arc::clone(&probe))
+            .cast_mut()
+            .cast::<c_void>();
+        assert!(pagashell_rdp_texture_attach(
+            session,
+            41,
+            context,
+            Some(inspect),
+            Some(release)
+        ));
+        let mut encoder = FrameEncoder::new(32, 16);
+        async fn upload(
+            encoder: &mut FrameEncoder,
+            image: &Arc<DecodedImage>,
+            after: u32,
+            session: u32,
+        ) -> Result<DesktopFrame, ()> {
+            let mut lease = ImageLease::default();
+            let delivery = lease.snapshot(encoder, image, after, true);
+            let presenter = Presenter::for_session(session).unwrap();
+            let work = present_source(session, presenter, delivery.frame, delivery.source.unwrap());
+            let ((), frame) = tokio::join!(lease.released(), work);
+            frame
+        }
+        let base = upload(&mut encoder, &image, 0, session).await.unwrap();
+        encoder.damage_region(8, 3, 2, 4);
+        let skipped = upload(&mut encoder, &image, base.sequence, session)
+            .await
+            .unwrap();
+        let recovered = upload(&mut encoder, &image, base.sequence, session)
+            .await
+            .unwrap();
+        encoder.cursor(DesktopCursor {
+            kind: 1,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![],
+        });
+        let cursor = upload(&mut encoder, &image, recovered.sequence, session)
+            .await
+            .unwrap();
+        for frame in [&base, &skipped, &recovered, &cursor] {
+            assert_eq!(frame.texture_id, Some(41));
+            assert!(frame.rgba.is_empty() && frame.tiles.is_empty());
+        }
+        assert_eq!(Arc::make_mut(&mut image).data().as_ptr() as usize, address);
+        encoder.damage_region(4, 2, 1, 1);
+        assert!(upload(&mut encoder, &image, cursor.sequence, session)
+            .await
+            .is_err());
+        let cpu = ImageLease::default()
+            .snapshot(&mut encoder, &image, 0, false)
+            .frame;
+        assert!(cpu.texture_id.is_none() && cpu.tiles.is_empty());
+        assert_eq!(cpu.rgba, image.data());
+        assert_eq!(cpu.cursor.unwrap().kind, 1);
+        assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
+        assert!(Presenter::for_session(session).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn timed_out_presenter_keeps_its_own_pixels_until_the_callback_finishes() {
+        use crate::desktop_frame::FrameEncoder;
+        use ironrdp::session::image::DecodedImage;
+
+        struct Slow {
+            resume: std::sync::mpsc::Receiver<()>,
+            done: std::sync::mpsc::Sender<bool>,
+        }
+        unsafe extern "C" fn slow(context: *mut c_void, view: *const FrameView) -> bool {
+            let state = unsafe { &*context.cast::<Slow>() };
+            let view = unsafe { &*view };
+            let resumed = state.resume.recv_timeout(Duration::from_secs(5)).is_ok();
+            let pixels = unsafe { std::slice::from_raw_parts(view.rgba, view.rgba_len) };
+            let _ = state.done.send(resumed && pixels == [0, 0, 0, 255]);
+            true
+        }
+        unsafe extern "C" fn drop_slow(context: *mut c_void) {
+            drop(unsafe { Box::from_raw(context.cast::<Slow>()) });
+        }
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let session = u32::MAX - 3;
+        let context = Box::into_raw(Box::new(Slow { resume: wait, done })).cast::<c_void>();
+        assert!(pagashell_rdp_texture_attach(
+            session,
+            42,
+            context,
+            Some(slow),
+            Some(drop_slow)
+        ));
+        let mut image = Arc::new(DecodedImage::new_opaque_rgba(1, 1));
+        let old = image.data().as_ptr();
+        let mut encoder = FrameEncoder::new(1, 1);
+        let mut lease = crate::desktop::ImageLease::default();
+        let delivery = lease.snapshot(&mut encoder, &image, 0, true);
+        let presenter = Presenter::for_session(session).unwrap();
+        let upload = tokio::spawn(present_source(
+            session,
+            presenter,
+            delivery.frame,
+            delivery.source.unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_millis(200), lease.released())
+            .await
+            .unwrap();
+        assert!(!upload.is_finished());
+        // The protocol can write the next frame while the old upload is live.
+        assert_ne!(old, Arc::make_mut(&mut image).data().as_ptr());
+        drop(image);
+        assert!(upload.await.unwrap().is_err());
+        assert!(Presenter::for_session(session).is_none());
+        resume.send(()).unwrap();
+        assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn vnc_input_and_writes_continue_while_a_texture_is_busy() {
+        use crate::vnc::{
+            self,
+            tests::{next_frame, raw_frame, server},
+        };
+        use tokio::time::timeout;
+
+        struct Gate {
+            state: tokio::sync::mpsc::UnboundedSender<bool>,
+            resume: std::sync::mpsc::Receiver<bool>,
+        }
+        unsafe extern "C" fn hold(context: *mut c_void, view: *const FrameView) -> bool {
+            let gate = unsafe { &*context.cast::<Gate>() };
+            let view = unsafe { &*view };
+            let pixels = unsafe { std::slice::from_raw_parts(view.rgba, view.rgba_len) };
+            let original = pixels.to_vec();
+            let _ = gate.state.send(original.len() == 8);
+            let ok = gate
+                .resume
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or(false);
+            let _ = gate.state.send(pixels == original);
+            ok
+        }
+        unsafe extern "C" fn drop_gate(context: *mut c_void) {
+            drop(unsafe { Box::from_raw(context.cast::<Gate>()) });
+        }
+
+        // A late successful or failed callback must not affect a replacement
+        // with the same texture ID. Also exercise the normal 500 ms timeout.
+        for replaced in [Some(true), Some(false), None] {
+            let (port, commands, mut events, worker) = server(8, false).await;
+            let id = vnc::connect(
+                "127.0.0.1".into(),
+                port,
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            commands
+                .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+                .unwrap();
+            let base = next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+            let (state, mut signals) = tokio::sync::mpsc::unbounded_channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let gate = Box::into_raw(Box::new(Gate {
+                state,
+                resume: wait,
+            }))
+            .cast::<c_void>();
+            assert!(pagashell_rdp_texture_attach(
+                id,
+                44,
+                gate,
+                Some(hold),
+                Some(drop_gate)
+            ));
+            let upload = tokio::spawn(vnc::request_frame(id, 0, Some(id)));
+            assert_eq!(
+                timeout(Duration::from_secs(2), signals.recv())
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            let expected = [0, 0, 255, 255, 0, 255, 0, 255];
+            timeout(Duration::from_millis(350), async {
+                // Verify that the next key reaches the server before upload
+                // finishes and the next pixel write cannot mutate the old view.
+                vnc::input(id, 0, 0xff51, 0, 0, 0, String::new())
+                    .await
+                    .unwrap();
+                loop {
+                    let message = events.recv().await.unwrap();
+                    if message[0] == 4 {
+                        assert_eq!(message, [4, 1, 0, 0, 0, 0, 0xff, 0x51]);
+                        break;
+                    }
+                }
+                commands.send(raw_frame(0, 1, &[255, 0, 0, 0])).unwrap();
+                next_frame(id, base.sequence, &expected).await;
+            })
+            .await
+            .unwrap();
+            assert!(!upload.is_finished());
+            let probe = Arc::new(Probe::default());
+            if let Some(ok) = replaced {
+                pagashell_rdp_texture_detach(id);
+                let context = Arc::into_raw(Arc::clone(&probe))
+                    .cast_mut()
+                    .cast::<c_void>();
+                assert!(pagashell_rdp_texture_attach(
+                    id,
+                    44,
+                    context,
+                    Some(submit),
+                    Some(release)
+                ));
+                resume.send(ok).unwrap();
+            }
+            let recovered = upload.await.unwrap().unwrap().unwrap();
+            assert!(recovered.texture_id.is_none() && recovered.tiles.is_empty());
+            assert_eq!(recovered.rgba, expected);
+            assert_eq!(Presenter::for_session(id).is_some(), replaced.is_some());
+            if replaced.is_none() {
+                resume.send(true).unwrap();
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(2), signals.recv())
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            pagashell_rdp_texture_detach(id);
+            assert_eq!(
+                probe.releases.load(Ordering::Relaxed),
+                usize::from(replaced.is_some())
+            );
+            vnc::disconnect(id).await;
+            drop(commands);
+            worker.await.unwrap();
+        }
     }
 
     unsafe extern "C" fn submit_gpu_ok(

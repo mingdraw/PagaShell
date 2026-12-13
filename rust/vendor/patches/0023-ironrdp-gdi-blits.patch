@@ -1,0 +1,502 @@
+diff --git a/crates/ironrdp-session/src/gdi.rs b/crates/ironrdp-session/src/gdi.rs
+index 9f54e6e..f7da44d 100644
+--- a/crates/ironrdp-session/src/gdi.rs
++++ b/crates/ironrdp-session/src/gdi.rs
+@@ -4,6 +4,7 @@
+ //! repeated UI bitmaps, glyphs, and offscreen window surfaces.
+
+ use std::collections::BTreeMap;
++use std::sync::Arc;
+
+ use ironrdp_core::ReadCursor;
+ use ironrdp_graphics::color_conversion::{rdp_15bit_to_rgb, rdp_16bit_to_rgb};
+@@ -84,7 +85,7 @@ struct ClipBounds {
+ struct CachedBitmap {
+     width: u16,
+     height: u16,
+-    rgba: Vec<u8>,
++    rgba: Arc<Vec<u8>>,
+ }
+
+ #[derive(Clone, Default)]
+@@ -96,12 +97,6 @@ struct CachedGlyph {
+     data: Vec<u8>,
+ }
+
+-struct OffscreenSurface {
+-    width: u16,
+-    height: u16,
+-    rgba: Vec<u8>,
+-}
+-
+ #[derive(Default)]
+ struct DstBltState {
+     left: i16,
+@@ -127,7 +122,7 @@ struct PatBltState {
+     brush_extra: [u8; 7],
+ }
+
+-#[derive(Default)]
++#[derive(Clone, Copy, Default)]
+ struct ScrBltState {
+     left: i16,
+     top: i16,
+@@ -186,13 +181,7 @@ struct MultiOpaqueRectState {
+ #[derive(Default)]
+ struct MemBltState {
+     cache_id: u16,
+-    left: i16,
+-    top: i16,
+-    width: i16,
+-    height: i16,
+-    rop: u8,
+-    src_x: i16,
+-    src_y: i16,
++    blt: ScrBltState,
+     cache_index: u16,
+ }
+
+@@ -284,7 +273,7 @@ pub(crate) struct GdiOrderProcessor {
+     glyph_cache: BTreeMap<(u8, u16), CachedGlyph>,
+     glyph_cache_bytes: usize,
+     frag_cache: BTreeMap<u8, Vec<u8>>,
+-    offscreen: BTreeMap<u16, OffscreenSurface>,
++    offscreen: BTreeMap<u16, CachedBitmap>,
+     offscreen_bytes: usize,
+     active_offscreen: Option<u16>,
+
+@@ -471,10 +460,10 @@ impl GdiOrderProcessor {
+                 self.offscreen_bytes += bytes;
+                 self.offscreen.insert(
+                     bitmap_id,
+-                    OffscreenSurface {
++                    CachedBitmap {
+                         width: cx,
+                         height: cy,
+-                        rgba,
++                        rgba: Arc::new(rgba),
+                     },
+                 );
+                 trace!(bitmap_id, cx, cy, "GDI CreateOffscreenBitmap");
+@@ -775,8 +764,14 @@ impl GdiOrderProcessor {
+             }
+         }
+         self.bitmap_cache_bytes += needed;
+-        self.bitmap_cache
+-            .insert((cache_id, cache_index), CachedBitmap { width, height, rgba });
++        self.bitmap_cache.insert(
++            (cache_id, cache_index),
++            CachedBitmap {
++                width,
++                height,
++                rgba: Arc::new(rgba),
++            },
++        );
+     }
+
+     fn handle_cache_glyph_rev1(&mut self, src: &mut ReadCursor<'_>) {
+@@ -965,17 +960,9 @@ impl GdiOrderProcessor {
+                 if !decode_scrblt(src, field_flags, delta, &mut self.scrblt) {
+                     return false;
+                 }
+-                let (dx, dy, w, h, sx, sy, rop) = (
+-                    self.scrblt.left,
+-                    self.scrblt.top,
+-                    self.scrblt.width,
+-                    self.scrblt.height,
+-                    self.scrblt.src_x,
+-                    self.scrblt.src_y,
+-                    self.scrblt.rop,
+-                );
++                let blt = self.scrblt;
+                 self.with_target(image, damage, |pixels, tw, th| {
+-                    draw_scrblt(pixels, tw, th, dx, dy, w, h, sx, sy, rop, clip)
++                    draw_blt(pixels, tw, th, blt, None, clip)
+                 });
+             }
+             ORDER_LINE_TO => {
+@@ -1065,28 +1052,16 @@ impl GdiOrderProcessor {
+                 }
+                 let cache_id = (self.memblt.cache_id & 0x00FF) as u8;
+                 let cache_index = self.memblt.cache_index;
+-                let (dx, dy, w, h, sx, sy, rop) = (
+-                    self.memblt.left,
+-                    self.memblt.top,
+-                    self.memblt.width,
+-                    self.memblt.height,
+-                    self.memblt.src_x,
+-                    self.memblt.src_y,
+-                    self.memblt.rop,
+-                );
++                let blt = self.memblt.blt;
+                 // cacheId == 0xFF selects the OffscreenBitmapCache surface identified by cacheIndex.
+                 let source = if cache_id == 0xFF {
+-                    self.offscreen
+-                        .get(&cache_index)
+-                        .map(|s| (s.width, s.height, s.rgba.clone()))
++                    self.offscreen.get(&cache_index)
+                 } else {
+-                    self.bitmap_cache
+-                        .get(&(cache_id, cache_index))
+-                        .map(|b| (b.width, b.height, b.rgba.clone()))
++                    self.bitmap_cache.get(&(cache_id, cache_index))
+                 };
+-                if let Some((sw, sh, srgba)) = source {
++                if let Some(bitmap) = source.cloned() {
+                     self.with_target(image, damage, |pixels, tw, th| {
+-                        draw_memblt(pixels, tw, th, dx, dy, w, h, &srgba, sw, sh, sx, sy, rop, clip)
++                        draw_blt(pixels, tw, th, blt, Some(&bitmap), clip)
+                     });
+                 }
+             }
+@@ -1378,7 +1353,9 @@ impl GdiOrderProcessor {
+     {
+         if let Some(offscreen_id) = self.active_offscreen {
+             if let Some(surface) = self.offscreen.get_mut(&offscreen_id) {
+-                let _ = draw(&mut surface.rgba, surface.width, surface.height);
++                // Only a MemBlt from this very surface needs a separate snapshot.
++                let pixels = Arc::make_mut(&mut surface.rgba);
++                let _ = draw(pixels, surface.width, surface.height);
+             }
+             return;
+         }
+@@ -2025,28 +2002,8 @@ fn decode_memblt(src: &mut ReadCursor<'_>, f: u32, delta: bool, s: &mut MemBltSt
+         }
+         s.cache_id = src.read_u16();
+     }
+-    if (f & 0x0002) != 0 && !read_coord(src, delta, &mut s.left) {
+-        return false;
+-    }
+-    if (f & 0x0004) != 0 && !read_coord(src, delta, &mut s.top) {
+-        return false;
+-    }
+-    if (f & 0x0008) != 0 && !read_coord(src, delta, &mut s.width) {
+-        return false;
+-    }
+-    if (f & 0x0010) != 0 && !read_coord(src, delta, &mut s.height) {
+-        return false;
+-    }
+-    if (f & 0x0020) != 0 {
+-        if src.is_empty() {
+-            return false;
+-        }
+-        s.rop = src.read_u8();
+-    }
+-    if (f & 0x0040) != 0 && !read_coord(src, delta, &mut s.src_x) {
+-        return false;
+-    }
+-    if (f & 0x0080) != 0 && !read_coord(src, delta, &mut s.src_y) {
++    // The seven fields between cacheId and cacheIndex match ScrBlt.
++    if !decode_scrblt(src, f >> 1, delta, &mut s.blt) {
+         return false;
+     }
+     if (f & 0x0100) != 0 {
+@@ -2585,21 +2542,22 @@ fn draw_solid_rop(
+     clip: Option<ClipBounds>,
+ ) -> Option<InclusiveRectangle> {
+     let (left, top, right, bottom) = clip_rect(x, y, w, h, tw, th, clip)?;
+-    let stride = usize::from(tw) * 4;
++    let pixels = pixels.as_chunks_mut::<4>().0;
++    let stride = usize::from(tw);
+     for row in top..bottom {
+         let base = row * stride;
+-        for col in left..right {
+-            let off = base + col * 4;
+-            if rop == 0xF0 {
+-                pixels[off] = pat[0];
+-                pixels[off + 1] = pat[1];
+-                pixels[off + 2] = pat[2];
+-                pixels[off + 3] = 255;
+-            } else {
+-                pixels[off] = rop3_byte(rop, pixels[off], 0, pat[0]);
+-                pixels[off + 1] = rop3_byte(rop, pixels[off + 1], 0, pat[1]);
+-                pixels[off + 2] = rop3_byte(rop, pixels[off + 2], 0, pat[2]);
+-                pixels[off + 3] = 255;
++        let span = &mut pixels[base + left..base + right];
++        match rop {
++            0x00 => span.fill([0, 0, 0, 255]),
++            0xFF => span.fill([255; 4]),
++            0xF0 => span.fill([pat[0], pat[1], pat[2], 255]),
++            _ => {
++                for pixel in span {
++                    for i in 0..3 {
++                        pixel[i] = rop3_byte(rop, pixel[i], 0, pat[i]);
++                    }
++                    pixel[3] = 255;
++                }
+             }
+         }
+     }
+@@ -2611,130 +2569,69 @@ fn draw_solid_rop(
+     })
+ }
+
+-#[expect(clippy::too_many_arguments)]
+-fn draw_scrblt(
++fn draw_blt(
+     pixels: &mut [u8],
+     tw: u16,
+     th: u16,
+-    dx: i16,
+-    dy: i16,
+-    w: i16,
+-    h: i16,
+-    sx: i16,
+-    sy: i16,
+-    rop: u8,
++    blt: ScrBltState,
++    source: Option<&CachedBitmap>,
+     clip: Option<ClipBounds>,
+ ) -> Option<InclusiveRectangle> {
+-    let (left, top, right, bottom) = clip_rect(dx, dy, w, h, tw, th, clip)?;
+-    let dx0 = i32::from(dx);
+-    let dy0 = i32::from(dy);
+-    let sx0 = i32::from(sx);
+-    let sy0 = i32::from(sy);
+-    let cw = right - left;
+-    let ch = bottom - top;
+-    let stride = usize::from(tw) * 4;
+-    let tw_i = i32::from(tw);
+-    let th_i = i32::from(th);
+-
+-    // Snapshot the source block first so overlapping scroll copies never corrupt pixels.
+-    let mut snapshot = vec![0u8; cw * ch * 4];
+-    for row in 0..ch {
+-        let src_y = sy0 + ((top + row) as i32 - dy0);
+-        if !(0..th_i).contains(&src_y) {
+-            continue;
+-        }
+-        let s_base = src_y as usize * stride;
+-        let out_base = row * cw * 4;
+-        for col in 0..cw {
+-            let src_x = sx0 + ((left + col) as i32 - dx0);
+-            if !(0..tw_i).contains(&src_x) {
++    let (left, top, right, bottom) = clip_rect(blt.left, blt.top, blt.width, blt.height, tw, th, clip)?;
++    let (sw, sh) = source.map_or((tw, th), |s| (s.width, s.height));
++    let cached = source.map(|s| s.rgba.as_chunks::<4>().0);
++    let pixels = pixels.as_chunks_mut::<4>().0;
++    let width = right - left;
++    let sx = i32::from(blt.src_x) - i32::from(blt.left) + left as i32;
++    let dy = i32::from(blt.src_y) - i32::from(blt.top);
++    let copy_row = blt.rop == 0xCC && sx >= 0 && sx + width as i32 <= i32::from(sw);
++
++    // Walk away from the unread source, including when clipping moves the
++    // first visible row. copy_within handles horizontal overlap for SRCCOPY.
++    for i in 0..bottom - top {
++        let y = if dy < 0 { bottom - 1 - i } else { top + i };
++        let sy = y as i32 + dy;
++        let valid_y = (0..i32::from(sh)).contains(&sy);
++        let dst = y * usize::from(tw) + left;
++        if copy_row && valid_y {
++            let src = sy as usize * usize::from(sw) + sx as usize;
++            let (input, output) = if let Some(bitmap) = cached {
++                (&bitmap[src..src + width], &mut pixels[dst..dst + width])
++            } else if dy == 0 {
++                pixels.copy_within(src..src + width, dst);
++                for pixel in &mut pixels[dst..dst + width] {
++                    pixel[3] = 255;
++                }
+                 continue;
++            } else {
++                // Different scanlines never alias. Copy and force opacity in
++                // one pass, even for a non-opaque source under a software cursor.
++                let [input, output] = pixels.get_disjoint_mut([src..src + width, dst..dst + width]).ok()?;
++                (&*input, output)
++            };
++            for (out, &pixel) in output.iter_mut().zip(input) {
++                *out = (u32::from_le_bytes(pixel) | 0xFF00_0000).to_le_bytes();
+             }
+-            let so = s_base + src_x as usize * 4;
+-            let oo = out_base + col * 4;
+-            snapshot[oo..oo + 4].copy_from_slice(&pixels[so..so + 4]);
+-        }
+-    }
+-
+-    for row in 0..ch {
+-        let dst_base = (top + row) * stride + left * 4;
+-        let snap_base = row * cw * 4;
+-        if rop == 0xCC {
+-            pixels[dst_base..dst_base + cw * 4].copy_from_slice(&snapshot[snap_base..snap_base + cw * 4]);
+-            for px in pixels[dst_base..dst_base + cw * 4].as_chunks_mut::<4>().0 {
+-                px[3] = 255;
+-            }
+-        } else {
+-            for col in 0..cw {
+-                let d_off = dst_base + col * 4;
+-                let s_off = snap_base + col * 4;
+-                pixels[d_off] = rop3_byte(rop, pixels[d_off], snapshot[s_off], 0);
+-                pixels[d_off + 1] = rop3_byte(rop, pixels[d_off + 1], snapshot[s_off + 1], 0);
+-                pixels[d_off + 2] = rop3_byte(rop, pixels[d_off + 2], snapshot[s_off + 2], 0);
+-                pixels[d_off + 3] = 255;
+-            }
+-        }
+-    }
+-
+-    Some(InclusiveRectangle {
+-        left: left as u16,
+-        top: top as u16,
+-        right: (right - 1) as u16,
+-        bottom: (bottom - 1) as u16,
+-    })
+-}
+-
+-#[expect(clippy::too_many_arguments)]
+-fn draw_memblt(
+-    pixels: &mut [u8],
+-    tw: u16,
+-    th: u16,
+-    dx: i16,
+-    dy: i16,
+-    w: i16,
+-    h: i16,
+-    src_rgba: &[u8],
+-    sw: u16,
+-    sh: u16,
+-    sx: i16,
+-    sy: i16,
+-    rop: u8,
+-    clip: Option<ClipBounds>,
+-) -> Option<InclusiveRectangle> {
+-    let (left, top, right, bottom) = clip_rect(dx, dy, w, h, tw, th, clip)?;
+-    let dx0 = i32::from(dx);
+-    let dy0 = i32::from(dy);
+-    let sx0 = i32::from(sx);
+-    let sy0 = i32::from(sy);
+-    let dst_stride = usize::from(tw) * 4;
+-    let src_stride = usize::from(sw) * 4;
+-    let sw_i = i32::from(sw);
+-    let sh_i = i32::from(sh);
+-    for row in top..bottom {
+-        let src_y = sy0 + (row as i32 - dy0);
+-        if !(0..sh_i).contains(&src_y) {
+             continue;
+         }
+-        let s_row = src_y as usize * src_stride;
+-        let d_row = row * dst_stride;
+-        for col in left..right {
+-            let src_x = sx0 + (col as i32 - dx0);
+-            if !(0..sw_i).contains(&src_x) {
++        for j in 0..width {
++            let x = if sx < left as i32 { width - 1 - j } else { j };
++            let src_x = sx + x as i32;
++            let color = if valid_y && (0..i32::from(sw)).contains(&src_x) {
++                let src = sy as usize * usize::from(sw) + src_x as usize;
++                cached.unwrap_or(pixels)[src]
++            } else if cached.is_some() {
++                // A missing MemBlt pixel leaves the destination alone.
+                 continue;
+-            }
+-            let so = s_row + src_x as usize * 4;
+-            let doff = d_row + col * 4;
+-            if rop == 0xCC {
+-                pixels[doff] = src_rgba[so];
+-                pixels[doff + 1] = src_rgba[so + 1];
+-                pixels[doff + 2] = src_rgba[so + 2];
+-                pixels[doff + 3] = 255;
+             } else {
+-                pixels[doff] = rop3_byte(rop, pixels[doff], src_rgba[so], 0);
+-                pixels[doff + 1] = rop3_byte(rop, pixels[doff + 1], src_rgba[so + 1], 0);
+-                pixels[doff + 2] = rop3_byte(rop, pixels[doff + 2], src_rgba[so + 2], 0);
+-                pixels[doff + 3] = 255;
++                // The original ScrBlt snapshot padded missing pixels with zero.
++                [0; 4]
++            };
++            let out = &mut pixels[dst + x];
++            for channel in 0..3 {
++                out[channel] = rop3_byte(blt.rop, out[channel], color[channel], 0);
+             }
++            out[3] = 255;
+         }
+     }
+     Some(InclusiveRectangle {
+@@ -2877,3 +2774,90 @@ fn convert_bottom_up_to_rgba(
+     }
+     Some(rgba)
+ }
++
++#[cfg(test)]
++mod blt_tests {
++    use super::*;
++
++    #[test]
++    fn clipped_blits_match_an_immutable_source_in_every_direction() {
++        let initial: Vec<u8> = (0..9 * 7 * 4).map(|i| (i * 31 + 17) as u8).collect();
++        let cache = CachedBitmap {
++            width: 8,
++            height: 6,
++            rgba: Arc::new(initial[..8 * 6 * 4].iter().map(|b| !b).collect()),
++        };
++        let clip = ClipBounds {
++            left: 1,
++            top: 1,
++            right: 7,
++            bottom: 5,
++        };
++        for source in [None, Some(&cache)] {
++            let (w, h, data) = source.map_or((9, 7, &initial), |s| (s.width as i16, s.height as i16, s.rgba.as_ref()));
++            for (src_x, src_y) in [(0, 0), (2, 2), (0, 1), (2, 1), (1, 0), (1, 2), (-2, -1), (6, 4)] {
++                for rop in 0..=255 {
++                    let blt = ScrBltState {
++                        left: 1,
++                        top: 1,
++                        width: 8,
++                        height: 6,
++                        src_x,
++                        src_y,
++                        rop,
++                    };
++                    let mut actual = initial.clone();
++                    let damage = draw_blt(&mut actual, 9, 7, blt, source, Some(clip)).unwrap();
++                    assert_eq!((damage.left, damage.top, damage.right, damage.bottom), (1, 1, 7, 5));
++                    let mut expected = initial.clone();
++                    for y in 1..=5 {
++                        for x in 1..=7 {
++                            let (sx, sy) = (src_x + x - 1, src_y + y - 1);
++                            let valid = (0..w).contains(&sx) && (0..h).contains(&sy);
++                            if !valid && source.is_some() {
++                                continue;
++                            }
++                            let dst = (y * 9 + x) as usize * 4;
++                            for c in 0..3 {
++                                let color = if valid { data[(sy * w + sx) as usize * 4 + c] } else { 0 };
++                                expected[dst + c] = rop3_byte(rop, initial[dst + c], color, 0);
++                            }
++                            expected[dst + 3] = 255;
++                        }
++                    }
++                    assert_eq!(actual, expected, "src=({src_x},{src_y}) rop={rop} width={w}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn offscreen_self_copy_keeps_source_and_memblt_delta_fields() {
++        let mut gdi = GdiOrderProcessor::new();
++        let mut image = DecodedImage::new_opaque_rgba(5, 1);
++        let data = (0..5u8).flat_map(|i| [i, 0, 0, 255]).collect();
++        gdi.offscreen.insert(
++            7,
++            CachedBitmap {
++                width: 5,
++                height: 1,
++                rgba: Arc::new(data),
++            },
++        );
++        gdi.active_offscreen = Some(7);
++        let palette = Palette::system_default();
++        // Copy four pixels one step right in the same offscreen surface.
++        let first = [
++            1, 0, 9, 13, 255, 1, 255, 0, 1, 0, 0, 0, 4, 0, 1, 0, 204, 0, 0, 0, 0, 7, 0,
++        ];
++        assert!(gdi.process_fast_path_orders(&mut image, &palette, &first).is_empty());
++        // Switch to primary, then reuse the previous cache and size with
++        // signed deltas to destination x and source x.
++        let next = [2, 0, 0, 255, 255, 0x11, 0x42, 0, 255, 1];
++        assert_eq!(gdi.process_fast_path_orders(&mut image, &palette, &next).len(), 1);
++        assert_eq!(
++            image.data().chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
++            [0, 1, 2, 3, 0]
++        );
++    }
++}

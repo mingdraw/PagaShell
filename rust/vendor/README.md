@@ -103,6 +103,63 @@ future IronRDP rebases:
       pixel order, including a bounded JPEG decoder based on `zune-jpeg`.
     - Adds live encoding priorities and compression/quality hints, plus
       ContinuousUpdates and Fence negotiation, messages, and frame counters.
+13. `0013-ironrdp-egfx-avc420-region-conversion.patch` (after patch 0010)
+    - Keeps OpenH264 picture decoding and reference management intact. For
+      sparse AVC420 updates, converts only the affected 2×2 chroma samples
+      to RGBA with the original frame pitch. Other decoders retain the
+      full-picture default. Empty or dense region lists use full conversion.
+14. `0014-vnc-rs-zrle-indexed-rows.patch` (after patch 0012)
+    - Expands packed palette bytes into groups of eight, four or two pixels
+      at the negotiated pixel width. Validates every used index and skips
+      low padding bits at row ends, including partial right-edge tiles. Shares
+      fixed-width pixel fill and indexed expansion in the codec module.
+15. `0015-ironrdp-session-sparse-bitmaps.patch` (after patch 0004)
+    - Preserves separate regions in fast-path and slow-path bitmap updates.
+      Merges consecutive runs without filling gaps, bounds damage output to
+      1,024 entries per update and shares the padded and unpadded raw decoder.
+16. `0016-vnc-rs-tight-hextile-pixels.patch` (after patch 0014)
+    - Uses the shared fill and palette routines for Tight and Hextile.
+      Expands Tight compact RGB directly from the inflate buffer in bounded
+      spans, retaining the four persistent streams and negotiated byte order.
+17. `0017-ironrdp-planar-pixels.patch` (after patches 0013 and 0015)
+    - Expands RDP6 plane runs into bounded scanlines and interleaves the
+      planes directly into opaque RGBA for classic updates, GDI caches and
+      EGFX. Preserves the RGB24 API, source stride, subsampling and row order.
+18. `0018-vnc-rs-zrle-runs.patch` (after patch 0016)
+    - Decodes plain and indexed runs into destination rows at the negotiated
+      pixel width. Reads a compact pixel and its first length byte together,
+      including across a refill. Rejects runs that cross tile boundaries.
+19. `0019-ironrdp-egfx-avc444-rows.patch` (after patch 0017)
+    - Reconstructs AVC444 and AVC444v2 chroma in groups of columns, filters
+      even rows before RGB conversion, and shares the session's bounded AVC
+      output buffer. Preserves cropped edge samples and the hardware path.
+20. `0020-ironrdp-egfx-scroll-and-fill.patch` (after patch 0019)
+    - Moves a single scroll in overlap-safe order and reads across surfaces
+      with the source pitch. Multiple destinations on the same surface retain
+      a bounded snapshot. Fills clipped RGBA spans one row at a time.
+21. `0021-vnc-rs-solid-rectangles.patch` (after patch 0018)
+    - Adds opt-in 32-bit `VncEvent::Fill` for Tight, Hextile and ZRLE.
+      Materializes deferred solid tiles on the first mixed tile, preserving
+      palette, foreground, stream state, wire counters and event order.
+22. `0022-ironrdp-planar-desktop-rows.patch` (after patch 0017)
+    - Validates all RDP6 planes and destination bounds before interleaving
+      into a pitched RGBA desktop. Preserves the buffered path for software
+      cursors and other formats. Recognizes previously validated zero-delta
+      scanlines by exact encoded bytes within one plane.
+23. `0023-ironrdp-gdi-blits.patch` (after patch 0017)
+    - Shares cached and offscreen bitmap storage. Copies screen rows in
+      overlap-safe order, preserving the distinct missing-source behavior of
+      ScrBlt and MemBlt. Compares all 256 raster operations with an immutable
+      source and checks offscreen self-copy and delta-encoded orders.
+24. `0024-ironrdp-session-image-clone.patch` (after patch 0022)
+    - Allows an in-process texture upload to hold the decoded image. An
+      outstanding upload after a timeout keeps its own snapshot when the
+      session next writes to the image.
+25. `0025-vnc-rs-pixel-payload-start.patch` (after patch 0021)
+    - Adds an opt-in event after the validated header of a single pixel
+      rectangle above a configurable size threshold. CopyRect, metadata and
+      multi-rectangle updates are excluded. FrameComplete still follows all
+      decoded pixels and remains the boundary for changing pixel format.
 
 ## Local `netstack-smoltcp` patches (`rust/vendor/netstack-smoltcp/`)
 
@@ -140,5 +197,7 @@ following timings (ms). These cover decoding and the buffer handoff.
 | Direct rows and buffer reuse with miniz_oxide | 37.48 | 41.28 |
 | Direct rows and buffer reuse with zlib-rs 0.6.9 | 39.50 | 40.02 |
 
-Keep the existing miniz_oxide backend: zlib-rs did not offer a clear win on
-this fixture.
+These figures compare standalone builds. Check Cargo feature unification
+before comparing with an application build. On the tested arm64 macOS target,
+`winscard` enables `flate2/zlib` and the application uses the system zlib.
+Use `--features flate2/zlib` in the standalone benchmark for that comparison.

@@ -498,7 +498,9 @@ pub struct GraphicsPipelineClient {
     /// The decoders from `h264_decoder_factory`, one for each other surface sending H.264.
     /// `None` for a surface that couldn't get one, so a start that hangs doesn't block each of its updates.
     surface_h264_decoders: BTreeMap<u16, Option<Box<dyn H264Decoder>>>,
-    avc420_rgba: Vec<u8>,
+    /// Transient output shared by AVC420 and AVC444. The persistent 444
+    /// picture and the compositor retain their own pixels.
+    avc_rgba: Vec<u8>,
     /// Combined AVC444 picture of each surface, kept between updates so a luma-only or
     /// chroma-only update combines with what earlier ones left.
     avc444_frames: BTreeMap<u16, Yuv444Frame>,
@@ -558,7 +560,7 @@ impl GraphicsPipelineClient {
             h264_decoder_factory: None,
             h264_decoder_surface: None,
             surface_h264_decoders: BTreeMap::new(),
-            avc420_rgba: Vec::new(),
+            avc_rgba: Vec::new(),
             avc444_frames: BTreeMap::new(),
             clearcodec_decoder: None,
             clearcodec_pixels: Vec::new(),
@@ -838,7 +840,7 @@ impl GraphicsPipelineClient {
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.
         self.avc444_frames.clear();
-        self.avc420_rgba = Vec::new();
+        self.avc_rgba = Vec::new();
         self.cache_import_attempted = false;
         self.offered_cache_keys = None;
         self.compositor.reset_protocol();
@@ -1238,7 +1240,7 @@ impl GraphicsPipelineClient {
         self.surfaces.clear();
         // The compositor reset below recomputes its budget without them.
         self.avc444_frames.clear();
-        self.avc420_rgba = Vec::new();
+        self.avc_rgba = Vec::new();
         self.pending_gpu_frame = None;
         self.compositor.reset(width, height);
         if output_size.is_some()
@@ -1644,13 +1646,17 @@ impl GraphicsPipelineClient {
         }
     }
 
-    fn decode_avc420(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
-        let mut rgba = core::mem::take(&mut self.avc420_rgba);
-        let result = self.decode_avc420_into(surface_id, dest_rect, bitmap_data, &mut rgba);
+    fn retain_avc_rgba(&mut self, rgba: Vec<u8>) {
         // Retain at most one normal desktop buffer per session across updates.
         if rgba.capacity() <= 72 * 1024 * 1024 {
-            self.avc420_rgba = rgba;
+            self.avc_rgba = rgba;
         }
+    }
+
+    fn decode_avc420(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
+        let mut rgba = core::mem::take(&mut self.avc_rgba);
+        let result = self.decode_avc420_into(surface_id, dest_rect, bitmap_data, &mut rgba);
+        self.retain_avc_rgba(rgba);
         result
     }
 
@@ -1726,7 +1732,7 @@ impl GraphicsPipelineClient {
         };
 
         let (frame_width, frame_height) = decoder
-            .decode_avc420(stream.data, rgba)
+            .decode_avc420_regions(stream.data, rgba, &stream.rectangles)
             .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
 
         // Decoded frame must be at least as large as the destination rectangle.
@@ -2006,6 +2012,7 @@ impl GraphicsPipelineClient {
             frame.apply_auxiliary_view(layout, view, &auxiliary.rectangles);
         }
 
+        let mut data = core::mem::take(&mut self.avc_rgba);
         let mut painted = BTreeSet::new();
         let mut gpu_error = false;
         for rect in main
@@ -2025,7 +2032,7 @@ impl GraphicsPipelineClient {
             if !fresh {
                 continue;
             }
-            let data = frame.to_rgba(&clipped);
+            frame.to_rgba_into(&clipped, &mut data);
             let rect_width = clipped.right - clipped.left;
             if let Some(gpu) = self.gpu_compositor.as_mut() {
                 if gpu.apply_rgba_region(surface_id, &clipped, &data, usize::from(rect_width) * 4, (0, 0)) {
@@ -2046,7 +2053,9 @@ impl GraphicsPipelineClient {
             self.compositor
                 .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
             self.handler.on_bitmap_updated(&update);
+            data = update.data;
         }
+        self.retain_avc_rgba(data);
         if gpu_error {
             self.disable_gpu();
         }
@@ -2125,25 +2134,18 @@ impl GraphicsPipelineClient {
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
 
-        let mut rgb24 = Vec::new();
+        // EGFX Planar is top-down. The separate ALPHA command carries opacity.
+        let mut rgba = Vec::new();
         self.planar_decoder
-            .decode_bitmap_stream_to_rgb24(
+            .decode_bitmap_stream_to_rgba32(
                 bitmap_data,
-                &mut rgb24,
+                &mut rgba,
                 usize::from(dest_width),
                 usize::from(dest_height),
+                false,
             )
             .map_err(|e| pdu_other_err!("Planar decode", source: e))?;
 
-        // The decoder emits RGB24 top-down row-major, which is the order surfaces
-        // are stored in, so no vertical flip is needed.
-        //
-        // Opacity is not carried here. An `RDP6_BITMAP_STREAM` can include an alpha
-        // plane (FormatHeader NA bit clear), but EGFX conveys per-pixel opacity in a
-        // separate `RDPGFX_CODECID_ALPHA` (0x000C) command carrying an
-        // `ALPHACODEC_BITMAP_STREAM` ([MS-RDPEGFX] 2.2.4.3), so a Planar command
-        // contributes color only and the pixels are opaque.
-        let rgba = convert_rgb24_to_rgba(&rgb24);
         if let Some(gpu) = self.gpu_compositor.as_mut() {
             if gpu.apply_rgba_region(surface_id, dest_rect, &rgba, usize::from(dest_width) * 4, (0, 0)) {
                 self.handler.on_compositor_pixels_applied();
@@ -2731,24 +2733,6 @@ fn bitmap_cache_limits(caps: &CodecCapabilities) -> (u16, usize) {
 // Frame Cropping
 // ============================================================================
 
-/// Convert BGRA pixel data to RGBA8888
-///
-/// ClearCodec produces BGRA output per [MS-RDPEGFX 2.2.4.1]. Reorder to
-/// [R, G, B, A] for the uniform `BitmapUpdate` pixel format.
-/// Widen tightly-packed RGB24 to RGBA, marking every pixel opaque.
-///
-/// The RDP 6.0 Planar decoder emits three bytes per pixel; `BitmapUpdate` carries
-/// four. See `decode_planar` for why the alpha byte is synthesized rather than
-/// taken from the stream.
-fn convert_rgb24_to_rgba(src: &[u8]) -> Vec<u8> {
-    debug_assert!(src.len().is_multiple_of(3), "RGB24 input length not aligned to 3 bytes");
-    let mut dst = Vec::with_capacity(src.len() / 3 * 4);
-    for pixel in src.chunks_exact(3) {
-        dst.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
-    }
-    dst
-}
-
 /// Convert uncompressed 32bpp little-endian pixels to RGBA8888
 ///
 /// The wire format for uncompressed graphics is 0xAARRGGBB in a 32-bit
@@ -3197,16 +3181,13 @@ mod tests {
     }
 
     #[test]
-    fn convert_rgb24_to_rgba_widens_and_marks_opaque() {
-        let rgb = vec![
-            0x10, 0x20, 0x30, // R=16, G=32, B=48
-            0x40, 0x50, 0x60, // R=64, G=80, B=96
-        ];
-
-        assert_eq!(
-            convert_rgb24_to_rgba(&rgb),
-            vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]
-        );
+    fn planar_rgba_is_opaque_and_top_down() {
+        let mut rgba = Vec::new();
+        // Two rows of R, G and B with no alpha plane and a padding byte.
+        BitmapStreamDecoder::default()
+            .decode_bitmap_stream_to_rgba32(&[0x20, 0x10, 0x40, 0x20, 0x50, 0x30, 0x60, 0], &mut rgba, 1, 2, false)
+            .unwrap();
+        assert_eq!(rgba, vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
     }
 
     #[test]

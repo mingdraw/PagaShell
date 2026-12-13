@@ -1,4 +1,4 @@
-use super::RectanglePool;
+use super::{RectanglePool, TiledRectangle};
 use crate::{PixelFormat, Rect, VncError, VncEvent};
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -9,11 +9,14 @@ const FOREGROUND: u8 = 4;
 const SUBRECTS: u8 = 8;
 const COLOURED: u8 = 16;
 
-pub(crate) struct Decoder(RectanglePool);
+pub(crate) struct Decoder {
+    pool: RectanglePool,
+    emit_fills: bool,
+}
 
 impl Decoder {
-    pub(crate) fn new(pool: RectanglePool) -> Self {
-        Self(pool)
+    pub(crate) fn new(pool: RectanglePool, emit_fills: bool) -> Self {
+        Self { pool, emit_fills }
     }
 
     pub(crate) async fn decode<S, F, Fut>(
@@ -34,7 +37,8 @@ impl Decoder {
         let width = usize::from(rect.width);
         let height = usize::from(rect.height);
         let stride = width * bpp;
-        let mut pixels = self.0.take(stride * height);
+        let mut image =
+            TiledRectangle::new(&self.pool, stride * height, self.emit_fills && bpp == 4);
         let mut background = None;
         let mut foreground = None;
 
@@ -44,7 +48,9 @@ impl Decoder {
                 let tile_height = (height - y).min(16);
                 let flags = input.read_u8().await?;
                 let start = y * stride + x * bpp;
+                let band_end = (y + tile_height) * stride;
                 if flags & RAW != 0 {
+                    let pixels = image.pixels(band_end);
                     for row in 0..tile_height {
                         let offset = start + row * stride;
                         input
@@ -62,6 +68,15 @@ impl Decoder {
                     background = Some(read_pixel(input, bpp).await?);
                 }
                 let bg = background.ok_or(VncError::InvalidImageData)?;
+                if flags & FOREGROUND != 0 {
+                    foreground = Some(read_pixel(input, bpp).await?);
+                } else if flags & COLOURED != 0 {
+                    foreground = None;
+                }
+                if flags & SUBRECTS == 0 && image.defer(&bg) {
+                    continue;
+                }
+                let pixels = image.pixels(band_end);
                 fill(
                     &mut pixels[start..],
                     stride,
@@ -69,11 +84,6 @@ impl Decoder {
                     tile_height,
                     &bg[..bpp],
                 );
-                if flags & FOREGROUND != 0 {
-                    foreground = Some(read_pixel(input, bpp).await?);
-                } else if flags & COLOURED != 0 {
-                    foreground = None;
-                }
                 if flags & SUBRECTS == 0 {
                     continue;
                 }
@@ -97,7 +107,7 @@ impl Decoder {
                 }
             }
         }
-        output(VncEvent::RawImage(*rect, pixels)).await
+        output(image.event(*rect)).await
     }
 }
 
@@ -110,8 +120,6 @@ async fn read_pixel(input: &mut (impl AsyncRead + Unpin), bpp: usize) -> Result<
 fn fill(pixels: &mut [u8], stride: usize, width: usize, height: usize, color: &[u8]) {
     let row_bytes = width * color.len();
     for y in 0..height {
-        for pixel in pixels[y * stride..y * stride + row_bytes].chunks_exact_mut(color.len()) {
-            pixel.copy_from_slice(color);
-        }
+        super::fill_row(&mut pixels[y * stride..y * stride + row_bytes], color);
     }
 }

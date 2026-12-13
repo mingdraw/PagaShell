@@ -3,7 +3,7 @@
 use ironrdp_egfx::decode::{
     DecodedFrame, DecoderError, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
 };
-use ironrdp_egfx::gpu::HwVideoFrame;
+use ironrdp_egfx::gpu::{ExclusiveRectangle, HwVideoFrame};
 use ironrdp_egfx::pdu::{annex_b_units, avc_to_annex_b_into, is_avc_format};
 
 type OpenNative = Box<dyn Fn() -> DecoderResult<Box<dyn H264Decoder>> + Send>;
@@ -230,6 +230,17 @@ impl H264Decoder for NativeFallback {
         self.decode_with(data, |decoder, bytes| decoder.decode_avc420(bytes, rgba))
     }
 
+    fn decode_avc420_regions(
+        &mut self,
+        data: &[u8],
+        rgba: &mut Vec<u8>,
+        regions: &[ExclusiveRectangle],
+    ) -> DecoderResult<(u32, u32)> {
+        self.decode_with(data, |decoder, bytes| {
+            decoder.decode_avc420_regions(bytes, rgba, regions)
+        })
+    }
+
     fn reset(&mut self) {
         self.waiting_for_idr = false;
         self.refresh_requested = false;
@@ -283,6 +294,73 @@ mod tests {
             96,
         );
         Encoder::new().unwrap().encode(&picture).unwrap().to_vec()
+    }
+
+    #[test]
+    fn avc420_sparse_conversion_matches_full_pictures_across_reference_frames() {
+        let (width, height) = (318usize, 194usize);
+        let mut encoder = Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            openh264::encoder::EncoderConfig::new()
+                .rate_control_mode(openh264::encoder::RateControlMode::Off)
+                .skip_frames(false),
+        )
+        .unwrap();
+        let mut full = OpenH264Decoder::new().unwrap();
+        let mut partial = NativeFallback::new(OpenH264Decoder::new().unwrap(), || {
+            Err(DecoderError::msg("exercise software fallback"))
+        });
+        let mut expected = Vec::new();
+        let mut actual = vec![37; width * height * 4];
+        let rect = |left, top, right, bottom| ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let sparse = [
+            rect(1, 1, 2, 2),
+            rect(17, 5, 103, 32),
+            rect(31, 19, 69, 57),
+            rect(275, 163, 400, 250),
+            rect(330, 210, 340, 220),
+        ];
+        let dense = [rect(0, 0, 318, 194)];
+        for (i, regions) in [sparse.as_slice(), &sparse, &[], &sparse, &dense]
+            .into_iter()
+            .enumerate()
+        {
+            let data = (0..width * height * 3 / 2)
+                .map(|p| (p * 17 + p / 53 + i * 19) as u8)
+                .collect();
+            let picture = YUVBuffer::from_vec(data, width, height);
+            let bytes = encoder.encode(&picture).unwrap().to_vec();
+            let size = full.decode_avc420(&bytes, &mut expected).unwrap();
+            actual.fill(37);
+            assert_eq!(
+                partial
+                    .decode_avc420_regions(&bytes, &mut actual, regions)
+                    .unwrap(),
+                size
+            );
+            assert_eq!(size, (318, 194));
+            if regions.is_empty() || regions.len() == 1 {
+                assert_eq!(expected, actual);
+                continue;
+            }
+            assert_eq!(&actual[width * 100 * 4..width * 101 * 4], &[37; 318 * 4]);
+            for r in regions {
+                for y in usize::from(r.top)..usize::from(r.bottom).min(height) {
+                    let start = (y * width + usize::from(r.left)) * 4;
+                    let end = (y * width + usize::from(r.right).min(width)) * 4;
+                    assert_eq!(
+                        &expected[start..end],
+                        &actual[start..end],
+                        "picture {i}, row {y}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
