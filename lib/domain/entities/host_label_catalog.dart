@@ -10,9 +10,13 @@ const List<int> defaultHostColorValues = <int>[
 /// Normalizes an ARGB integer into an opaque color (`0xFFRRGGBB`).
 int normalizeOpaqueArgb(int value) => 0xFF000000 | (value & 0x00FFFFFF);
 
+final _tagLineBreaks = RegExp(r'[\r\n]+');
+
 /// Normalizes a host tag name by collapsing newlines and trimming whitespace.
 String normalizeHostTagName(String raw) =>
-    raw.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+    raw.contains('\n') || raw.contains('\r')
+    ? raw.replaceAll(_tagLineBreaks, ' ').trim()
+    : raw.trim();
 
 /// Formats an opaque ARGB integer as `#RRGGBB`.
 String formatHexColor(int argb) =>
@@ -74,46 +78,35 @@ class HostLabelCatalog {
     List<int> customColors = const <int>[],
     List<HostTagMeta> tags = const <HostTagMeta>[],
   }) {
-    final defaults = {for (final c in defaultHostColorValues) c};
-    final seenColors = <int>{};
-    final normalizedColors = <int>[];
-    for (final raw in customColors) {
-      final color = normalizeOpaqueArgb(raw);
-      if (defaults.contains(color)) continue;
-      if (seenColors.add(color)) normalizedColors.add(color);
-    }
-
-    final seenTags = <String>{};
-    final normalizedTags = <HostTagMeta>[];
+    final colors = customColors.map(normalizeOpaqueArgb).toSet()
+      ..removeAll(defaultHostColorValues);
+    final byName = <String, HostTagMeta>{};
     for (final entry in tags) {
       final name = normalizeHostTagName(entry.name);
-      if (name.isEmpty || !seenTags.add(name)) continue;
-      final color = entry.colorValue == null
-          ? null
-          : normalizeOpaqueArgb(entry.colorValue!);
-      normalizedTags.add(HostTagMeta(name: name, colorValue: color));
+      if (name.isEmpty) continue;
+      final color = entry.colorValue;
+      byName[name] ??= HostTagMeta(
+        name: name,
+        colorValue: color == null ? null : normalizeOpaqueArgb(color),
+      );
     }
-
-    return HostLabelCatalog._(
-      customColors: List.unmodifiable(normalizedColors),
-      tags: List.unmodifiable(normalizedTags),
-    );
+    return HostLabelCatalog._(List.unmodifiable(colors), byName);
   }
 
-  const HostLabelCatalog._({required this.customColors, required this.tags})
-    : _byConst = true;
+  // 插入顺序也是界面与序列化的顺序。只读索引可在仅修改色板时共享。
+  HostLabelCatalog._(this.customColors, this._byName)
+    : tags = List.unmodifiable(_byName.values);
 
   /// Creates an empty catalog safely as a const expression.
   const HostLabelCatalog.empty()
     : customColors = const <int>[],
       tags = const <HostTagMeta>[],
-      _byConst = true;
+      _byName = const {};
 
   final List<int> customColors;
   final List<HostTagMeta> tags;
-  // Keeps const constructor usable as default field/param value.
-  // ignore: unused_field
-  final bool _byConst;
+  final Map<String, HostTagMeta> _byName;
+  Iterable<String> get tagNames => _byName.keys;
 
   /// All available palette colors: built-in defaults followed by custom colors.
   List<int> get allColors =>
@@ -126,81 +119,53 @@ class HostLabelCatalog {
   }
 
   /// Returns the optional soft pill tint configured for [name], or null.
-  int? tagColorOf(String name) {
-    final normalized = normalizeHostTagName(name);
-    if (normalized.isEmpty) return null;
-    for (final entry in tags) {
-      if (entry.name == normalized) return entry.colorValue;
-    }
-    return null;
-  }
+  int? tagColorOf(String name) =>
+      _byName[normalizeHostTagName(name)]?.colorValue;
 
   HostLabelCatalog withCustomColorAdded(int colorValue) {
     final normalized = normalizeOpaqueArgb(colorValue);
     if (containsColor(normalized)) return this;
-    return HostLabelCatalog(
-      customColors: [...customColors, normalized],
-      tags: tags,
+    return HostLabelCatalog._(
+      List.unmodifiable([...customColors, normalized]),
+      _byName,
     );
   }
 
   /// Replaces [oldColor] in [customColors] with [newColor] and updates any
   /// tag references from [oldColor] to [newColor].
-  HostLabelCatalog withCustomColorUpdated(int oldColor, int newColor) {
-    final normalizedOld = normalizeOpaqueArgb(oldColor);
-    final normalizedNew = normalizeOpaqueArgb(newColor);
-    if (defaultHostColorValues.contains(normalizedOld)) return this;
-    if (normalizedOld == normalizedNew) return this;
-    final index = customColors.indexOf(normalizedOld);
-    if (index < 0) return this;
-
-    final nextColors = <int>[];
-    final seen = <int>{};
-    for (var i = 0; i < customColors.length; i++) {
-      final candidate = i == index ? normalizedNew : customColors[i];
-      if (!defaultHostColorValues.contains(candidate) && seen.add(candidate)) {
-        nextColors.add(candidate);
-      }
-    }
-
-    final nextTags = [
-      for (final tag in tags)
-        tag.colorValue == normalizedOld
-            ? tag.copyWith(colorValue: normalizedNew)
-            : tag,
-    ];
-    return HostLabelCatalog(customColors: nextColors, tags: nextTags);
-  }
+  HostLabelCatalog withCustomColorUpdated(int oldColor, int newColor) =>
+      _replaceColor(
+        normalizeOpaqueArgb(oldColor),
+        normalizeOpaqueArgb(newColor),
+      );
 
   /// Removes [colorValue] from [customColors] and clears tag references to it.
-  HostLabelCatalog withCustomColorRemoved(int colorValue) {
-    final normalized = normalizeOpaqueArgb(colorValue);
-    if (!customColors.contains(normalized)) return this;
-    final nextColors = [
-      for (final color in customColors)
-        if (color != normalized) color,
-    ];
-    final nextTags = [
-      for (final tag in tags)
-        tag.colorValue == normalized ? tag.copyWith(colorValue: null) : tag,
-    ];
-    return HostLabelCatalog(customColors: nextColors, tags: nextTags);
+  HostLabelCatalog withCustomColorRemoved(int colorValue) =>
+      _replaceColor(normalizeOpaqueArgb(colorValue), null);
+
+  HostLabelCatalog _replaceColor(int old, int? replacement) {
+    if (old == replacement || !customColors.contains(old)) return this;
+    return HostLabelCatalog(
+      customColors: [
+        for (final color in customColors)
+          if (color != old) color else ?replacement,
+      ],
+      tags: [
+        for (final tag in tags)
+          tag.colorValue == old ? tag.copyWith(colorValue: replacement) : tag,
+      ],
+    );
   }
 
   HostLabelCatalog withTagsEnsured(Iterable<String> names) {
-    final existing = {for (final t in tags) t.name};
-    final added = <HostTagMeta>[];
+    final added = <String, HostTagMeta>{};
     for (final raw in names) {
       final name = normalizeHostTagName(raw);
-      if (name.isEmpty || existing.contains(name)) continue;
-      existing.add(name);
-      added.add(HostTagMeta(name: name));
+      if (name.isEmpty || _byName.containsKey(name)) continue;
+      added[name] ??= HostTagMeta(name: name);
     }
     if (added.isEmpty) return this;
-    return HostLabelCatalog(
-      customColors: customColors,
-      tags: [...tags, ...added],
-    );
+    return HostLabelCatalog._(customColors, {..._byName, ...added});
   }
 
   HostLabelCatalog withTagColor(String name, int? colorValue) {
@@ -209,23 +174,9 @@ class HostLabelCatalog {
     final normalizedColor = colorValue == null
         ? null
         : normalizeOpaqueArgb(colorValue);
-    final index = tags.indexWhere((t) => t.name == normalizedName);
-    if (index < 0) {
-      return HostLabelCatalog(
-        customColors: customColors,
-        tags: [
-          ...tags,
-          HostTagMeta(name: normalizedName, colorValue: normalizedColor),
-        ],
-      );
-    }
-    if (tags[index].colorValue == normalizedColor) return this;
-    final nextTags = [...tags];
-    nextTags[index] = HostTagMeta(
-      name: normalizedName,
-      colorValue: normalizedColor,
-    );
-    return HostLabelCatalog(customColors: customColors, tags: nextTags);
+    final tag = HostTagMeta(name: normalizedName, colorValue: normalizedColor);
+    if (_byName[normalizedName] == tag) return this;
+    return HostLabelCatalog._(customColors, {..._byName, normalizedName: tag});
   }
 
   /// Renames [oldName] to [newName]. If [newName] already exists, merges them:
@@ -235,49 +186,31 @@ class HostLabelCatalog {
     final to = normalizeHostTagName(newName);
     if (from.isEmpty || to.isEmpty || from == to) return this;
 
-    final fromIndex = tags.indexWhere((t) => t.name == from);
-    final toIndex = tags.indexWhere((t) => t.name == to);
-    if (fromIndex < 0 && toIndex < 0) {
-      return HostLabelCatalog(
-        customColors: customColors,
-        tags: [
-          ...tags,
-          HostTagMeta(name: to),
-        ],
-      );
-    }
-    if (fromIndex < 0) return this;
-
-    final fromMeta = tags[fromIndex];
-    final nextTags = <HostTagMeta>[];
-    if (toIndex < 0) {
-      for (var i = 0; i < tags.length; i++) {
-        nextTags.add(i == fromIndex ? fromMeta.copyWith(name: to) : tags[i]);
-      }
-    } else {
-      final toMeta = tags[toIndex];
-      final mergedColor = toMeta.colorValue ?? fromMeta.colorValue;
-      for (var i = 0; i < tags.length; i++) {
-        if (i == fromIndex) continue;
-        nextTags.add(
-          i == toIndex
-              ? HostTagMeta(name: to, colorValue: mergedColor)
-              : tags[i],
-        );
-      }
-    }
-    return HostLabelCatalog(customColors: customColors, tags: nextTags);
+    final source = _byName[from];
+    if (source == null) return withTagsEnsured([to]);
+    final target = _byName[to];
+    final merged = HostTagMeta(
+      name: to,
+      colorValue: target?.colorValue ?? source.colorValue,
+    );
+    // 合并保留目标的位置，普通改名保留源的位置。
+    final replace = target == null ? from : to;
+    return HostLabelCatalog._(customColors, {
+      for (final tag in tags)
+        if (tag.name == replace)
+          to: merged
+        else if (tag.name != from)
+          tag.name: tag,
+    });
   }
 
   HostLabelCatalog withTagRemoved(String name) {
     final normalized = normalizeHostTagName(name);
-    if (normalized.isEmpty) return this;
-    final nextTags = [
-      for (final tag in tags)
-        if (tag.name != normalized) tag,
-    ];
-    if (nextTags.length == tags.length) return this;
-    return HostLabelCatalog(customColors: customColors, tags: nextTags);
+    if (!_byName.containsKey(normalized)) return this;
+    return HostLabelCatalog._(
+      customColors,
+      Map.of(_byName)..remove(normalized),
+    );
   }
 
   Map<String, Object?> toJson() => {
@@ -288,25 +221,17 @@ class HostLabelCatalog {
   static HostLabelCatalog fromJson(Object? json) {
     if (json is! Map) return const HostLabelCatalog.empty();
     final rawColors = json['customColors'];
-    final parsedColors = <int>[];
-    if (rawColors is List) {
-      for (final item in rawColors) {
-        if (item is int) {
-          parsedColors.add(item);
-        } else if (item is num) {
-          parsedColors.add(item.toInt());
-        }
-      }
-    }
     final rawTags = json['tags'];
-    final parsedTags = <HostTagMeta>[];
-    if (rawTags is List) {
-      for (final item in rawTags) {
-        final meta = HostTagMeta.fromJson(item);
-        if (meta != null) parsedTags.add(meta);
-      }
-    }
-    return HostLabelCatalog(customColors: parsedColors, tags: parsedTags);
+    return HostLabelCatalog(
+      customColors: [
+        if (rawColors is List)
+          for (final color in rawColors.whereType<num>()) color.toInt(),
+      ],
+      tags: [
+        if (rawTags is List)
+          for (final item in rawTags) ?HostTagMeta.fromJson(item),
+      ],
+    );
   }
 
   static bool _listsEqual<T>(List<T> a, List<T> b) {

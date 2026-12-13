@@ -29,6 +29,7 @@ import '../components/connection_tree_select_popup.dart';
 import '../components/export_file.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
+import '../shell/session_presentation.dart';
 import '../theme/app_theme.dart';
 import 'identity_edit_dialog.dart';
 import 'public_key_deploy_dialog.dart';
@@ -364,12 +365,11 @@ class _PublicKeyDeployCenterPanelState
       .toList(growable: false);
 
   Identity? _selectedLocalIdentity() {
-    final id = _selectedIdentityId;
-    if (id == null) return null;
-    for (final identity in _localPrivateKeyIdentities()) {
-      if (identity.id == id) return identity;
-    }
-    return null;
+    final identity = _identityController.byId(_selectedIdentityId);
+    return identity?.serviceType == ServiceType.ssh &&
+            identity?.authType == AuthType.privateKey
+        ? identity
+        : null;
   }
 
   List<Host> _sshHosts() => _hostController.sorted
@@ -377,12 +377,8 @@ class _PublicKeyDeployCenterPanelState
       .toList(growable: false);
 
   Host? _selectedSourceHost() {
-    final id = _selectedSourceHostId;
-    if (id == null) return null;
-    for (final host in _sshHosts()) {
-      if (host.id == id) return host;
-    }
-    return null;
+    final host = _hostController.byId(_selectedSourceHostId);
+    return host?.isDesktop == false ? host : null;
   }
 
   String? _jumpGatewayLabel(Host host) {
@@ -391,9 +387,9 @@ class _PublicKeyDeployCenterPanelState
     if (!Get.isRegistered<GatewayController>()) {
       return '经网关'.tr;
     }
-    final chain = describeGatewayChain(
+    final chain = describeGatewayChainById(
       gatewayId,
-      Get.find<GatewayController>().hosts,
+      Get.find<GatewayController>().entriesById,
     );
     return chain.error?.tr ?? '经 @gateway'.trParams({'gateway': chain.label});
   }
@@ -734,7 +730,8 @@ class _PublicKeyDeployCenterPanelState
       bool visible,
       bool ancestorMatches,
     ) {
-      for (final node in tree?.childrenOf(parentId) ?? const <HostTreeNode>[]) {
+      for (final node
+          in tree?.orderedChildren(parentId) ?? const <HostTreeNode>[]) {
         if (node.folder case final folder?) {
           final expanded = searching
               ? !_collapsedSearchTargetFolders.contains(folder.id)
@@ -815,17 +812,11 @@ class _PublicKeyDeployCenterPanelState
       _deployController.activeRunIdentityId.value;
       _deployController.activeRunSourceHostId.value;
       _deployController.activeRunRemoteKeyFileName.value;
-      _deployController.activeRunTargetIds.length;
-      _deployController.activeRunResults.length;
 
       final localIdentities = _localPrivateKeyIdentities();
-      final selectedIdentity = localIdentities.firstWhereOrNull(
-        (identity) => identity.id == _selectedIdentityId,
-      );
+      final selectedIdentity = _selectedLocalIdentity();
       final sshHosts = _sshHosts();
-      final selectedSourceHost = sshHosts.firstWhereOrNull(
-        (host) => host.id == _selectedSourceHostId,
-      );
+      final selectedSourceHost = _selectedSourceHost();
       final availableTargets = _availableTargets(sshHosts);
       final availableById = <String, Host>{
         for (final host in availableTargets) host.id: host,
@@ -844,9 +835,7 @@ class _PublicKeyDeployCenterPanelState
       );
       final showRunResults = deploying || matchesCurrentRun;
       final runResults = showRunResults
-          ? Map<String, TargetDeployResult>.of(
-              _deployController.activeRunResults,
-            )
+          ? _deployController.activeRunResults
           : const <String, TargetDeployResult>{};
       final runMode = showRunResults
           ? (_deployController.activeRunMode.value ?? _mode)
@@ -855,34 +844,18 @@ class _PublicKeyDeployCenterPanelState
           ? _deployController.activeRunRemoteKeyFileName.value
           : null;
 
-      var deployedCount = 0;
-      var existingCount = 0;
-      var failedCount = 0;
-      var cancelledCount = 0;
-      var completedCount = 0;
-      for (final result in runResults.values) {
-        if (result.isFinished) completedCount++;
-        if (result.phase == TargetDeployPhase.failed ||
-            result.hasPostDeployError) {
-          failedCount++;
-        } else if (result.phase == TargetDeployPhase.deployed) {
-          deployedCount++;
-        } else if (result.phase == TargetDeployPhase.alreadyPresent) {
-          existingCount++;
-        } else if (result.phase == TargetDeployPhase.cancelled) {
-          cancelledCount++;
-        }
-      }
-      final totalRunCount = showRunResults
-          ? _deployController.totalRunTargetCount
-          : 0;
-      final succeededCount = deployedCount + existingCount;
+      final failedCount = _deployController.failedRunTargetCount;
+      final cancelledCount = _deployController.cancelledRunTargetCount;
+      final succeededCount = _deployController.succeededRunTargetCount;
+      final totalRunCount = runResults.length;
 
-      final retryTargets = (!deploying && matchesCurrentRun)
+      final retryTargets =
+          (!deploying &&
+              matchesCurrentRun &&
+              _deployController.retryableRunTargetCount > 0)
           ? [
-              for (final id in _deployController.activeRunTargetIds)
-                if ((_deployController.activeRunResults[id]?.needsRetry ??
-                        false) &&
+              for (final MapEntry(key: id, value: result) in runResults.entries)
+                if (result.needsRetry &&
                     (_mode != PublicKeySourceMode.remoteHost ||
                         id != _selectedSourceHostId))
                   ?availableById[id],
@@ -901,7 +874,7 @@ class _PublicKeyDeployCenterPanelState
       final (statusLabel, statusColor) = deploying
           ? (
               '部署中 · @done/@total'.trParams({
-                'done': '$completedCount',
+                'done': '${_deployController.completedRunTargetCount}',
                 'total': '$totalRunCount',
               }),
               StatusColors.connecting,
@@ -990,10 +963,12 @@ class _PublicKeyDeployCenterPanelState
                     runResults: runResults,
                     runMode: runMode,
                     runRemoteFileName: runRemoteFileName,
-                    deployedCount: deployedCount,
-                    existingCount: existingCount,
+                    deployedCount: _deployController.deployedRunTargetCount,
+                    existingCount: _deployController.existingRunTargetCount,
                     failedCount: failedCount,
-                    cancelledCount: cancelledCount,
+                    // 验证失败后取消的目标已归入失败，徽标不重复计数。
+                    cancelledCount:
+                        _deployController.retryableRunTargetCount - failedCount,
                   );
 
                   if (isWide) {
@@ -1018,14 +993,19 @@ class _PublicKeyDeployCenterPanelState
                     );
                   }
 
-                  return SingleChildScrollView(
+                  return CustomScrollView(
                     key: const ValueKey('deploy-center-narrow-scroll'),
                     controller: _narrowScroll,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: 12,
-                      children: [sourceCard, policyCard, targetsCard],
-                    ),
+                    slivers: [
+                      for (final card in [sourceCard, policyCard])
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: card,
+                          ),
+                        ),
+                      targetsCard,
+                    ],
                   );
                 },
               ),
@@ -1054,39 +1034,11 @@ class _PublicKeyDeployCenterPanelState
         alignment: WrapAlignment.spaceBetween,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              AppIcon(AppIcons.shieldKey, size: 18, color: colors.primary),
-              Text(
-                '公钥部署'.tr,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              shadcn.OutlineBadge(
-                key: const ValueKey('deploy-center-status-badge'),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      key: const ValueKey('deploy-center-status-dot'),
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: statusColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(statusLabel),
-                  ],
-                ),
-              ),
-            ],
+          WorkspaceCenter.deploy.panelHeading(
+            statusLabel,
+            statusColor,
+            dotKey: const ValueKey('deploy-center-status-dot'),
+            iconColor: colors.primary,
           ),
           Wrap(
             spacing: 8,
@@ -1341,10 +1293,10 @@ class _PublicKeyDeployCenterPanelState
           showLabel: false,
           initialValue: selectedIdentity?.id,
           items: [
-            for (final identity in localIdentities)
+            if (selectedIdentity != null)
               AppSelectOption(
-                value: identity.id,
-                child: identityLabel(identity),
+                value: selectedIdentity.id,
+                child: identityLabel(selectedIdentity),
               ),
           ],
           popupBuilder: (_) => ConnectionTreeSelectPopup.identities(
@@ -1464,8 +1416,11 @@ class _PublicKeyDeployCenterPanelState
             showLabel: false,
             initialValue: selectedSourceHost?.id,
             items: [
-              for (final host in sshHosts)
-                AppSelectOption(value: host.id, child: sourceLabel(host)),
+              if (selectedSourceHost != null)
+                AppSelectOption(
+                  value: selectedSourceHost.id,
+                  child: sourceLabel(selectedSourceHost),
+                ),
             ],
             popupBuilder: (_) => ConnectionTreeSelectPopup.sshServices(
               keyPrefix: 'deploy-source-host',
@@ -1699,18 +1654,30 @@ class _PublicKeyDeployCenterPanelState
     required int cancelledCount,
   }) {
     final Widget listBody;
-    if (targetTree.targetIds.isEmpty) {
+    final empty = targetTree.matchingTargetIds.isEmpty;
+    if (empty) {
+      final noHosts = targetTree.targetIds.isEmpty;
       listBody = Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
+        padding: EdgeInsets.symmetric(
+          horizontal: 20,
+          vertical: noHosts ? 36 : 32,
+        ),
         child: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             spacing: 8,
             children: [
-              AppIcon(AppIcons.server, size: 22, color: colors.mutedForeground),
+              if (noHosts)
+                AppIcon(
+                  AppIcons.server,
+                  size: 22,
+                  color: colors.mutedForeground,
+                ),
               Text(
-                _mode == PublicKeySourceMode.remoteHost &&
-                        _selectedSourceHostId != null
+                !noHosts
+                    ? '没有匹配的目标 SSH 服务'.tr
+                    : _mode == PublicKeySourceMode.remoteHost &&
+                          _selectedSourceHostId != null
                     ? '没有其他可部署的目标 SSH 服务'.tr
                     : '暂无可部署的 SSH 服务'.tr,
                 textAlign: TextAlign.center,
@@ -1720,26 +1687,13 @@ class _PublicKeyDeployCenterPanelState
           ),
         ),
       );
-    } else if (targetTree.matchingTargetIds.isEmpty) {
-      listBody = Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
-        child: Center(
-          child: Text(
-            '没有匹配的目标 SSH 服务'.tr,
-            style: TextStyle(fontSize: 13, color: colors.mutedForeground),
-          ),
-        ),
-      );
     } else {
       final rows = targetTree.rows;
       final indexByItem = <HostTreeItem, int>{
         for (var index = 0; index < rows.length; index++)
           rows[index].item: index,
       };
-      listBody = ListView.separated(
-        controller: expandList ? _targetsScroll : null,
-        shrinkWrap: !expandList,
-        physics: expandList ? null : const NeverScrollableScrollPhysics(),
+      listBody = SliverList.separated(
         itemCount: rows.length,
         findItemIndexCallback: (key) =>
             key is ValueKey<HostTreeItem> ? indexByItem[key.value] : null,
@@ -1798,161 +1752,185 @@ class _PublicKeyDeployCenterPanelState
       );
     }
 
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: expandList ? MainAxisSize.max : MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      '目标 SSH 服务'.tr,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
+    final decoration = BoxDecoration(
+      color: AppTheme.surface(context),
+      border: Border.all(color: AppTheme.border(context)),
+      borderRadius: BorderRadius.circular(10),
+    );
+    final header = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '目标 SSH 服务'.tr,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
                     ),
-                    shadcn.OutlineBadge(
-                      child: Text(
-                        '已选 @count 台'.trParams({
-                          'count': '${selectedTargets.length}',
+                  ),
+                  shadcn.OutlineBadge(
+                    child: Text(
+                      '已选 @count 台'.trParams({
+                        'count': '${selectedTargets.length}',
+                      }),
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                  ),
+                  if (showRunResults) ...[
+                    if (deployedCount > 0)
+                      _ResultCountPill(
+                        color: StatusColors.ready,
+                        label: '已部署 @count'.trParams({
+                          'count': '$deployedCount',
                         }),
-                        style: const TextStyle(fontSize: 11),
                       ),
-                    ),
-                    if (showRunResults) ...[
-                      if (deployedCount > 0)
-                        _ResultCountPill(
-                          color: StatusColors.ready,
-                          label: '已部署 @count'.trParams({
-                            'count': '$deployedCount',
-                          }),
-                        ),
-                      if (existingCount > 0)
-                        _ResultCountPill(
-                          color: StatusColors.ready,
-                          label: '已存在 @count'.trParams({
-                            'count': '$existingCount',
-                          }),
-                        ),
-                      if (failedCount > 0)
-                        _ResultCountPill(
-                          color: StatusColors.failed,
-                          label: '失败 @count'.trParams({
-                            'count': '$failedCount',
-                          }),
-                        ),
-                      if (cancelledCount > 0)
-                        _ResultCountPill(
-                          color: StatusColors.closed,
-                          label: '已取消 @count'.trParams({
-                            'count': '$cancelledCount',
-                          }),
-                        ),
-                      if (!deploying)
-                        shadcn.GhostButton(
-                          key: const ValueKey('deploy-clear-results'),
-                          size: shadcn.ButtonSize.small,
-                          density: shadcn.ButtonDensity.compact,
-                          onPressed: () {
-                            _deployController.clearActiveRunResults();
-                            setState(() => _deployError = null);
-                          },
-                          child: Text(
-                            '清空结果'.tr,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colors.mutedForeground,
-                            ),
+                    if (existingCount > 0)
+                      _ResultCountPill(
+                        color: StatusColors.ready,
+                        label: '已存在 @count'.trParams({
+                          'count': '$existingCount',
+                        }),
+                      ),
+                    if (failedCount > 0)
+                      _ResultCountPill(
+                        color: StatusColors.failed,
+                        label: '失败 @count'.trParams({'count': '$failedCount'}),
+                      ),
+                    if (cancelledCount > 0)
+                      _ResultCountPill(
+                        color: StatusColors.closed,
+                        label: '已取消 @count'.trParams({
+                          'count': '$cancelledCount',
+                        }),
+                      ),
+                    if (!deploying)
+                      shadcn.GhostButton(
+                        key: const ValueKey('deploy-clear-results'),
+                        size: shadcn.ButtonSize.small,
+                        density: shadcn.ButtonDensity.compact,
+                        onPressed: () {
+                          _deployController.clearActiveRunResults();
+                          setState(() => _deployError = null);
+                        },
+                        child: Text(
+                          '清空结果'.tr,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colors.mutedForeground,
                           ),
                         ),
-                    ],
+                      ),
                   ],
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  shadcn.GhostButton(
+                    key: const ValueKey('deploy-targets-select-all'),
+                    size: shadcn.ButtonSize.small,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: deploying || targetTree.matchingTargetIds.isEmpty
+                        ? null
+                        : () => setState(() {
+                            _selectedTargetIds.addAll(
+                              targetTree.matchingTargetIds,
+                            );
+                          }),
+                    child: Text('全选'.tr),
+                  ),
+                  const SizedBox(width: 4),
+                  shadcn.GhostButton(
+                    key: const ValueKey('deploy-targets-clear'),
+                    size: shadcn.ButtonSize.small,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: deploying || _selectedTargetIds.isEmpty
+                        ? null
+                        : () => setState(_selectedTargetIds.clear),
+                    child: Text('清空'.tr),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+          child: SizedBox(
+            height: AppTheme.inputCompactMinHeight,
+            child: shadcn.TextField(
+              key: const ValueKey('deploy-target-search'),
+              controller: _targetSearch,
+              enabled: !deploying,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              placeholder: Text(
+                '搜索目录、服务名称、地址或用户名'.tr,
+                style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
+              ),
+              style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
+              features: [
+                const shadcn.InputFeature.leading(
+                  AppIcon(AppIcons.search, size: 13),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    shadcn.GhostButton(
-                      key: const ValueKey('deploy-targets-select-all'),
-                      size: shadcn.ButtonSize.small,
+                if (_query.isNotEmpty)
+                  shadcn.InputFeature.trailing(
+                    AppIconButton(
+                      icon: const AppIcon(AppIcons.x, size: 12),
+                      semanticLabel: '清空搜索'.tr,
                       density: shadcn.ButtonDensity.compact,
-                      onPressed:
-                          deploying || targetTree.matchingTargetIds.isEmpty
-                          ? null
-                          : () => setState(() {
-                              _selectedTargetIds.addAll(
-                                targetTree.matchingTargetIds,
-                              );
-                            }),
-                      child: Text('全选'.tr),
+                      onPressed: _targetSearch.clear,
                     ),
-                    const SizedBox(width: 4),
-                    shadcn.GhostButton(
-                      key: const ValueKey('deploy-targets-clear'),
-                      size: shadcn.ButtonSize.small,
-                      density: shadcn.ButtonDensity.compact,
-                      onPressed: deploying || _selectedTargetIds.isEmpty
-                          ? null
-                          : () => setState(_selectedTargetIds.clear),
-                      child: Text('清空'.tr),
-                    ),
-                  ],
-                ),
+                  ),
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-            child: SizedBox(
-              height: AppTheme.inputCompactMinHeight,
-              child: shadcn.TextField(
-                key: const ValueKey('deploy-target-search'),
-                controller: _targetSearch,
-                enabled: !deploying,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                placeholder: Text(
-                  '搜索目录、服务名称、地址或用户名'.tr,
-                  style: const TextStyle(
-                    fontSize: AppTheme.inputCompactFontSize,
-                  ),
-                ),
-                style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-                features: [
-                  const shadcn.InputFeature.leading(
-                    AppIcon(AppIcons.search, size: 13),
-                  ),
-                  if (_query.isNotEmpty)
-                    shadcn.InputFeature.trailing(
-                      AppIconButton(
-                        icon: const AppIcon(AppIcons.x, size: 12),
-                        semanticLabel: '清空搜索'.tr,
-                        density: shadcn.ButtonDensity.compact,
-                        onPressed: _targetSearch.clear,
-                      ),
-                    ),
-                ],
-              ),
-            ),
+        ),
+        Container(height: 1, color: AppTheme.border(context)),
+      ],
+    );
+    // 窄窗与来源、策略共用一个视口，避免 shrinkWrap 提前构建所有目标。
+    if (!expandList) {
+      return DecoratedSliver(
+        decoration: decoration,
+        sliver: SliverPadding(
+          padding: decoration.padding,
+          sliver: SliverMainAxisGroup(
+            slivers: [
+              SliverToBoxAdapter(child: header),
+              if (empty) SliverToBoxAdapter(child: listBody) else listBody,
+            ],
           ),
-          Container(height: 1, color: AppTheme.border(context)),
-          if (expandList) Expanded(child: listBody) else listBody,
+        ),
+      );
+    }
+    return Container(
+      decoration: decoration,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          header,
+          Expanded(
+            child: empty
+                ? listBody
+                : CustomScrollView(
+                    controller: _targetsScroll,
+                    slivers: [listBody],
+                  ),
+          ),
         ],
       ),
     );

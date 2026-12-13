@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:get/get.dart';
 
-import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/entities/host.dart';
@@ -12,15 +11,31 @@ import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
+import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
 import '../ai/ssh_ops_tools.dart';
+import '../ai/ssh_tool_schema.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
+
+typedef _ToolOutcome = ({McpToolResult result, String note});
+
+_ToolOutcome _toolError(String text, String note) =>
+    (result: McpToolResult(text: text, isError: true), note: note);
+
+_ToolOutcome _fileFailure(RemoteFileOpsException error, String path) =>
+    _toolError(
+      encodeRemoteFileToolError(error, path),
+      '${error.error.name}: $path',
+    );
+
+_ToolOutcome _toolJson(Map<String, Object?> data, String note) =>
+    (result: McpToolResult(text: jsonEncode(data)), note: note);
 
 /// 将 MCP 工具、资源和提示词映射到 PagaShell 的实时 SSH 会话与安全运维能力。
 ///
@@ -84,263 +99,134 @@ class McpToolExecutor implements McpServerDelegate {
     openWorldHint: true,
   );
 
-  static Map<String, Object?> _sessionSchema({
-    Map<String, Object?> properties = const {},
-    List<String> required = const [],
-  }) => {
-    'type': 'object',
-    'properties': {
-      'session_id': {
-        'type': 'string',
-        'description': 'Target SSH session ID from list_sessions or connect_host. Optional when exactly one ready SSH session is open.',
-      },
-      ...properties,
-    },
-    if (required.isNotEmpty) 'required': required,
-    'additionalProperties': false,
-  };
+  static McpToolDefinition _tool(
+    SshTool tool,
+    String description, [
+    McpToolAnnotations annotations = _readOnlyRemoteAnnotation,
+  ]) => McpToolDefinition(
+    name: tool.id,
+    description: description,
+    inputSchema: tool.schema(mcp: true),
+    annotations: annotations,
+  );
+
+  static final _readTools = _definitions(readOnly: true);
+  static final _allTools = _definitions(readOnly: false);
 
   @override
-  List<McpToolDefinition> listTools() {
-    final readOnly = accessMode() == McpAccessMode.readOnly;
-    return [
-      const McpToolDefinition(
-        name: 'list_sessions',
-        description: 'List currently open sessions in PagaShell with session_id, host metadata, connection phase, and supported capabilities. Never returns credentials.',
-        inputSchema: {
-          'type': 'object',
-          'properties': <String, Object>{},
-          'additionalProperties': false,
-        },
-        annotations: _readOnlyAnnotation,
-      ),
-      const McpToolDefinition(
-        name: 'list_hosts',
-        description: 'List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted, and whether saved credentials exist. Never returns passwords, private keys, or notes.',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'query': {
-              'type': 'string',
-              'description': 'Optional case-insensitive filter on name, hostname, username, or tags.',
-            },
+  List<McpToolDefinition> listTools() =>
+      accessMode() == McpAccessMode.readOnly ? _readTools : _allTools;
+
+  static List<McpToolDefinition> _definitions({required bool readOnly}) =>
+      List.unmodifiable([
+        const McpToolDefinition(
+          name: 'list_sessions',
+          description: 'List currently open sessions in PagaShell with session_id, host metadata, connection phase, and supported capabilities. Never returns credentials.',
+          inputSchema: {
+            'type': 'object',
+            'properties': <String, Object>{},
+            'additionalProperties': false,
           },
-          'additionalProperties': false,
-        },
-        annotations: _readOnlyAnnotation,
-      ),
-      const McpToolDefinition(
-        name: 'connect_host',
-        description: 'Connect to a saved SSH host by host_id or exact name using PagaShell stored credentials, or reuse an already-connected ready SSH session. Strictly requires a previously trusted SSH host key in PagaShell.',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'host_id': {
-              'type': 'string',
-              'description': 'Exact host_id from list_hosts.',
-            },
-            'name': {
-              'type': 'string',
-              'description': 'Exact saved host name when host_id is omitted.',
-            },
-            'reuse_existing': {
-              'type': 'boolean',
-              'description': 'Reuse an existing ready SSH terminal session for this host if available (default true).',
-            },
-          },
-          'additionalProperties': false,
-        },
-        annotations: _connectAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'inspect_server_profile',
-        description: 'Read the OS, CPU/memory/Swap, disk media, package managers, noninteractive sudo availability, file limits, selected sysctl values, and installed services.',
-        inputSchema: _sessionSchema(),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'get_server_status',
-        description: 'Read a live resource snapshot (CPU, load average, memory, swap, disks, filesystems) from a ready SSH session.',
-        inputSchema: _sessionSchema(),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'get_processes',
-        description: 'Read a bounded process snapshot sorted by CPU or memory without exposing process arguments or environment.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'sort': {
-              'type': 'string',
-              'enum': ['cpu', 'memory'],
-            },
-            'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
-          },
+          annotations: _readOnlyAnnotation,
         ),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'get_network_ports',
-        description: 'Read listening TCP/UDP ports and owning processes on the target SSH server.',
-        inputSchema: _sessionSchema(),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'get_docker_resources',
-        description: 'List Docker containers, images, networks, volumes, or compose projects, or inspect one resource by exact resource_id. Never exposes container environment variables or secrets.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'kind': {
-              'type': 'string',
-              'enum': ['container', 'image', 'network', 'volume', 'compose'],
-            },
-            'resource_id': {'type': 'string'},
-          },
-        ),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'list_remote_dir',
-        description: 'List a bounded remote directory via SFTP.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'path': {
-              'type': 'string',
-              'description': 'Absolute POSIX directory path.',
-            },
-          },
-          required: ['path'],
-        ),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'read_remote_file',
-        description: 'Read a paginated UTF-8 text/configuration file and its SHA-256. Credential files and private keys are blocked and sensitive assignments are redacted.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'path': {
-              'type': 'string',
-              'description': 'Absolute POSIX file path.',
-            },
-            'start_line': {'type': 'integer', 'minimum': 1},
-            'max_lines': {'type': 'integer', 'minimum': 1, 'maximum': 500},
-            'use_sudo': {'type': 'boolean'},
-          },
-          required: ['path'],
-        ),
-        annotations: _readOnlyRemoteAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'read_terminal_output',
-        description: 'Read recent screen and scrollback from a ready SSH terminal session without sending input. Output is scrubbed of detected secrets.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'lines': {'type': 'integer', 'minimum': 1, 'maximum': 200},
-            'wait_ms': {'type': 'integer', 'minimum': 0, 'maximum': 5000},
-          },
-        ),
-        annotations: _readOnlyAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'read_skill',
-        description: 'Load a built-in PagaShell operations playbook skill before performing Linux tuning, database optimization, software installation, or SSH troubleshooting.',
-        inputSchema: {
-          'type': 'object',
-          'properties': {
-            'id': {
-              'type': 'string',
-              'enum': AgentSkill.builtIn.map((skill) => skill.id).toList(),
-            },
-          },
-          'required': ['id'],
-          'additionalProperties': false,
-        },
-        annotations: _readOnlyAnnotation,
-      ),
-      McpToolDefinition(
-        name: 'exec_ssh_command',
-        description: readOnly
-            ? 'Run an allowlisted read-only noninteractive command on an independent SSH exec channel (MCP server is currently in read-only mode; mutating and unknown commands are rejected).'
-            : 'Run a noninteractive command on an independent SSH exec channel. Returns exitCode, stdout, stderr, durationMs, timedOut, and cancelled. Rejects embedded passwords or sudo -S; use sudo -n when elevation is needed.',
-        inputSchema: _sessionSchema(
-          properties: {
-            'command': {'type': 'string'},
-            'purpose': {'type': 'string'},
-            'impact': {'type': 'string'},
-            'timeout_secs': {'type': 'integer', 'minimum': 1, 'maximum': 600},
-          },
-          required: ['command'],
-        ),
-        annotations: readOnly
-            ? _readOnlyRemoteAnnotation
-            : _destructiveRemoteAnnotation,
-      ),
-      if (!readOnly) ...[
-        McpToolDefinition(
-          name: 'edit_remote_file',
-          description: 'Safely edit or create a UTF-8 remote configuration file with SHA-256 verification, automatic timestamped backup, sensitive-content blocking, and optional supported validation_command. Supply either exact edits or full content.',
-          inputSchema: _sessionSchema(
-            properties: {
-              'path': {'type': 'string'},
-              'purpose': {'type': 'string'},
-              'edits': {
-                'type': 'array',
-                'minItems': 1,
-                'maxItems': 32,
-                'items': {
-                  'type': 'object',
-                  'properties': {
-                    'oldText': {'type': 'string'},
-                    'newText': {'type': 'string'},
-                  },
-                  'required': ['oldText', 'newText'],
-                  'additionalProperties': false,
-                },
-              },
-              'content': {'type': 'string'},
-              'expected_sha256': {
+        const McpToolDefinition(
+          name: 'list_hosts',
+          description: 'List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted, and whether saved credentials exist. Never returns passwords, private keys, or notes.',
+          inputSchema: {
+            'type': 'object',
+            'properties': {
+              'query': {
                 'type': 'string',
-                'description': 'Optional SHA-256 from read_remote_file to enforce optimistic locking across calls.',
+                'description': 'Optional case-insensitive filter on name, hostname, username, or tags.',
               },
-              'create_if_missing': {'type': 'boolean'},
-              'create_parent_dirs': {'type': 'boolean'},
-              'use_sudo': {'type': 'boolean'},
-              'validation_command': {'type': 'string'},
             },
-            required: ['path', 'purpose'],
-          ),
-          annotations: _destructiveRemoteAnnotation,
+            'additionalProperties': false,
+          },
+          annotations: _readOnlyAnnotation,
         ),
-        McpToolDefinition(
-          name: 'rollback_remote_file',
-          description: 'Restore a remote configuration file from a backup created by edit_remote_file (or delete a newly created file when backup_path is omitted), verified by SHA-256.',
-          inputSchema: _sessionSchema(
-            properties: {
-              'path': {'type': 'string'},
-              'current_sha256': {'type': 'string'},
-              'backup_path': {'type': 'string'},
-              'backup_sha256': {'type': 'string'},
-              'use_sudo': {'type': 'boolean'},
+        const McpToolDefinition(
+          name: 'connect_host',
+          description: 'Connect to a saved SSH host by host_id or exact name using PagaShell stored credentials, or reuse an already-connected ready SSH session. Strictly requires a previously trusted SSH host key in PagaShell.',
+          inputSchema: {
+            'type': 'object',
+            'properties': {
+              'host_id': {
+                'type': 'string',
+                'description': 'Exact host_id from list_hosts.',
+              },
+              'name': {
+                'type': 'string',
+                'description': 'Exact saved host name when host_id is omitted.',
+              },
+              'reuse_existing': {
+                'type': 'boolean',
+                'description': 'Reuse an existing ready SSH terminal session for this host if available (default true).',
+              },
             },
-            required: ['path', 'current_sha256'],
-          ),
-          annotations: _destructiveRemoteAnnotation,
+            'additionalProperties': false,
+          },
+          annotations: _connectAnnotation,
         ),
-        McpToolDefinition(
-          name: 'send_terminal_command',
-          description: 'Send a command to an interactive SSH terminal PTY and briefly observe recent screen output. Prefer exec_ssh_command unless an interactive PTY is specifically required.',
-          inputSchema: _sessionSchema(
-            properties: {
-              'command': {'type': 'string'},
-              'purpose': {'type': 'string'},
-              'wait_ms': {'type': 'integer', 'minimum': 0, 'maximum': 5000},
-            },
-            required: ['command'],
-          ),
-          annotations: _destructiveRemoteAnnotation,
+        _tool(
+          SshTool.profile,
+          'Read the OS, CPU/memory/Swap, disk media, package managers, noninteractive sudo availability, file limits, selected sysctl values, and installed services.',
         ),
-      ],
-    ];
-  }
+        _tool(
+          SshTool.status,
+          'Read a live resource snapshot (CPU, load average, memory, swap, disks, filesystems) from a ready SSH session.',
+        ),
+        _tool(
+          SshTool.processes,
+          'Read a bounded process snapshot sorted by CPU or memory without exposing process arguments or environment.',
+        ),
+        _tool(
+          SshTool.ports,
+          'Read listening TCP/UDP ports and owning processes on the target SSH server.',
+        ),
+        _tool(
+          SshTool.docker,
+          'List Docker containers, images, networks, volumes, or compose projects, or inspect one resource by exact resource_id. Never exposes container environment variables or secrets.',
+        ),
+        _tool(SshTool.listDir, 'List a bounded remote directory via SFTP.'),
+        _tool(
+          SshTool.readFile,
+          'Read a paginated UTF-8 text/configuration file and its SHA-256. Credential files and private keys are blocked and sensitive assignments are redacted.',
+        ),
+        _tool(
+          SshTool.terminal,
+          'Read recent screen and scrollback from a ready SSH terminal session without sending input. Output is scrubbed of detected secrets.',
+          _readOnlyAnnotation,
+        ),
+        _tool(
+          SshTool.skill,
+          'Load a built-in PagaShell operations playbook skill before performing Linux tuning, database optimization, software installation, or SSH troubleshooting.',
+          _readOnlyAnnotation,
+        ),
+        _tool(
+          SshTool.exec,
+          readOnly
+              ? 'Run an allowlisted read-only noninteractive command on an independent SSH exec channel (MCP server is currently in read-only mode; mutating and unknown commands are rejected).'
+              : 'Run a noninteractive command on an independent SSH exec channel. Returns exitCode, stdout, stderr, durationMs, timedOut, and cancelled. Rejects embedded passwords or sudo -S; use sudo -n when elevation is needed.',
+          readOnly ? _readOnlyRemoteAnnotation : _destructiveRemoteAnnotation,
+        ),
+        if (!readOnly) ...[
+          _tool(
+            SshTool.edit,
+            'Safely edit or create a UTF-8 remote configuration file with SHA-256 verification, automatic timestamped backup, sensitive-content blocking, and optional supported validation_command. Supply either exact edits or full content.',
+            _destructiveRemoteAnnotation,
+          ),
+          _tool(
+            SshTool.rollback,
+            'Restore a remote configuration file from a backup created by edit_remote_file (or delete a newly created file when backup_path is omitted), verified by SHA-256.',
+            _destructiveRemoteAnnotation,
+          ),
+          _tool(
+            SshTool.send,
+            'Send a command to an interactive SSH terminal PTY and briefly observe recent screen output. Prefer exec_ssh_command unless an interactive PTY is specifically required.',
+            _destructiveRemoteAnnotation,
+          ),
+        ],
+      ]);
 
   @override
   List<McpResourceDefinition> listResources() => [
@@ -445,18 +331,16 @@ class McpToolExecutor implements McpServerDelegate {
   ) async {
     final stopwatch = Stopwatch()..start();
     String? targetLabel;
-    var status = McpAuditStatus.success;
-    var summary = '';
 
     McpToolResult finish(
       McpToolResult result, {
       McpAuditStatus? overrideStatus,
       String? note,
     }) {
-      status =
+      final status =
           overrideStatus ??
           (result.isError ? McpAuditStatus.error : McpAuditStatus.success);
-      summary = scrubAgentOutput(
+      final summary = scrubAgentOutput(
         truncateToolOutput(
           note ?? (result.isError ? result.text : 'ok'),
           maxChars: 160,
@@ -517,13 +401,44 @@ class McpToolExecutor implements McpServerDelegate {
             note: skill.title,
           );
 
-        case 'get_server_status':
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
+        case 'edit_remote_file':
+        case 'rollback_remote_file':
+        case 'send_terminal_command':
+          if (accessMode() == McpAccessMode.readOnly) {
+            return finish(
+              McpToolResult(
+                text: 'MCP server is in read-only mode. $name is disabled.',
+                isError: true,
+              ),
+              overrideStatus: McpAuditStatus.denied,
+              note: 'blocked by read-only mode',
+            );
           }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
+          break;
+        case 'get_server_status':
+        case 'inspect_server_profile':
+        case 'get_processes':
+        case 'get_network_ports':
+        case 'get_docker_resources':
+        case 'list_remote_dir':
+        case 'read_remote_file':
+        case 'read_terminal_output':
+        case 'exec_ssh_command':
+          break;
+        default:
+          return finish(
+            McpToolResult(text: 'Unknown tool: $name', isError: true),
+          );
+      }
+
+      final resolved = _resolveReadySshSession(arguments['session_id']);
+      if (resolved.error != null) {
+        return finish(McpToolResult(text: resolved.error!, isError: true));
+      }
+      final target = resolved.session!;
+      targetLabel = '${target.title} · ${target.address}';
+      switch (name) {
+        case 'get_server_status':
           final source = target.engineSession;
           if (source is! ServerStatusSource) {
             return finish(
@@ -543,17 +458,39 @@ class McpToolExecutor implements McpServerDelegate {
             note: sample.systemLabel,
           );
 
-        case 'inspect_server_profile':
-        case 'get_processes':
-        case 'get_network_ports':
-        case 'get_docker_resources':
-        case 'list_remote_dir':
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
+        case 'read_terminal_output':
+          final lines = boundedInt(arguments['lines'], 120, 1, 200);
+          final waitMs = boundedInt(arguments['wait_ms'], 0, 0, 5000);
+          final observation = _observe(target, waitMs, lines: lines);
+          final output = observation == null
+              ? readTerminalSnapshot(target, lines: lines)
+              : await observation.result;
+          return finish(
+            McpToolResult(text: jsonEncode(output)),
+            note: '$lines lines',
+          );
+
+        case 'exec_ssh_command':
+          final outcome = await _execSshCommand(arguments, target);
+          return finish(
+            outcome.result,
+            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
+            note: outcome.note,
+          );
+
+        case 'read_remote_file':
+        case 'edit_remote_file':
+        case 'rollback_remote_file':
+        case 'send_terminal_command':
+          final operation = switch (name) {
+            'edit_remote_file' => _editRemoteFile,
+            'rollback_remote_file' => _rollbackRemoteFile,
+            'send_terminal_command' => _sendTerminalCommand,
+            _ => _readRemoteFile,
+          };
+          final outcome = await operation(arguments, target);
+          return finish(outcome.result, note: outcome.note);
+        default:
           final outcome = await runSshInspectionTool(
             name,
             arguments,
@@ -568,119 +505,6 @@ class McpToolExecutor implements McpServerDelegate {
             note: name == 'list_remote_dir' && arguments['path'] is String
                 ? arguments['path'] as String
                 : 'ok',
-          );
-
-        case 'read_remote_file':
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final outcome = await _readRemoteFile(arguments, target);
-          return finish(outcome.result, note: outcome.note);
-
-        case 'read_terminal_output':
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final lines = boundedInt(arguments['lines'], 120, 1, 200);
-          final waitMs = boundedInt(arguments['wait_ms'], 0, 0, 5000);
-          if (waitMs > 0 && target.terminal != null) {
-            final observed = await _observeTerminalOutput(
-              target,
-              timeout: Duration(milliseconds: waitMs),
-              lines: lines,
-            );
-            return finish(McpToolResult(text: observed), note: '$lines lines');
-          }
-          return finish(
-            McpToolResult(
-              text: jsonEncode(readTerminalSnapshot(target, lines: lines)),
-            ),
-            note: '$lines lines',
-          );
-
-        case 'exec_ssh_command':
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final outcome = await _execSshCommand(arguments, target);
-          return finish(
-            outcome.result,
-            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
-            note: outcome.note,
-          );
-
-        case 'edit_remote_file':
-          if (accessMode() == McpAccessMode.readOnly) {
-            return finish(
-              const McpToolResult(
-                text: 'MCP server is in read-only mode. edit_remote_file is disabled.',
-                isError: true,
-              ),
-              overrideStatus: McpAuditStatus.denied,
-              note: 'blocked by read-only mode',
-            );
-          }
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final outcome = await _editRemoteFile(arguments, target);
-          return finish(outcome.result, note: outcome.note);
-
-        case 'rollback_remote_file':
-          if (accessMode() == McpAccessMode.readOnly) {
-            return finish(
-              const McpToolResult(
-                text: 'MCP server is in read-only mode. rollback_remote_file is disabled.',
-                isError: true,
-              ),
-              overrideStatus: McpAuditStatus.denied,
-              note: 'blocked by read-only mode',
-            );
-          }
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final outcome = await _rollbackRemoteFile(arguments, target);
-          return finish(outcome.result, note: outcome.note);
-
-        case 'send_terminal_command':
-          if (accessMode() == McpAccessMode.readOnly) {
-            return finish(
-              const McpToolResult(
-                text: 'MCP server is in read-only mode. send_terminal_command is disabled.',
-                isError: true,
-              ),
-              overrideStatus: McpAuditStatus.denied,
-              note: 'blocked by read-only mode',
-            );
-          }
-          final resolved = _resolveReadySshSession(arguments['session_id']);
-          if (resolved.error != null) {
-            return finish(McpToolResult(text: resolved.error!, isError: true));
-          }
-          final target = resolved.session!;
-          targetLabel = _sessionLabel(target);
-          final outcome = await _sendTerminalCommand(arguments, target);
-          return finish(outcome.result, note: outcome.note);
-
-        default:
-          return finish(
-            McpToolResult(text: 'Unknown tool: $name', isError: true),
           );
       }
     } on TimeoutException {
@@ -702,29 +526,13 @@ class McpToolExecutor implements McpServerDelegate {
     }
   }
 
-  String _sessionLabel(Session session) =>
-      '${session.title} · ${session.address}';
-
-  Session? _liveSession(Session target) {
-    final current = sessions.sessions.firstWhereOrNull(
-      (session) => session.id == target.id,
-    );
-    if (current == null ||
-        current.phase != SessionPhase.ready ||
-        current.kind != target.kind ||
-        !identical(current.engineSession, target.engineSession) ||
-        !identical(current.terminal, target.terminal)) {
-      return null;
-    }
-    return current;
-  }
+  Session? _liveSession(Session target) => sessions.boundSession(target);
 
   ({Session? session, String? error}) _resolveReadySshSession(Object? rawId) {
-    final readySsh = sessions.sessions.where(isReadySshSession).toList();
     if (rawId is String && rawId.trim().isNotEmpty) {
       final id = rawId.trim();
-      final match = readySsh.firstWhereOrNull((session) => session.id == id);
-      if (match == null) {
+      final match = sessions.sessionById(id);
+      if (!isReadySshSession(match)) {
         return (
           session: null,
           error:
@@ -733,6 +541,7 @@ class McpToolExecutor implements McpServerDelegate {
       }
       return (session: match, error: null);
     }
+    final readySsh = sessions.sessions.where(isReadySshSession).toList();
     if (readySsh.length == 1) {
       return (session: readySsh.single, error: null);
     }
@@ -780,45 +589,51 @@ class McpToolExecutor implements McpServerDelegate {
   }
 
   Future<List<Map<String, Object?>>> _hostSummaries({String? query}) async {
-    final all = await hosts.loadAll();
-    final filter = query?.trim().toLowerCase() ?? '';
     final sshHosts =
-        all
-            .where(
-              (host) =>
-                  !host.isDesktop &&
-                  (filter.isEmpty || host.searchText.contains(filter)),
-            )
+        (await hosts.loadAll(query: query))
+            .where((host) => !host.isDesktop)
             .toList()
           ..sort((a, b) => a.name.compareTo(b.name));
 
-    final result = <Map<String, Object?>>[];
-    for (final host in sshHosts) {
-      final connected = sessions.sessions
-          .where((s) => s.host.id == host.id && isReadySshSession(s))
-          .map((s) => s.id)
-          .toList();
-      final trusted = knownHosts == null
-          ? null
-          : await knownHosts!.find(host.hostname, host.port) != null;
-      final hasSavedCredentials =
-          host.identityId != null ||
-          host.sshAuth != null ||
-          (await hosts.passwordOf(host.id)) != null;
-      result.add({
-        'host_id': host.id,
-        'name': host.name,
-        'hostname': host.hostname,
-        'port': host.port,
-        'username': host.username,
-        'tags': host.tags,
-        'viaGateway': host.gatewayId != null,
-        'hasSavedCredentials': hasSavedCredentials,
-        'hostKeyTrusted': trusted,
-        'connectedSessionIds': connected,
-      });
+    if (sshHosts.isEmpty) return const [];
+
+    // 列表只展示 SSH 端点是否有记录。连接时仍由会话控制器核验实际指纹。
+    final keys = knownHosts;
+    final trusted = keys == null || sshHosts.length == 1
+        ? null
+        : {
+            for (final key in await keys.listAll())
+              if (key.protocol == ServerIdentityProtocol.ssh)
+                (key.hostname, key.port),
+          };
+    final connected = <String, List<String>>{};
+    for (final session in sessions.sessions.where(isReadySshSession)) {
+      (connected[session.host.id] ??= []).add(session.id);
     }
-    return result;
+    return [
+      for (final host in sshHosts)
+        {
+          'host_id': host.id,
+          'name': host.name,
+          'hostname': host.hostname,
+          'port': host.port,
+          'username': host.username,
+          'tags': host.tags,
+          'viaGateway': host.gatewayId != null,
+          'hasSavedCredentials':
+              host.identityId != null ||
+              host.sshAuth != null ||
+              await hosts.passwordOf(host.id) != null,
+          'hostKeyTrusted': keys == null
+              ? null
+              : trusted?.contains((
+                      host.hostname.trim().toLowerCase(),
+                      host.port,
+                    )) ??
+                    await keys.find(host.hostname, host.port) != null,
+          'connectedSessionIds': connected[host.id] ?? const <String>[],
+        },
+    ];
   }
 
   Future<({McpToolResult result, String? target, String note, bool denied})>
@@ -841,13 +656,12 @@ class McpToolExecutor implements McpServerDelegate {
       );
     }
 
-    final all = await hosts.loadAll();
-    Host? host;
+    final Host? saved;
     if (hostId.isNotEmpty) {
-      host = all.firstWhereOrNull((item) => item.id == hostId);
+      saved = await hosts.findSaved(hostId);
     } else {
-      final matches = all
-          .where((item) => !item.isDesktop && item.name == name)
+      final matches = (await hosts.loadAll(name: name))
+          .where((item) => !item.isDesktop)
           .toList();
       if (matches.length > 1) {
         final ids = matches.map((item) => item.id).join(', ');
@@ -862,10 +676,10 @@ class McpToolExecutor implements McpServerDelegate {
           denied: false,
         );
       }
-      host = matches.firstOrNull;
+      saved = matches.firstOrNull;
     }
 
-    if (host == null) {
+    if (saved == null) {
       return (
         result: const McpToolResult(
           text: 'Saved host not found. Call list_hosts first.',
@@ -877,6 +691,7 @@ class McpToolExecutor implements McpServerDelegate {
       );
     }
 
+    final host = saved;
     final target = '${host.name} · ${host.address}';
     if (host.isDesktop) {
       return (
@@ -890,24 +705,27 @@ class McpToolExecutor implements McpServerDelegate {
       );
     }
 
+    McpToolResult connected(Session session, {required bool reused}) =>
+        McpToolResult(
+          text: jsonEncode({
+            'session_id': session.id,
+            'host_id': host.id,
+            'name': host.name,
+            'hostname': host.hostname,
+            'port': host.port,
+            'username': session.loginUsername,
+            'reused': reused,
+            'phase': session.phase.name,
+          }),
+        );
+
     if (reuseExisting) {
       final existing = sessions.sessions.firstWhereOrNull(
-        (session) => session.host.id == host!.id && isReadySshSession(session),
+        (session) => session.host.id == host.id && isReadySshSession(session),
       );
       if (existing != null) {
         return (
-          result: McpToolResult(
-            text: jsonEncode({
-              'session_id': existing.id,
-              'host_id': host.id,
-              'name': host.name,
-              'hostname': host.hostname,
-              'port': host.port,
-              'username': existing.loginUsername,
-              'reused': true,
-              'phase': existing.phase.name,
-            }),
-          ),
+          result: connected(existing, reused: true),
           target: target,
           note: 'reused ${existing.id}',
           denied: false,
@@ -926,7 +744,7 @@ class McpToolExecutor implements McpServerDelegate {
     }
 
     final existingIds = sessions.sessions.map((s) => s.id).toSet();
-    String? openedId;
+    final String openedId;
     try {
       openedId = await sessions
           .open(
@@ -939,7 +757,7 @@ class McpToolExecutor implements McpServerDelegate {
           .timeout(const Duration(seconds: 30));
     } on TimeoutException {
       final created = sessions.sessions.firstWhereOrNull(
-        (s) => s.host.id == host!.id && !existingIds.contains(s.id),
+        (s) => s.host.id == host.id && !existingIds.contains(s.id),
       );
       if (created != null) {
         await sessions.close(created.id);
@@ -962,7 +780,7 @@ class McpToolExecutor implements McpServerDelegate {
       );
     }
 
-    final session = sessions.sessions.firstWhereOrNull((s) => s.id == openedId);
+    final session = sessions.sessionById(openedId);
     if (session == null || !isReadySshSession(session)) {
       final errorMessage = session?.error ?? 'SSH connection failed.';
       final hostKeyRejected =
@@ -987,18 +805,7 @@ class McpToolExecutor implements McpServerDelegate {
     }
 
     return (
-      result: McpToolResult(
-        text: jsonEncode({
-          'session_id': session.id,
-          'host_id': host.id,
-          'name': host.name,
-          'hostname': host.hostname,
-          'port': host.port,
-          'username': session.loginUsername,
-          'reused': false,
-          'phase': session.phase.name,
-        }),
-      ),
+      result: connected(session, reused: false),
       target: target,
       note: 'connected ${session.id}',
       denied: false,
@@ -1014,8 +821,8 @@ class McpToolExecutor implements McpServerDelegate {
 
     SshGateway? gateway;
     if (host.gatewayId case final gatewayId?) {
-      final allGateways = await gateways.loadAll();
-      if (!allGateways.any((item) => item.id == gatewayId)) {
+      final nodes = await gateways.loadChainNodes(gatewayId);
+      if (!nodes.containsKey(gatewayId)) {
         return (
           credentials: null,
           gateway: null,
@@ -1024,7 +831,7 @@ class McpToolExecutor implements McpServerDelegate {
       }
       final List<Host> chain;
       try {
-        chain = resolveGatewayChain(gatewayId, allGateways);
+        chain = resolveGatewayChainById(gatewayId, nodes);
       } on SshEngineException catch (error) {
         return (credentials: null, gateway: null, error: error.message);
       }
@@ -1103,57 +910,38 @@ class McpToolExecutor implements McpServerDelegate {
     }
   }
 
-  Future<({McpToolResult result, String note})> _readRemoteFile(
+  Future<_ToolOutcome> _readRemoteFile(
     Map<String, dynamic> arguments,
     Session target,
   ) async {
     final path = arguments['path'];
     if (!isValidAgentPath(path)) {
-      return (
-        result: const McpToolResult(
-          text: 'An absolute file path is required.',
-          isError: true,
-        ),
-        note: 'invalid path',
-      );
+      return _toolError('An absolute file path is required.', 'invalid path');
     }
     final concretePath = path! as String;
     final source = _liveSession(target)?.engineSession;
     if (source is! RemoteFileOpsSource) {
-      return (
-        result: const McpToolResult(
-          text: 'Remote file reading is unsupported on this session.',
-          isError: true,
-        ),
-        note: 'unsupported',
+      return _toolError(
+        'Remote file reading is unsupported on this session.',
+        'unsupported',
       );
     }
     try {
       final snapshot = await (source as RemoteFileOpsSource)
           .readRemoteText(concretePath, useSudo: arguments['use_sudo'] == true)
           .timeout(const Duration(seconds: 20));
-      return (
-        result: McpToolResult(
-          text: jsonEncode(
-            formatRemoteFilePage(
-              target.id,
-              concretePath,
-              snapshot,
-              startLine: arguments['start_line'],
-              maxLines: arguments['max_lines'],
-            ),
-          ),
+      return _toolJson(
+        formatRemoteFilePage(
+          target.id,
+          concretePath,
+          snapshot,
+          startLine: arguments['start_line'],
+          maxLines: arguments['max_lines'],
         ),
-        note: concretePath,
+        concretePath,
       );
     } on RemoteFileOpsException catch (error) {
-      return (
-        result: McpToolResult(
-          text: encodeRemoteFileToolError(error, concretePath),
-          isError: true,
-        ),
-        note: '${error.error.name}: $concretePath',
-      );
+      return _fileFailure(error, concretePath);
     }
   }
 
@@ -1223,201 +1011,77 @@ class McpToolExecutor implements McpServerDelegate {
     );
   }
 
-  Future<({McpToolResult result, String note})> _editRemoteFile(
+  Future<_ToolOutcome> _editRemoteFile(
     Map<String, dynamic> arguments,
     Session target,
   ) async {
-    final rawPath = arguments['path'];
-    final purpose = arguments['purpose'];
-    final content = arguments['content'];
-    final rawEdits = arguments['edits'];
+    final edit = RemoteFileEdit.parse(arguments);
     final expectedSha = arguments['expected_sha256'];
-    final validation = arguments['validation_command'];
-    if (!isValidAgentPath(rawPath) ||
-        purpose is! String ||
-        purpose.trim().isEmpty ||
-        purpose.length > 2000 ||
-        (content is String) == (rawEdits is List<dynamic>) ||
-        (expectedSha != null && expectedSha is! String) ||
-        (validation != null &&
-            (validation is! String || !isAgentValidationCommand(validation)))) {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation_command. Nothing written.',
-          isError: true,
-        ),
-        note: 'invalid edit params',
+    if (edit == null || (expectedSha != null && expectedSha is! String)) {
+      return _toolError(
+        'Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation_command. Nothing written.',
+        'invalid edit params',
       );
     }
-    final path = rawPath! as String;
+    final path = edit.path;
+    final validation = edit.validation;
     final source = _liveSession(target)?.engineSession;
     if (source is! RemoteFileOpsSource) {
-      return (
-        result: const McpToolResult(
-          text: 'Remote file editing is unsupported on this session.',
-          isError: true,
-        ),
-        note: 'unsupported',
+      return _toolError(
+        'Remote file editing is unsupported on this session.',
+        'unsupported',
       );
     }
     if (validation != null && source is! SshExecSource) {
-      return (
-        result: const McpToolResult(
-          text: 'Validation is not available on this connection. Nothing written.',
-          isError: true,
-        ),
-        note: 'validation unsupported',
+      return _toolError(
+        'Validation is not available on this connection. Nothing written.',
+        'validation unsupported',
       );
     }
     final files = source as RemoteFileOpsSource;
-    final create = arguments['create_if_missing'] == true;
-    final parents = arguments['create_parent_dirs'] == true;
-    if (parents && !create) {
-      return (
-        result: const McpToolResult(
-          text: 'create_parent_dirs can only be used with create_if_missing.',
-          isError: true,
-        ),
-        note: 'invalid parent dir flag',
+    if (edit.parents && !edit.create) {
+      return _toolError(
+        'create_parent_dirs can only be used with create_if_missing.',
+        'invalid parent dir flag',
       );
     }
-    final explicitSudo = arguments['use_sudo'] == true;
-    final sudo =
-        explicitSudo ||
-        path.startsWith('/etc/') ||
-        path.startsWith('/private/etc/');
-
-    RemoteTextSnapshot? original;
     try {
-      try {
-        original = await files
-            .readRemoteText(path, useSudo: explicitSudo)
-            .timeout(const Duration(seconds: 20));
-      } on RemoteFileOpsException catch (error) {
-        if (!sudo ||
-            explicitSudo ||
-            (error.error != RemoteFileError.failed &&
-                error.error != RemoteFileError.notFound)) {
-          rethrow;
-        }
-        original = await files
-            .readRemoteText(path, useSudo: true)
-            .timeout(const Duration(seconds: 20));
-      }
-    } on RemoteFileOpsException catch (error) {
-      if (!create || error.error != RemoteFileError.notFound) {
-        return (
-          result: McpToolResult(
-            text: encodeRemoteFileToolError(error, path),
-            isError: true,
-          ),
-          note: '${error.error.name}: $path',
-        );
-      }
-    }
-
-    if (expectedSha is String && expectedSha.isNotEmpty) {
-      if (original == null || original.sha256 != expectedSha) {
-        return (
-          result: McpToolResult(
-            text: encodeRemoteFileToolError(
-              const RemoteFileOpsException(RemoteFileError.conflict),
-              path,
-            ),
-            isError: true,
-          ),
-          note: 'sha256 conflict: $path',
-        );
-      }
-    }
-
-    String updated;
-    if (content is String) {
-      updated = content;
-    } else {
-      final edits = rawEdits! as List<dynamic>;
-      if (edits.isEmpty || edits.length > 32 || original == null) {
-        return (
-          result: const McpToolResult(
-            text: 'Use 1–32 exact edits for an existing file, or content for a new file.',
-            isError: true,
-          ),
-          note: 'invalid edits',
-        );
-      }
-      final typed = <TextFileEdit>[];
-      for (final edit in edits) {
-        if (edit is! Map<String, dynamic> ||
-            edit['oldText'] is! String ||
-            edit['newText'] is! String) {
-          return (
-            result: const McpToolResult(
-              text: 'Every edit needs exact oldText and newText strings. Nothing written.',
-              isError: true,
-            ),
-            note: 'invalid edit entry',
-          );
-        }
-        typed.add(
-          TextFileEdit(edit['oldText'] as String, edit['newText'] as String),
-        );
-      }
-      try {
-        updated = applyTextFileEdits(original.text, typed);
-      } on FormatException catch (error) {
-        return (
-          result: McpToolResult(text: error.message, isError: true),
-          note: 'edit match failed',
-        );
-      }
-    }
-
-    if (exceedsUtf8Limit(updated, 2 * 1024 * 1024)) {
-      return (
-        result: const McpToolResult(
-          text: 'Configuration exceeds the 2 MiB limit. Nothing written.',
-          isError: true,
-        ),
-        note: 'too large',
+      final original = await edit.readOriginal(
+        (elevated) => files
+            .readRemoteText(path, useSudo: elevated)
+            .timeout(const Duration(seconds: 20)),
       );
-    }
-    if (containsSensitiveOutput(updated) ||
-        (original != null && containsSensitiveOutput(original.text)) ||
-        hasSshControlCharacters(updated)) {
-      return (
-        result: const McpToolResult(
-          text: 'Possible credentials, private key, or nontext content detected. Nothing written.',
-          isError: true,
-        ),
-        note: 'sensitive content blocked',
-      );
-    }
-    if (original?.text == updated) {
-      return (
-        result: McpToolResult(
-          text: jsonEncode({
-            'session_id': target.id,
-            'path': path,
-            'applied': false,
-            'unchanged': true,
-            'sha256': original?.sha256,
-          }),
-        ),
-        note: 'unchanged: $path',
-      );
-    }
-
-    final diff = UnifiedDiff.between(original?.text ?? '', updated);
-    try {
+      if (expectedSha is String &&
+          expectedSha.isNotEmpty &&
+          original?.sha256 != expectedSha) {
+        return _toolError(
+          encodeRemoteFileToolError(
+            const RemoteFileOpsException(RemoteFileError.conflict),
+            path,
+          ),
+          'sha256 conflict: $path',
+        );
+      }
+      final change = edit.prepare(original?.text);
+      if (change == null) {
+        return _toolJson({
+          'session_id': target.id,
+          'path': path,
+          'applied': false,
+          'unchanged': true,
+          'sha256': original?.sha256,
+        }, 'unchanged: $path');
+      }
+      final (updated, diff) = change;
       final written = await files
           .writeRemoteText(
             path,
             updated,
             expectedSha256: original?.sha256,
-            createIfMissing: create,
-            createParentDirs: parents,
+            createIfMissing: edit.create,
+            createParentDirs: edit.parents,
             backupSuffix: generateRemoteBackupSuffix(),
-            useSudo: sudo,
+            useSudo: edit.sudo,
           )
           .timeout(const Duration(seconds: 30));
 
@@ -1430,49 +1094,33 @@ class McpToolExecutor implements McpServerDelegate {
           30,
         );
         validationPassed = checked.success;
-        validationOutput = truncateToolOutput(
-          [
-            checked.stdout,
-            checked.stderr,
-            checked.terminal.data,
-          ].where((value) => value.isNotEmpty).join('\n'),
-          maxChars: 8000,
-        );
+        validationOutput = checked.validationOutput;
       }
 
-      return (
-        result: McpToolResult(
-          text: jsonEncode({
-            'session_id': target.id,
-            'path': path,
-            'applied': true,
-            'backupPath': written.backupPath,
-            'sha256': written.sha256,
-            'previousSha256': original?.sha256,
-            'createdNew': written.createdNew,
-            'usedSudo': sudo,
-            'addedLines': diff.added,
-            'removedLines': diff.removed,
-            'diff': scrubAgentOutput(diff.toText(path, maxChars: 12000)),
-            'validationPassed': validationPassed,
-            'validationOutput': validationOutput,
-            if (validationPassed == false) 'note': 'Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.',
-          }),
-        ),
-        note: '$path (+${diff.added}/-${diff.removed})',
-      );
+      return _toolJson({
+        'session_id': target.id,
+        'path': path,
+        'applied': true,
+        'backupPath': written.backupPath,
+        'sha256': written.sha256,
+        'previousSha256': original?.sha256,
+        'createdNew': written.createdNew,
+        'usedSudo': edit.sudo,
+        'addedLines': diff.added,
+        'removedLines': diff.removed,
+        'diff': scrubAgentOutput(diff.toText(path, maxChars: 12000)),
+        'validationPassed': validationPassed,
+        'validationOutput': validationOutput,
+        if (validationPassed == false) 'note': 'Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.',
+      }, '$path (+${diff.added}/-${diff.removed})');
+    } on InvalidRemoteEdit catch (error) {
+      return _toolError(error.message, error.note);
     } on RemoteFileOpsException catch (error) {
-      return (
-        result: McpToolResult(
-          text: encodeRemoteFileToolError(error, path),
-          isError: true,
-        ),
-        note: '${error.error.name}: $path',
-      );
+      return _fileFailure(error, path);
     }
   }
 
-  Future<({McpToolResult result, String note})> _rollbackRemoteFile(
+  Future<_ToolOutcome> _rollbackRemoteFile(
     Map<String, dynamic> arguments,
     Session target,
   ) async {
@@ -1485,29 +1133,20 @@ class McpToolExecutor implements McpServerDelegate {
         currentSha.trim().isEmpty ||
         (backupPath != null && !isValidAgentPath(backupPath)) ||
         (backupSha != null && backupSha is! String)) {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid rollback parameters. Supply absolute path, current_sha256, and optional absolute backup_path/backup_sha256.',
-          isError: true,
-        ),
-        note: 'invalid rollback params',
+      return _toolError(
+        'Invalid rollback parameters. Supply absolute path, current_sha256, and optional absolute backup_path/backup_sha256.',
+        'invalid rollback params',
       );
     }
     final path = rawPath! as String;
     final source = _liveSession(target)?.engineSession;
     if (source is! RemoteFileOpsSource) {
-      return (
-        result: const McpToolResult(
-          text: 'Remote file rollback is unsupported on this session.',
-          isError: true,
-        ),
-        note: 'unsupported',
+      return _toolError(
+        'Remote file rollback is unsupported on this session.',
+        'unsupported',
       );
     }
-    final sudo =
-        arguments['use_sudo'] == true ||
-        path.startsWith('/etc/') ||
-        path.startsWith('/private/etc/');
+    final sudo = arguments['use_sudo'] == true || isProtectedConfig(path);
     try {
       await (source as RemoteFileOpsSource)
           .restoreRemoteBackup(
@@ -1518,139 +1157,66 @@ class McpToolExecutor implements McpServerDelegate {
             useSudo: sudo,
           )
           .timeout(const Duration(seconds: 30));
-      return (
-        result: McpToolResult(
-          text: jsonEncode({
-            'session_id': target.id,
-            'path': path,
-            'rolledBack': true,
-            'backupPath': backupPath,
-          }),
-        ),
-        note: 'rolled back $path',
-      );
+      return _toolJson({
+        'session_id': target.id,
+        'path': path,
+        'rolledBack': true,
+        'backupPath': backupPath,
+      }, 'rolled back $path');
     } on RemoteFileOpsException catch (error) {
-      return (
-        result: McpToolResult(
-          text: encodeRemoteFileToolError(error, path),
-          isError: true,
-        ),
-        note: '${error.error.name}: $path',
-      );
+      return _fileFailure(error, path);
     }
   }
 
-  Future<({McpToolResult result, String note})> _sendTerminalCommand(
+  Future<_ToolOutcome> _sendTerminalCommand(
     Map<String, dynamic> arguments,
     Session target,
   ) async {
     final command = arguments['command'];
     if (command is! String || !isValidAgentCommand(command)) {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid command. Nothing sent to terminal.',
-          isError: true,
-        ),
-        note: 'invalid terminal command',
+      return _toolError(
+        'Invalid command. Nothing sent to terminal.',
+        'invalid terminal command',
       );
     }
     if (!sessions.canSendCommandToSession(target.id)) {
-      return (
-        result: const McpToolResult(
-          text: 'The selected SSH terminal is not ready to accept input.',
-          isError: true,
-        ),
-        note: 'terminal unavailable',
+      return _toolError(
+        'The selected SSH terminal is not ready to accept input.',
+        'terminal unavailable',
       );
     }
     final waitMs = boundedInt(arguments['wait_ms'], 1500, 0, 5000);
-    final observation = waitMs > 0 && target.terminal != null
-        ? _observeTerminalOutput(
-            target,
-            timeout: Duration(milliseconds: waitMs),
-            lines: 120,
-          )
-        : null;
+    final observation = _observe(target, waitMs);
     final sent = sessions.sendCommandToSession(target.id, command);
     if (!sent) {
-      return (
-        result: const McpToolResult(
-          text: 'Failed to queue command to SSH terminal.',
-          isError: true,
-        ),
-        note: 'send failed',
+      observation?.cancel();
+      return _toolError(
+        'Failed to queue command to SSH terminal.',
+        'send failed',
       );
     }
-    final terminalJson = observation != null
-        ? jsonDecode(await observation)
-        : readTerminalSnapshot(target, lines: 120);
-    return (
-      result: McpToolResult(
-        text: jsonEncode({
-          'inputSent': true,
-          'session_id': target.id,
-          'command': scrubAgentOutput(command),
-          'terminal': terminalJson,
-          'note': 'Input was queued to the interactive terminal. Observed screen output is evidence, not proof of command completion or exit code.',
-        }),
-      ),
-      note: truncateToolOutput(command, maxChars: 80),
-    );
+    final terminalJson = observation == null
+        ? readTerminalSnapshot(target)
+        : await observation.result;
+    return _toolJson({
+      'inputSent': true,
+      'session_id': target.id,
+      'command': scrubAgentOutput(command),
+      'terminal': terminalJson,
+      'note': 'Input was queued to the interactive terminal. Observed screen output is evidence, not proof of command completion or exit code.',
+    }, truncateToolOutput(command, maxChars: 80));
   }
 
-  Future<String> _observeTerminalOutput(
-    Session target, {
-    required Duration timeout,
+  TerminalObservation? _observe(
+    Session target,
+    int waitMs, {
     int lines = 120,
-  }) {
-    final terminal = target.terminal!;
-    final result = Completer<String>();
-    var previous = rawTerminalSnapshotText(_liveSession(target), lines: lines);
-    var changed = false;
-    Timer? quiet;
-    Timer? deadline;
-    Timer? check;
-    late void Function() onChanged;
-
-    void finish(String reason) {
-      if (result.isCompleted) return;
-      quiet?.cancel();
-      deadline?.cancel();
-      check?.cancel();
-      terminal.removeListener(onChanged);
-      result.complete(
-        jsonEncode({
-          ...readTerminalSnapshot(_liveSession(target), lines: lines),
-          'observation': reason,
-          'outputChanged': changed,
-          'completionKnown': false,
-        }),
-      );
-    }
-
-    onChanged = () {
-      if (result.isCompleted) return;
-      final current = rawTerminalSnapshotText(
-        _liveSession(target),
-        lines: lines,
-      );
-      if (current == previous) return;
-      previous = current;
-      changed = true;
-      quiet?.cancel();
-      quiet = Timer(
-        const Duration(milliseconds: 600),
-        () => finish('output_observed'),
-      );
-    };
-
-    terminal.addListener(onChanged);
-    deadline = Timer(timeout, () => finish('observation_timeout'));
-    check = Timer.periodic(const Duration(milliseconds: 100), (_) {
-      if (_liveSession(target) == null) {
-        finish('session_unavailable');
-      }
-    });
-    return result.future;
-  }
+  }) => waitMs > 0 && target.terminal != null
+      ? observeTerminalOutput(
+          target,
+          live: () => _liveSession(target),
+          timeout: Duration(milliseconds: waitMs),
+          lines: lines,
+        )
+      : null;
 }

@@ -1,4 +1,5 @@
 import '../../domain/entities/connection_configuration.dart';
+import '../../domain/entities/host.dart';
 import '../../domain/vault/secret_store.dart';
 import 'app_database.dart';
 import 'drift_folder_repository.dart';
@@ -32,19 +33,53 @@ class DriftConfigurationRepository extends StoredConfigurationRepository {
       for (final folder in incoming.gatewayFolders) folder.id: true,
     };
     // 包括已停用、界面不再展示的旧网关行，不能跨分组覆盖这些 ID。
-    for (final row in await _db.select(_db.hosts).get()) {
-      if (hostGroups.containsKey(row.id) &&
-          hostGroups[row.id] != row.isGateway) {
+    final h = _db.hosts;
+    final f = _db.folders;
+    for (final row in await (_db.selectOnly(
+      h,
+    )..addColumns([h.id, h.isGateway])).get()) {
+      final group = hostGroups[row.read(h.id)];
+      if (group != null && group != row.read(h.isGateway)) {
         throw const ConfigurationException('配置文件内容无效或引用不完整');
       }
     }
-    for (final row in await _db.select(_db.folders).get()) {
-      if (folderGroups.containsKey(row.id) &&
-          folderGroups[row.id] != row.isGateway) {
+    for (final row in await (_db.selectOnly(
+      f,
+    )..addColumns([f.id, f.isGateway])).get()) {
+      final group = folderGroups[row.read(f.id)];
+      if (group != null && group != row.read(f.isGateway)) {
         throw const ConfigurationException('配置文件内容无效或引用不完整');
       }
     }
   }
+
+  @override
+  Future<void> writeMergedMetadata(
+    ConnectionConfiguration merged,
+    List<Host> gatewayWrites,
+  ) => _db.batch((batch) {
+    // 合并后的全部链路已在同一事务中校验，无需逐个网关重读全表。
+    batch.insertAllOnConflictUpdate(
+      _db.identityFolders,
+      merged.identityFolders.map(DriftIdentityFolderRepository.toRow),
+    );
+    batch.insertAllOnConflictUpdate(
+      _db.identities,
+      merged.identities.map(DriftIdentityRepository.toRow),
+    );
+    batch.insertAllOnConflictUpdate(_db.folders, [
+      for (final folder in merged.gatewayFolders)
+        DriftFolderRepository.toRow(folder, gateways: true),
+      for (final folder in merged.serviceFolders)
+        DriftFolderRepository.toRow(folder, gateways: false),
+    ]);
+    batch.insertAllOnConflictUpdate(_db.hosts, [
+      for (final host in gatewayWrites)
+        DriftHostRepository.toRow(host, gateways: true),
+      for (final host in merged.services)
+        DriftHostRepository.toRow(host, gateways: false),
+    ]);
+  });
 
   @override
   Future<T> transaction<T>(Future<T> Function() action) =>

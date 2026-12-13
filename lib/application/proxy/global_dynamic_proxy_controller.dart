@@ -21,6 +21,8 @@ import '../session/session_controller.dart' show TunInstallationAction;
 
 enum GlobalProxyPhase { stopped, starting, running, stopping }
 
+typedef GatewayCounts = ({int connected, int failed, int total});
+
 enum GlobalTakeoverPhase { off, enabling, active, disabling, restoreFailed }
 
 enum ProxyGatewayPhase {
@@ -125,7 +127,8 @@ class GlobalDynamicProxyController extends GetxController {
   final tunInstallation = Rxn<ProxyTunInstallation>();
   final tunInstallationAction = Rxn<TunInstallationAction>();
 
-  final gatewayRuntimes = <String, ProxyGatewayRuntime>{}.obs;
+  final _gatewayRuntimes = <String, ProxyGatewayRuntime>{};
+  final _gatewayTrafficVersion = 0.obs;
   final totalSentBytes = 0.obs;
   final totalReceivedBytes = 0.obs;
   final sendBytesPerSecond = 0.obs;
@@ -134,7 +137,7 @@ class GlobalDynamicProxyController extends GetxController {
   /// 供动态代理中心自动展开并定位到刚加入或关注的网关。
   final focusedGatewayId = RxnString();
 
-  /// 网关列表变更版本号，便于托盘等外部监听者感知网关增删改。
+  /// 网关列表和连接状态发生变化时通知界面与托盘。单纯的流量变化另行通知。
   final gatewaysVersion = 0.obs;
 
   /// 由主窗口壳层注册的交互回调（凭据准备、主机指纹确认与打开代理中心标签）。
@@ -202,7 +205,7 @@ class GlobalDynamicProxyController extends GetxController {
 
   /// 已加入动态代理中心且仍存在的网关（按优先级排序，含独立规则与启用状态）。
   List<({GlobalProxyGatewayEntry entry, Host host})> get configuredGateways {
-    final hostsById = {for (final host in _gateways.hosts) host.id: host};
+    final hostsById = _gateways.entriesById;
     return [
       for (final entry in config.value.gateways)
         if (hostsById[entry.gatewayId] case final host?)
@@ -230,34 +233,51 @@ class GlobalDynamicProxyController extends GetxController {
   /// 返回该网关的上级链路（最外层优先）或无效原因。
   GatewayChainDescription? upstreamChainOf(Host host) => host.gatewayId == null
       ? null
-      : describeGatewayChain(host.id, _gateways.hosts, upstreamOnly: true);
+      : describeGatewayChainById(
+          host.id,
+          _gateways.entriesById,
+          upstreamOnly: true,
+        );
 
   /// 当前参与全局代理的目标网关（规则模式取已勾选网关；全局模式取指定出口网关）。
   List<Host> get activeRuleGateways => _targetsForConfig(config.value);
 
-  /// 当前已建立连接的网关数量。
-  int get connectedGatewayCount => activeRuleGateways
-      .where((host) => runtimeOf(host.id).phase == ProxyGatewayPhase.connected)
-      .length;
+  GatewayCounts get gatewayCounts {
+    gatewaysVersion.value;
+    final targets = activeRuleGateways;
+    var connected = 0, failed = 0;
+    for (final host in targets) {
+      final phase = _gatewayRuntimes[host.id]?.phase;
+      if (phase == ProxyGatewayPhase.connected) connected++;
+      if (phase == ProxyGatewayPhase.failed) failed++;
+    }
+    return (connected: connected, failed: failed, total: targets.length);
+  }
 
-  /// 当前存在故障（失败封闭）的已启用网关数量。
-  int get failedGatewayCount => activeRuleGateways
-      .where((host) => runtimeOf(host.id).phase == ProxyGatewayPhase.failed)
-      .length;
+  int get connectedGatewayCount => gatewayCounts.connected;
+  int get failedGatewayCount => gatewayCounts.failed;
 
-  ProxyGatewayRuntime runtimeOf(String gatewayId) =>
-      gatewayRuntimes[gatewayId] ?? ProxyGatewayRuntime(gatewayId: gatewayId);
+  ProxyGatewayRuntime runtimeOf(
+    String gatewayId, {
+    bool includeTrafficUpdates = true,
+  }) {
+    gatewaysVersion.value;
+    if (includeTrafficUpdates) _gatewayTrafficVersion.value;
+    return _gatewayRuntimes[gatewayId] ??
+        ProxyGatewayRuntime(gatewayId: gatewayId);
+  }
 
   List<ProxyRuleConflict> get ruleConflicts {
     final current = config.value;
     if (current.mode == ProxyMode.global) return const [];
     return detectGlobalProxyRuleConflicts([
-      for (final host in activeRuleGateways)
-        GlobalProxyGatewayRules(
-          gatewayId: host.id,
-          gatewayName: host.name,
-          rules: current.rulesFor(host.id),
-        ),
+      for (final item in configuredGateways)
+        if (item.entry.enabled)
+          GlobalProxyGatewayRules(
+            gatewayId: item.host.id,
+            gatewayName: item.host.name,
+            rules: item.entry.rules,
+          ),
     ]);
   }
 
@@ -364,7 +384,7 @@ class GlobalDynamicProxyController extends GetxController {
   Future<void> _syncRunningStateAfterMetadataChange() async {
     if (!isRunning || _proxySession == null) return;
     // Update PageGateway metadata snapshots if host settings changed.
-    final hostsById = {for (final host in _gateways.hosts) host.id: host};
+    final hostsById = _gateways.entriesById;
     for (final id in _pageGateways.keys.toList()) {
       final host = hostsById[id];
       if (host == null) {
@@ -500,7 +520,7 @@ class GlobalDynamicProxyController extends GetxController {
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
   }) => _enqueue(() async {
-    final host = _gateways.hosts.firstWhereOrNull((h) => h.id == gatewayId);
+    final host = _gateways.byId(gatewayId);
     if (host == null) {
       throw const SshEngineException('所选网关已不存在');
     }
@@ -722,7 +742,7 @@ class GlobalDynamicProxyController extends GetxController {
     _lastSent = 0;
     _lastReceived = 0;
     _lastSampleAt = null;
-    gatewayRuntimes.clear();
+    _clearGatewayRuntimes();
 
     final cancel = _startCancellation = Completer<void>();
     final resolver = resolveCredentials ?? onResolveGatewayCredentials;
@@ -933,7 +953,7 @@ class GlobalDynamicProxyController extends GetxController {
       await proxy.close();
     }
     await _closeAllGatewaysLocked();
-    gatewayRuntimes.clear();
+    _clearGatewayRuntimes();
     sendBytesPerSecond.value = 0;
     receiveBytesPerSecond.value = 0;
     phase.value = GlobalProxyPhase.stopped;
@@ -1264,7 +1284,7 @@ class GlobalDynamicProxyController extends GetxController {
     }
 
     if (enabled) {
-      final host = _gateways.hosts.firstWhereOrNull((h) => h.id == gatewayId);
+      final host = _gateways.byId(gatewayId);
       if (host == null) return;
       // Anti-loop invariant: punch this gateway's outermost hop IP out of TUN
       // routes BEFORE opening its SSH/Page control connection.
@@ -1291,7 +1311,7 @@ class GlobalDynamicProxyController extends GetxController {
       }
     } else {
       await _disconnectGatewayLocked(gatewayId);
-      gatewayRuntimes.remove(gatewayId);
+      _setGatewayRuntime(gatewayId, null);
       await _syncRustRoutesLocked(configOverride: next);
       if (tunActive && _tunLease != null) {
         await _reconfigureTunLocked(configOverride: next);
@@ -1307,7 +1327,7 @@ class GlobalDynamicProxyController extends GetxController {
     GatewayHostKeyReviewer? reviewHostKey,
   }) => _enqueue(() async {
     if (!isRunning || _proxySession == null) return;
-    final host = _gateways.hosts.firstWhereOrNull((h) => h.id == gatewayId);
+    final host = _gateways.byId(gatewayId);
     if (host == null) return;
     await _disconnectGatewayLocked(gatewayId);
     if (tunActive && _tunLease != null) {
@@ -1355,7 +1375,7 @@ class GlobalDynamicProxyController extends GetxController {
 
     if (isRunning && _proxySession != null) {
       await _disconnectGatewayLocked(gatewayId);
-      gatewayRuntimes.remove(gatewayId);
+      _setGatewayRuntime(gatewayId, null);
       await _setConfigPreference(next);
       await _syncRustRoutesLocked(configOverride: next);
       if (tunActive && _tunLease != null) {
@@ -1497,10 +1517,11 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   Future<SshGateway?> _resolveSavedCredentialsSilently(Host endpoint) async {
-    final allGateways = _gateways.hosts.any((g) => g.id == endpoint.id)
-        ? _gateways.hosts.toList(growable: false)
-        : await _gateways.loadAll();
-    final chain = resolveGatewayChain(endpoint.id, allGateways);
+    final cached = _gateways.entriesById;
+    final nodes = cached.containsKey(endpoint.id)
+        ? cached
+        : await _gateways.loadChainNodes(endpoint.id);
+    final chain = resolveGatewayChainById(endpoint.id, nodes);
     SshGateway? current;
     for (final hop in chain) {
       if (hop.gatewayType == GatewayType.page) {
@@ -1787,7 +1808,7 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   List<Host> _targetsForConfig(GlobalDynamicProxyConfig cfg) {
-    final hostsById = {for (final host in _gateways.hosts) host.id: host};
+    final hostsById = _gateways.entriesById;
     if (cfg.mode == ProxyMode.global) {
       final targetId = cfg.globalGatewayId;
       if (targetId == null || targetId.isEmpty) return const [];
@@ -1801,9 +1822,19 @@ class GlobalDynamicProxyController extends GetxController {
     ];
   }
 
-  void _setGatewayRuntime(String id, ProxyGatewayRuntime runtime) {
-    gatewayRuntimes[id] = runtime;
-    gatewayRuntimes.refresh();
+  void _clearGatewayRuntimes() {
+    if (_gatewayRuntimes.isEmpty) return;
+    _gatewayRuntimes.clear();
+    gatewaysVersion.value++;
+  }
+
+  void _setGatewayRuntime(String id, ProxyGatewayRuntime? runtime) {
+    if (runtime == null) {
+      _gatewayRuntimes.remove(id);
+    } else {
+      _gatewayRuntimes[id] = runtime;
+    }
+    gatewaysVersion.value++;
   }
 
   void _startTrafficTimer() {
@@ -1843,20 +1874,20 @@ class GlobalDynamicProxyController extends GetxController {
       totalSentBytes.value = snapshot.sent;
       totalReceivedBytes.value = snapshot.received;
 
-      var updatedAny = false;
+      var updated = false;
       for (final gw in snapshot.gateways) {
-        final existing = gatewayRuntimes[gw.gatewayId];
+        final existing = _gatewayRuntimes[gw.gatewayId];
         if (existing != null &&
             (existing.sentBytes != gw.sent ||
                 existing.receivedBytes != gw.received)) {
-          gatewayRuntimes[gw.gatewayId] = existing.copyWith(
+          _gatewayRuntimes[gw.gatewayId] = existing.copyWith(
             sentBytes: gw.sent,
             receivedBytes: gw.received,
           );
-          updatedAny = true;
+          updated = true;
         }
       }
-      if (updatedAny) gatewayRuntimes.refresh();
+      if (updated) _gatewayTrafficVersion.value++;
     } on Object {
       // Traffic polling is best-effort and must never disturb proxy operation.
     }

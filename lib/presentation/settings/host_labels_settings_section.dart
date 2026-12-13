@@ -32,12 +32,14 @@ class HostLabelsSettingsSection extends StatefulWidget {
 
 class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
   final _newTagController = TextEditingController();
+  final _newTagFocus = FocusNode();
   int? _newTagTintColor;
   bool _busy = false;
 
   @override
   void dispose() {
     _newTagController.dispose();
+    _newTagFocus.dispose();
     super.dispose();
   }
 
@@ -73,15 +75,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
 
   Future<void> _editCustomColor(int oldColor) async {
     final hosts = _hosts;
-    final affectedCount = hosts == null
-        ? 0
-        : hosts.hosts
-              .where(
-                (h) =>
-                    h.colorValue != null &&
-                    normalizeOpaqueArgb(h.colorValue!) == oldColor,
-              )
-              .length;
+    final affectedCount = hosts?.colorUsageCount(oldColor) ?? 0;
     final result = await showHostColorPickerDialog(
       context,
       initialColor: oldColor,
@@ -104,15 +98,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
         .where((tag) => tag.colorValue == colorValue)
         .length;
     final hosts = _hosts;
-    final hostRefs = hosts == null
-        ? 0
-        : hosts.hosts
-              .where(
-                (h) =>
-                    h.colorValue != null &&
-                    normalizeOpaqueArgb(h.colorValue!) == colorValue,
-              )
-              .length;
+    final hostRefs = hosts?.colorUsageCount(colorValue) ?? 0;
 
     final outcome = await AppNavigation.dialog<({bool clearHostColors})>(
       _DeleteCustomColorDialog(
@@ -149,12 +135,18 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
     });
   }
 
+  Future<T?> _tagDialog<T>(Widget dialog) {
+    // 关闭行操作弹窗后，避免屏外的新标签输入框重新获取焦点并把列表拉回顶部。
+    if (_newTagFocus.hasFocus) _newTagFocus.unfocus();
+    return AppNavigation.dialog<T>(dialog);
+  }
+
   Future<void> _pickTagTint({
     required String tag,
     required int? currentTint,
     required List<int> palette,
   }) async {
-    final picked = await AppNavigation.dialog<({int? colorValue})>(
+    final picked = await _tagDialog<({int? colorValue})>(
       _TagTintPickerDialog(
         tagName: tag,
         currentTint: currentTint,
@@ -184,7 +176,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
     required List<String> allTags,
     required int hostCount,
   }) async {
-    final nextName = await AppNavigation.dialog<String>(
+    final nextName = await _tagDialog<String>(
       _RenameTagDialog(
         oldTag: oldTag,
         existingTags: allTags,
@@ -201,7 +193,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
   }
 
   Future<void> _deleteTag({required String tag, required int hostCount}) async {
-    final confirmed = await AppNavigation.dialog<bool>(
+    final confirmed = await _tagDialog<bool>(
       AppDialog(
         title: Text('删除标签'.tr),
         content: Text(
@@ -234,25 +226,168 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
     });
   }
 
+  Widget _palette(HostLabelCatalog catalog) {
+    final radius = BorderRadius.circular(6);
+    final background = AppTheme.surface(context);
+    final border = Border.all(color: AppTheme.border(context));
+    Widget chip(
+      Widget child, {
+      Key? key,
+      bool custom = false,
+      bool add = false,
+    }) => Container(
+      key: key,
+      height: 28,
+      padding: EdgeInsets.only(left: 10, right: custom ? 4 : 10),
+      decoration: BoxDecoration(
+        color: add ? null : background,
+        border: border,
+        borderRadius: radius,
+      ),
+      child: child,
+    );
+    Widget label(Widget icon, String text, {bool hex = false}) => Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        icon,
+        Text(
+          text,
+          style: hex
+              ? const TextStyle(fontFamily: 'Cascadia Mono', fontSize: 11)
+              : const TextStyle(fontSize: 12),
+        ),
+      ],
+    );
+    Widget swatch(int argb) {
+      final preset = AppTheme.hostColorPresets[argb];
+      final content = label(
+        Container(
+          width: 11,
+          height: 11,
+          decoration: BoxDecoration(color: Color(argb), shape: BoxShape.circle),
+        ),
+        preset?.tr ?? formatHexColor(argb),
+        hex: preset == null,
+      );
+      if (preset != null) return chip(content);
+      final id = argb.toRadixString(16);
+      return chip(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 2,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _busy ? null : () => _editCustomColor(argb),
+              child: content,
+            ),
+            AppIconButton.text(
+              key: ValueKey('settings-delete-color-$id'),
+              semanticLabel: '删除色标'.tr,
+              tooltip: '删除色标'.tr,
+              density: shadcn.ButtonDensity.compact,
+              onPressed: _busy ? null : () => _confirmDeleteCustomColor(argb),
+              icon: const AppIcon(AppIcons.x, size: 12),
+            ),
+          ],
+        ),
+        key: ValueKey('settings-custom-color-$id'),
+        custom: true,
+      );
+    }
+
+    final add = '添加颜色'.tr;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        for (final argb in catalog.allColors) swatch(argb),
+        Semantics(
+          key: const ValueKey('settings-add-custom-color'),
+          button: true,
+          enabled: !_busy,
+          label: add,
+          child: Opacity(
+            opacity: _busy ? 0.45 : 1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: background,
+                borderRadius: radius,
+              ),
+              child: AppSurfaceAction(
+                onTap: _busy ? null : _addCustomColor,
+                borderRadius: radius,
+                child: chip(
+                  label(
+                    AppIcon(
+                      AppIcons.palette,
+                      size: 12,
+                      color: shadcn.Theme.of(context).colorScheme.foreground,
+                    ),
+                    add,
+                  ),
+                  add: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final muted = colors.mutedForeground;
-    return SettingsSectionCard(
-      key: const ValueKey('settings-host-labels-section'),
-      title: '标签与色标',
+    final surface = BoxDecoration(
+      color: AppTheme.surface(context),
+      border: Border.all(color: AppTheme.border(context)),
+      borderRadius: BorderRadius.circular(8),
+    );
+    return DefaultTextStyle.merge(
+      style: TextStyle(color: colors.cardForeground),
       child: Obx(() {
         final catalog = _settings.hostLabelCatalog.value;
         final hosts = _hosts;
         final tagCounts = hosts?.tagUsageCounts() ?? const <String, int>{};
-        final allTags = hosts == null
-            ? [for (final t in catalog.tags) t.name]
-            : hosts.knownTags(catalog);
+        final allTags = hosts?.knownTags(catalog) ?? catalog.tagNames.toList();
         final palette = catalog.allColors;
 
-        return Column(
+        Widget row(int i) {
+          final tag = allTags[i];
+          final tint = catalog.tagColorOf(tag);
+          final count = tagCounts[tag] ?? 0;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _TagCatalogRow(
+                tag: tag,
+                tintColor: tint,
+                hostCount: count,
+                enabled: !_busy,
+                onPickTint: () =>
+                    _pickTagTint(tag: tag, currentTint: tint, palette: palette),
+                onRename: () =>
+                    _renameTag(oldTag: tag, allTags: allTags, hostCount: count),
+                onDelete: () => _deleteTag(tag: tag, hostCount: count),
+              ),
+              Container(
+                height: 1,
+                color: i == allTags.length - 1
+                    ? null
+                    : AppTheme.border(context),
+              ),
+            ],
+          );
+        }
+
+        final header = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            ...SettingsSectionCard.heading('标签与色标'),
             Text(
               '色标库'.tr,
               style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
@@ -263,33 +398,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
               style: TextStyle(fontSize: 12, color: muted),
             ),
             const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                for (final argb in defaultHostColorValues)
-                  _PresetSwatchChip(
-                    argb: argb,
-                    label: (AppTheme.hostColorPresets[argb] ?? '').tr,
-                  ),
-                for (final argb in catalog.customColors)
-                  _CustomSwatchChip(
-                    key: ValueKey(
-                      'settings-custom-color-${argb.toRadixString(16)}',
-                    ),
-                    argb: argb,
-                    enabled: !_busy,
-                    onEdit: () => unawaited(_editCustomColor(argb)),
-                    onDelete: () => unawaited(_confirmDeleteCustomColor(argb)),
-                  ),
-                _AddColorSwatchChip(
-                  key: const ValueKey('settings-add-custom-color'),
-                  enabled: !_busy,
-                  onTap: () => unawaited(_addCustomColor()),
-                ),
-              ],
-            ),
+            _palette(catalog),
             Container(
               height: 1,
               margin: const EdgeInsets.symmetric(vertical: 18),
@@ -312,6 +421,7 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
                   child: AppTextFormField(
                     key: const ValueKey('settings-new-tag-input'),
                     controller: _newTagController,
+                    focusNode: _newTagFocus,
                     enabled: !_busy,
                     decoration: AppInputDecoration(
                       hintText: '输入新标签名称，如 prod、gpu'.tr,
@@ -367,214 +477,35 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
                   horizontal: 12,
                   vertical: 16,
                 ),
-                decoration: BoxDecoration(
-                  color: AppTheme.surface(context),
-                  border: Border.all(color: AppTheme.border(context)),
-                  borderRadius: BorderRadius.circular(8),
-                ),
+                decoration: surface,
                 child: Text(
                   '暂无标签。可在上方添加常用标签，或在编辑服务时直接录入。'.tr,
                   style: TextStyle(fontSize: 12, color: muted),
                 ),
-              )
-            else
-              Container(
-                decoration: BoxDecoration(
-                  color: AppTheme.surface(context),
-                  border: Border.all(color: AppTheme.border(context)),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < allTags.length; i++) ...[
-                      if (i > 0)
-                        Container(height: 1, color: AppTheme.border(context)),
-                      _TagCatalogRow(
-                        tag: allTags[i],
-                        tintColor: catalog.tagColorOf(allTags[i]),
-                        hostCount: tagCounts[allTags[i]] ?? 0,
-                        enabled: !_busy,
-                        onPickTint: () => unawaited(
-                          _pickTagTint(
-                            tag: allTags[i],
-                            currentTint: catalog.tagColorOf(allTags[i]),
-                            palette: palette,
-                          ),
-                        ),
-                        onRename: () => unawaited(
-                          _renameTag(
-                            oldTag: allTags[i],
-                            allTags: allTags,
-                            hostCount: tagCounts[allTags[i]] ?? 0,
-                          ),
-                        ),
-                        onDelete: () => unawaited(
-                          _deleteTag(
-                            tag: allTags[i],
-                            hostCount: tagCounts[allTags[i]] ?? 0,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
+              ),
+          ],
+        );
+        return SettingsSectionCard.sliver(
+          context,
+          key: const ValueKey('settings-host-labels-section'),
+          slivers: [
+            SliverToBoxAdapter(child: header),
+            if (allTags.isNotEmpty)
+              DecoratedSliver(
+                decoration: surface,
+                sliver: SliverPadding(
+                  padding: surface.padding,
+                  sliver: SliverPrototypeExtentList.builder(
+                    key: ValueKey(allTags.length),
+                    prototypeItem: ExcludeFocus(child: row(0)),
+                    itemCount: allTags.length,
+                    itemBuilder: (_, i) => row(i),
+                  ),
                 ),
               ),
           ],
         );
       }),
-    );
-  }
-}
-
-class _PresetSwatchChip extends StatelessWidget {
-  const _PresetSwatchChip({required this.argb, required this.label});
-
-  final int argb;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: 28,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: Color(argb),
-              shape: BoxShape.circle,
-            ),
-            child: const SizedBox.square(dimension: 11),
-          ),
-          const SizedBox(width: 6),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
-      ),
-    );
-  }
-}
-
-class _AddColorSwatchChip extends StatelessWidget {
-  const _AddColorSwatchChip({
-    required this.enabled,
-    required this.onTap,
-    super.key,
-  });
-
-  final bool enabled;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final label = '添加颜色'.tr;
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: label,
-      child: Opacity(
-        opacity: enabled ? 1 : 0.45,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: AppTheme.surface(context),
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: AppSurfaceAction(
-            onTap: enabled ? onTap : null,
-            borderRadius: BorderRadius.circular(6),
-            child: Container(
-              height: 28,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                border: Border.all(color: AppTheme.border(context)),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  AppIcon(AppIcons.palette, size: 12, color: colors.foreground),
-                  const SizedBox(width: 6),
-                  Text(label, style: const TextStyle(fontSize: 12)),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CustomSwatchChip extends StatelessWidget {
-  const _CustomSwatchChip({
-    required this.argb,
-    required this.enabled,
-    required this.onEdit,
-    required this.onDelete,
-    super.key,
-  });
-
-  final int argb;
-  final bool enabled;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    final hex = formatHexColor(argb);
-    return Container(
-      height: 28,
-      padding: const EdgeInsets.only(left: 10, right: 4),
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: enabled ? onEdit : null,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Color(argb),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const SizedBox.square(dimension: 11),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  hex,
-                  style: const TextStyle(
-                    fontFamily: 'Cascadia Mono',
-                    fontSize: 11,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 2),
-          AppIconButton.text(
-            key: ValueKey('settings-delete-color-${argb.toRadixString(16)}'),
-            semanticLabel: '删除色标'.tr,
-            tooltip: '删除色标'.tr,
-            density: shadcn.ButtonDensity.compact,
-            onPressed: enabled ? onDelete : null,
-            icon: const AppIcon(AppIcons.x, size: 12),
-          ),
-        ],
-      ),
     );
   }
 }

@@ -192,10 +192,22 @@ void main() {
     final engine = _Engine()..failNext = true;
     await mount(tester, engine: engine);
     final sessions = Get.find<SessionController>();
-    await Get.find<IdentityController>().saveWithPassword(
+    final identities = Get.find<IdentityController>();
+    await identities.saveWithPassword(
       name: 'Saved login',
       username: 'root',
       password: 'stored-password',
+    );
+    await identities.saveWithPassword(
+      name: 'Other user',
+      username: 'other',
+      password: 'other-password',
+    );
+    await identities.saveWithPassword(
+      name: 'Desktop login',
+      username: 'root',
+      password: 'desktop-password',
+      serviceType: ServiceType.rdp,
     );
     const host = Host(
       id: 'temporary-fixture',
@@ -217,6 +229,13 @@ void main() {
     expect(find.text('保存为凭证，供其他服务复用'), findsNothing);
     await tester.tap(find.widgetWithText(AppSelectField<String>, '凭证'));
     await tester.pumpAndSettle();
+    final picker = find.byType(shadcn.SelectPopup<String>);
+    for (final name in ['Other user', 'Desktop login']) {
+      expect(
+        find.descendant(of: picker, matching: find.textContaining(name)),
+        findsNothing,
+      );
+    }
     await tester.tap(find.text('Saved login（root · 密码）'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(shadcn.PrimaryButton, '连接'));

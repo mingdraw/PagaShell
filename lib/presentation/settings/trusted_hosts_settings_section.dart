@@ -9,6 +9,7 @@ import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
+import '../components/app_text_badge.dart';
 import '../components/app_text_form_field.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
@@ -22,6 +23,10 @@ class TrustedHostsSettingsSection extends StatefulWidget {
 }
 
 class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
+  static const _previewLength = 26;
+  static const _rowPadding = EdgeInsets.all(10);
+  static const _minGroupSize = 12;
+  static final _nonPrintableAscii = RegExp(r'[^ -~]');
   final _repository = Get.find<KnownHostRepository>();
   final _search = TextEditingController();
   final _expanded = <SshHostKey>{};
@@ -87,93 +92,202 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
   }
 
   @override
-  Widget build(BuildContext context) => SettingsSectionCard(
-    title: '可信主机',
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 12,
-      children: [
-        Text('这里记录已确认的 SSH 主机密钥和 RDP 证书。移除后，下次连接将重新核验。'.tr),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final search = AppTextFormField(
-              key: const ValueKey('trusted-host-search'),
-              controller: _search,
-              decoration: AppInputDecoration(hintText: '搜索主机、端口或指纹'.tr),
-              onChanged: (_) => setState(() {}),
-            );
-            final filter = AppSelectField<String>(
-              key: const ValueKey('trusted-host-protocol'),
-              label: '协议'.tr,
-              initialValue: _protocol?.name ?? 'all',
-              showLabel: false,
-              items: [
-                AppSelectOption(value: 'all', child: Text('全部'.tr)),
-                for (final protocol in ServerIdentityProtocol.values)
-                  AppSelectOption(
-                    value: protocol.name,
-                    child: Text(protocol.name.toUpperCase()),
-                  ),
-              ],
-              onChanged: (value) => setState(() {
-                _protocol = value == null || value == 'all'
-                    ? null
-                    : ServerIdentityProtocol.values.byName(value);
-              }),
-            );
-            return constraints.maxWidth < 300
-                ? Column(spacing: 8, children: [search, filter])
-                : Row(
-                    spacing: 8,
-                    children: [
-                      Expanded(child: search),
-                      SizedBox(width: 110, child: filter),
-                    ],
-                  );
-          },
-        ),
-        FutureBuilder<List<SshHostKey>>(
-          future: _records,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState != ConnectionState.done) {
-              return const Center(child: shadcn.CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text('无法读取信任记录'.tr),
-                  shadcn.OutlineButton(
-                    onPressed: _refresh,
-                    child: Text('重试'.tr),
-                  ),
-                ],
-              );
-            }
-            final keys = snapshot.requireData;
-            final query = _search.text.trim().toLowerCase();
-            final filtered = keys.where(
-              (key) =>
-                  (_protocol == null || key.protocol == _protocol) &&
-                  (key.hostname.toLowerCase().contains(query) ||
-                      _address(key).toLowerCase().contains(query) ||
-                      key.fingerprint.toLowerCase().contains(query)),
-            );
-            return filtered.isEmpty
-                ? Text((keys.isEmpty ? '暂无信任记录' : '无匹配信任记录').tr)
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 6,
-                    children: [for (final key in filtered) _row(context, key)],
-                  );
-          },
-        ),
+  Widget build(BuildContext context) => DefaultTextStyle.merge(
+    style: TextStyle(
+      color: shadcn.Theme.of(context).colorScheme.cardForeground,
+    ),
+    child: SettingsSectionCard.sliver(
+      context,
+      slivers: [
+        SliverToBoxAdapter(child: _header()),
+        FutureBuilder<List<SshHostKey>>(future: _records, builder: _results),
       ],
     ),
   );
 
-  Widget _row(BuildContext context, SshHostKey key) {
+  Widget _header() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      ...SettingsSectionCard.heading('可信主机'),
+      Text('这里记录已确认的 SSH 主机密钥和 RDP 证书。移除后，下次连接将重新核验。'.tr),
+      const SizedBox(height: 12),
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final search = AppTextFormField(
+            key: const ValueKey('trusted-host-search'),
+            controller: _search,
+            decoration: AppInputDecoration(hintText: '搜索主机、端口或指纹'.tr),
+            onChanged: (_) => setState(() {}),
+          );
+          final filter = AppSelectField<String>(
+            key: const ValueKey('trusted-host-protocol'),
+            label: '协议'.tr,
+            initialValue: _protocol?.name ?? 'all',
+            showLabel: false,
+            items: [
+              AppSelectOption(value: 'all', child: Text('全部'.tr)),
+              for (final protocol in ServerIdentityProtocol.values)
+                AppSelectOption(
+                  value: protocol.name,
+                  child: Text(protocol.name.toUpperCase()),
+                ),
+            ],
+            onChanged: (value) => setState(() {
+              _protocol = value == null || value == 'all'
+                  ? null
+                  : ServerIdentityProtocol.values.byName(value);
+            }),
+          );
+          return constraints.maxWidth < 300
+              ? Column(spacing: 8, children: [search, filter])
+              : Row(
+                  spacing: 8,
+                  children: [
+                    Expanded(child: search),
+                    SizedBox(width: 110, child: filter),
+                  ],
+                );
+        },
+      ),
+      const SizedBox(height: 12),
+    ],
+  );
+
+  Widget _results(
+    BuildContext context,
+    AsyncSnapshot<List<SshHostKey>> snapshot,
+  ) {
+    if (snapshot.connectionState != ConnectionState.done) {
+      return const SliverToBoxAdapter(
+        child: Center(child: shadcn.CircularProgressIndicator()),
+      );
+    }
+    if (snapshot.hasError) {
+      return SliverToBoxAdapter(
+        child: Wrap(
+          spacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text('无法读取信任记录'.tr),
+            shadcn.OutlineButton(onPressed: _refresh, child: Text('重试'.tr)),
+          ],
+        ),
+      );
+    }
+    final keys = snapshot.requireData;
+    final query = _search.text.trim().toLowerCase();
+    final filtered = _protocol == null && query.isEmpty
+        ? keys
+        : [
+            for (final key in keys)
+              if ((_protocol == null || key.protocol == _protocol) &&
+                  (query.isEmpty ||
+                      _address(key).toLowerCase().contains(query) ||
+                      key.fingerprint.toLowerCase().contains(query)))
+                key,
+          ];
+    if (filtered.isEmpty) {
+      return SliverToBoxAdapter(
+        child: Text((keys.isEmpty ? '暂无信任记录' : '无匹配信任记录').tr),
+      );
+    }
+    Widget item(int index) => Padding(
+      padding: EdgeInsets.only(top: index == 0 ? 0 : 6),
+      child: _row(filtered[index]),
+    );
+    if (filtered.length <= _minGroupSize) {
+      return SliverList.builder(
+        itemCount: filtered.length,
+        itemBuilder: (_, i) => item(i),
+      );
+    }
+    // 只在内容、字号或可用宽度变化时重新分组，滚动时保留同一份列表。
+    final style = DefaultTextStyle.of(context).style;
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    double? previousWidth;
+    late Widget rows;
+    return SliverLayoutBuilder(
+      builder: (_, constraints) {
+        final width = constraints
+            .asBoxConstraints()
+            .deflate(_rowPadding)
+            .maxWidth;
+        if (width == previousWidth) return rows;
+        final heights = <String, double>{};
+        double typeHeight(String type) => heights.putIfAbsent(type, () {
+          final text = TextPainter(
+            text: TextSpan(text: type, style: style),
+            textScaler: scaler,
+            textDirection: direction,
+          )..layout(maxWidth: width);
+          final height = text.height;
+          text.dispose();
+          return height;
+        });
+        rows = _rows(filtered, item, typeHeight);
+        previousWidth = width;
+        return rows;
+      },
+    );
+  }
+
+  Widget _rows(
+    List<SshHostKey> keys,
+    Widget Function(int) item,
+    double Function(String) typeHeight,
+  ) {
+    // 长列表按连续的收起行测量，跳转时无需创建中间的每条记录。
+    // 第一行没有上边距。展开指纹和特殊格式的记录按实际内容确定高度。
+    final sections = <Widget>[];
+    var start = 0;
+    void addRows(int end, {bool uniform = false}) {
+      if (start == end) return;
+      final offset = start;
+      final count = end - start;
+      Widget build(BuildContext context, int i) => item(offset + i);
+      sections.add(
+        uniform
+            ? SliverPrototypeExtentList.builder(
+                prototypeItem: ExcludeFocus(child: item(offset)),
+                itemCount: count,
+                itemBuilder: build,
+              )
+            : SliverList.builder(itemCount: count, itemBuilder: build),
+      );
+      start = end;
+    }
+
+    (double, int)? group(SshHostKey key) {
+      if (_expanded.contains(key) ||
+          _nonPrintableAscii.hasMatch(key.fingerprint)) {
+        return null;
+      }
+      return (
+        typeHeight(key.keyType),
+        key.fingerprint.length.clamp(0, _previewLength + 1),
+      );
+    }
+
+    var from = 1;
+    (double, int)? current;
+    for (var i = 1; i <= keys.length; i++) {
+      final next = i == keys.length ? null : group(keys[i]);
+      if (next == current) continue;
+      if (current != null && i - from >= _minGroupSize) {
+        addRows(from);
+        addRows(i, uniform: true);
+      }
+      from = i;
+      current = next;
+    }
+    addRows(keys.length);
+    return sections.length == 1
+        ? sections.first
+        : SliverMainAxisGroup(slivers: sections);
+  }
+
+  Widget _row(SshHostKey key) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final expanded = _expanded.contains(key);
     return DecoratedBox(
@@ -183,17 +297,16 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
         borderRadius: BorderRadius.circular(8),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: _rowPadding,
         child: Column(
+          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: 4,
           children: [
             Row(
               spacing: 8,
               children: [
-                shadcn.SecondaryBadge(
-                  child: Text(key.protocol.name.toUpperCase()),
-                ),
+                AppTextBadge.secondary(key.protocol.name.toUpperCase()),
                 Expanded(
                   child: Text(
                     _address(key),
@@ -227,10 +340,12 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
               }),
               child: Text((expanded ? '收起指纹' : '展开指纹').tr),
             ),
-            shadcn.SelectableText(
-              !expanded && key.fingerprint.length > 26
-                  ? '${key.fingerprint.substring(0, 26)}…'
-                  : key.fingerprint,
+            Flexible(
+              child: shadcn.SelectableText(
+                !expanded && key.fingerprint.length > _previewLength
+                    ? '${key.fingerprint.substring(0, _previewLength)}…'
+                    : key.fingerprint,
+              ),
             ),
           ],
         ),

@@ -1,36 +1,22 @@
-import 'dart:async';
-
 import 'package:get/get.dart';
 
 import '../../domain/entities/folder.dart';
 import '../../domain/repositories/folder_repository.dart';
+import 'directory_controller.dart';
 
 /// 主机与凭证共用文件夹界面状态，实际写入由各自树仓库负责。
-class TreeFolderController extends GetxController {
+class TreeFolderController extends DirectoryController<Folder> {
   TreeFolderController({
     required this.folderRepository,
     required this._saveFolder,
     required this._removeFolder,
-  });
+  }) : super(folderRepository.watchAll);
   final FolderRepository folderRepository;
   final Future<Folder> Function(Folder) _saveFolder;
   final Future<void> Function(String) _removeFolder;
-  final RxList<Folder> folders = <Folder>[].obs;
+  RxList<Folder> get folders => entries;
   final RxSet<String> expanded = <String>{}.obs;
-  StreamSubscription<List<Folder>>? _subscription;
   static int _idSequence = 0;
-
-  @override
-  void onInit() {
-    super.onInit();
-    _subscription = folderRepository.watchAll().listen(folders.assignAll);
-  }
-
-  @override
-  void onClose() {
-    _subscription?.cancel();
-    super.onClose();
-  }
 
   List<Folder> childrenOf(String? parentId) {
     final result = folders
@@ -43,23 +29,15 @@ class TreeFolderController extends GetxController {
     return result;
   }
 
-  Folder? byId(String? id) {
-    if (id == null) return null;
-    for (final folder in folders) {
-      if (folder.id == id) return folder;
-    }
-    return null;
-  }
-
   String pathOf(String? id) {
     final names = <String>[];
     var current = byId(id);
     var guard = folders.length + 1;
     while (current != null && guard-- > 0) {
-      names.insert(0, current.name);
+      names.add(current.name);
       current = byId(current.parentId);
     }
-    return names.join(' / ');
+    return names.reversed.join(' / ');
   }
 
   bool isExpanded(String id) => expanded.contains(id);

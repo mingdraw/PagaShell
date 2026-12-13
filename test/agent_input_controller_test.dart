@@ -166,6 +166,43 @@ void main() {
     expect(input.sessions, isEmpty);
   });
 
+  testWidgets('组词从第一个引用中间跨到第二个引用时，分段只高亮引用', (tester) async {
+    append(first);
+    append(second);
+    input.value = input.value.copyWith(
+      composing: const TextRange(start: 2, end: 7),
+    );
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: Builder(
+          builder: (context) {
+            final span = input.buildTextSpan(
+              context: context,
+              withComposing: true,
+            );
+            final parts = span.children!.cast<TextSpan>();
+            expect(
+              parts
+                  .where((p) => p.style?.color != null)
+                  .map((p) => p.text)
+                  .join(),
+              '@服务甲@服务乙',
+            );
+            expect(
+              parts
+                  .where((p) => p.style?.decoration == TextDecoration.underline)
+                  .map((p) => p.text)
+                  .join(),
+              input.text.substring(2, 7),
+            );
+            return RichText(text: span);
+          },
+        ),
+      ),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('只高亮有效引用，兼容输入法组词下划线与 emoji 偏移', (tester) async {
     input.text = '🔍 ';
     append(first);

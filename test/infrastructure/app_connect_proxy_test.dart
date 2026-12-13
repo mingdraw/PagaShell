@@ -363,6 +363,78 @@ void main() {
     expect(failedSocksRes.isOk, isFalse);
   });
 
+  test('带正文的请求共用代理选择，保留方法、查询参数、正文和进度', () async {
+    final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => target.close(force: true));
+    target.listen((request) async {
+      final text = await utf8.decoder.bind(request).join();
+      request.response
+        ..persistentConnection = false
+        ..headers.contentType = ContentType.json
+        ..write(jsonEncode([request.method, request.uri.query, text]));
+      await request.response.close();
+    });
+    final proxy = await _TestHttpProxy.start();
+    addTearDown(proxy.close);
+    final settings = SettingsController(
+      repository: InMemorySettingsRepository(),
+    );
+    addTearDown(settings.onClose);
+    final connect = AppConnect(
+      proxyResolver: AppProxyResolver(
+        settings: settings,
+        systemLookup: _FakeSystemLookup(
+          AppProxyEndpoint(
+            protocol: AppProxyProtocol.http,
+            host: '127.0.0.1',
+            port: proxy.port,
+          ),
+        ),
+      ),
+    );
+    addTearDown(connect.dispose);
+    final url = 'http://127.0.0.1:${target.port}/submit';
+    final client = connect.httpClient;
+    for (final mode in [AppProxyMode.auto, AppProxyMode.off]) {
+      await settings.saveProxySettings(mode: mode);
+      for (final method in ['POST', 'PUT', 'PATCH', 'OPTIONS']) {
+        final progress = <double>[];
+        const query = {'q': 'value'};
+        const body = 'payload';
+        final response = await switch (method) {
+          'POST' => client.post<Object?>(
+            url,
+            body: body,
+            query: query,
+            uploadProgress: progress.add,
+          ),
+          'PUT' => client.put<Object?>(
+            url,
+            body: body,
+            query: query,
+            uploadProgress: progress.add,
+          ),
+          'PATCH' => client.patch<Object?>(
+            url,
+            body: body,
+            query: query,
+            uploadProgress: progress.add,
+          ),
+          _ => client.request<Object?>(
+            url,
+            method,
+            body: body,
+            query: query,
+            uploadProgress: progress.add,
+          ),
+        };
+        expect(response.body, [method, 'q=value', body]);
+        expect(progress.last, 100);
+      }
+      expect(proxy.requests, 4);
+    }
+  });
+
   test('系统代理按完整目标合并查询，过期和配置变化后重新解析', () async {
     final settings = SettingsController(
       repository: InMemorySettingsRepository(),

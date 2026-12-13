@@ -1,3 +1,4 @@
+import '../entities/file_entry.dart';
 import '../entities/forward_port.dart';
 import '../entities/host.dart';
 import '../entities/identity.dart';
@@ -211,25 +212,7 @@ class SftpTransferProgress {
 }
 
 /// SFTP 目录条目（domain 层数据结构）。
-class SftpDirEntry {
-  const SftpDirEntry({
-    required this.name,
-    required this.isDir,
-    required this.size,
-    this.modified,
-    this.permissions,
-    this.isSymlink = false,
-    this.symlinkTarget,
-  });
-
-  final String name;
-  final bool isDir;
-  final int size;
-  final DateTime? modified;
-  final int? permissions;
-  final bool isSymlink;
-  final String? symlinkTarget;
-}
+typedef SftpDirEntry = DirectoryEntry;
 
 class SshEngineException implements Exception {
   const SshEngineException(this.message, [this.cause]);

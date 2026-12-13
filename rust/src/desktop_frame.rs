@@ -60,6 +60,8 @@ pub(crate) struct FrameEncoder {
     height: u16,
     columns: usize,
     dirty: Vec<bool>,
+    // Only scan and clear the span between the first and last damaged tiles.
+    dirty_span: std::ops::Range<usize>,
     cursor: Option<DesktopCursor>,
     cursor_dirty: bool,
 }
@@ -74,6 +76,7 @@ impl FrameEncoder {
             height,
             columns,
             dirty: vec![true; columns * rows],
+            dirty_span: 0..columns * rows,
             cursor: None,
             cursor_dirty: false,
         }
@@ -87,12 +90,15 @@ impl FrameEncoder {
         {
             return;
         }
-        let right = rect.right.min(self.width - 1) / TILE_SIZE;
-        let bottom = rect.bottom.min(self.height - 1) / TILE_SIZE;
-        for y in rect.top / TILE_SIZE..=bottom {
-            for x in rect.left / TILE_SIZE..=right {
-                self.dirty[usize::from(y) * self.columns + usize::from(x)] = true;
-            }
+        let left = usize::from(rect.left / TILE_SIZE);
+        let right = usize::from(rect.right.min(self.width - 1) / TILE_SIZE) + 1;
+        let top = usize::from(rect.top / TILE_SIZE);
+        let bottom = usize::from(rect.bottom.min(self.height - 1) / TILE_SIZE);
+        self.dirty_span.start = self.dirty_span.start.min(top * self.columns + left);
+        self.dirty_span.end = self.dirty_span.end.max(bottom * self.columns + right);
+        for y in top..=bottom {
+            let row = y * self.columns;
+            self.dirty[row + left..row + right].fill(true);
         }
     }
 
@@ -113,13 +119,14 @@ impl FrameEncoder {
     }
 
     pub fn ready(&self, after: u32) -> bool {
-        self.dirty.contains(&true) || self.cursor_dirty || after != self.sequence
+        !self.dirty_span.is_empty() || self.cursor_dirty || after != self.sequence
     }
 
     /// The previous framebuffer is no longer a valid base, even at the same size.
     pub fn invalidate(&mut self, width: u16, height: u16) {
         self.resize(width, height);
         self.dirty.fill(true);
+        self.dirty_span = 0..self.dirty.len();
         self.cursor_dirty = self.cursor.is_some();
     }
 
@@ -135,27 +142,7 @@ impl FrameEncoder {
     }
 
     pub fn snapshot_gpu(&mut self, width: u16, height: u16, after: u32) -> DesktopFrame {
-        let resized = self.resize(width, height);
-        let full = resized || after != self.sequence;
-        let cursor = if full || self.cursor_dirty {
-            self.cursor.clone()
-        } else {
-            None
-        };
-        self.cursor_dirty = false;
-        self.dirty.fill(false);
-        self.sequence = self.sequence.wrapping_add(1).max(1);
-        DesktopFrame {
-            sequence: self.sequence,
-            width,
-            height,
-            bitmap_width: 0,
-            bitmap_height: 0,
-            rgba: Vec::new(),
-            tiles: Vec::new(),
-            cursor,
-            texture_id: None,
-        }
+        self.take_frame(width, height, after, false)
     }
 
     pub fn resize(&mut self, width: u16, height: u16) -> bool {
@@ -199,38 +186,44 @@ impl FrameEncoder {
 
     /// Metadata for an upload that reads directly from a full framebuffer.
     /// Cursor-only updates still carry no bitmap or tile metadata.
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub fn snapshot_source(&mut self, width: u16, height: u16, after: u32) -> DesktopFrame {
-        let resized = self.resize(width, height);
-        let need_base = resized || after != self.sequence;
-        let full = need_base || self.dirty.iter().all(|&dirty| dirty);
-        let tiles = if full {
-            Vec::new()
-        } else {
-            self.dirty
-                .iter()
-                .enumerate()
-                .filter(|(_, dirty)| **dirty)
-                .map(|(index, _)| {
+        self.take_frame(width, height, after, true)
+    }
+
+    fn take_frame(&mut self, width: u16, height: u16, after: u32, bitmap: bool) -> DesktopFrame {
+        // A cancelled poll may have consumed a frame. Recover the entire base
+        // and cursor in that case, including when switching texture backends.
+        let need_base = self.resize(width, height) || after != self.sequence;
+        // With these empty bounds the next damage can extend either end.
+        let span = std::mem::replace(&mut self.dirty_span, self.dirty.len()..0);
+        let has_pixels = bitmap && (need_base || !span.is_empty() || self.dirty.is_empty());
+        let mut tiles = Vec::new();
+        if has_pixels
+            && !need_base
+            && (span.len() < self.dirty.len() || self.dirty.contains(&false))
+        {
+            for index in span.clone() {
+                if self.dirty[index] {
                     let (x, y, width, height) = self.tile_at(index);
-                    DesktopTile {
+                    tiles.push(DesktopTile {
                         x,
                         y,
                         width,
                         height,
                         source_x: x,
                         source_y: y,
-                    }
-                })
-                .collect()
-        };
-        let has_pixels = full || !tiles.is_empty();
+                    });
+                }
+            }
+        }
+        if !span.is_empty() {
+            self.dirty[span].fill(false);
+        }
         let cursor = if need_base || self.cursor_dirty {
             self.cursor.clone()
         } else {
             None
         };
-        self.dirty.fill(false);
         self.cursor_dirty = false;
         self.sequence = self.sequence.wrapping_add(1).max(1);
         DesktopFrame {
@@ -268,21 +261,15 @@ impl FrameEncoder {
     ) -> DesktopFrame {
         let raw_copy =
             matches!(layout, Some(OpaquePixels::Rgba)) || (!convert_to_rgba && layout.is_some());
-        let resized = self.resize(width, height);
-        // A cancelled poll may have consumed an atlas. Recover every tile when
-        // the caller's base differs, including the current cursor shape.
-        let full = resized || after != self.sequence;
-        let cursor = if full || self.cursor_dirty {
-            self.cursor.clone()
-        } else {
-            None
-        };
-        self.cursor_dirty = false;
-        self.sequence = self.sequence.wrapping_add(1).max(1);
-
-        if full || self.dirty.iter().all(|&dirty| dirty) {
-            self.dirty.fill(false);
-            let rgba = if raw_copy {
+        let mut frame = self.snapshot_source(width, height, after);
+        if frame.bitmap_width == 0 || frame.bitmap_height == 0 {
+            return frame;
+        }
+        let convert = |pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel));
+        let count = frame.tiles.len();
+        if count == 0 {
+            // A contiguous desktop needs neither tile metadata nor an atlas.
+            frame.rgba = if raw_copy {
                 pixels.to_vec()
             } else {
                 pixels
@@ -290,44 +277,26 @@ impl FrameEncoder {
                     .0
                     .iter()
                     .copied()
-                    .map(|pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel)))
+                    .map(convert)
                     .collect::<Vec<_>>()
                     .into_flattened()
             };
-            // A contiguous desktop needs neither tile metadata nor an atlas.
-            return DesktopFrame {
-                sequence: self.sequence,
-                width,
-                height,
-                bitmap_width: width,
-                bitmap_height: height,
-                rgba,
-                tiles: Vec::new(),
-                cursor,
-                texture_id: None,
-            };
+            return frame;
         }
 
-        let dirty: Vec<_> = self
-            .dirty
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &dirty)| dirty.then_some(index))
-            .collect();
-        let mut tiles = Vec::with_capacity(dirty.len());
         // Choose a compact grid rather than inheriting desktop columns. For
         // example, 32 tiles use 8x4 cells instead of 10x4 with 8 empty cells.
         // Bound the aspect ratio as well so prime tile counts do not create
         // extremely tall textures just to save a few padding cells.
-        let atlas_columns = (1..=dirty.len().min(32))
+        let atlas_columns = (1..=count.min(32))
             .filter(|&columns| {
-                let rows = dirty.len().div_ceil(columns);
+                let rows = count.div_ceil(columns);
                 rows <= columns * 4
                     && columns <= rows * 4
                     && rows <= usize::from(u16::MAX / ATLAS_CELL_SIZE)
             })
             .min_by_key(|&columns| {
-                let rows = dirty.len().div_ceil(columns);
+                let rows = count.div_ceil(columns);
                 (
                     columns * rows,
                     columns.abs_diff(rows),
@@ -335,32 +304,27 @@ impl FrameEncoder {
                 )
             })
             .unwrap_or(1);
-        let (bitmap_width, bitmap_height) = if dirty.is_empty() {
-            (0, 0)
-        } else {
-            (
-                atlas_columns as u16 * ATLAS_CELL_SIZE,
-                dirty.len().div_ceil(atlas_columns) as u16 * ATLAS_CELL_SIZE,
-            )
-        };
-        let mut rgba = vec![0; usize::from(bitmap_width) * usize::from(bitmap_height) * 4];
+        frame.bitmap_width = atlas_columns as u16 * ATLAS_CELL_SIZE;
+        frame.bitmap_height = count.div_ceil(atlas_columns) as u16 * ATLAS_CELL_SIZE;
         let input_stride = usize::from(self.width) * 4;
-        let output_stride = usize::from(bitmap_width) * 4;
-        for (slot, index) in dirty.into_iter().enumerate() {
-            let (x, y, width, height) = self.tile_at(index);
-            let source_x = (slot % atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
-            let source_y = (slot / atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
-            let col = usize::from(x);
-            let cols = usize::from(width);
-            for row in 0..height + 2 {
-                let image_row = (u32::from(y) + u32::from(row))
+        let output_stride = usize::from(frame.bitmap_width) * 4;
+        frame.rgba = vec![0; output_stride * usize::from(frame.bitmap_height)];
+        for (slot, tile) in frame.tiles.iter_mut().enumerate() {
+            tile.source_x = (slot % atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
+            tile.source_y = (slot / atlas_columns) as u16 * ATLAS_CELL_SIZE + 1;
+            let col = usize::from(tile.x);
+            let cols = usize::from(tile.width);
+            for row in 0..tile.height + 2 {
+                let image_row = (u32::from(tile.y) + u32::from(row))
                     .saturating_sub(1)
                     .min(u32::from(self.height) - 1) as u16;
                 let input = usize::from(image_row) * input_stride;
-                let output =
-                    usize::from(source_y + row - 1) * output_stride + usize::from(source_x - 1) * 4;
+                let output = usize::from(tile.source_y + row - 1) * output_stride
+                    + usize::from(tile.source_x - 1) * 4;
                 let source = pixels[input..input + input_stride].as_chunks::<4>().0;
-                let target = rgba[output..output + (cols + 2) * 4].as_chunks_mut::<4>().0;
+                let target = frame.rgba[output..output + (cols + 2) * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
                 let left = source[col.saturating_sub(1)];
                 let right = source[(col + cols).min(source.len() - 1)];
                 let row = &source[col..col + cols];
@@ -369,8 +333,6 @@ impl FrameEncoder {
                     target[cols + 1] = right;
                     target[1..cols + 1].copy_from_slice(row);
                 } else {
-                    let convert =
-                        |pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel));
                     target[0] = convert(left);
                     target[cols + 1] = convert(right);
                     for (to, &from) in target[1..cols + 1].iter_mut().zip(row) {
@@ -378,27 +340,8 @@ impl FrameEncoder {
                     }
                 }
             }
-            tiles.push(DesktopTile {
-                x,
-                y,
-                width,
-                height,
-                source_x,
-                source_y,
-            });
         }
-        self.dirty.fill(false);
-        DesktopFrame {
-            sequence: self.sequence,
-            width: self.width,
-            height: self.height,
-            bitmap_width,
-            bitmap_height,
-            rgba,
-            tiles,
-            cursor,
-            texture_id: None,
-        }
+        frame
     }
 }
 
@@ -523,6 +466,29 @@ mod tests {
         assert!(cursor.tiles.is_empty());
         assert_eq!(cursor.cursor.unwrap().kind, 1);
         assert!(!encoder.ready(cursor.sequence));
+    }
+
+    #[test]
+    fn gpu_and_bitmap_updates_consume_only_their_own_damage() {
+        let mut encoder = FrameEncoder::new(513, 259);
+        let gpu = encoder.snapshot_gpu(513, 259, 0);
+        assert!(!encoder.ready(gpu.sequence));
+        encoder.damage_region(513, 0, 1, 1);
+        encoder.damage_region(0, 0, 0, 259);
+        assert!(!encoder.ready(gpu.sequence));
+        encoder.damage_region(512, 258, 2, 2);
+        encoder.damage_region(1, 1, 2, 2);
+        assert!(encoder.ready(gpu.sequence));
+        let patch = encoder.snapshot_source(513, 259, gpu.sequence);
+        assert_eq!(patch.tiles.len(), 2);
+        assert_eq!((patch.tiles[0].x, patch.tiles[1].x), (0, 512));
+        assert!(!encoder.ready(patch.sequence));
+        encoder.damage_region(129, 130, 1, 1);
+        let next = encoder.snapshot_gpu(513, 259, patch.sequence);
+        assert!(next.tiles.is_empty() && next.bitmap_width == 0);
+        assert!(!encoder.ready(next.sequence));
+        let missed = encoder.snapshot_source(513, 259, patch.sequence);
+        assert!(missed.tiles.is_empty() && missed.bitmap_width == 513);
     }
 
     #[test]

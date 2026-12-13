@@ -24,6 +24,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/ai/agent_action_cards.dart';
 import 'package:pagashell/presentation/ai/agent_input_controller.dart';
 import 'package:pagashell/presentation/ai/agent_message_body.dart';
+import 'package:pagashell/presentation/ai/agent_session_input.dart';
 import 'package:pagashell/presentation/ai/agent_workspace.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/shell/widgets/window_controls.dart';
@@ -1135,6 +1136,70 @@ ss -lntp
     });
   }
 
+  testWidgets('插入排队消息前的回复，保持原有活动组展开且不展开新组', (tester) async {
+    await pump(tester);
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    final entries = Get.find<AgentController>().entries;
+    entries.addAll([
+      AgentEntry(AgentEntryKind.user, 'first'),
+      AgentEntry(AgentEntryKind.tool, 'first tool'),
+      AgentEntry(AgentEntryKind.tool, 'continued'),
+      AgentEntry(AgentEntryKind.user, 'queued'),
+    ]);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('agent-activity-timeline-toggle'));
+    expect(toggle, findsOneWidget);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('continued'), findsOneWidget);
+    entries.insertAll(1, [
+      AgentEntry(AgentEntryKind.tool, 'new tool'),
+      AgentEntry(AgentEntryKind.assistant, 'reply'),
+    ]);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNWidgets(2));
+    expect(find.text('new tool'), findsNothing);
+    expect(find.text('first tool'), findsOneWidget);
+    expect(find.text('continued'), findsOneWidget);
+    await tester.tap(toggle.first);
+    await tester.pumpAndSettle();
+    expect(find.text('new tool'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('大模型目录按需展示，搜索末项后切换并保留缓存', (tester) async {
+    await pump(tester, size: const Size(800, 600));
+    await configure(tester);
+    final settings = Get.find<AiSettingsController>();
+    final models = [for (var i = 0; i < 512; i++) 'cached-model-$i'];
+    await settings.updateCachedModels(
+      settings.state.value.apiConfig!.id,
+      models,
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-model-select')));
+    await pumpModelOptions(tester);
+    final search = find.byKey(const ValueKey('agent-model-search'));
+    final last = find.byKey(
+      const ValueKey('agent-model-option-cached-model-511'),
+    );
+    expect(last, findsNothing);
+    await tester.enterText(search, 'unavailable');
+    await pumpModelOptions(tester);
+    expect(find.text('没有匹配的模型'), findsOneWidget);
+    await tester.enterText(search, '  MODEL-511  ');
+    await pumpModelOptions(tester);
+    await tester.tap(last.hitTestable());
+    await tester.pumpAndSettle();
+    expect(settings.state.value.apiConfig!.model, models.last);
+    expect(settings.state.value.apiConfig!.cachedModels, models);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('系统退出请求会停止当前请求并完成对话保存', (tester) async {
     final response = Completer<Response<dynamic>>();
     await pump(tester, connect: FakeAiConnect((_) => response.future));
@@ -1594,6 +1659,97 @@ ss -lntp
       );
       expect(tester.takeException(), isNull);
     }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('@ 大量同名会话支持跨屏键盘导航，筛选后保留原序号和新连接', (tester) async {
+    InMemoryBinding().dependencies();
+    final agent = Get.find<AgentController>();
+    final sessions = Get.find<SessionController>().sessions;
+    final input = AgentInputController();
+    final focus = FocusNode();
+    addTearDown(input.dispose);
+    addTearDown(focus.dispose);
+    Session connection(int i) => Session(
+      id: 's$i',
+      host: Host(id: 'host$i', name: 'Server', hostname: 'node$i.test'),
+      phase: SessionPhase.ready,
+      engineSession: _SshSession(),
+      terminal: Terminal(),
+    );
+    sessions.assignAll([
+      for (var i = 0; i < 200; i++) connection(i),
+      const Session(
+        id: 'desktop',
+        host: Host(
+          id: 'd',
+          name: 'Server',
+          hostname: 'desktop.test',
+          serviceType: ServiceType.rdp,
+        ),
+        kind: SessionKind.remoteDesktop,
+        phase: SessionPhase.ready,
+      ),
+    ]);
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: Align(
+          alignment: Alignment.bottomCenter,
+          child: SizedBox(
+            width: 320,
+            child: AgentSessionInput(
+              agent: agent,
+              controller: input,
+              focusNode: focus,
+              modeControls: const SizedBox.shrink(),
+              sendButton: const SizedBox.shrink(),
+              onSend: () => fail('选择候选时不应发送'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('agent-input'));
+    Future<void> type(String text) async {
+      await tester.enterText(field, text);
+      await pumpModelOptions(tester);
+    }
+
+    Future<void> navigate(LogicalKeyboardKey key, String id) async {
+      await tester.sendKeyEvent(key);
+      await pumpModelOptions(tester);
+      final row = find.byKey(ValueKey('agent-mention-$id')).hitTestable();
+      expect(tester.widget<shadcn.SelectedButton>(row).value, isTrue);
+    }
+
+    await type('@');
+    expect(find.byKey(const ValueKey('agent-mention-s199')), findsNothing);
+    await navigate(LogicalKeyboardKey.arrowUp, 'desktop');
+    await navigate(LogicalKeyboardKey.arrowDown, 's0');
+    for (var i = 1; i <= 12; i++) {
+      await navigate(LogicalKeyboardKey.arrowDown, 's$i');
+    }
+    await type('@node199.test');
+    expect(find.text('Server · 终端 · 200').hitTestable(), findsOneWidget);
+    final stale = sessions[199];
+    final updated = stale.copyWith(
+      engineSession: _SshSession(),
+      terminal: Terminal(),
+    );
+    sessions[199] = updated;
+    await pumpModelOptions(tester);
+    expect(agent.canReferenceSession(stale), isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(input.sessions.single, same(updated));
+    expect(input.text, '@Server · 终端 · 200 ');
+    await type('${input.text}@desktop');
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(input.referenceLabels['desktop'], '@Server · 远程桌面');
+    expect(focus.hasFocus, isTrue);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

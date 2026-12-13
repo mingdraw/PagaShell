@@ -62,6 +62,7 @@ class TerminalPane extends StatefulWidget {
 class TerminalPaneState extends State<TerminalPane> {
   final _viewKey = GlobalKey<TerminalViewState>();
   final _scroll = ScrollController();
+  final _scrollbar = GlobalKey<_TerminalScrollbarState>();
   late final _DragSelectionController _selection;
   int? _pointer;
   Offset? _pointerPosition;
@@ -131,6 +132,7 @@ class TerminalPaneState extends State<TerminalPane> {
   void initState() {
     super.initState();
     _selection = _DragSelectionController(
+      onScrollLayout: _onScrollLayout,
       extentAtPointer: _extentAtPointer,
       anchorAt: (offset) =>
           widget.terminal.buffer.createAnchorFromOffset(offset),
@@ -254,6 +256,11 @@ class TerminalPaneState extends State<TerminalPane> {
       local.dy.clamp(0, math.max(0, render.size.height - 1)).toDouble(),
     );
     return render.getCellOffset(clamped);
+  }
+
+  void _onScrollLayout(ScrollPosition position) {
+    _scrollbar.currentState?.sync(position);
+    _scheduleScrollReport();
   }
 
   void _onScroll() {
@@ -409,13 +416,14 @@ class TerminalPaneState extends State<TerminalPane> {
       onPointerSignal: widget.onPointerSignal,
     );
     if (widget.showScrollbar) {
-      view = RawScrollbar(
+      view = _TerminalScrollbar(
+        key: _scrollbar,
         controller: _scroll,
-        thumbVisibility: true,
-        thumbColor: const Color(0x778f8f99),
-        thickness: 4,
-        radius: const Radius.circular(3),
-        child: view,
+        // 桌面默认还会给内部 Scrollable 添加一条同步滚动的滚动条。
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: view,
+        ),
       );
     }
     if (widget.onOpenLink != null) {
@@ -445,13 +453,7 @@ class TerminalPaneState extends State<TerminalPane> {
             onPointerMove: _onPointerMove,
             onPointerUp: _onPointerUp,
             onPointerCancel: _onPointerCancel,
-            child: NotificationListener<ScrollMetricsNotification>(
-              onNotification: (_) {
-                _scheduleScrollReport();
-                return false;
-              },
-              child: view,
-            ),
+            child: view,
           ),
         ),
       ),
@@ -459,8 +461,32 @@ class TerminalPaneState extends State<TerminalPane> {
   }
 }
 
+class _TerminalScrollbar extends RawScrollbar {
+  const _TerminalScrollbar({
+    required super.key,
+    required super.controller,
+    required super.child,
+  }) : super(
+         thumbVisibility: true,
+         thumbColor: const Color(0x778f8f99),
+         thickness: 4,
+         radius: const Radius.circular(3),
+       );
+
+  @override
+  _TerminalScrollbarState createState() => _TerminalScrollbarState();
+}
+
+class _TerminalScrollbarState extends RawScrollbarState<_TerminalScrollbar> {
+  // 历史增长时和终端同帧绘制。框架的帧后通知仍会送达，Painter 会跳过相同尺寸。
+  void sync(ScrollPosition position) {
+    scrollbarPainter.update(position.copyWith(), position.axisDirection);
+  }
+}
+
 class _DragSelectionController extends TerminalController {
   _DragSelectionController({
+    required super.onScrollLayout,
     required this.extentAtPointer,
     required this.anchorAt,
     required this.onDragged,

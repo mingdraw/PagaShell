@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:drift/drift.dart'
+    show ApplyInterceptor, QueryExecutor, QueryInterceptor;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
@@ -36,6 +38,20 @@ class _Vault implements SecretStore {
 
   @override
   Future<void> delete(String ref) async => values.remove(ref);
+}
+
+class _HostReads extends QueryInterceptor {
+  int count = 0;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) {
+    if (statement.contains('hosts')) count++;
+    return super.runSelect(executor, statement, args);
+  }
 }
 
 class _Store {
@@ -172,6 +188,84 @@ ConnectionConfiguration _fixture() => ConnectionConfiguration(
 Matcher get _configurationError => throwsA(isA<ConfigurationException>());
 
 void main() {
+  test('全量校验区分目录和服务重名，拒绝错误的父级及凭证绑定', () {
+    const folder = Folder(id: 'f', name: 'shared');
+    const host = Host(id: 'h', name: 'shared', hostname: 'host');
+    const leaf = Folder(id: 'child', name: 'leaf', parentId: 'f');
+    const valid = ConnectionConfiguration(
+      serviceFolders: [leaf, folder],
+      services: [host],
+    );
+    valid.validate();
+    for (final invalid in [
+      ConnectionConfiguration(
+        serviceFolders: [
+          folder,
+          leaf.copyWith(parentId: null, name: 'shared'),
+        ],
+      ),
+      ConnectionConfiguration(
+        serviceFolders: [
+          leaf,
+          folder.copyWith(parentId: 'child'),
+        ],
+      ),
+      const ConnectionConfiguration(serviceFolders: [leaf]),
+      ConnectionConfiguration(
+        services: [host.copyWith(folderId: 'f')],
+        gatewayFolders: const [folder],
+      ),
+      ConnectionConfiguration(services: [host.copyWith(identityId: 'missing')]),
+      ConnectionConfiguration(
+        services: [host.copyWith(identityId: 'i')],
+        identities: const [
+          Identity(
+            id: 'i',
+            name: 'rdp',
+            username: 'u',
+            authType: AuthType.password,
+            serviceType: ServiceType.rdp,
+          ),
+        ],
+      ),
+      const ConnectionConfiguration(
+        services: [
+          host,
+          Host(id: 'other', name: 'shared', hostname: 'other'),
+        ],
+      ),
+    ]) {
+      expect(invalid.validate, _configurationError);
+    }
+  });
+
+  test('批量校验允许乱序五跳链，拒绝第六跳、缺失、循环和非首跳 Page', () {
+    final chain = [
+      for (var i = 4; i >= 0; i--)
+        Host(
+          id: 'g$i',
+          name: 'g$i',
+          hostname: 'g$i',
+          gatewayId: i == 0 ? null : 'g${i - 1}',
+        ),
+    ];
+    ConnectionConfiguration(gateways: chain).validate();
+    for (final invalid in [
+      [
+        ...chain,
+        const Host(id: 'g5', name: 'g5', hostname: 'g5', gatewayId: 'g4'),
+      ],
+      chain.take(4).toList(),
+      [...chain.take(4), chain.last.copyWith(gatewayId: 'g4')],
+      [chain.first.copyWith(gatewayType: GatewayType.page), ...chain.skip(1)],
+    ]) {
+      expect(
+        ConnectionConfiguration(gateways: invalid).validate,
+        _configurationError,
+      );
+    }
+  });
+
   for (final version in [1, 2, 3, 4]) {
     test('旧 v$version 配置没有凭证域仍可导入', () {
       final data = _fixture().toJson();
@@ -490,7 +584,7 @@ void main() {
       await expectLater(
         target.transfer.importFile(archive),
         throwsA(
-          isA<ConfigurationException>().having(
+          isA<ConfigurationPasswordRequired>().having(
             (e) => e.message,
             'message',
             '请输入配置文件密码',
@@ -501,6 +595,12 @@ void main() {
         ..remove('encrypted');
       final oldArchive = Uint8List.fromList(utf8.encode(jsonEncode(legacy)));
       expect(target.transfer.isEncrypted(oldArchive), isTrue);
+      await expectLater(
+        target.transfer.importFile(oldArchive),
+        throwsA(isA<ConfigurationPasswordRequired>()),
+      );
+      expect(await target.repository.services.getAll(), isEmpty);
+      expect(target.vault.values, isEmpty);
       await target.transfer.importFile(oldArchive, password);
       expect((await target.repository.read()).toJson(), exported);
       final before = Map<String, String>.of(target.vault.values);
@@ -643,6 +743,60 @@ void main() {
     });
   });
 
+  test('重复合并同一上级下的网关与服务，读取主机表次数不随数量增长', () async {
+    final reads = _HostReads();
+    final db = AppDatabase.forTesting(
+      NativeDatabase.memory().interceptWith(reads),
+    );
+    addTearDown(db.close);
+    final repo = DriftConfigurationRepository(db, _Vault());
+    Future<int> merge(int count) async {
+      final config = ConnectionConfiguration(
+        gateways: [
+          for (var i = 0; i < count; i++)
+            Host(
+              id: 'g$i',
+              name: 'g$i',
+              hostname: 'g$i.test',
+              gatewayId: 'root',
+              sortOrder: i,
+            ),
+          Host(
+            id: 'root',
+            name: 'Root',
+            hostname: 'root.test',
+            sortOrder: count,
+          ),
+        ],
+        services: [
+          for (var i = 0; i < count; i++)
+            Host(
+              id: 's$i',
+              name: 's$i',
+              hostname: 's$i.test',
+              gatewayId: 'g$i',
+              sortOrder: i,
+            ),
+        ],
+      );
+      await repo.merge(config);
+      reads.count = 0;
+      await repo.merge(config);
+      final queries = reads.count;
+      final data = await repo.read();
+      expect(data.gateways.length, count + 1);
+      expect(data.services.length, count);
+      for (final service in data.services) {
+        expect(service.gatewayId, 'g${service.sortOrder}');
+      }
+      return queries;
+    }
+
+    final small = await merge(2);
+    expect(small, greaterThan(0));
+    expect(await merge(128), small);
+  });
+
   group('配置合并事务', () {
     late _Store store;
     setUp(() => store = _Store());
@@ -705,6 +859,58 @@ void main() {
       expect((await store.repository.read()).toJson(), result.toJson());
     });
 
+    test('目录与服务同 ID 仍分别保留，同序号时目录在前，重名跳过已有编号', () async {
+      await store.repository.merge(
+        const ConnectionConfiguration(
+          serviceFolders: [Folder(id: 'same', name: 'Node')],
+          services: [
+            Host(
+              id: 'local',
+              name: 'Node',
+              hostname: 'local.test',
+              sortOrder: 1,
+            ),
+            Host(
+              id: 'copy',
+              name: 'Node (2)',
+              hostname: 'copy.test',
+              sortOrder: 2,
+            ),
+            Host(
+              id: 'nested',
+              name: 'Node',
+              hostname: 'nested.test',
+              folderId: 'same',
+            ),
+          ],
+        ),
+      );
+      const incoming = ConnectionConfiguration(
+        serviceFolders: [Folder(id: 'new', name: 'Z')],
+        services: [Host(id: 'same', name: 'Node', hostname: 'import.test')],
+      );
+      for (var round = 0; round < 2; round++) {
+        await store.repository.merge(incoming);
+        final data = await store.repository.read();
+        expect(
+          {for (final f in data.serviceFolders) f.id: f.sortOrder},
+          {'new': 0, 'same': 2},
+        );
+        expect(
+          {
+            for (final item in data.services)
+              item.id: (item.name, item.sortOrder, item.folderId),
+          },
+          {
+            'same': ('Node (3)', 1, null),
+            'local': ('Node', 3, null),
+            'copy': ('Node (2)', 4, null),
+            'nested': ('Node', 0, 'same'),
+          },
+        );
+      }
+    });
+
     test('忽略文件的 secretRef，随机分配本机键并避免身份 ID 与服务密码键相撞', () async {
       final json = const ConnectionConfiguration(
         identities: [
@@ -734,6 +940,77 @@ void main() {
       expect(store.vault.values['sec-host-service'], 'host-password');
     });
 
+    test('导入只替换目标凭据，独占键复用，共享键分离，未导入的引用不变', () async {
+      Identity identity(String id, String? ref) => Identity(
+        id: id,
+        name: id,
+        username: 'user',
+        authType: AuthType.password,
+        secretRef: ref,
+      );
+      for (final id in ['a', 'b', 'c', 'd']) {
+        await store.repository.identities.upsert(
+          identity(id, id == 'd' ? 'unique' : 'shared'),
+        );
+      }
+      store.vault.values.addAll({'shared': 'original', 'unique': 'previous'});
+      final incoming = ConnectionConfiguration(
+        identities: [
+          for (final id in ['a', 'b', 'd', 'e']) identity(id, 'shared'),
+        ],
+        identitySecrets: const {
+          'a': 'first',
+          'b': 'second',
+          'd': 'new',
+          'e': 'added',
+        },
+      );
+      await store.repository.merge(incoming);
+      final data = await store.repository.read();
+      final refs = {
+        for (final item in data.identities) item.id: item.secretRef,
+      };
+      expect(refs['c'], 'shared');
+      expect(refs['d'], 'unique');
+      expect(refs.values.toSet(), hasLength(5));
+      expect(data.identitySecrets, {
+        ...incoming.identitySecrets,
+        'c': 'original',
+      });
+      await store.repository.merge(incoming);
+      expect({
+        for (final item in await store.repository.identities.getAll())
+          item.id: item.secretRef,
+      }, refs);
+      expect(store.vault.values, hasLength(5));
+    });
+
+    test('单独合法的网关变更与原有子节点合并超过五跳时不写库或凭据', () async {
+      Host gateway(int i) => Host(
+        id: 'g$i',
+        name: 'g$i',
+        hostname: 'g$i.test',
+        gatewayId: i == 0 ? null : 'g${i - 1}',
+      );
+      await store.repository.merge(
+        ConnectionConfiguration(
+          gateways: [
+            gateway(1).copyWith(gatewayId: null),
+            for (var i = 2; i <= 5; i++) gateway(i),
+          ],
+        ),
+      );
+      final before = (await store.repository.read()).toJson();
+      final change = ConnectionConfiguration(
+        gateways: [gateway(0), gateway(1)],
+        hostSecrets: const {'g1': 'replacement'},
+      );
+      change.validate();
+      await expectLater(store.repository.merge(change), _configurationError);
+      expect((await store.repository.read()).toJson(), before);
+      expect(store.vault.writes, 0);
+    });
+
     test('拒绝已存在的跨项目凭据键冲突，避免覆盖别的项目', () async {
       await store.repository.identities.upsert(
         const Identity(
@@ -756,6 +1033,40 @@ void main() {
       );
       expect(await store.repository.services.getAll(), isEmpty);
       expect(store.vault.values['sec-host-host'], 'local-identity-secret');
+    });
+
+    test('同批最后一条服务写入失败，前面新增的网关和服务及凭据一并回滚', () async {
+      await store.db.customStatement(
+        "CREATE TRIGGER fail_last BEFORE INSERT ON hosts WHEN NEW.id = 'last' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
+      );
+      await expectLater(
+        store.repository.merge(
+          const ConnectionConfiguration(
+            gateways: [Host(id: 'gw', name: 'GW', hostname: 'gw.test')],
+            services: [
+              Host(
+                id: 'first',
+                name: 'First',
+                hostname: 'a.test',
+                gatewayId: 'gw',
+              ),
+              Host(
+                id: 'last',
+                name: 'Last',
+                hostname: 'b.test',
+                gatewayId: 'gw',
+                sortOrder: 1,
+              ),
+            ],
+            hostSecrets: {'first': 'synthetic'},
+          ),
+        ),
+        _configurationError,
+      );
+      expect(store.vault.writes, 1);
+      expect(store.vault.values, isEmpty);
+      expect(await store.repository.gateways.getAll(), isEmpty);
+      expect(await store.repository.services.getAll(), isEmpty);
     });
 
     test('元数据写入失败回滚三棵树，并恢复已覆盖和已新增的凭据', () async {

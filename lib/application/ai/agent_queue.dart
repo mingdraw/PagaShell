@@ -40,7 +40,7 @@ class _AgentQueuedRequest {
 }
 
 class _AgentQueueState {
-  final pending = <_AgentQueuedRequest>[].obs;
+  final pending = ListQueue<_AgentQueuedRequest>().obs;
   _AgentQueuedRequest? active;
   _AgentQueuedRequest? continuation;
 }
@@ -83,7 +83,7 @@ extension _AgentQueueOperations on AgentController {
       reasoningEffort: modesLoaded ? reasoningEffort.value : null,
       accessMode: modesLoaded ? accessMode.value : null,
     );
-    _queue.pending.add(request);
+    _queue.pending.update((queue) => queue!.addLast(request));
     _addEntry(request.entry);
     _startNextRequest();
     return request.done.future;
@@ -91,14 +91,14 @@ extension _AgentQueueOperations on AgentController {
 
   void _startNextRequest() {
     if (isClosed || _queue.active != null) return;
-    if (_queue.continuation != null || _queue.pending.isEmpty) {
+    if (_queue.continuation != null || _queue.pending.value.isEmpty) {
       busy.value = false;
       return;
     }
-    final request = _queue.pending.first;
+    final request = _queue.pending.value.first;
     final generation = ++_generation;
     _queue.active = request;
-    _queue.pending.removeAt(0);
+    _queue.pending.update((queue) => queue!.removeFirst());
     bool current() => _live(generation) && identical(_queue.active, request);
     if (!current()) return;
     _tools.activeTargets = request.targets;
@@ -170,7 +170,7 @@ extension _AgentQueueOperations on AgentController {
           ..anthropicScope = previous.anthropicScope
           ..lastAnswer = previous.lastAnswer;
     _discardContinuation();
-    _queue.pending.insert(0, next);
+    _queue.pending.update((queue) => queue!.addFirst(next));
     _startNextRequest();
     await next.done.future;
   }
@@ -208,10 +208,10 @@ extension _AgentQueueOperations on AgentController {
   void _cancelQueuedRequests() {
     final cancelled = [
       if (_queue.active != null) _queue.active!,
-      ..._queue.pending,
+      ..._queue.pending.value,
     ];
     _queue.active = null;
-    _queue.pending.clear();
+    _queue.pending.update((queue) => queue!.clear());
     for (final request in cancelled) {
       request.entry.requestState.value = AgentRequestState.cancelled;
       if (!request.done.isCompleted) request.done.complete();

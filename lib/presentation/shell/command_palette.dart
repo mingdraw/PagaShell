@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:collection/collection.dart' show IterableEquality;
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -27,6 +29,7 @@ import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'connect_flow.dart';
+import 'session_presentation.dart';
 
 /// 命令面板（⌘K / Ctrl+Shift+K）：多词模糊搜服务、切换已打开标签、快捷执行工作区操作。
 Future<void> showCommandPalette(BuildContext context) {
@@ -48,25 +51,36 @@ typedef _PaletteGroup = ({
   double rowHeight,
 });
 
+// 分组从始至终连续，按组保留结果，避免每次按键都复制服务再扫描边界。
+class _PaletteEntries {
+  _PaletteEntries(this.hosts);
+
+  final List<_HostPaletteEntry> hosts;
+  final tabs = <_TabPaletteEntry>[];
+  final actions = <_ActionPaletteEntry>[];
+
+  int get length => hosts.length + tabs.length + actions.length;
+  bool get isEmpty => length == 0;
+  bool get isNotEmpty => length != 0;
+
+  _PaletteEntry operator [](int index) {
+    if (index < hosts.length) return hosts[index];
+    index -= hosts.length;
+    return index < tabs.length ? tabs[index] : actions[index - tabs.length];
+  }
+}
+
 sealed class _PaletteEntry {
   const _PaletteEntry();
-
-  _PaletteSection get section;
 }
 
 final class _HostPaletteEntry extends _PaletteEntry {
-  const _HostPaletteEntry({
-    required this.host,
-    required this.isRecent,
-    required this.isConnected,
-  });
+  _HostPaletteEntry(this.host);
 
   final Host host;
-  final bool isRecent;
-  final bool isConnected;
-
-  @override
-  _PaletteSection get section => _PaletteSection.hosts;
+  late final searchText =
+      '${host.searchText} ${host.port} ${host.note.toLowerCase()} ${host.serviceType.name}';
+  late final actions = _HostActions(host);
 }
 
 final class _TabPaletteEntry extends _PaletteEntry {
@@ -79,22 +93,6 @@ final class _TabPaletteEntry extends _PaletteEntry {
     'index': '${tab.sessionIds.toList().indexOf(session.id) + 1}',
     'total': '${tab.sessionIds.length}',
   });
-
-  @override
-  _PaletteSection get section => _PaletteSection.tabs;
-
-  String get kindLabel => switch (session.kind) {
-    SessionKind.terminal => '终端'.tr,
-    SessionKind.localTerminal => '本地终端'.tr,
-    SessionKind.containerTerminal => '容器终端'.tr,
-    SessionKind.containerLogs => '容器日志'.tr,
-    SessionKind.fileTransfer => '文件传输'.tr,
-    SessionKind.portForward => '端口转发'.tr,
-    SessionKind.dynamicProxy => '动态代理'.tr,
-    SessionKind.publicKeyDeploy => '公钥部署'.tr,
-    SessionKind.remoteDesktop => '远程桌面'.tr,
-    SessionKind.settings => '设置'.tr,
-  };
 }
 
 final class _ActionPaletteEntry extends _PaletteEntry {
@@ -111,9 +109,6 @@ final class _ActionPaletteEntry extends _PaletteEntry {
   final String title;
   final String keywords;
   final void Function(BuildContext workspaceContext) onRun;
-
-  @override
-  _PaletteSection get section => _PaletteSection.actions;
 }
 
 class _CommandPalette extends StatefulWidget {
@@ -148,35 +143,82 @@ class _CommandPaletteState extends State<_CommandPalette> {
     super.dispose();
   }
 
-  List<Host> _orderedHosts(
+  List<Host>? _indexedHosts;
+  List<_HostPaletteEntry> _byName = const [];
+  List<_HostPaletteEntry> _all = const [];
+  List<_HostPaletteEntry> _matches = const [];
+  String _lastQuery = '';
+  Set<String> _recent = const {};
+  Set<String> _connected = const {};
+
+  void _updateHosts(
     List<Host> sorted,
     Set<String> recentIds,
     Set<String> connectedIds,
   ) {
-    if (recentIds.isEmpty && connectedIds.isEmpty) return sorted;
-    final byId = {for (final host in sorted) host.id: host};
-    final result = <Host>[];
-    final seen = <String>{};
-    for (final id in recentIds) {
-      final host = byId[id];
-      if (host != null && seen.add(id)) {
-        result.add(host);
+    if (!identical(_indexedHosts, sorted)) {
+      _indexedHosts = sorted;
+      // 编辑单条服务后可沿用其余对象的搜索文本。Host 的相等比较只判断 ID。
+      _byName = List.generate(sorted.length, (i) {
+        final host = sorted[i];
+        return i < _byName.length && identical(_byName[i].host, host)
+            ? _byName[i]
+            : _HostPaletteEntry(host);
+      }, growable: false);
+    } else if (const IterableEquality<String>().equals(_recent, recentIds) &&
+        setEquals(_connected, connectedIds)) {
+      return;
+    }
+    _recent = recentIds;
+    _connected = connectedIds;
+    _lastQuery = '';
+    _matches = const [];
+    _all = _byName;
+    if (recentIds.isEmpty && connectedIds.isEmpty) return;
+    final recent = <String, _HostPaletteEntry>{};
+    final connected = <_HostPaletteEntry>[];
+    final others = <_HostPaletteEntry>[];
+    for (final entry in _byName) {
+      final id = entry.host.id;
+      if (recentIds.contains(id)) {
+        recent[id] = entry;
+      } else if (connectedIds.contains(id)) {
+        connected.add(entry);
+      } else {
+        others.add(entry);
       }
     }
-    for (final host in sorted) {
-      if (connectedIds.contains(host.id) && seen.add(host.id)) {
-        result.add(host);
-      }
-    }
-    for (final host in sorted) {
-      if (seen.add(host.id)) {
-        result.add(host);
-      }
-    }
-    return result;
+    others.insertAll(0, [
+      for (final id in recentIds) ?recent[id],
+      ...connected,
+    ]);
+    _all = others;
   }
 
-  List<_PaletteEntry> _buildEntries(List<Host> allHosts) {
+  List<_HostPaletteEntry> _filterHosts(List<String> terms) {
+    if (terms.isEmpty) return _all;
+    final query = terms.join(' ');
+    if (query == _lastQuery) return _matches;
+    // 末尾追加时只核对上轮命中的服务，从被续写的词或第一个新词开始。
+    var source = _all;
+    if (_lastQuery.isNotEmpty && query.startsWith(_lastQuery)) {
+      source = _matches;
+      final start = query.lastIndexOf(' ', _lastQuery.length) + 1;
+      terms = query.substring(start).split(' ');
+    }
+    _lastQuery = query;
+    final matches = <_HostPaletteEntry>[];
+    outer:
+    for (final entry in source) {
+      for (final term in terms) {
+        if (!entry.searchText.contains(term)) continue outer;
+      }
+      matches.add(entry);
+    }
+    return _matches = matches;
+  }
+
+  _PaletteEntries _buildEntries(HostController controller) {
     final sessionController = Get.isRegistered<SessionController>()
         ? Get.find<SessionController>()
         : null;
@@ -206,23 +248,9 @@ class _CommandPaletteState extends State<_CommandPalette> {
     bool matches(String haystack) =>
         tokens.isEmpty || tokens.every(haystack.contains);
 
-    final ordered = _orderedHosts(allHosts, recentIds, connectedHostIds);
-    final entries = <_PaletteEntry>[];
-
-    for (final host in ordered) {
-      final target =
-          '${host.searchText} ${host.port} ${host.note} ${host.serviceType.label}'
-              .toLowerCase();
-      if (matches(target)) {
-        entries.add(
-          _HostPaletteEntry(
-            host: host,
-            isRecent: recentIds.contains(host.id),
-            isConnected: connectedHostIds.contains(host.id),
-          ),
-        );
-      }
-    }
+    final sorted = controller.sorted;
+    _updateHosts(sorted, recentIds, connectedHostIds);
+    final entries = _PaletteEntries(_filterHosts(tokens));
 
     for (final tab in tabs) {
       for (final id in [
@@ -234,16 +262,16 @@ class _CommandPaletteState extends State<_CommandPalette> {
         final tabEntry = _TabPaletteEntry(tab: tab, session: session);
         final searchTarget =
             '${session.title} ${session.address} '
-            '${tabEntry.kindLabel} ${session.host.serviceType.label}';
+            '${session.kindLabel} ${session.host.serviceType.label}';
         if (matches(searchTarget.toLowerCase())) {
-          entries.add(tabEntry);
+          entries.tabs.add(tabEntry);
           if (tokens.isEmpty) break;
         }
       }
     }
 
     final includeActions =
-        tokens.isNotEmpty || allHosts.isNotEmpty || tabs.isNotEmpty;
+        tokens.isNotEmpty || sorted.isNotEmpty || tabs.isNotEmpty;
     if (includeActions) {
       final actions = <_ActionPaletteEntry>[
         if (settingsController != null)
@@ -298,7 +326,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
       for (final action in actions) {
         final target = '${action.title} ${action.keywords}'.toLowerCase();
         if (matches(target)) {
-          entries.add(action);
+          entries.actions.add(action);
         }
       }
     }
@@ -309,7 +337,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
       final port = endpoint.port ?? ServiceType.ssh.defaultPort;
       final hostname = endpoint.hostname;
       final address = hostname.contains(':') ? '[$hostname]' : hostname;
-      entries.add(
+      entries.actions.add(
         _ActionPaletteEntry(
           id: 'temporary-ssh',
           icon: AppIcons.terminal,
@@ -350,7 +378,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
   }
 
   void _confirm(
-    List<_PaletteEntry> entries,
+    _PaletteEntries entries,
     List<Host> allHosts, {
     bool openTransfer = false,
     bool forceNew = false,
@@ -392,8 +420,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
 
   KeyEventResult _onKey(
     KeyEvent event,
-    List<_PaletteEntry> entries,
-    List<Host> allHosts,
+    _PaletteEntries entries,
+    HostController controller,
     List<_PaletteGroup> groups,
   ) {
     final enter =
@@ -408,8 +436,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
       if (!event.synthesized && _input.value.composing.isCollapsed) {
         _confirm(
           // Text input can change before the next frame rebuilds the rows.
-          _buildEntries(allHosts),
-          allHosts,
+          _buildEntries(controller),
+          controller.hosts,
           openTransfer: pending.transfer,
           forceNew: pending.newSession,
         );
@@ -463,10 +491,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
     _ActionPaletteEntry() => '回车执行',
   };
 
-  List<_PaletteGroup> _groups(
-    BuildContext context,
-    List<_PaletteEntry> entries,
-  ) {
+  List<_PaletteGroup> _groups(BuildContext context, _PaletteEntries entries) {
     final textScaler = MediaQuery.textScalerOf(context);
     final labelHeight = textScaler.scale(11) * 1.4 + 6;
     final titleHeight = textScaler.scale(13) * 1.4;
@@ -479,12 +504,16 @@ class _CommandPaletteState extends State<_CommandPalette> {
     final hostTitleHeight = math.max(titleHeight, recentBadgeHeight);
     var top = AppTheme.commandPaletteSectionGap;
     final groups = <_PaletteGroup>[];
-    for (var start = 0; start < entries.length;) {
-      final section = entries[start].section;
-      var end = start + 1;
-      while (end < entries.length && entries[end].section == section) {
-        end++;
-      }
+    var start = 0;
+    for (final section in _PaletteSection.values) {
+      final end =
+          start +
+          switch (section) {
+            _PaletteSection.hosts => entries.hosts.length,
+            _PaletteSection.tabs => entries.tabs.length,
+            _PaletteSection.actions => entries.actions.length,
+          };
+      if (end == start) continue;
       final headerHeight = labelHeight + (start == 0 ? 0.0 : 8.0);
       final contentHeight = switch (section) {
         _PaletteSection.hosts => math.max(26.0, hostTitleHeight + detailHeight),
@@ -543,8 +572,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
         child: shadcn.SurfaceCard(
           // 面板不受侧边栏搜索词影响，读取全量列表自行过滤。
           child: Obx(() {
-            final allHosts = controller.sorted;
-            final entries = _buildEntries(allHosts);
+            final allHosts = controller.hosts;
+            final entries = _buildEntries(controller);
             final groups = _groups(context, entries);
 
             return SizedBox(
@@ -554,7 +583,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
                 children: [
                   Focus(
                     onKeyEvent: (node, event) =>
-                        _onKey(event, entries, allHosts, groups),
+                        _onKey(event, entries, controller, groups),
                     child: shadcn.TextField(
                       key: const ValueKey('command-palette-input'),
                       controller: _input,
@@ -714,38 +743,50 @@ class _CommandPaletteState extends State<_CommandPalette> {
     required VoidCallback onTap,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final workspaceContext = Get.context!;
+    Widget titleText(String text) => Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+    );
+    Widget row(
+      String key,
+      AppIcons icon,
+      Widget title, {
+      Color? color,
+      String? subtitle,
+      Widget? trailing,
+    }) => AppListRow(
+      key: ValueKey(key),
+      selected: selected,
+      contentPadding: AppTheme.commandPaletteItemPadding,
+      borderRadius: BorderRadius.circular(AppTheme.commandPaletteItemRadius),
+      leading: AppIcon(icon, size: 18, color: color ?? colors.primary),
+      title: title,
+      subtitle: subtitle == null
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+              ),
+            ),
+      trailing: trailing,
+      onTap: onTap,
+    );
 
     switch (entry) {
-      case _HostPaletteEntry(:final host, :final isRecent, :final isConnected):
-        return AppListRow(
-          key: ValueKey('palette-host-${host.id}'),
-          selected: selected,
-          contentPadding: AppTheme.commandPaletteItemPadding,
-          borderRadius: BorderRadius.circular(
-            AppTheme.commandPaletteItemRadius,
-          ),
-          leading: AppIcon(
-            AppIcons.forServiceType(host.serviceType),
-            size: 18,
-            color: host.colorValue != null
-                ? Color(host.colorValue!)
-                : colors.primary,
-          ),
-          title: Row(
+      case _HostPaletteEntry(:final host):
+        return row(
+          'palette-host-${host.id}',
+          AppIcons.forServiceType(host.serviceType),
+          Row(
             children: [
-              Flexible(
-                child: Text(
-                  host.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-              if (isConnected) ...[
+              Flexible(child: titleText(host.name)),
+              if (_connected.contains(host.id)) ...[
                 const SizedBox(width: 6),
                 Container(
                   width: 6,
@@ -760,7 +801,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
                   '已连接'.tr,
                   style: TextStyle(fontSize: 10, color: colors.mutedForeground),
                 ),
-              ] else if (isRecent) ...[
+              ] else if (_recent.contains(host.id)) ...[
                 const SizedBox(width: 6),
                 shadcn.OutlineBadge(
                   style: _recentBadgeStyle,
@@ -772,181 +813,94 @@ class _CommandPaletteState extends State<_CommandPalette> {
               ],
             ],
           ),
-          subtitle: Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              host.address,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
-            ),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (!host.isDesktop)
-                SizedBox.square(
-                  dimension: 26,
-                  child: AppIconButton.text(
-                    key: ValueKey('palette-sftp-${host.id}'),
-                    semanticLabel: '文件传输'.tr,
-                    tooltip: '文件传输'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: () {
-                      AppNavigation.closeDialog<void>();
-                      unawaited(
-                        connectToHost(
-                          workspaceContext,
-                          host,
-                          kind: SessionKind.fileTransfer,
-                        ),
-                      );
-                    },
-                    icon: const AppIcon(AppIcons.folderOpen, size: 14),
-                  ),
-                ),
-              SizedBox.square(
-                dimension: 26,
-                child: AppIconButton.text(
-                  key: ValueKey('palette-new-session-${host.id}'),
-                  semanticLabel: '新建会话'.tr,
-                  tooltip: '新建会话'.tr,
-                  density: shadcn.ButtonDensity.compact,
-                  onPressed: () {
-                    AppNavigation.closeDialog<void>();
-                    unawaited(
-                      connectToHost(workspaceContext, host, forceNew: true),
-                    );
-                  },
-                  icon: const AppIcon(AppIcons.plus, size: 14),
-                ),
-              ),
-              SizedBox.square(
-                dimension: 26,
-                child: AppIconButton.text(
-                  key: ValueKey('palette-edit-${host.id}'),
-                  semanticLabel: '编辑'.tr,
-                  tooltip: '编辑'.tr,
-                  density: shadcn.ButtonDensity.compact,
-                  onPressed: () {
-                    AppNavigation.closeDialog<void>();
-                    unawaited(showHostEditDialog(workspaceContext, host: host));
-                  },
-                  icon: const AppIcon(AppIcons.pencil, size: 14),
-                ),
-              ),
-            ],
-          ),
-          onTap: onTap,
+          color: host.colorValue == null ? null : Color(host.colorValue!),
+          subtitle: host.address,
+          trailing: entry.actions,
         );
       case _TabPaletteEntry(:final tab, :final session):
+        final center = session.center;
         final statusColor =
-            (session.id == SessionController.globalPublicKeyDeploySessionId ||
-                    session.kind == SessionKind.publicKeyDeploy) &&
-                Get.isRegistered<PublicKeyDeployController>()
-            ? () {
-                final deploy = Get.find<PublicKeyDeployController>();
-                if (deploy.isDeploying.value) return StatusColors.connecting;
-                if (deploy.hasActiveRunResults) {
-                  if (deploy.failedRunTargetCount > 0) {
-                    return StatusColors.failed;
-                  }
-                  if (deploy.succeededRunTargetCount > 0 &&
-                      deploy.cancelledRunTargetCount == 0) {
-                    return StatusColors.ready;
-                  }
-                }
-                return StatusColors.closed;
-              }()
-            : switch (session.phase) {
-                SessionPhase.ready => StatusColors.ready,
-                SessionPhase.failed => StatusColors.failed,
-                SessionPhase.closed => StatusColors.closed,
-                _ => StatusColors.connecting,
-              };
-        return AppListRow(
-          key: ValueKey(
-            session.id == tab.selectedSessionId
-                ? 'palette-tab-${tab.id}'
-                : 'palette-pane-${session.id}',
-          ),
-          selected: selected,
-          contentPadding: AppTheme.commandPaletteItemPadding,
-          borderRadius: BorderRadius.circular(
-            AppTheme.commandPaletteItemRadius,
-          ),
-          leading: AppIcon(
-            switch (session.kind) {
-              SessionKind.fileTransfer => AppIcons.folderOpen,
-              SessionKind.portForward => AppIcons.arrowLeftRight,
-              SessionKind.dynamicProxy => AppIcons.proxy,
-              SessionKind.publicKeyDeploy => AppIcons.shieldKey,
-              SessionKind.terminal ||
-              SessionKind.localTerminal => AppIcons.terminal,
-              SessionKind.containerTerminal => AppIcons.container,
-              SessionKind.containerLogs => AppIcons.fileText,
-              SessionKind.settings => AppIcons.settings,
-              SessionKind.remoteDesktop => AppIcons.forServiceType(
-                session.host.serviceType,
-              ),
-            },
-            size: 18,
-            color: statusColor,
-          ),
-          title: Text(
-            () {
-              final title =
-                  session.id == SessionController.globalDynamicProxySessionId
-                  ? '动态代理'.tr
-                  : session.id == SessionController.globalPortForwardSessionId
-                  ? '端口转发'.tr
-                  : session.id ==
-                            SessionController.globalPublicKeyDeploySessionId ||
-                        session.kind == SessionKind.publicKeyDeploy
-                  ? '公钥部署'.tr
-                  : session.kind == SessionKind.localTerminal
-                  ? '本地终端'.tr
-                  : session.title;
-              return entry.isSplit ? '$title · ${entry.paneLabel}' : title;
-            }(),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-          ),
-          subtitle: Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              entry.kindLabel,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11, color: colors.mutedForeground),
-            ),
-          ),
+            center == WorkspaceCenter.deploy && WorkspaceCenter.deploy.available
+            ? WorkspaceCenter.deploy.status().dot ?? StatusColors.closed
+            : session.phase.statusColor;
+        final title =
+            center?.title.tr ??
+            (session.kind == SessionKind.localTerminal
+                ? '本地终端'.tr
+                : session.title);
+        return row(
+          session.id == tab.selectedSessionId
+              ? 'palette-tab-${tab.id}'
+              : 'palette-pane-${session.id}',
+          session.sessionIcon,
+          titleText(entry.isSplit ? '$title · ${entry.paneLabel}' : title),
+          color: statusColor,
+          subtitle: session.kindLabel,
           trailing: shadcn.OutlineBadge(
             child: Text(
               (entry.isSplit ? '聚焦窗格' : '切换标签').tr,
               style: const TextStyle(fontSize: 10),
             ),
           ),
-          onTap: onTap,
         );
       case _ActionPaletteEntry(:final id, :final icon, :final title):
-        return AppListRow(
-          key: ValueKey('palette-action-$id'),
-          selected: selected,
-          contentPadding: AppTheme.commandPaletteItemPadding,
-          borderRadius: BorderRadius.circular(
-            AppTheme.commandPaletteItemRadius,
-          ),
-          leading: AppIcon(icon, size: 18, color: colors.primary),
-          title: Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-          ),
-          onTap: onTap,
-        );
+        return row('palette-action-$id', icon, titleText(title));
     }
+  }
+}
+
+// 按钮只依赖服务和语言，搜索词或键盘选中行改变时复用。
+class _HostActions extends StatelessWidget {
+  const _HostActions(this.host);
+
+  final Host host;
+
+  @override
+  Widget build(BuildContext context) {
+    Localizations.localeOf(context);
+    Widget button(
+      String id,
+      String label,
+      AppIcons icon,
+      Future<void> Function(BuildContext) run,
+    ) => SizedBox.square(
+      dimension: 26,
+      child: AppIconButton.text(
+        key: ValueKey('palette-$id-${host.id}'),
+        semanticLabel: label,
+        tooltip: label,
+        density: shadcn.ButtonDensity.compact,
+        onPressed: () {
+          final workspace = Get.context!;
+          AppNavigation.closeDialog<void>();
+          unawaited(run(workspace));
+        },
+        icon: AppIcon(icon, size: 14),
+      ),
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!host.isDesktop)
+          button(
+            'sftp',
+            '文件传输'.tr,
+            AppIcons.folderOpen,
+            (ctx) => connectToHost(ctx, host, kind: SessionKind.fileTransfer),
+          ),
+        button(
+          'new-session',
+          '新建会话'.tr,
+          AppIcons.plus,
+          (ctx) => connectToHost(ctx, host, forceNew: true),
+        ),
+        button(
+          'edit',
+          '编辑'.tr,
+          AppIcons.pencil,
+          (ctx) => showHostEditDialog(ctx, host: host),
+        ),
+      ],
+    );
   }
 }

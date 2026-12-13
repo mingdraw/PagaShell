@@ -87,17 +87,6 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
     super.dispose();
   }
 
-  String _amount(num bytes) {
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    var unit = 0;
-    var value = bytes.toDouble();
-    while (value >= 1024 && unit < units.length - 1) {
-      value /= 1024;
-      unit++;
-    }
-    return '${value.toStringAsFixed(unit == 0 ? 0 : 1)} ${units[unit]}';
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -116,14 +105,14 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
               children: [
                 Text(
                   '发送 @rate/s · 累计 @total'.trParams({
-                    'rate': _amount(_sentRate),
-                    'total': _amount(sample.sent),
+                    'rate': proxyBytes(_sentRate),
+                    'total': proxyBytes(sample.sent),
                   }),
                 ),
                 Text(
                   '接收 @rate/s · 累计 @total'.trParams({
-                    'rate': _amount(_receivedRate),
-                    'total': _amount(sample.received),
+                    'rate': proxyBytes(_receivedRate),
+                    'total': proxyBytes(sample.received),
                   }),
                 ),
               ],
@@ -132,4 +121,15 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
     if (widget.compact) return content;
     return Padding(padding: const EdgeInsets.only(top: 8), child: content);
   }
+}
+
+String proxyBytes(num bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var unit = 0;
+  var value = bytes.toDouble();
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return '${value.toStringAsFixed(unit == 0 ? 0 : 1)} ${units[unit]}';
 }

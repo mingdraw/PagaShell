@@ -68,6 +68,57 @@ class _TreeStore {
 }
 
 void main() {
+  test('拖放预览与落盘一致：相邻锚点、末尾、跨级、重名和旧顺序', () {
+    const item = HostTreeItem.host('a');
+    for (final order in [0, 1, 4]) {
+      final tree = HostTreeSnapshot(
+        folders: const [Folder(id: 'a', name: 'Folder')],
+        hosts: [
+          _host('b').copyWith(sortOrder: 2),
+          _host('a').copyWith(sortOrder: order),
+          _host('child', parent: 'a', name: 'a'),
+        ],
+      );
+      const beforeB = HostTreePlacement(
+        parentId: null,
+        anchor: HostTreeItem.host('b'),
+      );
+      const afterFolder = HostTreePlacement(
+        parentId: null,
+        anchor: HostTreeItem.folder('a'),
+        after: true,
+      );
+      for (final placement in [beforeB, afterFolder]) {
+        expect(tree.canMove(item, placement), order != 1);
+        expect(tree.planMove(item, placement).isEmpty, order == 1);
+      }
+      const end = HostTreePlacement(parentId: null);
+      expect(tree.canMove(item, end), isTrue);
+      expect(
+        tree.canMove(item, const HostTreePlacement(parentId: 'a')),
+        isFalse,
+      );
+      expect(
+        tree.canMove(
+          const HostTreeItem.host('b'),
+          const HostTreePlacement(parentId: 'a'),
+        ),
+        isTrue,
+      );
+      expect(tree.canMove(item, beforeB), order != 1);
+      expect(
+        tree.canMove(
+          item,
+          const HostTreePlacement(
+            parentId: null,
+            anchor: HostTreeItem.host('absent'),
+          ),
+        ),
+        isFalse,
+      );
+    }
+  });
+
   for (final (name, open) in [
     ('内存', _TreeStore.memory),
     ('SQLite', _TreeStore.sqlite),

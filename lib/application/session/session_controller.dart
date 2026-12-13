@@ -55,6 +55,9 @@ typedef HostSessionActivity = ({
   bool connecting,
 });
 
+typedef _HostKey = (String, bool);
+typedef _HostTotals = ({int count, int ready, int connecting});
+
 /// 全局会话控制器：负责终端、文件传输与端口转发标签的创建、激活与关闭。
 ///
 /// [SshEngine] 通过构造函数显式注入（装配见 AppBinding），
@@ -72,13 +75,10 @@ class SessionController extends GetxController {
     this._proxyTun,
     this._shouldCloseTerminalOnDisconnect,
   }) {
-    _sessionsChanged = sessions.listen((snapshot) {
-      _tabState.updateSessions(snapshot);
-      _updateHostActivity(snapshot, activeSessionId.value);
-    });
-    _activeChanged = activeSessionId.listen((id) {
-      _updateHostActivity(sessions(), id);
-    });
+    _sessionsChanged = sessions.listen(
+      (snapshot) => _updateHostActivity(activeSessionId.value, snapshot),
+    );
+    _activeChanged = activeSessionId.listen(_updateHostActivity);
   }
 
   final SshEngine _engine;
@@ -106,48 +106,85 @@ class SessionController extends GetxController {
   final _inputSync = Rxn<({String tabId, Map<String, Terminal> targets})>();
   late final StreamSubscription<List<Session>> _sessionsChanged;
   late final StreamSubscription<String?> _activeChanged;
-  Map<(String, bool), HostSessionActivity> _hostActivity = {};
-  static const _noHostActivity = (
-    active: false,
-    count: 0,
-    ready: false,
-    connecting: false,
-  );
+  final _totals = <_HostKey, _HostTotals>{};
+  List<Session> _previousSessions = const [];
+  _HostKey? _activeHost;
 
   static Object hostActivityUpdateId(String hostId, {required bool gateway}) =>
       ('session-host-activity', hostId, gateway);
 
-  HostSessionActivity hostActivity(String hostId, {required bool gateway}) =>
-      _hostActivity[(hostId, gateway)] ?? _noHostActivity;
+  HostSessionActivity hostActivity(String hostId, {required bool gateway}) {
+    final key = (hostId, gateway);
+    final totals = _totals[key];
+    return (
+      active: _activeHost == key,
+      count: totals?.count ?? 0,
+      ready: (totals?.ready ?? 0) > 0,
+      connecting: (totals?.connecting ?? 0) > 0,
+    );
+  }
 
-  void _updateHostActivity(List<Session> snapshot, String? active) {
-    final next = <(String, bool), HostSessionActivity>{};
-    for (final session in snapshot) {
-      if (session.kind == SessionKind.settings ||
-          session.kind == SessionKind.localTerminal ||
-          session.kind == SessionKind.publicKeyDeploy) {
-        continue;
-      }
-      final key = (session.host.id, session.kind == SessionKind.dynamicProxy);
-      final included =
-          session.kind != SessionKind.containerTerminal &&
-          session.phase != SessionPhase.closed;
-      final previous = next[key] ?? _noHostActivity;
-      if (!included && session.id != active) continue;
-      next[key] = (
-        active: previous.active || session.id == active,
-        count: previous.count + (included ? 1 : 0),
-        ready:
-            previous.ready || (included && session.phase == SessionPhase.ready),
-        connecting: previous.connecting || (included && session.phase.isBusy),
-      );
+  static _HostKey? _hostKey(Session? session) => switch (session?.kind) {
+    null ||
+    SessionKind.settings ||
+    SessionKind.localTerminal ||
+    SessionKind.publicKeyDeploy => null,
+    _ => (session!.host.id, session.kind.usesGatewayEndpoint),
+  };
+
+  // 单纯切换标签只改变两处高亮。关闭的标签和容器终端仍可定位，但不计入连接数。
+  void _updateHostActivity(String? active, [List<Session>? snapshot]) {
+    final before = <_HostKey, HostSessionActivity>{};
+    void track(_HostKey key) {
+      before[key] ??= hostActivity(key.$1, gateway: key.$2);
     }
-    final previous = _hostActivity;
-    _hostActivity = next;
+
+    void adjust(Session session, int delta) {
+      final key = _hostKey(session);
+      if (key == null ||
+          session.kind == SessionKind.containerTerminal ||
+          session.phase == SessionPhase.closed) {
+        return;
+      }
+      track(key);
+      final totals = _totals[key] ?? (count: 0, ready: 0, connecting: 0);
+      if (totals.count + delta == 0) {
+        _totals.remove(key);
+      } else {
+        _totals[key] = (
+          count: totals.count + delta,
+          ready:
+              totals.ready + (session.phase == SessionPhase.ready ? delta : 0),
+          connecting: totals.connecting + (session.phase.isBusy ? delta : 0),
+        );
+      }
+    }
+
+    if (snapshot != null) {
+      // RxList 支持原地替换。Session 本身不可变，只处理引用已变化的位置。
+      final prior = _previousSessions;
+      var reindex = prior.length != snapshot.length;
+      for (var i = 0; i < prior.length || i < snapshot.length; i++) {
+        final old = i < prior.length ? prior[i] : null;
+        final next = i < snapshot.length ? snapshot[i] : null;
+        if (identical(old, next)) continue;
+        if (old?.id != next?.id) reindex = true;
+        if (old != null) adjust(old, -1);
+        if (next != null) adjust(next, 1);
+      }
+      _previousSessions = List.of(snapshot, growable: false);
+      if (reindex) _tabState.indexSessions(snapshot);
+    }
+    final key = active == null ? null : _hostKey(_find(active));
+    if (key != _activeHost) {
+      if (_activeHost case final previous?) track(previous);
+      if (key != null) track(key);
+      _activeHost = key;
+    }
     final changed = [
-      for (final (hostId, gateway) in {...previous.keys, ...next.keys})
-        if (previous[(hostId, gateway)] != next[(hostId, gateway)])
-          hostActivityUpdateId(hostId, gateway: gateway),
+      for (final (id, gateway) in before.keys)
+        if (before[(id, gateway)] != hostActivity(id, gateway: gateway))
+          hostActivityUpdateId(id, gateway: gateway),
     ];
     if (changed.isNotEmpty) update(changed);
   }
@@ -166,6 +203,23 @@ class SessionController extends GetxController {
   SessionTab? tabForSession(String? id) => _tabState.forSession(id);
 
   SessionTab? tabById(String id) => _tabState.byId(id);
+
+  Session? sessionById(String id) => _find(id);
+
+  /// 只接受原连接。相同标签 ID 在重连或替换终端后不能沿用之前的请求。
+  Session? boundSession(Session? target) {
+    if (target == null) return null;
+    final session = _find(target.id);
+    if (session == null ||
+        session.phase != SessionPhase.ready ||
+        session.kind != target.kind ||
+        !identical(session.engineSession, target.engineSession) ||
+        !identical(session.terminal, target.terminal) ||
+        !identical(session.desktopSession, target.desktopSession)) {
+      return null;
+    }
+    return session;
+  }
 
   bool _canReuseTerminalConnection(String id) =>
       !_disposed &&
@@ -980,8 +1034,8 @@ class SessionController extends GetxController {
       return;
     }
     _tabState.split(targetTab, splitFrom!, session.id, axis, before: before);
-    final index = sessions.indexWhere((item) => item.id == splitFrom);
-    sessions.insert(before ? index : index + 1, session);
+    final index = _tabState.indexOf(splitFrom)!;
+    sessions.insertAll(before ? index : index + 1, [session]);
   }
 
   static const globalDynamicProxySessionId = 'global:dynamic-proxy';
@@ -1437,11 +1491,13 @@ class SessionController extends GetxController {
   }
 
   Future<void> closeProxyForHost(String hostId) async {
-    final ids = sessions
-        .where((s) => s.host.id == hostId && s.kind == SessionKind.dynamicProxy)
-        .map((s) => s.id)
-        .toList();
-    await Future.wait(ids.map(close));
+    await _closeSessions(
+      sessions
+          .where(
+            (s) => s.host.id == hostId && s.kind == SessionKind.dynamicProxy,
+          )
+          .map((s) => s.id),
+    );
     await _proxyHostCleanup[hostId];
     if (sessions.any(
       (s) => s.host.id == hostId && s.kind == SessionKind.dynamicProxy,
@@ -2391,7 +2447,8 @@ class SessionController extends GetxController {
       }
     }
     reordered.addAll(remaining.values);
-    sessions.assignAll(reordered);
+    // assignAll 会先通知空列表，导致监听者误判所有终端都已关闭。
+    sessions(reordered);
   }
 
   /// 该主机的首个同类型会话（按标签顺序），无则返回 null。
@@ -2476,7 +2533,7 @@ class SessionController extends GetxController {
                 _tabCloseConfirmation = null;
               }
             }
-            await Future.wait(ids.map(close));
+            await _closeSessions(ids);
           })().whenComplete(() {
             for (final id in ids) {
               if (identical(_runtimes[id]?.tabCloseRequest, request)) {
@@ -2504,67 +2561,94 @@ class SessionController extends GetxController {
     _ => false,
   };
 
-  Future<void> close(String id) {
-    final session = _find(id);
-    if (session == null) return Future<void>.value();
-    if (_pendingCloses[id] case final pending?) return pending.result.future;
-    final pending = _PendingSessionClose(switch (session.kind) {
-      SessionKind.dynamicProxy =>
-        _runtimes[id]?.hasNetworkProxy == true
-            ? SessionCloseStep.systemProxy
-            : SessionCloseStep.dynamicProxy,
-      SessionKind.portForward => SessionCloseStep.portForward,
-      SessionKind.fileTransfer => SessionCloseStep.fileTransfer,
-      _ => SessionCloseStep.connection,
-    });
-    _pendingCloses[id] = pending;
-    pending.result.complete(
-      _close(id).whenComplete(() {
-        _pendingCloses.remove(id);
-      }),
-    );
-    return pending.result.future;
+  Future<void> close(String id) => _closeSessions([id]);
+
+  Future<void> _closeSessions(Iterable<String> ids) {
+    final closing = <Session>[];
+    final immediate = <String, String>{};
+    final waits = <Future<void>>[];
+    for (final id in ids) {
+      final session = _find(id);
+      if (session == null) continue;
+      if (_pendingCloses[id] case final pending?) {
+        waits.add(pending.result.future);
+        continue;
+      }
+      final hasProxy = _runtimes[id]?.hasNetworkProxy == true;
+      final pending = _PendingSessionClose(switch (session.kind) {
+        SessionKind.dynamicProxy =>
+          hasProxy
+              ? SessionCloseStep.systemProxy
+              : SessionCloseStep.dynamicProxy,
+        SessionKind.portForward => SessionCloseStep.portForward,
+        SessionKind.fileTransfer => SessionCloseStep.fileTransfer,
+        _ => SessionCloseStep.connection,
+      });
+      _pendingCloses[id] = pending;
+      waits.add(pending.result.future);
+      closing.add(session);
+      if (session.kind != SessionKind.dynamicProxy ||
+          (!session.host.proxyConfig.autoSystemProxy && !hasProxy)) {
+        immediate[id] = tabForSession(id)!.id;
+      }
+    }
+
+    // 先登记所有清理任务，列表监听者在收到关闭通知时即可等待它们退出。
+    if (immediate.isNotEmpty) _removeSessions(immediate);
+    for (final session in closing) {
+      final id = session.id;
+      _pendingCloses[id]!.result.complete(
+        _close(session, immediate[id]).whenComplete(() {
+          _pendingCloses.remove(id);
+        }),
+      );
+    }
+    if (waits.length == 1) return waits.single;
+    return Future.wait(waits).then((_) {});
   }
 
   void _markCloseStep(String id, SessionCloseStep step) {
     if (_pendingCloses[id] case final pending?) pending.step = step;
   }
 
-  Future<void> _close(String id) async {
-    final current = _find(id);
-    if (current?.kind == SessionKind.dynamicProxy &&
-        (current!.host.proxyConfig.autoSystemProxy ||
-            _runtimes[id]?.hasNetworkProxy == true)) {
+  void _removeSessions(Map<String, String> tabIds) {
+    final previous = tabs;
+    final active = activeSessionId.value;
+    final activeTab = tabIds[active];
+    final sync = _inputSync.value;
+    if (sync != null && sync.targets.keys.any(tabIds.containsKey)) {
+      _inputSync.value = null;
+    }
+    _tabState.remove(tabIds);
+    // RxList.removeAt 逐项移动时会发布重复 ID 和过期下标。仅发布最终列表。
+    sessions.removeWhere((session) => tabIds.containsKey(session.id));
+    // onClose 已解绑列表监听，随后完成的关闭仍需更新剩余窗格和会话下标。
+    if (_disposed) _tabState.indexSessions(sessions());
+    if (activeTab != null && activeSessionId.value == active) {
+      // 优先保留同标签的窗格，随后选右侧第一个剩余标签，最右侧则向左回退。
+      final next = previous
+          .skipWhile((tab) => tab.id != activeTab)
+          .map((tab) => tabById(tab.id))
+          .nonNulls
+          .firstOrNull;
+      _selectSession((next ?? tabs.lastOrNull)?.selectedSessionId);
+    }
+  }
+
+  Future<void> _close(Session session, String? tabId) async {
+    final id = session.id;
+    if (tabId == null) {
+      // 系统代理恢复失败时必须保留标签和监听器，成功后重新获取最新快照。
       await stopProxy(id);
-      if (_runtimes[id]?.proxyHandle != null ||
+      final current = _find(id);
+      if (current == null ||
+          _runtimes[id]?.proxyHandle != null ||
           _runtimes[id]?.hasNetworkProxy == true) {
         return;
       }
-    }
-    final index = sessions.indexWhere((s) => s.id == id);
-    if (index == -1) return;
-    final session = sessions[index];
-    final tab = tabForSession(id)!;
-    final tabIndex = tabs.indexWhere((item) => item.id == tab.id);
-
-    // 先同步移除标签：并发关闭时，后到者查不到会话直接返回。
-    // 绝不能在 await 之后再用
-    // 事先算好的 index 访问列表：挂起期间列表可能已被其他关闭操作改动。
-    if (_inputSync.value?.targets.containsKey(id) == true) {
-      _inputSync.value = null;
-    }
-    _tabState.remove(id);
-    sessions.removeAt(index);
-    if (activeSessionId.value == id) {
-      final remaining = tabs;
-      final sameTab = tabById(tab.id);
-      _selectSession(
-        sameTab?.selectedSessionId ??
-            (remaining.isEmpty
-                ? null
-                : remaining[tabIndex.clamp(0, remaining.length - 1)]
-                      .selectedSessionId),
-      );
+      session = current;
+      tabId = tabForSession(id)!.id;
+      _removeSessions({id: tabId});
     }
     _runtimes[id]?.cancelPending();
     if (session.kind == SessionKind.settings ||
@@ -2572,7 +2656,7 @@ class SessionController extends GetxController {
       _forgetClosedRuntime(id);
       return;
     }
-    final statusClose = _closeUnusedMonitoring(tab.id, session.host.id);
+    final statusClose = _closeUnusedMonitoring(tabId, session.host.id);
 
     try {
       if (session.kind == SessionKind.dynamicProxy) {
@@ -2583,13 +2667,16 @@ class SessionController extends GetxController {
         _transfers?.clearFinished(sessionId: id);
       }
     } finally {
-      if (statusClose != null) _markCloseStep(id, SessionCloseStep.connection);
-      await statusClose;
+      if (statusClose != null) {
+        _markCloseStep(id, SessionCloseStep.connection);
+        await statusClose;
+      }
       _forgetClosedRuntime(id);
     }
   }
 
   Future<void>? _closeUnusedMonitoring(String tabId, String hostId) {
+    if (_serverStatusConnections.isEmpty) return null;
     final stillMonitored = tabById(tabId)?.sessionIds
         .any((id) => _find(id)?.host.id == hostId);
     return stillMonitored == true
@@ -2659,8 +2746,8 @@ class SessionController extends GetxController {
       ?outputCancellation,
       () async {
         try {
-          await session.engineSession?.close();
-          await session.desktopSession?.close();
+          if (session.engineSession case final engine?) await engine.close();
+          if (session.desktopSession case final desktop?) await desktop.close();
         } on Object catch (_) {
           // 引擎侧可能已自行断开（shell 退出/网络中断），重复关闭报错可忽略。
         }
@@ -2699,8 +2786,7 @@ class SessionController extends GetxController {
   Future<void> closeActive() async {
     final id = activeSessionId.value;
     if (id == null) return;
-    final ids = tabForSession(id)?.sessionIds.toList() ?? [id];
-    await Future.wait(ids.map(close));
+    await _closeSessions(tabForSession(id)?.sessionIds ?? [id]);
   }
 
   /// 保留并激活指定标签，关闭操作发生时的其他标签。
@@ -2709,17 +2795,14 @@ class SessionController extends GetxController {
     if (tab == null) return;
     activate(tab.selectedSessionId);
     final kept = tab.sessionIds.toSet();
-    final ids = sessions
-        .where((s) => !kept.contains(s.id))
-        .map((s) => s.id)
-        .toList();
-    await Future.wait(ids.map(close));
+    await _closeSessions(
+      sessions.map((s) => s.id).where((id) => !kept.contains(id)),
+    );
   }
 
   /// 按快照关闭所有标签，沿用单个会话的取消和资源释放流程。
   Future<void> closeAll() async {
-    final ids = sessions.map((session) => session.id).toList();
-    await Future.wait(ids.map(close));
+    await _closeSessions(sessions.map((session) => session.id));
     if (_runtimes.values.any((runtime) => runtime.hasNetworkProxy)) {
       throw SystemProxyException(systemProxyRestoreError ?? '恢复系统代理失败，请重试停止代理');
     }
@@ -2737,6 +2820,7 @@ class SessionController extends GetxController {
   void onClose() {
     _disposed = true;
     unawaited(_sessionsChanged.cancel());
+    _previousSessions = const [];
     unawaited(_activeChanged.cancel());
     unawaited(_desktopConnected.close());
     for (final connection in _serverStatusConnections.values) {
@@ -2767,15 +2851,15 @@ class SessionController extends GetxController {
       };
 
   Session? _find(String id) {
-    for (final s in sessions) {
-      if (s.id == id) return s;
-    }
-    return null;
+    // 即使当前 ID 不存在，Obx 也要订阅后续新增或替换的快照。
+    final snapshot = sessions();
+    final index = _tabState.indexOf(id);
+    return index == null ? null : snapshot[index];
   }
 
   void _update(String id, Session Function(Session) transform) {
-    final index = sessions.indexWhere((s) => s.id == id);
-    if (index == -1) return;
+    final index = _tabState.indexOf(id);
+    if (index == null) return;
     final current = sessions[index];
     final next = transform(current);
     // 内容不变时不写回：RxList 的下标赋值总会通知全部监听者，

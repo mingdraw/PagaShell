@@ -94,6 +94,59 @@ void main() {
       expect(removed.tags, isEmpty);
     });
 
+    test('改名保留顺序，合并保留目标位置，原目录和已发布列表不被修改', () {
+      final original = const HostLabelCatalog.empty()
+          .withTagsEnsured([
+            'first',
+            ' prod\r\n\nweb ',
+            'other',
+            'target',
+            'last',
+          ])
+          .withTagColor('prod web', 0x00123456);
+      final renamed = original.withTagRenamed('prod web', 'temp');
+      final merged = renamed.withTagRenamed('temp', 'target');
+      expect(renamed.tags.map((t) => t.name), [
+        'first',
+        'temp',
+        'other',
+        'target',
+        'last',
+      ]);
+      expect(merged.tags.map((t) => t.name), [
+        'first',
+        'other',
+        'target',
+        'last',
+      ]);
+      expect(merged.tagColorOf('target'), 0xFF123456);
+      expect(original.tagColorOf('prod\rweb'), 0xFF123456);
+      expect(original.tagColorOf('target'), isNull);
+      expect(renamed.tagColorOf('temp'), 0xFF123456);
+      expect(merged.withTagRenamed('unknown', 'target'), same(merged));
+      expect(merged.withTagRenamed('unknown', 'new').tags.last.name, 'new');
+      expect(merged.withTagsEnsured(['first', 'last']), same(merged));
+      expect(merged.tags.clear, throwsUnsupportedError);
+      expect(HostLabelCatalog.fromJson(merged.toJson()), merged);
+    });
+
+    test('替换成已有或内置色标不产生重复，淡色引用仍跟随变更', () {
+      final original = HostLabelCatalog(
+        customColors: const [0xFF123456, 0xFF654321],
+        tags: const [HostTagMeta(name: 'prod', colorValue: 0xFF123456)],
+      );
+      final merged = original.withCustomColorUpdated(0x00123456, 0x00654321);
+      expect(merged.customColors, [0xFF654321]);
+      expect(merged.tagColorOf('prod'), 0xFF654321);
+      final builtin = merged.withCustomColorUpdated(
+        0xFF654321,
+        defaultHostColorValues.first,
+      );
+      expect(builtin.customColors, isEmpty);
+      expect(builtin.tagColorOf('prod'), defaultHostColorValues.first);
+      expect(original.tagColorOf('prod'), 0xFF123456);
+    });
+
     test('JSON 往返序列化与异常输入容错', () {
       final original = HostLabelCatalog(
         customColors: const [0xFF14B8A6],

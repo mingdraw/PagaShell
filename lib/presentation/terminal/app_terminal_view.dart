@@ -91,12 +91,11 @@ class AppTerminalViewState extends State<AppTerminalView> {
   bool _wasAtBottom = true;
   bool _newOutput = false;
   late int _outputRevision;
-  late bool _usingAltBuffer;
+  (Buffer, int, int)? _findScreen;
   @override
   void initState() {
     super.initState();
     _outputRevision = widget.terminal.outputRevision;
-    _usingAltBuffer = widget.terminal.isUsingAltBuffer;
     widget.terminal.addListener(_onTerminalFrame);
     _query.addListener(_onQueryChanged);
   }
@@ -109,7 +108,6 @@ class AppTerminalViewState extends State<AppTerminalView> {
       oldWidget.terminal.removeListener(_onTerminalFrame);
       widget.terminal.addListener(_onTerminalFrame);
       _outputRevision = widget.terminal.outputRevision;
-      _usingAltBuffer = widget.terminal.isUsingAltBuffer;
       _textSearch.cancel();
       _clearFindResults();
       _wasAtBottom = true;
@@ -133,17 +131,23 @@ class AppTerminalViewState extends State<AppTerminalView> {
   }
 
   void _onTerminalFrame() {
-    if (_usingAltBuffer != widget.terminal.isUsingAltBuffer) {
-      _usingAltBuffer = widget.terminal.isUsingAltBuffer;
-      setState(_clearFindResults);
-      _textSearch.cancel();
-      _scheduleSearch();
+    // Reordering or dropping rows can change the search without new output.
+    final previous = _findScreen;
+    if (previous != null) {
+      final screen = widget.terminal.buffer.textRevision;
+      if (previous != screen) {
+        if (previous.$1 != screen.$1) {
+          setState(_clearFindResults);
+          _textSearch.cancel();
+        }
+        _findScreen = screen;
+        _scheduleSearch();
+      }
     }
     final revision = widget.terminal.outputRevision;
     if (revision == _outputRevision) return;
     _outputRevision = revision;
     if (!_wasAtBottom && !_newOutput) setState(() => _newOutput = true);
-    _scheduleSearch();
   }
 
   void _onScrollChanged(bool atBottom) {
@@ -178,6 +182,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
   void _clearFindResults() {
     _findTimer?.cancel();
     _findTimer = null;
+    _findScreen = null;
     _searchRevision++;
     _findAgain = false;
     _revealNext = false;
@@ -196,6 +201,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
             value.composing == previous.composing)) {
       return;
     }
+    if (value.text.isEmpty) _textSearch.cancel();
     setState(_clearFindResults);
     _scheduleSearch(reveal: true);
   }
@@ -214,7 +220,13 @@ class AppTerminalViewState extends State<AppTerminalView> {
       _findTimer?.cancel();
       _findTimer = null;
     }
-    _findTimer ??= Timer(Duration(milliseconds: _revealNext ? 120 : 450), () {
+    if (_findTimer != null) return;
+    final delay = _revealNext
+        ? 120
+        : _textSearch.hasSmallUpdate
+        ? 50
+        : 450;
+    _findTimer = Timer(Duration(milliseconds: delay), () {
       _findTimer = null;
       if (_findBusy) {
         _findAgain = true;
@@ -239,6 +251,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
     if (!mounted || !_finding || !widget.active) return;
     final revision = _searchRevision;
     final buffer = widget.terminal.buffer;
+    _findScreen = buffer.textRevision;
     List<TerminalTextMatch> results = const [];
     String? error;
     try {
@@ -262,6 +275,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
         !identical(buffer, widget.terminal.buffer)) {
       return;
     }
+    if (!reveal && error == _findError && listEquals(results, _matches)) return;
     final previous = _matchIndex < 0 ? null : _matches[_matchIndex];
     final index = reveal || previous == null
         ? -1

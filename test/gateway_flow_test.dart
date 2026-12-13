@@ -18,6 +18,7 @@ import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_select_field.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
+import 'package:pagashell/presentation/gateways/gateway_select_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -573,6 +574,66 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     await dialog;
+  });
+
+  testWidgets('长列表滚到末尾后更新上级名称，缩短列表并移除上级仍可解除绑定', (tester) async {
+    InMemoryBinding().dependencies();
+    String? selected = 'jump-99';
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: Center(
+          child: SizedBox(
+            width: 420,
+            child: GatewaySelectField(
+              value: selected,
+              onChanged: (id) => selected = id,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<GatewayController>().hosts;
+    hosts.assignAll([
+      endpoint,
+      for (var i = 1; i < 100; i++)
+        Host(
+          id: 'jump-$i',
+          name: 'Gateway $i',
+          hostname: 'jump-$i.test',
+          gatewayId: endpoint.id,
+          sortOrder: i,
+        ),
+    ]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(shadcn.Select<String>));
+    await tester.pumpAndSettle();
+    final last = find.byKey(const ValueKey('gateway-option-jump-99'));
+    expect(last, findsNothing);
+    final scroll = find
+        .descendant(
+          of: find.byType(shadcn.SelectPopup<String>),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final position = tester.state<ScrollableState>(scroll).position;
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(last.hitTestable(), findsOneWidget);
+    hosts[0] = endpoint.copyWith(name: '新上级');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: last, matching: find.textContaining('经 新上级')),
+      findsOneWidget,
+    );
+    hosts.assignAll([hosts.last]);
+    await tester.pumpAndSettle();
+    final clear = find.byKey(const ValueKey('gateway-clear-unavailable'));
+    expect(clear.hitTestable(), findsOneWidget);
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    expect(selected, isNull);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('失效网关阻止连接并保留绑定，用户可明确取消后改为直连', (tester) async {

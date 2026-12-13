@@ -4,12 +4,14 @@ import 'package:get/get.dart';
 
 import '../../domain/ssh/firewall.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import 'operations_controller.dart';
 
 enum FirewallActionFilter { all, allow, deny }
 
 enum FirewallProtocolFilter { all, tcp, udp }
 
-class FirewallController extends GetxController {
+class FirewallController extends OperationsController
+    with OperationsListController {
   FirewallController({
     required this.source,
     this.queryTimeout = firewallQueryTimeout,
@@ -21,24 +23,23 @@ class FirewallController extends GetxController {
   final Duration mutateTimeout;
 
   final snapshot = Rxn<FirewallSnapshot>();
-  final query = ''.obs;
   final actionFilter = FirewallActionFilter.all.obs;
   final protocolFilter = FirewallProtocolFilter.all.obs;
+  @override
   final loading = false.obs;
   final mutating = false.obs;
   final busyRuleIds = <String>{}.obs;
   final error = RxnString();
-  final actionError = RxnString();
-  final notice = RxnString();
+  @override
   final updatedAt = Rxn<DateTime>();
 
-  Timer? _feedbackTimer;
   bool _enabled = false;
   bool _disposed = false;
   bool _inFlight = false;
   bool _queuedRefresh = false;
   int _generation = 0;
 
+  @override
   bool get busy => mutating.value || busyRuleIds.isNotEmpty;
 
   List<FirewallRule> get rules => snapshot.value?.rules ?? const [];
@@ -65,6 +66,7 @@ class FirewallController extends GetxController {
         .toList(growable: false);
   }
 
+  @override
   void setEnabled(bool enabled) {
     if (_disposed || enabled == _enabled) return;
     _enabled = enabled;
@@ -74,6 +76,9 @@ class FirewallController extends GetxController {
       unawaited(refreshFirewall());
     }
   }
+
+  @override
+  Future<void> refreshPanel() => refreshFirewall();
 
   Future<void> refreshFirewall() async {
     if (_disposed || !_enabled) return;
@@ -123,7 +128,7 @@ class FirewallController extends GetxController {
           .timeout(mutateTimeout);
       if (_disposed) return;
       notice.value = '防火墙规则已创建';
-      _expireActionFeedback();
+      expireActionFeedback();
       await refreshFirewall();
     } on TimeoutException {
       throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
@@ -143,7 +148,7 @@ class FirewallController extends GetxController {
       await source.deleteFirewallRule(rule).timeout(mutateTimeout);
       if (_disposed) return;
       notice.value = '防火墙规则已删除';
-      _expireActionFeedback();
+      expireActionFeedback();
       await refreshFirewall();
     } on TimeoutException {
       throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
@@ -172,7 +177,7 @@ class FirewallController extends GetxController {
         FirewallServiceAction.disable => '防火墙已关闭',
         FirewallServiceAction.reload => '防火墙规则已重载',
       };
-      _expireActionFeedback();
+      expireActionFeedback();
       await refreshFirewall();
     } on TimeoutException {
       throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
@@ -181,22 +186,10 @@ class FirewallController extends GetxController {
     }
   }
 
-  void clearActionFeedback() {
-    _feedbackTimer?.cancel();
-    actionError.value = null;
-    notice.value = null;
-  }
-
-  void _expireActionFeedback() {
-    _feedbackTimer?.cancel();
-    _feedbackTimer = Timer(const Duration(seconds: 8), clearActionFeedback);
-  }
-
   @override
   void onClose() {
     _disposed = true;
     _generation++;
-    _feedbackTimer?.cancel();
     super.onClose();
   }
 }

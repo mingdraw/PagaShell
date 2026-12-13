@@ -56,7 +56,9 @@ class AppTreeSelectPopup extends StatelessWidget {
         child: SizedBox(
           width: 240,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 260),
+            constraints: const BoxConstraints(
+              maxHeight: AppTheme.treeMenuMaxHeight,
+            ),
             child: CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.escape): () =>
@@ -115,50 +117,38 @@ class _TreeRowsState extends State<_TreeRows> {
     if (!_expanded.remove(id)) _expanded.add(id);
   });
 
-  List<Widget> _rows(List<AppTreeSelectNode> nodes, int depth) {
+  Widget _row(AppTreeSelectNode node, double indent) {
     final popup = widget.popup;
     final onSelected = widget.onSelected;
-    final rows = <Widget>[];
-    final indent = depth.clamp(0, 5) * 14.0;
-    for (final node in nodes) {
-      if (node.children case final children?) {
-        final expanded = _expanded.contains(node.id);
-        rows.add(
-          _FolderOption(
-            key: ValueKey('${popup.keyPrefix}-folder-${node.id}'),
-            indent: indent,
-            expanded: expanded,
-            onToggle: () => _toggle(node.id),
-            child: node.child,
-          ),
-        );
-        if (expanded) rows.addAll(_rows(children, depth + 1));
-      } else {
-        final key = ValueKey(
-          '${popup.optionKeyPrefix ?? '${popup.keyPrefix}-option'}-${node.id}',
-        );
-        final child = Padding(
-          padding: EdgeInsetsDirectional.only(start: 18 + indent),
-          child: node.child,
-        );
-        rows.add(
-          onSelected == null
-              ? shadcn.SelectItemButton<String>(
-                  key: key,
-                  value: node.id,
-                  child: child,
-                )
-              : shadcn.GhostButton(
-                  key: key,
-                  size: shadcn.ButtonSize.small,
-                  alignment: AlignmentDirectional.centerStart,
-                  onPressed: () => onSelected(node.id),
-                  child: child,
-                ),
-        );
-      }
+    if (node.children != null) {
+      return _FolderOption(
+        key: ValueKey('${popup.keyPrefix}-folder-${node.id}'),
+        indent: indent,
+        expanded: _expanded.contains(node.id),
+        onToggle: () => _toggle(node.id),
+        child: node.child,
+      );
     }
-    return rows;
+    final key = ValueKey(
+      '${popup.optionKeyPrefix ?? '${popup.keyPrefix}-option'}-${node.id}',
+    );
+    final child = Padding(
+      padding: EdgeInsetsDirectional.only(start: 18 + indent),
+      child: node.child,
+    );
+    return onSelected == null
+        ? shadcn.SelectItemButton<String>(
+            key: key,
+            value: node.id,
+            child: child,
+          )
+        : shadcn.GhostButton(
+            key: key,
+            size: shadcn.ButtonSize.small,
+            alignment: AlignmentDirectional.centerStart,
+            onPressed: () => onSelected(node.id),
+            child: child,
+          );
   }
 
   @override
@@ -169,12 +159,72 @@ class _TreeRowsState extends State<_TreeRows> {
     if (!_initialSelectionRevealed && selectedId != null) {
       _initialSelectionRevealed = _revealSelection(roots, selectedId);
     }
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [...?popup.leadingBuilder?.call(), ..._rows(roots, 0)],
-    );
+    final rows = <Widget Function()>[
+      for (final item in popup.leadingBuilder?.call() ?? const <Widget>[])
+        () => item,
+    ];
+    void visit(List<AppTreeSelectNode> nodes, int depth) {
+      final indent = depth.clamp(0, 5) * 14.0;
+      for (final node in nodes) {
+        // 进入可见范围时才创建按钮，滚动一行时复用其余按钮。
+        late final row = _row(node, indent);
+        rows.add(() => row);
+        if (node.children case final children?
+            when _expanded.contains(node.id)) {
+          visit(children, depth + 1);
+        }
+      }
+    }
+
+    visit(roots, 0);
+    return _visibleRows(context, rows);
   });
+
+  Widget _visibleRows(BuildContext context, List<Widget Function()> rows) {
+    final position = Scrollable.of(context).position;
+    final scale = shadcn.Theme.of(context).scaling;
+    final extent = AppTheme.treeOptionHeight(context);
+    final height = widget.onSelected == null
+        ? shadcn.Select.kDefaultSelectMaxHeight * scale
+        : AppTheme.treeMenuMaxHeight;
+    // 保留弹层的滚动和焦点作用域。长列表上下各留一行供方向键聚焦，
+    // 再留一行容纳不完整的首行。短列表保留自然高度，避免滚动时重建。
+    final capacity = (height / extent).ceil() + 3;
+    final windowed = rows.length > 2 * capacity;
+    final count = windowed ? capacity : rows.length;
+    final lastStart = rows.length - count;
+    Widget frame(Widget row) => SizedBox(
+      key: row.key == null ? null : ValueKey(row.key),
+      height: windowed ? extent : null,
+      child: row,
+    );
+    var start = -1;
+    late Widget window;
+    return ListenableBuilder(
+      listenable: position,
+      builder: (_, _) {
+        final first = ((position.pixels / extent).floor() - 1).clamp(
+          0,
+          lastStart,
+        );
+        if (first == start) return window;
+        start = first;
+        return window = Padding(
+          padding: EdgeInsets.only(
+            top: first * extent,
+            bottom: (lastStart - first) * extent,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = first; i < first + count; i++) frame(rows[i]()),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// 文件夹只展开，不进入 Select 的值选择路径；Enter 与鼠标使用同一操作。

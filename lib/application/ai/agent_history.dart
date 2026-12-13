@@ -40,10 +40,8 @@ extension _AgentHistoryOperations on AgentController {
         for (final item in conversations) {
           if (!_storage.deleted.contains(item.id)) merged[item.id] = item;
         }
-        conversations.assignAll(
-          merged.values.toList()
-            ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)),
-        );
+        conversations.value = merged.values.toList()
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
         historyLoadFailed.value = false;
         if (_storage.unsaved.isEmpty && _storage.failedDeleteId == null) {
           historyError.value = null;
@@ -76,19 +74,15 @@ extension _AgentHistoryOperations on AgentController {
   }
 
   void _addEntry(AgentEntry entry, {bool persist = true}) {
-    final active = _queue.active;
-    final activeIndex = active == null ? -1 : entries.indexOf(active.entry);
-    final nextUser = entry.kind == AgentEntryKind.user || activeIndex < 0
+    // 排队的用户消息位于末尾，工具和回复一次插到首条排队消息之前。
+    final pending = _queue.pending.value;
+    final nextUser = entry.kind == AgentEntryKind.user || pending.isEmpty
         ? -1
-        : entries.indexWhere(
-            (item) => item.kind == AgentEntryKind.user,
-            activeIndex + 1,
-          );
-    // 工具和回复跟在本轮用户消息后面，尚未执行的消息保持在其下方。
+        : entries.lastIndexOf(pending.first.entry);
     if (nextUser < 0) {
       entries.add(entry);
     } else {
-      entries.insert(nextUser, entry);
+      entries.insertAll(nextUser, [entry]);
     }
     if (persist) _saveConversation();
   }
@@ -155,33 +149,35 @@ extension _AgentHistoryOperations on AgentController {
       historyRevision: _historyRevision,
       error: error.value,
     );
-    // 一次替换，避免 removeWhere + insert 触发两次列表通知。
-    conversations.assignAll([
-      snapshot.summary,
-      for (final item in conversations)
-        if (item.id != id) item,
-    ]);
+    // 续写最近的对话只更新首项，不复制整个目录或通知临时空列表。
+    if (conversations.firstOrNull?.id == id) {
+      conversations[0] = snapshot.summary;
+    } else {
+      conversations.value = [
+        snapshot.summary,
+        for (final item in conversations)
+          if (item.id != id) item,
+      ];
+    }
     _queueSave(snapshot);
   }
 
   void _queueSave(AgentConversation snapshot) {
-    if (_storage.deleting.contains(snapshot.id) ||
-        _storage.deleted.contains(snapshot.id)) {
-      return;
-    }
-    _storage.unsaved[snapshot.id] = snapshot;
+    final id = snapshot.id;
+    if (_storage.deleting.contains(id) || _storage.deleted.contains(id)) return;
+    _storage.unsaved[id] = snapshot;
     unawaited(
       _persist(() async {
         await loadConversations();
         if (historyLoadFailed.value) throw const FormatException();
-        if (_storage.deleted.contains(snapshot.id)) return;
+        if (_storage.deleted.contains(id)) return;
         // 写入排队期间可能又产生了更新的快照：直接写最新的那份，
         // 之后为旧快照排队的任务发现已写入便跳过，避免重复加密落库。
-        final latest = _storage.unsaved[snapshot.id];
+        final latest = _storage.unsaved[id];
         if (latest != null) {
           await _conversations.save(latest);
-          if (identical(_storage.unsaved[snapshot.id], latest)) {
-            _storage.unsaved.remove(snapshot.id);
+          if (identical(_storage.unsaved[id], latest)) {
+            _storage.unsaved.remove(id);
           }
         }
         if (!isClosed &&
@@ -253,7 +249,7 @@ extension _AgentHistoryOperations on AgentController {
       _resetConversation();
       currentConversationId.value = saved.id;
       _conversationModel = saved.model;
-      entries.assignAll([
+      entries.value = [
         for (final message in saved.messages)
           AgentEntry(
             message.kind,
@@ -265,7 +261,7 @@ extension _AgentHistoryOperations on AgentController {
             toolSummary: message.toolSummary,
             hadSessionReferences: message.hadSessionReferences,
           ),
-      ]);
+      ];
       _setHistory(turns);
       _historyRevision = saved.historyRevision;
       historyTrimmed.value = saved.historyTrimmed;
@@ -331,20 +327,31 @@ extension _AgentHistoryOperations on AgentController {
     };
     final weights = turns.map(weight).toList();
     var size = weights.fold(0, (sum, value) => sum + value);
-    var userTurns = turns.where((turn) => turn.role == 'user').length;
     var trimmed = false;
 
-    while (userTurns > 20 || size > budget) {
-      final next = turns.indexWhere((turn) => turn.role == 'user', 1);
-      if (next < 0) break;
-      for (final value in weights.take(next)) {
-        size -= value;
+    // 沿完整轮次找到保留边界，再一次移除旧内容，避免反复搬移后续消息。
+    int trimBatches(int start, String role, {int excess = 0}) {
+      var end = start;
+      var tools = 0;
+      while (end + 1 < turns.length && (excess > 0 || size > budget)) {
+        final next = turns.indexWhere((turn) => turn.role == role, end + 1);
+        if (next < 0) break;
+        for (; end < next; end++) {
+          size -= weights[end];
+          if (turns[end].role == 'tool') tools++;
+        }
+        excess--;
       }
-      userTurns--;
-      turns.removeRange(0, next);
-      weights.removeRange(0, next);
-      trimmed = true;
+      if (end > start) {
+        turns.removeRange(start, end);
+        weights.removeRange(start, end);
+        trimmed = true;
+      }
+      return tools;
     }
+
+    final userTurns = turns.where((turn) => turn.role == 'user').length;
+    trimBatches(0, 'user', excess: userTurns - 20);
 
     void compact(int index, AgentTurn turn) {
       final shrunk = weight(turn);
@@ -365,7 +372,7 @@ extension _AgentHistoryOperations on AgentController {
           i,
           AgentTurn(
             'tool',
-            _truncateToolOutput(turn.text, maxChars: limit),
+            truncateToolOutput(turn.text, maxChars: limit),
             toolCallId: turn.toolCallId,
           ),
         );
@@ -384,7 +391,7 @@ extension _AgentHistoryOperations on AgentController {
         i,
         AgentTurn(
           'assistant',
-          _truncateToolOutput(turn.text, maxChars: 1800),
+          truncateToolOutput(turn.text, maxChars: 1800),
           calls: [
             for (final call in turn.calls)
               AgentToolCall(
@@ -401,7 +408,7 @@ extension _AgentHistoryOperations on AgentController {
                           'kind',
                         }.contains(arg.key) &&
                         arg.value is String)
-                      arg.key: _truncateToolOutput(
+                      arg.key: truncateToolOutput(
                         arg.value as String,
                         maxChars: 240,
                       ),
@@ -413,21 +420,7 @@ extension _AgentHistoryOperations on AgentController {
     }
     // Repeated continuations can make even compact pairs exceed the budget.
     // Roll up complete early batches while leaving the latest batch intact.
-    var summarized = 0;
-    while (size > budget && turns.length > 2) {
-      final end = turns.indexWhere((turn) => turn.role == 'assistant', 2);
-      if (end < 0) break;
-      summarized += turns
-          .getRange(1, end)
-          .where((turn) => turn.role == 'tool')
-          .length;
-      for (final value in weights.getRange(1, end)) {
-        size -= value;
-      }
-      turns.removeRange(1, end);
-      weights.removeRange(1, end);
-      trimmed = true;
-    }
+    final summarized = trimBatches(1, 'assistant');
     if (summarized > 0) {
       turns.insert(
         1,

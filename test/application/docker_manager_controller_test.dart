@@ -602,6 +602,30 @@ void main() {
     controller.setEnabled(false);
   });
 
+  test('Docker 列表在筛选条件相同时复用结果，同 ID 的资源替换后重新匹配', () {
+    final state = DockerResourceState();
+    final service = DockerResource(
+      kind: DockerResourceKind.container,
+      id: 'id-1',
+      name: 'app',
+      fields: const {DockerField.status: 'Ready'},
+    );
+    state.resources.add(service);
+    state.query.value = '  READY  ';
+    final first = state.visibleResources;
+    expect(first.single, same(service));
+    state.query.value = 'ready';
+    expect(state.visibleResources, same(first));
+    state.resources[0] = DockerResource(
+      kind: service.kind,
+      id: service.id,
+      name: service.name,
+    );
+    expect(state.visibleResources, isEmpty);
+    state.query.value = '';
+    expect(state.visibleResources.single.id, service.id);
+  });
+
   testWidgets('按需启动，分类各自保留搜索和列表，周期只查询当前分类', (tester) async {
     final source = _Source();
     final controller = DockerManagerController(source: source);

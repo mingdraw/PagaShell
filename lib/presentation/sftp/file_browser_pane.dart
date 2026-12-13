@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:math' show max, min;
 
+import 'package:collection/collection.dart' show lowerBound;
 import 'package:desktop_drop/desktop_drop.dart' as desktop;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -8,6 +12,7 @@ import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -39,39 +44,50 @@ class _FileToolbarAction {
   final bool active;
 }
 
-class FileBrowserEntry {
-  const FileBrowserEntry({
-    required this.name,
-    required this.path,
-    required this.isDir,
-    required this.size,
-    this.modified,
-    this.permissions,
-    this.isSymlink = false,
-    this.symlinkTarget,
-  });
+typedef FileBrowserEntry = FileEntry;
 
-  final String name;
-  final String path;
-  final bool isDir;
-  final int size;
-  final DateTime? modified;
-  final int? permissions;
-  final bool isSymlink;
-  final String? symlinkTarget;
+typedef _FileRow = ({FileEntry entry, String lowerName});
 
-  static final _lowerNames = Expando<String>();
-  String get lowerName => _lowerNames[this] ??= name.toLowerCase();
+// Ordered half-open ranges. The screen order and the selection are immutable
+// for the lifetime of a drag or a transfer, even across directory refreshes.
+class _FileSelection extends UnmodifiableListView<FileEntry> {
+  _FileSelection(List<_FileRow> rows, this.edges) : super(_files(rows, edges));
 
-  bool sameContents(FileBrowserEntry other) =>
-      path == other.path &&
-      name == other.name &&
-      isDir == other.isDir &&
-      size == other.size &&
-      modified == other.modified &&
-      permissions == other.permissions &&
-      isSymlink == other.isSymlink &&
-      symlinkTarget == other.symlinkTarget;
+  static final empty = _FileSelection(const [], const []);
+  final List<int> edges;
+
+  bool containsRow(int row) => lowerBound(edges, row + 1).isOdd;
+
+  static Iterable<FileEntry> _files(List<_FileRow> rows, List<int> edges) {
+    if (edges.isEmpty) return const [];
+    final first = edges.first;
+    if (edges.length == 2) {
+      return Iterable.generate(
+        edges.last - first,
+        (i) => rows[first + i].entry,
+      );
+    }
+    // Map a position in the transfer list to its range without expanding it.
+    var count = 0;
+    final ends = [
+      for (var i = 0; i < edges.length; i += 2)
+        count += edges[i + 1] - edges[i],
+    ];
+    // Transfers normally read in order. Only a random jump needs a search.
+    var range = 0;
+    var start = 0;
+    var end = ends.first;
+    var offset = first;
+    return Iterable.generate(count, (i) {
+      if (i < start || i >= end) {
+        range = i == end ? range + 1 : lowerBound(ends, i + 1);
+        start = range == 0 ? 0 : ends[range - 1];
+        end = ends[range];
+        offset = edges[2 * range] - start;
+      }
+      return rows[offset + i].entry;
+    });
+  }
 }
 
 /// 仅用于本标签页两侧之间的文件拖放，携带拖动开始时的绝对路径。
@@ -161,6 +177,7 @@ class FileBrowserPane extends StatefulWidget {
   final void Function(FileTransferDrag data, String directory)? onMove;
   final bool showHidden;
   final ValueChanged<bool>? onShowHiddenChanged;
+  bool get _showAll => onShowHiddenChanged == null || showHidden;
   final bool active;
   final bool focusOnActivate;
   final void Function(List<desktop.DropItem> files, String directory)?
@@ -173,32 +190,36 @@ class FileBrowserPane extends StatefulWidget {
 class _FileBrowserPaneState extends State<FileBrowserPane> {
   static const _rowHeight = 34.0;
 
-  final _selected = <String>{};
+  final _selection = ValueNotifier(_FileSelection.empty);
+  _FileSelection get _selected => _selection.value;
+  final _blockSizes = <int, int>{};
   final _focus = FocusNode();
   final _scroll = ScrollController();
   final _pathController = TextEditingController();
   final _pathFocus = FocusNode();
   final _filterController = TextEditingController();
   final _filterFocus = FocusNode();
-  late List<FileBrowserEntry> _orderedEntries;
-  late List<FileBrowserEntry> _visibleEntries;
-  List<FileBrowserEntry>? _selectionSnapshot;
+  List<_FileRow>? _allRows;
+  late List<_FileRow> _orderedEntries;
+  List<_FileRow> entries = const [];
   _FileSortField _sortField = _FileSortField.name;
   bool _sortAscending = true;
   bool _editingPath = false;
   bool _filtering = false;
   String _filterQuery = '';
-  String? _anchor;
+  int? _anchor;
   int _focusedIndex = 0;
   int? _collapseSelectionPointer;
   String? _externalHoverPath;
   final _fileListDropKey = GlobalKey();
+  (String, FileBrowserSide, bool, bool, bool, String?)? _listLayout;
+  late Widget _listView;
   int? _selectionPointer;
   Offset? _selectionOrigin;
   Offset? _selectionPosition;
-  Rect? _selectionRect;
-  Set<String> _selectionBeforeDrag = {};
-  String? _selectionAnchorBeforeDrag;
+  final _selectionRect = ValueNotifier(Rect.zero);
+  _FileSelection _selectionBeforeDrag = _FileSelection.empty;
+  int? _selectionAnchorBeforeDrag;
   int _selectionFocusBeforeDrag = 0;
   bool _selectionDragging = false;
   bool _selectionToggle = false;
@@ -208,7 +229,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   String get sessionId => widget.sessionId;
   FileBrowserSide get side => widget.side;
   String get cwd => widget.cwd;
-  List<FileBrowserEntry> get entries => _visibleEntries;
   bool get loading => widget.loading;
   String? get error => widget.error;
   VoidCallback get onRefresh => widget.onRefresh;
@@ -225,12 +245,54 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   bool get _canMkdir =>
       onMkdir != null && cwd.isNotEmpty && !loading && error == null;
 
-  List<FileBrowserEntry> get _selectedEntries => _selected.isEmpty
-      ? const []
-      : _selectionSnapshot ??= List.unmodifiable([
-          for (final entry in entries)
-            if (_selected.contains(entry.path)) entry,
-        ]);
+  _FileSelection _range(
+    int first,
+    int end, {
+    _FileSelection? base,
+    bool toggle = false,
+  }) {
+    if (first == end) return base ?? _FileSelection.empty;
+    final edges = base?.edges;
+    if (edges == null || edges.isEmpty) {
+      return _FileSelection(entries, [first, end]);
+    }
+    if (toggle) {
+      // XOR flips just the two transitions, including when a gap closes.
+      final next = edges.toList();
+      for (final edge in [first, end]) {
+        final i = lowerBound(next, edge);
+        if (i < next.length && next[i] == edge) {
+          next.removeAt(i);
+        } else {
+          next.insert(i, edge);
+        }
+      }
+      return _FileSelection(entries, next);
+    }
+    final left = lowerBound(edges, first);
+    final right = lowerBound(edges, end + 1);
+    return _FileSelection(entries, [
+      ...edges.take(left),
+      if (left.isEven) first,
+      if (right.isEven) end,
+      ...edges.skip(right),
+    ]);
+  }
+
+  void _selectRows(_FileSelection selection) {
+    if (listEquals(_selected.edges, selection.edges)) return;
+    // Only the first selection or clearing it changes toolbar availability.
+    if (_selected.isEmpty != selection.isEmpty) {
+      setState(() => _selection.value = selection);
+    } else {
+      _selection.value = selection;
+    }
+  }
+
+  void _clearSelection() {
+    _selection.value = _FileSelection.empty;
+    _anchor = null;
+  }
 
   @override
   void initState() {
@@ -247,46 +309,93 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     });
   }
 
-  void _rebuildOrder() {
-    final field = _sortField;
-    int compareByName(FileBrowserEntry a, FileBrowserEntry b) {
-      final lower = a.lowerName.compareTo(b.lowerName);
-      return lower != 0 ? lower : a.name.compareTo(b.name);
+  void _rebuildOrder({bool visibilityOnly = false}) {
+    if (!visibilityOnly) _allRows = null;
+    final showAll = widget._showAll;
+    // 默认隐藏时只排序可见文件。完整顺序一旦生成，切换开关只需过滤。
+    final all = _allRows;
+    if (all == null) {
+      _orderedEntries = _sortRows(showAll);
+      if (_orderedEntries.length == widget.entries.length) {
+        _allRows = _orderedEntries;
+      }
+    } else {
+      _orderedEntries = showAll
+          ? all
+          : [
+              for (final row in all)
+                if (row.entry.visible) row,
+            ];
     }
-
-    _orderedEntries = List<FileBrowserEntry>.of(widget.entries)
-      ..sort((a, b) {
-        if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-        final primary = switch (field) {
-          _FileSortField.name => 0,
-          _FileSortField.size => a.size.compareTo(b.size),
-          _FileSortField.modified =>
-            (a.modified?.millisecondsSinceEpoch ?? -1).compareTo(
-              b.modified?.millisecondsSinceEpoch ?? -1,
-            ),
-        };
-        final result = primary == 0 ? compareByName(a, b) : primary;
-        return _sortAscending ? result : -result;
-      });
-    _filterEntries(_orderedEntries);
+    _showEntries(_matches(_orderedEntries), subset: visibilityOnly && !showAll);
   }
 
-  void _filterEntries(List<FileBrowserEntry> source) {
-    _selectionSnapshot = null;
+  List<_FileRow> _sortRows(bool showAll) {
+    final field = _sortField;
+    return [
+      for (final entry in widget.entries)
+        if (showAll || entry.visible)
+          (entry: entry, lowerName: entry.lowerName),
+    ]..sort((left, right) {
+      final a = left.entry;
+      final b = right.entry;
+      if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+      var result = switch (field) {
+        _FileSortField.name => 0,
+        _FileSortField.size => a.size.compareTo(b.size),
+        _FileSortField.modified =>
+          (a.modified?.millisecondsSinceEpoch ?? -1).compareTo(
+            b.modified?.millisecondsSinceEpoch ?? -1,
+          ),
+      };
+      if (result == 0) result = left.lowerName.compareTo(right.lowerName);
+      if (result == 0) result = a.name.compareTo(b.name);
+      return _sortAscending ? result : -result;
+    });
+  }
+
+  List<_FileRow> _matches(List<_FileRow> source) {
     final query = _filterQuery;
-    _visibleEntries = query.isEmpty
-        ? _orderedEntries
-        : [
-            for (final entry in source)
-              if (entry.lowerName.contains(query)) entry,
-          ];
+    if (query.isEmpty) return _orderedEntries;
+    // 输入共同前缀时，保留原列表，直到遇到第一个被排除的文件。
+    List<_FileRow>? matches;
+    for (var i = 0; i < source.length; i++) {
+      final row = source[i];
+      if (row.lowerName.contains(query)) {
+        matches?.add(row);
+      } else {
+        matches ??= source.sublist(0, i);
+      }
+    }
+    return matches ?? source;
   }
 
-  void _pruneSelection() {
-    if (_selected.isEmpty && _anchor == null) return;
-    final paths = entries.map((entry) => entry.path).toSet();
-    _selected.removeWhere((path) => !paths.contains(path));
-    if (!paths.contains(_anchor)) _anchor = null;
+  void _showEntries(List<_FileRow> rows, {bool subset = false}) {
+    if (_selectionPointer != null) _resetSelectionDrag();
+    final previous = entries;
+    if (identical(rows, previous)) return;
+    entries = rows;
+    _listLayout = null;
+    _blockSizes.clear();
+    if (_anchor case final anchor?) {
+      final path = previous[anchor].entry.path;
+      final index = rows.indexWhere((row) => row.entry.path == path);
+      _anchor = index < 0 ? null : index;
+    }
+    if (_selected.isEmpty) return;
+    if (subset && _selected.length == previous.length) {
+      _selection.value = _range(0, rows.length);
+      return;
+    }
+    final paths = {for (final entry in _selected) entry.path};
+    final edges = <int>[];
+    for (var i = 0; i < rows.length; i++) {
+      if (paths.contains(rows[i].entry.path) != edges.length.isOdd) {
+        edges.add(i);
+      }
+    }
+    if (edges.length.isOdd) edges.add(rows.length);
+    _selection.value = _FileSelection(rows, edges);
   }
 
   void _openFilter() {
@@ -303,7 +412,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _filtering = false;
       _filterQuery = '';
       _filterController.clear();
-      _filterEntries(_orderedEntries);
+      _showEntries(_orderedEntries);
     });
     _focus.requestFocus();
   }
@@ -311,15 +420,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   void _updateFilter(String value) {
     final query = value.trim().toLowerCase();
     if (query == _filterQuery) return;
-    setState(() {
-      // Continuing a query can only narrow the current results; deleting or
-      // replacing text searches the full ordered directory again.
-      final source = query.startsWith(_filterQuery) ? entries : _orderedEntries;
-      _filterQuery = query;
-      _filterEntries(source);
-      _pruneSelection();
-      _focusedIndex = 0;
-    });
+    final subset = query.contains(_filterQuery);
+    _filterQuery = query;
+    _focusedIndex = 0;
+    final rows = _matches(subset ? entries : _orderedEntries);
+    // 空目录仍需切换“无匹配文件”提示。拖选期间需清除选框。
+    if (rows.isNotEmpty &&
+        identical(rows, entries) &&
+        _selectionPointer == null) {
+      return;
+    }
+    setState(() => _showEntries(rows, subset: subset));
   }
 
   void _copyText(String text) {
@@ -337,10 +448,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         _sortAscending = field == _FileSortField.name;
       }
       _rebuildOrder();
-      if (_anchor != null) {
-        final index = entries.indexWhere((e) => e.path == _anchor);
-        if (index >= 0) _focusedIndex = index;
-      }
+      _focusedIndex = _anchor ?? _focusedIndex;
     });
   }
 
@@ -439,35 +547,19 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _selectionPointer = event.pointer;
       _selectionOrigin = local + Offset(0, offset);
       _selectionPosition = event.position;
-      _selectionBeforeDrag = Set.of(_selected);
+      _selectionBeforeDrag = _selected;
       _selectionAnchorBeforeDrag = _anchor;
       _selectionFocusBeforeDrag = _focusedIndex;
       _selectionToggle = keyboard.isMetaPressed || keyboard.isControlPressed;
       _selectionAdditive = keyboard.isShiftPressed;
-      if (!_selectionToggle && !_selectionAdditive) {
-        _selected.clear();
-        _selectionSnapshot = null;
-        _anchor = null;
-      }
+      if (!_selectionToggle && !_selectionAdditive) _clearSelection();
     });
   }
 
   void _moveSelection(PointerMoveEvent event) {
     if (_selectionPointer != event.pointer) return;
-    final box = _selectionViewport;
-    final origin = _selectionOrigin;
-    if (box == null || origin == null) return;
     _selectionPosition = event.position;
-    final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-    final point = box.globalToLocal(event.position) + Offset(0, offset);
-    if (!_selectionDragging &&
-        (point - origin).distance < AppTheme.fileSelectionDragThreshold) {
-      return;
-    }
-    setState(() {
-      _selectionDragging = true;
-      _updateSelectionRect();
-    });
+    _updateSelectionRect();
     _updateSelectionScrolling();
   }
 
@@ -478,38 +570,41 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     if (box == null || origin == null || position == null) return;
     final local = box.globalToLocal(position);
     final offset = _scroll.hasClients ? _scroll.offset : 0.0;
+    if (!_selectionDragging &&
+        (local + Offset(0, offset) - origin).distance <
+            AppTheme.fileSelectionDragThreshold) {
+      return;
+    }
+    _selectionDragging = true;
     final point = Offset(
       local.dx.clamp(0.0, box.size.width),
       local.dy.clamp(0.0, box.size.height) + offset,
     );
     final rect = Rect.fromPoints(origin, point);
-    _selectionRect = rect;
-    final hits = <String>{};
+    _selectionRect.value = rect.shift(Offset(0, -offset));
+    var first = 0;
+    var end = 0;
     if (rect.width > 0 &&
         rect.height > 0 &&
         rect.right > AppTheme.fileSelectionGutter &&
         rect.left < box.size.width - AppTheme.fileSelectionGutter) {
-      final first = (rect.top / _rowHeight).floor().clamp(0, entries.length);
-      final end = (rect.bottom / _rowHeight).ceil().clamp(0, entries.length);
-      for (var index = first; index < end; index++) {
-        hits.add(entries[index].path);
-      }
+      first = (rect.top / _rowHeight).floor().clamp(0, entries.length);
+      end = (rect.bottom / _rowHeight).ceil().clamp(0, entries.length);
     }
-    final selection = _selectionToggle
-        ? _selectionBeforeDrag
-              .difference(hits)
-              .union(hits.difference(_selectionBeforeDrag))
-        : _selectionAdditive
-        ? _selectionBeforeDrag.union(hits)
-        : hits;
-    _selected
-      ..clear()
-      ..addAll(selection);
-    _selectionSnapshot = null;
+    _selectRows(
+      _range(
+        first,
+        end,
+        base: _selectionToggle || _selectionAdditive
+            ? _selectionBeforeDrag
+            : null,
+        toggle: _selectionToggle,
+      ),
+    );
   }
 
   void _selectionScrolled() {
-    if (mounted && _selectionDragging) setState(_updateSelectionRect);
+    if (mounted && _selectionDragging) _updateSelectionRect();
   }
 
   double _selectionScrollDelta() {
@@ -569,8 +664,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     _selectionPointer = null;
     _selectionOrigin = null;
     _selectionPosition = null;
-    _selectionRect = null;
-    _selectionBeforeDrag = {};
+    _selectionRect.value = Rect.zero;
+    _selectionBeforeDrag = _FileSelection.empty;
     _selectionAnchorBeforeDrag = null;
     _selectionDragging = false;
   }
@@ -579,12 +674,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     if (_selectionPointer != event.pointer) return;
     setState(() {
       if (_selectionDragging && _selected.isNotEmpty) {
-        _focusedIndex = entries.lastIndexWhere(
-          (entry) => _selected.contains(entry.path),
-        );
-        _anchor = entries
-            .firstWhere((entry) => _selected.contains(entry.path))
-            .path;
+        _focusedIndex = _selected.edges.last - 1;
+        _anchor = _selected.edges.first;
       }
       _resetSelectionDrag();
     });
@@ -593,10 +684,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   void _cancelSelection(PointerCancelEvent event) {
     if (_selectionPointer != event.pointer) return;
     setState(() {
-      _selected
-        ..clear()
-        ..addAll(_selectionBeforeDrag);
-      _selectionSnapshot = null;
+      _selection.value = _selectionBeforeDrag;
       _anchor = _selectionAnchorBeforeDrag;
       _focusedIndex = _selectionFocusBeforeDrag;
       _resetSelectionDrag();
@@ -632,8 +720,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _filtering = false;
       _filterQuery = '';
       _filterController.clear();
-      _selected.clear();
-      _anchor = null;
+      _clearSelection();
       _focusedIndex = 0;
       _collapseSelectionPointer = null;
       final directory = cwd;
@@ -645,13 +732,16 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     }
     if (entriesChanged || directoryChanged) {
       _rebuildOrder();
-      if (!directoryChanged) _pruneSelection();
+    } else if (oldWidget._showAll != widget._showAll) {
+      _rebuildOrder(visibilityOnly: true);
     }
   }
 
   @override
   void dispose() {
     _resetSelectionDrag();
+    _selectionRect.dispose();
+    _selection.dispose();
     _pathController.dispose();
     _pathFocus.dispose();
     _filterController.dispose();
@@ -661,52 +751,49 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     super.dispose();
   }
 
-  void _select(FileBrowserEntry entry, {bool? range, bool? additive}) {
-    if (loading) return;
-    final index = entries.indexWhere((item) => item.path == entry.path);
-    if (index < 0) return;
+  void _select(int index, {bool? range, bool? additive}) {
+    if (loading || index >= entries.length) return;
     _focus.requestFocus();
     final keyboard = HardwareKeyboard.instance;
     final extend = range ?? keyboard.isShiftPressed;
     final toggle =
         additive ?? (keyboard.isMetaPressed || keyboard.isControlPressed);
-    setState(() {
-      _selectionSnapshot = null;
-      final anchor = entries.indexWhere((item) => item.path == _anchor);
-      _focusedIndex = index;
-      if (extend && anchor >= 0) {
-        if (!toggle) _selected.clear();
-        final start = anchor < index ? anchor : index;
-        final end = anchor > index ? anchor : index;
-        _selected.addAll(
-          entries.sublist(start, end + 1).map((item) => item.path),
-        );
-      } else {
-        if (!toggle) _selected.clear();
-        if (toggle && _selected.contains(entry.path)) {
-          _selected.remove(entry.path);
-        } else {
-          _selected.add(entry.path);
-        }
-        _anchor = entry.path;
-      }
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final top = _focusedIndex * _rowHeight;
-      final position = _scroll.position;
-      final bottom = top + _rowHeight;
-      final offset = top < position.pixels
-          ? top
-          : bottom > position.pixels + position.viewportDimension
-          ? bottom - position.viewportDimension
-          : position.pixels;
-      _scroll.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
-    });
+    final anchor = extend ? _anchor : null;
+    final wasEmpty = _selected.isEmpty;
+    _focusedIndex = index;
+    _selectRows(
+      _range(
+        min(anchor ?? index, index),
+        max(anchor ?? index, index) + 1,
+        base: toggle ? _selected : null,
+        toggle: toggle && anchor == null,
+      ),
+    );
+    if (anchor == null) _anchor = index;
+    // 底栏出现或消失时要等新的可视高度，其他定位和选区同帧更新。
+    if (wasEmpty != _selected.isEmpty ||
+        !_scroll.hasClients ||
+        !_scroll.position.hasContentDimensions) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _revealFocusedRow());
+    } else {
+      _revealFocusedRow();
+    }
   }
 
-  List<FileBrowserEntry> _filesFor(FileBrowserEntry entry) =>
-      _selected.contains(entry.path) ? _selectedEntries : [entry];
+  void _revealFocusedRow() {
+    if (!mounted || !_scroll.hasClients) return;
+    final position = _scroll.position;
+    final top = _focusedIndex * _rowHeight;
+    final bottom = top + _rowHeight;
+    final offset = top < position.pixels
+        ? top
+        : bottom > position.pixels + position.viewportDimension
+        ? bottom - position.viewportDimension
+        : position.pixels;
+    if (offset != position.pixels) {
+      _scroll.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
+    }
+  }
 
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
@@ -759,8 +846,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     }
     if (key == LogicalKeyboardKey.delete ||
         (keyboard.isMetaPressed && key == LogicalKeyboardKey.backspace)) {
-      if (_selectedEntries.isNotEmpty && onDelete != null) {
-        onDelete!(_selectedEntries);
+      if (_selected.isNotEmpty && onDelete != null) {
+        onDelete!(_selected);
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -779,9 +866,9 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.f2 &&
-        _selectedEntries.length == 1 &&
+        _selected.length == 1 &&
         onRename != null) {
-      onRename!(_selectedEntries.single);
+      onRename!(_selected.single);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape && _filtering) {
@@ -790,22 +877,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     }
     if (entries.isEmpty) return KeyEventResult.ignored;
     if (primary && key == LogicalKeyboardKey.keyA) {
-      setState(() {
-        _selected.addAll(entries.map((entry) => entry.path));
-        _selectionSnapshot = null;
-        _anchor ??= entries.first.path;
-      });
+      _selectRows(_range(0, entries.length));
+      _anchor ??= 0;
     } else if (key == LogicalKeyboardKey.escape) {
       setState(() {
         _resetSelectionDrag();
-        _selected.clear();
-        _selectionSnapshot = null;
-        _anchor = null;
+        _clearSelection();
       });
     } else if ((key == LogicalKeyboardKey.enter ||
             key == LogicalKeyboardKey.numpadEnter) &&
-        _selectedEntries.length == 1) {
-      final entry = _selectedEntries.single;
+        _selected.length == 1) {
+      final entry = _selected.single;
       if (entry.isDir) {
         onOpen(entry);
       } else {
@@ -832,7 +914,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         LogicalKeyboardKey.pageUp => current - pageRows,
         _ => current - 1,
       };
-      _select(entries[next.clamp(0, entries.length - 1)], additive: false);
+      _select(next.clamp(0, entries.length - 1), additive: false);
     } else {
       return KeyEventResult.ignored;
     }
@@ -855,7 +937,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       if (escape) {
         _closeFilter();
       } else if (_selected.isEmpty && entries.isNotEmpty) {
-        _select(entries.first, range: false, additive: false);
+        _select(0, range: false, additive: false);
       } else {
         _focus.requestFocus();
       }
@@ -902,7 +984,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     }
     final index = ((local.dy + _scroll.offset) / _rowHeight).floor();
     if (index < 0 || index >= entries.length) return cwd;
-    final entry = entries[index];
+    final entry = entries[index].entry;
     return entry.isDir ? entry.path : cwd;
   }
 
@@ -948,8 +1030,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         'transfer-selected',
         (local ? '上传所选文件' : '下载所选文件').tr,
         local ? AppIcons.upload : AppIcons.download,
-        canTransfer && _selectedEntries.isNotEmpty
-            ? () => onTransfer(_selectedEntries)
+        canTransfer && _selected.isNotEmpty
+            ? () => onTransfer(_selected)
             : null,
       ),
       _FileToolbarAction(
@@ -1264,27 +1346,48 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     },
   );
 
-  Widget _fileList(BuildContext context) => LayoutBuilder(
+  // 焦点、标签激活和选框变化不影响行布局。排序或筛选替换数据时由 _showEntries 失效。
+  Widget _fileRows(bool showSize, bool showModified) {
+    final layout = (
+      sessionId,
+      side,
+      showSize,
+      showModified,
+      error != null,
+      _externalHoverPath,
+    );
+    if (_listLayout != layout) {
+      _listLayout = layout;
+      _listView = ListView.builder(
+        key: ValueKey('sftp-${side.name}-file-list'),
+        controller: _scroll,
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppTheme.fileSelectionGutter,
+        ),
+        itemExtent: _rowHeight,
+        itemCount: entries.length,
+        itemBuilder: (_, index) => _entry(index, showSize, showModified),
+      );
+    }
+    return _listView;
+  }
+
+  Widget _fileList() => LayoutBuilder(
     key: _fileListDropKey,
     builder: (context, constraints) {
-      final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-      final rect = _selectionRect
-          ?.shift(Offset(0, -offset))
-          .intersect(Offset.zero & constraints.biggest);
       final colors = shadcn.Theme.of(context).colorScheme;
       final showSize =
           constraints.maxWidth >= AppTheme.fileSizeColumnMinPaneWidth;
       final showModified =
           constraints.maxWidth >= AppTheme.fileModifiedColumnMinPaneWidth;
-      final emptyAreaActions = <(String, String)>[
-        ('refresh', '刷新'.tr),
-        if (_canMkdir) ('mkdir', '新建目录'.tr),
-        if (cwd.isNotEmpty) ('copy-cwd', '复制当前路径'.tr),
-      ];
       return _FileContextMenu(
-        enabled: !loading && emptyAreaActions.isNotEmpty,
-        items: appMenuItems<String>(
-          emptyAreaActions,
+        enabled: !loading,
+        items: () => appMenuItems<String>(
+          [
+            ('refresh', '刷新'.tr),
+            if (_canMkdir) ('mkdir', '新建目录'.tr),
+            if (cwd.isNotEmpty) ('copy-cwd', '复制当前路径'.tr),
+          ],
           (value) {
             switch (value) {
               case 'refresh':
@@ -1330,24 +1433,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                   ),
                 )
               else
-                ListView.builder(
-                  key: ValueKey('sftp-${side.name}-file-list'),
-                  controller: _scroll,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppTheme.fileSelectionGutter,
-                  ),
-                  itemExtent: _rowHeight,
-                  itemCount: entries.length,
-                  itemBuilder: (context, index) => _entry(
-                    context,
-                    entries[index],
-                    showSize: showSize,
-                    showModified: showModified,
-                  ),
-                ),
-              if (rect != null && !rect.isEmpty)
-                Positioned.fromRect(
-                  rect: rect,
+                _fileRows(showSize, showModified),
+              if (_selectionPointer != null)
+                ValueListenableBuilder(
+                  valueListenable: _selectionRect,
+                  builder: (_, selection, child) {
+                    final rect = selection.intersect(
+                      Offset.zero & constraints.biggest,
+                    );
+                    if (rect.isEmpty) return const SizedBox.shrink();
+                    return Positioned.fromRect(rect: rect, child: child!);
+                  },
                   child: IgnorePointer(
                     child: DecoratedBox(
                       key: ValueKey('sftp-${side.name}-selection-box'),
@@ -1553,9 +1649,20 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                     ],
                   ),
                 ),
-              Expanded(child: _fileList(context)),
-              if (_selectedEntries.isNotEmpty && !loading && error == null)
-                _selectionBar(context),
+              Expanded(
+                child: ValueListenableBuilder(
+                  valueListenable: _selection,
+                  child: _fileList(),
+                  builder: (context, selected, list) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: list!),
+                      if (selected.isNotEmpty && !loading && error == null)
+                        _selectionBar(context),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -1652,15 +1759,40 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     );
   }
 
+  int _fileBytes(int first, int end) {
+    var bytes = 0;
+    for (var i = first; i < end; i++) {
+      final entry = entries[i].entry;
+      if (!entry.isDir) bytes += entry.size;
+    }
+    return bytes;
+  }
+
+  // Only cache complete blocks touched by the selection. A small selection at
+  // the end of a large directory never needs to visit the preceding files.
+  int _selectionSize() {
+    const block = 256;
+    var totalSize = 0;
+    final edges = _selected.edges;
+    for (var i = 0; i < edges.length; i += 2) {
+      var first = edges[i];
+      final end = edges[i + 1];
+      while (first < end) {
+        final next = min(first + block - first % block, end);
+        totalSize += next - first == block
+            ? (_blockSizes[first] ??= _fileBytes(first, next))
+            : _fileBytes(first, next);
+        first = next;
+      }
+    }
+    return totalSize;
+  }
+
   Widget _selectionBar(BuildContext context) {
-    final selected = _selectedEntries;
     final colors = shadcn.Theme.of(context).colorScheme;
-    final hasFile = selected.any((entry) => !entry.isDir);
-    final totalSize = selected.fold<int>(
-      0,
-      (sum, entry) => sum + (entry.isDir ? 0 : entry.size),
-    );
-    final summary = '已选 @count 项'.trParams({'count': '${selected.length}'});
+    // Directories always precede files, for every sort order.
+    final hasFile = !_selected.last.isDir;
+    final summary = '已选 @count 项'.trParams({'count': '${_selected.length}'});
     return Container(
       key: ValueKey('sftp-${side.name}-selection-bar'),
       height: 30,
@@ -1673,7 +1805,9 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         children: [
           Expanded(
             child: Text(
-              hasFile ? '$summary · ${formatFileSize(totalSize)}' : summary,
+              hasFile
+                  ? '$summary · ${formatFileSize(_selectionSize())}'
+                  : summary,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11, color: colors.mutedForeground),
@@ -1685,27 +1819,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
             tooltip: '取消选择'.tr,
             density: shadcn.ButtonDensity.compact,
             icon: const AppIcon(AppIcons.x, size: 14),
-            onPressed: () => setState(() {
-              _selected.clear();
-              _selectionSnapshot = null;
-              _anchor = null;
-            }),
+            onPressed: () => setState(_clearSelection),
           ),
         ],
       ),
     );
   }
 
-  Widget _entry(
-    BuildContext context,
-    FileBrowserEntry entry, {
-    required bool showSize,
-    required bool showModified,
-  }) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final selected = _selected.contains(entry.path);
-    final selectedForeground = AppTheme.fileSelectionForeground(context);
-    final targets = _filesFor(entry);
+  List<shadcn.MenuItem> _entryMenu(
+    FileBrowserEntry entry,
+    List<FileBrowserEntry> targets,
+  ) {
     final multi = targets.length > 1;
     final actions = [
       if (entry.isDir && !multi) ('open', '打开'.tr),
@@ -1739,23 +1863,45 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           widget.onEditPermissions?.call(entry);
         case 'upload':
         case 'download':
-          onTransfer(_filesFor(entry));
+          onTransfer(targets);
         case 'rename':
           onRename?.call(entry);
         case 'copy-path':
-          _copyText(_filesFor(entry).map((item) => item.path).join('\n'));
+          _copyText(targets.map((item) => item.path).join('\n'));
         case 'copy-name':
           _copyText(entry.name);
         case 'delete':
-          onDelete?.call(_filesFor(entry));
+          onDelete?.call(targets);
       }
     }
 
+    return appMenuItems(
+      actions,
+      action,
+      icons: const {
+        'edit-text': AppIcons.fileText,
+        'permissions': AppIcons.shieldCheck,
+        'copy-path': AppIcons.link,
+        'copy-name': AppIcons.letterCase,
+      },
+    );
+  }
+
+  Widget _entryContent(
+    BuildContext context,
+    int index,
+    FileBrowserEntry entry,
+    bool selected,
+    bool showSize,
+    bool showModified,
+  ) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final selectedForeground = AppTheme.fileSelectionForeground(context);
     final row = Listener(
       onPointerDown: (event) {
         if (event.buttons == kPrimaryMouseButton) {
           final keyboard = HardwareKeyboard.instance;
-          if (_selected.contains(entry.path) &&
+          if (selected &&
               !keyboard.isControlPressed &&
               !keyboard.isMetaPressed &&
               !keyboard.isShiftPressed) {
@@ -1764,17 +1910,19 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
             _focus.requestFocus();
           } else {
             _collapseSelectionPointer = null;
-            _select(entry);
+            _select(index);
           }
-        } else if (event.buttons == kSecondaryMouseButton &&
-            !_selected.contains(entry.path)) {
-          _select(entry, range: false, additive: false);
+        } else if (event.buttons == kSecondaryMouseButton && !selected) {
+          _select(index, range: false, additive: false);
         }
       },
       onPointerUp: (event) {
         if (_collapseSelectionPointer == event.pointer) {
           _collapseSelectionPointer = null;
-          _select(entry, range: false, additive: false);
+          if (index < entries.length &&
+              entries[index].entry.path == entry.path) {
+            _select(index, range: false, additive: false);
+          }
         }
       },
       onPointerCancel: (event) {
@@ -1783,16 +1931,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         }
       },
       child: _FileContextMenu(
-        items: appMenuItems(
-          actions,
-          action,
-          icons: const {
-            'edit-text': AppIcons.fileText,
-            'permissions': AppIcons.shieldCheck,
-            'copy-path': AppIcons.link,
-            'copy-name': AppIcons.letterCase,
-          },
-        ),
+        items: () => _entryMenu(entry, selected ? _selected : [entry]),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           // 消费单击，避免列表空白区的手势在双击判定后清空选择。
@@ -1896,7 +2035,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         ),
       ),
     );
-    final draggableRow = entry.isDir
+    return entry.isDir
         ? DragTarget<FileTransferDrag>(
             onWillAcceptWithDetails: (details) =>
                 _acceptsDirectory(details.data, entry),
@@ -1915,32 +2054,60 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
             ),
           )
         : row;
-    return Draggable<FileTransferDrag>(
-      key: ValueKey('sftp-${side.name}-${entry.path}'),
-      maxSimultaneousDrags: loading || error != null ? 0 : 1,
-      onDragStarted: () => _collapseSelectionPointer = null,
-      data: FileTransferDrag(
-        sessionId: sessionId,
-        source: side,
-        path: entry.path,
-        name: entry.name,
-        isDirectory: entry.isDir,
-        selectedFiles: targets,
+  }
+
+  Widget _entry(int index, bool showSize, bool showModified) {
+    final entry = entries[index].entry;
+    Widget content(bool selected) => Builder(
+      builder: (context) => _entryContent(
+        context,
+        index,
+        entry,
+        selected,
+        showSize,
+        showModified,
       ),
-      dragAnchorStrategy: pointerDragAnchorStrategy,
-      feedback: shadcn.Card(
-        child: SizedBox(
-          width: 200,
-          child: Text(
-            multi
-                ? '已选择 @count 个文件'.trParams({'count': '${targets.length}'})
-                : entry.name,
-            overflow: TextOverflow.ellipsis,
+    );
+    Widget draggable(Widget draggableRow, List<FileBrowserEntry> targets) =>
+        Draggable<FileTransferDrag>(
+          key: ValueKey('sftp-${side.name}-${entry.path}'),
+          maxSimultaneousDrags: loading || error != null ? 0 : 1,
+          onDragStarted: () => _collapseSelectionPointer = null,
+          data: FileTransferDrag(
+            sessionId: sessionId,
+            source: side,
+            path: entry.path,
+            name: entry.name,
+            isDirectory: entry.isDir,
+            selectedFiles: targets,
           ),
-        ),
-      ),
-      childWhenDragging: Opacity(opacity: 0.4, child: draggableRow),
-      child: draggableRow,
+          dragAnchorStrategy: pointerDragAnchorStrategy,
+          feedback: Builder(
+            builder: (_) => shadcn.Card(
+              child: SizedBox(
+                width: 200,
+                child: Text(
+                  targets.length > 1
+                      ? '已选择 @count 个文件'.trParams({
+                          'count': '${targets.length}',
+                        })
+                      : entry.name,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.4, child: draggableRow),
+          child: draggableRow,
+        );
+    // 未选中行可整体复用。选中行只更新拖动时携带的快照，菜单在打开时取选区。
+    late final normal = draggable(content(false), [entry]);
+    late final highlighted = content(true);
+    return ValueListenableBuilder(
+      valueListenable: _selection,
+      builder: (_, selection, _) => selection.containsRow(index)
+          ? draggable(highlighted, selection)
+          : normal,
     );
   }
 }
@@ -1954,11 +2121,12 @@ class _FileContextMenu extends StatelessWidget {
     this.enabled = true,
   });
 
-  final List<shadcn.MenuItem> items;
+  final List<shadcn.MenuItem> Function() items;
   final Widget child;
   final bool enabled;
 
   void _show(BuildContext context, Offset position) {
+    final menu = items();
     shadcn.showDropdown<void>(
       context: context,
       position: position + const Offset(8, 0),
@@ -1967,7 +2135,7 @@ class _FileContextMenu extends StatelessWidget {
       offset: Offset.zero,
       follow: false,
       dismissBackdropFocus: false,
-      builder: (_) => shadcn.DropdownMenu(children: items),
+      builder: (_) => shadcn.DropdownMenu(children: menu),
     );
   }
 

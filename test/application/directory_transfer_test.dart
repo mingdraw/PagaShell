@@ -213,6 +213,113 @@ void main() {
     expect(released, 1);
   });
 
+  for (final cancel in [true, false]) {
+    test('目录进度连续更新后${cancel ? '取消' : '一个文件出错'}，等待其他流实际关闭才释放权限', () async {
+      final files = InMemoryLocalFileRepository()
+        ..putFile('/local/downloads/a.txt', 4096)
+        ..putFile('/local/downloads/b.txt', 4096)
+        ..putFile('/local/downloads/c.txt', 4096);
+      final engine = _ManualSession(localFiles: files);
+      final transfers = TransferController(maxConcurrentFiles: 2);
+      addTearDown(transfers.onClose);
+      var releases = 0, closing = 0;
+      final cleanup = Completer<void>();
+      final task = transfers.startUpload(
+        sessionId: 's',
+        engineSession: engine,
+        localFiles: files,
+        localPath: '/local/downloads',
+        remotePath: '/home/test/downloads',
+        isDirectory: true,
+        releaseSource: () async {
+          releases++;
+        },
+      );
+      await _until(() => engine.attempts.length == 2);
+      final second = engine.attempts.last;
+      second.onCancel = () {
+        closing++;
+        return cleanup.future;
+      };
+      for (var i = 1; i <= 1024; i++) {
+        second.add(SftpTransferProgress(transferred: i, total: 4096));
+      }
+      // 清空进度流的微任务，但不等待界面定时刷新。取消和失败必须刷出最后进度。
+      await Future<void>.delayed(Duration.zero);
+      Future<void>? stopped;
+      if (cancel) {
+        stopped = transfers.cancel(task.id);
+      } else {
+        engine.attempts.first.addError(const SshEngineException('上传中断'));
+      }
+      await _until(() => closing > 0);
+      await Future<void>.delayed(Duration.zero);
+      expect(releases, 0);
+      expect(engine.uploads, hasLength(2));
+      cleanup.complete();
+      await stopped;
+      await _until(() => releases > 0);
+      await second.close();
+      expect(task.transferred.value, 1024);
+      expect(
+        task.status.value,
+        cancel ? TransferStatus.cancelled : TransferStatus.failed,
+      );
+      if (!cancel) expect(task.error.value, '上传中断');
+      expect(releases, 1);
+      expect(closing, 1);
+      expect(engine.uploads, hasLength(2));
+    });
+  }
+
+  test('并发传输失败时唤醒仍在等待的覆盖选择，不会写入下个文件', () async {
+    final files = InMemoryLocalFileRepository()
+      ..putFile('/local/downloads/a.txt', 10)
+      ..putFile('/local/downloads/b.txt', 20);
+    final engine = _ManualSession(localFiles: files);
+    await engine.createDir('/home/test/downloads');
+    engine.fs['/home/test/downloads']!.add(
+      const SftpDirEntry(name: 'b.txt', isDir: false, size: 1),
+    );
+    final decision = Completer<DirectoryConflictAction>();
+    var asked = false;
+    final task = controller().startUpload(
+      sessionId: 's',
+      engineSession: engine,
+      localFiles: files,
+      localPath: '/local/downloads',
+      remotePath: '/home/test/downloads',
+      isDirectory: true,
+      onConflict: (_) {
+        asked = true;
+        return decision.future;
+      },
+    );
+    await _until(() => asked);
+    engine.attempts.single.addError(const SshEngineException('文件写入失败'));
+    await _until(() => task.status.value == TransferStatus.failed);
+    expect(task.error.value, '文件写入失败');
+    decision.complete(DirectoryConflictAction.overwrite);
+    await Future<void>.delayed(Duration.zero);
+    expect(engine.uploads, hasLength(1));
+  });
+
+  test('调度器在创建文件流前抛错，目录流只上报一次原始错误', () async {
+    final files = InMemoryLocalFileRepository()
+      ..putFile('/local/downloads/a.txt', 10);
+    const error = SshEngineException('调度已关闭');
+    final progress = transferDirectory(
+      engine: FakeSftpSession(localFiles: files),
+      localFiles: files,
+      localPath: '/local/downloads',
+      remotePath: '/home/test/downloads',
+      upload: true,
+      maxPendingFiles: 1,
+      scheduleFile: (_) => throw error,
+    );
+    await expectLater(progress.drain<void>(), throwsA(same(error)));
+  });
+
   test('目录任务失败可重试，原记录复用并重新获取源权限', () async {
     final files = InMemoryLocalFileRepository()
       ..putFile('/local/downloads/a.txt', 10);

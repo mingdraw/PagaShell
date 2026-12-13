@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -11,32 +10,33 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_tree_expansion.dart';
 import '../localization/app_translations.dart';
-import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
-import 'panel_refresh_pause_button.dart';
+import 'operations_panel.dart';
 import 'server_status_trend.dart';
 import 'server_system_logo.dart';
 
 /// 服务状态内容；宿主侧面板保留它的状态，仅可见时采样。
-class ServerStatusPanel extends StatefulWidget {
+class ServerStatusPanel extends OperationsPanel<ServerStatusSource> {
   const ServerStatusPanel({
-    required this.source,
-    required this.active,
+    required super.source,
+    required super.active,
     this.sourceUnavailableMessage,
     super.key,
   });
 
-  final ServerStatusSource? source;
-  final bool active;
   final String? sourceUnavailableMessage;
 
   @override
   State<ServerStatusPanel> createState() => _ServerStatusPanelState();
 }
 
-class _ServerStatusPanelState extends State<ServerStatusPanel>
-    with WorkspaceVisibilityObserver<ServerStatusPanel> {
-  ServerStatusController? _controller;
+class _ServerStatusPanelState
+    extends
+        OperationsPanelState<
+          ServerStatusSource,
+          ServerStatusPanel,
+          ServerStatusController
+        > {
   bool _loadExpanded = false;
   bool _cpuExpanded = false;
   bool _memoryExpanded = false;
@@ -47,128 +47,25 @@ class _ServerStatusPanelState extends State<ServerStatusPanel>
   final _diskAnchor = Object();
 
   @override
-  void initState() {
-    super.initState();
-    _createController();
-  }
-
-  void _createController() {
-    final source = widget.source;
-    _controller = source == null
-        ? null
-        : ServerStatusController(source: source);
-    onWorkspaceVisibilityChanged();
-  }
+  ServerStatusController createController(ServerStatusSource source) =>
+      ServerStatusController(source: source);
 
   @override
-  void onWorkspaceVisibilityChanged() =>
-      _controller?.setEnabled(widget.active && workspaceVisible);
-
-  @override
-  void didUpdateWidget(ServerStatusPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.source, widget.source)) {
-      _controller?.onClose();
-      _createController();
-    } else {
-      onWorkspaceVisibilityChanged();
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller?.onClose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      key: const ValueKey('server-status-details'),
-      decoration: const BoxDecoration(color: AppTheme.terminalBackground),
-      child: Column(
-        children: [
-          SizedBox(
-            key: const ValueKey('server-status-heading'),
-            height: 44,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-              child: Row(
-                children: [
-                  const AppIcon(
-                    AppIcons.statusOverview,
-                    size: 15,
-                    color: AppTheme.serverStatusCpuColor,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: _heading()),
-                  if (_controller case final controller?) ...[
-                    PanelRefreshPauseButton(
-                      key: const ValueKey('server-status-pause'),
-                      paused: controller.autoRefreshPaused,
-                      onChanged: controller.setAutoRefreshPaused,
-                    ),
-                    Obx(
-                      () => AppIconButton(
-                        semanticLabel: '刷新服务状态'.tr,
-                        tooltip: '刷新服务状态'.tr,
-                        icon: const AppIcon(AppIcons.statusRefresh, size: 15),
-                        onPressed: controller.loading.value || !widget.active
-                            ? null
-                            : () => unawaited(controller.refreshStatus()),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          Expanded(child: _body(context)),
-        ],
-      ),
-    );
-  }
-
-  Widget _heading() {
-    final title = Text(
-      '服务状态'.tr,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-    );
-    final controller = _controller;
-    if (controller == null) return title;
-    return LayoutBuilder(
-      builder: (_, constraints) => Obx(() {
-        final updated = controller.updatedAt.value;
-        final time = updated == null
-            ? null
-            : '${updated.hour.toString().padLeft(2, '0')}:${updated.minute.toString().padLeft(2, '0')}:${updated.second.toString().padLeft(2, '0')}';
-        final label = '更新于 @time'.trParams({'time': time ?? ''});
-        return Row(
-          children: [
-            Flexible(child: title),
-            if (time != null) ...[
-              const SizedBox(width: 8),
-              Semantics(
-                label: label,
-                excludeSemantics: true,
-                child: Text(
-                  constraints.maxWidth >= 200 ? label : time,
-                  key: const ValueKey('server-status-updated'),
-                  maxLines: 1,
-                  style: _secondaryStyle.copyWith(fontSize: 10),
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-    );
-  }
+  Widget build(BuildContext context) => Container(
+    key: const ValueKey('server-status-details'),
+    decoration: const BoxDecoration(color: AppTheme.terminalBackground),
+    child: panelBody(
+      id: 'server-status',
+      icon: AppIcons.statusOverview,
+      title: '服务状态'.tr,
+      refreshLabel: '刷新服务状态'.tr,
+      refreshIcon: AppIcons.statusRefresh,
+      body: _body(context),
+    ),
+  );
 
   Widget _body(BuildContext context) {
-    final controller = _controller;
+    final controller = panelController;
     if (controller == null) {
       return Center(
         child: Padding(

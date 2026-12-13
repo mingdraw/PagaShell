@@ -10,69 +10,34 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
-import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'firewall_confirm_dialog.dart';
 import 'firewall_rule_dialog.dart';
-import 'terminal_search_field.dart';
+import 'operations_panel.dart';
 
-class FirewallPanel extends StatefulWidget {
-  const FirewallPanel({required this.source, required this.active, super.key});
-
-  final FirewallSource? source;
-  final bool active;
+class FirewallPanel extends OperationsPanel<FirewallSource> {
+  const FirewallPanel({
+    required super.source,
+    required super.active,
+    super.key,
+  });
 
   @override
   State<FirewallPanel> createState() => _FirewallPanelState();
 }
 
-class _FirewallPanelState extends State<FirewallPanel>
-    with WorkspaceVisibilityObserver<FirewallPanel> {
-  FirewallController? _controller;
-  final _search = TextEditingController();
-  final _scroll = ScrollController();
+class _FirewallPanelState
+    extends
+        OperationsListPanelState<
+          FirewallSource,
+          FirewallPanel,
+          FirewallController
+        > {
   bool _showingDialog = false;
 
   @override
-  void initState() {
-    super.initState();
-    _search.addListener(_searchChanged);
-    _createController();
-  }
-
-  void _searchChanged() => _controller?.query.value = _search.text;
-
-  void _createController() {
-    _controller = widget.source == null
-        ? null
-        : FirewallController(source: widget.source!);
-    _searchChanged();
-    onWorkspaceVisibilityChanged();
-  }
-
-  @override
-  void onWorkspaceVisibilityChanged() =>
-      _controller?.setEnabled(widget.active && workspaceVisible);
-
-  @override
-  void didUpdateWidget(FirewallPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.source, widget.source)) {
-      _controller?.onClose();
-      _createController();
-    } else {
-      onWorkspaceVisibilityChanged();
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller?.onClose();
-    _search.removeListener(_searchChanged);
-    _search.dispose();
-    _scroll.dispose();
-    super.dispose();
-  }
+  FirewallController createController(FirewallSource source) =>
+      FirewallController(source: source);
 
   bool _canAddRule(FirewallController controller) {
     final snapshot = controller.snapshot.value;
@@ -86,94 +51,32 @@ class _FirewallPanelState extends State<FirewallPanel>
   Widget build(BuildContext context) => ColoredBox(
     key: const ValueKey('firewall-panel'),
     color: AppTheme.terminalBackground,
-    child: Column(
-      children: [
-        SizedBox(
-          height: 44,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-            child: Row(
-              children: [
-                const AppIcon(
-                  AppIcons.firewall,
-                  size: 15,
-                  color: AppTheme.serverStatusCpuColor,
-                ),
-                const SizedBox(width: 8),
-                Expanded(child: _heading()),
-                if (_controller case final controller?) ...[
-                  Obx(
-                    () => AppIconButton(
-                      key: const ValueKey('firewall-create'),
-                      semanticLabel: '创建规则'.tr,
-                      tooltip: '创建规则'.tr,
-                      icon: const AppIcon(AppIcons.plus, size: 15),
-                      onPressed: _canAddRule(controller) && !_showingDialog
-                          ? () => unawaited(_openCreateDialog(controller))
-                          : null,
-                    ),
-                  ),
-                  Obx(
-                    () => AppIconButton(
-                      key: const ValueKey('firewall-refresh'),
-                      semanticLabel: '刷新防火墙规则'.tr,
-                      tooltip: '刷新防火墙规则'.tr,
-                      icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                      onPressed:
-                          controller.loading.value ||
-                              controller.busy ||
-                              !widget.active
-                          ? null
-                          : () => unawaited(controller.refreshFirewall()),
-                    ),
-                  ),
-                ],
-              ],
-            ),
+    child: panelBody(
+      id: 'firewall',
+      icon: AppIcons.firewall,
+      title: '防火墙'.tr,
+      refreshLabel: '刷新防火墙规则'.tr,
+      body: _body(),
+      action: switch (panelController) {
+        final controller? => Obx(
+          () => AppIconButton(
+            key: const ValueKey('firewall-create'),
+            semanticLabel: '创建规则'.tr,
+            tooltip: '创建规则'.tr,
+            icon: const AppIcon(AppIcons.plus, size: 15),
+            onPressed: _canAddRule(controller) && !_showingDialog
+                ? () => unawaited(_openCreateDialog(controller))
+                : null,
           ),
         ),
-        Expanded(child: _body()),
-      ],
+        null => null,
+      },
     ),
   );
 
-  Widget _heading() {
-    final title = Text(
-      '防火墙'.tr,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-    );
-    final controller = _controller;
-    if (controller == null) return title;
-    return LayoutBuilder(
-      builder: (_, constraints) => Obx(() {
-        final updated = controller.updatedAt.value;
-        final time = updated == null
-            ? null
-            : '${updated.hour.toString().padLeft(2, '0')}:${updated.minute.toString().padLeft(2, '0')}:${updated.second.toString().padLeft(2, '0')}';
-        return Row(
-          children: [
-            Flexible(child: title),
-            if (time != null) ...[
-              const SizedBox(width: 8),
-              Text(
-                constraints.maxWidth >= 200
-                    ? '更新于 @time'.trParams({'time': time})
-                    : time,
-                key: const ValueKey('firewall-updated'),
-                style: _secondary.copyWith(fontSize: 10),
-              ),
-            ],
-          ],
-        );
-      }),
-    );
-  }
-
   Widget _body() {
-    final controller = _controller;
-    if (controller == null) return _message('连接未就绪，暂无防火墙信息'.tr);
+    final controller = panelController;
+    if (controller == null) return panelMessage('连接未就绪，暂无防火墙信息'.tr);
     return Obx(() {
       final snapshot = controller.snapshot.value;
       final rules = controller.visibleRules;
@@ -209,7 +112,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                 Text(
                   '仅支持 Linux（firewalld、ufw、nftables、iptables）'.tr,
                   textAlign: TextAlign.center,
-                  style: _secondary,
+                  style: panelSecondary,
                 ),
               ],
             ),
@@ -223,16 +126,7 @@ class _FirewallPanelState extends State<FirewallPanel>
               padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
               child: _statusCard(controller, snapshot),
             ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: TerminalSearchField(
-              fieldKey: const ValueKey('firewall-search'),
-              clearKey: const ValueKey('firewall-search-clear'),
-              controller: _search,
-              semanticLabel: '搜索防火墙规则'.tr,
-              hintText: '搜索端口、IP、进程或描述'.tr,
-            ),
-          ),
+          panelSearch('firewall', '搜索防火墙规则'.tr, '搜索端口、IP、进程或描述'.tr),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: _filterBar(controller, rules.length),
@@ -247,41 +141,26 @@ class _FirewallPanelState extends State<FirewallPanel>
                     Text(
                       '${hasData ? '${'更新失败，显示上次数据'.tr}\n' : ''}${AppTranslations.error(error)}',
                       key: const ValueKey('firewall-error'),
-                      style: _secondary.copyWith(color: StatusColors.failed),
+                      style: panelSecondary.copyWith(
+                        color: StatusColors.failed,
+                      ),
                     ),
                   if (actionError != null || notice != null)
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            actionError == null
-                                ? notice!.tr
-                                : AppTranslations.error(actionError),
-                            key: const ValueKey('firewall-feedback'),
-                            style: _secondary.copyWith(
-                              color: actionError == null
-                                  ? AppTheme.serverStatusCpuColor
-                                  : StatusColors.failed,
-                            ),
-                          ),
-                        ),
-                        AppIconButton(
-                          semanticLabel: '关闭提示'.tr,
-                          tooltip: '关闭提示'.tr,
-                          onPressed: controller.clearActionFeedback,
-                          icon: const AppIcon(AppIcons.x, size: 12),
-                        ),
-                      ],
+                    panelFeedback(
+                      controller,
+                      messageKey: const ValueKey('firewall-feedback'),
                     ),
                 ],
               ),
             ),
           Expanded(
             child: rules.isEmpty
-                ? _message(_emptyMessage(controller, snapshot, loading, error))
+                ? panelMessage(
+                    _emptyMessage(controller, snapshot, loading, error),
+                  )
                 : ListView.builder(
                     key: const ValueKey('firewall-rules-list'),
-                    controller: _scroll,
+                    controller: listScroll,
                     padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
                     itemCount: rules.length,
                     itemBuilder: (_, index) =>
@@ -357,7 +236,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                           ? snapshot.version
                           : 'v${snapshot.version}',
                       key: const ValueKey('firewall-version'),
-                      style: _secondary,
+                      style: panelSecondary,
                     ),
                   ),
                 if (snapshot.zone.isNotEmpty)
@@ -529,7 +408,7 @@ class _FirewallPanelState extends State<FirewallPanel>
         key: const ValueKey('firewall-rules-count'),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: _secondary,
+        style: panelSecondary,
       );
       final actionGroup = SizedBox(
         width: 138,
@@ -677,7 +556,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                 const SizedBox(width: 8),
                 Text(
                   rule.protocol.label,
-                  style: _secondary.copyWith(color: protoColor),
+                  style: panelSecondary.copyWith(color: protoColor),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -732,12 +611,15 @@ class _FirewallPanelState extends State<FirewallPanel>
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SizedBox(width: 36, child: Text('IP'.tr, style: _secondary)),
+                  SizedBox(
+                    width: 36,
+                    child: Text('IP'.tr, style: panelSecondary),
+                  ),
                   const SizedBox(width: 4),
                   Expanded(
                     child: shadcn.SelectableText(
                       sourceDisplay,
-                      style: _secondary.copyWith(
+                      style: panelSecondary.copyWith(
                         color: AppTheme.terminalForeground,
                       ),
                     ),
@@ -753,7 +635,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                   children: [
                     SizedBox(
                       width: 36,
-                      child: Text('已使用'.tr, style: _secondary),
+                      child: Text('已使用'.tr, style: panelSecondary),
                     ),
                     const SizedBox(width: 4),
                     Expanded(child: _usedProcesses(rule.usedProcesses)),
@@ -768,7 +650,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                   children: [
                     SizedBox(
                       width: 36,
-                      child: Text('描述'.tr, style: _secondary),
+                      child: Text('描述'.tr, style: panelSecondary),
                     ),
                     const SizedBox(width: 4),
                     Expanded(
@@ -776,7 +658,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                         rule.comment,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: _secondary,
+                        style: panelSecondary,
                       ),
                     ),
                   ],
@@ -789,7 +671,7 @@ class _FirewallPanelState extends State<FirewallPanel>
                   rule.chain,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: _secondary.copyWith(fontSize: 10),
+                  style: panelSecondary.copyWith(fontSize: 10),
                 ),
               ),
           ],
@@ -837,7 +719,7 @@ class _FirewallPanelState extends State<FirewallPanel>
               ),
               child: Text(
                 '+$overflow',
-                style: _secondary.copyWith(fontSize: 10),
+                style: panelSecondary.copyWith(fontSize: 10),
               ),
             ),
           ),
@@ -898,16 +780,4 @@ class _FirewallPanelState extends State<FirewallPanel>
       if (mounted) setState(() => _showingDialog = false);
     }
   }
-
-  Widget _message(String value) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(16),
-      child: Text(value, textAlign: TextAlign.center, style: _secondary),
-    ),
-  );
-
-  static const _secondary = TextStyle(
-    fontSize: 11,
-    color: AppTheme.terminalMutedForeground,
-  );
 }

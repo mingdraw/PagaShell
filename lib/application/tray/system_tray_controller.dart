@@ -111,7 +111,6 @@ class SystemTrayController extends GetxController {
         globalProxy.tunPhase,
         globalProxy.tunInstallation,
         globalProxy.tunInstallationAction,
-        globalProxy.gatewayRuntimes,
         globalProxy.gatewaysVersion,
       ],
       if (_globalForward case final globalForward?) ...[
@@ -183,7 +182,7 @@ class SystemTrayController extends GetxController {
 
   /// 根据当前语言、后台服务及会话状态构建不可变托盘快照。
   SystemTrayState buildTrayState() {
-    final allSessions = _sessions.sessions.toList(growable: false);
+    final allSessions = _sessions.sessions;
     final activeProxies = [
       for (final session in allSessions)
         if (session.kind == SessionKind.dynamicProxy &&
@@ -210,21 +209,18 @@ class SystemTrayController extends GetxController {
     final globalProxy = _globalProxy;
     final useGlobalProxy = globalProxy != null && activeProxies.isEmpty;
     final globalProxyRunning = useGlobalProxy && globalProxy.isRunning;
+    final proxyCounts = globalProxyRunning ? globalProxy.gatewayCounts : null;
 
     final globalForward = _globalForward;
-    final globalForwardRunning =
-        globalForward != null && globalForward.runningServiceCount > 0;
+    final forwards = globalForward?.summary;
+    final globalForwardRunning = forwards != null && forwards.running > 0;
 
     final tooltipParts = <String>[
       if (globalForwardRunning)
-        '端口转发 · @count 服务'.trParams({
-          'count': '${globalForward.runningServiceCount}',
-        }),
-      if (globalProxyRunning)
-        globalProxy.connectedGatewayCount > 0
-            ? '动态代理 · @count 网关'.trParams({
-                'count': '${globalProxy.connectedGatewayCount}',
-              })
+        '端口转发 · @count 服务'.trParams({'count': '${forwards.running}'}),
+      if (proxyCounts != null)
+        proxyCounts.connected > 0
+            ? '动态代理 · @count 网关'.trParams({'count': '${proxyCounts.connected}'})
             : '动态代理'.tr
       else if (activeProxies.isNotEmpty)
         '动态代理 @count'.trParams({'count': '${activeProxies.length}'}),
@@ -247,12 +243,12 @@ class SystemTrayController extends GetxController {
       else
         SystemTrayMenuItem.action(id: actionHideWindow, label: '隐藏到托盘'.tr),
       const SystemTrayMenuItem.separator(),
-      if (globalForward != null)
-        _buildGlobalForwardMenuItem(globalForward)
+      if (globalForward != null && forwards != null)
+        _buildGlobalForwardMenuItem(globalForward, forwards)
       else
         SystemTrayMenuItem.info('端口转发：未运行'.tr),
       if (useGlobalProxy)
-        _buildGlobalProxyMenuItem(globalProxy)
+        _buildGlobalProxyMenuItem(globalProxy, proxyCounts)
       else
         _buildProxyMenuItem(activeProxies),
       if (mcp != null)
@@ -291,13 +287,14 @@ class SystemTrayController extends GetxController {
 
   SystemTrayMenuItem _buildGlobalForwardMenuItem(
     GlobalPortForwardController global,
+    PortForwardSummary summary,
   ) {
-    final services = global.orderedServices;
+    final services = global.configuredServices;
     final listed = services.take(_maxListedServiceSessions);
     final overflow = services.length - _maxListedServiceSessions;
-    final runningCount = global.runningServiceCount;
-    final busyCount = global.busyServiceCount;
-    final activeCount = global.activeServices.length;
+    final runningCount = summary.running;
+    final busyCount = summary.busy;
+    final activeCount = runningCount + busyCount;
     final header = runningCount > 0
         ? '端口转发（运行中 · @count 服务）'.trParams({'count': '$runningCount'})
         : busyCount > 0
@@ -306,10 +303,10 @@ class SystemTrayController extends GetxController {
     return SystemTrayMenuItem.submenu(
       label: header,
       children: [
-        for (final host in listed)
+        for (final (:host, :entry) in listed)
           () {
             final runtime = global.runtimeOf(host.id);
-            final ports = _summarizeForwardPorts(global.portsOf(host.id));
+            final ports = _summarizeForwardPorts(entry.ports);
             final base = ports == null ? host.name : '${host.name} ($ports)';
             final suffix = switch (runtime.phase) {
               PortForwardServicePhase.connecting => '连接中'.tr,
@@ -346,13 +343,14 @@ class SystemTrayController extends GetxController {
 
   SystemTrayMenuItem _buildGlobalProxyMenuItem(
     GlobalDynamicProxyController global,
+    GatewayCounts? counts,
   ) {
     final cfg = global.config.value;
     final phase = global.phase.value;
     final needsRestore = global.needsRestoreCleanup;
     final installed =
         global.tunInstallation.value == ProxyTunInstallation.installed;
-    final gateways = global.orderedGateways;
+    final gateways = global.configuredGateways;
     final listed = gateways.take(_maxListedServiceSessions);
     final overflow = gateways.length - _maxListedServiceSessions;
 
@@ -363,13 +361,13 @@ class SystemTrayController extends GetxController {
             GlobalProxyPhase.stopping => '动态代理（停止中）'.tr,
             GlobalProxyPhase.stopped => '动态代理（未运行）'.tr,
             GlobalProxyPhase.running =>
-              global.failedGatewayCount > 0
+              counts!.failed > 0
                   ? '动态代理（运行中 · @count 异常）'.trParams({
-                      'count': '${global.failedGatewayCount}',
+                      'count': '${counts.failed}',
                     })
-                  : global.connectedGatewayCount > 0
+                  : counts.connected > 0
                   ? '动态代理（运行中 · @count 网关）'.trParams({
-                      'count': '${global.connectedGatewayCount}',
+                      'count': '${counts.connected}',
                     })
                   : '动态代理（运行中）'.tr,
           };
@@ -425,14 +423,13 @@ class SystemTrayController extends GetxController {
         ),
         if (gateways.isNotEmpty) ...[
           const SystemTrayMenuItem.separator(),
-          for (final host in listed)
-            SystemTrayMenuItem.checkbox(
-              id: '$globalProxyGatewayPrefix${host.id}',
-              label: _formatGlobalGatewayTrayLabel(global, host),
+          for (final (:host, :entry) in listed)
+            _gatewayMenuItem(
+              global,
+              host,
               checked: cfg.mode == ProxyMode.global
                   ? cfg.globalGatewayId == host.id
-                  : cfg.enabledGatewayIds.contains(host.id),
-              enabled: !global.isBusy && !global.runtimeOf(host.id).isBusy,
+                  : entry.enabled,
             ),
           if (overflow > 0)
             SystemTrayMenuItem.info(
@@ -478,24 +475,28 @@ class SystemTrayController extends GetxController {
           : '虚拟网卡模式'.tr,
   };
 
-  String _formatGlobalGatewayTrayLabel(
+  SystemTrayMenuItem _gatewayMenuItem(
     GlobalDynamicProxyController global,
-    Host host,
-  ) {
-    final cfg = global.config.value;
-    final enabled = cfg.mode == ProxyMode.global
-        ? cfg.globalGatewayId == host.id
-        : cfg.enabledGatewayIds.contains(host.id);
-    if (!global.isRunning || !enabled) return host.name;
-    final status = switch (global.runtimeOf(host.id).phase) {
-      ProxyGatewayPhase.connected => '已连接'.tr,
-      ProxyGatewayPhase.failed => '已断开'.tr,
-      ProxyGatewayPhase.connecting ||
-      ProxyGatewayPhase.hostKeyPending ||
-      ProxyGatewayPhase.authenticating => '连接中'.tr,
-      ProxyGatewayPhase.idle => null,
-    };
-    return status == null ? host.name : '${host.name} · $status';
+    Host host, {
+    required bool checked,
+  }) {
+    final runtime = global.runtimeOf(host.id, includeTrafficUpdates: false);
+    final status = !global.isRunning || !checked
+        ? null
+        : switch (runtime.phase) {
+            ProxyGatewayPhase.connected => '已连接'.tr,
+            ProxyGatewayPhase.failed => '已断开'.tr,
+            ProxyGatewayPhase.connecting ||
+            ProxyGatewayPhase.hostKeyPending ||
+            ProxyGatewayPhase.authenticating => '连接中'.tr,
+            ProxyGatewayPhase.idle => null,
+          };
+    return SystemTrayMenuItem.checkbox(
+      id: '$globalProxyGatewayPrefix${host.id}',
+      label: status == null ? host.name : '${host.name} · $status',
+      checked: checked,
+      enabled: !global.isBusy && !runtime.isBusy,
+    );
   }
 
   SystemTrayMenuItem _buildProxyMenuItem(List<Session> activeProxies) {

@@ -1,8 +1,5 @@
-import 'dart:math' as math;
-
 import 'package:pagashell/terminal/src/core/buffer/cell_offset.dart';
 import 'package:pagashell/terminal/src/core/buffer/range.dart';
-import 'package:pagashell/terminal/src/core/buffer/segment.dart';
 
 class BufferRangeLine extends BufferRange {
   BufferRangeLine(super.begin, super.end);
@@ -12,18 +9,6 @@ class BufferRangeLine extends BufferRange {
   @override
   BufferRangeLine get normalized {
     return isNormalized ? this : BufferRangeLine(end, begin);
-  }
-
-  @override
-  Iterable<BufferSegment> toSegments({int? firstLine, int? lastLine}) sync* {
-    final self = normalized;
-    final first = math.max(self.begin.y, firstLine ?? self.begin.y);
-    final last = math.min(self.end.y, lastLine ?? self.end.y);
-    for (var i = first; i <= last; i++) {
-      final startX = i == self.begin.y ? self.begin.x : null;
-      final endX = i == self.end.y ? self.end.x : null;
-      yield BufferSegment(this, i, startX, endX);
-    }
   }
 
   @override
@@ -48,22 +33,6 @@ class BufferRangeLine extends BufferRange {
     final end = self.end.isBefore(position) ? position : self.end;
     return BufferRangeLine(begin, end);
   }
-
-  @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) {
-      return true;
-    }
-
-    if (other is! BufferRangeLine) {
-      return false;
-    }
-
-    return begin == other.begin && end == other.end;
-  }
-
-  @override
-  int get hashCode => begin.hashCode ^ end.hashCode;
 
   @override
   String toString() => 'Line Range($begin, $end)';

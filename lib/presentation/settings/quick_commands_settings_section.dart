@@ -13,6 +13,7 @@ import '../components/app_text_form_field.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
+import 'settings_page_layout.dart';
 
 const _monoCommandStyle = TextStyle(
   fontFamily: 'Cascadia Mono',
@@ -36,29 +37,6 @@ class _QuickCommandDrag {
   final String commandId;
 }
 
-sealed class _QuickTreeData {
-  const _QuickTreeData();
-}
-
-final class _GroupTreeData extends _QuickTreeData {
-  const _GroupTreeData(this.group);
-
-  final QuickCommandCategory group;
-}
-
-final class _CommandTreeData extends _QuickTreeData {
-  const _CommandTreeData(this.group, this.command);
-
-  final QuickCommandCategory group;
-  final QuickCommand command;
-}
-
-final class _EmptyGroupTreeData extends _QuickTreeData {
-  const _EmptyGroupTreeData(this.group);
-
-  final QuickCommandCategory group;
-}
-
 /// 设置标签中的「常用指令」管理页：按分组展开，支持增删改及拖拽排序。
 class QuickCommandsSettingsSection extends StatefulWidget {
   const QuickCommandsSettingsSection({super.key});
@@ -72,8 +50,6 @@ class _QuickCommandsSettingsSectionState
     extends State<QuickCommandsSettingsSection> {
   final _expandedGroupIds = <String>{};
   bool _dialogOpen = false;
-  String? _draggingGroupId;
-  String? _draggingCommandId;
 
   SettingsController get _settings => Get.find<SettingsController>();
 
@@ -113,151 +89,121 @@ class _QuickCommandsSettingsSectionState
     }
   }
 
-  Future<void> _addGroup() async {
-    final existingTitles = [
-      for (final group in _settings.customQuickCommandGroups) group.title,
-    ];
-    final title = await _openDialog<String>(
-      _GroupEditDialog(existingTitles: existingTitles),
-    );
-    if (title == null || !mounted) return;
+  Future<void> _save(
+    Future<void> operation, {
+    String? expand,
+    String? remove,
+  }) async {
     try {
-      await _settings.addQuickCommandGroup(title);
+      await operation;
+      if (!mounted) return;
+      if (remove != null) _expandedGroupIds.remove(remove);
+      if (expand != null && !_isExpanded(expand)) {
+        _setGroupExpanded(expand, true);
+      }
     } on QuickCommandsException catch (e) {
       if (mounted) AppNotice.error(e.message);
     }
   }
 
-  Future<void> _renameGroup(QuickCommandCategory group) async {
-    final existingTitles = [
-      for (final item in _settings.customQuickCommandGroups)
-        if (item.id != group.id) item.title,
-    ];
+  Future<void> _editGroup([QuickCommandCategory? group]) async {
     final title = await _openDialog<String>(
       _GroupEditDialog(
-        initialTitle: group.title,
-        existingTitles: existingTitles,
+        initialTitle: group?.title ?? '',
+        existingTitles: [
+          for (final item in _settings.customQuickCommandGroups)
+            if (item.id != group?.id) item.title,
+        ],
       ),
     );
     if (title == null || !mounted) return;
-    try {
-      await _settings.renameQuickCommandGroup(group.id, title);
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
-  }
-
-  Future<void> _deleteGroup(QuickCommandCategory group) async {
-    final confirmed =
-        await _openDialog<bool>(
-          AppDialog(
-            title: Text('删除分组「@name」？'.trParams({'name': group.title})),
-            content: Text(
-              group.commands.isEmpty
-                  ? '删除后无法恢复。'.tr
-                  : '该分组包含 @count 条指令，删除后无法恢复。'.trParams({
-                      'count': '${group.commands.length}',
-                    }),
-            ),
-            actions: [
-              shadcn.OutlineButton(
-                onPressed: () => AppNavigation.closeDialog(result: false),
-                child: Text('取消'.tr),
-              ),
-              shadcn.DestructiveButton(
-                key: const ValueKey('settings-quick-group-confirm-delete'),
-                onPressed: () => AppNavigation.closeDialog(result: true),
-                child: Text('删除'.tr),
-              ),
-            ],
-          ),
-        ) ==
-        true;
-    if (!confirmed || !mounted) return;
-    try {
-      await _settings.deleteQuickCommandGroup(group.id);
-      _expandedGroupIds.remove(group.id);
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
-  }
-
-  Future<void> _addCommand(QuickCommandCategory group) async {
-    final draft = await _openDialog<({String command, String summary})>(
-      const _CommandEditDialog(),
+    await _save(
+      group == null
+          ? _settings.addQuickCommandGroup(title)
+          : _settings.renameQuickCommandGroup(group.id, title),
     );
-    if (draft == null || !mounted) return;
-    try {
-      await _settings.addQuickCommand(
-        group.id,
-        command: draft.command,
-        summary: draft.summary,
-      );
-      if (mounted) _setGroupExpanded(group.id, true);
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
   }
 
   Future<void> _editCommand(
-    QuickCommandCategory group,
-    QuickCommand command,
-  ) async {
+    QuickCommandCategory group, [
+    QuickCommand? command,
+  ]) async {
     final draft = await _openDialog<({String command, String summary})>(
       _CommandEditDialog(
-        initialCommand: command.command,
-        initialSummary: command.summary,
+        initialCommand: command?.command ?? '',
+        initialSummary: command?.summary ?? '',
       ),
     );
     if (draft == null || !mounted) return;
-    try {
-      await _settings.updateQuickCommand(
-        group.id,
-        command.id,
-        command: draft.command,
-        summary: draft.summary,
-      );
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
+    await _save(
+      command == null
+          ? _settings.addQuickCommand(
+              group.id,
+              command: draft.command,
+              summary: draft.summary,
+            )
+          : _settings.updateQuickCommand(
+              group.id,
+              command.id,
+              command: draft.command,
+              summary: draft.summary,
+            ),
+      expand: command == null ? group.id : null,
+    );
   }
 
-  Future<void> _deleteCommand(
-    QuickCommandCategory group,
-    QuickCommand command,
-  ) async {
+  Future<void> _delete(
+    QuickCommandCategory group, [
+    QuickCommand? command,
+  ]) async {
+    final kind = command == null ? 'group' : 'cmd';
     final confirmed =
         await _openDialog<bool>(
           AppDialog(
-            title: Text('删除指令？'.tr),
-            content: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surface(context),
-                    border: Border.all(color: AppTheme.border(context)),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(command.displayCommand, style: _monoCommandStyle),
-                ),
-                const SizedBox(height: 10),
-                Text('删除后无法恢复。'.tr),
-              ],
+            title: Text(
+              command == null
+                  ? '删除分组「@name」？'.trParams({'name': group.title})
+                  : '删除指令？'.tr,
             ),
+            content: command == null
+                ? Text(
+                    group.commands.isEmpty
+                        ? '删除后无法恢复。'.tr
+                        : '该分组包含 @count 条指令，删除后无法恢复。'.trParams({
+                            'count': '${group.commands.length}',
+                          }),
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surface(context),
+                          border: Border.all(color: AppTheme.border(context)),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          command.displayCommand,
+                          style: _monoCommandStyle,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text('删除后无法恢复。'.tr),
+                    ],
+                  ),
             actions: [
               shadcn.OutlineButton(
                 onPressed: () => AppNavigation.closeDialog(result: false),
                 child: Text('取消'.tr),
               ),
               shadcn.DestructiveButton(
-                key: const ValueKey('settings-quick-cmd-confirm-delete'),
+                key: ValueKey('settings-quick-$kind-confirm-delete'),
                 onPressed: () => AppNavigation.closeDialog(result: true),
                 child: Text('删除'.tr),
               ),
@@ -266,27 +212,12 @@ class _QuickCommandsSettingsSectionState
         ) ==
         true;
     if (!confirmed || !mounted) return;
-    try {
-      await _settings.deleteQuickCommand(group.id, command.id);
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
-  }
-
-  Future<void> _reorderGroup(
-    String draggedId,
-    String targetId, {
-    required bool after,
-  }) async {
-    try {
-      await _settings.reorderQuickCommandGroup(
-        draggedId,
-        targetId,
-        after: after,
-      );
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
+    await _save(
+      command == null
+          ? _settings.deleteQuickCommandGroup(group.id)
+          : _settings.deleteQuickCommand(group.id, command.id),
+      remove: command == null ? group.id : null,
+    );
   }
 
   Future<void> _moveCommand(
@@ -295,81 +226,152 @@ class _QuickCommandsSettingsSectionState
     String toGroupId, {
     String? targetCommandId,
     bool after = false,
-  }) async {
-    try {
-      await _settings.moveQuickCommand(
-        fromGroupId,
-        commandId,
-        toGroupId,
-        targetCommandId: targetCommandId,
-        after: after,
-      );
-      if (mounted && fromGroupId != toGroupId) {
-        _setGroupExpanded(toGroupId, true);
-      }
-    } on QuickCommandsException catch (e) {
-      if (mounted) AppNotice.error(e.message);
-    }
-  }
+  }) => _save(
+    _settings.moveQuickCommand(
+      fromGroupId,
+      commandId,
+      toGroupId,
+      targetCommandId: targetCommandId,
+      after: after,
+    ),
+    expand: fromGroupId == toGroupId ? null : toGroupId,
+  );
 
-  List<shadcn.TreeNode<_QuickTreeData>> _buildTreeNodes(
-    List<QuickCommandCategory> groups,
-  ) => [
-    for (final group in groups)
-      shadcn.TreeItemNode<_QuickTreeData>(
-        data: _GroupTreeData(group),
-        expanded: _isExpanded(group.id),
-        children: group.commands.isEmpty
-            ? [
-                shadcn.TreeItemNode<_QuickTreeData>(
-                  data: _EmptyGroupTreeData(group),
-                ),
-              ]
-            : [
-                for (final command in group.commands)
-                  shadcn.TreeItemNode<_QuickTreeData>(
-                    data: _CommandTreeData(group, command),
-                  ),
-              ],
-      ),
-  ];
+  Widget _tree(List<QuickCommandCategory> groups, bool busy) {
+    Widget row(int groupIndex, int index, {QuickCommand? prototype}) {
+      final group = groups[groupIndex];
+      final commands = group.commands;
+      final expanded = index < 0 && _isExpanded(group.id);
+      return shadcn.Data<shadcn.TreeNodeData<dynamic>>.inherit(
+        data: shadcn.TreeNodeData(
+          [
+            shadcn.TreeNodeDepth(groupIndex, groups.length),
+            if (index >= 0)
+              shadcn.TreeNodeDepth(
+                index,
+                commands.isEmpty ? 1 : commands.length,
+              ),
+          ],
+          shadcn.TreeItemNode(data: group, expanded: expanded),
+          shadcn.BranchLine.path,
+          true,
+          true,
+          null,
+        ),
+        child: index < 0
+            ? _buildGroupTreeItem(
+                context,
+                group,
+                expanded: expanded,
+                busy: busy,
+              )
+            : commands.isEmpty
+            ? _buildEmptyGroupTreeItem(context, group, busy: busy)
+            : _buildCommandTreeItem(
+                context,
+                group,
+                prototype ?? commands[index],
+                busy: busy,
+              ),
+      );
+    }
+
+    // 长分组单独估算滚动范围，避免较矮的分组标题拉低指令行的平均高度。
+    // 连续的小分组共用一份列表，避免为每个屏外分组挂载首行。
+    final slivers = <Widget>[];
+    var rows = <(int, int)>[];
+    void flush() {
+      final run = rows;
+      if (run.isEmpty) return;
+      slivers.add(
+        SliverList.builder(
+          itemCount: run.length,
+          itemBuilder: (_, i) => row(run[i].$1, run[i].$2),
+        ),
+      );
+      rows = [];
+    }
+
+    for (var i = 0; i < groups.length; i++) {
+      final group = groups[i];
+      rows.add((i, -1));
+      if (!_isExpanded(group.id)) continue;
+      final count = group.commands.length;
+      if (count > 24) {
+        flush();
+        final groupIndex = i;
+        // 长列表按两行指令、至多两行说明预留空间，字体与缩放由实际行决定。
+        final sample = QuickCommand(
+          id: 'extent-${group.id}',
+          command: 'M\nM',
+          summary: group.commands.any((c) => c.summary.isNotEmpty)
+              ? 'M\nM'
+              : '',
+        );
+        slivers.add(
+          SliverPrototypeExtentList.builder(
+            key: ValueKey((group.id, sample.summary.isNotEmpty)),
+            prototypeItem: ExcludeFocus(
+              child: row(groupIndex, 0, prototype: sample),
+            ),
+            itemCount: count,
+            itemBuilder: (_, j) => row(groupIndex, j),
+          ),
+        );
+      } else {
+        final childCount = count == 0 ? 1 : count;
+        for (var j = 0; j < childCount; j++) {
+          rows.add((i, j));
+        }
+      }
+    }
+    flush();
+    return SettingsSectionCard.sliver(
+      context,
+      key: const ValueKey('settings-quick-commands-tree'),
+      padding: 8,
+      slivers: slivers,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     return Obx(() {
       if (!_settings.isLoaded.value) {
-        return const Padding(
-          padding: EdgeInsets.symmetric(vertical: 28),
-          child: Center(child: shadcn.CircularProgressIndicator()),
+        return const SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: shadcn.CircularProgressIndicator()),
+          ),
         );
       }
       if (_settings.quickCommandsLoadFailed.value) {
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 20),
-          child: Column(
-            children: [
-              Text('常用指令读取失败，请重试'.tr),
-              if (_settings.quickCommandsLoadError.value
-                  case final failure?) ...[
-                const SizedBox(height: 6),
-                Text(
-                  failure.key.trParams(failure.params),
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+        return SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20),
+            child: Column(
+              children: [
+                Text('常用指令读取失败，请重试'.tr),
+                if (_settings.quickCommandsLoadError.value
+                    case final failure?) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    failure.key.trParams(failure.params),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                shadcn.OutlineButton(
+                  onPressed: () =>
+                      _save(_settings.reloadCustomQuickCommandGroups()),
+                  child: Text('重试'.tr),
                 ),
               ],
-              const SizedBox(height: 12),
-              shadcn.OutlineButton(
-                onPressed: () async {
-                  try {
-                    await _settings.reloadCustomQuickCommandGroups();
-                  } on QuickCommandsException catch (e) {
-                    if (mounted) AppNotice.error(e.message);
-                  }
-                },
-                child: Text('重试'.tr),
-              ),
-            ],
+            ),
           ),
         );
       }
@@ -377,125 +379,87 @@ class _QuickCommandsSettingsSectionState
       final groups = _settings.customQuickCommandGroups.toList(growable: false);
       final busy = _settings.savingQuickCommands.value;
       final anyExpanded = groups.any((group) => _isExpanded(group.id));
-      return Column(
+      return SliverMainAxisGroup(
         key: const ValueKey('settings-quick-commands-section'),
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '自定义分组与运维指令，支持拖拽调整顺序，并显示在终端底部「常用指令」面板中。'.tr,
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-                ),
-              ),
-              if (groups.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                shadcn.OutlineButton(
-                  key: const ValueKey('settings-quick-commands-toggle-all'),
-                  size: shadcn.ButtonSize.small,
-                  onPressed: () => _toggleAll(groups),
-                  child: Text((anyExpanded ? '全部折叠' : '全部展开').tr),
-                ),
-              ],
-              const SizedBox(width: 8),
-              shadcn.PrimaryButton(
-                key: const ValueKey('settings-quick-commands-add-group'),
-                size: shadcn.ButtonSize.small,
-                leading: const AppIcon(AppIcons.plus, size: 14),
-                onPressed: busy ? null : () => unawaited(_addGroup()),
-                child: Text('新建分组'.tr),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          if (groups.isEmpty)
-            shadcn.Card(
-              key: const ValueKey('settings-quick-commands-empty'),
-              theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
-              child: Column(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: Row(
                 children: [
-                  AppIcon(
-                    AppIcons.quickCommands,
-                    size: 24,
-                    color: colors.mutedForeground,
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    '还没有自定义指令分组'.tr,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
+                  Expanded(
+                    child: Text(
+                      '自定义分组与运维指令，支持拖拽调整顺序，并显示在终端底部「常用指令」面板中。'.tr,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '可按项目或运维场景创建分组（如 Kubernetes、业务发布），添加常用命令与说明提示。'.tr,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.mutedForeground,
-                      height: 1.5,
+                  if (groups.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    shadcn.OutlineButton(
+                      key: const ValueKey('settings-quick-commands-toggle-all'),
+                      size: shadcn.ButtonSize.small,
+                      onPressed: () => _toggleAll(groups),
+                      child: Text((anyExpanded ? '全部折叠' : '全部展开').tr),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  shadcn.OutlineButton(
+                  ],
+                  const SizedBox(width: 8),
+                  shadcn.PrimaryButton(
+                    key: const ValueKey('settings-quick-commands-add-group'),
                     size: shadcn.ButtonSize.small,
                     leading: const AppIcon(AppIcons.plus, size: 14),
-                    onPressed: busy ? null : () => unawaited(_addGroup()),
+                    onPressed: busy ? null : () => unawaited(_editGroup()),
                     child: Text('新建分组'.tr),
                   ),
                 ],
               ),
-            )
-          else
-            shadcn.Card(
-              theme: const shadcn.CardTheme(padding: EdgeInsets.all(8)),
-              child: ScrollConfiguration(
-                behavior: ScrollConfiguration.of(context)
-                    .copyWith(scrollbars: false),
-                child: shadcn.Tree<_QuickTreeData>(
-                  key: const ValueKey('settings-quick-commands-tree'),
-                  nodes: _buildTreeNodes(groups),
-                  shrinkWrap: true,
-                  padding: EdgeInsets.zero,
-                  branchLine: shadcn.BranchLine.path,
-                  expandIcon: true,
-                  allowMultiSelect: false,
-                  recursiveSelection: false,
-                  builder: (context, node) {
-                    final visible =
-                        shadcn.Data.maybeOf<shadcn.TreeNodeData<dynamic>>(
-                          context,
-                        )?.expanded ??
-                        true;
-                    return switch (node.data) {
-                      _GroupTreeData(:final group) => _buildGroupTreeItem(
-                        context,
-                        group,
-                        expanded: node.expanded,
-                        busy: busy,
+            ),
+          ),
+          if (groups.isEmpty)
+            SliverToBoxAdapter(
+              child: shadcn.Card(
+                key: const ValueKey('settings-quick-commands-empty'),
+                theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
+                child: Column(
+                  children: [
+                    AppIcon(
+                      AppIcons.quickCommands,
+                      size: 24,
+                      color: colors.mutedForeground,
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '还没有自定义指令分组'.tr,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
                       ),
-                      _CommandTreeData(:final group, :final command) =>
-                        _buildCommandTreeItem(
-                          context,
-                          group,
-                          command,
-                          visible: visible,
-                          busy: busy,
-                        ),
-                      _EmptyGroupTreeData(:final group) =>
-                        _buildEmptyGroupTreeItem(
-                          context,
-                          group,
-                          visible: visible,
-                          busy: busy,
-                        ),
-                    };
-                  },
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '可按项目或运维场景创建分组（如 Kubernetes、业务发布），添加常用命令与说明提示。'.tr,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    shadcn.OutlineButton(
+                      size: shadcn.ButtonSize.small,
+                      leading: const AppIcon(AppIcons.plus, size: 14),
+                      onPressed: busy ? null : () => unawaited(_editGroup()),
+                      child: Text('新建分组'.tr),
+                    ),
+                  ],
                 ),
               ),
-            ),
+            )
+          else
+            _tree(groups, busy),
         ],
       );
     });
@@ -512,8 +476,15 @@ class _QuickCommandsSettingsSectionState
     return _SortableDropSlot<_QuickGroupDrag>(
       key: ValueKey('settings-quick-group-slot-${group.id}'),
       canAccept: (drag) => !busy && drag.groupId != group.id,
-      onDrop: (drag, after) =>
-          unawaited(_reorderGroup(drag.groupId, group.id, after: after)),
+      onDrop: (drag, after) => unawaited(
+        _save(
+          _settings.reorderQuickCommandGroup(
+            drag.groupId,
+            group.id,
+            after: after,
+          ),
+        ),
+      ),
       child: DragTarget<_QuickCommandDrag>(
         key: ValueKey('settings-quick-group-drop-${group.id}'),
         onWillAcceptWithDetails: (details) =>
@@ -523,110 +494,88 @@ class _QuickCommandsSettingsSectionState
         ),
         builder: (context, candidate, _) {
           final receivingCommand = candidate.isNotEmpty;
-          return Opacity(
-            opacity: _draggingGroupId == group.id ? 0.35 : 1,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 100),
-              margin: const EdgeInsets.symmetric(vertical: 2),
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              decoration: BoxDecoration(
+          return AnimatedContainer(
+            duration: const Duration(milliseconds: 100),
+            margin: const EdgeInsets.symmetric(vertical: 2),
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            decoration: BoxDecoration(
+              color: receivingCommand
+                  ? colors.primary.withValues(alpha: 0.1)
+                  : AppTheme.surface(context),
+              border: Border.all(
                 color: receivingCommand
-                    ? colors.primary.withValues(alpha: 0.1)
-                    : AppTheme.surface(context),
-                border: Border.all(
-                  color: receivingCommand
-                      ? colors.primary.withValues(alpha: 0.5)
-                      : AppTheme.border(context).withValues(alpha: 0.6),
-                ),
-                borderRadius: BorderRadius.circular(6),
+                    ? colors.primary.withValues(alpha: 0.5)
+                    : AppTheme.border(context).withValues(alpha: 0.6),
               ),
-              child: _IsolatedTreeItem(
-                key: ValueKey('settings-quick-group-${group.id}'),
-                expandable: true,
-                onExpand: (next) => _setGroupExpanded(group.id, next),
-                onPressed: () => _toggleGroupExpanded(group.id),
-                leading: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    _groupDragHandle(context, group, busy: busy),
-                    const SizedBox(width: 2),
-                    AppIcon(
-                      expanded ? AppIcons.folderOpen : AppIcons.folder,
-                      size: 15,
-                      color: colors.mutedForeground,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: _IsolatedTreeItem(
+              key: ValueKey('settings-quick-group-${group.id}'),
+              expandable: true,
+              onExpand: (next) => _setGroupExpanded(group.id, next),
+              onPressed: () => _toggleGroupExpanded(group.id),
+              leading: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  _dragHandle(
+                    _QuickGroupDrag(group.id),
+                    id: group.id,
+                    busy: busy,
+                    feedback: _groupTitle(
+                      group,
+                      folderColor: colors.mutedForeground,
                     ),
-                  ],
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    shadcn.OutlineButton(
-                      key: ValueKey('settings-quick-group-add-cmd-${group.id}'),
-                      size: shadcn.ButtonSize.small,
-                      density: shadcn.ButtonDensity.dense,
-                      leading: const AppIcon(AppIcons.plus, size: 13),
-                      onPressed: busy
-                          ? null
-                          : () => unawaited(_addCommand(group)),
-                      child: Text('添加指令'.tr),
-                    ),
-                    const SizedBox(width: 6),
-                    AppIconButton(
-                      key: ValueKey('settings-quick-group-rename-${group.id}'),
-                      semanticLabel: '重命名分组'.tr,
-                      tooltip: '重命名分组'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      onPressed: busy
-                          ? null
-                          : () => unawaited(_renameGroup(group)),
-                      icon: const AppIcon(AppIcons.pencil, size: 14),
-                    ),
-                    const SizedBox(width: 2),
-                    AppIconButton(
-                      key: ValueKey('settings-quick-group-delete-${group.id}'),
-                      semanticLabel: '删除分组'.tr,
-                      tooltip: '删除分组'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      onPressed: busy
-                          ? null
-                          : () => unawaited(_deleteGroup(group)),
-                      icon: AppIcon(
-                        AppIcons.trash2,
-                        size: 14,
-                        color: dangerColor,
-                      ),
-                    ),
-                  ],
-                ),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          group.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      shadcn.OutlineBadge(
-                        child: Text(
-                          '@count 条'.trParams({
-                            'count': '${group.commands.length}',
-                          }),
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                      ),
-                    ],
                   ),
-                ),
+                  const SizedBox(width: 2),
+                  AppIcon(
+                    expanded ? AppIcons.folderOpen : AppIcons.folder,
+                    size: 15,
+                    color: colors.mutedForeground,
+                  ),
+                ],
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  shadcn.OutlineButton(
+                    key: ValueKey('settings-quick-group-add-cmd-${group.id}'),
+                    size: shadcn.ButtonSize.small,
+                    density: shadcn.ButtonDensity.dense,
+                    leading: const AppIcon(AppIcons.plus, size: 13),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_editCommand(group)),
+                    child: Text('添加指令'.tr),
+                  ),
+                  const SizedBox(width: 6),
+                  AppIconButton(
+                    key: ValueKey('settings-quick-group-rename-${group.id}'),
+                    semanticLabel: '重命名分组'.tr,
+                    tooltip: '重命名分组'.tr,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: busy ? null : () => unawaited(_editGroup(group)),
+                    icon: const AppIcon(AppIcons.pencil, size: 14),
+                  ),
+                  const SizedBox(width: 2),
+                  AppIconButton(
+                    key: ValueKey('settings-quick-group-delete-${group.id}'),
+                    semanticLabel: '删除分组'.tr,
+                    tooltip: '删除分组'.tr,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: busy ? null : () => unawaited(_delete(group)),
+                    icon: AppIcon(
+                      AppIcons.trash2,
+                      size: 14,
+                      color: dangerColor,
+                    ),
+                  ),
+                ],
+              ),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _groupTitle(group),
               ),
             ),
           );
@@ -639,7 +588,6 @@ class _QuickCommandsSettingsSectionState
     BuildContext context,
     QuickCommandCategory group,
     QuickCommand command, {
-    required bool visible,
     required bool busy,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -647,9 +595,7 @@ class _QuickCommandsSettingsSectionState
     return _SortableDropSlot<_QuickCommandDrag>(
       key: ValueKey('settings-quick-cmd-slot-${command.id}'),
       canAccept: (drag) =>
-          visible &&
-          !busy &&
-          !(drag.groupId == group.id && drag.commandId == command.id),
+          !busy && !(drag.groupId == group.id && drag.commandId == command.id),
       onDrop: (drag, after) => unawaited(
         _moveCommand(
           drag.groupId,
@@ -659,96 +605,103 @@ class _QuickCommandsSettingsSectionState
           after: after,
         ),
       ),
-      child: Opacity(
-        opacity: _draggingCommandId == command.id ? 0.35 : 1,
-        child: _IsolatedTreeItem(
-          key: ValueKey('settings-quick-cmd-${command.id}'),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    _commandDragHandle(context, group, command, busy: busy),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: DecoratedBox(
-                          key: ValueKey(
-                            'settings-quick-cmd-chip-${command.id}',
+      child: _IsolatedTreeItem(
+        key: ValueKey('settings-quick-cmd-${command.id}'),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  _dragHandle(
+                    _QuickCommandDrag(groupId: group.id, commandId: command.id),
+                    id: command.id,
+                    busy: busy,
+                    feedback: Text(
+                      command.displayCommand,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _monoCommandStyle.copyWith(
+                        color: colors.foreground,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: DecoratedBox(
+                        key: ValueKey('settings-quick-cmd-chip-${command.id}'),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surface(context),
+                          border: Border.all(color: AppTheme.border(context)),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
                           ),
-                          decoration: BoxDecoration(
-                            color: AppTheme.surface(context),
-                            border: Border.all(color: AppTheme.border(context)),
-                            borderRadius: BorderRadius.circular(5),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                            child: Text(
-                              command.displayCommand,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: _monoCommandStyle.copyWith(
-                                color: colors.foreground,
-                              ),
+                          child: Text(
+                            command.displayCommand,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: _monoCommandStyle.copyWith(
+                              color: colors.foreground,
                             ),
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    AppIconButton(
-                      key: ValueKey('settings-quick-cmd-edit-${command.id}'),
-                      semanticLabel: '编辑指令'.tr,
-                      tooltip: '编辑指令'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      onPressed: busy
-                          ? null
-                          : () => unawaited(_editCommand(group, command)),
-                      icon: const AppIcon(AppIcons.pencil, size: 14),
-                    ),
-                    const SizedBox(width: 2),
-                    AppIconButton(
-                      key: ValueKey('settings-quick-cmd-delete-${command.id}'),
-                      semanticLabel: '删除指令'.tr,
-                      tooltip: '删除指令'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      onPressed: busy
-                          ? null
-                          : () => unawaited(_deleteCommand(group, command)),
-                      icon: AppIcon(
-                        AppIcons.trash2,
-                        size: 14,
-                        color: dangerColor,
-                      ),
-                    ),
-                  ],
-                ),
-                if (command.summary.isNotEmpty) ...[
-                  const SizedBox(height: 3),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 26, right: 56),
-                    child: Text(
-                      command.summary,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.mutedForeground,
-                        height: 1.35,
-                      ),
+                  ),
+                  const SizedBox(width: 8),
+                  AppIconButton(
+                    key: ValueKey('settings-quick-cmd-edit-${command.id}'),
+                    semanticLabel: '编辑指令'.tr,
+                    tooltip: '编辑指令'.tr,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_editCommand(group, command)),
+                    icon: const AppIcon(AppIcons.pencil, size: 14),
+                  ),
+                  const SizedBox(width: 2),
+                  AppIconButton(
+                    key: ValueKey('settings-quick-cmd-delete-${command.id}'),
+                    semanticLabel: '删除指令'.tr,
+                    tooltip: '删除指令'.tr,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_delete(group, command)),
+                    icon: AppIcon(
+                      AppIcons.trash2,
+                      size: 14,
+                      color: dangerColor,
                     ),
                   ),
                 ],
+              ),
+              if (command.summary.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Padding(
+                  padding: const EdgeInsets.only(left: 26, right: 56),
+                  child: Text(
+                    command.summary,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.mutedForeground,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
               ],
-            ),
+            ],
           ),
         ),
       ),
@@ -758,14 +711,13 @@ class _QuickCommandsSettingsSectionState
   Widget _buildEmptyGroupTreeItem(
     BuildContext context,
     QuickCommandCategory group, {
-    required bool visible,
     required bool busy,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
     return DragTarget<_QuickCommandDrag>(
       key: ValueKey('settings-quick-group-empty-drop-${group.id}'),
       onWillAcceptWithDetails: (details) =>
-          visible && !busy && details.data.groupId != group.id,
+          !busy && details.data.groupId != group.id,
       onAcceptWithDetails: (details) => unawaited(
         _moveCommand(details.data.groupId, details.data.commandId, group.id),
       ),
@@ -795,138 +747,85 @@ class _QuickCommandsSettingsSectionState
     );
   }
 
-  Widget _groupDragHandle(
-    BuildContext context,
-    QuickCommandCategory group, {
-    required bool busy,
-  }) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final handle = MouseRegion(
-      cursor: busy ? SystemMouseCursors.basic : SystemMouseCursors.grab,
-      child: SizedBox(
-        width: 22,
-        height: 24,
-        child: Center(
-          child: AppIcon(
-            AppIcons.dragVertical,
-            size: 15,
-            color: colors.mutedForeground,
-          ),
+  Widget _groupTitle(QuickCommandCategory group, {Color? folderColor}) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (folderColor != null) ...[
+        AppIcon(AppIcons.folder, size: 15, color: folderColor),
+        const SizedBox(width: 8),
+      ],
+      Flexible(
+        child: Text(
+          group.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
         ),
       ),
-    );
-    return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽排序分组'.tr)),
-      child: Draggable<_QuickGroupDrag>(
-        key: ValueKey('settings-quick-group-drag-${group.id}'),
-        data: _QuickGroupDrag(group.id),
-        maxSimultaneousDrags: busy ? 0 : 1,
-        dragAnchorStrategy: (_, _, _) => _dragFeedbackAnchor,
-        onDragStarted: () => setState(() => _draggingGroupId = group.id),
-        onDragEnd: (_) {
-          if (mounted && _draggingGroupId == group.id) {
-            setState(() => _draggingGroupId = null);
-          }
-        },
-        feedback: Opacity(
-          opacity: 0.92,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 280),
-            child: shadcn.SurfaceCard(
-              theme: const shadcn.CardTheme(
-                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  AppIcon(
-                    AppIcons.folder,
-                    size: 15,
-                    color: colors.mutedForeground,
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      group.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  shadcn.OutlineBadge(
-                    child: Text(
-                      '@count 条'.trParams({
-                        'count': '${group.commands.length}',
-                      }),
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+      const SizedBox(width: 8),
+      shadcn.OutlineBadge(
+        child: Text(
+          '@count 条'.trParams({'count': '${group.commands.length}'}),
+          style: const TextStyle(fontSize: 11),
         ),
-        child: handle,
       ),
-    );
-  }
+    ],
+  );
 
-  Widget _commandDragHandle(
-    BuildContext context,
-    QuickCommandCategory group,
-    QuickCommand command, {
+  Widget _dragHandle<T extends Object>(
+    T data, {
+    required String id,
     required bool busy,
+    required Widget feedback,
   }) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final handle = MouseRegion(
-      cursor: busy ? SystemMouseCursors.basic : SystemMouseCursors.grab,
-      child: SizedBox(
-        width: 22,
-        height: 26,
-        child: Center(
-          child: AppIcon(
-            AppIcons.dragVertical,
-            size: 14,
-            color: colors.mutedForeground,
-          ),
-        ),
-      ),
-    );
+    final isGroup = data is _QuickGroupDrag;
+    final kind = isGroup ? 'group' : 'cmd';
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽排序指令'.tr)),
-      child: Draggable<_QuickCommandDrag>(
-        key: ValueKey('settings-quick-cmd-drag-${command.id}'),
-        data: _QuickCommandDrag(groupId: group.id, commandId: command.id),
-        maxSimultaneousDrags: busy ? 0 : 1,
-        dragAnchorStrategy: (_, _, _) => _dragFeedbackAnchor,
-        onDragStarted: () => setState(() => _draggingCommandId = command.id),
-        onDragEnd: (_) {
-          if (mounted && _draggingCommandId == command.id) {
-            setState(() => _draggingCommandId = null);
-          }
-        },
-        feedback: Opacity(
-          opacity: 0.92,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 320),
-            child: shadcn.SurfaceCard(
-              theme: const shadcn.CardTheme(
-                padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              ),
-              child: Text(
-                command.displayCommand,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: _monoCommandStyle.copyWith(color: colors.foreground),
+      tooltip: (_) => shadcn.TooltipContainer(
+        child: Text((isGroup ? '拖拽排序分组' : '拖拽排序指令').tr),
+      ),
+      child: Builder(
+        builder: (context) {
+          final slot = context
+              .findAncestorStateOfType<_SortableDropSlotState<T>>()!;
+          return Draggable<T>(
+            key: ValueKey('settings-quick-$kind-drag-$id'),
+            data: data,
+            maxSimultaneousDrags: busy ? 0 : 1,
+            dragAnchorStrategy: (_, _, _) => _dragFeedbackAnchor,
+            onDragStarted: () => slot.setDragging(true),
+            onDragEnd: (_) => slot.setDragging(false),
+            feedback: Opacity(
+              opacity: 0.92,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: isGroup ? 280 : 320),
+                child: shadcn.SurfaceCard(
+                  theme: shadcn.CardTheme(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isGroup ? 12 : 10,
+                      vertical: isGroup ? 8 : 6,
+                    ),
+                  ),
+                  child: feedback,
+                ),
               ),
             ),
-          ),
-        ),
-        child: handle,
+            child: MouseRegion(
+              cursor: busy ? SystemMouseCursors.basic : SystemMouseCursors.grab,
+              child: SizedBox(
+                width: 22,
+                height: isGroup ? 24 : 26,
+                child: Center(
+                  child: AppIcon(
+                    AppIcons.dragVertical,
+                    size: isGroup ? 15 : 14,
+                    color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -1011,6 +910,11 @@ class _SortableDropSlot<T extends Object> extends StatefulWidget {
 class _SortableDropSlotState<T extends Object>
     extends State<_SortableDropSlot<T>> {
   bool? _dropAfter;
+  bool _dragging = false;
+
+  void setDragging(bool value) {
+    if (mounted) setState(() => _dragging = value);
+  }
 
   bool _isAfter(DragTargetDetails<T> details) {
     final box = context.findRenderObject()! as RenderBox;
@@ -1051,7 +955,7 @@ class _SortableDropSlotState<T extends Object>
       builder: (context, _, _) => Stack(
         clipBehavior: Clip.none,
         children: [
-          widget.child,
+          Opacity(opacity: _dragging ? 0.35 : 1, child: widget.child),
           if (dropAfter != null)
             Positioned(
               left: 2,

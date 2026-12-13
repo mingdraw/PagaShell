@@ -267,6 +267,89 @@ void main() {
     expect(tags, findsNothing);
   });
 
+  testWidgets('保持搜索词时，同 ID 的主机和目录更新后立即使用新资料', (tester) async {
+    viewport(tester);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final folders = Get.find<FolderController>();
+    final hosts = Get.find<HostController>();
+    final folder = await folders.create(name: 'old-path');
+    final host = Host(
+      id: 'same-id',
+      name: 'before',
+      hostname: 'before.test',
+      folderId: folder.id,
+    );
+    await hosts.save(host);
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('sidebar-search'));
+    await tester.enterText(search, 'ssh');
+    await tester.pumpAndSettle();
+    expect(find.text('before'), findsOneWidget);
+    await hosts.save(host.copyWith(name: 'after', hostname: 'after.test'));
+    await folders.rename(folder.id, 'new-path');
+    await tester.pumpAndSettle();
+    expect(find.text('before'), findsNothing);
+    expect(find.text('after'), findsOneWidget);
+    expect(find.textContaining('new-path · root@after.test'), findsOneWidget);
+    await tester.enterText(search, 'before.test');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的结果'), findsOneWidget);
+  });
+
+  testWidgets('搜索中凭证改名立即替换，修改网关名也更新经由该网关的服务', (tester) async {
+    viewport(tester);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    const gateway = Host(
+      id: 'gw',
+      name: 'match-gateway',
+      hostname: 'relay.test',
+    );
+    final gateways = Get.find<GatewayController>();
+    await gateways.save(gateway);
+    await Get.find<HostController>().save(
+      const Host(
+        id: 'db',
+        name: 'database',
+        hostname: 'db.test',
+        gatewayId: 'gw',
+      ),
+    );
+    final identities = Get.find<IdentityController>();
+    await identities.saveWithPassword(
+      name: 'match-login',
+      username: 'ops',
+      password: 'fixture',
+    );
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('sidebar-search'));
+    await tester.enterText(search, 'match-');
+    await tester.pumpAndSettle();
+    expect(find.text('database'), findsOneWidget);
+    expect(find.text('match-login'), findsOneWidget);
+    identities.identities[0] = identities.identities.single.copyWith(
+      name: 'match-new',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('match-login'), findsNothing);
+    expect(find.text('match-new'), findsOneWidget);
+    expect(find.text('database'), findsOneWidget);
+    await gateways.save(gateway.copyWith(name: 'relay-two'));
+    await tester.pumpAndSettle();
+    expect(find.text('database'), findsNothing);
+    expect(find.text('match-new'), findsOneWidget);
+    await tester.enterText(search, 'relay-tw');
+    await tester.pumpAndSettle();
+    expect(find.text('relay-two'), findsOneWidget);
+    expect(find.text('database'), findsOneWidget);
+    expect(find.textContaining('经由 relay-two'), findsOneWidget);
+  });
+
   testWidgets('侧栏按协议搜索时只匹配服务或网关的实际协议', (tester) async {
     viewport(tester);
     await tester.pumpWidget(
@@ -337,17 +420,21 @@ void main() {
     await tester.pumpAndSettle();
     final search = find.byKey(const ValueKey('terminal-find-input'));
     expect(find.text('0/0'), findsNothing);
-    await tester.enterText(search, 'alpha');
-    await tester.pump(const Duration(milliseconds: 170));
-    for (var i = 0; i < 50 && find.text('2/2').evaluate().isEmpty; i++) {
+    Future<void> expectCount(String count, {int delay = 170}) async {
+      await tester.pump(Duration(milliseconds: delay));
       // The search worker runs outside the widget test clock.
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump();
+      for (var i = 0; i < 50 && find.text(count).evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(find.text(count), findsOneWidget);
     }
-    await tester.pumpAndSettle();
-    expect(find.text('2/2'), findsOneWidget);
+
+    await tester.enterText(search, 'alpha');
+    await expectCount('2/2');
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
@@ -373,21 +460,39 @@ void main() {
     tester.testTextInput.updateEditingValue(
       composing.copyWith(composing: TextRange.empty),
     );
-    await tester.pump(const Duration(milliseconds: 170));
-    for (var i = 0; i < 50 && find.text('2/2').evaluate().isEmpty; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
-      await tester.pump();
-    }
-    expect(find.text('2/2'), findsOneWidget);
+    await expectCount('2/2');
     await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
     await tester.pumpAndSettle();
     expect(find.text('1/2'), findsOneWidget);
     expect(position.pixels, lessThan(position.maxScrollExtent));
-    terminal.writeText('\r\nnew output');
-    await tester.pumpAndSettle();
+    final height = terminal.buffer.height;
+    TerminalFrame patch(bool append) => TerminalFrame(
+      columns: terminal.viewWidth,
+      rows: terminal.viewHeight,
+      alternate: false,
+      cursorX: 0,
+      cursorY: terminal.viewHeight - 1,
+      modes: 0,
+      cursorBlink: false,
+      trimFront: 0,
+      keepRows: height,
+      appendRows: append ? [10001] : const [],
+      lines: [
+        if (append)
+          TerminalLine(
+            id: 10001,
+            wrapped: false,
+            cells: terminal.lines[0].data,
+          ),
+      ],
+    );
+    terminal.applyFrame(patch(true));
+    await expectCount('1/3', delay: 60);
     expect(find.text('回到底部 · 有新输出'), findsOneWidget);
+    final revision = terminal.outputRevision;
+    terminal.applyFrame(patch(false));
+    expect(terminal.outputRevision, revision);
+    await expectCount('1/2', delay: 60);
     await tester.tap(find.byKey(const ValueKey('terminal-scroll-bottom')));
     await tester.pumpAndSettle();
     expect(position.pixels, position.maxScrollExtent);

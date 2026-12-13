@@ -1,19 +1,24 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
-import 'package:pagashell/application/configuration/ssh_config_import.dart';
 import 'package:pagashell/application/configuration/ssh_tool_import_service.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
+import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/import/parsers/ssh_tool_import_dispatcher.dart';
 import 'package:pagashell/domain/import/ssh_tool_import.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/db/app_database.dart';
+import 'package:pagashell/infrastructure/db/drift_folder_repository.dart';
+import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
+import 'package:pagashell/infrastructure/db/drift_host_tree_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
@@ -256,6 +261,64 @@ UserKey=${keyFile.path}
       (await binding.secretStore.read(inlineIdn.secretRef!))!,
     ) as Map<String, Object?>;
     expect(rawSecret['passphrase'], 'pass');
+  });
+
+  test('SQLite 批量追加保留混合排序，失败后逐行重试不重复写入或占用名称', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final binding = InMemoryBinding()..dependencies();
+    final rows = DriftHostRepository(db);
+    final tree = DriftHostTreeRepository(db);
+    await tree.saveFolder(const Folder(id: 'f', name: 'Folder'));
+    final importer = SshToolImportService(
+      hosts: HostController(
+        repository: rows,
+        treeRepository: tree,
+        secretStore: binding.secretStore,
+      ),
+      folders: FolderController(
+        folderRepository: DriftFolderRepository(db),
+        hostRepository: rows,
+        treeRepository: tree,
+      ),
+      gateways: Get.find<GatewayController>(),
+      identities: Get.find<IdentityController>(),
+      home: null,
+    );
+    Future<SshToolImportResult> save(List<String> names) => importer.save(
+      selected: [
+        for (final (i, name) in names.indexed)
+          ImportedServiceEntry(
+            name: name,
+            source: SshImportSource.genericTable,
+            endpoint: ImportedEndpoint(
+              alias: name,
+              hostname: 'host-$i',
+              username: 'user',
+              port: 2222,
+            ),
+          ),
+      ],
+      baseFolderId: null,
+      preserveFolders: true,
+      conflict: SshImportConflict.rename,
+      approvedKeyPaths: const {},
+      importInlineKeys: false,
+      importPasswords: false,
+    );
+    final first = await save(['Web', 'web']);
+    expect((first.imported, first.failed), (2, 0));
+    await db.customStatement('''
+      CREATE TRIGGER reject_one BEFORE INSERT ON hosts
+      WHEN NEW.hostname = 'host-1' BEGIN SELECT RAISE(ABORT, 'test'); END
+    ''');
+    final second = await save(['db', 'worker', 'worker']);
+    expect((second.imported, second.failed, second.skipped), (2, 1, 0));
+    final all = await rows.getAll()
+      ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    expect(all.map((h) => h.name), ['Web', 'web (2)', 'db', 'worker']);
+    expect(all.map((h) => h.sortOrder), [1, 2, 3, 4]);
+    expect(all.last.hostname, 'host-2');
   });
 
   test('skips duplicates without creating empty nested folders', () async {

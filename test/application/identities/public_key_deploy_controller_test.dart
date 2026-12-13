@@ -1455,6 +1455,10 @@ void main() {
       expect(wired.failedRunTargetCount, 2);
       expect(wired.cancelledRunTargetCount, 0);
       expect(wired.retryableRunTargetCount, 2);
+      expect(wired.deployedRunTargetCount, 1);
+      expect(wired.existingRunTargetCount, 0);
+      expect(wired.activeRunTargetIds, orderedEquals(['r1', 'r2', 'r3']));
+      expect(() => wired.activeRunResults.clear(), throwsUnsupportedError);
       expect(
         wired.matchesActiveRun(
           mode: PublicKeySourceMode.localIdentity,
@@ -1483,6 +1487,12 @@ void main() {
         localIdentityToBind: localKey,
         sourceMode: PublicKeySourceMode.localIdentity,
         retainPreviousResults: true,
+        onTargetUpdate: (update) {
+          expect(wired.activeRunTargetIds, orderedEquals(['r1', 'r2', 'r3']));
+          expect(wired.completedRunTargetCount, update.isFinished ? 3 : 2);
+          expect(wired.failedRunTargetCount, 1);
+          expect(wired.retryableRunTargetCount, 1);
+        },
       );
       expect(wired.totalRunTargetCount, 3);
       expect(wired.succeededRunTargetCount, 2);
@@ -1492,17 +1502,59 @@ void main() {
       // 删除目标主机清理对应结果；清空后归零。
       await wired.handleHostRemoved('r3');
       expect(wired.totalRunTargetCount, 2);
+      expect(wired.completedRunTargetCount, 2);
+      expect(wired.retryableRunTargetCount, 0);
       expect(wired.failedRunTargetCount, 0);
       expect(wired.succeededRunTargetCount, 2);
 
       wired.clearActiveRunResults();
       expect(wired.hasActiveRunResults, isFalse);
       expect(wired.totalRunTargetCount, 0);
+      expect(wired.completedRunTargetCount, 0);
+      expect(wired.succeededRunTargetCount, 0);
       expect(wired.activeRunMode.value, isNull);
       expect(wired.activeRunPublicKey.value, isNull);
       expect(wired.activeRunIdentityId.value, isNull);
       expect(wired.activeRunSourceHostId.value, isNull);
       expect(wired.activeRunRemoteKeyFileName.value, isNull);
+    });
+
+    test('重复目标只统计最后状态，保留结果重试一次发布所有待处理目标', () async {
+      const a = Host(id: 'a', name: 'A', hostname: 'a.test');
+      const b = Host(id: 'b', name: 'B', hostname: 'b.test');
+      const c = Host(id: 'c', name: 'C', hostname: 'c.test');
+      final result = await controller.deployPublicKey(
+        publicKeyOpenSsh: samplePublicKey,
+        targets: [a, b, a],
+        cancelled: Future<void>.value(),
+      );
+      expect(result, hasLength(3));
+      expect(controller.activeRunTargetIds, orderedEquals(['a', 'b']));
+      expect(controller.completedRunTargetCount, 2);
+      expect(controller.cancelledRunTargetCount, 2);
+      expect(controller.retryableRunTargetCount, 2);
+      await controller.deployPublicKey(
+        publicKeyOpenSsh: samplePublicKey,
+        targets: [b, c],
+        cancelled: Future<void>.value(),
+        retainPreviousResults: true,
+        onTargetUpdate: (update) {
+          expect(controller.activeRunTargetIds, orderedEquals(['a', 'b', 'c']));
+          if (update.host.id == 'b') {
+            expect(
+              controller.activeRunResults['c']?.phase,
+              TargetDeployPhase.pending,
+            );
+            expect(controller.completedRunTargetCount, 2);
+          }
+        },
+      );
+      expect(controller.completedRunTargetCount, 3);
+      expect(controller.cancelledRunTargetCount, 3);
+      expect(controller.retryableRunTargetCount, 3);
+      await controller.handleHostRemoved('a');
+      expect(controller.activeRunTargetIds, orderedEquals(['b', 'c']));
+      expect(controller.cancelledRunTargetCount, 2);
     });
 
     test('cancelActiveDeploy 可在任意位置立即取消进行中的部署任务', () async {

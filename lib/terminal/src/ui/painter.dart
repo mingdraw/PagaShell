@@ -25,6 +25,8 @@ class TerminalPainter {
 
   /// [_colorPalette] 的 ARGB32 值，字形缓存键直接用整数颜色，命中时不分配 Color。
   late var _paletteValues = _argbValues(_colorPalette);
+  late int _foreground = _theme.foreground.toARGB32();
+  late int _background = _theme.background.toARGB32();
 
   static List<int> _argbValues(List<Color> colors) =>
       List<int>.generate(colors.length, (i) => colors[i].toARGB32());
@@ -116,6 +118,8 @@ class TerminalPainter {
   set theme(TerminalTheme value) {
     if (value == _theme) return;
     _theme = value;
+    _foreground = value.foreground.toARGB32();
+    _background = value.background.toARGB32();
     _colorPalette = PaletteBuilder(value).build();
     _paletteValues = _argbValues(_colorPalette);
     _generation++;
@@ -228,8 +232,6 @@ class TerminalPainter {
   /// 3. 普通文字、图标与制表符/块元素逐格绘制，保持严格单元格对齐。
   void paintLine(Canvas canvas, Offset offset, BufferLine line) {
     final cellData = CellData.empty();
-    final cellHeight = _cellSize.height;
-
     final hasSolidPowerline = _paintLineBackground(
       canvas,
       offset,
@@ -241,61 +243,71 @@ class TerminalPainter {
     }
 
     final stored = line.storedColumns;
-    for (var i = 0; i < stored; i++) {
+    for (var i = 0; i < stored;) {
       line.getCellData(i, cellData);
-
-      final charWidth = cellData.content >> CellContent.widthShift;
-      final span = charWidth == 2 ? 2 : 1;
+      final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
       final charCode = cellData.content & CellContent.codepointMask;
-      if (charCode == 0 || cellData.flags & CellFlags.invisible != 0) {
-        i += span - 1;
+      final column = i;
+      i += span;
+      if (charCode == 0 || cellData.flags & CellFlags.invisible != 0) continue;
+      // 普通空格只需背景。保留组合字符以及带下划线或删除线的空格。
+      if (charCode == 0x20 &&
+          cellData.text == null &&
+          cellData.flags & (CellFlags.underline | CellFlags.strikethrough) ==
+              0) {
         continue;
       }
-      final isSolidPowerline =
+      final x = _colX(offset.dx, column);
+      if (span == 1 &&
           cellData.text == null &&
-          span == 1 &&
-          TerminalCustomGlyphs.isSolidPowerline(charCode);
-      if (isSolidPowerline) {
-        _paintCellDecorations(
-          canvas,
-          Rect.fromLTRB(
-            _colX(offset.dx, i),
-            offset.dy,
-            _colX(offset.dx, i + 1),
-            offset.dy + cellHeight,
-          ),
-          cellData,
-        );
-      } else {
-        final isNerdGlyph = cellData.text == null && _isNerdGlyph(charCode);
-        final cellEnd = isNerdGlyph
-            ? math.min(i + span, line.length)
-            : i + span;
-        final glyphEnd =
-            isNerdGlyph &&
-                span == 1 &&
-                i + 1 < line.length &&
-                line.isBlankCell(i + 1)
-            ? i + 2
-            : cellEnd;
-        final cellRect = Rect.fromLTRB(
-          _colX(offset.dx, i),
+          TerminalCustomGlyphs.isCustomGlyph(charCode)) {
+        final rect = Rect.fromLTRB(
+          x,
           offset.dy,
-          _colX(offset.dx, cellEnd),
-          offset.dy + cellHeight,
+          _colX(offset.dx, i),
+          offset.dy + _cellSize.height,
         );
-        _paintCellForeground(
+        if (!TerminalCustomGlyphs.isSolidPowerline(charCode)) {
+          _customGlyphs.paintGlyph(
+            canvas,
+            rect,
+            charCode,
+            Color(_effectiveForegroundArgb(cellData)),
+          );
+        }
+        _paintCellDecorations(canvas, rect, cellData);
+        continue;
+      }
+      final nerd = cellData.text == null && _isNerdGlyph(charCode);
+      final paragraph = _paragraph(cellData, charCode, nerd);
+      if (nerd) {
+        final end = math.min(i, line.length);
+        final right = span == 1 && i < line.length && line.isBlankCell(i)
+            ? i + 1
+            : end;
+        _paintNerdGlyph(
           canvas,
-          Offset(cellRect.left, offset.dy),
-          cellRect,
-          cellData,
-          nerdGlyphRight: isNerdGlyph ? _colX(offset.dx, glyphEnd) : null,
+          paragraph,
+          Rect.fromLTRB(
+            x,
+            offset.dy,
+            _colX(offset.dx, end),
+            offset.dy + _cellSize.height,
+          ),
+          _colX(offset.dx, right),
         );
+        continue;
       }
-
-      if (charWidth == 2) {
-        i++;
-      }
+      final dy = snapToPhysicalPixel(
+        ((_cellSize.height - paragraph.height) * 0.5).clamp(
+          0.0,
+          _cellSize.height,
+        ),
+      );
+      canvas.drawParagraph(
+        paragraph,
+        Offset(x, snapToPhysicalPixel(offset.dy + dy)),
+      );
     }
   }
 
@@ -439,8 +451,8 @@ class TerminalPainter {
   int _effectiveForegroundArgb(CellData cellData) {
     final cellFlags = cellData.flags;
     var color = cellFlags & CellFlags.inverse == 0
-        ? _colorValue(cellData.foreground, _theme.foreground)
-        : _colorValue(cellData.background, _theme.background);
+        ? _colorValue(cellData.foreground, _foreground)
+        : _colorValue(cellData.background, _background);
     if (cellFlags & CellFlags.faint != 0) {
       color = (color & 0x00FFFFFF) | 0x80000000;
     }
@@ -482,26 +494,10 @@ class TerminalPainter {
       (codepoint >= 0xF0000 && codepoint <= 0xFFFFD) ||
       (codepoint >= 0x100000 && codepoint <= 0x10FFFD);
 
-  void _paintCellForeground(
-    Canvas canvas,
-    Offset offset,
-    Rect cellRect,
-    CellData cellData, {
-    double? nerdGlyphRight,
-  }) {
-    final charCode = cellData.content & CellContent.codepointMask;
+  Paragraph _paragraph(CellData cellData, int charCode, bool nerd) {
     final cellFlags = cellData.flags;
-
     final color = _effectiveForegroundArgb(cellData);
     final cluster = cellData.text;
-    final isSingleWidth = cellData.content >> CellContent.widthShift != 2;
-    if (cluster == null &&
-        isSingleWidth &&
-        TerminalCustomGlyphs.isCustomGlyph(charCode)) {
-      _customGlyphs.paintGlyph(canvas, cellRect, charCode, Color(color));
-      _paintCellDecorations(canvas, cellRect, cellData);
-      return;
-    }
 
     final styleFlags =
         (cellFlags & CellFlags.bold != 0 ? ParagraphCache.bold : 0) |
@@ -529,7 +525,7 @@ class TerminalPainter {
         underline: styleFlags & ParagraphCache.underline != 0,
         strikethrough: styleFlags & ParagraphCache.strikethrough != 0,
       );
-      if (nerdGlyphRight != null) {
+      if (nerd) {
         // Prefer the proportional symbols even when the selected system font
         // bundles its own narrow Nerd glyphs. Keep the selected font as fallback.
         style = style.copyWith(
@@ -568,24 +564,7 @@ class TerminalPainter {
           : _paragraphCache.putCluster(cluster, clusterStyle, laidOut);
     }
 
-    if (nerdGlyphRight != null) {
-      _paintNerdGlyph(canvas, paragraph, cellRect, nerdGlyphRight);
-      return;
-    }
-
-    final dy = snapToPhysicalPixel(
-      ((_cellSize.height - paragraph.height) * 0.5).clamp(
-        0.0,
-        _cellSize.height,
-      ),
-    );
-    canvas.drawParagraph(
-      paragraph,
-      Offset(
-        snapToPhysicalPixel(offset.dx),
-        snapToPhysicalPixel(offset.dy + dy),
-      ),
-    );
+    return paragraph;
   }
 
   void _paintNerdGlyph(
@@ -617,11 +596,11 @@ class TerminalPainter {
 
   /// ARGB32 value of [cellColor]; [fallback] is used for the default color.
   @pragma('vm:prefer-inline')
-  int _colorValue(int cellColor, Color fallback) {
+  int _colorValue(int cellColor, int fallback) {
     final colorValue = cellColor & CellColor.valueMask;
     switch (cellColor & CellColor.typeMask) {
       case CellColor.normal:
-        return fallback.toARGB32();
+        return fallback;
       case CellColor.named:
       case CellColor.palette:
         return _paletteValues[colorValue];
@@ -633,32 +612,22 @@ class TerminalPainter {
   /// Get the effective foreground color for a cell from information encoded in
   /// [cellColor].
   @pragma('vm:prefer-inline')
-  Color resolveForegroundColor(int cellColor) {
-    final colorType = cellColor & CellColor.typeMask;
-    final colorValue = cellColor & CellColor.valueMask;
-
-    switch (colorType) {
-      case CellColor.normal:
-        return _theme.foreground;
-      case CellColor.named:
-      case CellColor.palette:
-        return _colorPalette[colorValue];
-      case CellColor.rgb:
-      default:
-        return Color(colorValue | 0xFF000000);
-    }
-  }
+  Color resolveForegroundColor(int cellColor) =>
+      _resolveColor(cellColor, _theme.foreground);
 
   /// Get the effective background color for a cell from information encoded in
   /// [cellColor].
   @pragma('vm:prefer-inline')
-  Color resolveBackgroundColor(int cellColor) {
+  Color resolveBackgroundColor(int cellColor) =>
+      _resolveColor(cellColor, _theme.background);
+
+  Color _resolveColor(int cellColor, Color fallback) {
     final colorType = cellColor & CellColor.typeMask;
     final colorValue = cellColor & CellColor.valueMask;
 
     switch (colorType) {
       case CellColor.normal:
-        return _theme.background;
+        return fallback;
       case CellColor.named:
       case CellColor.palette:
         return _colorPalette[colorValue];

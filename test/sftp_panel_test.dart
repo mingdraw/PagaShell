@@ -12,6 +12,7 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/sftp/local_file_controller.dart';
 import 'package:pagashell/application/sftp/sftp_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
+import 'package:pagashell/domain/entities/file_entry.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/local_file_entry.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -31,6 +32,49 @@ import 'support/shadcn_test_app.dart';
 
 SftpDirEntry _file(String name, int size) =>
     SftpDirEntry(name: name, isDir: false, size: size);
+
+class _TargetSession extends FakeSftpSession implements TransferTargetSource {
+  final targets = <String, bool>{};
+  final checked = <String>[];
+
+  @override
+  Future<bool?> targetIsDir(String path) async {
+    checked.add(path);
+    return targets[path];
+  }
+}
+
+class _SnapshotSession extends _TargetSession {
+  int reads = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<List<SftpDirEntry>> listDir(String path) async {
+    reads++;
+    final snapshot = await super.listDir(path);
+    await gate?.future;
+    return snapshot;
+  }
+}
+
+class _SnapshotLocal extends InMemoryLocalFileRepository
+    implements TransferTargetSource {
+  int reads = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<bool?> targetIsDir(String path) async => null;
+
+  @override
+  Future<List<LocalFileEntry>> listDirectory(String path) async {
+    reads++;
+    final pending = gate;
+    gate = null;
+    final snapshot = await super.listDirectory(path);
+    await pending?.future;
+    return snapshot;
+  }
+}
 
 class _PendingUploadSession extends FakeSftpSession {
   _PendingUploadSession({required super.localFiles});
@@ -134,6 +178,10 @@ void main() {
   }
 
   Finder pane(String side) => find.byKey(ValueKey('sftp-$side-pane'));
+  FileBrowserPane browserPane(WidgetTester tester, FileBrowserSide side) =>
+      tester
+          .widgetList<FileBrowserPane>(find.byType(FileBrowserPane))
+          .singleWhere((pane) => pane.side == side);
   Finder mkdirButton(String side) =>
       find.byKey(ValueKey('sftp-$side-new-folder'));
 
@@ -906,13 +954,73 @@ void main() {
       0.125,
     );
     first.bytesPerSecond.value = 512;
+    second.status.value = TransferStatus.queued;
+    await tester.pumpAndSettle();
+    double? overallFraction() => tester
+        .widget<FractionallySizedBox>(
+          find.byKey(const ValueKey('sftp-transfer-overall-progress')),
+        )
+        .widthFactor;
+    expect(overallFraction(), 3072 / 16384);
+    expect(find.text('总速率 512 B/s'), findsOneWidget);
+    first.transferred.value = 4096;
+    await tester.pumpAndSettle();
+    expect(overallFraction(), 6144 / 16384);
+    second.total.value = 0;
+    await tester.pumpAndSettle();
+    expect(overallFraction(), .5);
+    second.total.value = 4096;
+    second.transferred.value = 6000;
+    await tester.pumpAndSettle();
+    expect(overallFraction(), 8192 / 12288);
     second.status.value = TransferStatus.done;
     await tester.pumpAndSettle();
+    expect(overallFraction(), .5);
     expect(find.text('总速率 512 B/s'), findsOneWidget);
     expect(find.text('512 B/s'), findsNothing);
     expect(find.text('2.0 KB/s'), findsNothing);
     expect(formatTransferRate(1024 * 1024), '1.0 MB/s');
     expect(formatTransferRate(double.nan), '0 B/s');
+  });
+
+  testWidgets('同 ID 替换后传输条和展开行只显示新任务的进度', (tester) async {
+    await pumpPanel(tester);
+    final controller = Get.find<TransferController>();
+    TransferTask task(String name) => TransferTask(
+      id: 'same',
+      sessionId: 's1',
+      kind: TransferKind.upload,
+      fileName: name,
+      remotePath: '/$name',
+      localPath: '/local/$name',
+    )..total.value = 100;
+    final old = task('before')..transferred.value = 5;
+    controller.tasks.add(old);
+    await tester.pumpAndSettle();
+    await tester.tap(findAppIconButton('展开传输进度'));
+    await tester.pumpAndSettle();
+    expect(find.text('before'), findsOneWidget);
+    final replacement = task('after')..transferred.value = 75;
+    controller.tasks[0] = replacement;
+    await tester.pumpAndSettle();
+    old.status.value = TransferStatus.failed;
+    old.bytesPerSecond.value = 2048;
+    replacement.bytesPerSecond.value = 512;
+    await tester.pumpAndSettle();
+    expect(find.text('before'), findsNothing);
+    expect(find.text('after'), findsOneWidget);
+    expect(find.text('失败 1'), findsNothing);
+    expect(find.text('总速率 512 B/s'), findsOneWidget);
+    final bar = find.byKey(const ValueKey('sftp-transfer-overall-progress'));
+    expect(tester.widget<FractionallySizedBox>(bar).widthFactor, .75);
+    replacement.status.value = TransferStatus.cancelled;
+    await tester.pumpAndSettle();
+    expect(find.text('已取消'), findsOneWidget);
+    expect(find.text('传输进度 · 1 项 · 0 项进行中'), findsOneWidget);
+    expect(bar, findsNothing);
+    await tester.tap(findAppIconButton('清除已完成'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无传输任务'), findsOneWidget);
   });
 
   testWidgets('两侧右键上传下载有图标，本地右键提供重命名和删除', (tester) async {
@@ -1182,6 +1290,106 @@ void main() {
       localController(tester).entries.any((entry) => entry.name == '.secret'),
       isTrue,
     );
+  });
+
+  testWidgets('本地刷新只改变系统隐藏属性时，开关和选择仍使用新目录快照', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..putFile('/local/report.txt', 10);
+    await pumpPanel(tester, files: files);
+    await selectFile(tester, 'local', 'report.txt');
+    final list = files.fs['/local']!;
+    final index = list.indexWhere((entry) => entry.name == 'report.txt');
+    final original = list[index];
+    list[index] = LocalFileEntry(
+      path: original.path,
+      name: original.name,
+      isDir: original.isDir,
+      size: original.size,
+      modified: original.modified,
+      isHidden: true,
+    );
+    await localController(tester).refreshDirectory();
+    await tester.pumpAndSettle();
+    expect(fileIn('local', 'report.txt'), findsNothing);
+    expect(selectedPaths('local'), isEmpty);
+    final toggle = find.descendant(
+      of: pane('local'),
+      matching: find.byType(shadcn.Switch),
+    );
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(fileIn('local', 'report.txt'), findsOneWidget);
+    expect(selectedPaths('local'), isEmpty);
+    list[index] = original;
+    await localController(tester).refreshDirectory();
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(fileIn('local', 'report.txt'), findsOneWidget);
+  });
+
+  testWidgets('远程隐藏开关保留筛选与排序，全选后只传可见项，已经开始的拖动保留原快照', (tester) async {
+    final engine = FakeSftpSession();
+    engine.fs['/home/test'] = [
+      _file('b.log', 30),
+      _file('.hidden.log', 20),
+      _file('a.log', 10),
+      _file('other.txt', 90),
+    ];
+    await pumpPanel(tester, sshEngine: engine);
+    final toggle = find.descendant(
+      of: pane('remote'),
+      matching: find.byType(shadcn.Switch),
+    );
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    List<FileBrowserEntry> dragFiles() => tester
+        .widget<Draggable<FileTransferDrag>>(
+          find.byKey(const ValueKey('sftp-remote-/home/test/b.log')),
+        )
+        .data!
+        .files;
+    final sort = find.byKey(const ValueKey('sftp-remote-sort-size'));
+    await tap(sort);
+    await tap(find.byKey(const ValueKey('sftp-remote-filter-toggle')));
+    await tester.enterText(
+      find.byKey(const ValueKey('sftp-remote-filter')),
+      'LOG',
+    );
+    await tester.pumpAndSettle();
+    await selectFile(tester, 'remote', 'b.log');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    final before = dragFiles();
+    expect(before.map((e) => e.name), ['b.log', '.hidden.log', 'a.log']);
+    await tap(toggle);
+    expect(fileIn('remote', '.hidden.log'), findsNothing);
+    expect(fileIn('remote', 'other.txt'), findsNothing);
+    expect(dragFiles().map((e) => e.name), ['b.log', 'a.log']);
+    await tap(toggle);
+    expect(fileIn('remote', '.hidden.log'), findsOneWidget);
+    expect(dragFiles().map((e) => e.name), ['b.log', 'a.log']);
+    await tap(toggle);
+    await tap(sort);
+    await tap(toggle);
+    expect(dragFiles().map((e) => e.name), ['a.log', 'b.log']);
+    expect(before.map((e) => e.name), ['b.log', '.hidden.log', 'a.log']);
+    double top(String name) => tester.getTopLeft(fileIn('remote', name)).dy;
+    expect(top('a.log'), lessThan(top('.hidden.log')));
+    expect(top('.hidden.log'), lessThan(top('b.log')));
+    engine.fs['/home/test']![1] = _file('.changed.log', 60);
+    await remoteController(tester).refreshDirectory();
+    await tester.pumpAndSettle();
+    await tap(toggle);
+    await tap(toggle);
+    expect(fileIn('remote', '.hidden.log'), findsNothing);
+    expect(top('b.log'), lessThan(top('.changed.log')));
+    expect(dragFiles().map((e) => e.name), ['a.log', 'b.log']);
   });
 
   testWidgets('同名弹框使用标准标题和按钮大小', (tester) async {
@@ -1565,6 +1773,186 @@ void main() {
     await tester.runAsync(() => controller.cancelSession('s1'));
   });
 
+  testWidgets('同一帧内连续完成的上传只刷新一次，列目录时完成更多文件仍能看到末项', (tester) async {
+    final engine = _SnapshotSession();
+    await pumpPanel(tester, sshEngine: engine);
+    final source = browserPane(tester, FileBrowserSide.local);
+    final browser = remoteController(tester);
+    final initial = engine.reads;
+    final gate = engine.gate = Completer<void>();
+    void send(String prefix) => source.onTransfer([
+      for (var i = 0; i < 24; i++)
+        FileBrowserEntry(
+          name: '$prefix-$i',
+          path: '/local/$prefix-$i',
+          isDir: false,
+          size: 100,
+        ),
+    ]);
+    send('first');
+    await tester.pump();
+    await tester.pump();
+    expect(engine.uploads, hasLength(24));
+    expect(engine.reads, initial + 1);
+    expect(browser.loading.value, isTrue);
+    send('second');
+    await tester.pump();
+    await tester.pump();
+    expect(engine.uploads, hasLength(48));
+    expect(engine.reads, initial + 1);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(browser.entries.map((entry) => entry.name), contains('second-23'));
+    expect(browser.entries, hasLength(50));
+    expect(engine.reads, initial + 2);
+    expect(browser.recentDirectories, ['/home/test']);
+    send('last');
+    await tester.pumpAndSettle();
+    expect(engine.reads, initial + 3);
+    expect(browser.entries, hasLength(74));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('等待上传刷新时切换目录或读取失败，不重复导航或覆盖错误', (tester) async {
+    final engine = _SnapshotSession();
+    await pumpPanel(tester, sshEngine: engine);
+    final browser = remoteController(tester);
+    Future<Completer<void>> uploadWhileReading(String name) async {
+      final gate = engine.gate = Completer<void>();
+      unawaited(browser.refreshDirectory());
+      await tester.pump();
+      browserPane(tester, FileBrowserSide.local).onTransfer([
+        FileBrowserEntry(
+          name: name,
+          path: '/local/$name',
+          isDir: false,
+          size: 10,
+        ),
+      ]);
+      await tester.pump();
+      await tester.pump();
+      expect(browser.loading.value, isTrue);
+      return gate;
+    }
+
+    final stale = await uploadWhileReading('first');
+    engine.gate = null;
+    await browser.enter('logs');
+    final reads = engine.reads;
+    stale.complete();
+    await tester.pumpAndSettle();
+    expect(engine.reads, reads);
+    expect(browser.cwd.value, '/home/test/logs');
+    expect(fileIn('remote', 'app.log'), findsOneWidget);
+
+    final failed = await uploadWhileReading('second');
+    failed.completeError(const SshEngineException('读取目录失败'));
+    await tester.pumpAndSettle();
+    expect(engine.uploads, hasLength(2));
+    expect(engine.reads, reads + 1);
+    expect(browser.error.value, '读取目录失败');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('本地读取期间下载完成不阻塞上传刷新，读取结束后能看到最后一个文件', (tester) async {
+    final settings = registerSettings();
+    final local = _SnapshotLocal();
+    final engine = await pumpPanel(tester, files: local);
+    final browser = localController(tester);
+    final initial = local.reads;
+    final gate = local.gate = Completer<void>();
+    final loading = browser.refreshDirectory();
+    await tester.pump();
+    expect(local.reads, initial + 1);
+    engine.fs['/home/test']!.add(_file('new.txt', 22));
+    final source = browserPane(tester, FileBrowserSide.local);
+    source.onTransfer([
+      source.entries.singleWhere((e) => e.name == 'upload.txt'),
+    ]);
+    browserPane(tester, FileBrowserSide.remote).onTransfer([
+      for (final entry in engine.fs['/home/test']!.where((e) => !e.isDir))
+        FileBrowserEntry(
+          name: entry.name,
+          path: '/home/test/${entry.name}',
+          isDir: false,
+          size: entry.size,
+        ),
+    ]);
+    await tester.pump();
+    await tester.pump();
+    expect(engine.downloads, hasLength(2));
+    expect(browser.loading.value, isTrue);
+    expect(fileIn('remote', 'upload.txt'), findsOneWidget);
+    // Windows 会额外列目录，按不区分大小写的规则检查重名。
+    final beforeRelease = local.reads;
+    gate.complete();
+    await loading;
+    await tester.pumpAndSettle();
+    expect(fileIn('local', 'new.txt'), findsOneWidget);
+    expect(fileIn('local', 'readme.txt'), findsOneWidget);
+    expect(browser.entries, hasLength(4));
+    expect(local.reads, beforeRelease + 1);
+    expect(settings.recentLocalDirectories, ['/local']);
+  });
+
+  testWidgets('面板批量取消会解绑已结束项，失败项仍可重试并刷新目标目录', (tester) async {
+    final files = InMemoryLocalFileRepository();
+    final engine = _RetryUploadSession(localFiles: files);
+    addTearDown(engine.disposeUploads);
+    await pumpPanel(tester, files: files, sshEngine: engine);
+    final controller = Get.find<TransferController>();
+    final source = browserPane(tester, FileBrowserSide.local);
+    final items = [
+      for (var i = 0; i < 64; i++)
+        FileBrowserEntry(
+          name: 'batch-$i.txt',
+          path: '/local/batch-$i.txt',
+          isDir: false,
+          size: 10,
+        ),
+    ];
+    source.onTransfer(items);
+    await tester.pump();
+    source.onTransfer(items);
+    await tester.pump();
+    expect(controller.tasks, hasLength(64));
+    expect(engine.attempts, hasLength(3));
+    final failed = controller.tasks.last;
+    await tester.runAsync(() async {
+      engine.attempts.first.addError(const SshEngineException('失败'));
+      await Future<void>.delayed(Duration.zero);
+    });
+    await tester.pumpAndSettle();
+    expect(failed.status.value, TransferStatus.failed);
+    expect(engine.attempts, hasLength(4));
+    await tester.tap(find.byKey(const ValueKey('sftp-transfer-cancel-all')));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(engine.attempts, hasLength(4));
+    expect(
+      controller.tasks.where(
+        (task) => task.status.value == TransferStatus.cancelled,
+      ),
+      hasLength(63),
+    );
+    expect(remoteController(tester).recentDirectories, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('sftp-transfer-retry-all')));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(engine.attempts, hasLength(5));
+    expect(engine.uploads.last, engine.uploads.first);
+    engine.fs['/home/test']!.add(_file('batch-0.txt', 10));
+    engine.attempts.last.add(
+      const SftpTransferProgress(transferred: 10, total: 10),
+    );
+    unawaited(engine.attempts.last.close());
+    await tester.pumpAndSettle();
+    expect(failed.status.value, TransferStatus.done);
+    expect(remoteController(tester).recentDirectories, ['/home/test']);
+    expect(fileIn('remote', 'batch-0.txt'), findsOneWidget);
+  });
+
   testWidgets('目录内同名文件支持跳过且后续沿用决定，保留已有目录内容', (tester) async {
     final files = InMemoryLocalFileRepository()
       ..putFile('/local/downloads/a.txt', 10)
@@ -1700,6 +2088,29 @@ void main() {
     await tester.tap(pathSegment('local', '/local'));
     await tester.pumpAndSettle();
     expect(selectedPaths('local'), isEmpty);
+  });
+
+  testWidgets('单路径检查能发现等待确认期间新增的同名文件，无须重新列目录', (tester) async {
+    final files = InMemoryLocalFileRepository()..putFile('/local/a.txt', 10);
+    final engine = _TargetSession()..targets['/home/test/a.txt'] = false;
+    await pumpPanel(tester, files: files, sshEngine: engine);
+    engine.listFailure = const SshEngineException('不应重新列目录');
+    await selectFile(tester, 'local', 'a.txt');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await selectFile(tester, 'local', 'upload.txt');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.tap(findAppIconButton('上传所选文件'));
+    await tester.pumpAndSettle();
+    expect(engine.checked, ['/home/test/a.txt']);
+    expect(find.text('覆盖「a.txt」？'), findsOneWidget);
+    engine.targets['/home/test/upload.txt'] = false;
+    await tester.tap(find.text('跳过'));
+    await tester.pumpAndSettle();
+    expect(engine.checked, ['/home/test/a.txt', '/home/test/upload.txt']);
+    expect(find.text('覆盖「upload.txt」？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(engine.uploads, isEmpty);
   });
 
   testWidgets('批量传输跳过当前同名文件后继续下一项', (tester) async {
@@ -1969,6 +2380,20 @@ void main() {
     expect(controller.tasks, [foreign]);
     expect(tester.getSize(progress).height, 240);
     expect(find.text('暂无传输任务'), findsOneWidget);
+    controller.tasks.add(
+      TransferTask(
+        id: 'first-after-clear',
+        sessionId: 's1',
+        kind: TransferKind.upload,
+        fileName: 'new.txt',
+        remotePath: '/new.txt',
+        localPath: '/local/new.txt',
+      )..status.value = TransferStatus.done,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('暂无传输任务'), findsNothing);
+    expect(find.text('new.txt'), findsOneWidget);
+    expect(find.text('other.txt'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -2670,9 +3095,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('远程目录不可写'), findsOneWidget);
-    final pane = tester
-        .widgetList<FileBrowserPane>(find.byType(FileBrowserPane))
-        .singleWhere((pane) => pane.side == FileBrowserSide.remote);
+    final pane = browserPane(tester, FileBrowserSide.remote);
     expect(pane.error, isNull);
     await tester.tap(mkdir);
     await tester.pumpAndSettle();
@@ -2795,7 +3218,16 @@ void main() {
   });
 
   testWidgets('会话替换重新绑定浏览状态，不沿用旧连接', (tester) async {
-    final firstEngine = await pumpPanel(tester);
+    final files = InMemoryLocalFileRepository();
+    final firstEngine = _PendingUploadSession(localFiles: files);
+    addTearDown(firstEngine.disposeUpload);
+    await pumpPanel(tester, files: files, sshEngine: firstEngine);
+    await selectFile(tester, 'local', 'upload.txt');
+    await tester.tap(findAppIconButton('上传所选文件'));
+    await tester.pumpAndSettle();
+    final task = Get.find<TransferController>().tasks.single;
+    expect(task.status.value, TransferStatus.running);
+    final oldBrowser = remoteController(tester);
     final replacement = FakeSftpSession();
     replacement.fs['/home/test'] = [_file('replacement.txt', 10)];
     await tester.pumpWidget(
@@ -2816,6 +3248,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('replacement.txt'), findsOneWidget);
     expect(find.text('readme.txt'), findsNothing);
+    expect(oldBrowser.isClosed, isTrue);
+    replacement.fs['/home/test']!.add(_file('late.txt', 10));
+    unawaited(firstEngine.progress.close());
+    await tester.pumpAndSettle();
+    expect(task.status.value, TransferStatus.done);
+    expect(remoteController(tester).recentDirectories, isEmpty);
+    expect(find.text('late.txt'), findsNothing);
+    expect(oldBrowser.recentDirectories, isEmpty);
     expect(firstEngine.closes, 0);
     expect(tester.takeException(), isNull);
   });

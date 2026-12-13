@@ -1,5 +1,6 @@
+import 'dart:math' show max, min;
+
 import 'package:pagashell/terminal/src/core/buffer/cell_offset.dart';
-import 'package:pagashell/terminal/src/core/buffer/segment.dart';
 
 abstract class BufferRange {
   final CellOffset begin;
@@ -20,8 +21,26 @@ abstract class BufferRange {
 
   BufferRange get normalized;
 
-  /// Convert this range to segments of single lines.
-  Iterable<BufferSegment> toSegments({int? firstLine, int? lastLine});
+  bool get rectangular => false;
+
+  /// Clip before iterating. Null column bounds denote the start or end of a row.
+  void visitRows(
+    int firstLine,
+    int lastLine,
+    void Function(int row, int? start, int? end) visit,
+  ) {
+    final range = normalized;
+    final first = max(firstLine, range.begin.y);
+    final last = min(lastLine, range.end.y);
+    final block = rectangular;
+    for (var row = first; row <= last; row++) {
+      visit(
+        row,
+        block || row == range.begin.y ? range.begin.x : null,
+        block || row == range.end.y ? range.end.x : null,
+      );
+    }
+  }
 
   /// Returns true if the given[position] is within this range.
   bool contains(CellOffset position);
@@ -36,15 +55,10 @@ abstract class BufferRange {
 
   @override
   bool operator ==(Object other) {
-    if (identical(this, other)) {
-      return true;
-    }
-
-    if (other is! BufferRange) {
-      return false;
-    }
-
-    return begin == other.begin && end == other.end;
+    return other is BufferRange &&
+        runtimeType == other.runtimeType &&
+        begin == other.begin &&
+        end == other.end;
   }
 
   @override

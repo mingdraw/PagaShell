@@ -1,4 +1,5 @@
 import '../ssh/ssh_agent.dart';
+import 'named_entry.dart';
 import 'proxy_config.dart';
 import 'rdp_drive_mapping.dart';
 
@@ -34,7 +35,7 @@ enum SshServiceAuth { privateKey, agent }
 ///
 /// Domain 层实体：纯 Dart、不可变。凭据（密码/私钥）不在此实体上，
 /// 可通过 [identityId] 引用 Identity，服务自有密文也存放于 SecretStore。
-class Host {
+class Host implements NamedEntry {
   const Host({
     required this.id,
     required this.name,
@@ -59,7 +60,9 @@ class Host {
     this.proxyConfig = const ProxyConfig(),
   });
 
+  @override
   final String id;
+  @override
   final String name;
   final String hostname;
   final int port;
@@ -112,6 +115,7 @@ class Host {
   /// 侧边栏色标（ARGB），null 表示未设置。
   final int? colorValue;
 
+  @override
   final int sortOrder;
 
   /// 形如 `user@host:port` 的展示地址。

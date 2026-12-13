@@ -1024,6 +1024,50 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('窄窗部署目标按需构建，滚动可勾选末项，搜索和全选覆盖未构建的服务', (tester) async {
+    await pumpApp(tester, size: const Size(860, 800));
+    Get.find<HostController>().hosts.assignAll([
+      for (var i = 0; i < 300; i++)
+        Host(
+          id: 'h$i',
+          name: 'node-$i',
+          hostname: 'host-$i.test',
+          sortOrder: i,
+        ),
+    ]);
+    await tester.pumpAndSettle();
+    Get.find<PublicKeyDeployController>().openDeployCenter();
+    await tester.pumpAndSettle();
+    final view = find.byKey(const ValueKey('deploy-center-narrow-scroll'));
+    final last = find.byKey(const ValueKey('deploy-target-h299'));
+    expect(last, findsNothing);
+    final scroll = tester.widget<CustomScrollView>(view).controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(last.hitTestable(), findsOneWidget);
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('deploy-target-search'));
+    await tester.ensureVisible(search);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 台'), findsOneWidget);
+    await tester.enterText(search, 'host-111.test');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('deploy-target-h111')), findsOneWidget);
+    expect(last, findsNothing);
+    await tester.enterText(search, '');
+    await tester.pumpAndSettle();
+    final select = find.byKey(const ValueKey('deploy-targets-select-all'));
+    await tester.ensureVisible(select);
+    await tester.pumpAndSettle();
+    await tester.tap(select);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 300 台'), findsOneWidget);
+    expect(last, findsNothing);
+  });
+
   testWidgets('响应式宽窄屏切换无溢出，英文语言下核心文案完整翻译', (tester) async {
     await pumpApp(tester, size: const Size(1280, 900));
     final identities = Get.find<IdentityController>();

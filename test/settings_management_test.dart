@@ -1,17 +1,20 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
-import 'package:pagashell/application/configuration/ssh_config_import.dart';
+import 'package:pagashell/application/configuration/ssh_tool_import_service.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/domain/import/ssh_config_parser.dart';
+import 'package:pagashell/domain/import/parsers/openssh_tool_parser.dart';
+import 'package:pagashell/domain/import/ssh_tool_import.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
@@ -23,11 +26,15 @@ import 'package:pagashell/infrastructure/db/in_memory_identity_folder_repository
 import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_identity_tree_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
+import 'package:pagashell/presentation/components/app_copy_button.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
+import 'package:pagashell/presentation/settings/trusted_hosts_settings_section.dart';
 import 'package:path/path.dart' as p;
+import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
+import 'support/shadcn_test_app.dart';
 
 class _KeyValidator implements PrivateKeyValidator, SshEngine {
   final checked = <String>[];
@@ -63,6 +70,11 @@ class _FailingHostRepository extends InMemoryHostRepository {
   }
 }
 
+SshToolImportPreview _preview(String user, String text) =>
+    parseOpenSshToolImport([
+      ImportedConfigFile(relativePath: 'config', bytes: utf8.encode(text)),
+    ], localUsername: user);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(Get.reset);
@@ -85,7 +97,7 @@ void main() {
         folderId: folder.id,
       ),
     );
-    final preview = const SshConfigParser(localUsername: 'test').parse('''
+    final preview = _preview('test', '''
 Host web
   HostName web.test
   User deploy
@@ -97,29 +109,36 @@ Host extra
   HostName extra.test
 ''');
     final web = preview.entries.first;
-    final importer = SshConfigImport(
+    final importer = SshToolImportService(
       hosts: hosts,
+      folders: Get.find<FolderController>(),
       gateways: gateways,
       identities: identities,
       home: home.path,
     );
-    final key = await importer.findKey(web.endpoint!);
+    final key = await importer.findKey(web.endpoint!, source: web.source);
     expect(key, p.join(home.path, 'work-key'));
     expect(validator.checked, isEmpty);
     final skipped = await importer.save(
       selected: [web],
-      folderId: folder.id,
+      baseFolderId: folder.id,
+      preserveFolders: true,
       conflict: SshImportConflict.skip,
-      approvedKeys: const {},
+      approvedKeyPaths: const {},
+      importInlineKeys: false,
+      importPasswords: false,
     );
     expect(skipped.skipped, 1);
     expect(await gateways.loadAll(), isEmpty);
     expect(validator.checked, isEmpty);
     final imported = await importer.save(
       selected: [web],
-      folderId: folder.id,
+      baseFolderId: folder.id,
+      preserveFolders: true,
       conflict: SshImportConflict.rename,
-      approvedKeys: {web.endpoint!: key!},
+      approvedKeyPaths: {web.endpoint!: key!},
+      importInlineKeys: false,
+      importPasswords: false,
     );
     expect(imported.imported, 1);
     final host = (await hosts.loadAll()).singleWhere(
@@ -205,7 +224,7 @@ Host extra
       ),
     );
 
-    final preview = const SshConfigParser(localUsername: 'local').parse('''
+    final preview = _preview('local', '''
 Host hop1
   HostName hop1.test
   User u1
@@ -245,9 +264,14 @@ Host fail-inner
   User fi
   IdentityFile ~/target-key
 ''');
-    final byAlias = {for (final e in preview.entries) e.alias: e};
-    final importer = SshConfigImport(
+    final byAlias = {for (final e in preview.entries) e.name: e};
+    final importer = SshToolImportService(
       hosts: hosts,
+      folders: FolderController(
+        folderRepository: serviceFolders,
+        hostRepository: serviceRepo,
+        treeRepository: serviceTree,
+      ),
       gateways: gateways,
       identities: identities,
       home: home.path,
@@ -259,10 +283,10 @@ Host fail-inner
       byAlias['app-c']!,
       byAlias['failing-target']!,
     ];
-    final approvedKeys = <SshConfigEndpoint, String>{};
+    final approvedKeys = <ImportedEndpoint, String>{};
     for (final entry in selected) {
       for (final ep in [?entry.endpoint, ...entry.jumps]) {
-        if (await importer.findKey(ep) case final path?) {
+        if (await importer.findKey(ep, source: entry.source) case final path?) {
           approvedKeys[ep] = path;
         }
       }
@@ -273,9 +297,12 @@ Host fail-inner
 
     final result = await importer.save(
       selected: selected,
-      folderId: null,
+      baseFolderId: null,
+      preserveFolders: true,
       conflict: SshImportConflict.skip,
-      approvedKeys: approvedKeys,
+      approvedKeyPaths: approvedKeys,
+      importInlineKeys: false,
+      importPasswords: false,
     );
     expect(result.imported, 3);
     expect(result.failed, 1);
@@ -315,6 +342,126 @@ Host fail-inner
     expect(await identityRepo.getAll(), hasLength(4));
   });
 
+  testWidgets('可信主机按需创建行，跳转、筛选和缩放后可展开完整指纹', (tester) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftKnownHostRepository(db);
+    final fingerprint = 'SHA256:${'0123456789abcdef' * 10}';
+    final longType = 'ssh-${'long-algorithm-' * 6}';
+    await tester.runAsync(
+      () => db.batch((batch) {
+        batch.insertAll(db.knownHosts, [
+          for (var i = 100; i < 600; i++)
+            KnownHostsCompanion.insert(
+              hostname: 'node-$i',
+              port: 22,
+              keyType: i == 102
+                  ? longType
+                  : i.isEven
+                  ? 'ssh-ed25519'
+                  : 'ssh-rsa',
+              fingerprint: i == 101 ? 'short' : '$fingerprint$i',
+            ),
+        ]);
+      }),
+    );
+    InMemoryBinding(knownHosts: repository).dependencies();
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    Future<void> showList(double width, double scale) async {
+      await tester.pumpWidget(
+        ShadcnTestApp(
+          home: shadcn.Scaffold(
+            child: Center(
+              child: SizedBox(
+                width: width,
+                child: MediaQuery(
+                  data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+                  child: CustomScrollView(
+                    controller: scroll,
+                    slivers: const [TrustedHostsSettingsSection()],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Finder row(int i) => find.byKey(ValueKey('trusted-host-ssh-node-$i:22'));
+    Finder toggle(int i, String label) =>
+        find.descendant(of: row(i), matching: find.text(label)).hitTestable();
+    final search = find.byKey(const ValueKey('trusted-host-search'));
+    await showList(760, 1);
+    expect(find.byType(AppCopyButton).evaluate().length, lessThan(15));
+    expect(row(599), findsNothing);
+    await tester.tap(toggle(100, '展开指纹'));
+    await tester.pumpAndSettle();
+    expect(find.text('${fingerprint}100'), findsOneWidget);
+    await tester.enterText(search, 'NODE-599');
+    await tester.pumpAndSettle();
+    expect(row(100), findsNothing);
+    final input = tester.widget<EditableText>(
+      find.descendant(of: search, matching: find.byType(EditableText)),
+    );
+    expect(input.focusNode.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(input.focusNode.hasFocus, isFalse);
+    await tester.tap(toggle(599, '展开指纹'));
+    await tester.pumpAndSettle();
+    await tester.enterText(search, '');
+    await tester.pumpAndSettle();
+    expect(toggle(100, '收起指纹'), findsOneWidget);
+    scroll.jumpTo(scroll.position.maxScrollExtent / 2);
+    await tester.pumpAndSettle();
+    final middle = find.text('展开指纹').hitTestable().first;
+    final origin = tester.getTopLeft(middle);
+    await tester.tap(middle);
+    await tester.pumpAndSettle();
+    final collapse = find.text('收起指纹').hitTestable();
+    expect(tester.getTopLeft(collapse), origin);
+    await tester.tap(collapse);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(middle), origin);
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(toggle(599, '收起指纹'), findsOneWidget);
+    expect(find.text('${fingerprint}599'), findsOneWidget);
+    await tester.tap(toggle(599, '收起指纹'));
+    await tester.pumpAndSettle();
+    expect(toggle(599, '展开指纹'), findsOneWidget);
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle(100, '收起指纹'));
+    await tester.pumpAndSettle();
+    await showList(390, 1.5);
+    expect(
+      tester.getSize(row(102)).height,
+      greaterThan(tester.getSize(row(101)).height),
+    );
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(toggle(599, '展开指纹'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: row(599),
+        matching: find.byType(SliverPrototypeExtentList),
+      ),
+      findsOneWidget,
+    );
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(row(102));
+    await tester.pumpAndSettle();
+    await tester.tap(toggle(102, '展开指纹'));
+    await tester.pumpAndSettle();
+    expect(find.text('${fingerprint}102'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('安全页可筛选并确认移除信任，设置中也可查看快捷键和迁移入口', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
@@ -351,6 +498,22 @@ Host fail-inner
     await tester.pumpAndSettle();
     openSettingsPage(tab: SettingsTab.security);
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('trusted-host-protocol')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('RDP').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(find.text('ssh.test:22'), findsNothing);
+    expect(find.text('rdp.test:3389'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('移除信任').hitTestable().first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(await repository.listAll(), hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('trusted-host-protocol')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全部').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(find.text('ssh.test:22'), findsOneWidget);
     await tester.enterText(
       find.byKey(const ValueKey('trusted-host-search')),
       '3389',

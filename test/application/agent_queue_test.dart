@@ -164,6 +164,45 @@ void main() {
     });
   }
 
+  test('连续排队只发布完整消息序列，续写置顶时保留创建时间和其他摘要', () async {
+    final app = await _App.create(FakeAiConnect((_) => openAiReply('answer')));
+    final agent = app.agent;
+    await agent.send('old');
+    await agent.historySaved;
+    final old = agent.conversations.single;
+    agent.clear();
+    await agent.send('other');
+    await agent.historySaved;
+    final other = agent.conversations.first;
+    expect(await agent.openConversation(old.id), isTrue);
+    final sizes = <int>[];
+    final entries = agent.entries.listen((list) {
+      sizes.add(list.length);
+      expect(list.toSet().length, list.length);
+    });
+    final summaries = <List<String>>[];
+    final changes = agent.conversations.listen((list) {
+      summaries.add([for (final item in list) item.id]);
+    });
+    addTearDown(entries.cancel);
+    addTearDown(changes.cancel);
+    final sends = [for (var i = 0; i < 32; i++) agent.send('q$i')];
+    expect(agent.queuedCount, 31);
+    await Future.wait(sends);
+    await agent.historySaved;
+    expect(sizes, [for (var i = 3; i <= 66; i++) i]);
+    expect(summaries, hasLength(64));
+    expect(summaries, everyElement(equals([old.id, other.id])));
+    expect(agent.queuedCount, 0);
+    expect(agent.conversations.first.createdAt, old.createdAt);
+    expect(agent.conversations.last, same(other));
+    expect(app.history.items[old.id]!.messages.map((item) => item.text), [
+      'old',
+      'answer',
+      for (var i = 0; i < 32; i++) ...['q$i', 'answer'],
+    ]);
+  });
+
   test('排队时固定模型、模式、会话和标签，执行时读取最新会话输出', () async {
     final first = Completer<Response<dynamic>>();
     var count = 0;

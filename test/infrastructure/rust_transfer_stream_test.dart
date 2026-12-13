@@ -110,4 +110,37 @@ void main() {
     await input.close();
     expect(cancellations, 1);
   });
+
+  test('取消等待原生确认期间保持进度端口打开并丢弃迟到的事件', () async {
+    final input = StreamController<rust.TransferProgress>();
+    final cleanup = Completer<void>();
+    final observed = <Object>[];
+    final subscription = rustTransferStream(
+      input.stream,
+      cancel: () => cleanup.future,
+    ).listen(observed.add, onError: observed.add);
+    final cancelled = subscription.cancel();
+    expect(input.hasListener, isTrue);
+    input.add(progress(3, 10));
+    input.addError(AnyhowException('传输已取消'));
+    await Future<void>.delayed(Duration.zero);
+    expect(input.hasListener, isTrue);
+    cleanup.complete();
+    await cancelled;
+    expect(input.hasListener, isFalse);
+    expect(observed, isEmpty);
+    await input.close();
+  });
+
+  test('原生取消失败时仍关闭订阅并保留错误', () async {
+    final input = StreamController<rust.TransferProgress>();
+    final failure = StateError('cancel failed');
+    final subscription = rustTransferStream(
+      input.stream,
+      cancel: () async => throw failure,
+    ).listen((_) {});
+    await expectLater(subscription.cancel(), throwsA(same(failure)));
+    expect(input.hasListener, isFalse);
+    await input.close();
+  });
 }

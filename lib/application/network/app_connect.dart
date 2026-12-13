@@ -336,7 +336,7 @@ class _FastBodyGetHttpClient extends GetHttpClient {
 class _ProxySlot {
   _ProxySlot(this.client, this.bridge);
 
-  final GetHttpClient client;
+  final _FastBodyGetHttpClient client;
   final ProxyHttpBridge? bridge;
 
   void close() {
@@ -345,11 +345,6 @@ class _ProxySlot {
       unawaited(bridge!.close());
     }
   }
-}
-
-class _SlotRecord {
-  _SlotRecord(this.future);
-  final Future<_ProxySlot> future;
 }
 
 class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
@@ -378,36 +373,25 @@ class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
   final bool allowAutoSignedCert;
   final List<TrustedCertificate>? trustedCertificates;
   final bool withCredentials;
-  final _slots = <String, _SlotRecord>{};
+  final _slots = <String, Future<_ProxySlot>>{};
   bool _closed = false;
 
-  Future<GetHttpClient> _delegateFor(
+  Future<_FastBodyGetHttpClient> _delegateFor(
     String? url,
     Map<String, dynamic>? query,
   ) async {
     final target = createUri(url, query);
     final endpoint = await proxyResolver.resolve(target);
-    if (_closed) return this;
-    if (endpoint == null) return this;
+    if (_closed || endpoint == null) return this;
 
     final key = endpoint.cacheKey;
-    final existing = _slots[key];
-    if (existing != null) {
-      return (await existing.future).client;
-    }
-
-    final future = _createSlot(endpoint);
-    _slots[key] = _SlotRecord(future);
+    final future = _slots.putIfAbsent(key, () => _createSlot(endpoint));
     try {
       final slot = await future;
-      if (_closed) {
-        slot.close();
-        _slots.remove(key);
-        return this;
-      }
-      return slot.client;
+      // close() 也会释放仍在创建中的槽位。
+      return _closed ? this : slot.client;
     } on Object {
-      _slots.remove(key);
+      if (identical(_slots[key], future)) unawaited(_slots.remove(key));
       rethrow;
     }
   }
@@ -453,17 +437,8 @@ class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
     ResponseInterceptor<T>? responseInterceptor,
   }) async {
     final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.get<T>(
-        url,
-        headers: headers,
-        contentType: contentType,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-      );
-    }
-    return client.get<T>(
+    final send = identical(client, this) ? super.get<T> : client.get<T>;
+    return send(
       url,
       headers: headers,
       contentType: contentType,
@@ -473,9 +448,11 @@ class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
     );
   }
 
+  // post / put / patch / request 均经由这里选择客户端，再按同一路径编码和发送。
   @override
-  Future<Response<T>> post<T>(
-    String? url, {
+  Future<Response<T>> _sendWithBody<T>(
+    String? url,
+    String method, {
     dynamic body,
     String? contentType,
     Map<String, String>? headers,
@@ -485,92 +462,12 @@ class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
     Progress? uploadProgress,
   }) async {
     final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.post<T>(
-        url,
-        body: body,
-        contentType: contentType,
-        headers: headers,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-        uploadProgress: uploadProgress,
-      );
-    }
-    return client.post<T>(
+    final send = identical(client, this)
+        ? super._sendWithBody<T>
+        : client._sendWithBody<T>;
+    return send(
       url,
-      body: body,
-      contentType: contentType,
-      headers: headers,
-      query: query,
-      decoder: decoder,
-      responseInterceptor: responseInterceptor,
-      uploadProgress: uploadProgress,
-    );
-  }
-
-  @override
-  Future<Response<T>> put<T>(
-    String url, {
-    dynamic body,
-    String? contentType,
-    Map<String, String>? headers,
-    Map<String, dynamic>? query,
-    Decoder<T>? decoder,
-    ResponseInterceptor<T>? responseInterceptor,
-    Progress? uploadProgress,
-  }) async {
-    final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.put<T>(
-        url,
-        body: body,
-        contentType: contentType,
-        headers: headers,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-        uploadProgress: uploadProgress,
-      );
-    }
-    return client.put<T>(
-      url,
-      body: body,
-      contentType: contentType,
-      headers: headers,
-      query: query,
-      decoder: decoder,
-      responseInterceptor: responseInterceptor,
-      uploadProgress: uploadProgress,
-    );
-  }
-
-  @override
-  Future<Response<T>> patch<T>(
-    String url, {
-    dynamic body,
-    String? contentType,
-    Map<String, String>? headers,
-    Map<String, dynamic>? query,
-    Decoder<T>? decoder,
-    ResponseInterceptor<T>? responseInterceptor,
-    Progress? uploadProgress,
-  }) async {
-    final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.patch<T>(
-        url,
-        body: body,
-        contentType: contentType,
-        headers: headers,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-        uploadProgress: uploadProgress,
-      );
-    }
-    return client.patch<T>(
-      url,
+      method,
       body: body,
       contentType: contentType,
       headers: headers,
@@ -591,72 +488,22 @@ class _ProxiedGetHttpClient extends _FastBodyGetHttpClient {
     ResponseInterceptor<T>? responseInterceptor,
   }) async {
     final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.delete<T>(
-        url,
-        headers: headers,
-        contentType: contentType,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-      );
-    }
-    return client.delete<T>(
+    final send = identical(client, this) ? super.delete<T> : client.delete<T>;
+    return send(
       url,
       headers: headers,
       contentType: contentType,
       query: query,
       decoder: decoder,
       responseInterceptor: responseInterceptor,
-    );
-  }
-
-  @override
-  Future<Response<T>> request<T>(
-    String url,
-    String method, {
-    dynamic body,
-    String? contentType,
-    Map<String, String>? headers,
-    Map<String, dynamic>? query,
-    Decoder<T>? decoder,
-    ResponseInterceptor<T>? responseInterceptor,
-    Progress? uploadProgress,
-  }) async {
-    final client = await _delegateFor(url, query);
-    if (identical(client, this)) {
-      return super.request<T>(
-        url,
-        method,
-        body: body,
-        contentType: contentType,
-        headers: headers,
-        query: query,
-        decoder: decoder,
-        responseInterceptor: responseInterceptor,
-        uploadProgress: uploadProgress,
-      );
-    }
-    return client.request<T>(
-      url,
-      method,
-      body: body,
-      contentType: contentType,
-      headers: headers,
-      query: query,
-      decoder: decoder,
-      responseInterceptor: responseInterceptor,
-      uploadProgress: uploadProgress,
     );
   }
 
   @override
   void close() {
     _closed = true;
-    for (final record in _slots.values.toList()) {
-      unawaited(
-        record.future.then((slot) => slot.close(), onError: (Object _) {}),
-      );
+    for (final slot in _slots.values) {
+      unawaited(slot.then((s) => s.close(), onError: (Object _) {}));
     }
     _slots.clear();
     super.close();

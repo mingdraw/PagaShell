@@ -60,13 +60,13 @@ class _Transfer extends ConfigurationTransfer {
   }
 
   @override
-  bool isEncrypted(Uint8List bytes) => encryptedFile;
-
-  @override
   Future<ConnectionConfiguration> readFile(
     Uint8List bytes, [
     String? password,
   ]) async {
+    if (encryptedFile && password == null) {
+      throw const ConfigurationPasswordRequired();
+    }
     reads++;
     importedPassword = password;
     if (failure case final error?) throw error;

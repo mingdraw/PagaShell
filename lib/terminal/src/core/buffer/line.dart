@@ -30,13 +30,13 @@ class BufferLine with IndexedItem {
   Uint32List _data;
   Map<int, String> _clusters = const {};
   bool isWrapped = false;
-  final _anchors = <CellAnchor>[];
+  List<CellAnchor>? _anchors;
 
   int get length => _length;
   int get storedColumns => _data.length ~/ 4;
   Uint32List get data => _data;
 
-  /// 内容版本，每次 [update] 递增；绘制层据此判断行缓存是否失效。
+  /// 行内容变化时递增，绘制和查找共用这个版本。
   int get version => _version;
   int _version = 0;
   int getContent(int index) {
@@ -52,6 +52,27 @@ class BufferLine with IndexedItem {
         !_clusters.containsKey(index);
   }
 
+  // 终端程序可能反复覆盖同一行。单元格还包含颜色、样式和字符宽度，
+  // 仅比较可复制的文本会漏掉这些变化。
+  bool sameContents(TerminalLine line, int columns) {
+    final cells = line.cells;
+    if (_length != columns ||
+        isWrapped != line.wrapped ||
+        _data.length != cells.length ||
+        _clusters.length != line.clusters.length) {
+      return false;
+    }
+    // 从末尾开始，输入回显和进度变化通常只修改行尾。
+    for (var i = cells.length - 1; i >= 0; i--) {
+      if (_data[i] != cells[i]) return false;
+    }
+    if (_clusters.isEmpty) return true;
+    for (final column in _clusters.keys) {
+      if (_clusters[column] != line.clusters[column]) return false;
+    }
+    return true;
+  }
+
   void update(TerminalLine update, int columns) {
     _length = columns;
     // 帧数据只读且每帧新分配，直接持有，不再复制一份。
@@ -59,6 +80,7 @@ class BufferLine with IndexedItem {
     _clusters = update.clusters;
     isWrapped = update.wrapped;
     _cachedText = null;
+    _simpleColumns = 0;
     _version++;
   }
 
@@ -81,6 +103,7 @@ class BufferLine with IndexedItem {
   }
 
   String? _cachedText;
+  int _simpleColumns = 0;
 
   String getText([int? from, int? to]) {
     final start = (from ?? 0).clamp(0, length);
@@ -88,36 +111,34 @@ class BufferLine with IndexedItem {
     if (start == 0 && end == length && _cachedText != null) return _cachedText!;
     final storedEnd = end.clamp(0, storedColumns);
     final text = StringBuffer();
-    final clusters = _clusters;
-    if (clusters.isEmpty) {
-      for (var i = start; i < storedEnd; i++) {
-        final content = _data[i * 4 + 3];
-        final codepoint = content & CellContent.codepointMask;
-        if (codepoint != 0 && i + (content >> CellContent.widthShift) <= end) {
-          text.writeCharCode(codepoint);
-        }
-      }
-    } else {
-      for (var i = start; i < storedEnd; i++) {
-        final content = _data[i * 4 + 3];
-        final codepoint = content & CellContent.codepointMask;
-        if (codepoint != 0 && i + (content >> CellContent.widthShift) <= end) {
-          final cluster = clusters[i];
-          if (cluster != null) {
-            text.write(cluster);
-          } else {
-            text.writeCharCode(codepoint);
-          }
-        }
+    final clusters = _clusters.isEmpty ? null : _clusters;
+    var simple = 0;
+    for (var i = start; i < storedEnd; i++) {
+      final content = _data[i * 4 + 3];
+      final codepoint = content & CellContent.codepointMask;
+      final width = content >> CellContent.widthShift;
+      if (codepoint == 0 || i + width > end) continue;
+      final cluster = clusters?[i];
+      if (cluster != null) {
+        text.write(cluster);
+      } else {
+        text.writeCharCode(codepoint);
+        if (i == simple && width == 1 && codepoint <= 0xffff) simple++;
       }
     }
     final result = text.toString();
-    if (start == 0 && end == length) _cachedText = result;
+    if (start == 0 && end == length) {
+      _cachedText = result;
+      _simpleColumns = simple;
+    }
     return result;
   }
 
   /// Maps a UTF-16 match boundary back to the terminal cell grid.
   int columnForTextOffset(int offset, {bool exclusive = false}) {
+    // In the initial run of one-unit, one-column characters the offsets agree.
+    final index = exclusive ? offset - 1 : offset;
+    if (index >= 0 && index < _simpleColumns) return offset;
     var units = 0;
     final stored = storedColumns;
     for (var index = 0; index < stored; index++) {
@@ -137,14 +158,16 @@ class BufferLine with IndexedItem {
 
   CellAnchor createAnchor(int offset) {
     final anchor = CellAnchor(offset, owner: this);
-    _anchors.add(anchor);
+    (_anchors ??= []).add(anchor);
     return anchor;
   }
 
   void dispose() {
-    if (_anchors.isEmpty) return;
-    for (final anchor in List<CellAnchor>.of(_anchors)) {
-      anchor.dispose();
+    final anchors = _anchors;
+    if (anchors == null) return;
+    _anchors = null;
+    for (final anchor in anchors) {
+      anchor._owner = null;
     }
   }
 
@@ -172,7 +195,7 @@ class CellAnchor {
   bool get attached => _owner?.attached ?? false;
 
   void dispose() {
-    _owner?._anchors.remove(this);
+    _owner?._anchors?.remove(this);
     _owner = null;
   }
 

@@ -8,6 +8,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/proxy/clash_extension_script.dart';
+import '../../application/proxy/terminal_proxy_command.dart';
 import '../../application/proxy/v2ray_extension_config.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
@@ -27,11 +28,13 @@ import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/connect_flow.dart';
+import '../shell/session_presentation.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 import 'clash_extension_dialog.dart';
+import 'proxy_options.dart';
+import 'proxy_rule_editor.dart';
 import 'proxy_rule_preview_dialog.dart';
-import 'proxy_rules_batch_dialog.dart';
 import 'proxy_traffic_status.dart';
 import 'v2ray_extension_dialog.dart';
 
@@ -48,22 +51,6 @@ class DynamicProxyPanel extends StatefulWidget {
   State<DynamicProxyPanel> createState() => _DynamicProxyPanelState();
 }
 
-class _RuleEditor {
-  _RuleEditor(ProxyRule rule)
-    : type = rule.type,
-      value = TextEditingController(text: rule.value),
-      focusNode = FocusNode();
-  final key = UniqueKey();
-  ProxyRuleType type;
-  final TextEditingController value;
-  final FocusNode focusNode;
-
-  void dispose() {
-    value.dispose();
-    focusNode.dispose();
-  }
-}
-
 class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   final _form = GlobalKey<FormState>();
   late final GatewayController _gateways;
@@ -76,8 +63,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   late bool _tunEnabled;
   int _lastValidHttpPort = 18080;
   int _lastValidSocksPort = 1080;
-  List<_RuleEditor> _rules = [];
-  final _retired = <_RuleEditor>[];
+  List<ProxyRuleEditor> _rules = [];
   late String _saved;
   Timer? _timer;
   Future<Host?>? _pendingSave;
@@ -114,8 +100,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     _lastValidSocksPort = config.socks5Port;
     _http.text = '$_lastValidHttpPort';
     _socks.text = '$_lastValidSocksPort';
-    _retired.addAll(_rules);
-    _rules = config.rules.map(_RuleEditor.new).toList();
+    _rules.retire();
+    _rules = config.rules.map(ProxyRuleEditor.new).toList();
   }
 
   @override
@@ -153,7 +139,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     _socks.dispose();
     _ruleSearch.dispose();
     _rulesScroll.dispose();
-    for (final row in [..._rules, ..._retired]) {
+    for (final row in _rules) {
       row.dispose();
     }
     super.dispose();
@@ -206,7 +192,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       autoSystemProxy: _autoSystemProxy,
       chainSystemProxy: _chainSystemProxy,
       tunEnabled: _tunEnabled,
-      rules: _ruleDraft(),
+      rules: List.unmodifiable(_rules.draft),
     );
     config.validate();
     return config;
@@ -233,157 +219,38 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     SessionController controller, {
     required bool editable,
   }) => Obx(() {
-    final installation = controller.tunInstallation;
-    final installationAction = controller.tunInstallationAction;
-    final changing = installationAction != null;
-    final installed = installation == ProxyTunInstallation.installed;
-    final isUninstallAction = changing
-        ? installationAction == TunInstallationAction.uninstall
-        : installed;
-    final canEdit = editable && !changing;
-    final canChangeInstallation = canEdit && !controller.virtualAdapterInUse;
-    final showAction =
-        changing ||
-        (editable &&
-            installation != null &&
-            installation != ProxyTunInstallation.unavailable);
-    final (actionLabel, actionIcon) = switch (installation) {
-      ProxyTunInstallation.installed => ('卸载虚拟网卡'.tr, AppIcons.trash2),
-      ProxyTunInstallation.updateRequired => ('更新虚拟网卡'.tr, AppIcons.rotateCw),
-      _ => ('安装虚拟网卡'.tr, AppIcons.download),
-    };
-    final statusLabel = (switch (installationAction) {
-      TunInstallationAction.install => '正在安装虚拟网卡',
-      TunInstallationAction.update => '正在更新虚拟网卡',
-      TunInstallationAction.uninstall => '正在卸载虚拟网卡',
-      null => switch (installation) {
-        null => '正在检查虚拟网卡',
-        ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
-        ProxyTunInstallation.notInstalled => '虚拟网卡未安装',
-        ProxyTunInstallation.updateRequired => '虚拟网卡组件待更新',
-        ProxyTunInstallation.installed => '虚拟网卡已安装',
-      },
-    }).tr;
-    final tunHint = '虚拟网卡模式将接替系统全部流量'.tr;
-    return Wrap(
-      spacing: 16,
-      runSpacing: 6,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        shadcn.Checkbox(
-          key: const ValueKey('proxy-auto-system'),
-          state: _autoSystemProxy
-              ? shadcn.CheckboxState.checked
-              : shadcn.CheckboxState.unchecked,
-          onChanged: editable
-              ? (state) {
-                  setState(
-                    () => _autoSystemProxy =
-                        state == shadcn.CheckboxState.checked,
-                  );
-                  _changed();
-                }
-              : null,
-          trailing: Text('系统代理'.tr),
-        ),
-        if (_autoSystemProxy)
-          shadcn.Checkbox(
-            key: const ValueKey('proxy-chain-system'),
-            state: _chainSystemProxy
-                ? shadcn.CheckboxState.checked
-                : shadcn.CheckboxState.unchecked,
-            onChanged: editable
-                ? (state) {
-                    setState(
-                      () => _chainSystemProxy =
-                          state == shadcn.CheckboxState.checked,
-                    );
-                    _changed();
-                  }
-                : null,
-            trailing: Text('串联已有系统代理'.tr),
-          ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 6,
-          children: [
-            shadcn.Checkbox(
-              key: const ValueKey('proxy-tun'),
-              state: _tunEnabled
-                  ? shadcn.CheckboxState.checked
-                  : shadcn.CheckboxState.unchecked,
-              onChanged: canEdit && (_tunEnabled || (installed && _httpEnabled))
-                  ? (state) {
-                      setState(
-                        () =>
-                            _tunEnabled = state == shadcn.CheckboxState.checked,
-                      );
-                      _changed();
-                    }
-                  : null,
-              trailing: Text('虚拟网卡模式'.tr),
-            ),
-            shadcn.Tooltip(
-              key: const ValueKey('proxy-tun-help'),
-              tooltip: (_) => shadcn.TooltipContainer(child: Text(tunHint)),
-              child: AppIcon(
-                AppIcons.circleHelp,
-                size: 14,
-                semanticLabel: tunHint,
-              ),
-            ),
-          ],
-        ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (showAction)
-              AppIconButton(
-                key: ValueKey(
-                  isUninstallAction
-                      ? 'proxy-tun-uninstall'
-                      : 'proxy-tun-install',
-                ),
-                icon: changing
-                    ? const SizedBox.square(
-                        dimension: 16,
-                        child: shadcn.CircularProgressIndicator(
-                          strokeWidth: 1.8,
-                        ),
-                      )
-                    : AppIcon(actionIcon, size: 16),
-                semanticLabel: changing ? statusLabel : actionLabel,
-                tooltip: changing ? null : actionLabel,
-                onPressed: canChangeInstallation
-                    ? () => _changeTunInstallation(
-                        controller,
-                        install: !installed,
-                      )
-                    : null,
-              ),
-            Flexible(child: Text(statusLabel)),
-          ],
-        ),
-      ],
+    ValueChanged<bool>? update(ValueChanged<bool> apply) => !editable
+        ? null
+        : (value) {
+            apply(value);
+            _changed();
+          };
+    return proxyOptions(
+      context,
+      system: _autoSystemProxy,
+      chain: _chainSystemProxy,
+      tun: _tunEnabled,
+      http: _httpEnabled,
+      installation: controller.tunInstallation,
+      installationAction: controller.tunInstallationAction,
+      inUse: controller.virtualAdapterInUse,
+      onSystem: update((value) => _autoSystemProxy = value),
+      onChain: update((value) => _chainSystemProxy = value),
+      onTun: update((value) => _tunEnabled = value),
+      onInstall: !editable
+          ? null
+          : (install) => _changeTunInstallation(controller, install: install),
     );
   });
 
-  List<ProxyRule> _ruleDraft() => List.unmodifiable([
-    for (final row in _rules)
-      if (row.value.text.trim().isNotEmpty)
-        ProxyRule(type: row.type, value: row.value.text.trim()),
-  ]);
-
   void _addRule() {
-    final editor = _RuleEditor(
-      const ProxyRule(type: ProxyRuleType.domainSuffix, value: ''),
-    );
+    final editor = ProxyRuleEditor();
     setState(() {
       if (_ruleSearch.text.isNotEmpty) _ruleSearch.clear();
       _rules.add(editor);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || !_rules.contains(editor)) return;
       if (_rulesScroll.hasClients) {
         _rulesScroll.jumpTo(_rulesScroll.position.maxScrollExtent);
       }
@@ -392,13 +259,11 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   }
 
   Future<void> _showBatchEditor() async {
-    final updated = await AppNavigation.dialog<List<ProxyRule>>(
-      ProxyRulesBatchDialog(rules: _ruleDraft()),
-    );
+    final updated = await _rules.editBatch();
     if (updated == null || !mounted) return;
     setState(() {
-      _retired.addAll(_rules);
-      _rules = updated.map(_RuleEditor.new).toList();
+      _rules.retire();
+      _rules = updated.map(ProxyRuleEditor.new).toList();
       _ruleSearch.clear();
     });
     _changed();
@@ -527,52 +392,6 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     }
   }
 
-  String? _terminalProxyCommand(TargetPlatform platform) {
-    final httpPort = _httpEnabled ? int.tryParse(_http.text.trim()) : null;
-    final socksPort = _socksEnabled ? int.tryParse(_socks.text.trim()) : null;
-    final validHttp = httpPort != null && httpPort >= 1 && httpPort <= 65535
-        ? httpPort
-        : null;
-    final validSocks = socksPort != null && socksPort >= 1 && socksPort <= 65535
-        ? socksPort
-        : null;
-    if (validHttp == null && validSocks == null) return null;
-    if (platform == TargetPlatform.windows) {
-      final parts = <String>[
-        if (validHttp != null) ...[
-          '\$env:HTTP_PROXY="http://127.0.0.1:$validHttp"',
-          '\$env:HTTPS_PROXY="http://127.0.0.1:$validHttp"',
-        ],
-        if (validSocks != null)
-          '\$env:ALL_PROXY="socks5h://127.0.0.1:$validSocks"',
-      ];
-      return parts.join('; ');
-    }
-    final parts = <String>[
-      if (validHttp != null) ...[
-        'http_proxy=http://127.0.0.1:$validHttp',
-        'https_proxy=http://127.0.0.1:$validHttp',
-      ],
-      if (validSocks != null) 'all_proxy=socks5h://127.0.0.1:$validSocks',
-    ];
-    return 'export ${parts.join(' ')}';
-  }
-
-  List<(int, _RuleEditor)> _filteredRules() {
-    final query = _ruleSearch.text.trim().toLowerCase();
-    return [
-      for (var i = 0; i < _rules.length; i++)
-        if (query.isEmpty ||
-            _rules[i].focusNode.hasFocus ||
-            _rules[i].value.text.toLowerCase().contains(query) ||
-            proxyRuleTypeLabel(_rules[i].type).tr
-                .toLowerCase()
-                .contains(query) ||
-            _rules[i].type.name.toLowerCase().contains(query))
-          (i, _rules[i]),
-    ];
-  }
-
   Widget _protocol(
     String name,
     String scheme,
@@ -592,19 +411,9 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       child: Row(
         children: [
           Expanded(
-            child: shadcn.Checkbox(
-              state: selected
-                  ? shadcn.CheckboxState.checked
-                  : shadcn.CheckboxState.unchecked,
-              onChanged: editable
-                  ? (s) {
-                      setState(
-                        () => onChanged(s == shadcn.CheckboxState.checked),
-                      );
-                      _changed();
-                    }
-                  : null,
-              trailing: Text(
+            child: proxyCheckbox(
+              selected,
+              Text(
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -613,6 +422,12 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                   fontWeight: FontWeight.w500,
                 ),
               ),
+              editable
+                  ? (checked) {
+                      onChanged(checked);
+                      _changed();
+                    }
+                  : null,
             ),
           ),
           const SizedBox(width: 6),
@@ -808,58 +623,35 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
 
   Widget _ruleRow(
     int index,
-    _RuleEditor row, {
+    ProxyRuleEditor row, {
+    required List<AppSelectOption<ProxyRuleType>> options,
     required bool editable,
     required bool isLast,
     required double selectWidth,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final type = AppSelectField<ProxyRuleType>(
-      initialValue: row.type,
-      label: '匹配方式'.tr,
-      showLabel: false,
-      compact: true,
-      items: [
-        for (final t in ProxyRuleType.values)
-          AppSelectOption(value: t, child: Text(proxyRuleTypeLabel(t).tr)),
-      ],
-      onChanged: editable
+    final type = row.typeField(
+      options,
+      editable
           ? (t) {
-              if (t == null) return;
               setState(() => row.type = t);
-              if (row.value.text.trim().isNotEmpty) _changed();
+              if (row.text.isNotEmpty) _changed();
             }
           : null,
     );
-    final value = AppTextFormField(
-      key: const ValueKey('proxy-rule-value'),
-      controller: row.value,
-      focusNode: row.focusNode,
+    final value = ProxyRuleValue(
+      row,
       enabled: editable,
-      compact: true,
-      decoration: AppInputDecoration(
-        hintText: row.type == ProxyRuleType.ip
-            ? '10.0.0.0/16 / 2001:db8::/32'
-            : 'example.com',
-      ),
-      onFieldSubmitted: editable && isLast
-          ? (_) {
-              if (row.value.text.trim().isNotEmpty) _addRule();
-            }
-          : null,
-      validator: (value) {
-        if (value == null || value.trim().isEmpty) return null;
-        try {
-          ProxyRule(type: row.type, value: value).validate();
-        } on StateError catch (e) {
-          return e.message.toString().tr;
-        }
-        return null;
-      },
+      onSubmit: editable && isLast ? _addRule : null,
     );
-    return Padding(
+    return Container(
       key: row.key,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: isLast
+          ? null
+          : BoxDecoration(
+              border: Border(bottom: BorderSide(color: colors.border)),
+            ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -892,10 +684,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
               icon: const AppIcon(AppIcons.trash2, size: 14),
               onPressed: editable
                   ? () {
-                      setState(() {
-                        _rules.remove(row);
-                        _retired.add(row);
-                      });
+                      setState(() => _rules.remove(row));
+                      [row].retire();
                       _changed();
                     }
                   : null,
@@ -908,7 +698,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
 
   Widget _rulesToolbar({
     required bool editable,
-    required List<(int, _RuleEditor)> visible,
+    required List<(int, ProxyRuleEditor)> visible,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final hasQuery = _ruleSearch.text.trim().isNotEmpty;
@@ -947,53 +737,12 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
             ),
           ],
         ),
-        if (_rules.isNotEmpty)
-          SizedBox(
-            width: 136,
-            height: AppTheme.inputCompactMinHeight,
-            child: shadcn.TextField(
-              key: const ValueKey('proxy-rule-search'),
-              controller: _ruleSearch,
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              placeholder: Text(
-                '筛选规则'.tr,
-                style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-              ),
-              style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-              features: [
-                shadcn.InputFeature.leading(
-                  AppIcon(
-                    AppIcons.search,
-                    size: 13,
-                    color: colors.mutedForeground,
-                  ),
-                ),
-                if (_ruleSearch.text.isNotEmpty)
-                  shadcn.InputFeature.trailing(
-                    shadcn.WidgetStatesProvider.boundary(
-                      child: AppIconButton(
-                        key: const ValueKey('proxy-rule-search-clear'),
-                        semanticLabel: '清除筛选'.tr,
-                        icon: const AppIcon(AppIcons.x, size: 12),
-                        onPressed: _ruleSearch.clear,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        shadcn.OutlineButton(
-          onPressed: editable ? _addRule : null,
-          size: shadcn.ButtonSize.small,
-          leading: const AppIcon(AppIcons.plus, size: 14),
-          child: Text('添加规则'.tr),
-        ),
-        shadcn.OutlineButton(
-          key: const ValueKey('proxy-batch-rules'),
-          onPressed: editable ? () => unawaited(_showBatchEditor()) : null,
-          size: shadcn.ButtonSize.small,
-          leading: const AppIcon(AppIcons.squarePen, size: 13),
-          child: Text('批量编辑'.tr),
+        ...proxyRuleActions(
+          filter: _ruleSearch,
+          iconColor: colors.mutedForeground,
+          showFilter: _rules.isNotEmpty,
+          onAdd: editable ? _addRule : null,
+          onBatch: editable ? _showBatchEditor : null,
         ),
         shadcn.OutlineButton(
           key: const ValueKey('proxy-test-rules'),
@@ -1007,12 +756,18 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
 
   Widget _rulesTable({
     required bool editable,
-    required List<(int, _RuleEditor)> visible,
+    required List<(int, ProxyRuleEditor)> visible,
     required bool scrollInternally,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final allBlank =
-        _rules.isEmpty || _rules.every((row) => row.value.text.trim().isEmpty);
+    final hintStyle = TextStyle(fontSize: 12, color: colors.mutedForeground);
+    final headerStyle = hintStyle.copyWith(fontWeight: FontWeight.w500);
+    final directHint = Text(
+      '当前无匹配规则，所有流量将直连'.tr,
+      key: const ValueKey('proxy-empty-rules-hint'),
+      style: hintStyle,
+    );
+    final options = ProxyRuleEditor.options();
     return LayoutBuilder(
       builder: (context, constraints) {
         final selectWidth = constraints.maxWidth < 480 ? 116.0 : 128.0;
@@ -1026,112 +781,85 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 child: Text(
                   '#',
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                    color: colors.mutedForeground,
-                  ),
+                  style: headerStyle.copyWith(fontSize: 11),
                 ),
               ),
               const SizedBox(width: 6),
               SizedBox(
                 width: selectWidth,
-                child: Text(
-                  '匹配方式'.tr,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: colors.mutedForeground,
-                  ),
-                ),
+                child: Text('匹配方式'.tr, style: headerStyle),
               ),
               const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '匹配内容'.tr,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: colors.mutedForeground,
-                  ),
-                ),
-              ),
+              Expanded(child: Text('匹配内容'.tr, style: headerStyle)),
               const SizedBox(width: 32),
             ],
           ),
         );
 
-        Widget buildRows() => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (allBlank && _rules.isNotEmpty)
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  border: Border(bottom: BorderSide(color: colors.border)),
-                ),
-                child: Text(
-                  '当前无匹配规则，所有流量将直连'.tr,
-                  key: const ValueKey('proxy-empty-rules-hint'),
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-                ),
+        final showHint = _rules.every((row) => row.text.isEmpty);
+        final count = visible.length + (showHint ? 1 : 0);
+        Widget buildRow(int position) {
+          if (showHint && position == 0) {
+            return Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: colors.border)),
               ),
-            for (var i = 0; i < visible.length; i++) ...[
-              if (i > 0) Container(height: 1, color: colors.border),
-              _ruleRow(
-                visible[i].$1,
-                visible[i].$2,
-                editable: editable,
-                isLast: i == visible.length - 1,
-                selectWidth: selectWidth,
-              ),
-            ],
-          ],
-        );
+              child: directHint,
+            );
+          }
+          final (index, row) = visible[showHint ? position - 1 : position];
+          return _ruleRow(
+            index,
+            row,
+            options: options,
+            editable: editable,
+            isLast: position == count - 1,
+            selectWidth: selectWidth,
+          );
+        }
 
         Widget body;
-        if (_rules.isEmpty) {
+        if (visible.isEmpty) {
           body = Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
             child: Center(
-              child: Text(
-                '当前无匹配规则，所有流量将直连'.tr,
-                key: const ValueKey('proxy-empty-rules-hint'),
-                style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-              ),
+              child: _rules.isEmpty
+                  ? directHint
+                  : Wrap(
+                      spacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text('没有匹配的规则'.tr, style: hintStyle),
+                        shadcn.OutlineButton(
+                          key: const ValueKey('proxy-rule-search-reset'),
+                          size: shadcn.ButtonSize.small,
+                          onPressed: _ruleSearch.clear,
+                          child: Text('清除筛选'.tr),
+                        ),
+                      ],
+                    ),
             ),
           );
-        } else if (visible.isEmpty) {
-          body = Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
-            child: Center(
-              child: Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    '没有匹配的规则'.tr,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                  shadcn.OutlineButton(
-                    key: const ValueKey('proxy-rule-search-reset'),
-                    size: shadcn.ButtonSize.small,
-                    onPressed: _ruleSearch.clear,
-                    child: Text('清除筛选'.tr),
-                  ),
-                ],
-              ),
+        } else if (scrollInternally && _rules.length > 24) {
+          // Keep small forms mounted for validation and keyboard traversal.
+          // Larger forms still validate the full draft in _read.
+          body = ListView.builder(
+            controller: _rulesScroll,
+            padding: EdgeInsets.zero,
+            itemCount: count,
+            itemBuilder: (_, i) => buildRow(i),
+            findChildIndexCallback: proxyRowLookup(
+              visible,
+              offset: showHint ? 1 : 0,
             ),
           );
         } else {
-          final rows = buildRows();
+          final rows = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: List.generate(count, buildRow),
+          );
           body = scrollInternally
               ? SingleChildScrollView(controller: _rulesScroll, child: rows)
               : rows;
@@ -1188,99 +916,65 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         session.phase == SessionPhase.hostKeyPending &&
         session.hostKeyReview != null;
     final visibleRules = _mode == ProxyMode.rule
-        ? _filteredRules()
-        : const <(int, _RuleEditor)>[];
+        ? _rules.filtered(_ruleSearch.text, keepFocused: true)
+        : const <(int, ProxyRuleEditor)>[];
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              const AppIcon(AppIcons.proxy, size: 18),
-              Text(
-                '动态代理'.tr,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              shadcn.OutlineBadge(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
+          WorkspaceCenter.proxy.panelHeading(
+            status.tr,
+            statusColor,
+            dotKey: const ValueKey('proxy-status-dot'),
+            trailing: Obx(() {
+              final host = _gateways.byId(session.host.id) ?? session.host;
+              final upstream = host.gatewayId == null
+                  ? null
+                  : describeGatewayChain(
+                      host.id,
+                      _gateways.hosts,
+                      upstreamOnly: true,
+                    );
+              return Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '关联网关：@name'.trParams({'name': host.name}),
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                  if (upstream != null)
                     Container(
-                      key: const ValueKey('proxy-status-dot'),
-                      width: 6,
-                      height: 6,
+                      key: const ValueKey('proxy-gateway-upstream-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1,
+                      ),
                       decoration: BoxDecoration(
-                        color: statusColor,
-                        shape: BoxShape.circle,
+                        color: colors.muted,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        upstream.error?.tr ??
+                            '经 @gateway'.trParams({'gateway': upstream.label}),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: upstream.error == null
+                              ? colors.mutedForeground
+                              : colors.destructive,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Text(status.tr),
-                  ],
-                ),
-              ),
-              Obx(() {
-                final host =
-                    _gateways.hosts.firstWhereOrNull(
-                      (h) => h.id == session.host.id,
-                    ) ??
-                    session.host;
-                final upstream = host.gatewayId == null
-                    ? null
-                    : describeGatewayChain(
-                        host.id,
-                        _gateways.hosts,
-                        upstreamOnly: true,
-                      );
-                return Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      '关联网关：@name'.trParams({'name': host.name}),
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.mutedForeground,
-                      ),
-                    ),
-                    if (upstream != null)
-                      Container(
-                        key: const ValueKey('proxy-gateway-upstream-badge'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: colors.muted,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          upstream.error?.tr ??
-                              '经 @gateway'.trParams({
-                                'gateway': upstream.label,
-                              }),
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: upstream.error == null
-                                ? colors.mutedForeground
-                                : colors.destructive,
-                          ),
-                        ),
-                      ),
-                  ],
-                );
-              }),
-            ],
+                ],
+              );
+            }),
           ),
           const SizedBox(height: 4),
           Text(
@@ -1351,71 +1045,47 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                     _mode == ProxyMode.rule &&
                     !showHostKey &&
                     constraints.maxHeight >= 280;
-                final configSection = _configSection(
-                  routingEditable: routingEditable,
-                  listenerEditable: listenerEditable,
+                late final rules = _rulesTable(
+                  editable: routingEditable,
+                  visible: visibleRules,
+                  scrollInternally: pinRulesLayout,
                 );
-                if (pinRulesLayout) {
-                  return Form(
-                    key: _form,
-                    onChanged: _changed,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        configSection,
-                        const SizedBox(height: 10),
+                final form = Form(
+                  key: _form,
+                  onChanged: _changed,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (showHostKey)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: HostKeyConfirmation(
+                            review: session.hostKeyReview!,
+                            onDecision: (trust) => controller.confirmHostKey(
+                              session.id,
+                              trust: trust,
+                            ),
+                          ),
+                        ),
+                      _configSection(
+                        routingEditable: routingEditable,
+                        listenerEditable: listenerEditable,
+                      ),
+                      if (_mode == ProxyMode.rule) ...[
+                        SizedBox(height: pinRulesLayout ? 10 : 12),
                         _rulesToolbar(
                           editable: routingEditable,
                           visible: visibleRules,
                         ),
                         const SizedBox(height: 8),
-                        Expanded(
-                          child: _rulesTable(
-                            editable: routingEditable,
-                            visible: visibleRules,
-                            scrollInternally: true,
-                          ),
-                        ),
+                        if (pinRulesLayout) Expanded(child: rules) else rules,
                       ],
-                    ),
-                  );
-                }
-                return SingleChildScrollView(
-                  child: Form(
-                    key: _form,
-                    onChanged: _changed,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (showHostKey)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: HostKeyConfirmation(
-                              review: session.hostKeyReview!,
-                              onDecision: (trust) => controller.confirmHostKey(
-                                session.id,
-                                trust: trust,
-                              ),
-                            ),
-                          ),
-                        configSection,
-                        if (_mode == ProxyMode.rule) ...[
-                          const SizedBox(height: 12),
-                          _rulesToolbar(
-                            editable: routingEditable,
-                            visible: visibleRules,
-                          ),
-                          const SizedBox(height: 8),
-                          _rulesTable(
-                            editable: routingEditable,
-                            visible: visibleRules,
-                            scrollInternally: false,
-                          ),
-                        ],
-                      ],
-                    ),
+                    ],
                   ),
                 );
+                return pinRulesLayout
+                    ? form
+                    : SingleChildScrollView(child: form);
               },
             ),
           ),
@@ -1425,7 +1095,13 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           Builder(
             builder: (context) {
               final platform = shadcn.Theme.of(context).platform;
-              final envCommand = _terminalProxyCommand(platform);
+              final envCommand = terminalProxyCommand(
+                windows: platform == TargetPlatform.windows,
+                httpPort: _httpEnabled ? int.tryParse(_http.text.trim()) : null,
+                socksPort: _socksEnabled
+                    ? int.tryParse(_socks.text.trim())
+                    : null,
+              );
               final needsCleanup = controller.proxyNeedsCleanup(session.id);
               final action = needsCleanup
                   ? shadcn.PrimaryButton(

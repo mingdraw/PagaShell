@@ -8,30 +8,29 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/proxy/clash_extension_script.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
+import '../../application/proxy/terminal_proxy_command.dart';
 import '../../application/proxy/v2ray_extension_config.dart';
-import '../../application/session/session_controller.dart'
-    show TunInstallationAction;
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
-import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/proxy_rule_preview.dart';
-import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
-import '../components/app_text_form_field.dart';
 import '../components/connection_tree_select_popup.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../shell/widgets/host_tree_drag.dart';
+import '../shell/session_presentation.dart';
+import '../shell/widgets/reorderable_host_card.dart';
 import '../theme/app_theme.dart';
 import 'clash_extension_dialog.dart';
+import 'proxy_options.dart';
+import 'proxy_rule_editor.dart';
 import 'proxy_rule_preview_dialog.dart';
-import 'proxy_rules_batch_dialog.dart';
+import 'proxy_traffic_status.dart';
 import 'v2ray_extension_dialog.dart';
 
 /// 全局「动态代理」单例面板：统一管理监听入口、系统代理、虚拟网卡及多网关规则分流。
@@ -189,64 +188,41 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
   }
 
   Future<void> _copyShellCommand(GlobalDynamicProxyConfig cfg) async {
-    final parts = <String>[];
-    if (Platform.isWindows) {
-      if (cfg.httpEnabled) {
-        parts.add(
-          r'$env:HTTP_PROXY="http://127.0.0.1:'
-          '${cfg.httpPort}"',
-        );
-        parts.add(
-          r'$env:HTTPS_PROXY="http://127.0.0.1:'
-          '${cfg.httpPort}"',
-        );
-      }
-      if (cfg.socks5Enabled) {
-        parts.add(
-          r'$env:ALL_PROXY="socks5h://127.0.0.1:'
-          '${cfg.socks5Port}"',
-        );
-      }
-    } else {
-      if (cfg.httpEnabled) {
-        parts.add('export http_proxy=http://127.0.0.1:${cfg.httpPort}');
-        parts.add('export https_proxy=http://127.0.0.1:${cfg.httpPort}');
-      }
-      if (cfg.socks5Enabled) {
-        parts.add('export all_proxy=socks5h://127.0.0.1:${cfg.socks5Port}');
-      }
-    }
-    if (parts.isEmpty) {
+    final command = terminalProxyCommand(
+      windows: Platform.isWindows,
+      httpPort: cfg.httpEnabled ? cfg.httpPort : null,
+      socksPort: cfg.socks5Enabled ? cfg.socks5Port : null,
+      multiline: true,
+    );
+    if (command == null) {
       AppNotice.error('请至少启用一种代理协议'.tr);
       return;
     }
-    await Clipboard.setData(ClipboardData(text: parts.join('\n')));
+    await Clipboard.setData(ClipboardData(text: command));
     if (mounted) AppNotice.success('已复制终端代理命令'.tr);
   }
 
-  Future<void> _openClashExport(GlobalDynamicProxyConfig cfg) async {
-    try {
-      final script = ClashExtensionScript.fromGlobalConfig(
-        cfg,
-        validGatewayIds: _controller.orderedGateways.map((g) => g.id),
-      );
-      await AppNavigation.dialog<void>(ClashExtensionDialog(script: script));
-    } on Object catch (err) {
-      if (mounted) AppNotice.error(_errorText(err));
-    }
-  }
-
-  Future<void> _openV2rayExport(GlobalDynamicProxyConfig cfg) async {
-    try {
-      final config = V2RayExtensionConfig.fromGlobalConfig(
-        cfg,
-        validGatewayIds: _controller.orderedGateways.map((g) => g.id),
-      );
-      await AppNavigation.dialog<void>(V2RayExtensionDialog(config: config));
-    } on Object catch (err) {
-      if (mounted) AppNotice.error(_errorText(err));
-    }
-  }
+  Future<void> _openExport(
+    GlobalDynamicProxyConfig cfg, {
+    required bool clash,
+  }) => _runAction(() {
+    final ids = _controller.orderedGateways.map((g) => g.id);
+    return AppNavigation.dialog<void>(
+      clash
+          ? ClashExtensionDialog(
+              script: ClashExtensionScript.fromGlobalConfig(
+                cfg,
+                validGatewayIds: ids,
+              ),
+            )
+          : V2RayExtensionDialog(
+              config: V2RayExtensionConfig.fromGlobalConfig(
+                cfg,
+                validGatewayIds: ids,
+              ),
+            ),
+    );
+  });
 
   Future<void> _openPreview() => AppNavigation.dialog<void>(
     GlobalProxyRulePreviewDialog(controller: _controller),
@@ -292,34 +268,15 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
   }
 
   void _moveGateway(String draggedId, String targetId, {required bool after}) {
-    if (draggedId == targetId) return;
-    final ids = [for (final g in _controller.orderedGateways) g.id];
-    final from = ids.indexOf(draggedId);
-    if (from < 0 || !ids.contains(targetId)) return;
-    final next = List<String>.of(ids);
-    final moved = next.removeAt(from);
-    final targetIndex = next.indexOf(targetId);
-    next.insert(after ? targetIndex + 1 : targetIndex, moved);
-    var changed = false;
-    for (var i = 0; i < ids.length; i++) {
-      if (ids[i] != next[i]) {
-        changed = true;
-        break;
-      }
+    final next = reorderedHostIds(
+      _controller.orderedGateways,
+      draggedId,
+      targetId,
+      after: after,
+    );
+    if (next != null) {
+      unawaited(_runAction(() => _controller.reorderGateways(next)));
     }
-    if (!changed) return;
-    unawaited(_runAction(() => _controller.reorderGateways(next)));
-  }
-
-  String _formatBytes(num bytes) {
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    var unit = 0;
-    var value = bytes.toDouble();
-    while (value >= 1024 && unit < units.length - 1) {
-      value /= 1024;
-      unit++;
-    }
-    return '${value.toStringAsFixed(unit == 0 ? 0 : 1)} ${units[unit]}';
   }
 
   String _errorText(Object err) => switch (err) {
@@ -339,7 +296,8 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
       final running = phase == GlobalProxyPhase.running;
       final stopped = phase == GlobalProxyPhase.stopped;
       final listenerEditable = stopped && !_controller.needsRestoreCleanup;
-      final gateways = _controller.orderedGateways;
+      final configured = _controller.configuredGateways;
+      final gateways = [for (final item in configured) item.host];
       final conflicts = _controller.ruleConflicts;
       final conflictsByGateway = <String, Map<int, ProxyRuleConflict>>{};
       for (final conflict in conflicts) {
@@ -355,6 +313,83 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
               GlobalProxyPhase.stopping => ('正在停止'.tr, StatusColors.connecting),
               GlobalProxyPhase.stopped => ('未启用'.tr, StatusColors.closed),
             };
+
+      final cards = <Widget>[];
+      for (final (index, item) in configured.indexed) {
+        final host = item.host;
+        final cardKey = _cardKeys.putIfAbsent(host.id, GlobalKey.new);
+        final enabled = cfg.mode == ProxyMode.global
+            ? cfg.globalGatewayId == host.id
+            : item.entry.enabled;
+        final upstream = _controller.upstreamChainOf(host);
+        cards.add(
+          _GatewayProxyCard(
+            key: ValueKey(host.id),
+            cardKey: cardKey,
+            host: host,
+            upstreamGatewayLabel: upstream == null
+                ? null
+                : upstream.error?.tr ??
+                      '经 @gateway'.trParams({'gateway': upstream.label}),
+            rules: item.entry.rules,
+            index: index,
+            total: gateways.length,
+            mode: cfg.mode,
+            enabled: enabled,
+            proxyRunning: running,
+            runtime: _controller.runtimeOf(
+              host.id,
+              includeTrafficUpdates: false,
+            ),
+            expanded: _expandedGateways.contains(host.id),
+            conflicts: conflictsByGateway[host.id] ?? const {},
+            onToggleExpand: () => setState(() {
+              if (!_expandedGateways.remove(host.id)) {
+                _expandedGateways.add(host.id);
+              }
+            }),
+            onToggleEnabled: (next) {
+              if (cfg.mode == ProxyMode.global) {
+                unawaited(
+                  _runAction(
+                    () => _controller.setRoutingMode(
+                      ProxyMode.global,
+                      globalGatewayId: host.id,
+                    ),
+                  ),
+                );
+              } else {
+                unawaited(
+                  _runAction(
+                    () => _controller.setGatewayEnabled(host.id, next),
+                  ),
+                );
+              }
+            },
+            onReconnect: () => unawaited(
+              _runAction(() => _controller.reconnectGateway(host.id)),
+            ),
+            onRemove: () => _handleRemoveGateway(host.id),
+            dragging: _draggingGatewayId == host.id,
+            onDragStarted: () => setState(() => _draggingGatewayId = host.id),
+            onDragEnded: () {
+              if (mounted && _draggingGatewayId == host.id) {
+                setState(() => _draggingGatewayId = null);
+              }
+            },
+            onAcceptDrop: (draggedId, {required after}) =>
+                _moveGateway(draggedId, host.id, after: after),
+            onAcceptSidebarDrop: (gatewayId, {required after}) =>
+                _handleAddGateway(
+                  gatewayId,
+                  insertAt: after ? index + 1 : index,
+                ),
+            onRulesChanged: (rules) => _runAction(
+              () => _controller.updateGatewayRules(host.id, rules),
+            ),
+          ),
+        );
+      }
 
       return Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -388,157 +423,11 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             ),
             const SizedBox(height: 8),
             Expanded(
-              child: DragTarget<HostTreeItem>(
-                key: const ValueKey('global-proxy-sidebar-drop-zone'),
-                onWillAcceptWithDetails: (details) =>
-                    details.data is GatewayProxyDrag,
-                onAcceptWithDetails: (details) {
-                  if (details.data is GatewayProxyDrag) {
-                    _handleAddGateway(details.data.id);
-                  }
-                },
-                builder: (context, candidates, _) {
-                  final droppingFromSidebar = candidates.isNotEmpty;
-                  if (gateways.isEmpty) {
-                    return _buildEmptyGateways(
-                      colors,
-                      dropping: droppingFromSidebar,
-                    );
-                  }
-                  return Container(
-                    decoration: droppingFromSidebar
-                        ? BoxDecoration(
-                            border: Border.all(
-                              color: colors.primary,
-                              width: 1.5,
-                            ),
-                            borderRadius: BorderRadius.circular(8),
-                          )
-                        : null,
-                    child: SingleChildScrollView(
-                      controller: _scroll,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 8,
-                        children: [
-                          for (var index = 0; index < gateways.length; index++)
-                            () {
-                              final host = gateways[index];
-                              final cardKey = _cardKeys.putIfAbsent(
-                                host.id,
-                                GlobalKey.new,
-                              );
-                              final enabled = cfg.mode == ProxyMode.global
-                                  ? cfg.globalGatewayId == host.id
-                                  : cfg.enabledGatewayIds.contains(host.id);
-                              final upstream = _controller.upstreamChainOf(
-                                host,
-                              );
-                              return _GatewayProxyCard(
-                                key: ValueKey('global-proxy-gw-${host.id}'),
-                                cardKey: cardKey,
-                                host: host,
-                                upstreamGatewayLabel: upstream == null
-                                    ? null
-                                    : upstream.error?.tr ??
-                                          '经 @gateway'.trParams({
-                                            'gateway': upstream.label,
-                                          }),
-                                rules: _controller.rulesOf(host.id),
-                                index: index,
-                                total: gateways.length,
-                                mode: cfg.mode,
-                                enabled: enabled,
-                                proxyRunning: running,
-                                runtime: _controller.runtimeOf(host.id),
-                                expanded: _expandedGateways.contains(host.id),
-                                conflicts:
-                                    conflictsByGateway[host.id] ?? const {},
-                                onToggleExpand: () => setState(() {
-                                  if (!_expandedGateways.remove(host.id)) {
-                                    _expandedGateways.add(host.id);
-                                  }
-                                }),
-                                onToggleEnabled: (next) {
-                                  if (cfg.mode == ProxyMode.global) {
-                                    unawaited(
-                                      _runAction(
-                                        () => _controller.setRoutingMode(
-                                          ProxyMode.global,
-                                          globalGatewayId: host.id,
-                                        ),
-                                      ),
-                                    );
-                                  } else {
-                                    unawaited(
-                                      _runAction(
-                                        () => _controller.setGatewayEnabled(
-                                          host.id,
-                                          next,
-                                        ),
-                                      ),
-                                    );
-                                  }
-                                },
-                                onReconnect: () => unawaited(
-                                  _runAction(
-                                    () => _controller.reconnectGateway(host.id),
-                                  ),
-                                ),
-                                onRemove: () => _handleRemoveGateway(host.id),
-                                dragging: _draggingGatewayId == host.id,
-                                onDragStarted: () => setState(
-                                  () => _draggingGatewayId = host.id,
-                                ),
-                                onDragEnded: () {
-                                  if (mounted &&
-                                      _draggingGatewayId == host.id) {
-                                    setState(() => _draggingGatewayId = null);
-                                  }
-                                },
-                                onAcceptDrop: (draggedId, {required after}) =>
-                                    _moveGateway(
-                                      draggedId,
-                                      host.id,
-                                      after: after,
-                                    ),
-                                onAcceptSidebarDrop:
-                                    (gatewayId, {required after}) =>
-                                        _handleAddGateway(
-                                          gatewayId,
-                                          insertAt: after ? index + 1 : index,
-                                        ),
-                                onRulesChanged: (rules) => _runAction(
-                                  () => _controller.updateGatewayRules(
-                                    host.id,
-                                    rules,
-                                  ),
-                                ),
-                              );
-                            }(),
-                          if (droppingFromSidebar)
-                            Container(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: colors.primary.withValues(alpha: 0.06),
-                                border: Border.all(color: colors.primary),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Text(
-                                '松开以加入动态代理'.tr,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: colors.primary,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
+              child: HostCardList(
+                controller: _scroll,
+                gateway: true,
+                onDrop: _handleAddGateway,
+                cards: cards,
               ),
             ),
           ],
@@ -569,52 +458,27 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
           alignment: WrapAlignment.spaceBetween,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                const AppIcon(AppIcons.proxy, size: 18),
-                Text(
-                  '动态代理'.tr,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                shadcn.OutlineBadge(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        key: const ValueKey('global-proxy-status-dot'),
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: statusColor,
-                          shape: BoxShape.circle,
+            WorkspaceCenter.proxy.panelHeading(
+              statusLabel,
+              statusColor,
+              dotKey: const ValueKey('global-proxy-status-dot'),
+              trailing: running
+                  ? DefaultTextStyle.merge(
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                      child: Obx(
+                        () => Text(
+                          '↑ ${proxyBytes(_controller.sendBytesPerSecond.value)}/s '
+                          '(${proxyBytes(_controller.totalSentBytes.value)}) · '
+                          '↓ ${proxyBytes(_controller.receiveBytesPerSecond.value)}/s '
+                          '(${proxyBytes(_controller.totalReceivedBytes.value)})',
                         ),
                       ),
-                      const SizedBox(width: 6),
-                      Text(statusLabel),
-                    ],
-                  ),
-                ),
-                if (running)
-                  DefaultTextStyle.merge(
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.mutedForeground,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                    child: Text(
-                      '↑ ${_formatBytes(_controller.sendBytesPerSecond.value)}/s '
-                      '(${_formatBytes(_controller.totalSentBytes.value)}) · '
-                      '↓ ${_formatBytes(_controller.receiveBytesPerSecond.value)}/s '
-                      '(${_formatBytes(_controller.totalReceivedBytes.value)})',
-                    ),
-                  ),
-              ],
+                    )
+                  : null,
             ),
             Wrap(
               spacing: 8,
@@ -670,43 +534,14 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     required List<Host> gateways,
     required bool listenerEditable,
   }) {
-    final installation = _controller.tunInstallation.value;
-    final installationAction = _controller.tunInstallationAction.value;
-    final changingInstall = installationAction != null;
-    final installed = installation == ProxyTunInstallation.installed;
-    final canChangeInstall =
-        !changingInstall &&
-        !_controller.virtualAdapterInUse &&
-        installation != null &&
-        installation != ProxyTunInstallation.unavailable;
-    final (installLabel, installIcon) = switch (installation) {
-      ProxyTunInstallation.installed => ('卸载虚拟网卡'.tr, AppIcons.trash2),
-      ProxyTunInstallation.updateRequired => ('更新虚拟网卡'.tr, AppIcons.rotateCw),
-      _ => ('安装虚拟网卡'.tr, AppIcons.download),
-    };
-    final tunStatusText = (switch (installationAction) {
-      TunInstallationAction.install => '正在安装虚拟网卡',
-      TunInstallationAction.update => '正在更新虚拟网卡',
-      TunInstallationAction.uninstall => '正在卸载虚拟网卡',
-      null => switch (installation) {
-        null => '正在检查虚拟网卡',
-        ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
-        ProxyTunInstallation.notInstalled => '虚拟网卡未安装',
-        ProxyTunInstallation.updateRequired => '虚拟网卡组件待更新',
-        ProxyTunInstallation.installed => '虚拟网卡已安装',
-      },
-    }).tr;
-
     final errors = <String>[
       ?_portError,
       ?_controller.error.value,
       ?_controller.systemProxyError.value,
       ?_controller.tunError.value,
     ];
-    const optionTextStyle = TextStyle(
-      fontSize: 13,
-      fontWeight: FontWeight.w500,
-    );
+    ValueChanged<bool> action(Future<void> Function(bool) apply) =>
+        (value) => unawaited(_runAction(() => apply(value)));
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -760,149 +595,28 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             ],
           ),
           Container(height: 1, color: colors.border),
-          Wrap(
-            spacing: 16,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 6,
-                children: [
-                  shadcn.Checkbox(
-                    key: const ValueKey('global-proxy-system-toggle'),
-                    state: cfg.autoSystemProxy
-                        ? shadcn.CheckboxState.checked
-                        : shadcn.CheckboxState.unchecked,
-                    onChanged:
-                        !_controller.hasSystemProxySupport ||
-                            _controller.systemProxyBusy
-                        ? null
-                        : (state) => unawaited(
-                            _runAction(
-                              () => _controller.setSystemProxyEnabled(
-                                state == shadcn.CheckboxState.checked,
-                              ),
-                            ),
-                          ),
-                    trailing: Text('系统代理'.tr, style: optionTextStyle),
-                  ),
-                  if (_controller.systemProxyBusy)
-                    const SizedBox.square(
-                      dimension: 13,
-                      child: shadcn.CircularProgressIndicator(strokeWidth: 1.8),
-                    ),
-                ],
-              ),
-              if (cfg.autoSystemProxy)
-                shadcn.Checkbox(
-                  key: const ValueKey('global-proxy-chain-toggle'),
-                  state: cfg.chainSystemProxy
-                      ? shadcn.CheckboxState.checked
-                      : shadcn.CheckboxState.unchecked,
-                  onChanged: _controller.systemProxyBusy
-                      ? null
-                      : (state) => unawaited(
-                          _runAction(
-                            () => _controller.setChainSystemProxy(
-                              state == shadcn.CheckboxState.checked,
-                            ),
-                          ),
-                        ),
-                  trailing: Text('串联已有系统代理'.tr, style: optionTextStyle),
-                ),
-              if (_controller.chainedUpstream.value case final upstream?)
-                Text(
-                  '已串联 @upstream'.trParams({
-                    'upstream': upstream.displaySummary,
-                  }),
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-                ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 6,
-                children: [
-                  shadcn.Checkbox(
-                    key: const ValueKey('global-proxy-tun-toggle'),
-                    state: cfg.tunEnabled
-                        ? shadcn.CheckboxState.checked
-                        : shadcn.CheckboxState.unchecked,
-                    onChanged:
-                        !_controller.hasTunSupport ||
-                            _controller.tunBusy ||
-                            changingInstall ||
-                            (!cfg.tunEnabled &&
-                                (!installed || !cfg.httpEnabled))
-                        ? null
-                        : (state) => unawaited(
-                            _runAction(
-                              () => _controller.setTunEnabled(
-                                state == shadcn.CheckboxState.checked,
-                              ),
-                            ),
-                          ),
-                    trailing: Text('虚拟网卡模式'.tr, style: optionTextStyle),
-                  ),
-                  if (_controller.tunBusy)
-                    const SizedBox.square(
-                      dimension: 13,
-                      child: shadcn.CircularProgressIndicator(strokeWidth: 1.8),
-                    ),
-                  shadcn.Tooltip(
-                    tooltip: (_) => shadcn.TooltipContainer(
-                      child: Text('虚拟网卡模式将接替系统全部流量'.tr),
-                    ),
-                    child: const AppIcon(AppIcons.circleHelp, size: 14),
-                  ),
-                ],
-              ),
-              if (_controller.hasTunSupport)
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  spacing: 4,
-                  children: [
-                    if (changingInstall ||
-                        (installation != null &&
-                            installation != ProxyTunInstallation.unavailable))
-                      AppIconButton(
-                        key: ValueKey(
-                          installed
-                              ? 'global-proxy-tun-uninstall'
-                              : 'global-proxy-tun-install',
-                        ),
-                        density: shadcn.ButtonDensity.compact,
-                        icon: changingInstall
-                            ? const SizedBox.square(
-                                dimension: 14,
-                                child: shadcn.CircularProgressIndicator(
-                                  strokeWidth: 1.8,
-                                ),
-                              )
-                            : AppIcon(installIcon, size: 14),
-                        semanticLabel: changingInstall
-                            ? tunStatusText
-                            : installLabel,
-                        tooltip: changingInstall ? null : installLabel,
-                        onPressed: canChangeInstall
-                            ? () => unawaited(
-                                _runAction(
-                                  () => _controller.changeTunInstallation(
-                                    install: !installed,
-                                  ),
-                                ),
-                              )
-                            : null,
-                      ),
-                    Text(
-                      tunStatusText,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.mutedForeground,
-                      ),
-                    ),
-                  ],
-                ),
-            ],
+          proxyOptions(
+            context,
+            global: true,
+            system: cfg.autoSystemProxy,
+            chain: cfg.chainSystemProxy,
+            tun: cfg.tunEnabled,
+            http: cfg.httpEnabled,
+            upstream: _controller.chainedUpstream.value?.displaySummary,
+            installation: _controller.tunInstallation.value,
+            installationAction: _controller.tunInstallationAction.value,
+            inUse: _controller.virtualAdapterInUse,
+            systemBusy: _controller.systemProxyBusy,
+            tunBusy: _controller.tunBusy,
+            hasTunSupport: _controller.hasTunSupport,
+            onSystem: _controller.hasSystemProxySupport
+                ? action(_controller.setSystemProxyEnabled)
+                : null,
+            onChain: action(_controller.setChainSystemProxy),
+            onTun: action(_controller.setTunEnabled),
+            onInstall: action(
+              (install) => _controller.changeTunInstallation(install: install),
+            ),
           ),
           Wrap(
             spacing: 8,
@@ -920,14 +634,14 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                 shadcn.OutlineButton(
                   key: const ValueKey('global-proxy-clash-export'),
                   size: shadcn.ButtonSize.small,
-                  onPressed: () => unawaited(_openClashExport(cfg)),
+                  onPressed: () => unawaited(_openExport(cfg, clash: true)),
                   leading: const AppIcon(AppIcons.code, size: 13),
                   child: Text('Clash 扩展脚本'.tr),
                 ),
                 shadcn.OutlineButton(
                   key: const ValueKey('global-proxy-v2ray-export'),
                   size: shadcn.ButtonSize.small,
-                  onPressed: () => unawaited(_openV2rayExport(cfg)),
+                  onPressed: () => unawaited(_openExport(cfg, clash: false)),
                   leading: const AppIcon(AppIcons.code, size: 13),
                   child: Text('v2rayN 扩展配置'.tr),
                 ),
@@ -957,18 +671,14 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     mainAxisSize: MainAxisSize.min,
     spacing: 6,
     children: [
-      shadcn.Checkbox(
-        key: checkboxKey,
-        state: enabled
-            ? shadcn.CheckboxState.checked
-            : shadcn.CheckboxState.unchecked,
-        onChanged: editable
-            ? (state) => onToggle(state == shadcn.CheckboxState.checked)
-            : null,
-        trailing: Text(
+      proxyCheckbox(
+        enabled,
+        Text(
           label,
           style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
         ),
+        editable ? onToggle : null,
+        key: checkboxKey,
       ),
       SizedBox(
         width: 72,
@@ -1105,6 +815,16 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     ),
   );
 
+  String _gatewayStatusLabel(bool running) {
+    final counts = _controller.gatewayCounts;
+    return running
+        ? '已连接 @connected / @enabled'.trParams({
+            'connected': '${counts.connected}',
+            'enabled': '${counts.total}',
+          })
+        : '已勾选 @count 个网关'.trParams({'count': '${counts.total}'});
+  }
+
   Widget _buildGatewaysHeader({
     required shadcn.ColorScheme colors,
     required GlobalDynamicProxyConfig cfg,
@@ -1133,14 +853,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
         ),
       if (cfg.mode == ProxyMode.rule && gateways.isNotEmpty)
         Text(
-          running
-              ? '已连接 @connected / @enabled'.trParams({
-                  'connected': '${_controller.connectedGatewayCount}',
-                  'enabled': '${_controller.activeRuleGateways.length}',
-                })
-              : '已勾选 @count 个网关'.trParams({
-                  'count': '${_controller.activeRuleGateways.length}',
-                }),
+          _gatewayStatusLabel(running),
           style: TextStyle(fontSize: 12, color: colors.mutedForeground),
         ),
       if (cfg.mode == ProxyMode.rule && gateways.length > 1)
@@ -1165,51 +878,6 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
           ),
         ),
     ],
-  );
-
-  Widget _buildEmptyGateways(
-    shadcn.ColorScheme colors, {
-    bool dropping = false,
-  }) => Center(
-    child: Container(
-      constraints: const BoxConstraints(maxWidth: 460),
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
-      decoration: BoxDecoration(
-        color: dropping
-            ? colors.primary.withValues(alpha: 0.06)
-            : AppTheme.surface(context),
-        border: Border.all(
-          color: dropping ? colors.primary : colors.border,
-          width: dropping ? 1.5 : 1,
-        ),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        spacing: 8,
-        children: [
-          AppIcon(
-            AppIcons.network,
-            size: 24,
-            color: dropping ? colors.primary : colors.mutedForeground,
-          ),
-          Text(
-            (dropping ? '松开以加入动态代理' : '从左侧「网关」栏拖拽网关到此处').tr,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-              color: dropping ? colors.primary : colors.foreground,
-            ),
-          ),
-          Text(
-            '也可点击上方「添加网关」选择已保存网关；代理规则统一保存在此页'.tr,
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-          ),
-        ],
-      ),
-    ),
   );
 }
 
@@ -1268,40 +936,30 @@ class _GatewayProxyCard extends StatefulWidget {
   State<_GatewayProxyCard> createState() => _GatewayProxyCardState();
 }
 
-class _EditableRuleRow {
-  _EditableRuleRow(ProxyRule rule)
-    : type = rule.type,
-      controller = TextEditingController(text: rule.value);
-
-  final key = UniqueKey();
-  ProxyRuleType type;
-  final TextEditingController controller;
-
-  void dispose() => controller.dispose();
-}
-
 class _GatewayProxyCardState extends State<_GatewayProxyCard> {
-  static const _dragFeedbackAnchor = Offset(16, 16);
-
   final _filter = TextEditingController();
-  List<_EditableRuleRow> _rows = [];
+  List<ProxyRuleEditor>? _draft;
+  List<ProxyRuleEditor> get _rows =>
+      _draft ??= widget.rules.map(ProxyRuleEditor.new).toList();
   Timer? _saveTimer;
   String? _ruleError;
-  bool _dirty = false;
-  bool? _dropAfter;
+  Object? _pendingEdit;
 
   @override
   void initState() {
     super.initState();
-    _loadRows(widget.rules);
     _filter.addListener(_onFilterChanged);
   }
 
   @override
   void didUpdateWidget(covariant _GatewayProxyCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_dirty && !_sameRules(oldWidget.rules, widget.rules)) {
-      _loadRows(widget.rules);
+    if (_draft != null &&
+        _pendingEdit == null &&
+        !ProxyRule.sameList(oldWidget.rules, widget.rules) &&
+        (_rows.length != widget.rules.length ||
+            !ProxyRule.sameList(_rows.draft, widget.rules))) {
+      _discardRows();
     }
   }
 
@@ -1310,7 +968,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     _saveTimer?.cancel();
     _filter.removeListener(_onFilterChanged);
     _filter.dispose();
-    for (final row in _rows) {
+    for (final row in _draft ?? const <ProxyRuleEditor>[]) {
       row.dispose();
     }
     super.dispose();
@@ -1320,80 +978,58 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     if (mounted) setState(() {});
   }
 
-  bool _sameRules(List<ProxyRule> a, List<ProxyRule> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].type != b[i].type || a[i].value != b[i].value) return false;
-    }
-    return true;
-  }
-
-  void _loadRows(List<ProxyRule> rules) {
-    for (final row in _rows) {
-      row.dispose();
-    }
-    _rows = [for (final rule in rules) _EditableRuleRow(rule)];
+  void _discardRows() {
+    _draft?.retire();
+    _draft = null;
     _ruleError = null;
   }
 
-  List<ProxyRule> _draftRules() => [
-    for (final row in _rows)
-      if (row.controller.text.trim().isNotEmpty)
-        ProxyRule(type: row.type, value: row.controller.text.trim()),
-  ];
-
   void _scheduleSave() {
     _saveTimer?.cancel();
-    setState(() {
-      _dirty = true;
-      _ruleError = null;
-    });
+    _pendingEdit = Object();
+    // 普通输入由当前文本框刷新。只有匹配结果或错误提示可能变化时才刷新卡片。
+    if (_ruleError != null || _filter.text.trim().isNotEmpty) {
+      setState(() => _ruleError = null);
+    }
     _saveTimer = Timer(const Duration(milliseconds: 400), _commitRules);
   }
 
   Future<void> _commitRules() async {
-    final draft = _draftRules();
+    final pending = _pendingEdit;
+    final draft = _rows.draft;
     try {
       for (final rule in draft) {
         rule.validate();
       }
       await widget.onRulesChanged(draft);
-      if (mounted) {
-        setState(() {
-          _dirty = false;
-          _ruleError = null;
-        });
-      }
+      if (mounted && pending == _pendingEdit) _pendingEdit = null;
     } on StateError catch (err) {
-      if (mounted) setState(() => _ruleError = err.message.tr);
+      if (mounted && pending == _pendingEdit) {
+        setState(() => _ruleError = err.message.tr);
+      }
     }
   }
 
   void _addRow() {
     setState(() {
-      _rows.add(
-        _EditableRuleRow(
-          const ProxyRule(type: ProxyRuleType.domainSuffix, value: ''),
-        ),
-      );
-      _dirty = true;
+      _rows.add(ProxyRuleEditor());
+      _pendingEdit = Object();
     });
   }
 
   void _removeRow(int index) {
-    final removed = _rows.removeAt(index);
-    removed.dispose();
+    setState(() => [_rows.removeAt(index)].retire());
     _scheduleSave();
   }
 
   Future<void> _openBatchEdit() async {
-    final edited = await AppNavigation.dialog<List<ProxyRule>>(
-      ProxyRulesBatchDialog(rules: _draftRules()),
-    );
+    final edited = await _rows.editBatch();
     if (edited == null || !mounted) return;
+    _saveTimer?.cancel();
     setState(() {
-      _loadRows(edited);
-      _dirty = true;
+      _discardRows();
+      _draft = edited.map(ProxyRuleEditor.new).toList();
+      _pendingEdit = Object();
     });
     await _commitRules();
   }
@@ -1415,25 +1051,6 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     };
   }
 
-  bool _isDropAfterOffset(Offset globalOffset) {
-    final render = context.findRenderObject();
-    if (render is! RenderBox || !render.hasSize) return true;
-    final local = render.globalToLocal(globalOffset + _dragFeedbackAnchor);
-    return local.dy >= render.size.height / 2;
-  }
-
-  bool _isDropAfter(DragTargetDetails<String> details) =>
-      _isDropAfterOffset(details.offset);
-
-  void _updateDropPosition(DragTargetDetails<String> details) {
-    if (widget.mode != ProxyMode.rule || details.data == widget.host.id) {
-      if (_dropAfter != null) setState(() => _dropAfter = null);
-      return;
-    }
-    final next = _isDropAfter(details);
-    if (_dropAfter != next) setState(() => _dropAfter = next);
-  }
-
   Widget _buildDragHandle(shadcn.ColorScheme colors) {
     final badge = Text(
       '#${widget.index + 1}',
@@ -1452,7 +1069,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
       child: Draggable<String>(
         key: ValueKey('global-proxy-gw-drag-${widget.host.id}'),
         data: widget.host.id,
-        dragAnchorStrategy: (_, _, _) => _dragFeedbackAnchor,
+        dragAnchorStrategy: (_, _, _) => ReorderableHostCard.dragAnchor,
         onDragStarted: widget.onDragStarted,
         onDragEnd: (_) => widget.onDragEnded(),
         feedback: Opacity(
@@ -1513,484 +1130,208 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final (statusLabel, statusColor) = _statusInfo();
-    final query = _filter.text.trim().toLowerCase();
-    final visible = <(int, _EditableRuleRow)>[
-      for (var i = 0; i < _rows.length; i++)
-        if (query.isEmpty ||
-            _rows[i].controller.text.toLowerCase().contains(query) ||
-            proxyRuleTypeLabel(_rows[i].type).tr.toLowerCase().contains(query))
-          (i, _rows[i]),
-    ];
-
-    final dropAfter = _dropAfter;
-    return DragTarget<HostTreeItem>(
-      onWillAcceptWithDetails: (details) {
-        final allowed = details.data is GatewayProxyDrag;
-        if (allowed) {
-          final next = _isDropAfterOffset(details.offset);
-          if (_dropAfter != next) setState(() => _dropAfter = next);
-        }
-        return allowed;
-      },
-      onMove: (details) {
-        if (details.data is! GatewayProxyDrag) return;
-        final next = _isDropAfterOffset(details.offset);
-        if (_dropAfter != next) setState(() => _dropAfter = next);
-      },
-      onLeave: (_) {
-        if (_dropAfter != null) setState(() => _dropAfter = null);
-      },
-      onAcceptWithDetails: (details) {
-        final after = _isDropAfterOffset(details.offset);
-        setState(() => _dropAfter = null);
-        if (details.data is GatewayProxyDrag) {
-          widget.onAcceptSidebarDrop(details.data.id, after: after);
-        }
-      },
-      builder: (context, _, _) => DragTarget<String>(
-        onWillAcceptWithDetails: (details) {
-          final allowed =
-              widget.mode == ProxyMode.rule && details.data != widget.host.id;
-          if (allowed) _updateDropPosition(details);
-          return allowed;
-        },
-        onMove: _updateDropPosition,
-        onLeave: (_) {
-          if (_dropAfter != null) setState(() => _dropAfter = null);
-        },
-        onAcceptWithDetails: (details) {
-          final after = _isDropAfter(details);
-          setState(() => _dropAfter = null);
-          if (widget.mode == ProxyMode.rule && details.data != widget.host.id) {
-            widget.onAcceptDrop(details.data, after: after);
-          }
-        },
-        builder: (context, _, _) {
-          return Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Opacity(
-                opacity: widget.dragging ? 0.45 : 1,
-                child: Container(
-                  key: widget.cardKey,
-                  decoration: BoxDecoration(
-                    color: colors.card,
-                    border: Border.all(color: colors.border),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            if (widget.mode == ProxyMode.rule)
-                              _buildDragHandle(colors),
-                            shadcn.Checkbox(
-                              key: ValueKey(
-                                'global-proxy-gw-toggle-${widget.host.id}',
-                              ),
-                              state: widget.enabled
-                                  ? shadcn.CheckboxState.checked
-                                  : shadcn.CheckboxState.unchecked,
-                              onChanged: widget.runtime.isBusy
-                                  ? null
-                                  : (state) => widget.onToggleEnabled(
-                                      state == shadcn.CheckboxState.checked,
-                                    ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: widget.onToggleExpand,
-                                child: Wrap(
-                                  spacing: 8,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      widget.host.name,
-                                      style: const TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colors.muted,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        widget.host.gatewayType.label,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: colors.mutedForeground,
-                                        ),
-                                      ),
-                                    ),
-                                    if (widget.upstreamGatewayLabel
-                                        case final upstream?)
-                                      Container(
-                                        key: ValueKey(
-                                          'global-proxy-gw-upstream-${widget.host.id}',
-                                        ),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 1,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: colors.muted,
-                                          borderRadius: BorderRadius.circular(
-                                            4,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          upstream,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: colors.mutedForeground,
-                                          ),
-                                        ),
-                                      ),
-                                    Text(
-                                      widget.host.hostname,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: colors.mutedForeground,
-                                      ),
-                                    ),
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      spacing: 4,
-                                      children: [
-                                        Container(
-                                          width: 6.5,
-                                          height: 6.5,
-                                          decoration: BoxDecoration(
-                                            color: statusColor,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                        Text(
-                                          statusLabel,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: statusColor,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    Text(
-                                      '@count 条规则'.trParams({
-                                        'count': '${widget.rules.length}',
-                                      }),
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: colors.mutedForeground,
-                                      ),
-                                    ),
-                                    if (widget.conflicts.isNotEmpty)
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 1,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: StatusColors.connecting
-                                              .withValues(alpha: 0.16),
-                                          borderRadius: BorderRadius.circular(
-                                            4,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          '@count 冲突'.trParams({
-                                            'count':
-                                                '${widget.conflicts.length}',
-                                          }),
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            color: StatusColors.connecting,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            if (widget.proxyRunning &&
-                                widget.enabled &&
-                                widget.runtime.phase ==
-                                    ProxyGatewayPhase.failed)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: shadcn.OutlineButton(
-                                  key: ValueKey(
-                                    'global-proxy-gw-reconnect-${widget.host.id}',
-                                  ),
-                                  size: shadcn.ButtonSize.small,
-                                  onPressed: widget.onReconnect,
-                                  leading: const AppIcon(
-                                    AppIcons.rotateCw,
-                                    size: 12,
-                                  ),
-                                  child: Text('重连'.tr),
-                                ),
-                              ),
-                            AppIconButton(
-                              key: ValueKey(
-                                'global-proxy-gw-remove-${widget.host.id}',
-                              ),
-                              icon: const AppIcon(AppIcons.x, size: 14),
-                              tooltip: '移出动态代理'.tr,
-                              onPressed: widget.onRemove,
-                            ),
-                            AppIconButton(
-                              key: ValueKey(
-                                'global-proxy-gw-expand-${widget.host.id}',
-                              ),
-                              icon: AppIcon(
-                                widget.expanded
-                                    ? AppIcons.chevronDown
-                                    : AppIcons.chevronRight,
-                                size: 15,
-                              ),
-                              tooltip: (widget.expanded ? '折叠规则' : '展开规则').tr,
-                              onPressed: widget.onToggleExpand,
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (widget.runtime.phase == ProxyGatewayPhase.failed &&
-                          widget.runtime.error != null)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                          child: Text(
-                            '连接异常（失败封闭，不回退直连）：@error'.trParams({
-                              'error': widget.runtime.error!,
-                            }),
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: colors.destructive,
-                            ),
-                          ),
-                        ),
-                      if (widget.expanded) ...[
-                        Container(height: 1, color: colors.border),
-                        Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            spacing: 8,
-                            children: [
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 6,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  SizedBox(
-                                    width: 156,
-                                    height: AppTheme.inputCompactMinHeight,
-                                    child: shadcn.TextField(
-                                      key: ValueKey(
-                                        'global-proxy-filter-rule-${widget.host.id}',
-                                      ),
-                                      controller: _filter,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 3,
-                                      ),
-                                      placeholder: Text(
-                                        '筛选规则'.tr,
-                                        style: const TextStyle(
-                                          fontSize:
-                                              AppTheme.inputCompactFontSize,
-                                        ),
-                                      ),
-                                      style: const TextStyle(
-                                        fontSize: AppTheme.inputCompactFontSize,
-                                      ),
-                                      features: [
-                                        shadcn.InputFeature.leading(
-                                          AppIcon(
-                                            AppIcons.search,
-                                            size: 13,
-                                            color: colors.mutedForeground,
-                                          ),
-                                        ),
-                                        if (_filter.text.isNotEmpty)
-                                          shadcn.InputFeature.trailing(
-                                            shadcn
-                                                .WidgetStatesProvider.boundary(
-                                              child: AppIconButton(
-                                                semanticLabel: '清除筛选'.tr,
-                                                density: shadcn
-                                                    .ButtonDensity
-                                                    .compact,
-                                                icon: const AppIcon(
-                                                  AppIcons.x,
-                                                  size: 12,
-                                                ),
-                                                onPressed: _filter.clear,
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                  shadcn.OutlineButton(
-                                    key: ValueKey(
-                                      'global-proxy-add-rule-${widget.host.id}',
-                                    ),
-                                    size: shadcn.ButtonSize.small,
-                                    onPressed: _addRow,
-                                    leading: const AppIcon(
-                                      AppIcons.plus,
-                                      size: 13,
-                                    ),
-                                    child: Text('添加规则'.tr),
-                                  ),
-                                  shadcn.OutlineButton(
-                                    key: ValueKey(
-                                      'global-proxy-batch-rule-${widget.host.id}',
-                                    ),
-                                    size: shadcn.ButtonSize.small,
-                                    onPressed: () =>
-                                        unawaited(_openBatchEdit()),
-                                    leading: const AppIcon(
-                                      AppIcons.squarePen,
-                                      size: 13,
-                                    ),
-                                    child: Text('批量编辑'.tr),
-                                  ),
-                                ],
-                              ),
-                              if (_ruleError != null)
-                                Text(
-                                  _ruleError!,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: colors.destructive,
-                                  ),
-                                ),
-                              if (visible.isEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8,
-                                  ),
-                                  child: Text(
-                                    (_rows.isEmpty ? '尚未配置规则' : '没有匹配的规则').tr,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: colors.mutedForeground,
-                                    ),
-                                  ),
-                                )
-                              else
-                                for (final (rowIndex, row) in visible)
-                                  Row(
-                                    key: row.key,
-                                    spacing: 8,
-                                    children: [
-                                      SizedBox(
-                                        width: 132,
-                                        child: AppSelectField<ProxyRuleType>(
-                                          label: '匹配方式'.tr,
-                                          showLabel: false,
-                                          compact: true,
-                                          initialValue: row.type,
-                                          items: [
-                                            for (final type
-                                                in ProxyRuleType.values)
-                                              AppSelectOption(
-                                                value: type,
-                                                child: Text(
-                                                  proxyRuleTypeLabel(type).tr,
-                                                ),
-                                              ),
-                                          ],
-                                          onChanged: (nextType) {
-                                            if (nextType == null) return;
-                                            setState(() => row.type = nextType);
-                                            _scheduleSave();
-                                          },
-                                        ),
-                                      ),
-                                      Expanded(
-                                        child: AppTextFormField(
-                                          controller: row.controller,
-                                          compact: true,
-                                          smartPunctuation: false,
-                                          decoration: AppInputDecoration(
-                                            hintText:
-                                                row.type == ProxyRuleType.ip
-                                                ? '10.0.0.0/16'
-                                                : 'example.com',
-                                          ),
-                                          onChanged: (_) => _scheduleSave(),
-                                        ),
-                                      ),
-                                      if (widget.conflicts[rowIndex]
-                                          case final conflict?)
-                                        shadcn.Tooltip(
-                                          tooltip: (_) => shadcn.TooltipContainer(
-                                            child: Text(
-                                              '已被高优先级网关「@gateway」的规则 @rule 覆盖'
-                                                  .trParams({
-                                                    'gateway': conflict
-                                                        .shadowedByGatewayName,
-                                                    'rule': conflict
-                                                        .shadowedByRule
-                                                        .value,
-                                                  }),
-                                            ),
-                                          ),
-                                          child: const AppIcon(
-                                            AppIcons.triangleAlert,
-                                            size: 15,
-                                            color: StatusColors.connecting,
-                                          ),
-                                        ),
-                                      AppIconButton(
-                                        icon: const AppIcon(
-                                          AppIcons.trash2,
-                                          size: 15,
-                                        ),
-                                        tooltip: '删除规则'.tr,
-                                        onPressed: () => _removeRow(rowIndex),
-                                      ),
-                                    ],
-                                  ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+    late final ruleTypes = ProxyRuleEditor.options();
+    late final visible = _rows.filtered(_filter.text);
+    final lazy = widget.expanded && _rows.length > 24;
+    const fontSize = AppTheme.inputCompactFontSize;
+    final fixedHeight =
+        lazy &&
+        shadcn.Theme.of(context).scaling == 1 &&
+        MediaQuery.textScalerOf(context).scale(fontSize) <= fontSize;
+    Widget buildRow(int position) {
+      final (rowIndex, row) = visible[position];
+      return Row(
+        key: row.key,
+        spacing: 8,
+        children: [
+          SizedBox(
+            width: 132,
+            child: row.typeField(ruleTypes, (nextType) {
+              setState(() => row.type = nextType);
+              _scheduleSave();
+            }),
+          ),
+          Expanded(child: ProxyRuleValue(row, onChanged: _scheduleSave)),
+          if (widget.conflicts[rowIndex] case final conflict?)
+            shadcn.Tooltip(
+              tooltip: (_) => shadcn.TooltipContainer(
+                child: Text(
+                  '已被高优先级网关「@gateway」的规则 @rule 覆盖'.trParams({
+                    'gateway': conflict.shadowedByGatewayName,
+                    'rule': conflict.shadowedByRule.value,
+                  }),
                 ),
               ),
-              if (dropAfter != null)
-                Positioned(
-                  left: 4,
-                  right: 4,
-                  top: dropAfter ? null : -1,
-                  bottom: dropAfter ? -1 : null,
-                  height: AppTheme.treeDropGuideHeight,
-                  child: IgnorePointer(
-                    child: ColoredBox(color: colors.primary),
-                  ),
+              child: const AppIcon(
+                AppIcons.triangleAlert,
+                size: 15,
+                color: StatusColors.connecting,
+              ),
+            ),
+          AppIconButton(
+            icon: const AppIcon(AppIcons.trash2, size: 15),
+            tooltip: '删除规则'.tr,
+            onPressed: () => _removeRow(rowIndex),
+          ),
+        ],
+      );
+    }
+
+    return ReorderableHostCard(
+      cardKey: widget.cardKey,
+      hostId: widget.host.id,
+      gateway: true,
+      dragging: widget.dragging,
+      onReorder: widget.mode == ProxyMode.rule ? widget.onAcceptDrop : null,
+      onSidebarDrop: widget.onAcceptSidebarDrop,
+      bodyBuilder: !lazy
+          ? null
+          : (dropArea) => HostCardRows(
+              count: visible.length,
+              extent: fixedHeight ? AppTheme.inputCompactMinHeight + 8 : null,
+              findIndex: proxyRowLookup(visible),
+              dropArea: dropArea,
+              buildRow: (i) => Padding(
+                key: visible[i].$2.key,
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: buildRow(i),
+              ),
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(
+              children: [
+                if (widget.mode == ProxyMode.rule) _buildDragHandle(colors),
+                shadcn.Checkbox(
+                  key: ValueKey('global-proxy-gw-toggle-${widget.host.id}'),
+                  state: widget.enabled
+                      ? shadcn.CheckboxState.checked
+                      : shadcn.CheckboxState.unchecked,
+                  onChanged: widget.runtime.isBusy
+                      ? null
+                      : (state) => widget.onToggleEnabled(
+                          state == shadcn.CheckboxState.checked,
+                        ),
                 ),
-            ],
-          );
-        },
+                const SizedBox(width: 8),
+                hostCardSummary(
+                  colors: colors,
+                  host: widget.host,
+                  gateway: true,
+                  upstream: widget.upstreamGatewayLabel,
+                  statusLabel: statusLabel,
+                  statusColor: statusColor,
+                  conflicts: widget.conflicts.length,
+                  onToggle: widget.onToggleExpand,
+                  counts: [
+                    Text(
+                      '@count 条规则'.trParams({
+                        'count': '${widget.rules.length}',
+                      }),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.mutedForeground,
+                      ),
+                    ),
+                  ],
+                ),
+                if (widget.proxyRunning &&
+                    widget.enabled &&
+                    widget.runtime.phase == ProxyGatewayPhase.failed)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: shadcn.OutlineButton(
+                      key: ValueKey(
+                        'global-proxy-gw-reconnect-${widget.host.id}',
+                      ),
+                      size: shadcn.ButtonSize.small,
+                      onPressed: widget.onReconnect,
+                      leading: const AppIcon(AppIcons.rotateCw, size: 12),
+                      child: Text('重连'.tr),
+                    ),
+                  ),
+                AppIconButton(
+                  key: ValueKey('global-proxy-gw-remove-${widget.host.id}'),
+                  icon: const AppIcon(AppIcons.x, size: 14),
+                  tooltip: '移出动态代理'.tr,
+                  onPressed: widget.onRemove,
+                ),
+                AppIconButton(
+                  key: ValueKey('global-proxy-gw-expand-${widget.host.id}'),
+                  icon: AppIcon(
+                    widget.expanded
+                        ? AppIcons.chevronDown
+                        : AppIcons.chevronRight,
+                    size: 15,
+                  ),
+                  tooltip: (widget.expanded ? '折叠规则' : '展开规则').tr,
+                  onPressed: widget.onToggleExpand,
+                ),
+              ],
+            ),
+          ),
+          if (widget.runtime.phase == ProxyGatewayPhase.failed &&
+              widget.runtime.error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: Text(
+                '连接异常（失败封闭，不回退直连）：@error'.trParams({
+                  'error': widget.runtime.error!,
+                }),
+                style: TextStyle(fontSize: 12, color: colors.destructive),
+              ),
+            ),
+          if (widget.expanded) ...[
+            Container(height: 1, color: colors.border),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                10,
+                10,
+                10,
+                lazy && visible.isNotEmpty ? 8 : 10,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 8,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: proxyRuleActions(
+                      gatewayId: widget.host.id,
+                      filter: _filter,
+                      iconColor: colors.mutedForeground,
+                      onAdd: _addRow,
+                      onBatch: _openBatchEdit,
+                    ),
+                  ),
+                  if (_ruleError != null)
+                    Text(
+                      _ruleError!,
+                      style: TextStyle(fontSize: 12, color: colors.destructive),
+                    ),
+                  if (visible.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        (_rows.isEmpty ? '尚未配置规则' : '没有匹配的规则').tr,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.mutedForeground,
+                        ),
+                      ),
+                    )
+                  else if (!lazy)
+                    for (var i = 0; i < visible.length; i++) buildRow(i),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

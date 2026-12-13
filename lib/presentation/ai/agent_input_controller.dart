@@ -38,7 +38,7 @@ class AgentInputController extends TextEditingController {
 
   List<AgentSessionMention> _rebase(TextEditingValue next) {
     final previous = value.text;
-    if (previous == next.text) return _mentions;
+    if (_mentions.isEmpty || previous == next.text) return _mentions;
 
     // 优先采用真实选区/光标确定编辑位置。相邻引用常有相同前缀，仅比较
     // 文本最长前后缀会把「删除第一个引用」误判成同时修改第二个引用。
@@ -170,12 +170,16 @@ class AgentInputController extends TextEditingController {
     }.toList()..sort();
     final highlight = AppTheme.agentMentionForeground(context);
     final children = <TextSpan>[];
+    var index = 0;
     for (var i = 0; i < boundaries.length - 1; i++) {
-      final mentioned = _mentions.any(
-        (mention) =>
-            boundaries[i] >= mention.range.start &&
-            boundaries[i] < mention.range.end,
-      );
+      // 引用按位置排列，输入法组词边界可能落在同一引用内部。
+      while (index < _mentions.length &&
+          _mentions[index].range.end <= boundaries[i]) {
+        index++;
+      }
+      final mentioned =
+          index < _mentions.length &&
+          _mentions[index].range.start <= boundaries[i];
       children.add(
         TextSpan(
           text: text.substring(boundaries[i], boundaries[i + 1]),

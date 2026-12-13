@@ -1,49 +1,79 @@
-import 'dart:async';
+import 'package:flutter/foundation.dart' show listEquals;
 
 import '../../domain/entities/host.dart';
 import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/repositories/host_repository.dart';
+import 'in_memory_repository.dart';
 
-/// 内存版主机存储：M2 引入 drift(SQLite) 前的临时实现。
-class InMemoryHostRepository implements HostRepository {
+class InMemoryHostRepository extends InMemoryRepository<Host>
+    implements HostRepository {
   InMemoryHostRepository({this.gateways = false});
 
   final bool gateways;
-  final Map<String, Host> _hosts = {};
-  final StreamController<List<Host>> _changes =
-      StreamController<List<Host>>.broadcast();
-
-  List<Host> get _snapshot => List.unmodifiable(_hosts.values);
 
   @override
-  Stream<List<Host>> watchAll() async* {
-    yield _snapshot;
-    yield* _changes.stream;
+  Future<Map<String, Host>> gatewayNodes(String id) async => {
+    for (final host in values) host.id: host,
+  };
+
+  @override
+  Future<void> checkGatewayParent(Host gateway) async =>
+      validateGatewayParent(gateway: gateway, allGateways: values);
+
+  @override
+  Future<bool> usesGateway(String id) async =>
+      values.any((host) => host.gatewayId == id);
+
+  @override
+  Future<List<Host>> getAll({String? name, String query = ''}) async =>
+      name == null && query.isEmpty
+      ? super.getAll()
+      : [
+          for (final host in values)
+            if ((name == null || host.name == name) &&
+                (query.isEmpty || host.searchText.contains(query)))
+              host,
+        ];
+
+  @override
+  Future<int> updateLabels(HostLabelUpdate change) async {
+    final updates = <Host>[];
+    for (final host in values) {
+      final labels = change((
+        tags: List.unmodifiable(host.tags),
+        colorValue: host.colorValue,
+      ));
+      if (labels == null ||
+          (labels.colorValue == host.colorValue &&
+              listEquals(host.tags, labels.tags))) {
+        continue;
+      }
+      updates.add(
+        host.copyWith(
+          tags: labels.tags,
+          colorValue: labels.colorValue,
+          clearColorValue: labels.colorValue == null,
+        ),
+      );
+    }
+    if (updates.isNotEmpty) storeAll(updates);
+    return updates.length;
   }
-
-  @override
-  Future<List<Host>> getAll() async => _snapshot;
 
   @override
   Future<void> upsert(Host host) async {
     if (gateways) {
       if (host.isDesktop) throw StateError('网关支持 SSH 或 Page 类型');
-      validateGatewayParent(gateway: host, allGateways: _hosts.values);
+      validateGatewayParent(gateway: host, allGateways: values);
     }
-    _hosts[host.id] = host;
-    _changes.add(_snapshot);
+    storeAll([host]);
   }
 
   @override
   Future<void> remove(String id) async {
-    if (gateways && _hosts.values.any((host) => host.gatewayId == id)) {
+    if (gateways && values.any((host) => host.gatewayId == id)) {
       throw StateError('网关正在被其他网关引用，请先修改对应网关的上级网关配置');
     }
-    _hosts.remove(id);
-    _changes.add(_snapshot);
-  }
-
-  void dispose() {
-    _changes.close();
+    await super.remove(id);
   }
 }

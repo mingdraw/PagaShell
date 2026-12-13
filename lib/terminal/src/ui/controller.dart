@@ -20,10 +20,14 @@ typedef TerminalSearchHighlight = ({
 
 class TerminalController with ChangeNotifier {
   TerminalController({
+    this.onScrollLayout,
     this._selectionMode = SelectionMode.line,
     this._pointerInputs = const PointerInputs({PointerInput.tap}),
     bool suspendPointerInput = false,
   }) : _suspendPointerInputs = suspendPointerInput;
+
+  /// 滚动范围在布局期间稳定后调用，此时可以刷新绘制，不能同步重建组件。
+  final ValueChanged<ScrollPosition>? onScrollLayout;
 
   CellAnchor? _selectionBase;
   CellAnchor? _selectionExtent;

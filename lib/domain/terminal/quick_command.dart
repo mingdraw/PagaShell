@@ -91,19 +91,6 @@ class QuickCommand {
     );
   }
 
-  bool matchesQuery(
-    String normalizedQuery, {
-    required String displaySummary,
-    required String displayCategory,
-  }) {
-    if (normalizedQuery.isEmpty) return true;
-    if (command.toLowerCase().contains(normalizedQuery)) return true;
-    if (summary.toLowerCase().contains(normalizedQuery)) return true;
-    if (displaySummary.toLowerCase().contains(normalizedQuery)) return true;
-    if (displayCategory.toLowerCase().contains(normalizedQuery)) return true;
-    return keywords.any((item) => item.toLowerCase().contains(normalizedQuery));
-  }
-
   @override
   bool operator ==(Object other) =>
       other is QuickCommand &&
@@ -1283,20 +1270,18 @@ abstract final class QuickCommandCatalog {
   }) {
     final normalized = query.trim().toLowerCase();
     if (normalized.isEmpty) return const [];
+    bool matches(String value) => value.toLowerCase().contains(normalized);
     final results = <QuickCommandMatch>[];
     for (final category in sourceCategories ?? categories) {
-      final displayCategory = category.isBuiltIn
-          ? translate(category.title)
-          : category.title;
+      final all = matches(
+        category.isBuiltIn ? translate(category.title) : category.title,
+      );
       for (final command in category.commands) {
-        final displaySummary = command.isBuiltIn
-            ? translate(command.summary)
-            : command.summary;
-        if (command.matchesQuery(
-          normalized,
-          displaySummary: displaySummary,
-          displayCategory: displayCategory,
-        )) {
+        if (all ||
+            matches(command.command) ||
+            matches(command.summary) ||
+            (command.isBuiltIn && matches(translate(command.summary))) ||
+            command.keywords.any(matches)) {
           results.add(QuickCommandMatch(category: category, command: command));
         }
       }

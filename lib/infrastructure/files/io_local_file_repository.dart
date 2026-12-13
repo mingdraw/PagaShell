@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:path/path.dart' as p;
 import 'package:win32/win32.dart' as win32;
 
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/local_file_entry.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/repositories/local_file_repository.dart';
@@ -13,6 +14,7 @@ import '../../domain/repositories/local_file_repository.dart';
 class IoLocalFileRepository
     implements
         LocalFileRepository,
+        TransferTargetSource,
         LocalFileMover,
         LocalDriveProvider,
         SmallTextFileAccess {
@@ -126,6 +128,42 @@ class IoLocalFileRepository
   }
 
   @override
+  Future<bool?> targetIsDir(String path) async {
+    final type = (await FileStat.stat(path)).type;
+    if (type == FileSystemEntityType.directory) return true;
+    if (type == FileSystemEntityType.file) return false;
+    // FileStat also reports notFound for access errors. Verify the OS error
+    // off the UI thread, and never write through a dangling link.
+    return Isolate.run(() {
+      final file = File(path);
+      try {
+        file.lastModifiedSync();
+      } on PathNotFoundException {
+        if (file.parent.existsSync() &&
+            FileSystemEntity.typeSync(path, followLinks: false) ==
+                FileSystemEntityType.notFound) {
+          return null;
+        }
+        rethrow;
+      } on FileSystemException catch (e) {
+        _checkDirectoryAccess(file.parent.path, e);
+        rethrow;
+      }
+      throw FileSystemException('Unsupported or inaccessible file', path);
+    });
+  }
+
+  static void _checkDirectoryAccess(String path, FileSystemException e) {
+    if (Platform.isMacOS &&
+        (e.osError?.errorCode == 1 || e.osError?.errorCode == 13)) {
+      throw LocalDirectoryAccessDenied(path);
+    }
+    if (Platform.isWindows && e.osError?.errorCode == 5) {
+      throw LocalDirectoryPermissionDenied(path);
+    }
+  }
+
+  @override
   Future<List<LocalFileEntry>> listDirectory(String path) => Isolate.run(
     () => _listDirectory(normalizeLocalPath(path, windows: Platform.isWindows)),
   );
@@ -158,14 +196,7 @@ class IoLocalFileRepository
         );
       }
     } on FileSystemException catch (e) {
-      // EPERM / EACCES：沙盒或文件系统拒绝访问，其他读取错误照常上抛。
-      if (Platform.isMacOS &&
-          (e.osError?.errorCode == 1 || e.osError?.errorCode == 13)) {
-        throw LocalDirectoryAccessDenied(path);
-      }
-      if (Platform.isWindows && e.osError?.errorCode == 5) {
-        throw LocalDirectoryPermissionDenied(path);
-      }
+      _checkDirectoryAccess(path, e);
       rethrow;
     }
     return entries;
@@ -294,13 +325,7 @@ class IoLocalFileRepository
       if (rejectExisting && e is PathExistsException) {
         throw const LocalFileTargetExists();
       }
-      if (Platform.isMacOS &&
-          (e.osError?.errorCode == 1 || e.osError?.errorCode == 13)) {
-        throw LocalDirectoryAccessDenied(path);
-      }
-      if (Platform.isWindows && e.osError?.errorCode == 5) {
-        throw LocalDirectoryPermissionDenied(path);
-      }
+      _checkDirectoryAccess(path, e);
       rethrow;
     }
   }

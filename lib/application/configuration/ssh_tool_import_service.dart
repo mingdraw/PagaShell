@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -12,7 +13,40 @@ import '../folders/folder_controller.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
-import 'ssh_config_import.dart';
+
+enum SshImportConflict { skip, rename }
+
+/// 预览复用一次读取的目录和同级名称；保存时重新从仓库建立索引。
+class SshImportIndex {
+  SshImportIndex(Iterable<Host> hosts, Iterable<Folder> folders) {
+    for (final host in hosts) {
+      (_names[host.folderId] ??= {}).add(host.name.toLowerCase());
+    }
+    for (final folder in folders) {
+      _folders[(folder.parentId, folder.name)] = folder.id;
+    }
+  }
+
+  final _names = <String?, Set<String>>{};
+  final _folders = <(String?, String), String>{};
+
+  bool hasConflict(
+    ImportedServiceEntry entry, {
+    required String? baseFolderId,
+    required bool preserveFolders,
+  }) {
+    var current = baseFolderId;
+    if (preserveFolders) {
+      for (final segment in entry.folderPath) {
+        final clean = segment.trim();
+        if (clean.isEmpty) continue;
+        current = _folders[(current, clean)];
+        if (current == null) return false;
+      }
+    }
+    return _names[current]?.contains(entry.name.toLowerCase()) ?? false;
+  }
+}
 
 class SshToolImportService {
   const SshToolImportService({
@@ -74,10 +108,10 @@ class SshToolImportService {
 
     final allowedExtensions = source.fileExtensions.toSet();
     final files = <ImportedConfigFile>[];
-    final queue = <(Directory dir, String prefix, int depth)>[(root, '', 0)];
+    final queue = Queue<(Directory, String, int)>()..add((root, '', 0));
 
     while (queue.isNotEmpty) {
-      final (dir, prefix, depth) = queue.removeAt(0);
+      final (dir, prefix, depth) = queue.removeFirst();
       await for (final entity in dir.list(followLinks: false)) {
         // Check entity type asynchronously without following symlinks.
         // ignore: avoid_slow_async_io
@@ -320,54 +354,6 @@ class SshToolImportService {
     return p.normalize(path);
   }
 
-  bool hasConflict(
-    ImportedServiceEntry entry, {
-    required List<Host> existingHosts,
-    required List<Folder> existingFolders,
-    required String? baseFolderId,
-    required bool preserveFolders,
-  }) {
-    final targetFolderId = _resolveExistingFolderId(
-      entry.folderPath,
-      existingFolders: existingFolders,
-      baseFolderId: baseFolderId,
-      preserveFolders: preserveFolders,
-    );
-    if (targetFolderId == _missingFolderSentinel) return false;
-    final lowerName = entry.name.toLowerCase();
-    return existingHosts.any(
-      (host) =>
-          host.folderId == targetFolderId &&
-          host.name.toLowerCase() == lowerName,
-    );
-  }
-
-  static const String _missingFolderSentinel = '__paga_missing_folder__';
-
-  String? _resolveExistingFolderId(
-    List<String> segments, {
-    required List<Folder> existingFolders,
-    required String? baseFolderId,
-    required bool preserveFolders,
-  }) {
-    if (!preserveFolders || segments.isEmpty) return baseFolderId;
-    var current = baseFolderId;
-    for (final segment in segments) {
-      final clean = segment.trim();
-      if (clean.isEmpty) continue;
-      Folder? matched;
-      for (final folder in existingFolders) {
-        if (folder.parentId == current && folder.name == clean) {
-          matched = folder;
-          break;
-        }
-      }
-      if (matched == null) return _missingFolderSentinel;
-      current = matched.id;
-    }
-    return current;
-  }
-
   Future<SshToolImportResult> save({
     required Iterable<ImportedServiceEntry> selected,
     required String? baseFolderId,
@@ -377,20 +363,78 @@ class SshToolImportService {
     required bool importInlineKeys,
     required bool importPasswords,
   }) async {
-    final existingHosts = await hosts.loadAll();
-    final existingFolders = await folders.folderRepository.getAll();
-    final existingGateways = await gateways.loadAll();
+    var index = SshImportIndex(
+      await hosts.loadAll(),
+      await folders.folderRepository.getAll(),
+    );
+    final entries = selected.toList(growable: false);
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    var sequence = 0;
 
-    final hostNamesByFolder = <String?, Set<String>>{};
-    for (final host in existingHosts) {
-      (hostNamesByFolder[host.folderId] ??= <String>{}).add(
-        host.name.toLowerCase(),
-      );
+    Host service(
+      ImportedServiceEntry entry,
+      String name,
+      String? parent, {
+      String? identityId,
+      String? gatewayId,
+    }) => Host(
+      id: 'host-import-$stamp-${sequence++}',
+      name: name,
+      hostname: entry.endpoint!.hostname,
+      port: entry.endpoint!.port,
+      username: entry.endpoint!.username,
+      note: entry.note,
+      tags: entry.tags,
+      folderId: parent,
+      identityId: identityId,
+      gatewayId: gatewayId,
+    );
+
+    final writer = hosts.batchWriter;
+    if (writer != null &&
+        entries.length > 1 &&
+        !importPasswords &&
+        !importInlineKeys &&
+        approvedKeyPaths.isEmpty &&
+        entries.every(
+          (e) => e.jumps.isEmpty && (!preserveFolders || e.folderPath.isEmpty),
+        )) {
+      final names = {...?index._names[baseFolderId]};
+      final batch = <Host>[];
+      for (final entry in entries) {
+        if (entry.issue != null || entry.endpoint == null) continue;
+        if (conflict == SshImportConflict.skip &&
+            names.contains(entry.name.toLowerCase())) {
+          continue;
+        }
+        final name = _uniqueName(entry.name, names);
+        names.add(name.toLowerCase());
+        batch.add(service(entry, name, baseFolderId));
+      }
+      try {
+        await writer.appendDirectServices(batch);
+        return SshToolImportResult(
+          imported: batch.length,
+          skipped: entries.length - batch.length,
+          failed: 0,
+          failedKeys: 0,
+          failedPasswords: 0,
+          createdFolders: 0,
+        );
+      } on Object {
+        // 整批已回滚。重读并发写入的名称，按逐项失败和重名规则重试。
+        index = SshImportIndex(
+          await hosts.loadAll(),
+          await folders.folderRepository.getAll(),
+        );
+      }
     }
-
-    final folderIndex = <(String?, String), Folder>{
-      for (final folder in existingFolders)
-        (folder.parentId, folder.name): folder,
+    final existingGateways = await gateways.loadAll();
+    // 倒序建表使相同端点仍优先匹配仓库中的第一条。
+    late final gatewayIndex = {
+      for (final g in existingGateways.reversed)
+        if (g.gatewayType == GatewayType.ssh)
+          (g.gatewayId, g.name, g.hostname, g.port, g.username): g.id,
     };
 
     final gatewayNames = existingGateways
@@ -402,8 +446,6 @@ class SshToolImportService {
         .toSet();
 
     final savedGateways = <(String, String?, String?), String>{};
-    final stamp = DateTime.now().microsecondsSinceEpoch;
-    var sequence = 0;
     var imported = 0;
     var skipped = 0;
     var failed = 0;
@@ -411,28 +453,15 @@ class SshToolImportService {
     var failedPasswords = 0;
     var createdFolders = 0;
 
-    String? findExistingFolder(List<String> segments) {
-      if (!preserveFolders || segments.isEmpty) return baseFolderId;
-      var current = baseFolderId;
-      for (final segment in segments) {
-        final clean = segment.trim();
-        if (clean.isEmpty) continue;
-        final existing = folderIndex[(current, clean)];
-        if (existing == null) return _missingFolderSentinel;
-        current = existing.id;
-      }
-      return current;
-    }
-
     Future<String?> ensureFolderPath(List<String> segments) async {
       if (!preserveFolders || segments.isEmpty) return baseFolderId;
       var current = baseFolderId;
       for (final segment in segments) {
         final clean = segment.trim();
         if (clean.isEmpty) continue;
-        final existing = folderIndex[(current, clean)];
+        final existing = index._folders[(current, clean)];
         if (existing != null) {
-          current = existing.id;
+          current = existing;
           continue;
         }
         final created = await folders.treeRepository.saveFolder(
@@ -442,7 +471,7 @@ class SshToolImportService {
             parentId: current,
           ),
         );
-        folderIndex[(current, clean)] = created;
+        index._folders[(current, clean)] = created.id;
         createdFolders++;
         current = created.id;
       }
@@ -492,21 +521,9 @@ class SshToolImportService {
       }
     }
 
-    for (final entry in selected) {
+    for (final entry in entries) {
       final endpoint = entry.endpoint;
       if (entry.issue != null || endpoint == null) {
-        skipped++;
-        continue;
-      }
-
-      // Check conflict before creating any nested folders so skipped entries
-      // never leave empty folders behind.
-      final existingLeaf = findExistingFolder(entry.folderPath);
-      final existingNames = existingLeaf == _missingFolderSentinel
-          ? const <String>{}
-          : (hostNamesByFolder[existingLeaf] ?? const <String>{});
-      if (existingNames.contains(entry.name.toLowerCase()) &&
-          conflict == SshImportConflict.skip) {
         skipped++;
         continue;
       }
@@ -519,7 +536,7 @@ class SshToolImportService {
         continue;
       }
 
-      final folderNames = hostNamesByFolder[targetFolderId] ??= <String>{};
+      final folderNames = index._names[targetFolderId] ??= <String>{};
       if (folderNames.contains(entry.name.toLowerCase()) &&
           conflict == SshImportConflict.skip) {
         skipped++;
@@ -527,12 +544,11 @@ class SshToolImportService {
       }
 
       final hostName = _uniqueName(entry.name, folderNames);
-      final hostId = 'host-import-$stamp-${sequence++}';
       String? parentGatewayId;
       final createdGateways = <({String id, String nameLower})>[];
       final createdIdentities = <({String id, String nameLower})>[];
       final pendingCacheEntries = <((String, String?, String?), String)>[];
-      var savedHostPassword = false;
+      String? savedPasswordFor;
 
       try {
         for (final jump in entry.jumps) {
@@ -544,18 +560,14 @@ class SshToolImportService {
           final cacheKey = (jump.address, cacheKeyPart, parentGatewayId);
           var hopGatewayId = savedGateways[cacheKey];
           if (hopGatewayId == null && cacheKeyPart == null) {
-            hopGatewayId = existingGateways
-                .where(
-                  (host) =>
-                      host.gatewayType == GatewayType.ssh &&
-                      host.gatewayId == parentGatewayId &&
-                      host.name == jump.alias &&
-                      host.hostname == jump.hostname &&
-                      host.port == jump.port &&
-                      host.username == jump.username,
-                )
-                .firstOrNull
-                ?.id;
+            hopGatewayId =
+                gatewayIndex[(
+                  parentGatewayId,
+                  jump.alias,
+                  jump.hostname,
+                  jump.port,
+                  jump.username,
+                )];
           }
           if (hopGatewayId == null) {
             final gwName = _uniqueName(jump.alias, gatewayNames);
@@ -586,20 +598,14 @@ class SshToolImportService {
         if (newHostKey != null) {
           createdIdentities.add(newHostKey);
         }
-        await hosts.save(
-          Host(
-            id: hostId,
-            name: hostName,
-            hostname: endpoint.hostname,
-            port: endpoint.port,
-            username: endpoint.username,
-            note: entry.note,
-            tags: entry.tags,
-            folderId: targetFolderId,
-            identityId: newHostKey?.id,
-            gatewayId: parentGatewayId,
-          ),
+        final host = service(
+          entry,
+          hostName,
+          targetFolderId,
+          identityId: newHostKey?.id,
+          gatewayId: parentGatewayId,
         );
+        await hosts.save(host);
 
         final password = entry.plaintextPassword;
         if (importPasswords &&
@@ -607,8 +613,8 @@ class SshToolImportService {
             password != null &&
             password.isNotEmpty) {
           try {
-            await hosts.savePassword(hostId, password);
-            savedHostPassword = true;
+            await hosts.savePassword(host.id, password);
+            savedPasswordFor = host.id;
           } on Object {
             failedPasswords++;
           }
@@ -620,8 +626,8 @@ class SshToolImportService {
         folderNames.add(hostName.toLowerCase());
         imported++;
       } on Object {
-        if (savedHostPassword) {
-          await removeUnused(() => hosts.clearPassword(hostId));
+        if (savedPasswordFor case final id?) {
+          await removeUnused(() => hosts.clearPassword(id));
         }
         for (final created in createdGateways.reversed) {
           var removed = false;

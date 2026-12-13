@@ -253,20 +253,7 @@ class SettingsController extends GetxController {
           }
         },
       ),
-      repository.readCustomQuickCommandGroups().then<void>(
-        (saved) {
-          if (!isClosed) {
-            customQuickCommandGroups.assignAll(saved);
-            quickCommandsLoadError.value = null;
-          }
-        },
-        onError: (Object error) {
-          if (!isClosed) {
-            quickCommandsLoadFailed.value = true;
-            quickCommandsLoadError.value = SettingsLoadError.from(error);
-          }
-        },
-      ),
+      _loadQuickCommands(repository),
       repository.readHostLabelCatalog().then<void>((saved) {
         if (!isClosed) hostLabelCatalog.value = saved;
       }, onError: (Object _) {}),
@@ -771,98 +758,120 @@ class SettingsController extends GetxController {
     }
   }
 
-  Future<void> reloadCustomQuickCommandGroups() =>
-      _queueQuickCommands<void>(() async {
-        try {
-          final saved = await _repository.readCustomQuickCommandGroups();
-          if (isClosed) return;
-          customQuickCommandGroups.assignAll(saved);
-          quickCommandsLoadFailed.value = false;
-          quickCommandsLoadError.value = null;
-        } on Object catch (error) {
-          if (!isClosed) {
-            quickCommandsLoadError.value = SettingsLoadError.from(error);
-          }
-          rethrow;
-        }
-      }, allowFailedLoad: true);
+  Future<void> _loadQuickCommands(
+    SettingsRepository repository, {
+    bool retry = false,
+  }) async {
+    try {
+      final saved = await repository.readCustomQuickCommandGroups();
+      if (isClosed) return;
+      customQuickCommandGroups.value = saved.toList();
+      quickCommandsLoadFailed.value = false;
+      quickCommandsLoadError.value = null;
+    } on Object catch (error) {
+      if (!isClosed) {
+        quickCommandsLoadFailed.value = true;
+        quickCommandsLoadError.value = SettingsLoadError.from(error);
+      }
+      if (retry) rethrow;
+    }
+  }
+
+  Future<void> reloadCustomQuickCommandGroups() => _queueQuickCommands(
+    () => _loadQuickCommands(_repository, retry: true),
+    allowFailedLoad: true,
+  );
+
+  Future<void> _saveQuickCommands(List<QuickCommandCategory> next) async {
+    await _repository.saveCustomQuickCommandGroups(next);
+    if (!isClosed) customQuickCommandGroups.value = next;
+  }
+
+  int _groupIndex(String id) =>
+      customQuickCommandGroups.indexWhere((group) => group.id == id);
+
+  int _requireGroup(String id) {
+    final index = _groupIndex(id);
+    if (index < 0) throw const QuickCommandsException('分组不存在');
+    return index;
+  }
+
+  String _groupTitle(String title, {String? except}) {
+    final error = QuickCommandCategory.validateTitle(
+      title,
+      existingTitles: customQuickCommandGroups
+          .where((g) => g.id != except)
+          .map((g) => g.title),
+    );
+    if (error != null) throw QuickCommandsException(error);
+    return title.trim();
+  }
 
   Future<QuickCommandCategory> addQuickCommandGroup(String title) =>
       _queueQuickCommands<QuickCommandCategory>(() async {
-        final error = QuickCommandCategory.validateTitle(
-          title,
-          existingTitles: [
-            for (final group in customQuickCommandGroups) group.title,
-          ],
-        );
-        if (error != null) throw QuickCommandsException(error);
         final created = QuickCommandCategory(
           id: 'qcg-${_randomId()}',
-          title: title.trim(),
+          title: _groupTitle(title),
           commands: const [],
         );
-        final next = [...customQuickCommandGroups, created];
-        await _repository.saveCustomQuickCommandGroups(next);
-        if (!isClosed) customQuickCommandGroups.assignAll(next);
+        await _saveQuickCommands([...customQuickCommandGroups, created]);
         return created;
       });
 
   Future<void> renameQuickCommandGroup(String groupId, String title) =>
       _queueQuickCommands<void>(() async {
-        final index = customQuickCommandGroups.indexWhere(
-          (group) => group.id == groupId,
-        );
-        if (index < 0) throw const QuickCommandsException('分组不存在');
-        final error = QuickCommandCategory.validateTitle(
-          title,
-          existingTitles: [
-            for (final group in customQuickCommandGroups)
-              if (group.id != groupId) group.title,
-          ],
-        );
-        if (error != null) throw QuickCommandsException(error);
-        final trimmed = title.trim();
+        final index = _requireGroup(groupId);
+        final trimmed = _groupTitle(title, except: groupId);
         if (customQuickCommandGroups[index].title == trimmed) return;
         final next = [...customQuickCommandGroups];
         next[index] = next[index].copyWith(title: trimmed);
-        await _repository.saveCustomQuickCommandGroups(next);
-        if (!isClosed) customQuickCommandGroups.assignAll(next);
+        await _saveQuickCommands(next);
       });
 
   Future<void> deleteQuickCommandGroup(String groupId) =>
       _queueQuickCommands<void>(() async {
         final next = customQuickCommandGroups
             .where((group) => group.id != groupId)
-            .toList(growable: false);
+            .toList();
         if (next.length == customQuickCommandGroups.length) return;
-        await _repository.saveCustomQuickCommandGroups(next);
-        if (!isClosed) customQuickCommandGroups.assignAll(next);
+        await _saveQuickCommands(next);
       });
+
+  Future<void> _replaceCommands(int index, List<QuickCommand> commands) {
+    final next = [...customQuickCommandGroups];
+    next[index] = next[index].copyWith(commands: commands);
+    return _saveQuickCommands(next);
+  }
+
+  static QuickCommand _editedCommand(
+    String command,
+    String summary, [
+    QuickCommand? previous,
+  ]) {
+    final error =
+        QuickCommand.validateCommand(command) ??
+        QuickCommand.validateSummary(summary);
+    if (error != null) throw QuickCommandsException(error);
+    return QuickCommand(
+      id: previous?.id ?? 'qc-${_randomId()}',
+      command: QuickCommand.normalizeCommand(command),
+      summary: summary.trim(),
+      keywords: previous?.keywords ?? const [],
+      isBuiltIn: false,
+    );
+  }
 
   Future<QuickCommand> addQuickCommand(
     String groupId, {
     required String command,
     String summary = '',
   }) => _queueQuickCommands<QuickCommand>(() async {
-    final index = customQuickCommandGroups.indexWhere(
-      (group) => group.id == groupId,
-    );
-    if (index < 0) throw const QuickCommandsException('分组不存在');
-    final commandError = QuickCommand.validateCommand(command);
-    if (commandError != null) throw QuickCommandsException(commandError);
-    final summaryError = QuickCommand.validateSummary(summary);
-    if (summaryError != null) throw QuickCommandsException(summaryError);
-    final created = QuickCommand(
-      id: 'qc-${_randomId()}',
-      command: QuickCommand.normalizeCommand(command),
-      summary: summary.trim(),
-      isBuiltIn: false,
-    );
-    final target = customQuickCommandGroups[index];
-    final next = [...customQuickCommandGroups];
-    next[index] = target.copyWith(commands: [...target.commands, created]);
-    await _repository.saveCustomQuickCommandGroups(next);
-    if (!isClosed) customQuickCommandGroups.assignAll(next);
+    final index = _requireGroup(groupId);
+    final created = _editedCommand(command, summary);
+    await _replaceCommands(index, [
+      ...customQuickCommandGroups[index].commands,
+      created,
+    ]);
     return created;
   });
 
@@ -872,46 +881,30 @@ class SettingsController extends GetxController {
     required String command,
     String summary = '',
   }) => _queueQuickCommands<void>(() async {
-    final groupIndex = customQuickCommandGroups.indexWhere(
-      (group) => group.id == groupId,
-    );
-    if (groupIndex < 0) throw const QuickCommandsException('分组不存在');
+    final groupIndex = _requireGroup(groupId);
     final targetGroup = customQuickCommandGroups[groupIndex];
     final commandIndex = targetGroup.commands.indexWhere(
       (item) => item.id == commandId,
     );
     if (commandIndex < 0) throw const QuickCommandsException('指令不存在');
-    final commandError = QuickCommand.validateCommand(command);
-    if (commandError != null) throw QuickCommandsException(commandError);
-    final summaryError = QuickCommand.validateSummary(summary);
-    if (summaryError != null) throw QuickCommandsException(summaryError);
+    final current = targetGroup.commands[commandIndex];
+    final edited = _editedCommand(command, summary, current);
+    if (edited == current) return;
     final updatedCommands = [...targetGroup.commands];
-    updatedCommands[commandIndex] = updatedCommands[commandIndex].copyWith(
-      command: QuickCommand.normalizeCommand(command),
-      summary: summary.trim(),
-      isBuiltIn: false,
-    );
-    final next = [...customQuickCommandGroups];
-    next[groupIndex] = targetGroup.copyWith(commands: updatedCommands);
-    await _repository.saveCustomQuickCommandGroups(next);
-    if (!isClosed) customQuickCommandGroups.assignAll(next);
+    updatedCommands[commandIndex] = edited;
+    await _replaceCommands(groupIndex, updatedCommands);
   });
 
   Future<void> deleteQuickCommand(String groupId, String commandId) =>
       _queueQuickCommands<void>(() async {
-        final groupIndex = customQuickCommandGroups.indexWhere(
-          (group) => group.id == groupId,
-        );
+        final groupIndex = _groupIndex(groupId);
         if (groupIndex < 0) return;
         final targetGroup = customQuickCommandGroups[groupIndex];
         final updatedCommands = targetGroup.commands
             .where((item) => item.id != commandId)
             .toList(growable: false);
         if (updatedCommands.length == targetGroup.commands.length) return;
-        final next = [...customQuickCommandGroups];
-        next[groupIndex] = targetGroup.copyWith(commands: updatedCommands);
-        await _repository.saveCustomQuickCommandGroups(next);
-        if (!isClosed) customQuickCommandGroups.assignAll(next);
+        await _replaceCommands(groupIndex, updatedCommands);
       });
 
   Future<void> reorderQuickCommandGroup(
@@ -920,21 +913,17 @@ class SettingsController extends GetxController {
     required bool after,
   }) => _queueQuickCommands<void>(() async {
     if (draggedGroupId == targetGroupId) return;
-    final fromIndex = customQuickCommandGroups.indexWhere(
-      (group) => group.id == draggedGroupId,
-    );
+    final fromIndex = _groupIndex(draggedGroupId);
     if (fromIndex < 0) return;
-    if (!customQuickCommandGroups.any((group) => group.id == targetGroupId)) {
-      return;
-    }
+    final targetIndex = _groupIndex(targetGroupId);
+    if (targetIndex < 0) return;
+    final insertAt =
+        targetIndex + (after ? 1 : 0) - (fromIndex < targetIndex ? 1 : 0);
+    if (insertAt == fromIndex) return;
     final next = [...customQuickCommandGroups];
     final dragged = next.removeAt(fromIndex);
-    final targetIndex = next.indexWhere((group) => group.id == targetGroupId);
-    final insertAt = targetIndex + (after ? 1 : 0);
-    if (insertAt == fromIndex) return;
     next.insert(insertAt, dragged);
-    await _repository.saveCustomQuickCommandGroups(next);
-    if (!isClosed) customQuickCommandGroups.assignAll(next);
+    await _saveQuickCommands(next);
   });
 
   Future<void> moveQuickCommand(
@@ -945,12 +934,9 @@ class SettingsController extends GetxController {
     bool after = false,
   }) => _queueQuickCommands<void>(() async {
     if (fromGroupId == toGroupId && targetCommandId == commandId) return;
-    final fromGroupIndex = customQuickCommandGroups.indexWhere(
-      (group) => group.id == fromGroupId,
-    );
-    final toGroupIndex = customQuickCommandGroups.indexWhere(
-      (group) => group.id == toGroupId,
-    );
+    final sameGroup = fromGroupId == toGroupId;
+    final fromGroupIndex = _groupIndex(fromGroupId);
+    final toGroupIndex = sameGroup ? fromGroupIndex : _groupIndex(toGroupId);
     if (fromGroupIndex < 0 || toGroupIndex < 0) return;
     final fromGroup = customQuickCommandGroups[fromGroupIndex];
     final fromCommandIndex = fromGroup.commands.indexWhere(
@@ -958,43 +944,23 @@ class SettingsController extends GetxController {
     );
     if (fromCommandIndex < 0) return;
 
-    final next = [...customQuickCommandGroups];
-    if (fromGroupId == toGroupId) {
-      final commands = [...fromGroup.commands];
-      final dragged = commands.removeAt(fromCommandIndex);
-      final insertAt = targetCommandId == null
-          ? commands.length
-          : () {
-              final targetIndex = commands.indexWhere(
-                (item) => item.id == targetCommandId,
-              );
-              return targetIndex < 0 ? -1 : targetIndex + (after ? 1 : 0);
-            }();
-      if (insertAt < 0 || insertAt == fromCommandIndex) return;
-      commands.insert(insertAt, dragged);
-      next[fromGroupIndex] = fromGroup.copyWith(commands: commands);
-    } else {
-      final fromCommands = [...fromGroup.commands];
-      final dragged = fromCommands.removeAt(fromCommandIndex);
-      final toGroup = customQuickCommandGroups[toGroupIndex];
-      final toCommands = [...toGroup.commands];
-      if (targetCommandId == null) {
-        toCommands.add(dragged);
-      } else {
-        final targetIndex = toCommands.indexWhere(
-          (item) => item.id == targetCommandId,
-        );
-        if (targetIndex < 0) {
-          toCommands.add(dragged);
-        } else {
-          toCommands.insert(targetIndex + (after ? 1 : 0), dragged);
-        }
-      }
-      next[fromGroupIndex] = fromGroup.copyWith(commands: fromCommands);
-      next[toGroupIndex] = toGroup.copyWith(commands: toCommands);
+    final toGroup = customQuickCommandGroups[toGroupIndex];
+    final source = [...fromGroup.commands];
+    final dragged = source.removeAt(fromCommandIndex);
+    final target = sameGroup ? source : [...toGroup.commands];
+    var insertAt = target.length;
+    if (targetCommandId != null) {
+      final index = target.indexWhere((item) => item.id == targetCommandId);
+      // 同组目标消失时取消排序，跨组仍移到目标组末尾。
+      if (index < 0 && sameGroup) return;
+      if (index >= 0) insertAt = index + (after ? 1 : 0);
     }
-    await _repository.saveCustomQuickCommandGroups(next);
-    if (!isClosed) customQuickCommandGroups.assignAll(next);
+    if (sameGroup && insertAt == fromCommandIndex) return;
+    target.insert(insertAt, dragged);
+    final next = [...customQuickCommandGroups];
+    if (!sameGroup) next[fromGroupIndex] = fromGroup.copyWith(commands: source);
+    next[toGroupIndex] = toGroup.copyWith(commands: target);
+    await _saveQuickCommands(next);
   });
 
   Future<T> _queueQuickCommands<T>(

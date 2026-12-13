@@ -7,7 +7,6 @@ export 'src/core/buffer/line.dart';
 export 'src/core/buffer/range.dart';
 export 'src/core/buffer/range_block.dart';
 export 'src/core/buffer/range_line.dart';
-export 'src/core/buffer/segment.dart';
 export 'src/core/cell.dart';
 export 'src/core/color.dart';
 export 'src/core/cursor.dart';

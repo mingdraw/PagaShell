@@ -254,6 +254,38 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('展开长目录后方向键可跨屏往返，按回车选择当前凭证', (tester) async {
+    final folders = Get.find<IdentityFolderController>();
+    final folder = await folders.create(name: '长目录');
+    final ids = [
+      for (var i = 0; i < 64; i++) await addIdentity('凭证$i', folder: folder.id),
+    ];
+    folders.expanded.clear();
+    final key = await pumpField(tester);
+    await open(tester);
+    Future<void> press(LogicalKeyboardKey key, [int times = 1]) async {
+      for (var i = 0; i < times; i++) {
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+      }
+    }
+
+    await press(LogicalKeyboardKey.arrowDown);
+    await press(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(popupText('凭证0（root）'), findsOneWidget);
+    expect(popupText('凭证63（root）'), findsNothing);
+    await press(LogicalKeyboardKey.arrowDown, 30);
+    expect(popupText('凭证29（root）').hitTestable(), findsOneWidget);
+    await press(LogicalKeyboardKey.arrowUp, 18);
+    expect(popupText('凭证11（root）').hitTestable(), findsOneWidget);
+    await press(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(key.currentState!.value, ids[11]);
+    expect(folders.expanded, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('长树弹层宽度跟随字段，高度受限并可滚动到末尾', (tester) async {
     for (var index = 0; index < 32; index++) {
       await addIdentity('凭证$index');

@@ -16,83 +16,45 @@ import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'network_port_termination_dialog.dart';
 import 'operations_details_scaffold.dart';
-import 'panel_refresh_pause_button.dart';
+import 'operations_panel.dart';
 import 'process_details_view.dart';
 import 'process_termination_dialog.dart';
-import 'terminal_search_field.dart';
 
-class NetworkPortsPanel extends StatefulWidget {
+class NetworkPortsPanel extends OperationsPanel<NetworkPortsSource> {
   const NetworkPortsPanel({
-    required this.source,
-    required this.active,
-    this.selectedHost = true,
+    required super.source,
+    required super.active,
+    super.selectedHost,
     this.hostname,
     this.onShowDetails,
     super.key,
   });
-  final NetworkPortsSource? source;
-  final bool active;
-  final bool selectedHost;
   final String? hostname;
   final ShowOperationsDetails? onShowDetails;
   @override
   State<NetworkPortsPanel> createState() => _NetworkPortsPanelState();
 }
 
-class _NetworkPortsPanelState extends State<NetworkPortsPanel>
-    with WorkspaceVisibilityObserver<NetworkPortsPanel> {
-  NetworkPortsController? _controller;
-  final _search = TextEditingController();
-  final _scroll = ScrollController();
+class _NetworkPortsPanelState
+    extends
+        OperationsListPanelState<
+          NetworkPortsSource,
+          NetworkPortsPanel,
+          NetworkPortsController
+        > {
   bool _showingTermination = false;
   String? _lookingUpPort;
   RemoteProcess? _detailProcess;
 
   @override
-  void initState() {
-    super.initState();
-    _search.addListener(_searchChanged);
-    _createController();
-  }
-
-  void _searchChanged() => _controller?.query.value = _search.text;
-  void _createController() {
-    _controller = widget.source == null
-        ? null
-        : NetworkPortsController(source: widget.source!);
-    _searchChanged();
-    onWorkspaceVisibilityChanged();
-  }
+  void clearDetails() => _detailProcess = null;
 
   @override
-  void onWorkspaceVisibilityChanged() =>
-      _controller?.setEnabled(widget.active && workspaceVisible);
-
-  @override
-  void didUpdateWidget(NetworkPortsPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.selectedHost) _detailProcess = null;
-    if (!identical(oldWidget.source, widget.source)) {
-      _detailProcess = null;
-      _controller?.onClose();
-      _createController();
-    } else {
-      onWorkspaceVisibilityChanged();
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller?.onClose();
-    _search.removeListener(_searchChanged);
-    _search.dispose();
-    _scroll.dispose();
-    super.dispose();
-  }
+  NetworkPortsController createController(NetworkPortsSource source) =>
+      NetworkPortsController(source: source);
 
   @override
   Widget build(BuildContext context) => ColoredBox(
@@ -102,7 +64,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
         ? _list()
         : AppPanelDrillDown(
             panel: _list(),
-            details: switch ((_controller, _detailProcess)) {
+            details: switch ((panelController, _detailProcess)) {
               (final controller?, final process?) => ProcessDetailsView(
                 key: const ValueKey('process-details-view'),
                 process: process,
@@ -114,163 +76,62 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
           ),
   );
 
-  Widget _list() => Column(
-    children: [
-      SizedBox(
-        height: 44,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-          child: Row(
-            children: [
-              const AppIcon(
-                AppIcons.networkPorts,
-                size: 15,
-                color: AppTheme.serverStatusCpuColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(child: _heading()),
-              if (_controller case final controller?) ...[
-                PanelRefreshPauseButton(
-                  key: const ValueKey('network-ports-pause'),
-                  paused: controller.autoRefreshPaused,
-                  onChanged: controller.setAutoRefreshPaused,
-                ),
-                Obx(
-                  () => AppIconButton(
-                    key: const ValueKey('network-ports-refresh'),
-                    semanticLabel: '刷新网络端口'.tr,
-                    tooltip: '刷新网络端口'.tr,
-                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                    onPressed: controller.loading.value || !widget.active
-                        ? null
-                        : () => unawaited(controller.refreshPorts()),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      Expanded(child: _body()),
-    ],
+  Widget _list() => panelBody(
+    id: 'network-ports',
+    icon: AppIcons.networkPorts,
+    title: '网络端口'.tr,
+    refreshLabel: '刷新网络端口'.tr,
+    body: _body(),
   );
 
-  Widget _heading() {
-    final title = Text(
-      '网络端口'.tr,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-    );
-    final controller = _controller;
-    if (controller == null) return title;
-    return LayoutBuilder(
-      builder: (_, constraints) => Obx(() {
-        final updated = controller.updatedAt.value;
-        final time = updated == null
-            ? null
-            : '${updated.hour.toString().padLeft(2, '0')}:${updated.minute.toString().padLeft(2, '0')}:${updated.second.toString().padLeft(2, '0')}';
-        return Row(
-          children: [
-            Flexible(child: title),
-            if (time != null) ...[
-              const SizedBox(width: 8),
-              Text(
-                constraints.maxWidth >= 200
-                    ? '更新于 @time'.trParams({'time': time})
-                    : time,
-                key: const ValueKey('network-ports-updated'),
-                style: _secondary.copyWith(fontSize: 10),
-              ),
-            ],
-          ],
-        );
-      }),
-    );
-  }
-
   Widget _body() {
-    final controller = _controller;
-    if (controller == null) return _message('连接未就绪，暂无网络端口信息'.tr);
+    final controller = panelController;
+    if (controller == null) return panelMessage('连接未就绪，暂无网络端口信息'.tr);
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: TerminalSearchField(
-            fieldKey: const ValueKey('network-ports-search'),
-            clearKey: const ValueKey('network-ports-search-clear'),
-            controller: _search,
-            semanticLabel: '搜索网络端口'.tr,
-            hintText: '搜索端口号或进程名'.tr,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: LayoutBuilder(
-            builder: (_, constraints) => Obx(() {
-              final count = Text(
-                '@shown / @total 个端口'.trParams({
-                  'shown': '${controller.visiblePorts.length}',
-                  'total': '${controller.ports.length}',
-                }),
-                key: const ValueKey('network-ports-count'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: _secondary,
-              );
-              final filters = SizedBox(
-                width: 156,
-                child: shadcn.RadioGroup<NetworkPortsFilter>(
-                  value: controller.filter.value,
-                  onChanged: (value) => controller.filter.value = value,
-                  child: Row(
-                    children: [
-                      for (final filter in NetworkPortsFilter.values) ...[
-                        if (filter != NetworkPortsFilter.all)
-                          const SizedBox(width: 4),
-                        Expanded(
-                          child: shadcn.RadioCard<NetworkPortsFilter>(
-                            key: ValueKey(
-                              'network-ports-filter-${filter.name}',
-                            ),
-                            value: filter,
-                            theme: const shadcn.RadioCardTheme(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 3,
-                                vertical: 2,
-                              ),
-                            ),
-                            child: Center(
-                              child: Text(
-                                filter == NetworkPortsFilter.all
-                                    ? '全部'.tr
-                                    : filter.name.toUpperCase(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 11),
-                              ),
-                            ),
+        panelSearch('network-ports', '搜索网络端口'.tr, '搜索端口号或进程名'.tr),
+        panelFilters(
+          id: 'network-ports',
+          countText: () => '@shown / @total 个端口'.trParams({
+            'shown': '${controller.visiblePorts.length}',
+            'total': '${controller.ports.length}',
+          }),
+          controls: () => SizedBox(
+            width: 156,
+            child: shadcn.RadioGroup<NetworkPortsFilter>(
+              value: controller.filter.value,
+              onChanged: (value) => controller.filter.value = value,
+              child: Row(
+                children: [
+                  for (final filter in NetworkPortsFilter.values) ...[
+                    if (filter != NetworkPortsFilter.all)
+                      const SizedBox(width: 4),
+                    Expanded(
+                      child: shadcn.RadioCard<NetworkPortsFilter>(
+                        key: ValueKey('network-ports-filter-${filter.name}'),
+                        value: filter,
+                        theme: const shadcn.RadioCardTheme(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 3,
+                            vertical: 2,
                           ),
                         ),
-                      ],
-                    ],
-                  ),
-                ),
-              );
-              if (constraints.maxWidth < 256) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [count, const SizedBox(height: 5), filters],
-                );
-              }
-              return Row(
-                children: [
-                  Expanded(child: count),
-                  const SizedBox(width: 6),
-                  filters,
+                        child: Center(
+                          child: Text(
+                            filter == NetworkPortsFilter.all
+                                ? '全部'.tr
+                                : filter.name.toUpperCase(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              );
-            }),
+              ),
+            ),
           ),
         ),
         Expanded(
@@ -283,9 +144,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
             final loading = controller.loading.value;
             final hasData = controller.updatedAt.value != null;
             final limited = controller.limited.value;
-            final missing = controller.ports.any(
-              (port) => port.processes.isEmpty,
-            );
+            final missing = controller.missingOwners.value;
             return LayoutBuilder(
               builder: (_, constraints) => Column(
                 children: [
@@ -313,43 +172,22 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
                                   key: const ValueKey(
                                     'network-ports-permissions',
                                   ),
-                                  style: _secondary,
+                                  style: panelSecondary,
                                 ),
                               if (error != null)
                                 Text(
                                   '${hasData ? '${'更新失败，显示上次数据'.tr}\n' : ''}${AppTranslations.error(error)}',
                                   key: const ValueKey('network-ports-message'),
-                                  style: _secondary.copyWith(
+                                  style: panelSecondary.copyWith(
                                     color: StatusColors.failed,
                                   ),
                                 ),
                               if (actionError != null || notice != null)
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        actionError == null
-                                            ? notice!.tr
-                                            : [
-                                                AppTranslations.error(
-                                                  actionError,
-                                                ),
-                                                for (final failure in failures)
-                                                  'PID ${failure.pid} · ${AppTranslations.error(failure.message)}',
-                                              ].join('\n'),
-                                        style: _secondary.copyWith(
-                                          color: actionError == null
-                                              ? AppTheme.serverStatusCpuColor
-                                              : StatusColors.failed,
-                                        ),
-                                      ),
-                                    ),
-                                    AppIconButton(
-                                      semanticLabel: '关闭提示'.tr,
-                                      tooltip: '关闭提示'.tr,
-                                      onPressed: controller.clearActionFeedback,
-                                      icon: const AppIcon(AppIcons.x, size: 12),
-                                    ),
+                                panelFeedback(
+                                  controller,
+                                  details: [
+                                    for (final failure in failures)
+                                      'PID ${failure.pid} · ${AppTranslations.error(failure.message)}',
                                   ],
                                 ),
                             ],
@@ -359,7 +197,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
                     ),
                   Expanded(
                     child: entries.isEmpty
-                        ? _message(
+                        ? panelMessage(
                             (loading && !hasData
                                     ? '正在获取网络端口…'
                                     : error != null && !hasData
@@ -375,7 +213,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
                           )
                         : ListView.builder(
                             key: const ValueKey('network-ports-list'),
-                            controller: _scroll,
+                            controller: listScroll,
                             padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
                             itemCount: entries.length,
                             itemBuilder: (_, index) =>
@@ -413,7 +251,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
                 const SizedBox(width: 8),
                 Text(
                   port.protocol.name.toUpperCase(),
-                  style: _secondary.copyWith(
+                  style: panelSecondary.copyWith(
                     color: port.protocol == NetworkPortProtocol.tcp
                         ? AppTheme.serverStatusCpuColor
                         : AppTheme.serverStatusMemoryColor,
@@ -445,12 +283,12 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(address.ipv6 ? 'IPv6' : 'IPv4', style: _secondary),
+                    Text(address.ipv6 ? 'IPv6' : 'IPv4', style: panelSecondary),
                     const SizedBox(width: 8),
                     Expanded(
                       child: shadcn.SelectableText(
                         address.endpoint(port.port),
-                        style: _secondary.copyWith(
+                        style: panelSecondary.copyWith(
                           color: AppTheme.terminalForeground,
                         ),
                       ),
@@ -503,8 +341,8 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: showDetails
-          ? _secondary.copyWith(decoration: TextDecoration.underline)
-          : _secondary,
+          ? panelSecondary.copyWith(decoration: TextDecoration.underline)
+          : panelSecondary,
     );
     return Align(
       alignment: Alignment.centerRight,
@@ -562,7 +400,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
     try {
       process = await controller.locateProcess(port, owner);
     } on Object catch (error) {
-      if (mounted && widget.active && _controller == controller) {
+      if (mounted && widget.active && panelController == controller) {
         AppNotice.error(
           error is SshEngineException ? error.message : '无法读取进程详情，请重试',
         );
@@ -571,7 +409,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
     } finally {
       if (mounted) setState(() => _lookingUpPort = null);
     }
-    if (!mounted || !widget.active || _controller != controller) return;
+    if (!mounted || !widget.active || panelController != controller) return;
     if (widget.onShowDetails case final show?) {
       show(
         controller.source,
@@ -631,7 +469,7 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
           processes.isEmpty ||
           !mounted ||
           !widget.active ||
-          !identical(controller, _controller)) {
+          !identical(controller, panelController)) {
         return;
       }
       final confirmed = await AppNavigation.dialog<bool>(
@@ -652,22 +490,11 @@ class _NetworkPortsPanelState extends State<NetworkPortsPanel>
       if (confirmed == true &&
           mounted &&
           widget.active &&
-          identical(controller, _controller)) {
+          identical(controller, panelController)) {
         await controller.terminate(port, processes);
       }
     } finally {
       if (mounted) setState(() => _showingTermination = false);
     }
   }
-
-  Widget _message(String value) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(16),
-      child: Text(value, textAlign: TextAlign.center, style: _secondary),
-    ),
-  );
-  static const _secondary = TextStyle(
-    fontSize: 11,
-    color: AppTheme.terminalMutedForeground,
-  );
 }

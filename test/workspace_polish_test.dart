@@ -16,6 +16,7 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
@@ -202,6 +203,59 @@ void main() {
     expect(sessions.sessions.single.kind, SessionKind.terminal);
   });
 
+  testWidgets('切换标签时刷新后台会话快照，编辑入口跟随服务库而非旧连接', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    final hosts = Get.find<HostController>().hosts;
+    const a = Host(id: 'a', name: 'first', hostname: 'a.test');
+    const b = Host(id: 'b', name: 'second', hostname: 'b.test');
+    const other = Host(id: 'other', name: 'other', hostname: 'other.test');
+    Session tab(Host host) => Session(
+      id: host.id,
+      host: host,
+      kind: SessionKind.fileTransfer,
+      phase: SessionPhase.failed,
+      error: 'failure-${host.id}',
+    );
+    hosts.assignAll([a, other]);
+    sessions.sessions.assignAll([tab(a), tab(b)]);
+    sessions.activateTab('a');
+    await tester.pumpAndSettle();
+    final edit = find.byKey(const ValueKey('failed-edit-host'));
+    expect(edit.hitTestable(), findsOneWidget);
+    expect(find.text('failure-a'), findsOneWidget);
+    sessions.sessions[1] = sessions.sessions[1].copyWith(error: 'new failure');
+    hosts[0] = b;
+    await tester.pumpAndSettle();
+    expect(edit, findsNothing);
+    final unrelated = find.byKey(const ValueKey('sidebar-host-row-other'));
+    final unchanged = tester.widget<AppListRow>(unrelated);
+    final current = find.byKey(const ValueKey('sidebar-host-row-b'));
+    expect(tester.widget<AppListRow>(current).selected, isFalse);
+    sessions.activateTab('b');
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppListRow>(current).selected, isTrue);
+    expect(tester.widget<AppListRow>(unrelated), same(unchanged));
+    expect(find.text('new failure'), findsOneWidget);
+    expect(edit.hitTestable(), findsOneWidget);
+    sessions.reorder(['b', 'a']);
+    await tester.pumpAndSettle();
+    expect(find.text('new failure'), findsOneWidget);
+    sessions.activateTab('a');
+    await tester.pumpAndSettle();
+    expect(find.text('failure-a'), findsOneWidget);
+    expect(edit, findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('侧边栏凭证与网关悬停展示对应快捷操作', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
@@ -298,6 +352,12 @@ void main() {
     ]);
     final serviceRow = find.byKey(const ValueKey('sidebar-host-row-h1'));
     expect(tester.widget<AppListRow>(serviceRow).selected, isTrue);
+    sessions.openSettings();
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppListRow>(serviceRow).selected, isFalse);
+    sessions.openGlobalPortForward();
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppListRow>(serviceRow).selected, isTrue);
   });
 
   testWidgets('命令面板支持行内快捷操作、已打开标签切换与命令搜索，侧边栏显示在线状态点与会话数', (tester) async {
@@ -355,13 +415,28 @@ void main() {
       find.byKey(const ValueKey('command-palette-shortcuts')),
       findsOneWidget,
     );
-    expect(find.byKey(const ValueKey('palette-sftp-h2')), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('palette-sftp-h2')));
+    final transfer = find.byKey(const ValueKey('palette-sftp-h2'));
+    expect(tester.widget<AppIconButton>(transfer).semanticLabel, '文件传输');
+    final originalLocale = Get.locale;
+    addTearDown(() => Get.locale = originalLocale);
+    await Get.find<SettingsController>().setLanguageCode('en');
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<AppIconButton>(transfer).semanticLabel,
+      'File transfer',
+    );
+    expect(tester.widget<AppIconButton>(transfer).tooltip, 'File transfer');
+    await hosts.save(host2.copyWith(hostname: 'updated.test'));
+    await tester.pumpAndSettle();
+    await tester.tap(transfer);
     await tester.pumpAndSettle();
 
     expect(
       sessions.sessions.any(
-        (s) => s.host.id == 'h2' && s.kind == SessionKind.fileTransfer,
+        (s) =>
+            s.host.id == 'h2' &&
+            s.host.hostname == 'updated.test' &&
+            s.kind == SessionKind.fileTransfer,
       ),
       isTrue,
     );
@@ -411,6 +486,135 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SettingsPage), findsOneWidget);
     await closeSettingsTab(tester);
+  });
+
+  testWidgets('命令面板搜索随同 ID 服务编辑、删除和最近使用顺序变化刷新', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>().hosts;
+    hosts.assignAll(const [
+      Host(id: 'a', name: 'A', hostname: 'one.test', note: 'First'),
+      Host(id: 'b', name: 'B', hostname: 'two.test'),
+    ]);
+    final recent = Get.find<SessionController>().recentHostIds;
+    recent.assignAll(['b', 'a']);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    final a = find.byKey(const ValueKey('palette-host-a'));
+    final b = find.byKey(const ValueKey('palette-host-b'));
+    expect(tester.getTopLeft(b).dy, lessThan(tester.getTopLeft(a).dy));
+    recent.assignAll(['a', 'b']);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(a).dy, lessThan(tester.getTopLeft(b).dy));
+    final input = find.byKey(const ValueKey('command-palette-input'));
+    await tester.enterText(input, 'first ONE.TEST 22');
+    await tester.pumpAndSettle();
+    expect(a, findsOneWidget);
+    hosts[0] = hosts.first.copyWith(
+      hostname: 'new.test',
+      note: 'Updated',
+      port: 8022,
+    );
+    await tester.pumpAndSettle();
+    expect(a, findsNothing);
+    await tester.enterText(input, 'updated new.test 8022');
+    await tester.pumpAndSettle();
+    expect(a, findsOneWidget);
+    hosts.removeAt(0);
+    await tester.pumpAndSettle();
+    expect(a, findsNothing);
+  });
+
+  testWidgets('命令面板连续筛选、退格和换词后保留最近与已连接顺序，回车使用最新输入', (tester) async {
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(sshEngine: _FakeEngine()),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    const a = Host(
+      id: 'a',
+      name: 'Alpha',
+      hostname: 'one.test',
+      tags: ['Prod'],
+    );
+    const b = Host(id: 'b', name: 'Beta', hostname: 'Two.TEST', tags: ['Prod']);
+    const c = Host(
+      id: 'c',
+      name: 'Charlie',
+      hostname: 'three.test',
+      tags: ['Prod'],
+    );
+    await hosts.save(a);
+    await hosts.save(b);
+    await hosts.save(c);
+    await hosts.savePassword(a.id, 'fixture');
+    await sessions.open(c, SshCredentials.password('fixture'), temporary: true);
+    sessions.recentHostIds.assignAll(['missing', 'b']);
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('command-palette-input'));
+    Finder row(String id) => find.byKey(ValueKey('palette-host-$id'));
+    Future<void> search(String query, String order) async {
+      await tester.enterText(input, query);
+      await tester.pumpAndSettle();
+      for (final id in ['a', 'b', 'c']) {
+        expect(row(id), order.contains(id) ? findsOneWidget : findsNothing);
+      }
+      if (order.isEmpty) return;
+      expect(tester.widget<AppListRow>(row(order[0])).selected, isTrue);
+      for (var i = 1; i < order.length; i++) {
+        expect(
+          tester.getTopLeft(row(order[i])).dy,
+          greaterThan(tester.getTopLeft(row(order[i - 1])).dy),
+        );
+      }
+    }
+
+    await search('pr', 'bca');
+    await search('Prod  T', 'bca');
+    await search('prod tw', 'b');
+    await search('  PROD   TWO  ', 'b');
+    await search('two prod prod', 'b');
+    await search('prod twox', '');
+    await search('prod twox y', '');
+    await search('prod t', 'bca');
+    sessions.recentHostIds.assignAll(['c', 'b']);
+    await search('prod t ssh', 'cba');
+    await search('PROD TH', 'c');
+    await search('', 'cba');
+    await search('prod one', 'a');
+    await hosts.save(a.copyWith(serviceType: ServiceType.rdp, port: 3389));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('palette-sftp-a')), findsNothing);
+    await search('prod one rdp', 'a');
+    await hosts.save(a.copyWith(hostname: 'changed.test'));
+    await tester.pumpAndSettle();
+    expect(row('a'), findsNothing);
+    await search('prod changed', 'a');
+    expect(find.byKey(const ValueKey('palette-sftp-a')), findsOneWidget);
+    await search('prod tw', 'b');
+    // 输入法可在列表下一帧构建前提交文本并释放回车。
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+    tester.testTextInput.enterText('prod changed');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(input, findsNothing);
+    expect(sessions.activeSession?.host.hostname, 'changed.test');
   });
 
   testWidgets('命令面板在组词及无结果时保持打开，小键盘回车可聚焦匹配的副窗格', (tester) async {

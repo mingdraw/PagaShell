@@ -5,56 +5,65 @@ import 'package:get/get.dart';
 import '../../domain/ssh/network_ports.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import 'operations_controller.dart';
 
 enum NetworkPortsFilter { all, tcp, udp }
 
 typedef NetworkPortTerminationFailure = ({int pid, String message});
 
-class NetworkPortsController extends GetxController {
+class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
+    with OperationsListController {
   NetworkPortsController({
     required this.source,
-    this.interval = const Duration(seconds: 3),
+    super.interval,
     this.timeout = networkPortsQueryTimeout,
   });
   final NetworkPortsSource source;
-  final Duration interval;
   final Duration timeout;
-  final ports = <ListeningNetworkPort>[].obs;
-  final query = ''.obs;
+  final ports = PanelRows<ListeningNetworkPort>();
   final filter = NetworkPortsFilter.all.obs;
-  final loading = false.obs;
-  final error = RxnString();
-  final actionError = RxnString();
-  final notice = RxnString();
   final actionFailures = <NetworkPortTerminationFailure>[].obs;
   final preparing = <int>{}.obs;
   final terminating = <int>{}.obs;
   final limited = false.obs;
-  final updatedAt = Rxn<DateTime>();
-  Timer? _timer;
-  Timer? _feedbackTimer;
-  final autoRefreshPaused = false.obs;
-  bool _enabled = false;
-  bool _disposed = false;
-  bool _inFlight = false;
-  bool _manualRefreshQueued = false;
-  int _generation = 0;
+  final missingOwners = false.obs;
   Set<(NetworkPortProtocol, int)> _terminablePorts = const {};
 
   bool get canTerminate => source is ProcessManagerSource;
+
+  @override
+  bool get canRetry =>
+      error.value != '网络端口仅支持 Linux 和 macOS' &&
+      error.value != '未找到端口采集工具，请安装 ss 或 lsof';
+  @override
+  String failureMessage(Object cause) =>
+      cause is TimeoutException ? '网络端口查询超时，请重试' : '无法读取网络端口，请重试';
+  @override
+  Future<NetworkPortsSnapshot> readSample() =>
+      source.readNetworkPorts().timeout(timeout);
+  @override
+  void applySample(
+    NetworkPortsSnapshot sample,
+    NetworkPortsSnapshot? previous,
+  ) {
+    _terminablePorts = _indexTerminablePorts(sample.ports);
+    ports.value = sample.ports;
+    limited.value = sample.limited;
+    missingOwners.value = sample.ports.any((port) => port.processes.isEmpty);
+  }
+
+  Future<void> refreshPorts({bool automatic = false}) =>
+      refreshPanel(automatic: automatic);
 
   Future<RemoteProcess> locateProcess(
     ListeningNetworkPort port,
     NetworkPortProcess owner,
   ) async {
     final reader = source;
-    if (_disposed ||
-        !_enabled ||
-        reader is! ProcessManagerSource ||
-        owner.pid < 1) {
+    if (!enabled || reader is! ProcessManagerSource || owner.pid < 1) {
       throw const SshEngineException('此连接不支持查看进程');
     }
-    final generation = _generation;
+    final generation = refreshGeneration;
     final processSource = reader as ProcessManagerSource;
     return (() async {
       final processes = await processSource.readProcesses();
@@ -62,9 +71,8 @@ class NetworkPortsController extends GetxController {
         (p) => p.pid == owner.pid,
       );
       final current = await source.readNetworkPorts();
-      if (_disposed ||
-          !_enabled ||
-          generation != _generation ||
+      if (!enabled ||
+          generation != refreshGeneration ||
           process == null ||
           process.startedAt.isEmpty ||
           !_samePort(current.ports, port).any(
@@ -82,17 +90,17 @@ class NetworkPortsController extends GetxController {
     RemoteProcess process, {
     bool fromInspector = false,
   }) async {
-    if (_disposed ||
-        (!_enabled && !fromInspector) ||
+    if (disposed ||
+        (!enabled && !fromInspector) ||
         source is! ProcessManagerSource) {
       throw const SshEngineException('进程管理连接已关闭');
     }
-    final generation = _generation;
+    final generation = refreshGeneration;
     final details = await (source as ProcessManagerSource)
         .readProcessDetails(process)
         .timeout(timeout);
-    if (_disposed ||
-        (!fromInspector && (!_enabled || generation != _generation)) ||
+    if (disposed ||
+        (!fromInspector && (!enabled || generation != refreshGeneration)) ||
         details.process.identity != process.identity) {
       throw const SshEngineException('进程已变化，请刷新后重试');
     }
@@ -162,90 +170,19 @@ class NetworkPortsController extends GetxController {
       NetworkPortsFilter.tcp => NetworkPortProtocol.tcp,
       NetworkPortsFilter.udp => NetworkPortProtocol.udp,
     };
-    return ports
-        .where(
-          (p) =>
-              (selected == null || p.protocol == selected) && p.matches(term),
-        )
-        .toList(growable: false);
-  }
-
-  void setEnabled(bool enabled) {
-    if (_disposed || enabled == _enabled) return;
-    _enabled = enabled;
-    _generation++;
-    _timer?.cancel();
-    loading.value = false;
-    if (enabled) unawaited(refreshPorts(automatic: !_manualRefreshQueued));
-  }
-
-  void setAutoRefreshPaused(bool paused) {
-    if (_disposed || autoRefreshPaused.value == paused) return;
-    autoRefreshPaused.value = paused;
-    _timer?.cancel();
-    if (!paused) unawaited(refreshPorts(automatic: true));
-  }
-
-  Future<void> refreshPorts({bool automatic = false}) async {
-    if (automatic && autoRefreshPaused.value) return;
-    if (_disposed || !_enabled) return;
-    if (_inFlight) {
-      if (!automatic) _manualRefreshQueued = true;
-      return;
-    }
-    _inFlight = true;
-    _manualRefreshQueued = false;
-    _timer?.cancel();
-    final generation = _generation;
-    loading.value = true;
-    try {
-      final sample = await source.readNetworkPorts().timeout(timeout);
-      if (_disposed ||
-          !_enabled ||
-          generation != _generation ||
-          (automatic && autoRefreshPaused.value)) {
-        return;
-      }
-      _terminablePorts = _indexTerminablePorts(sample.ports);
-      ports.value = sample.ports;
-      limited.value = sample.limited;
-      updatedAt.value = DateTime.now();
-      error.value = null;
-    } on Object catch (e) {
-      if (_disposed ||
-          !_enabled ||
-          generation != _generation ||
-          (automatic && autoRefreshPaused.value)) {
-        return;
-      }
-      error.value = e is TimeoutException
-          ? '网络端口查询超时，请重试'
-          : e is SshEngineException
-          ? e.message
-          : '无法读取网络端口，请重试';
-    } finally {
-      _inFlight = false;
-      if (!_disposed && _enabled) {
-        loading.value = false;
-        final manual = _manualRefreshQueued;
-        if (manual ||
-            (!autoRefreshPaused.value &&
-                error.value != '网络端口仅支持 Linux 和 macOS' &&
-                error.value != '未找到端口采集工具，请安装 ss 或 lsof')) {
-          _timer = Timer(
-            manual || generation != _generation ? Duration.zero : interval,
-            () => unawaited(refreshPorts(automatic: !manual)),
-          );
-        }
-      }
-    }
+    return ports.filtered((term, selected), (rows) {
+      if (selected == null && term.isEmpty) return rows;
+      return rows.where(
+        (p) => (selected == null || p.protocol == selected) && p.matches(term),
+      );
+    });
   }
 
   /// 仅在点击结束时读取进程身份；不在端口轮询中遍历进程。
   Future<List<RemoteProcess>?> prepareTermination(
     ListeningNetworkPort port,
   ) async {
-    if (_disposed || !_enabled || !canTerminatePort(port)) {
+    if (!enabled || !canTerminatePort(port)) {
       return null;
     }
     final displayed = _owners(_samePort(ports, port));
@@ -254,24 +191,26 @@ class NetworkPortsController extends GetxController {
     )) {
       return null;
     }
-    final generation = _generation;
+    final generation = refreshGeneration;
     preparing.addAll(displayed.keys);
     clearActionFeedback();
     try {
       final processes = await (() async {
         final snapshot = await (source as ProcessManagerSource).readProcesses();
         final targets = <RemoteProcess>[];
-        for (final pid in displayed.keys) {
-          final matches = snapshot.processes
-              .where((p) => p.pid == pid)
-              .toList();
-          if (matches.length != 1 ||
-              !matches.single.canTerminate ||
-              matches.single.name.trim().isEmpty ||
-              matches.single.startedAt.isEmpty) {
+        final seen = <int>{};
+        for (final process in snapshot.processes) {
+          if (!displayed.containsKey(process.pid)) continue;
+          if (!seen.add(process.pid) ||
+              !process.canTerminate ||
+              process.name.trim().isEmpty ||
+              process.startedAt.isEmpty) {
             throw const SshEngineException('端口对应的进程已变化，请刷新后重试');
           }
-          targets.add(matches.single);
+          targets.add(process);
+        }
+        if (targets.length != displayed.length) {
+          throw const SshEngineException('端口对应的进程已变化，请刷新后重试');
         }
         // 先读取启动时间，再核对端口归属；执行 TERM 时原生层再次核对启动时间。
         final current = await source.readNetworkPorts();
@@ -283,20 +222,20 @@ class NetworkPortsController extends GetxController {
         targets.sort((a, b) => a.pid.compareTo(b.pid));
         return List<RemoteProcess>.unmodifiable(targets);
       })().timeout(timeout);
-      if (_disposed || !_enabled || generation != _generation) return null;
+      if (!enabled || generation != refreshGeneration) return null;
       return processes;
     } on Object catch (e) {
-      if (!_disposed && _enabled && generation == _generation) {
+      if (enabled && generation == refreshGeneration) {
         actionError.value = e is TimeoutException
             ? '核对端口进程超时，请重试'
             : e is SshEngineException
             ? e.message
             : '无法核对端口对应的进程，请重试';
-        _expireActionFeedback();
+        expireActionFeedback();
       }
       return null;
     } finally {
-      if (!_disposed) preparing.removeAll(displayed.keys);
+      if (!disposed) preparing.removeAll(displayed.keys);
     }
   }
 
@@ -305,8 +244,7 @@ class NetworkPortsController extends GetxController {
     List<RemoteProcess> processes,
   ) async {
     final targets = {for (final process in processes) process.pid: process};
-    if (_disposed ||
-        !_enabled ||
+    if (!enabled ||
         !canTerminate ||
         targets.isEmpty ||
         targets.length != processes.length ||
@@ -321,10 +259,10 @@ class NetworkPortsController extends GetxController {
     terminating.addAll(targets.keys);
     clearActionFeedback();
     try {
-      final generation = _generation;
+      final generation = refreshGeneration;
       final current = await source.readNetworkPorts().timeout(timeout);
       final owners = _owners(_samePort(current.ports, port));
-      if (_disposed || !_enabled || generation != _generation) return false;
+      if (!enabled || generation != refreshGeneration) return false;
       if (owners.length != targets.length ||
           owners.keys.any((pid) => !targets.containsKey(pid))) {
         throw const SshEngineException('端口对应的进程已变化，请刷新后重试');
@@ -332,12 +270,12 @@ class NetworkPortsController extends GetxController {
       var sent = 0;
       final failures = <NetworkPortTerminationFailure>[];
       for (final process in processes) {
-        if (_disposed) return false;
+        if (disposed) return false;
         try {
           await (source as ProcessManagerSource).terminateProcess(process);
           sent++;
         } on Object catch (e) {
-          if (!_disposed) {
+          if (!disposed) {
             failures.add((
               pid: process.pid,
               message: e is SshEngineException ? e.message : '结束进程失败，请重试',
@@ -345,49 +283,30 @@ class NetworkPortsController extends GetxController {
           }
         }
       }
-      if (_disposed) return false;
+      if (disposed) return false;
       actionFailures.assignAll(failures);
       if (failures.isEmpty) {
         notice.value = '已向全部关联进程发送结束请求';
       } else {
         actionError.value = sent > 0 ? '部分进程未能结束，请查看失败原因' : '未能结束端口关联的进程';
       }
-      _expireActionFeedback();
-      if (_enabled) {
-        await refreshPorts();
-      } else {
-        _manualRefreshQueued = true;
-      }
+      expireActionFeedback();
+      await refreshAfterAction();
       return failures.isEmpty;
     } on Object catch (e) {
-      if (!_disposed) {
+      if (!disposed) {
         actionError.value = e is SshEngineException ? e.message : '结束进程失败，请重试';
-        _expireActionFeedback();
+        expireActionFeedback();
       }
       return false;
     } finally {
-      if (!_disposed) terminating.removeAll(targets.keys);
+      if (!disposed) terminating.removeAll(targets.keys);
     }
   }
 
-  void clearActionFeedback() {
-    _feedbackTimer?.cancel();
-    actionError.value = null;
-    actionFailures.clear();
-    notice.value = null;
-  }
-
-  void _expireActionFeedback() {
-    _feedbackTimer?.cancel();
-    _feedbackTimer = Timer(const Duration(seconds: 8), clearActionFeedback);
-  }
-
   @override
-  void onClose() {
-    _disposed = true;
-    _generation++;
-    _timer?.cancel();
-    _feedbackTimer?.cancel();
-    super.onClose();
+  void clearActionFeedback() {
+    super.clearActionFeedback();
+    actionFailures.clear();
   }
 }

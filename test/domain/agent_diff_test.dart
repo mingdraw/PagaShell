@@ -52,6 +52,29 @@ void main() {
   );
 
   test(
+    'changes trim complete lines only and keep independent zero-context ranges',
+    () {
+      final diff = UnifiedDiff.between(
+        '\nαbc\n\nkeep\nend',
+        '\nbc\n\nkeep\nadded\nend',
+        context: 0,
+      );
+      expect(
+        diff.toText('conf'),
+        '--- conf\n+++ conf\n@@ -2,1 +2,1 @@\n-αbc\n+bc\n@@ -4,0 +5,1 @@\n+added\n',
+      );
+      expect(
+        UnifiedDiff.between('a\nb\nc\n', 'A\nb\nC\n', context: 1).hunks,
+        hasLength(1),
+      );
+      expect(
+        () => UnifiedDiff.between('a', 'b', context: -1),
+        throwsRangeError,
+      );
+    },
+  );
+
+  test(
     'Myers diff keeps minimal hunks on large configs with edits near both ends',
     () {
       final originalLines = List.generate(2000, (i) => 'option_$i = $i\n');

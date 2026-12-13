@@ -2,14 +2,6 @@ part of 'sidebar.dart';
 
 typedef _SearchDisplay = ({RegExp pattern, String detail, bool selected});
 
-typedef _SidebarSearchHit = ({
-  SidebarSection section,
-  int slot,
-  String detail,
-  Host? host,
-  Identity? identity,
-});
-
 final _searchWhitespace = RegExp(r'\s+');
 final _trailingSearchWhitespace = RegExp(r'\s$');
 final _searchSeparator = RegExp(r'\s');
@@ -45,16 +37,6 @@ String _stripTrailingHashtagToken(String query) {
   return '${trimmed.substring(0, lastSpace).trimRight()} ';
 }
 
-typedef _SearchSources = ({
-  List<Host> hosts,
-  List<Folder> folders,
-  List<Identity> identities,
-  List<Folder> identityFolders,
-  List<Host> gateways,
-  List<Folder> gatewayFolders,
-  Locale? locale,
-});
-
 typedef _SearchDocument = ({
   SidebarSection section,
   String detail,
@@ -63,128 +45,94 @@ typedef _SearchDocument = ({
   Identity? identity,
 });
 
-class _SidebarSearchCatalog {
-  _SidebarSearchCatalog(_SearchSources data)
-    : _sources = (
-        hosts: data.hosts.toList(),
-        folders: data.folders.toList(),
-        identities: data.identities.toList(),
-        identityFolders: data.identityFolders.toList(),
-        gateways: data.gateways.toList(),
-        gatewayFolders: data.gatewayFolders.toList(),
-        locale: data.locale,
-      ),
-      _documents = _buildDocuments(data);
+// 只有三个分组标题会占用不可选择的行，不需要为每个搜索结果建立位置映射。
+class _SidebarMatches {
+  final hits = <_SearchDocument>[];
+  final headings = <int, SidebarSection>{};
 
-  final _SearchSources _sources;
-  final List<_SearchDocument> _documents;
-
-  // GetX collections can mutate in place, so keep a snapshot of their items.
-  bool isCurrent(_SearchSources data) =>
-      _sources.locale == data.locale &&
-      listEquals(_sources.hosts, data.hosts) &&
-      listEquals(_sources.folders, data.folders) &&
-      listEquals(_sources.identities, data.identities) &&
-      listEquals(_sources.identityFolders, data.identityFolders) &&
-      listEquals(_sources.gateways, data.gateways) &&
-      listEquals(_sources.gatewayFolders, data.gatewayFolders);
-
-  List<_SidebarSearchHit> search(
-    List<String> terms,
-    bool Function(Host host)? serviceFilter,
-  ) {
-    final hits = <_SidebarSearchHit>[];
-    var slot = -1;
-    SidebarSection? last;
-    for (final row in _documents) {
-      if (serviceFilter != null &&
-          (row.section != SidebarSection.services ||
-              !serviceFilter(row.host!))) {
-        continue;
-      }
-      if (!terms.every(row.text.contains)) continue;
-      if (last != row.section) slot++;
-      last = row.section;
-      hits.add((
-        section: row.section,
-        slot: ++slot,
-        detail: row.detail,
-        host: row.host,
-        identity: row.identity,
-      ));
+  void add(_SearchDocument row) {
+    if (hits.isEmpty || hits.last.section != row.section) {
+      headings[hits.length + headings.length] = row.section;
     }
-    return hits;
+    hits.add(row);
+  }
+
+  int indexAt(int slot) => slot - headings.keys.where((i) => i < slot).length;
+
+  int slotOf(int index) {
+    var slot = index;
+    for (final heading in headings.keys) {
+      if (slot < heading) break;
+      slot++;
+    }
+    return slot;
   }
 }
 
-List<_SearchDocument> _buildDocuments(_SearchSources data) {
+String _directoryPath(Folder? Function(String) folderById, String? parentId) {
+  final parts = <String>[];
+  final visited = <String>{};
+  while (parentId != null && visited.add(parentId)) {
+    final folder = folderById(parentId);
+    if (folder == null) break;
+    parts.add(folder.name);
+    parentId = folder.parentId;
+  }
+  return parts.reversed.join(' / ');
+}
+
+List<_SearchDocument> _hostDocuments(
+  HostTreeSnapshot tree,
+  SidebarSection section,
+  HostTreeSnapshot? gateways,
+) {
   final documents = <_SearchDocument>[];
-
-  String directory(Map<String, Folder> folders, String? parentId) {
-    final parts = <String>[];
-    final visited = <String>{};
-    while (parentId != null && visited.add(parentId)) {
-      final folder = folders[parentId];
-      if (folder == null) break;
-      parts.add(folder.name);
-      parentId = folder.parentId;
-    }
-    return parts.reversed.join(' / ');
+  final paths = <String?, String>{null: ''};
+  final ordered = [for (final node in tree.nodes) ?node.host]
+    ..sort((a, b) => a.name.compareTo(b.name));
+  for (final host in ordered) {
+    final path = paths.putIfAbsent(
+      host.folderId,
+      () => _directoryPath(tree.folderById, host.folderId),
+    );
+    final via = host.gatewayId == null
+        ? null
+        : gateways?[HostTreeItem.host(host.gatewayId!)]?.name;
+    final detail = [
+      if (path.isNotEmpty) path,
+      host.address,
+      if (via != null) '经由 @gateway'.trParams({'gateway': via}),
+      if (host.tags.isNotEmpty) host.tags.join(', '),
+      if (host.note.isNotEmpty) host.note,
+    ].join(' · ');
+    final typeLabel = section == SidebarSection.gateways
+        ? host.gatewayType.label
+        : host.serviceType.label;
+    documents.add((
+      section: section,
+      detail: detail,
+      text: '${host.searchText} ${host.port} $detail $typeLabel'.toLowerCase(),
+      host: host,
+      identity: null,
+    ));
   }
+  return documents;
+}
 
-  final gatewayNames = {
-    for (final gateway in data.gateways) gateway.id: gateway.name,
-  };
-
-  void addHosts(
-    List<Host> hosts,
-    List<Folder> allFolders,
-    SidebarSection section,
-  ) {
-    final folders = {for (final folder in allFolders) folder.id: folder};
-    final paths = <String?, String>{};
-    final ordered = hosts.toList()..sort((a, b) => a.name.compareTo(b.name));
-    for (final host in ordered) {
-      final path = paths.putIfAbsent(
-        host.folderId,
-        () => directory(folders, host.folderId),
-      );
-      final via = gatewayNames[host.gatewayId];
-      final detail = [
-        if (path.isNotEmpty) path,
-        host.address,
-        if (via != null) '经由 @gateway'.trParams({'gateway': via}),
-        if (host.tags.isNotEmpty) host.tags.join(', '),
-        if (host.note.isNotEmpty) host.note,
-      ].join(' · ');
-      final typeLabel = section == SidebarSection.gateways
-          ? host.gatewayType.label
-          : host.serviceType.label;
-      documents.add((
-        section: section,
-        detail: detail,
-        text: '${host.searchText} ${host.port} $detail $typeLabel'
-            .toLowerCase(),
-        host: host,
-        identity: null,
-      ));
-    }
-  }
-
-  addHosts(data.hosts, data.folders, SidebarSection.services);
-  final folders = {
-    for (final folder in data.identityFolders) folder.id: folder,
-  };
-  final paths = <String?, String>{};
+List<_SearchDocument> _identityDocuments(IdentityTreeSnapshot tree) {
+  final documents = <_SearchDocument>[];
+  final paths = <String?, String>{null: ''};
+  final identities = [for (final node in tree.nodes) ?node.identity];
   final identityNames = {
-    for (final item in data.identities) item.id: item.name.toLowerCase(),
+    for (final item in identities) item.id: item.name.toLowerCase(),
   };
-  final identities = data.identities.toList()
-    ..sort((a, b) => identityNames[a.id]!.compareTo(identityNames[b.id]!));
+  identities.sort(
+    (a, b) => identityNames[a.id]!.compareTo(identityNames[b.id]!),
+  );
   for (final identity in identities) {
     final path = paths.putIfAbsent(
       identity.folderId,
-      () => directory(folders, identity.folderId),
+      () => _directoryPath(tree.folderById, identity.folderId),
     );
     final detail = [
       if (path.isNotEmpty) path,
@@ -199,7 +147,6 @@ List<_SearchDocument> _buildDocuments(_SearchSources data) {
       identity: identity,
     ));
   }
-  addHosts(data.gateways, data.gatewayFolders, SidebarSection.gateways);
   return documents;
 }
 

@@ -16,6 +16,7 @@ import '../../application/sftp/local_file_controller.dart';
 import '../../application/sftp/sftp_controller.dart';
 import '../../application/transfer/directory_transfer.dart';
 import '../../application/transfer/transfer_controller.dart';
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/local_file_entry.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/repositories/local_file_repository.dart';
@@ -37,16 +38,18 @@ typedef LocalDirectoryPicker = Future<String?> Function({
   String? confirmButtonText,
 });
 
-enum _FileConflictAction { overwrite, skip }
-
 typedef _FileConflictDecision = ({
-  _FileConflictAction action,
+  DirectoryConflictAction action,
   bool applyToRemaining,
 });
 
 /// 冲突策略只在当前批次中共享，新的传输操作重新询问。
 class _TransferBatch {
-  _FileConflictAction? conflictAction;
+  _TransferBatch(this.sessionId, [this.source = FileBrowserSide.local]);
+  final String sessionId;
+  final FileBrowserSide source;
+  late final controller = Get.find<TransferController>();
+  DirectoryConflictAction? conflictAction;
   bool cancelled = false;
 }
 
@@ -105,8 +108,12 @@ class _SftpPanelState extends State<SftpPanel> {
   late LocalFileController _local;
   late String _tag;
   Future<String?>? _appliedTerminalDirectory;
-  final List<Worker> _transferWorkers = [];
-  final Set<String> _preparingTargets = {};
+  final _transferSubscriptions = <StreamSubscription<TransferStatus>>{};
+  final _endedTransfers = <StreamSubscription<TransferStatus>>[];
+  final _pendingRefresh = <TransferKind, (int, String?)>{};
+  late Worker _whenLoaded;
+  int? _refreshFrame;
+  final _preparingTargets = <(bool, String)>{};
   final _filePane = shadcn.AbsoluteResizablePaneController(0);
   final _localPane = shadcn.FlexibleResizablePaneController(1);
   final _remotePane = shadcn.FlexibleResizablePaneController(1);
@@ -118,53 +125,30 @@ class _SftpPanelState extends State<SftpPanel> {
   bool _transferExpanded = false;
   double _expandedTransferHeight = AppTheme.transferProgressDefaultHeight;
   bool _choosingLocalDirectory = false;
-  bool _deletingLocal = false;
-  bool _deletingRemote = false;
+  final _deleting = <FileBrowserSide>{};
   final _fileMoves = <FileBrowserSide>{};
-  (List<LocalFileEntry>, bool)? _localEntriesKey;
-  (List<SftpDirEntry>, String, bool)? _remoteEntriesKey;
-  List<FileBrowserEntry> _localRows = const [];
+  (List<SftpDirEntry>, String)? _remoteEntriesKey;
   List<FileBrowserEntry> _remoteRows = const [];
 
   // Directory snapshots are immutable. Loading, focus and window resizing can
   // rebuild the pane without remapping all the files in the directory.
-  List<FileBrowserEntry> get _localEntries {
-    final key = (_local.entries, _local.showHidden.value);
-    if (_localEntriesKey != key) {
-      _localEntriesKey = key;
-      _localRows = [
-        for (final entry in _local.visibleEntries)
+  List<FileBrowserEntry> get _remoteEntries {
+    final key = (_browser.browserEntries, _browser.cwd.value);
+    if (_remoteEntriesKey != key) {
+      _remoteEntriesKey = key;
+      final (source, directory) = key;
+      _remoteRows = [
+        for (final entry in source)
           FileBrowserEntry(
             name: entry.name,
-            path: entry.path,
+            path: SftpController.join(directory, entry.name),
             isDir: entry.isDir,
             size: entry.size,
             modified: entry.modified,
-            isSymlink: entry.isSymbolicLink,
+            permissions: entry.permissions,
+            isSymlink: entry.isSymlink,
+            symlinkTarget: entry.symlinkTarget,
           ),
-      ];
-    }
-    return _localRows;
-  }
-
-  List<FileBrowserEntry> get _remoteEntries {
-    final key = (_browser.entries, _browser.cwd.value, _showRemoteHidden.value);
-    if (_remoteEntriesKey != key) {
-      _remoteEntriesKey = key;
-      final (source, directory, showHidden) = key;
-      _remoteRows = [
-        for (final entry in source)
-          if (showHidden || !entry.name.startsWith('.'))
-            FileBrowserEntry(
-              name: entry.name,
-              path: SftpController.join(directory, entry.name),
-              isDir: entry.isDir,
-              size: entry.size,
-              modified: entry.modified,
-              permissions: entry.permissions,
-              isSymlink: entry.isSymlink,
-              symlinkTarget: entry.symlinkTarget,
-            ),
       ];
     }
     return _remoteRows;
@@ -196,6 +180,9 @@ class _SftpPanelState extends State<SftpPanel> {
       ),
       tag: _tag,
     );
+    _whenLoaded = everAll([_browser.loading, _local.loading], (loading) {
+      if (loading == false) _scheduleTransferRefresh();
+    });
     final local = _local;
     final revision = local.navigationRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -240,10 +227,16 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 
   void _releaseBrowser() {
-    for (final worker in _transferWorkers) {
-      worker.dispose();
+    _whenLoaded.dispose();
+    if (_refreshFrame case final id?) {
+      WidgetsBinding.instance.cancelFrameCallbackWithId(id);
+      _refreshFrame = null;
     }
-    _transferWorkers.clear();
+    _pendingRefresh.clear();
+    for (final subscription in _transferSubscriptions) {
+      unawaited(subscription.cancel());
+    }
+    _transferSubscriptions.clear();
     Get.delete<SftpController>(tag: _tag);
     Get.delete<LocalFileController>(tag: _tag);
   }
@@ -277,36 +270,45 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
+  bool _current(
+    SftpController browser,
+    LocalFileController local, [
+    SshEngineSession? engine,
+  ]) =>
+      mounted &&
+      browser == _browser &&
+      local == _local &&
+      (engine == null ||
+          (identical(engine, browser.engine) &&
+              !browser.needsReconnect.value &&
+              !browser.reconnecting.value));
+
   Future<void> _upload() async {
     final browser = _browser;
-    final sessionId = widget.session.id;
     final directory = browser.cwd.value;
     final files = await openFiles();
     if (files.isEmpty || !mounted || browser != _browser) return;
-    final batch = _TransferBatch();
-    for (final file in files) {
-      final proceed = await _transferFile(
-        FileTransferDrag(
-          sessionId: sessionId,
-          source: FileBrowserSide.local,
+    await _transferFiles(
+      files.map(
+        (file) => FileBrowserEntry(
           path: file.path,
           name: file.name,
+          isDir: false,
+          size: 0,
         ),
-        directory,
-        batch,
-      );
-      if (!proceed || !mounted || browser != _browser) return;
-    }
+      ),
+      FileBrowserSide.local,
+      directory,
+    );
   }
 
   Future<void> _uploadExternal(List<DropItem> files, String directory) async {
     final browser = _browser;
     final local = _local;
-    final sessionId = widget.session.id;
-    final batch = _TransferBatch();
+    final batch = _TransferBatch(widget.session.id);
     final seen = <String>{};
     for (final file in files) {
-      if (!mounted || browser != _browser || local != _local) return;
+      if (!_current(browser, local)) return;
       if (!seen.add(file.path)) continue;
       final bookmark = file.extraAppleBookmark;
       var started = false;
@@ -314,15 +316,9 @@ class _SftpPanelState extends State<SftpPanel> {
       try {
         release = await _acquireExternalSource(bookmark);
         final entry = await local.files.entryAt(file.path);
-        if (!mounted || browser != _browser || local != _local) return;
+        if (!_current(browser, local)) return;
         final proceed = await _transferFile(
-          FileTransferDrag(
-            sessionId: sessionId,
-            source: FileBrowserSide.local,
-            path: entry.path,
-            name: entry.name,
-            isDirectory: entry.isDir,
-          ),
+          entry,
           directory,
           batch,
           releaseUploadSource: release,
@@ -358,9 +354,7 @@ class _SftpPanelState extends State<SftpPanel> {
     } finally {
       _choosingLocalDirectory = false;
     }
-    if (path == null || !mounted || browser != _browser || local != _local) {
-      return;
-    }
+    if (path == null || !_current(browser, local)) return;
     late LocalFileEntry entry;
     try {
       entry = await local.files.entryAt(path);
@@ -368,17 +362,16 @@ class _SftpPanelState extends State<SftpPanel> {
       if (mounted) AppNotice.error('无法读取文件夹，请检查访问权限'.tr);
       return;
     }
-    if (!mounted || browser != _browser || local != _local) return;
+    if (!_current(browser, local)) return;
     await _transferFile(
-      FileTransferDrag(
-        sessionId: widget.session.id,
-        source: FileBrowserSide.local,
+      FileBrowserEntry(
         path: path,
         name: entry.name,
-        isDirectory: true,
+        isDir: true,
+        size: entry.size,
       ),
       directory,
-      _TransferBatch(),
+      _TransferBatch(widget.session.id),
     );
   }
 
@@ -484,28 +477,16 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 
   Future<void> _transferFiles(
-    List<FileBrowserEntry> files,
+    Iterable<FileBrowserEntry> files,
     FileBrowserSide source,
     String directory,
   ) async {
     final browser = _browser;
     final local = _local;
-    final sessionId = widget.session.id;
-    final batch = _TransferBatch();
+    final batch = _TransferBatch(widget.session.id, source);
     for (final file in files) {
-      if (!mounted || browser != _browser || local != _local) return;
-      final proceed = await _transferFile(
-        FileTransferDrag(
-          sessionId: sessionId,
-          source: source,
-          path: file.path,
-          name: file.name,
-          isDirectory: file.isDir,
-        ),
-        directory,
-        batch,
-      );
-      if (!proceed) return;
+      if (!_current(browser, local)) return;
+      if (!await _transferFile(file, directory, batch)) return;
     }
   }
 
@@ -514,19 +495,13 @@ class _SftpPanelState extends State<SftpPanel> {
     await _transferFiles(data.files, data.source, directory);
   }
 
-  bool _hasActiveTransfer(bool local, String path, {bool isDir = false}) {
-    final paths = local ? p.context : p.posix;
-    return Get.find<TransferController>().tasks.any((task) {
-      if (!(task.status.value.active || task.retrying.value) ||
-          (!local && task.sessionId != widget.session.id)) {
-        return false;
-      }
-      final active = local ? task.localPath : task.remotePath;
-      return paths.equals(active, path) ||
-          (task.isDirectory && paths.isWithin(active, path)) ||
-          (isDir && paths.isWithin(path, active));
-    });
-  }
+  bool _hasActiveTransfer(bool local, String path, {bool isDir = false}) =>
+      Get.find<TransferController>().pathBusy(
+        local ? TransferPath.local : TransferPath.remote,
+        path,
+        sessionId: widget.session.id,
+        isDirectory: isDir,
+      );
 
   Future<void> _moveFiles(FileTransferDrag data, String directory) async {
     if (data.sessionId != widget.session.id || !_fileMoves.add(data.source)) {
@@ -539,14 +514,7 @@ class _SftpPanelState extends State<SftpPanel> {
     final engine = browser.engine;
     final mover = localBrowser.files;
     final failures = <String>[];
-    bool current() =>
-        mounted &&
-        browser == _browser &&
-        localBrowser == _local &&
-        (local ||
-            (identical(engine, browser.engine) &&
-                !browser.needsReconnect.value &&
-                !browser.reconnecting.value));
+    bool current() => _current(browser, localBrowser, local ? null : engine);
     var moved = 0;
     try {
       final targetDirectory = local
@@ -630,14 +598,7 @@ class _SftpPanelState extends State<SftpPanel> {
     final engine = browser.engine;
     final Object access = local ? localBrowser.files : engine;
     if (access is! SmallTextFileAccess) return;
-    bool current() =>
-        mounted &&
-        browser == _browser &&
-        localBrowser == _local &&
-        (local ||
-            (identical(engine, browser.engine) &&
-                !browser.needsReconnect.value &&
-                !browser.reconnecting.value));
+    bool current() => _current(browser, localBrowser, local ? null : engine);
     final saved = await AppNavigation.dialog<bool>(
       SmallTextFileDialog(
         name: entry.name,
@@ -664,14 +625,14 @@ class _SftpPanelState extends State<SftpPanel> {
 
   /// false 表示取消或连接已变更，调用方应停止本批次；跳过仍继续。
   Future<bool> _transferFile(
-    FileTransferDrag data,
+    FileBrowserEntry data,
     String directory,
     _TransferBatch batch, {
     Future<void> Function()? releaseUploadSource,
     TransferSourceAccess? acquireUploadSource,
     VoidCallback? onUploadStarted,
   }) async {
-    if (!mounted || data.sessionId != widget.session.id || batch.cancelled) {
+    if (!mounted || batch.sessionId != widget.session.id || batch.cancelled) {
       return false;
     }
     if (widget.session.phase != SessionPhase.ready ||
@@ -687,10 +648,10 @@ class _SftpPanelState extends State<SftpPanel> {
     final local = _local;
     final engine = _engine;
     final sessionId = widget.session.id;
-    final upload = data.source == FileBrowserSide.local;
-    final controller = Get.find<TransferController>();
-    String? targetKey;
-    var ownsTarget = false;
+    final upload = batch.source == FileBrowserSide.local;
+    final controller = batch.controller;
+    if (controller.isClosed) return false;
+    (bool, String)? targetKey;
     try {
       final remotePath = upload
           ? SftpController.join(directory, data.name)
@@ -698,69 +659,56 @@ class _SftpPanelState extends State<SftpPanel> {
       final localPath = upload
           ? data.path
           : local.files.pathOf(directory, data.name);
-      targetKey =
-          '${upload ? 'remote' : 'local'}:${upload ? remotePath : localPath}';
-      if (!_preparingTargets.add(targetKey)) return true;
-      ownsTarget = true;
-      bool isRunning() => controller
-          .tasksOf(sessionId)
-          .any(
-            (task) =>
-                (task.status.value.active || task.retrying.value) &&
-                task.conflictsWithTarget(
-                  kind: upload ? TransferKind.upload : TransferKind.download,
-                  remotePath: remotePath,
-                  localPath: localPath,
-                  isDirectory: data.isDirectory,
-                ),
-          );
+      final target = upload ? remotePath : localPath;
+      bool isRunning() => controller.pathBusy(
+        upload ? TransferPath.uploadTarget : TransferPath.downloadTarget,
+        target,
+        sessionId: sessionId,
+        isDirectory: data.isDir,
+      );
       if (isRunning()) return true;
+      final key = (upload, target);
+      if (!_preparingTargets.add(key)) return true;
+      targetKey = key;
 
-      // 使用目标目录的实时内容判断冲突，目录行落点也适用。
-      bool exists;
-      bool isDir;
-      if (upload) {
-        final entry = (await engine.listDir(directory))
-            .firstWhereOrNull((entry) => entry.name == data.name);
-        exists = entry != null;
-        isDir = entry?.isDir ?? false;
-      } else {
-        final revision = local.navigationRevision;
-        late List<LocalFileEntry> entries;
-        try {
-          entries = await local.files.listDirectory(directory);
-        } on LocalDirectoryAccessDenied {
-          final selected = await _requestLocalDirectoryAccess(
-            local,
-            directory,
-            revision,
-          );
-          if (selected == null) return false;
-          // 继续读取原落点，避免用户选了其他文件夹后更改下载位置。
-          entries = await local.files.listDirectory(directory);
-        }
-        final expectedName = Platform.isWindows
-            ? data.name.toLowerCase()
-            : data.name;
-        final entry = entries.firstWhereOrNull(
-          (entry) =>
-              (Platform.isWindows ? entry.name.toLowerCase() : entry.name) ==
-              expectedName,
-        );
-        exists = entry != null;
-        isDir = entry?.isDir ?? false;
+      final source = upload ? engine : local.files;
+      final ignoreCase = !upload && Platform.isWindows;
+      Future<bool?> listTarget() async {
+        final entries = upload
+            ? await engine.listDir(directory)
+            : await local.files.listDirectory(directory);
+        String key(String name) => ignoreCase ? name.toLowerCase() : name;
+        final name = key(data.name);
+        return entries.firstWhereOrNull((e) => key(e.name) == name)?.isDir;
       }
-      if (!mounted || browser != _browser || local != _local) return false;
-      if (exists && isDir != data.isDirectory) {
+
+      Future<bool?> checkTarget() =>
+          !ignoreCase && source is TransferTargetSource
+          ? source.targetIsDir(target)
+          : listTarget();
+
+      final revision = local.navigationRevision;
+      bool? isDir;
+      try {
+        isDir = await checkTarget();
+      } on LocalDirectoryAccessDenied {
+        final selected = await _requestLocalDirectoryAccess(
+          local,
+          directory,
+          revision,
+        );
+        if (selected == null) return false;
+        // 授权后仍检查原落点，不能改到文件选择器返回的其他目录。
+        isDir = await checkTarget();
+      }
+      if (!_current(browser, local)) return false;
+      if (isDir != null && isDir != data.isDir) {
         AppNotice.error((isDir ? '目标位置存在同名目录' : '目标文件与目录类型不一致').tr);
         return true;
       }
-      Future<_FileConflictAction?> resolveConflict(String name) async {
-        if (!mounted ||
-            browser != _browser ||
-            local != _local ||
-            batch.cancelled) {
-          return null;
+      Future<DirectoryConflictAction> resolveConflict(String name) async {
+        if (!_current(browser, local) || batch.cancelled) {
+          return DirectoryConflictAction.cancel;
         }
         var action = batch.conflictAction;
         if (action == null) {
@@ -769,23 +717,22 @@ class _SftpPanelState extends State<SftpPanel> {
           );
           if (decision == null) {
             batch.cancelled = true;
-            return null;
+            return DirectoryConflictAction.cancel;
           }
-          if (!mounted || browser != _browser || local != _local) return null;
+          if (!_current(browser, local)) return DirectoryConflictAction.cancel;
           action = decision.action;
           if (decision.applyToRemaining) batch.conflictAction = action;
         }
         return action;
       }
 
-      if (exists && !data.isDirectory) {
+      if (isDir == false) {
         final action = await resolveConflict(data.name);
-        if (action == null) return false;
-        if (action == _FileConflictAction.skip) return true;
+        if (action == DirectoryConflictAction.cancel) return false;
+        if (action == DirectoryConflictAction.skip) return true;
       }
-      if (!mounted ||
-          browser != _browser ||
-          local != _local ||
+      if (!_current(browser, local) ||
+          controller.isClosed ||
           !identical(engine, _engine) ||
           widget.session.phase != SessionPhase.ready ||
           browser.needsReconnect.value ||
@@ -793,16 +740,8 @@ class _SftpPanelState extends State<SftpPanel> {
         return false;
       }
       if (isRunning()) return true;
-      Future<DirectoryConflictAction> directoryConflict(String name) async =>
-          switch (await resolveConflict(name)) {
-            _FileConflictAction.overwrite => DirectoryConflictAction.overwrite,
-            _FileConflictAction.skip => DirectoryConflictAction.skip,
-            null => DirectoryConflictAction.cancel,
-          };
       Future<bool> authorize(String path) async =>
-          mounted &&
-          browser == _browser &&
-          local == _local &&
+          _current(browser, local) &&
           await _requestLocalDirectoryAccess(
                 local,
                 path,
@@ -817,9 +756,9 @@ class _SftpPanelState extends State<SftpPanel> {
               remotePath: remotePath,
               releaseSource: releaseUploadSource,
               acquireSource: acquireUploadSource,
-              isDirectory: data.isDirectory,
+              isDirectory: data.isDir,
               localFiles: local.files,
-              onConflict: directoryConflict,
+              onConflict: resolveConflict,
               authorizeLocalDirectory: authorize,
             )
           : controller.startDownload(
@@ -827,14 +766,14 @@ class _SftpPanelState extends State<SftpPanel> {
               engineSession: engine,
               remotePath: remotePath,
               localPath: localPath,
-              isDirectory: data.isDirectory,
+              isDirectory: data.isDir,
               localFiles: local.files,
-              onConflict: directoryConflict,
+              onConflict: resolveConflict,
               authorizeLocalDirectory: authorize,
             );
       if (upload) onUploadStarted?.call();
       _watchTransferResult(task, directory);
-      if (data.isDirectory && task.status.value.active) {
+      if (data.isDir && task.status.value.active) {
         await task.status.stream.firstWhere((status) => !status.active);
       }
       return !batch.cancelled && task.status.value != TransferStatus.cancelled;
@@ -856,28 +795,52 @@ class _SftpPanelState extends State<SftpPanel> {
       }
       return false;
     } finally {
-      if (ownsTarget) _preparingTargets.remove(targetKey);
+      if (targetKey != null) _preparingTargets.remove(targetKey);
     }
+  }
+
+  // 同一帧只读一次各侧目录。传输在旧快照返回前结束时，等该侧空闲再读；
+  // 后发的导航已包含这些变更，读取失败时也不能用后台刷新覆盖错误。
+  void _scheduleTransferRefresh() {
+    if (_pendingRefresh.isEmpty || _refreshFrame != null) return;
+    _refreshFrame = WidgetsBinding.instance.scheduleFrameCallback((_) {
+      _refreshFrame = null;
+      if (!_browser.loading.value &&
+          _pendingRefresh.remove(TransferKind.upload) ==
+              (_browser.navigationRevision, _browser.error.value)) {
+        unawaited(_browser.refreshDirectory(reconnectIfNeeded: false));
+      }
+      if (!_local.loading.value &&
+          _pendingRefresh.remove(TransferKind.download) ==
+              (_local.navigationRevision, _local.error.value)) {
+        unawaited(_local.refreshDirectory());
+      }
+    });
   }
 
   void _watchTransferResult(TransferTask task, String destination) {
     final browser = _browser;
     final local = _local;
     void finish(TransferStatus status) {
-      if (!mounted || browser != _browser || local != _local) return;
+      if (!_current(browser, local)) return;
       if (status == TransferStatus.failed && task.connectionInterrupted) {
         browser.markConnectionClosed();
       }
       final completed = status == TransferStatus.done && task.didTransfer;
       if (task.kind == TransferKind.upload) {
         if (completed) browser.recordRecentDirectory(destination);
-        if (!browser.loading.value) {
-          unawaited(browser.refreshDirectory(reconnectIfNeeded: false));
-        }
+        _pendingRefresh[task.kind] = (
+          browser.navigationRevision,
+          browser.error.value,
+        );
       } else {
         if (completed) _recordRecentLocalDirectory(destination);
-        if (!local.loading.value) unawaited(local.refreshDirectory());
+        _pendingRefresh[task.kind] = (
+          local.navigationRevision,
+          local.error.value,
+        );
       }
+      _scheduleTransferRefresh();
     }
 
     final initialStatus = task.status.value;
@@ -885,16 +848,25 @@ class _SftpPanelState extends State<SftpPanel> {
       finish(initialStatus);
       if (initialStatus != TransferStatus.failed) return;
     }
-    late Worker worker;
-    worker = ever(task.status, (status) {
+    late StreamSubscription<TransferStatus> subscription;
+    subscription = task.status.listen((status) {
       if (status.active) return;
       if (status != TransferStatus.failed) {
-        worker.dispose();
-        _transferWorkers.remove(worker);
+        if (!_transferSubscriptions.remove(subscription)) return;
+        // 等 GetX 分发完本次通知，批量解绑，避免它为每一项创建定时器。
+        if (_endedTransfers.isEmpty) {
+          scheduleMicrotask(() {
+            for (final ended in _endedTransfers) {
+              unawaited(ended.cancel());
+            }
+            _endedTransfers.clear();
+          });
+        }
+        _endedTransfers.add(subscription);
       }
       finish(status);
     });
-    _transferWorkers.add(worker);
+    _transferSubscriptions.add(subscription);
   }
 
   bool _canRetryTransfer(TransferTask task) =>
@@ -978,15 +950,13 @@ class _SftpPanelState extends State<SftpPanel> {
     if (name == null ||
         name.isEmpty ||
         name == entry.name ||
-        !mounted ||
-        browser != _browser ||
-        localBrowser != _local ||
+        !_current(browser, localBrowser) ||
         directory != (local ? localBrowser.cwd.value : browser.cwd.value)) {
       return;
     }
     _showFileOperationError(
       local
-          ? await localBrowser.rename(_localEntry(entry), name)
+          ? await localBrowser.rename(entry, name)
           : await browser.rename(entry.name, name),
     );
   }
@@ -995,20 +965,12 @@ class _SftpPanelState extends State<SftpPanel> {
     if (mounted && widget.active && error != null) AppNotice.error(error);
   }
 
-  LocalFileEntry _localEntry(FileBrowserEntry entry) => LocalFileEntry(
-    path: entry.path,
-    name: entry.name,
-    isDir: entry.isDir,
-    size: entry.size,
-    modified: entry.modified,
-    isSymbolicLink: entry.isSymlink,
-  );
-
   Future<void> _delete(
     List<FileBrowserEntry> entries, {
     bool local = false,
   }) async {
-    if (entries.isEmpty || (local ? _deletingLocal : _deletingRemote)) return;
+    final side = local ? FileBrowserSide.local : FileBrowserSide.remote;
+    if (entries.isEmpty || !_deleting.add(side)) return;
     final browser = _browser;
     final localBrowser = _local;
     final directory = local ? localBrowser.cwd.value : browser.cwd.value;
@@ -1019,11 +981,6 @@ class _SftpPanelState extends State<SftpPanel> {
     final selected = List<FileBrowserEntry>.of(entries);
     final single = selected.length == 1;
     final hasDirectory = selected.any((entry) => entry.isDir);
-    if (local) {
-      _deletingLocal = true;
-    } else {
-      _deletingRemote = true;
-    }
     try {
       final ok = await AppNavigation.dialog<bool>(
         AppDialog(
@@ -1050,9 +1007,7 @@ class _SftpPanelState extends State<SftpPanel> {
         ),
       );
       if (!(ok ?? false) ||
-          !mounted ||
-          browser != _browser ||
-          localBrowser != _local ||
+          !_current(browser, localBrowser) ||
           directory != (local ? localBrowser.cwd.value : browser.cwd.value) ||
           revision !=
               (local
@@ -1061,32 +1016,15 @@ class _SftpPanelState extends State<SftpPanel> {
           (!local && !identical(engine, browser.engine))) {
         return;
       }
-      final String? error;
-      if (local) {
-        final items = selected.map(_localEntry).toList();
-        error = single
-            ? await localBrowser.remove(items.single)
-            : await localBrowser.removeMany(items);
-      } else {
-        final remote = [
-          for (final entry in selected)
-            SftpDirEntry(
-              name: entry.name,
-              isDir: entry.isDir,
-              size: entry.size,
-            ),
-        ];
-        error = single
-            ? await browser.remove(remote.single)
-            : await browser.removeMany(remote);
-      }
+      final error = await switch ((local, single)) {
+        (true, true) => localBrowser.remove(selected.single),
+        (true, false) => localBrowser.removeMany(selected),
+        (false, true) => browser.remove(selected.single),
+        (false, false) => browser.removeMany(selected),
+      };
       _showFileOperationError(error);
     } finally {
-      if (local) {
-        _deletingLocal = false;
-      } else {
-        _deletingRemote = false;
-      }
+      _deleting.remove(side);
     }
   }
 
@@ -1190,7 +1128,7 @@ class _SftpPanelState extends State<SftpPanel> {
                                 _local.permissionDeniedPath.value == null
                             ? () => _local.error.value = null
                             : null,
-                        entries: _localEntries,
+                        entries: _local.allEntries,
                         onNavigate: _navigateLocalDirectory,
                         onPathSubmitted: (path) =>
                             _navigateLocalDirectory(path, recordRecent: true),
@@ -1323,7 +1261,7 @@ class _FileConflictDialog extends StatefulWidget {
 class _FileConflictDialogState extends State<_FileConflictDialog> {
   bool _applyToRemaining = false;
 
-  void _choose(_FileConflictAction action) =>
+  void _choose(DirectoryConflictAction action) =>
       AppNavigation.closeDialog<_FileConflictDecision>(
         result: (action: action, applyToRemaining: _applyToRemaining),
       );
@@ -1362,11 +1300,11 @@ class _FileConflictDialogState extends State<_FileConflictDialog> {
         child: Text('取消'.tr),
       ),
       shadcn.OutlineButton(
-        onPressed: () => _choose(_FileConflictAction.skip),
+        onPressed: () => _choose(DirectoryConflictAction.skip),
         child: Text('跳过'.tr),
       ),
       shadcn.PrimaryButton(
-        onPressed: () => _choose(_FileConflictAction.overwrite),
+        onPressed: () => _choose(DirectoryConflictAction.overwrite),
         child: Text('覆盖'.tr),
       ),
     ],
@@ -1393,282 +1331,217 @@ class _TransferStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final controller = Get.find<TransferController>();
     final colors = shadcn.Theme.of(context).colorScheme;
-    return Obx(() {
-      final tasks = controller.tasksOf(sessionId);
-      final running = tasks
-          .where((task) => task.status.value == TransferStatus.running)
-          .length;
-      final queued = tasks
-          .where((task) => task.status.value == TransferStatus.queued)
-          .length;
-      final failed = tasks
-          .where((task) => task.status.value == TransferStatus.failed)
-          .length;
-      final retryableFailed = tasks
-          .where(
-            (task) =>
-                task.status.value == TransferStatus.failed &&
-                !task.retrying.value &&
-                canRetry(task),
-          )
-          .toList();
-      final activeCount = running + queued;
-      return Container(
-        key: const ValueKey('sftp-transfer-progress'),
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: AppTheme.border(context))),
-        ),
-        child: Column(
-          children: [
-            Stack(
-              children: [
-                SizedBox(
-                  height: AppTheme.transferProgressCollapsedHeight - 1,
-                  child: Row(
-                    children: [
-                      AppIconButton.text(
-                        semanticLabel: (expanded ? '折叠传输进度' : '展开传输进度').tr,
-                        tooltip: (expanded ? '折叠传输进度' : '展开传输进度').tr,
-                        icon: AppIcon(
-                          expanded ? AppIcons.chevronDown : AppIcons.chevronUp,
-                          size: 15,
-                        ),
-                        onPressed: onToggle,
-                      ),
-                      Expanded(
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            key: const ValueKey('sftp-transfer-header-toggle'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: onToggle,
-                            child: SizedBox(
-                              height: double.infinity,
-                              child: Row(
-                                children: [
-                                  Flexible(
-                                    flex: 2,
-                                    child: Text(
-                                      '传输进度 · @count 项 · @running 项进行中'
-                                          .trParams({
-                                            'count': '${tasks.length}',
-                                            'running': '$running',
-                                          }),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: colors.mutedForeground,
-                                      ),
-                                    ),
-                                  ),
-                                  if (queued > 0) ...[
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      '排队 @count'.trParams({
-                                        'count': '$queued',
-                                      }),
-                                      key: const ValueKey(
-                                        'sftp-transfer-queued-badge',
-                                      ),
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: colors.mutedForeground,
-                                      ),
-                                    ),
-                                  ],
-                                  if (failed > 0) ...[
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      key: const ValueKey(
-                                        'sftp-transfer-failed-badge',
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 1,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colors.destructive.withValues(
-                                          alpha: 0.12,
-                                        ),
-                                        border: Border.all(
-                                          color: colors.destructive.withValues(
-                                            alpha: 0.4,
-                                          ),
-                                        ),
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          AppIcon(
-                                            AppIcons.circleAlert,
-                                            size: 11,
-                                            color: colors.destructive,
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            '失败 @count'.trParams({
-                                              'count': '$failed',
-                                            }),
-                                            style: TextStyle(
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.w600,
-                                              color: colors.destructive,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                  const SizedBox(width: 12),
-                                  // 速率每次采样都会变化，单独订阅，避免重建
-                                  // 整个传输条与任务列表。
-                                  Flexible(
-                                    child: Obx(
-                                      () => Text(
-                                        '总速率 @speed'.trParams({
-                                          'speed': formatTransferRate(
-                                            controller.totalBytesPerSecond(
-                                              sessionId,
-                                            ),
-                                          ),
-                                        }),
-                                        key: const ValueKey(
-                                          'sftp-total-transfer-rate',
-                                        ),
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: colors.mutedForeground,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (retryableFailed.isNotEmpty)
-                        AppIconButton.text(
-                          key: const ValueKey('sftp-transfer-retry-all'),
-                          semanticLabel: '全部重试'.tr,
-                          tooltip: '全部重试'.tr,
-                          icon: const AppIcon(AppIcons.rotateCw, size: 14),
-                          onPressed: () => onRetry(retryableFailed),
-                        ),
-                      if (activeCount > 0)
-                        AppIconButton.text(
-                          key: const ValueKey('sftp-transfer-cancel-all'),
-                          semanticLabel: '全部取消'.tr,
-                          tooltip: '全部取消'.tr,
-                          icon: const AppIcon(AppIcons.x, size: 14),
-                          onPressed: () {
-                            for (final task in tasks) {
-                              if (task.status.value.active) {
-                                unawaited(controller.cancel(task.id));
-                              }
-                            }
-                          },
-                        ),
-                      AppIconButton.text(
-                        semanticLabel: '清除已完成'.tr,
-                        tooltip: '清除已完成'.tr,
-                        icon: const AppIcon(AppIcons.listX, size: 15),
-                        onPressed: () =>
-                            controller.clearFinished(sessionId: sessionId),
-                      ),
-                      const SizedBox(width: 12),
-                    ],
-                  ),
-                ),
-                if (running > 0)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 2,
-                    child: IgnorePointer(
-                      child: Obx(() {
-                        var total = 0;
-                        var transferred = 0;
-                        for (final task in tasks) {
-                          if (!task.status.value.active) continue;
-                          final taskTotal = task.total.value;
-                          if (taskTotal <= 0) continue;
-                          total += taskTotal;
-                          transferred += task.transferred.value.clamp(
-                            0,
-                            taskTotal,
-                          );
-                        }
-                        if (total <= 0) return const SizedBox.shrink();
-                        final fraction = (transferred / total).clamp(0.0, 1.0);
-                        return ColoredBox(
-                          color: colors.border.withValues(alpha: 0.4),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: FractionallySizedBox(
-                              widthFactor: fraction,
-                              child: ColoredBox(
-                                color: colors.primary,
-                                child: const SizedBox.expand(),
-                              ),
-                            ),
-                          ),
-                        );
-                      }),
-                    ),
-                  )
-                else if (failed > 0)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 2,
-                    child: IgnorePointer(
-                      child: ColoredBox(
+    final style = TextStyle(fontSize: 11, color: colors.mutedForeground);
+    Widget action(
+      String label,
+      AppIcons icon,
+      VoidCallback onPressed, {
+      Key? key,
+      double size = 14,
+    }) => AppIconButton.text(
+      key: key,
+      semanticLabel: label,
+      tooltip: label,
+      icon: AppIcon(icon, size: size),
+      onPressed: onPressed,
+    );
+    Widget rate(double speed) => Text(
+      '总速率 @speed'.trParams({'speed': formatTransferRate(speed)}),
+      key: const ValueKey('sftp-total-transfer-rate'),
+      overflow: TextOverflow.ellipsis,
+      style: style,
+    );
+
+    final header = Obx(() {
+      final group = controller.summaryOf(sessionId);
+      final running = group.running.isNotEmpty;
+      final failed = group.failed.length;
+      final queued = group.queued;
+      final retryable = [
+        for (final task in group.failed)
+          if (!task.retrying.value && canRetry(task)) task,
+      ];
+      final title = Row(
+        children: [
+          Flexible(
+            flex: 2,
+            child: Text(
+              '传输进度 · @count 项 · @running 项进行中'.trParams({
+                'count': '${group.count}',
+                'running': '${group.running.length}',
+              }),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style,
+            ),
+          ),
+          if (queued > 0) ...[
+            const SizedBox(width: 8),
+            Text(
+              '排队 @count'.trParams({'count': '$queued'}),
+              key: const ValueKey('sftp-transfer-queued-badge'),
+              style: style,
+            ),
+          ],
+          if (failed > 0) ...[
+            const SizedBox(width: 8),
+            _failureBadge(failed, colors.destructive),
+          ],
+          const SizedBox(width: 12),
+          Flexible(
+            child: running ? Obx(() => rate(group.bytesPerSecond)) : rate(0),
+          ),
+        ],
+      );
+      final actions = Row(
+        children: [
+          action(
+            (expanded ? '折叠传输进度' : '展开传输进度').tr,
+            expanded ? AppIcons.chevronDown : AppIcons.chevronUp,
+            onToggle,
+            size: 15,
+          ),
+          Expanded(
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                key: const ValueKey('sftp-transfer-header-toggle'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onToggle,
+                child: SizedBox(height: double.infinity, child: title),
+              ),
+            ),
+          ),
+          if (retryable.isNotEmpty)
+            action(
+              '全部重试'.tr,
+              AppIcons.rotateCw,
+              () => onRetry(retryable),
+              key: const ValueKey('sftp-transfer-retry-all'),
+            ),
+          if (running || queued > 0)
+            action('全部取消'.tr, AppIcons.x, () {
+              for (final task in controller.tasksOf(sessionId)) {
+                if (task.status.value.active) {
+                  unawaited(controller.cancel(task.id));
+                }
+              }
+            }, key: const ValueKey('sftp-transfer-cancel-all')),
+          action(
+            '清除已完成'.tr,
+            AppIcons.listX,
+            () => controller.clearFinished(sessionId: sessionId),
+            size: 15,
+          ),
+          const SizedBox(width: 12),
+        ],
+      );
+      return Stack(
+        children: [
+          SizedBox(
+            height: AppTheme.transferProgressCollapsedHeight - 1,
+            child: actions,
+          ),
+          if (running || failed > 0)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 2,
+              child: IgnorePointer(
+                child: running
+                    ? Obx(() => _progress(colors, group.fraction))
+                    : ColoredBox(
                         key: const ValueKey('sftp-transfer-failed-hairline'),
                         color: colors.destructive.withValues(alpha: 0.7),
                       ),
-                    ),
-                  ),
-              ],
-            ),
-            if (expanded)
-              Expanded(
-                child: tasks.isEmpty
-                    ? Center(
-                        child: Text(
-                          '暂无传输任务'.tr,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: colors.mutedForeground,
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        key: const ValueKey('sftp-transfer-list'),
-                        padding: EdgeInsets.zero,
-                        itemCount: tasks.length,
-                        itemBuilder: (_, index) => SizedBox(
-                          key: ValueKey('sftp-transfer-row-${tasks[index].id}'),
-                          height: AppTheme.transferProgressRowHeight,
-                          child: _TransferRow(
-                            task: tasks[index],
-                            canRetry: canRetry,
-                            onRetry: (task) => onRetry([task]),
-                          ),
-                        ),
-                      ),
               ),
-          ],
-        ),
+            ),
+        ],
       );
     });
+    return Container(
+      key: const ValueKey('sftp-transfer-progress'),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: AppTheme.border(context))),
+      ),
+      child: Column(
+        children: [
+          header,
+          if (expanded)
+            Expanded(
+              child: Obx(() => _history(controller.tasksOf(sessionId), colors)),
+            ),
+        ],
+      ),
+    );
   }
+
+  Widget _history(List<TransferTask> tasks, shadcn.ColorScheme colors) {
+    if (tasks.isEmpty) {
+      return Center(
+        child: Text(
+          '暂无传输任务'.tr,
+          style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+        ),
+      );
+    }
+    return ListView.builder(
+      key: const ValueKey('sftp-transfer-list'),
+      padding: EdgeInsets.zero,
+      itemExtent: AppTheme.transferProgressRowHeight,
+      itemCount: tasks.length,
+      itemBuilder: (_, index) => _TransferRow(
+        key: ValueKey('sftp-transfer-row-${tasks[index].id}'),
+        task: tasks[index],
+        canRetry: canRetry,
+        onRetry: (task) => onRetry([task]),
+      ),
+    );
+  }
+
+  static Widget _progress(shadcn.ColorScheme colors, double? fraction) {
+    if (fraction == null) return const SizedBox.shrink();
+    return ColoredBox(
+      color: colors.border.withValues(alpha: 0.4),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: FractionallySizedBox(
+          key: const ValueKey('sftp-transfer-overall-progress'),
+          widthFactor: fraction,
+          child: ColoredBox(
+            color: colors.primary,
+            child: const SizedBox.expand(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static Widget _failureBadge(int count, Color color) => Container(
+    key: const ValueKey('sftp-transfer-failed-badge'),
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.12),
+      border: Border.all(color: color.withValues(alpha: 0.4)),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AppIcon(AppIcons.circleAlert, size: 11, color: color),
+        const SizedBox(width: 4),
+        Text(
+          '失败 @count'.trParams({'count': '$count'}),
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w600,
+            color: color,
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class _TransferRow extends StatelessWidget {
@@ -1676,6 +1549,7 @@ class _TransferRow extends StatelessWidget {
     required this.task,
     required this.canRetry,
     required this.onRetry,
+    super.key,
   });
 
   final TransferTask task;

@@ -314,9 +314,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       if (item is! ServiceTerminalDrag || !Get.isRegistered<HostController>()) {
         return null;
       }
-      return Get.find<HostController>().hosts.firstWhereOrNull(
-        (host) => host.id == item.id,
-      );
+      return Get.find<HostController>().byId(item.id);
     }
 
     Widget zone(SessionSplitEdge edge) => DragTarget<HostTreeItem>(

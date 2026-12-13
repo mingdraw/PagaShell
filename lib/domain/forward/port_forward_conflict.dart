@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import '../entities/forward_port.dart';
 
 /// 参与跨服务本地端口冲突分析的单个 SSH 服务快照。
@@ -47,6 +49,23 @@ class RunningPortForwardConflict {
   final String occupyingHostName;
 }
 
+/// 同一端口的冲突记录共用一份列表，按下标跳过当前服务。
+class _OtherHosts extends ListBase<String> {
+  _OtherHosts(this._all, this._self);
+  final List<String> _all;
+  final int _self;
+
+  @override
+  int get length => _all.length - 1;
+  @override
+  String operator [](int index) => _all[index < _self ? index : index + 1];
+  @override
+  void operator []=(int index, String value) =>
+      throw UnsupportedError('read-only');
+  @override
+  set length(int value) => throw UnsupportedError('read-only');
+}
+
 /// 检测不同 SSH 服务的已启用本地端口映射之间是否存在本地端口冲突（含 127.0.0.1 与 0.0.0.0 交叉占用）。
 /// 远程端口转发监听在远端 SSH 服务器上，不占用本机端口，因此不参与跨服务本地端口冲突检测。
 List<PortForwardConflict> detectPortForwardConflicts(
@@ -68,26 +87,25 @@ List<PortForwardConflict> detectPortForwardConflicts(
 
   final conflicts = <PortForwardConflict>[];
   for (final entry in claimants.entries) {
-    final distinctHosts = {for (final c in entry.value) c.hostId};
-    if (distinctHosts.length < 2) continue;
+    if (entry.value.length < 2) continue;
+    final indices = <String, int>{};
+    final names = <String>[];
+    for (final c in entry.value) {
+      if (indices.containsKey(c.hostId)) continue;
+      indices[c.hostId] = names.length;
+      names.add(c.hostName);
+    }
+    if (names.length < 2) continue;
+    final ids = indices.keys.toList(growable: false);
     for (final claimant in entry.value) {
-      final otherIds = <String>[];
-      final otherNames = <String>[];
-      final seen = <String>{claimant.hostId};
-      for (final other in entry.value) {
-        if (seen.add(other.hostId)) {
-          otherIds.add(other.hostId);
-          otherNames.add(other.hostName);
-        }
-      }
-      if (otherIds.isEmpty) continue;
+      final index = indices[claimant.hostId]!;
       conflicts.add(
         PortForwardConflict(
           hostId: claimant.hostId,
           portIndex: claimant.portIndex,
           localPort: entry.key,
-          conflictingHostIds: List.unmodifiable(otherIds),
-          conflictingHostNames: List.unmodifiable(otherNames),
+          conflictingHostIds: _OtherHosts(ids, index),
+          conflictingHostNames: _OtherHosts(names, index),
         ),
       );
     }

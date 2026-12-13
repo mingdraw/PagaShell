@@ -8,8 +8,10 @@ const int maxGatewayChainLength = 5;
 ///
 /// 校验缺失节点、循环引用、最大级数以及 Page 网关仅可作为首跳的约束；
 /// 任何不合法链路均抛出 [SshEngineException]。
-List<Host> resolveGatewayChain(String gatewayId, Iterable<Host> allGateways) {
-  final byId = {for (final gateway in allGateways) gateway.id: gateway};
+List<Host> resolveGatewayChain(String gatewayId, Iterable<Host> allGateways) =>
+    resolveGatewayChainById(gatewayId, {for (final g in allGateways) g.id: g});
+
+List<Host> resolveGatewayChainById(String gatewayId, Map<String, Host> byId) {
   final leaf = byId[gatewayId];
   if (leaf == null) {
     throw const SshEngineException('所选网关已不存在');
@@ -46,9 +48,11 @@ List<Host> resolveGatewayChain(String gatewayId, Iterable<Host> allGateways) {
 ///
 /// 不合法时抛出 [StateError]，涵盖 Page 限制、自引用、上级缺失、循环引用、
 /// 链路超过 [maxGatewayChainLength] 以及导致已有子孙网关链路超限。
+/// 已从同一快照取得 [descendantDepth] 时，[allGateways] 只需包含上级链。
 void validateGatewayParent({
   required Host gateway,
   required Iterable<Host> allGateways,
+  int? descendantDepth,
 }) {
   final parentId = gateway.gatewayId;
   if (parentId == null) return;
@@ -80,10 +84,29 @@ void validateGatewayParent({
       throw StateError('Page 网关不支持配置上级网关，仅可作为首跳使用');
     }
   }
-  final maxDescendantDepth = _maxDescendantDepth(gateway.id, byId);
-  if (chainFromLeaf.length + maxDescendantDepth > maxGatewayChainLength) {
+  final depth = descendantDepth ?? _maxDescendantDepth(gateway.id, byId);
+  if (chainFromLeaf.length + depth > maxGatewayChainLength) {
     throw StateError('跳板网关链路最多支持 5 级');
   }
+}
+
+/// 用同一索引批量校验路径。循环也一定会耗尽允许的跳数。
+bool isValidGatewayPath(
+  Host gateway,
+  Map<String, Host> byId, {
+  String? excludeId,
+  int maxHops = maxGatewayChainLength,
+}) {
+  var current = gateway;
+  for (var depth = 1; depth <= maxHops; depth++) {
+    if (current.id == excludeId) return false;
+    final parentId = current.gatewayId;
+    if (parentId == null) return true;
+    final parent = byId[parentId];
+    if (parent == null || current.gatewayType == GatewayType.page) return false;
+    current = parent;
+  }
+  return false;
 }
 
 /// 返回编辑 [editingGatewayId] 时不可选作上级网关的 ID 集合。
@@ -95,48 +118,23 @@ Set<String> disallowedParentGatewayIds({
   required Iterable<Host> allGateways,
 }) {
   final byId = {for (final gateway in allGateways) gateway.id: gateway};
-  final disallowed = <String>{};
-  if (editingGatewayId != null) {
-    disallowed.add(editingGatewayId);
-  }
   final subtreeHeight =
       1 +
       (editingGatewayId == null
           ? 0
           : _maxDescendantDepth(editingGatewayId, byId));
 
-  for (final candidate in byId.values) {
-    if (candidate.id == editingGatewayId) continue;
-    final visited = <String>{};
-    final hops = <Host>[];
-    var invalid = false;
-    String? currentId = candidate.id;
-    while (currentId != null) {
-      if (currentId == editingGatewayId || !visited.add(currentId)) {
-        invalid = true;
-        break;
-      }
-      final current = byId[currentId];
-      if (current == null) {
-        invalid = true;
-        break;
-      }
-      hops.add(current);
-      currentId = current.gatewayId;
-    }
-    if (!invalid) {
-      for (var i = 0; i < hops.length - 1; i++) {
-        if (hops[i].gatewayType == GatewayType.page) {
-          invalid = true;
-          break;
-        }
-      }
-    }
-    if (invalid || hops.length + subtreeHeight > maxGatewayChainLength) {
-      disallowed.add(candidate.id);
-    }
-  }
-  return disallowed;
+  return {
+    ?editingGatewayId,
+    for (final candidate in byId.values)
+      if (!isValidGatewayPath(
+        candidate,
+        byId,
+        excludeId: editingGatewayId,
+        maxHops: maxGatewayChainLength - subtreeHeight,
+      ))
+        candidate.id,
+  };
 }
 
 typedef GatewayChainDescription = ({String label, String? error});
@@ -146,9 +144,17 @@ GatewayChainDescription describeGatewayChain(
   String gatewayId,
   Iterable<Host> allGateways, {
   bool upstreamOnly = false,
+}) => describeGatewayChainById(gatewayId, {
+  for (final g in allGateways) g.id: g,
+}, upstreamOnly: upstreamOnly);
+
+GatewayChainDescription describeGatewayChainById(
+  String gatewayId,
+  Map<String, Host> byId, {
+  bool upstreamOnly = false,
 }) {
   try {
-    final chain = resolveGatewayChain(gatewayId, allGateways);
+    final chain = resolveGatewayChainById(gatewayId, byId);
     final displayed = upstreamOnly ? chain.take(chain.length - 1) : chain;
     return (label: displayed.map((hop) => hop.name).join(' → '), error: null);
   } on SshEngineException catch (err) {

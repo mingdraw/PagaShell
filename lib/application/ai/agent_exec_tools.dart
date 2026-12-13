@@ -1,30 +1,17 @@
 part of 'agent_controller.dart';
 
-String _scrubAgentOutput(String text) => scrubAgentOutput(text);
-
-bool _containsSensitiveOutput(String text) => containsSensitiveOutput(text);
-
-bool _exceedsUtf8Limit(String text, int maxBytes) =>
-    exceedsUtf8Limit(text, maxBytes);
-
-String _truncateToolOutput(String text, {int maxChars = 24000}) =>
-    truncateToolOutput(text, maxChars: maxChars);
-
 String _limitToolResult(String result) {
   if (result.length <= 24000) return result;
   // Keep the tool envelope parseable even if a remote result has many escapes.
   for (var chars = 19000; chars >= 2000; chars ~/= 2) {
     final shortened = jsonEncode({
       'truncated': true,
-      'preview': _truncateToolOutput(result, maxChars: chars),
+      'preview': truncateToolOutput(result, maxChars: chars),
     });
     if (shortened.length <= 24000) return shortened;
   }
   return 'Tool output exceeded the context limit.';
 }
-
-int _boundedInt(Object? value, int fallback, int min, int max) =>
-    boundedInt(value, fallback, min, max);
 
 extension _AgentExecOperations on AgentController {
   Future<String> _runExecProposal(AgentCommandProposal proposal) async {

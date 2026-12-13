@@ -51,6 +51,35 @@ void main() {
     expect(files.parentOf(subdirectory), directory.path);
   });
 
+  test('下载前检查最新目标类型，父目录不存在不能当作空目录', () async {
+    final path = files.pathOf(directory.path, '100% + # 中文.txt');
+    expect(await files.targetIsDir(path), isNull);
+    File(path).createSync();
+    expect(await files.targetIsDir(path), isFalse);
+    File(path).deleteSync();
+    Directory(path).createSync();
+    expect(await files.targetIsDir(path), isTrue);
+    Directory(path).deleteSync();
+    await expectLater(
+      files.targetIsDir(files.pathOf(path, 'child')),
+      throwsA(isA<FileSystemException>()),
+    );
+  });
+
+  test('下载前识别本地链接指向的类型并拒绝悬空链接', () async {
+    final path = files.pathOf(directory.path, 'target');
+    final link = Link(files.pathOf(directory.path, 'link'))..createSync(path);
+    await expectLater(
+      files.targetIsDir(link.path),
+      throwsA(isA<FileSystemException>()),
+    );
+    File(path).createSync();
+    expect(await files.targetIsDir(link.path), isFalse);
+    File(path).deleteSync();
+    Directory(path).createSync();
+    expect(await files.targetIsDir(link.path), isTrue);
+  }, skip: Platform.isWindows);
+
   test('下载文件名不能改变目标目录', () {
     for (final name in ['', '.', '..', '../escape', 'child/file', 'a\x00b']) {
       expect(() => files.pathOf(directory.path, name), throwsArgumentError);
@@ -257,15 +286,17 @@ void main() {
     final denied = await Process.run('chmod', ['000', restricted.path]);
     expect(denied.exitCode, 0);
     try {
-      await expectLater(
-        files.listDirectory(restricted.path),
-        throwsA(
-          isA<LocalDirectoryAccessDenied>().having(
-            (error) => error.path,
-            'path',
-            restricted.path,
-          ),
+      final needsAccess = throwsA(
+        isA<LocalDirectoryAccessDenied>().having(
+          (error) => error.path,
+          'path',
+          restricted.path,
         ),
+      );
+      await expectLater(files.listDirectory(restricted.path), needsAccess);
+      await expectLater(
+        files.targetIsDir(files.pathOf(restricted.path, 'new.txt')),
+        needsAccess,
       );
     } finally {
       await Process.run('chmod', ['700', restricted.path]);

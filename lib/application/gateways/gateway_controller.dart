@@ -26,9 +26,13 @@ class GatewayController extends HostController {
   /// 删除网关前由全局动态代理控制器注册的清理回调。
   Future<void> Function(String gatewayId)? onGatewayRemoving;
 
+  /// 读已提交的链路，避免依赖侧栏订阅的投递时机。
+  Future<Map<String, Host>> loadChainNodes(String id) =>
+      _gateways.gatewayNodes(id);
+
   @override
   Future<void> save(Host host) async {
-    validateGatewayParent(gateway: host, allGateways: await _gateways.getAll());
+    await _gateways.checkGatewayParent(host);
     await super.save(host);
   }
 
@@ -55,10 +59,10 @@ class GatewayController extends HostController {
 
   @override
   Future<void> remove(String id) async {
-    if ((await services.getAll()).any((host) => host.gatewayId == id)) {
+    if (await services.usesGateway(id)) {
       throw const SshEngineException('网关正在被服务使用，请先修改服务的网关配置');
     }
-    if ((await _gateways.getAll()).any((gateway) => gateway.gatewayId == id)) {
+    if (await _gateways.usesGateway(id)) {
       throw const SshEngineException('网关正在被其他网关引用，请先修改对应网关的上级网关配置');
     }
     final password = await passwordOf(id);

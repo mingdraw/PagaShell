@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:drift/native.dart';
@@ -18,13 +19,34 @@ import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
 import 'package:pagashell/presentation/terminal/app_terminal_view.dart';
+import 'package:pagashell/presentation/terminal/quick_commands_panel.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
+import 'support/in_memory_settings_repository.dart';
 import 'support/settings_page_driver.dart';
+import 'support/shadcn_test_app.dart';
+
+class _DelayedQuickCommandsRepository extends InMemorySettingsRepository {
+  final saving = Completer<void>();
+  final release = Completer<void>();
+  int writes = 0;
+
+  @override
+  Future<void> saveCustomQuickCommandGroups(
+    List<QuickCommandCategory> groups,
+  ) async {
+    if (++writes == 1) {
+      saving.complete();
+      await release.future;
+      throw StateError('write failed');
+    }
+    await super.saveCustomQuickCommandGroups(groups);
+  }
+}
 
 class _RecordingSession extends FakeSftpSession {
   final writes = <String>[];
@@ -103,6 +125,152 @@ void main() {
       englishSearch.any((match) => match.command.id == 'web-ssl-dates'),
       isTrue,
     );
+  });
+
+  test('常用指令保存串行执行，失败不替换分组，成功只通知一次且跳过无变化的编辑', () async {
+    final repo = _DelayedQuickCommandsRepository();
+    final settings = SettingsController(repository: repo);
+    addTearDown(settings.onClose);
+    await settings.ready;
+    final notifications = <List<String>>[];
+    final worker = ever(settings.customQuickCommandGroups, (groups) {
+      notifications.add([for (final group in groups) group.title]);
+    });
+    addTearDown(worker.dispose);
+    final failed = expectLater(
+      settings.addQuickCommandGroup('失败项'),
+      throwsA(isA<QuickCommandsException>()),
+    );
+    await repo.saving.future;
+    final queued = settings.addQuickCommandGroup('保留项');
+    expect(repo.writes, 1);
+    expect(notifications, isEmpty);
+    repo.release.complete();
+    await failed;
+    final first = await queued;
+    final second = await settings.addQuickCommandGroup('目标组');
+    final command = await settings.addQuickCommand(
+      first.id,
+      command: 'echo ok ',
+    );
+    await settings.updateQuickCommand(
+      first.id,
+      command.id,
+      command: ' echo ok ',
+      summary: '  ',
+    );
+    await settings.moveQuickCommand(
+      first.id,
+      command.id,
+      first.id,
+      targetCommandId: 'missing',
+    );
+    await settings.reorderQuickCommandGroup(first.id, second.id, after: false);
+    expect(repo.writes, 4);
+    await settings.moveQuickCommand(
+      first.id,
+      command.id,
+      second.id,
+      targetCommandId: 'missing',
+    );
+    await settings.reorderQuickCommandGroup(first.id, second.id, after: true);
+    await Future<void>.delayed(Duration.zero);
+    expect(repo.writes, 6);
+    expect(notifications, hasLength(5));
+    expect(notifications.first, ['保留项']);
+    expect(notifications.last, ['目标组', '保留项']);
+    expect(notifications.every((items) => items.isNotEmpty), isTrue);
+    expect(
+      repo.customQuickCommandGroups.first.commands.single.command,
+      'echo ok ',
+    );
+    expect(repo.customQuickCommandGroups.last.commands, isEmpty);
+  });
+
+  testWidgets('终端只创建附近的常用指令和分类，搜索及清空后仍能选中屏外项并保留末尾空格', (tester) async {
+    final groups = [
+      for (var g = 0; g < 80; g++)
+        QuickCommandCategory(
+          id: 'g$g',
+          title: 'Group $g',
+          commands: [
+            for (var i = 0; i < (g == 0 ? 512 : 1); i++)
+              QuickCommand(
+                id: 'g$g-$i',
+                command: 'echo $g-$i ',
+                summary: '第 $g 组第 $i 条',
+                isBuiltIn: false,
+              ),
+          ],
+        ),
+    ];
+    final settings = Get.put(
+      SettingsController(
+        repository: InMemorySettingsRepository(
+          customQuickCommandGroups: groups,
+        ),
+      ),
+    );
+    await settings.ready;
+    QuickCommand? selected;
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: shadcn.Scaffold(
+          child: SizedBox(
+            height: 232,
+            width: 700,
+            child: QuickCommandsPanel(
+              onClose: () {},
+              onSelectCommand: (command) => selected = command,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final first = find.byKey(const ValueKey('quick-command-g0-0'));
+    final last = find.byKey(const ValueKey('quick-command-g0-511'));
+    final group = find.byKey(const ValueKey('quick-commands-tab-g79'));
+    final field = find.byKey(const ValueKey('quick-commands-search'));
+    expect(first.hitTestable(), findsOneWidget);
+    expect(last, findsNothing);
+    expect(group, findsNothing);
+    await tester.enterText(field, '  GROUP 0 ');
+    await tester.pumpAndSettle();
+    expect(first.hitTestable(), findsOneWidget);
+    expect(last, findsNothing);
+    final scroll = Scrollable.of(tester.element(first)).position;
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(last.hitTestable(), findsOneWidget);
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(selected?.command, 'echo 0-511 ');
+    await tester.enterText(field, '第 0 组第 1 条');
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('quick-command-g0-1')).hitTestable(),
+      findsOneWidget,
+    );
+    await tester.scrollUntilVisible(
+      group,
+      300,
+      scrollable: find.descendant(
+        of: find.byKey(const ValueKey('quick-commands-tabs')),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(group);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('quick-command-g79-0')));
+    await tester.pumpAndSettle();
+    expect(selected?.id, 'g79-0');
+    expect(
+      find.byKey(const ValueKey('quick-commands-search-clear')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('从底部展开常用指令，左右 Tab 切换、Badge 悬停提示、点击自动输入并支持拖拽调高', (tester) async {
@@ -216,7 +384,14 @@ void main() {
     final databaseTab = find.byKey(
       const ValueKey('quick-commands-tab-database'),
     );
-    await tester.ensureVisible(databaseTab);
+    await tester.scrollUntilVisible(
+      databaseTab,
+      80,
+      scrollable: find.descendant(
+        of: find.byKey(const ValueKey('quick-commands-tabs')),
+        matching: find.byType(Scrollable),
+      ),
+    );
     await tester.pumpAndSettle();
     await tester.tap(databaseTab);
     await tester.pumpAndSettle();
@@ -417,6 +592,29 @@ void main() {
       brokenController.addQuickCommandGroup('新分组'),
       throwsA(isA<QuickCommandsException>()),
     );
+    await expectLater(
+      settings.reloadCustomQuickCommandGroups(),
+      throwsA(isA<QuickCommandsException>()),
+    );
+    expect(settings.quickCommandsLoadFailed.value, isTrue);
+    await expectLater(
+      settings.addQuickCommandGroup('禁止覆盖'),
+      throwsA(isA<QuickCommandsException>()),
+    );
+    await expectLater(
+      repo.readCustomQuickCommandGroups(),
+      throwsA(isA<FormatException>()),
+    );
+    await repo.saveCustomQuickCommandGroups(persisted);
+    await settings.reloadCustomQuickCommandGroups();
+    expect(settings.quickCommandsLoadFailed.value, isFalse);
+    expect(settings.quickCommandsLoadError.value, isNull);
+    expect(
+      settings.customQuickCommandGroups.single.commands.single.command,
+      'kubectl logs -f ',
+    );
+    await settings.addQuickCommandGroup('恢复');
+    expect((await repo.readCustomQuickCommandGroups()).last.title, '恢复');
   });
 
   testWidgets('设置常用指令 Tab 支持新增/重命名/删除分组与指令，并实时同步到终端底部面板', (tester) async {
@@ -644,7 +842,7 @@ void main() {
     );
     final cmd1TreeItem = find.byKey(ValueKey('settings-quick-cmd-${cmd1.id}'));
     expect(find.text('全部展开'), findsOneWidget);
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
     await tester.tap(
       find.descendant(of: groupATreeItem, matching: find.text('分组 A')),
     );
@@ -654,7 +852,7 @@ void main() {
       find.descendant(of: groupATreeItem, matching: find.text('分组 A')),
     );
     await tester.pumpAndSettle();
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
 
     // 验证全部展开 / 全部折叠按钮，并保持展开以便后续测试拖拽。
     final toggleAll = find.byKey(
@@ -667,7 +865,7 @@ void main() {
     await tester.tap(toggleAll);
     await tester.pumpAndSettle();
     expect(find.text('全部展开'), findsOneWidget);
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
     await tester.tap(toggleAll);
     await tester.pumpAndSettle();
     expect(tester.getSize(cmd1TreeItem).height, greaterThan(0));

@@ -1,9 +1,7 @@
 import 'dart:convert';
 
 import '../gateways/gateway_chain.dart';
-import '../services/host_tree.dart';
 import '../services/identity_protocol_migration.dart';
-import '../services/identity_tree.dart';
 import '../ssh/ssh_agent.dart';
 import '../ssh/ssh_private_key_secret.dart';
 import 'folder.dart';
@@ -48,76 +46,40 @@ final class AllConfigurationScope extends ConfigurationExportScope {
   int get hashCode => runtimeType.hashCode;
 }
 
-final class ServiceConfigurationScope extends ConfigurationExportScope {
-  const ServiceConfigurationScope(this.id);
+sealed class _ItemScope extends ConfigurationExportScope {
+  const _ItemScope(this.id);
   final String id;
 
   @override
   bool operator ==(Object other) =>
-      other is ServiceConfigurationScope && other.id == id;
+      other is _ItemScope && other.runtimeType == runtimeType && other.id == id;
 
   @override
   int get hashCode => Object.hash(runtimeType, id);
 }
 
-final class ServiceFolderConfigurationScope extends ConfigurationExportScope {
-  const ServiceFolderConfigurationScope(this.id);
-  final String id;
-
-  @override
-  bool operator ==(Object other) =>
-      other is ServiceFolderConfigurationScope && other.id == id;
-
-  @override
-  int get hashCode => Object.hash(runtimeType, id);
+final class ServiceConfigurationScope extends _ItemScope {
+  const ServiceConfigurationScope(super.id);
 }
 
-final class IdentityConfigurationScope extends ConfigurationExportScope {
-  const IdentityConfigurationScope(this.id);
-  final String id;
-
-  @override
-  bool operator ==(Object other) =>
-      other is IdentityConfigurationScope && other.id == id;
-
-  @override
-  int get hashCode => Object.hash(runtimeType, id);
+final class ServiceFolderConfigurationScope extends _ItemScope {
+  const ServiceFolderConfigurationScope(super.id);
 }
 
-final class IdentityFolderConfigurationScope extends ConfigurationExportScope {
-  const IdentityFolderConfigurationScope(this.id);
-  final String id;
-
-  @override
-  bool operator ==(Object other) =>
-      other is IdentityFolderConfigurationScope && other.id == id;
-
-  @override
-  int get hashCode => Object.hash(runtimeType, id);
+final class IdentityConfigurationScope extends _ItemScope {
+  const IdentityConfigurationScope(super.id);
 }
 
-final class GatewayConfigurationScope extends ConfigurationExportScope {
-  const GatewayConfigurationScope(this.id);
-  final String id;
-
-  @override
-  bool operator ==(Object other) =>
-      other is GatewayConfigurationScope && other.id == id;
-
-  @override
-  int get hashCode => Object.hash(runtimeType, id);
+final class IdentityFolderConfigurationScope extends _ItemScope {
+  const IdentityFolderConfigurationScope(super.id);
 }
 
-final class GatewayFolderConfigurationScope extends ConfigurationExportScope {
-  const GatewayFolderConfigurationScope(this.id);
-  final String id;
+final class GatewayConfigurationScope extends _ItemScope {
+  const GatewayConfigurationScope(super.id);
+}
 
-  @override
-  bool operator ==(Object other) =>
-      other is GatewayFolderConfigurationScope && other.id == id;
-
-  @override
-  int get hashCode => Object.hash(runtimeType, id);
+final class GatewayFolderConfigurationScope extends _ItemScope {
+  const GatewayFolderConfigurationScope(super.id);
 }
 
 /// 仅用于配置迁移。密钥引用不跨设备传递，凭据按用户选择写入导出文件。
@@ -600,37 +562,18 @@ class ConnectionConfiguration {
   void validate() {
     try {
       _unique([...serviceFolders, ...gatewayFolders].map((v) => v.id));
-      _unique([...services, ...gateways].map((v) => v.id));
+      final hostIds = _unique(services.followedBy(gateways).map((v) => v.id));
       _unique(identityFolders.map((v) => v.id));
       _unique(identities.map((v) => v.id));
-      _validateFolders(serviceFolders);
-      _validateFolders(gatewayFolders);
-      _validateFolders(identityFolders);
-      final serviceTree = HostTreeSnapshot(
-        folders: serviceFolders,
-        hosts: services,
+      _validateTree(serviceFolders, services.map((h) => (h.folderId, h.name)));
+      _validateTree(gatewayFolders, gateways.map((h) => (h.folderId, h.name)));
+      _validateTree(
+        identityFolders,
+        identities.map((i) => (i.folderId, i.name)),
       );
-      final gatewayTree = HostTreeSnapshot(
-        folders: gatewayFolders,
-        hosts: gateways,
-      );
-      final identityTree = IdentityTreeSnapshot(
-        folders: identityFolders,
-        identities: identities,
-      );
-      for (final folder in serviceFolders) {
-        serviceTree.prepareFolder(folder);
-      }
-      for (final folder in gatewayFolders) {
-        gatewayTree.prepareFolder(folder);
-      }
-      for (final folder in identityFolders) {
-        identityTree.prepareFolder(folder);
-      }
-      final credentialIds = identities.map((v) => v.id).toSet();
-      final gatewayIds = gateways.map((v) => v.id).toSet();
+      final protocols = {for (final i in identities) i.id: i.serviceType};
+      final gatewaysById = {for (final g in gateways) g.id: g};
       for (final identity in identities) {
-        _name(identity.name);
         if (identity.serviceType != ServiceType.ssh &&
             identity.authType != AuthType.password) {
           throw const FormatException();
@@ -646,7 +589,6 @@ class ConnectionConfiguration {
             identitySecrets.containsKey(identity.id)) {
           throw const FormatException();
         }
-        identityTree.prepareIdentity(identity);
         if (identity.authType == AuthType.privateKey &&
             identitySecrets.containsKey(identity.id)) {
           final Object? secret = jsonDecode(identitySecrets[identity.id]!);
@@ -662,40 +604,33 @@ class ConnectionConfiguration {
           }
         }
       }
-      for (final host in [...services, ...gateways]) {
-        _name(host.name);
+      for (final host in services.followedBy(gateways)) {
         if (host.hostname.trim().isEmpty ||
             host.port < 1 ||
             host.port > 65535 ||
             host.sortOrder < 0 ||
             (host.identityId != null &&
-                !credentialIds.contains(host.identityId))) {
+                protocols[host.identityId] != host.serviceType)) {
           throw const FormatException();
         }
         host.proxyConfig.validate();
-        if (host.identityId != null &&
-            identities.firstWhere((i) => i.id == host.identityId).serviceType !=
-                host.serviceType) {
-          throw const FormatException();
-        }
       }
       for (final host in services) {
-        serviceTree.prepareHost(host);
         if (!host.hasValidServiceAuth ||
             (host.sshAuth != null && hostSecrets.containsKey(host.id)) ||
             host.gatewayType != GatewayType.ssh ||
-            (host.gatewayId != null && !gatewayIds.contains(host.gatewayId))) {
+            (host.gatewayId != null &&
+                !gatewaysById.containsKey(host.gatewayId))) {
           throw const FormatException();
         }
       }
       for (final gateway in gateways) {
-        gatewayTree.prepareHost(gateway);
         if (gateway.isDesktop ||
             gateway.sshAuth != null ||
-            !gateway.hasValidServiceAuth) {
+            !gateway.hasValidServiceAuth ||
+            !isValidGatewayPath(gateway, gatewaysById)) {
           throw const FormatException();
         }
-        validateGatewayParent(gateway: gateway, allGateways: gateways);
       }
       final privateKeyServices = {
         for (final service in services)
@@ -707,10 +642,8 @@ class ConnectionConfiguration {
         }
         SshPrivateKeySecret.decode(entry.value);
       }
-      if (!identitySecrets.keys.every(credentialIds.contains) ||
-          !hostSecrets.keys.every(
-            [...services, ...gateways].map((v) => v.id).toSet().contains,
-          )) {
+      if (!identitySecrets.keys.every(protocols.containsKey) ||
+          !hostSecrets.keys.every(hostIds.contains)) {
         throw const FormatException();
       }
     } on Object {
@@ -718,23 +651,41 @@ class ConnectionConfiguration {
     }
   }
 
-  static void _validateFolders(List<Folder> folders) {
+  // 全量迁移按目录一次校验。文件夹与内容各自独占同级名称。
+  static void _validateTree(
+    List<Folder> folders,
+    Iterable<(String?, String)> entries,
+  ) {
     final byId = {for (final folder in folders) folder.id: folder};
+    final names = <(String?, String)>{};
+    final checked = <String>{};
     for (final folder in folders) {
       _name(folder.name);
-      if (folder.sortOrder < 0) throw const FormatException();
-      final visited = <String>{folder.id};
-      var parent = folder.parentId;
-      while (parent != null) {
-        if (!byId.containsKey(parent) || !visited.add(parent)) {
+      if (folder.sortOrder < 0 || !names.add((folder.parentId, folder.name))) {
+        throw const FormatException();
+      }
+      final path = <String>{};
+      String? current = folder.id;
+      while (current != null && !checked.contains(current)) {
+        final node = byId[current];
+        if (node == null || !path.add(current)) {
           throw const FormatException();
         }
-        parent = byId[parent]!.parentId;
+        current = node.parentId;
+      }
+      checked.addAll(path);
+    }
+    names.clear();
+    for (final entry in entries) {
+      _name(entry.$2);
+      if ((entry.$1 != null && !byId.containsKey(entry.$1)) ||
+          !names.add(entry)) {
+        throw const FormatException();
       }
     }
   }
 
-  static void _unique(Iterable<String> ids) {
+  static Set<String> _unique(Iterable<String> ids) {
     final seen = <String>{};
     for (final id in ids) {
       if (id.isEmpty || id.length > 200 || !seen.add(id)) {
@@ -742,6 +693,7 @@ class ConnectionConfiguration {
       }
     }
     if (seen.length > 10000) throw const FormatException();
+    return seen;
   }
 
   static void _name(String value) {

@@ -3,16 +3,11 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
-import '../../../application/forward/global_port_forward_controller.dart';
-import '../../../application/identities/public_key_deploy_controller.dart';
-import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session_controller.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
-import '../../forward/port_forward_header_button.dart';
-import '../../identities/public_key_deploy_header_button.dart';
-import '../../proxy/dynamic_proxy_header_button.dart';
 import '../../theme/app_theme.dart';
+import '../session_presentation.dart';
 import 'window_controls.dart';
 
 /// 位于侧栏开关旁的工作区入口。
@@ -23,20 +18,10 @@ class WorkspaceHeaderActions extends StatelessWidget {
       Get.isRegistered<SessionController>() &&
       Get.find<SessionController>().canOpenLocalTerminal();
 
-  static bool get _hasForward =>
-      Get.isRegistered<GlobalPortForwardController>();
-
-  static bool get _hasProxy => Get.isRegistered<GlobalDynamicProxyController>();
-
-  static bool get _hasPublicKeyDeploy =>
-      Get.isRegistered<PublicKeyDeployController>();
-
   static double get width =>
       AppTheme.windowToolbarButtonSize *
       ((_hasLocalTerminal ? 1 : 0) +
-          (_hasForward ? 1 : 0) +
-          (_hasProxy ? 1 : 0) +
-          (_hasPublicKeyDeploy ? 1 : 0));
+          WorkspaceCenter.values.where((c) => c.available).length);
 
   @override
   Widget build(BuildContext context) => Row(
@@ -53,14 +38,44 @@ class WorkspaceHeaderActions extends StatelessWidget {
                 unawaited(Get.find<SessionController>().openLocalTerminal()),
           ),
         ),
-      if (_hasForward)
-        const WindowHeaderButton(child: PortForwardHeaderButton()),
-      if (_hasProxy)
-        const WindowHeaderButton(child: DynamicProxyHeaderButton()),
-      if (_hasPublicKeyDeploy)
-        const WindowHeaderButton(child: PublicKeyDeployHeaderButton()),
+      for (final center in WorkspaceCenter.values)
+        if (center.available)
+          WindowHeaderButton(child: Obx(() => _centerButton(center))),
     ],
   );
+
+  Widget _centerButton(WorkspaceCenter center) {
+    final (:dot, :tooltip) = center.status(header: true);
+    return AppIconButton(
+      key: ValueKey('global-${center.id}-header-button'),
+      semanticLabel: tooltip,
+      tooltip: tooltip,
+      icon: SizedBox.square(
+        dimension: 16,
+        child: Stack(
+          alignment: Alignment.center,
+          clipBehavior: Clip.none,
+          children: [
+            AppIcon(center.icon, size: 16),
+            if (dot != null)
+              Positioned(
+                right: -2,
+                top: -2,
+                child: Container(
+                  key: center == WorkspaceCenter.deploy
+                      ? const ValueKey('global-public-key-deploy-status-dot')
+                      : ValueKey('global-${center.id}-header-dot'),
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
+                ),
+              ),
+          ],
+        ),
+      ),
+      onPressed: center.open,
+    );
+  }
 }
 
 /// 窗口顶部按钮与主工作区重叠的宽度，随两侧栏实际占用的空间变化。

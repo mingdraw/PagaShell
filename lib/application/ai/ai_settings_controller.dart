@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:get/get.dart';
 
 import '../../domain/ai/ai_model.dart';
@@ -263,23 +264,14 @@ class AiSettingsController extends GetxController {
     String configId,
     Iterable<String> cachedModels,
   ) => _queue(() async {
-    final normalized = AiModelConfig.normalizeModelIds(cachedModels);
-    final models = [...state.value.models];
-    final index = models.indexWhere((m) => m.id == configId);
+    final current = state.value.models;
+    final index = current.indexWhere((m) => m.id == configId);
     if (index < 0) return;
-    final existing = models[index];
-    if (_sameList(existing.cachedModels, normalized)) return;
-    models[index] = existing.withCachedModels(normalized);
+    final updated = current[index].withCachedModels(cachedModels);
+    if (listEquals(current[index].cachedModels, updated.cachedModels)) return;
+    final models = [...current]..[index] = updated;
     await _commit(state.value.copyWith(models: List.unmodifiable(models)));
   });
-
-  static bool _sameList(List<String> a, List<String> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
-  }
 
   Future<void> setPanel({bool? visible, double? width}) => _queue(() async {
     await _commit(

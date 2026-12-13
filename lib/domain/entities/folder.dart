@@ -1,7 +1,9 @@
+import 'named_entry.dart';
+
 /// 可嵌套的分组文件夹；主机与凭证使用独立的文件夹仓库。
 ///
 /// Domain 层实体：纯 Dart、不可变。[parentId] 为 null 表示根级文件夹。
-class Folder {
+class Folder implements NamedEntry {
   const Folder({
     required this.id,
     required this.name,
@@ -9,12 +11,15 @@ class Folder {
     this.sortOrder = 0,
   });
 
+  @override
   final String id;
+  @override
   final String name;
 
   /// 父文件夹 id；null 表示根级。
   final String? parentId;
 
+  @override
   final int sortOrder;
 
   Folder copyWith({String? name, Object? parentId = _unset, int? sortOrder}) {

@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:get/get.dart';
 
 import '../../domain/entities/host.dart';
@@ -12,6 +10,7 @@ import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_private_key_secret.dart';
 import '../../domain/vault/secret_store.dart';
+import '../folders/directory_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 
@@ -20,14 +19,14 @@ import '../session/session_controller.dart';
 ///
 /// 密码密文经 [SecretStore] 进系统钥匙串，引用键按主机 id 派生，
 /// 不落库、不进日志。依赖通过构造函数显式注入（装配见 AppBinding）。
-class HostController extends GetxController {
+class HostController extends DirectoryController<Host> {
   HostController({
     required this._repository,
     required this._secretStore,
     required this._treeRepository,
     this._privateKeyValidator,
     this._sessions,
-  });
+  }) : super(_repository.watchAll);
 
   final HostRepository _repository;
   final SecretStore _secretStore;
@@ -35,45 +34,23 @@ class HostController extends GetxController {
   final PrivateKeyValidator? _privateKeyValidator;
   final SessionController? _sessions;
 
-  final RxList<Host> hosts = <Host>[].obs;
+  RxList<Host> get hosts => entries;
 
   /// 侧边栏搜索词。
   final RxString searchQuery = ''.obs;
 
-  StreamSubscription<List<Host>>? _subscription;
   final _hostRemovingHandlers = <Future<void> Function(String hostId)>[];
 
   /// 注册删除主机前的异步清理回调（如停止端口转发中心中该 SSH 服务的活跃转发）。
   void addHostRemovingHandler(Future<void> Function(String hostId) handler) =>
       _hostRemovingHandlers.add(handler);
 
-  @override
-  void onInit() {
-    super.onInit();
-    _subscription = _repository.watchAll().listen(hosts.assignAll);
-  }
-
-  @override
-  void onClose() {
-    _subscription?.cancel();
-    super.onClose();
-  }
-
-  /// 全量列表按名称排序（命令面板用，不受侧边栏搜索词影响）。
-  List<Host> get sorted {
-    final result = List<Host>.of(hosts);
-    result.sort((a, b) => a.name.compareTo(b.name));
-    return result;
-  }
-
   /// 侧边栏展示的过滤后列表（按名称排序）。
   List<Host> get filtered {
     final query = searchQuery.value.trim().toLowerCase();
-    final result = query.isEmpty
-        ? List<Host>.of(hosts)
-        : hosts.where((Host h) => h.searchText.contains(query)).toList();
-    result.sort((a, b) => a.name.compareTo(b.name));
-    return result;
+    return query.isEmpty
+        ? sorted
+        : sorted.where((host) => host.searchText.contains(query)).toList();
   }
 
   /// [folderId] 同级（同文件夹）下是否已有同名主机（表单即时校验用，
@@ -86,20 +63,20 @@ class HostController extends GetxController {
   }
 
   /// 读仓库中的最新配置，不等待侧边栏列表订阅刷新。
-  Future<List<Host>> loadAll() => _repository.getAll();
+  Future<List<Host>> loadAll({String? name, String? query}) =>
+      _repository.getAll(name: name, query: query?.trim().toLowerCase() ?? '');
 
-  Future<Host?> findSaved(String id) async {
-    for (final host in await _repository.getAll()) {
-      if (host.id == id) return host;
-    }
-    return null;
-  }
+  Future<Host?> findSaved(String id) => _repository.getById(id);
 
   /// 保存主机；同级（同文件夹）下主机名必须唯一。
   ///
   /// 兜底校验读仓库权威状态，避免依赖流投递时机；表单层应先用
   /// [isNameTaken] 校验并就地提示。
   Future<void> save(Host host) => _treeRepository.saveHost(host);
+
+  ServiceBatchWriter? get batchWriter => _repository is ServiceBatchWriter
+      ? _repository as ServiceBatchWriter
+      : null;
 
   Future<Host> bindIdentity(Host host, String identityId) async {
     final bound = host.copyWith(
@@ -286,16 +263,12 @@ class HostController extends GetxController {
   /// 目标同级已有重名主机时抛 [ArgumentError]；拖拽端应先用
   /// [isNameTaken] 预判并拒绝放置。已在目标层级时为无操作。
   Future<void> moveToFolder(String id, String? folderId) async {
-    final all = await _repository.getAll();
-    for (final host in all) {
-      if (host.id != id) continue;
-      if (host.folderId == folderId) return;
-      await _treeRepository.move(
-        HostTreeItem.host(id),
-        HostTreePlacement(parentId: folderId),
-      );
-      return;
-    }
+    final host = await findSaved(id);
+    if (host == null || host.folderId == folderId) return;
+    await _treeRepository.move(
+      HostTreeItem.host(id),
+      HostTreePlacement(parentId: folderId),
+    );
   }
 
   /// 递归删除文件夹时，沿用单项删除的密文及会话清理流程。
@@ -335,10 +308,27 @@ class HostController extends GetxController {
   Future<void> clearPassword(String hostId) =>
       _secretStore.delete(hostPasswordSecretRef(hostId));
 
-  /// 计算当前所有服务中每个标签的使用台数（仅元数据统计，不触碰凭据）。
+  Map<String, int>? _tagCounts;
+  Map<int, int>? _colorCounts;
+  HostLabelCatalog? _catalog;
+  List<String>? _knownTags;
+
+  @override
+  void clearEntryCaches() {
+    super.clearEntryCaches();
+    _tagCounts = null;
+    _colorCounts = null;
+    _catalog = null;
+    _knownTags = null;
+  }
+
+  /// 每台服务的同名标签只计一次。空标签列表不需要分配去重集合。
   Map<String, int> tagUsageCounts() {
+    observeEntries();
+    if (_tagCounts case final cached?) return cached;
     final counts = <String, int>{};
     for (final host in hosts) {
+      if (host.tags.isEmpty) continue;
       final seen = <String>{};
       for (final raw in host.tags) {
         final tag = normalizeHostTagName(raw);
@@ -346,102 +336,79 @@ class HostController extends GetxController {
         counts[tag] = (counts[tag] ?? 0) + 1;
       }
     }
-    return counts;
+    return _tagCounts = Map.unmodifiable(counts);
   }
 
   /// 返回全库已使用或已录入的全部标签（优先保留设置库顺序，其余按字母序追加）。
   List<String> knownTags(HostLabelCatalog catalog) {
-    final seen = <String>{};
-    final ordered = <String>[
-      for (final entry in catalog.tags)
-        if (seen.add(entry.name)) entry.name,
-    ];
-    final extra = <String>[];
-    for (final host in hosts) {
-      for (final raw in host.tags) {
-        final tag = normalizeHostTagName(raw);
-        if (tag.isNotEmpty && seen.add(tag)) extra.add(tag);
-      }
-    }
-    extra.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    ordered.addAll(extra);
-    return ordered;
+    final used = tagUsageCounts();
+    if (identical(catalog, _catalog)) return _knownTags!;
+    final names = catalog.tagNames;
+    final extra = used.keys.where((name) => !names.contains(name)).toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    _catalog = catalog;
+    return _knownTags = List.unmodifiable([...names, ...extra]);
   }
 
-  /// 返回当前所有服务正在使用的规范化不透明色标集合。
-  Set<int> usedColorValues() => {
-    for (final host in hosts)
-      if (host.colorValue != null) normalizeOpaqueArgb(host.colorValue!),
-  };
+  Map<int, int> get _colors {
+    observeEntries();
+    if (_colorCounts case final cached?) return cached;
+    final counts = <int, int>{};
+    for (final host in hosts) {
+      if (host.colorValue case final raw?) {
+        final color = normalizeOpaqueArgb(raw);
+        counts[color] = (counts[color] ?? 0) + 1;
+      }
+    }
+    return _colorCounts = counts;
+  }
+
+  Set<int> usedColorValues() => _colors.keys.toSet();
+  int colorUsageCount(int color) => _colors[normalizeOpaqueArgb(color)] ?? 0;
+
+  bool get hasLabels => hosts.any(
+    (host) =>
+        host.colorValue != null ||
+        host.tags.any((tag) => tag.trim().isNotEmpty),
+  );
 
   /// 全库重命名标签；若新名称在该服务上已存在则自动合并去重并保留原有相对顺序。
-  Future<int> renameTagAcrossHosts(String oldTag, String newTag) async {
-    final from = normalizeHostTagName(oldTag);
+  Future<int> renameTagAcrossHosts(String oldTag, String newTag) {
     final to = normalizeHostTagName(newTag);
-    if (from.isEmpty || to.isEmpty || from == to) return 0;
-    final all = await loadAll();
-    var updatedCount = 0;
-    for (final host in all) {
-      if (!host.tags.any((raw) => normalizeHostTagName(raw) == from)) continue;
-      final nextTags = <String>[];
-      final seen = <String>{};
-      for (final raw in host.tags) {
-        final normalized = normalizeHostTagName(raw);
-        if (normalized.isEmpty) continue;
-        final mapped = normalized == from ? to : normalized;
-        if (seen.add(mapped)) nextTags.add(mapped);
-      }
-      await save(host.copyWith(tags: nextTags));
-      updatedCount++;
-    }
-    return updatedCount;
+    return to.isEmpty ? Future.value(0) : _replaceTag(oldTag, to);
   }
 
   /// 从所有关联服务中移除指定标签。
-  Future<int> removeTagAcrossHosts(String tag) async {
-    final target = normalizeHostTagName(tag);
-    if (target.isEmpty) return 0;
-    final all = await loadAll();
-    var updatedCount = 0;
-    for (final host in all) {
-      if (!host.tags.any((raw) => normalizeHostTagName(raw) == target)) {
-        continue;
-      }
-      final nextTags = <String>[];
-      final seen = <String>{};
-      for (final raw in host.tags) {
-        final normalized = normalizeHostTagName(raw);
-        if (normalized.isEmpty || normalized == target) continue;
-        if (seen.add(normalized)) nextTags.add(normalized);
-      }
-      await save(host.copyWith(tags: nextTags));
-      updatedCount++;
-    }
-    return updatedCount;
+  Future<int> removeTagAcrossHosts(String tag) => _replaceTag(tag, '');
+
+  Future<int> _replaceTag(String tag, String replacement) {
+    final from = normalizeHostTagName(tag);
+    if (from.isEmpty || from == replacement) return Future.value(0);
+    return _repository.updateLabels((labels) {
+      final tags = labels.tags
+          .map(normalizeHostTagName)
+          .toList(growable: false);
+      if (!tags.contains(from)) return null;
+      final next = {for (final name in tags) name == from ? replacement : name}
+        ..remove('');
+      return (tags: next.toList(), colorValue: labels.colorValue);
+    });
   }
 
   /// 批量替换或清除使用指定色标的服务图标颜色（不触碰凭据与标签）。
-  Future<int> replaceColorAcrossHosts(int oldColor, int? newColor) async {
+  Future<int> replaceColorAcrossHosts(int oldColor, int? newColor) {
     final normalizedOld = normalizeOpaqueArgb(oldColor);
     final normalizedNew = newColor == null
         ? null
         : normalizeOpaqueArgb(newColor);
-    if (normalizedNew == normalizedOld) return 0;
-    final all = await loadAll();
-    var updatedCount = 0;
-    for (final host in all) {
-      final current = host.colorValue == null
-          ? null
-          : normalizeOpaqueArgb(host.colorValue!);
-      if (current != normalizedOld) continue;
-      await save(
-        normalizedNew == null
-            ? host.copyWith(clearColorValue: true)
-            : host.copyWith(colorValue: normalizedNew),
-      );
-      updatedCount++;
-    }
-    return updatedCount;
+    if (normalizedNew == normalizedOld) return Future.value(0);
+    return _repository.updateLabels((labels) {
+      final color = labels.colorValue;
+      if (color == null || normalizeOpaqueArgb(color) != normalizedOld) {
+        return null;
+      }
+      return (tags: labels.tags, colorValue: normalizedNew);
+    });
   }
 
   /// 就地更新单台服务的标签和/或色标，不触碰密文与凭据。

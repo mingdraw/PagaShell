@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -335,6 +336,143 @@ Future<String> _rejectChangedKey(
 
 void main() {
   group('SessionController', () {
+    test('同一主机保留其他已连接和连接中的会话，状态合计不变时不通知', () {
+      final controller = SessionController(engine: _FakeEngine());
+      addTearDown(controller.onClose);
+      controller.sessions.addAll(const [
+        Session(id: 'a', host: _host, phase: SessionPhase.ready),
+        Session(id: 'b', host: _host, phase: SessionPhase.ready),
+        Session(id: 'c', host: _host, phase: SessionPhase.connecting),
+        Session(id: 'd', host: _host, phase: SessionPhase.authenticating),
+      ]);
+      var notifications = 0;
+      controller.addListenerId(
+        SessionController.hostActivityUpdateId(_host.id, gateway: false),
+        () => notifications++,
+      );
+      HostSessionActivity read() =>
+          controller.hostActivity(_host.id, gateway: false);
+      void fail(int index) => controller.sessions[index] = controller
+          .sessions[index]
+          .copyWith(phase: SessionPhase.failed);
+      fail(0);
+      fail(2);
+      expect(notifications, 0);
+      expect(read(), (active: false, count: 4, ready: true, connecting: true));
+      fail(1);
+      expect(read().ready, isFalse);
+      expect(notifications, 1);
+      controller.sessions.removeAt(1);
+      expect(read(), (active: false, count: 3, ready: false, connecting: true));
+      controller.sessions.removeLast();
+      expect(read(), (
+        active: false,
+        count: 2,
+        ready: false,
+        connecting: false,
+      ));
+      controller.sessions.clear();
+      expect(read().count, 0);
+    });
+
+    test('销毁后仍可依次清理多个标签，关闭后不保留旧下标', () async {
+      final controller = SessionController(engine: _FakeEngine());
+      controller.sessions.addAll(const [
+        Session(id: 'first', host: _host, phase: SessionPhase.closed),
+        Session(id: 'second', host: _host, phase: SessionPhase.closed),
+        Session(id: 'third', host: _host, phase: SessionPhase.closed),
+      ]);
+      controller.activate('second');
+      controller.onClose();
+      await controller.close('first');
+      expect(controller.activeSession?.id, 'second');
+      expect(controller.tabForSession('first'), isNull);
+      await controller.closeAll();
+      expect(controller.sessions, isEmpty);
+      expect(controller.tabs, isEmpty);
+      expect(controller.activeSession, isNull);
+    });
+
+    test('标签切换仅通知高亮变化，容器和已关闭会话不增加连接数，重排后按新索引读取', () {
+      final controller = SessionController(engine: _FakeEngine());
+      addTearDown(controller.onClose);
+      const other = Host(id: 'other', name: 'other', hostname: 'other.invalid');
+      controller.sessions.addAll(const [
+        Session(id: 'a', host: _host, phase: SessionPhase.ready),
+        Session(id: 'b', host: _host, kind: SessionKind.fileTransfer),
+        Session(
+          id: 'container',
+          host: _host,
+          kind: SessionKind.containerTerminal,
+        ),
+        Session(id: 'closed', host: other, phase: SessionPhase.closed),
+        Session(id: 'proxy', host: _host, kind: SessionKind.dynamicProxy),
+        Session(id: 'settings', host: _host, kind: SessionKind.settings),
+      ]);
+      HostSessionActivity activity(Host host, {bool gateway = false}) =>
+          controller.hostActivity(host.id, gateway: gateway);
+      final changed = <String>[];
+      for (final (host, gateway) in [
+        (_host, false),
+        (other, false),
+        (_host, true),
+      ]) {
+        controller.addListenerId(
+          SessionController.hostActivityUpdateId(host.id, gateway: gateway),
+          () => changed.add(gateway ? 'proxy' : host.id),
+        );
+      }
+      controller.activateTab('a');
+      controller.activate('b');
+      controller.activate('container');
+      expect(changed, [_host.id]);
+      expect(activity(_host), (
+        active: true,
+        count: 2,
+        ready: true,
+        connecting: true,
+      ));
+      changed.clear();
+      controller.activate('closed');
+      expect(changed, unorderedEquals([_host.id, other.id]));
+      expect(activity(other), (
+        active: true,
+        count: 0,
+        ready: false,
+        connecting: false,
+      ));
+      controller.activate('proxy');
+      expect(activity(_host, gateway: true).active, isTrue);
+      expect(activity(_host).active, isFalse);
+      controller.activate('settings');
+      expect(activity(_host, gateway: true).active, isFalse);
+      expect(activity(_host).active, isFalse);
+      controller.reorder(['settings', 'b', 'closed', 'a']);
+      controller.activateTab('b');
+      expect(controller.activeSession?.kind, SessionKind.fileTransfer);
+      controller.sessions[1] = const Session(
+        id: 'b',
+        host: other,
+        phase: SessionPhase.ready,
+      );
+      expect(controller.activeSession?.host.id, other.id);
+      expect(activity(_host), (
+        active: false,
+        count: 1,
+        ready: true,
+        connecting: false,
+      ));
+      expect(activity(other), (
+        active: true,
+        count: 1,
+        ready: true,
+        connecting: false,
+      ));
+      controller.sessions.removeAt(1);
+      expect(controller.activeSession, isNull);
+      expect(activity(other).active, isFalse);
+    });
+
     test('会话状态只通知对应服务，等数量替换仍更新标签索引', () {
       final controller = SessionController(engine: _FakeEngine());
       addTearDown(controller.onClose);
@@ -2360,6 +2498,81 @@ void main() {
 
       expect(engine.created.single.closed, isTrue);
       expect(controller.activeSessionId.value, isNull);
+    });
+
+    test('插入分屏、重排和批量移除仅发布完整的会话顺序', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.onClose);
+      final a = await controller.open(_host, _credentials);
+      final b = await controller.open(_host, _credentials);
+      final c = await controller.open(_host, _credentials);
+      final d = await controller.open(_host, _credentials);
+      final snapshots = <List<String>>[];
+      final changes = controller.sessions.listen((sessions) {
+        final ids = sessions.map((s) => s.id).toList();
+        if (snapshots.isEmpty || !listEquals(snapshots.last, ids)) {
+          snapshots.add(ids);
+        }
+      });
+      addTearDown(changes.cancel);
+      final split = (await controller.splitTerminal(
+        b,
+        SessionSplitAxis.horizontal,
+      ))!;
+      controller.reorder([a, b, d, c]);
+      controller.activate(split);
+      await controller.requestTabClose([
+        d,
+        b,
+        split,
+        d,
+        'missing',
+      ], confirm: (_) async => fail('普通终端无需确认'));
+      expect(snapshots, [
+        [a, b, split, c, d],
+        [a, b, split, d, c],
+        [a, c],
+      ]);
+      expect(controller.activeSessionId.value, c);
+      expect(controller.tabs.map((t) => t.id), [a, c]);
+      expect(controller.hostActivity(_host.id, gateway: false).count, 2);
+      expect(engine.created.map((s) => s.closes), [0, 1, 0, 1, 1]);
+      await controller.closeAll();
+    });
+
+    test('批量关闭只通知一次，退出仍等待每个被移除的连接', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.onClose);
+      for (var i = 0; i < 5; i++) {
+        await controller.open(_host, _credentials);
+      }
+      final gate = Completer<void>();
+      engine.created[2].closeGate = gate;
+      final notifications = <int>[];
+      final changes = controller.sessions.listen(
+        (list) => notifications.add(list.length),
+      );
+      addTearDown(changes.cancel);
+      final closing = controller.closeAll();
+      var exited = false;
+      final exit = controller.closeForExit().then((_) => exited = true);
+      try {
+        expect(notifications, [0]);
+        expect(controller.activeSessionId.value, isNull);
+        await _flush();
+        expect(exited, isFalse);
+        expect(controller.pendingCloseSteps, {SessionCloseStep.connection});
+        expect(engine.created.map((s) => s.closes), everyElement(1));
+        expect(engine.created.last.closed, isTrue);
+      } finally {
+        gate.complete();
+        await closing;
+        await exit;
+      }
+      expect(exited, isTrue);
+      expect(controller.pendingCloseSteps, isEmpty);
     });
 
     test('并发关闭多个标签不因索引过期而崩溃', () async {

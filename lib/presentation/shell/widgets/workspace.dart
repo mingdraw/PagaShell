@@ -17,6 +17,7 @@ import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_list_row.dart';
+import '../../components/app_text_badge.dart';
 import '../../forward/port_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../identities/public_key_deploy_center_panel.dart';
@@ -91,6 +92,15 @@ class _WorkspaceState extends State<Workspace> {
     _TerminalPlacement? placement,
   }) {
     final cached = _views[session.id];
+    // 后台连接失败时等窗格可见再创建错误页，已展示的错误页保留滚动位置。
+    if (!visible &&
+        session.phase == SessionPhase.failed &&
+        session.kind.isInteractiveTerminal &&
+        session.terminal == null &&
+        (cached == null || cached.session.phase.isBusy)) {
+      _views.remove(session.id);
+      return const SizedBox.shrink();
+    }
     if (cached != null &&
         identical(cached.session, session) &&
         cached.visible == visible &&
@@ -125,35 +135,38 @@ class _WorkspaceState extends State<Workspace> {
     return view;
   }
 
-  Widget _tabView(SessionTab tab, List<Session> sessions, bool active) {
+  Widget _tabView(SessionTab tab, Map<String, Session> byId, bool active) {
     final cached = _tabViews[tab.id];
     if (cached != null &&
         cached.active == active &&
         cached.tab.layout == tab.layout &&
         cached.tab.selectedSessionId == tab.selectedSessionId &&
-        cached.sessions.length == sessions.length &&
-        Iterable<int>.generate(sessions.length)
-            .every((i) => identical(cached.sessions[i], sessions[i]))) {
+        cached.sessions.every((s) => identical(s, byId[s.id]))) {
       return cached.view;
     }
-    final view = sessions.first.kind.isInteractiveTerminal
-        ? TerminalTabWorkspace(
-            tab: tab,
-            sessions: sessions,
-            active: active,
-            onFocusSession: _focusTerminal,
-            paneBuilder: (session, selected, zoomed) => _viewFor(
-              session,
-              visible: active,
-              active: active && selected,
-              placement: (
-                tabId: tab.id,
-                split: sessions.length > 1,
-                zoomed: zoomed,
+    final sessions = [for (final id in tab.sessionIds) byId[id]!];
+    final view = _WorkspaceOffstage(
+      key: ValueKey(tab.id),
+      offstage: !active,
+      child: sessions.first.kind.isInteractiveTerminal
+          ? TerminalTabWorkspace(
+              tab: tab,
+              sessions: sessions,
+              active: active,
+              onFocusSession: _focusTerminal,
+              paneBuilder: (session, selected, zoomed) => _viewFor(
+                session,
+                visible: active,
+                active: active && selected,
+                placement: (
+                  tabId: tab.id,
+                  split: sessions.length > 1,
+                  zoomed: zoomed,
+                ),
               ),
-            ),
-          )
-        : _viewFor(sessions.single, visible: active, active: active);
+            )
+          : _viewFor(sessions.single, visible: active, active: active),
+    );
     _tabViews[tab.id] = (
       tab: tab,
       sessions: sessions,
@@ -170,7 +183,7 @@ class _WorkspaceState extends State<Workspace> {
     return ColoredBox(
       color: AppTheme.background(context),
       child: Obx(() {
-        final sessions = controller.sessions.toList();
+        final sessions = controller.sessions.toList(growable: false);
         final tabs = controller.tabs;
         final activeId = controller.activeTabId;
 
@@ -204,14 +217,7 @@ class _WorkspaceState extends State<Workspace> {
                       fit: StackFit.expand,
                       children: [
                         for (var i = 0; i < tabs.length; i++)
-                          _WorkspaceOffstage(
-                            key: ValueKey(tabs[i].id),
-                            offstage: i != index,
-                            child: _tabView(tabs[i], [
-                              for (final id in tabs[i].sessionIds)
-                                sessionsById[id]!,
-                            ], i == index),
-                          ),
+                          _tabView(tabs[i], sessionsById, i == index),
                       ],
                     ),
             ),
@@ -252,11 +258,8 @@ class _WelcomeView extends StatelessWidget {
   const _WelcomeView();
 
   List<Host> _recentHosts() {
-    if (!Get.isRegistered<HostController>()) return const [];
-    final byId = {
-      for (final host in Get.find<HostController>().hosts) host.id: host,
-    };
-    if (byId.isEmpty) return const [];
+    final hosts = Get.find<HostController>();
+    if (hosts.hosts.isEmpty) return const [];
     final recentIds = <String>[
       if (Get.isRegistered<SessionController>())
         ...Get.find<SessionController>().recentHostIds,
@@ -266,7 +269,7 @@ class _WelcomeView extends StatelessWidget {
     final result = <Host>[];
     final seen = <String>{};
     for (final id in recentIds) {
-      final host = byId[id];
+      final host = hosts.byId(id);
       if (host != null && seen.add(id)) {
         result.add(host);
         if (result.length >= 4) break;
@@ -292,7 +295,7 @@ class _WelcomeView extends StatelessWidget {
             children: [
               const AppBrandIcon(size: 52),
               const SizedBox(height: 24),
-              shadcn.OutlineBadge(child: Text('本地工作区'.tr)),
+              AppTextBadge('本地工作区'.tr),
               const SizedBox(height: 16),
               Text(
                 '连接你的下一台服务器'.tr,
@@ -397,10 +400,14 @@ class _WelcomeView extends StatelessWidget {
                         (AppShortcut.newService, '新建服务'),
                         (AppShortcut.settings, '打开设置'),
                       ])
-                        _ShortcutHint(
-                          keys: bindings.label(command),
-                          label: label.tr,
-                          style: hintStyle,
+                        Row(
+                          children: [
+                            Expanded(child: Text(label.tr, style: hintStyle)),
+                            AppTextBadge(
+                              bindings.label(command),
+                              style: hintStyle.copyWith(fontSize: 11),
+                            ),
+                          ],
                         ),
                     ],
                   ),
@@ -498,30 +505,6 @@ class _WelcomeHostCard extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _ShortcutHint extends StatelessWidget {
-  const _ShortcutHint({
-    required this.keys,
-    required this.label,
-    required this.style,
-  });
-
-  final String keys;
-  final String label;
-  final TextStyle style;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(child: Text(label, style: style)),
-        shadcn.OutlineBadge(
-          child: Text(keys, style: style.copyWith(fontSize: 11)),
-        ),
-      ],
     );
   }
 }
@@ -1023,7 +1006,7 @@ class _FailedView extends StatelessWidget {
                 ),
                 if (hosts != null)
                   Obx(
-                    () => hosts.hosts.any((h) => h.id == session.host.id)
+                    () => hosts.byId(session.host.id) != null
                         ? shadcn.OutlineButton(
                             key: const ValueKey('failed-edit-host'),
                             onPressed: () => showSessionHostEditDialog(

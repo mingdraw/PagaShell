@@ -76,24 +76,11 @@ class AppSelectField<T> extends FormField<T> {
                  ),
                  popup:
                      popupBuilder ??
-                     shadcn.SelectPopup<T>(
-                       items: shadcn.SelectItemList(
-                         children: [
-                           for (final item in items)
-                             shadcn.SelectItemButton<T>(
-                               value: item.value,
-                               child: DefaultTextStyle.merge(
-                                 maxLines: 2,
-                                 overflow: TextOverflow.ellipsis,
-                                 style: compact
-                                     ? TextStyle(fontSize: fontSize)
-                                     : null,
-                                 child: item.child,
-                               ),
-                             ),
-                         ],
-                       ),
-                     ).call,
+                     (_) => buildPopup(
+                       items.length,
+                       (index) => items[index],
+                       compact: compact,
+                     ),
                  onChanged: (value) {
                    onChanged?.call(value);
                    if (state.mounted) state.didChange(state.value);
@@ -137,6 +124,31 @@ class AppSelectField<T> extends FormField<T> {
            );
          },
        );
+
+  /// 按弹层的可见范围创建选项，避免字段重建时构建整份菜单。
+  static Widget buildPopup<V>(
+    int count,
+    AppSelectOption<V> Function(int) itemAt, {
+    bool compact = false,
+  }) => shadcn.SelectPopup<V>(
+    items: shadcn.SelectItemBuilder(
+      childCount: count,
+      builder: (_, index) {
+        final item = itemAt(index);
+        return shadcn.SelectItemButton<V>(
+          value: item.value,
+          child: DefaultTextStyle.merge(
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: compact
+                ? const TextStyle(fontSize: AppTheme.inputCompactFontSize)
+                : null,
+            child: item.child,
+          ),
+        );
+      },
+    ),
+  );
 
   @override
   FormFieldState<T> createState() => _AppSelectFieldState<T>();

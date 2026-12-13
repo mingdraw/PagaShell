@@ -8,7 +8,6 @@ import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/src/core/buffer/cell_offset.dart';
 import 'package:pagashell/terminal/src/core/buffer/line.dart';
 import 'package:pagashell/terminal/src/core/buffer/range.dart';
-import 'package:pagashell/terminal/src/core/buffer/segment.dart';
 import 'package:pagashell/terminal/src/core/mouse/button.dart';
 import 'package:pagashell/terminal/src/core/mouse/button_state.dart';
 import 'package:pagashell/terminal/src/terminal.dart';
@@ -55,6 +54,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     if (_terminal == terminal) return;
     if (attached) _terminal.removeListener(_onTerminalChange);
     _terminal = terminal;
+    _paintedScreen = null;
     if (attached) _terminal.addListener(_onTerminalChange);
     // 新终端尚未收到过尺寸，跳过节流立即同步。
     _hasResized = false;
@@ -102,7 +102,10 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   set resizeSuspended(bool value) {
     if (value == _resizeSuspended) return;
     _resizeSuspended = value;
-    if (!value && _resizePending) _resizeTerminalIfNeeded();
+    if (!value) {
+      if (_resizePending) _resizeTerminalIfNeeded();
+      _onTerminalChange();
+    }
   }
 
   /// 两次向 PTY 同步尺寸的最小间隔；首次立即同步，间隔内的变化合并为一次。
@@ -238,11 +241,25 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   int _layoutLineCount = -1;
   int _layoutViewHeight = -1;
 
+  // 比较实际绘制过的屏幕。后台收到更新时，不能提前把它当成已绘制。
+  Record? _paintedScreen;
+  Record get _screen {
+    final buffer = _terminal.buffer;
+    return (
+      buffer.textRevision,
+      buffer.cursorX,
+      buffer.cursorY,
+      _terminal.cursorVisibleMode,
+    );
+  }
+
   void _onTerminalChange() {
+    // 后台标签仍接收所有帧，重新显示时一次性同步滚动范围和绘制。
+    if (_resizeSuspended && layer?.attached != true) return;
     if (_terminal.buffer.lines.length != _layoutLineCount ||
         _terminal.viewHeight != _layoutViewHeight) {
       markNeedsLayout();
-    } else {
+    } else if (_paintedScreen != _screen) {
       markNeedsPaint();
     }
     _scheduleEditableRect();
@@ -483,7 +500,12 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         final correction = maxScrollExtent - _scrollOffset;
         if (correction != 0) _offset.correctBy(correction);
       }
-      if (_offset.applyContentDimensions(0, maxScrollExtent)) return;
+      if (_offset.applyContentDimensions(0, maxScrollExtent)) {
+        if (_offset case final ScrollPosition position) {
+          _controller.onScrollLayout?.call(position);
+        }
+        return;
+      }
       // 滚动范围收缩时 physics 可能校正历史浏览位置，需按新位置重试。
     }
     assert(false, 'Terminal scroll dimensions did not settle.');
@@ -532,6 +554,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    _paintedScreen = _screen;
     _paint(context, offset);
     context.setWillChangeHint();
   }
@@ -607,12 +630,22 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       canvas.restore();
     }
 
-    _paintHighlights(
-      canvas,
-      _controller.highlights,
-      effectFirstLine,
-      effectLastLine,
-    );
+    for (final highlight in _controller.highlights) {
+      highlight.range?.visitRows(effectFirstLine, effectLastLine, (
+        row,
+        start,
+        end,
+      ) {
+        _paintCells(
+          canvas,
+          row,
+          start ?? 0,
+          end ?? _terminal.viewWidth,
+          highlight.color,
+          underline: highlight.underline,
+        );
+      });
+    }
 
     for (var row = effectFirstLine; row <= effectLastLine; row++) {
       final line = lines[row];
@@ -685,68 +718,19 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   ) {
     final fill = _painter.theme.selectionOverlay;
     final cellWidth = _painter.cellSize.width;
-    for (final segment in selection.toSegments(
-      firstLine: firstLine,
-      lastLine: lastLine,
-    )) {
-      final start = segment.start ?? 0;
-      final end = segment.end ?? _terminal.viewWidth;
-      if (start >= end) continue;
-      final y = _painter.snapToPhysicalPixel(
-        segment.line * lineHeight + _lineOffset,
-      );
+    selection.visitRows(firstLine, lastLine, (row, from, to) {
+      final start = from ?? 0;
+      final end = to ?? _terminal.viewWidth;
+      if (start >= end) return;
+      final y = _painter.snapToPhysicalPixel(row * lineHeight + _lineOffset);
       _painter.paintHighlight(
         canvas,
         Offset(start * cellWidth, y),
         end - start,
         fill,
       );
-    }
+    });
   }
-
-  void _paintHighlights(
-    Canvas canvas,
-    List<TerminalHighlight> highlights,
-    int firstLine,
-    int lastLine,
-  ) {
-    for (final highlight in highlights) {
-      final range = highlight.range?.normalized;
-
-      if (range == null ||
-          range.begin.y > lastLine ||
-          range.end.y < firstLine) {
-        continue;
-      }
-
-      for (final segment in range.toSegments(
-        firstLine: firstLine,
-        lastLine: lastLine,
-      )) {
-        _paintSegment(
-          canvas,
-          segment,
-          highlight.color,
-          underline: highlight.underline,
-        );
-      }
-    }
-  }
-
-  @pragma('vm:prefer-inline')
-  void _paintSegment(
-    Canvas canvas,
-    BufferSegment segment,
-    Color color, {
-    bool underline = false,
-  }) => _paintCells(
-    canvas,
-    segment.line,
-    segment.start ?? 0,
-    segment.end ?? _terminal.viewWidth,
-    color,
-    underline: underline,
-  );
 
   void _paintCells(
     Canvas canvas,

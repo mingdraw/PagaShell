@@ -9,6 +9,7 @@ import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/mcp/mcp_tool_executor.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
@@ -27,9 +28,9 @@ import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart'
 import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/mcp/local_mcp_http_server.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
-import 'package:pagashell/terminal/core.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/fixture_terminal.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 
 Map<String, dynamic> _asMap(Object? value) => value! as Map<String, dynamic>;
@@ -474,6 +475,155 @@ void main() {
       expect(disabled.token.value, savedToken);
     });
 
+    McpToolExecutor readOnlyExecutor({void Function(McpAuditEntry)? audit}) =>
+        McpToolExecutor(
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          sessions: sessions,
+          knownHosts: knownHosts,
+          accessMode: () => McpAccessMode.readOnly,
+          onAudit: audit ?? (_) {},
+        );
+
+    test('只读模式优先拒绝写操作，观察输出脱敏且不跟随同 ID 替换的终端', () async {
+      final audit = <McpAuditEntry>[];
+      final executor = readOnlyExecutor(audit: audit.add);
+      for (final method in [
+        'edit_remote_file',
+        'rollback_remote_file',
+        'send_terminal_command',
+      ]) {
+        final result = await executor.callTool(method, {});
+        expect(result.isError, isTrue);
+        expect(result.text, contains('read-only mode'));
+        expect(audit.last.status, McpAuditStatus.denied);
+      }
+      final shell = _McpSshSession();
+      final terminal = Terminal();
+      addTearDown(terminal.dispose);
+      sessions.sessions.add(
+        Session(
+          id: 'tab',
+          host: trustedHost,
+          phase: SessionPhase.ready,
+          engineSession: shell,
+          terminal: terminal,
+        ),
+      );
+      Future<Map<String, dynamic>> read(int wait) async {
+        final result = await executor.callTool('read_terminal_output', {
+          'wait_ms': wait,
+        });
+        expect(result.isError, isFalse);
+        return _asMap(jsonDecode(result.text));
+      }
+
+      final observed = read(3000);
+      terminal.writeText('first\r\npassword=hidden-value\r\nready');
+      final output = await observed;
+      expect(output['output'], contains('ready'));
+      expect(output['output'], isNot(contains('hidden-value')));
+      expect(output['observation'], 'output_observed');
+      expect(output['outputChanged'], isTrue);
+      expect(output['completionKnown'], isFalse);
+      expect(terminal.listeners, isEmpty);
+      final timeout = await read(10);
+      expect(timeout['observation'], 'observation_timeout');
+      expect(timeout['outputChanged'], isFalse);
+      final pending = read(3000);
+      sessions.sessions[0] = sessions.sessions.single.copyWith(
+        terminal: Terminal()..writeText('new session'),
+      );
+      final stale = await pending;
+      expect(stale['observation'], 'session_unavailable');
+      expect(stale['available'], isFalse);
+      expect(stale.containsKey('output'), isFalse);
+      expect(terminal.listeners, isEmpty);
+      expect(shell.written, isEmpty);
+    });
+
+    test('主机摘要隔离协议和端口，保留就绪终端顺序并跟随会话变化', () async {
+      knownHosts.trust(
+        const SshHostKey(
+          hostname: '10.0.0.20',
+          port: 22,
+          protocol: ServerIdentityProtocol.rdp,
+          keyType: 'x509',
+          fingerprint: 'rdp-only',
+        ),
+      );
+      await hosts.save(
+        noCredsHost.copyWith(hostname: trustedHost.hostname, port: 2222),
+      );
+      Session tab(String id, {SessionKind kind = SessionKind.terminal}) =>
+          Session(
+            id: id,
+            host: trustedHost,
+            phase: SessionPhase.ready,
+            kind: kind,
+            engineSession: _McpSshSession(),
+          );
+      sessions.sessions.addAll([
+        tab('second'),
+        tab('transfer', kind: SessionKind.fileTransfer),
+        tab('first'),
+        tab('closed').copyWith(phase: SessionPhase.closed),
+        const Session(
+          id: 'no-engine',
+          host: trustedHost,
+          phase: SessionPhase.ready,
+        ),
+      ]);
+      final executor = readOnlyExecutor();
+      final resource = await executor.readResource('pagashell://hosts');
+      final entries = _asList(_asMap(jsonDecode(resource!.text))['hosts'])
+          .map(_asMap);
+      expect(entries.map((h) => h['name']), [
+        'changed-node',
+        'new-node',
+        'no-creds',
+        'prod-db',
+      ]);
+      expect(entries.map((h) => h['hostKeyTrusted']), [
+        true,
+        false,
+        false,
+        true,
+      ]);
+      expect(entries.map((h) => h['hasSavedCredentials']), [
+        true,
+        true,
+        false,
+        true,
+      ]);
+      expect(entries.last['connectedSessionIds'], ['second', 'first']);
+      expect(entries.first['connectedSessionIds'], isEmpty);
+      expect(resource.text, isNot(contains('trusted-prod-fp')));
+
+      Future<bool> unavailable(String id) async => (await executor.callTool(
+        'get_server_status',
+        {'session_id': id},
+      )).isError;
+      expect(await unavailable(' second '), isFalse);
+      sessions.sessions[0] = sessions.sessions[0].copyWith(
+        phase: SessionPhase.reconnecting,
+      );
+      expect(await unavailable('second'), isTrue);
+      expect(await unavailable('transfer'), isTrue);
+      expect(await unavailable('first'), isFalse);
+      expect(await knownHosts.removeIfMatches(hostKeys['h-prod']!), isTrue);
+      final result = await executor.callTool('list_hosts', {
+        'query': ' MySql ',
+      });
+      final single = _asMap(
+        _asList(_asMap(jsonDecode(result.text))['hosts']).single,
+      );
+      expect(single['connectedSessionIds'], ['first']);
+      expect(single['hostKeyTrusted'], isFalse);
+      expect(result.text, isNot(contains('TOP-SECRET-NOTE')));
+    });
+
     test('按需连接已信任主机、拒绝未信任/已变更指纹和无凭据/RDP主机、且绝不泄漏敏感信息', () async {
       expect(mcp.running.value, isFalse);
       await mcp.setEnabled(true);
@@ -767,6 +917,11 @@ void main() {
       expect(roNames, isNot(contains('edit_remote_file')));
       expect(roNames, isNot(contains('rollback_remote_file')));
       expect(roNames, isNot(contains('send_terminal_command')));
+      final exec = _asList(_asMap(roToolsRes['result'])['tools'])
+          .map(_asMap)
+          .singleWhere((tool) => tool['name'] == 'exec_ssh_command');
+      expect(_asMap(exec['inputSchema'])['required'], ['command']);
+      expect(_asMap(exec['annotations'])['readOnlyHint'], isTrue);
 
       final blockedEdit = await _mcpCall(
         client,

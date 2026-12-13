@@ -151,6 +151,54 @@ void main() {
     expect((await services.getAll()).single.gatewayId, saved.id);
   });
 
+  test('已有的版本 23 数据库补建索引，保留同名服务的顺序和网关关系', () async {
+    final dir = await Directory.systemTemp.createTemp('pagashell-index-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/previous.sqlite');
+    final old = AppDatabase.forTesting(NativeDatabase(file));
+    try {
+      await DriftHostRepository(old, gateways: true).upsert(gateway);
+      final hosts = DriftHostRepository(old);
+      for (final id in ['z', 'a']) {
+        await hosts.upsert(
+          Host(
+            id: id,
+            name: service.name,
+            hostname: service.hostname,
+            gatewayId: gateway.id,
+            folderId: id,
+          ),
+        );
+      }
+      for (final name in ['hosts_by_gateway', 'host_names', 'identity_names']) {
+        await old.customStatement('DROP INDEX $name');
+      }
+      await old.customStatement('PRAGMA user_version = 23');
+    } finally {
+      await old.close();
+    }
+    final db = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(db.close);
+    final saved = await DriftHostRepository(db).getAll(name: service.name);
+    expect(saved.map((h) => h.id), ['z', 'a']);
+    expect(saved.map((h) => h.gatewayId), everyElement(gateway.id));
+    final indexes = await db
+        .customSelect("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .get();
+    expect(
+      indexes.map((row) => row.read<String>('name')),
+      containsAll(['hosts_by_gateway', 'host_names', 'identity_names']),
+    );
+    await DriftHostRepository(db, gateways: true).upsert(
+      const Host(
+        id: 'child',
+        name: 'Child',
+        hostname: 'child.test',
+        gatewayId: 'gateway',
+      ),
+    );
+  });
+
   test('版本 4 升级保留服务、目录和凭证绑定，旧服务默认直连', () async {
     final dir = await Directory.systemTemp.createTemp(
       'pagashell-gateway-migration-',
@@ -168,6 +216,7 @@ void main() {
       ),
     );
     await old.customStatement('ALTER TABLE folders DROP COLUMN is_gateway');
+    await old.customStatement('DROP INDEX hosts_by_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN is_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN gateway_id');
     await old.customStatement('DROP TABLE IF EXISTS forward_folders');

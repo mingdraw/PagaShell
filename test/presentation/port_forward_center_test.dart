@@ -13,17 +13,35 @@ import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/forward_port.dart';
+import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
+import 'package:pagashell/presentation/components/app_copy_button.dart';
 import 'package:pagashell/presentation/components/app_icon.dart';
+import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/forward/port_forward_center_panel.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../support/fake_app_window.dart';
 import '../support/in_memory_binding.dart';
+import '../support/in_memory_settings_repository.dart';
+
+class _DelayedSettings extends InMemorySettingsRepository {
+  Completer<void>? pending;
+  int writes = 0;
+
+  @override
+  Future<void> saveGlobalPortForwardConfig(
+    GlobalPortForwardConfig config,
+  ) async {
+    writes++;
+    await pending?.future;
+    await super.saveGlobalPortForwardConfig(config);
+  }
+}
 
 class _CountingSecretStore extends InMemorySecretStore {
   int reads = 0;
@@ -106,6 +124,453 @@ class _WidgetForwardEngine implements SshEngine {
 
 void main() {
   tearDown(Get.reset);
+
+  Finder key(String suffix) => find.byKey(ValueKey('global-forward-$suffix'));
+  Finder note(int index) => key('note-a-$index');
+
+  Future<(GlobalPortForwardController, _WidgetForwardEngine)> openMappings(
+    WidgetTester tester, {
+    InMemorySettingsRepository? settings,
+  }) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _WidgetForwardEngine();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(
+          sshEngine: engine,
+          settingsRepository: settings,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final controller = Get.find<GlobalPortForwardController>();
+    await controller.ready;
+    await hosts.save(
+      const Host(id: 'a', name: 'A', hostname: 'a.example.test'),
+    );
+    await hosts.savePassword('a', 'fixture');
+    await controller.addService('a');
+    await controller.updateServicePorts('a', [
+      for (var i = 0; i < 128; i++)
+        ForwardPort(
+          direction: i.isEven
+              ? ForwardPortDirection.local
+              : ForwardPortDirection.remote,
+          listenPort: 10000 + i ~/ 2,
+          targetPort: 20000 + i,
+          note: 'row-$i-test',
+        ),
+    ]);
+    Get.find<SessionController>().openGlobalPortForward();
+    await tester.pumpAndSettle();
+    return (controller, engine);
+  }
+
+  testWidgets('上一次保存完成不清除后续输入，关闭面板仍提交最新草稿', (tester) async {
+    final settings = _DelayedSettings();
+    final (controller, _) = await openMappings(tester, settings: settings);
+    final pending = settings.pending = Completer<void>();
+    final other = tester.widget<AppTextFormField>(note(2));
+    await tester.enterText(note(0), 'submitted');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(controller.portsOf('a').first.note, 'submitted');
+    expect(
+      settings.globalPortForwardConfig!.portsFor('a').first.note,
+      'row-0-test',
+    );
+    expect(tester.widget<AppTextFormField>(note(2)), same(other));
+    tester.testTextInput.enterText('newer');
+    await tester.pump();
+    pending.complete();
+    await tester.pump();
+    await tester.tap(
+      find.byKey(
+        const ValueKey(
+          'session-tab-close-${SessionController.globalPortForwardSessionId}',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(PortForwardCenterPanel), findsNothing);
+    expect(settings.globalPortForwardConfig!.portsFor('a').first.note, 'newer');
+  });
+
+  for (final autoSave in [false, true]) {
+    testWidgets('${autoSave ? '自动保存中' : '编辑后立即'}启动转发，写入失败保留草稿并阻止启动，重试只写一次', (
+      tester,
+    ) async {
+      final settings = _DelayedSettings();
+      final (controller, engine) = await openMappings(
+        tester,
+        settings: settings,
+      );
+      final original = controller.portsOf('a');
+      final writes = settings.writes;
+      final pending = settings.pending = Completer<void>();
+      await tester.enterText(key('local-a-0'), '33001');
+      if (autoSave) {
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.pump();
+      }
+      await tester.tap(key('svc-start-a'));
+      await tester.pumpAndSettle();
+      expect(settings.writes, writes + 1);
+      expect(engine.sessions, isEmpty);
+      pending.completeError(StateError('模拟设置写入失败'));
+      await tester.pumpAndSettle();
+      expect(engine.sessions, isEmpty);
+      expect(find.text('模拟设置写入失败'), findsOneWidget);
+      expect(controller.portsOf('a'), original);
+      expect(settings.globalPortForwardConfig!.portsFor('a'), original);
+      expect(
+        tester.widget<AppTextFormField>(key('local-a-0')).controller.text,
+        '33001',
+      );
+      final retry = settings.pending = Completer<void>();
+      if (autoSave) {
+        await tester.enterText(note(0), 'retry');
+        await tester.pump(const Duration(milliseconds: 450));
+        await tester.pump();
+      }
+      await tester.tap(key('svc-start-a'));
+      await tester.pumpAndSettle();
+      expect(settings.writes, writes + 2);
+      expect(engine.sessions, isEmpty);
+      retry.complete();
+      await tester.pumpAndSettle();
+      expect(engine.sessions['a']!.startedPorts.first.listenPort, 33001);
+      if (autoSave) {
+        expect(engine.sessions['a']!.startedPorts.first.note, 'retry');
+      }
+      expect(
+        settings.globalPortForwardConfig!.portsFor('a').first.listenPort,
+        33001,
+      );
+      expect(settings.writes, writes + 2);
+      await tester.tap(key('svc-stop-a'));
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('绕过面板启动时等待本服务的映射写入，失败不连接，其他服务可正常启动', (tester) async {
+    final settings = _DelayedSettings();
+    final (controller, engine) = await openMappings(tester, settings: settings);
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      const Host(id: 'b', name: 'B', hostname: 'b.example.test'),
+    );
+    await hosts.savePassword('b', 'fixture');
+    await controller.addService(
+      'b',
+      ports: const [ForwardPort.local(localPort: 23001, targetPort: 80)],
+    );
+    final original = controller.portsOf('a');
+    const changes = [ForwardPort.local(localPort: 23002, targetPort: 80)];
+    final pending = settings.pending = Completer<void>();
+    final saving = controller.updateServicePorts('a', changes);
+    await tester.pump();
+    expect(controller.portsOf('a'), changes);
+    final starting = controller.startService('a');
+    final other = controller.startService('b');
+    await tester.pumpAndSettle();
+    final beforeFailure = engine.sessions.keys.toList();
+    final rejected = Future.wait([
+      expectLater(saving, throwsStateError),
+      expectLater(starting, throwsStateError),
+    ]);
+    pending.completeError(StateError('模拟设置写入失败'));
+    await rejected;
+    await other;
+    expect(beforeFailure, ['b']);
+    expect(controller.portsOf('a'), original);
+    expect(engine.sessions.keys, ['b']);
+
+    final retry = settings.pending = Completer<void>();
+    final write = controller.updateServicePorts('a', changes);
+    final start = controller.startService('a');
+    await tester.pumpAndSettle();
+    expect(engine.sessions.keys, ['b']);
+    retry.complete();
+    await Future.wait([write, start]);
+    await tester.pumpAndSettle();
+    expect(engine.sessions['a']!.startedPorts, changes);
+    await controller.stopAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('长列表按需创建映射，编辑、滚动、筛选与重新展开保留对应草稿', (tester) async {
+    final (controller, engine) = await openMappings(tester);
+    final fields = find.descendant(
+      of: find.byType(PortForwardCenterPanel),
+      matching: find.byType(AppTextFormField),
+    );
+    expect(fields.evaluate().length, inInclusiveRange(8, 128));
+    expect(note(0).hitTestable(), findsOneWidget);
+    expect(note(127), findsNothing);
+    final scroll = Scrollable.of(tester.element(note(0))).position;
+    final first = tester.widget<AppTextFormField>(note(0)).controller;
+    await tester.showKeyboard(note(0));
+    await tester.pump();
+    final second = tester.widget<AppTextFormField>(note(2));
+    tester.testTextInput.enterText('edited-first');
+    await tester.pump();
+    expect(tester.widget<AppTextFormField>(note(2)), same(second));
+    expect(controller.portsOf('a').first.note, 'row-0-test');
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(note(127).hitTestable(), findsOneWidget);
+    await tester.enterText(note(127), 'edited-last');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(controller.portsOf('a').first.note, 'edited-first');
+    expect(controller.portsOf('a').last.note, 'edited-last');
+    expect(() => first.addListener(() {}), throwsFlutterError);
+    tester.testTextInput.enterText('revised-last');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(controller.portsOf('a').last.note, 'revised-last');
+    await tester.enterText(key('search'), 'revised-last');
+    await tester.pumpAndSettle();
+    expect(fields, findsNWidgets(4));
+    expect(note(127).hitTestable(), findsOneWidget);
+    await tester.enterText(key('search'), '');
+    await tester.pumpAndSettle();
+    expect(note(0).hitTestable(), findsOneWidget);
+    await tester.tap(key('svc-start-a'));
+    await tester.pumpAndSettle();
+    final session = engine.sessions['a']!;
+    expect(session.startedPorts, controller.portsOf('a'));
+    expect(controller.runningMappingCount, 128);
+    expect(tester.widget<AppTextFormField>(note(0)).enabled, isFalse);
+    session.events.add(
+      const PortForwardEvent(
+        kind: 'connectionError',
+        listenPort: 10000,
+        message: 'fixture failure',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('fixture failure'), findsOneWidget);
+    expect(tester.widget<AppTextFormField>(note(0)).enabled, isFalse);
+    session.events.add(
+      const PortForwardEvent(kind: 'connectionRecovered', listenPort: 10000),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('fixture failure'), findsNothing);
+    await tester.tap(key('svc-stop-a'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('filter-local'));
+    await tester.pumpAndSettle();
+    final before = scroll.maxScrollExtent;
+    await tester.tap(key('add-local-a'));
+    await tester.pumpAndSettle();
+    expect(scroll.maxScrollExtent, greaterThan(before));
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    await tester.enterText(key('local-a-128'), '30555');
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(controller.portsOf('a'), hasLength(128));
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(key('filter-all'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('svc-expand-a'));
+    await tester.pumpAndSettle();
+    expect(fields, findsNothing);
+    await tester.tap(key('svc-expand-a'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('filter-local'));
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('30555').hitTestable(), findsOneWidget);
+    await tester.enterText(key('target-a-128'), '1234');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(
+      controller.portsOf('a').last,
+      const ForwardPort.local(localPort: 30555, targetPort: 1234),
+    );
+    await tester.tap(key('delete-a-126'));
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(controller.portsOf('a'), hasLength(128));
+    expect(
+      tester.widget<AppTextFormField>(key('local-a-127')).controller.text,
+      '30555',
+    );
+    expect(controller.portsOf('a')[126].note, 'revised-last');
+  });
+
+  testWidgets('屏外无效映射或同方向重复端口阻止保存与启动，修正后同号跨方向可用', (tester) async {
+    final (controller, engine) = await openMappings(tester);
+    final original = controller.portsOf('a');
+    tester.view.physicalSize = const Size(990, 900);
+    await tester.pumpAndSettle();
+    final scroll = Scrollable.of(tester.element(note(0))).position;
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(note(127).hitTestable(), findsOneWidget);
+    final listen = key('local-a-127');
+    await tester.enterText(listen, '65536');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(controller.portsOf('a'), original);
+    await tester.tap(key('filter-local'));
+    await tester.pumpAndSettle();
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(listen, findsNothing);
+    await tester.tap(key('svc-start-a'));
+    await tester.pumpAndSettle();
+    expect(engine.sessions, isEmpty);
+    expect(find.text('请填写有效的端口（1-65535）'), findsOneWidget);
+    await tester.tap(key('filter-all'));
+    await tester.enterText(key('search'), 'row-127-test');
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppTextFormField>(listen).controller.text, '65536');
+    await tester.enterText(listen, '10000');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    await tester.tap(key('svc-start-a'));
+    await tester.pumpAndSettle();
+    expect(find.text('远程监听端口不能重复'), findsWidgets);
+    expect(engine.sessions, isEmpty);
+    expect(controller.portsOf('a'), original);
+    await tester.enterText(listen, '10063');
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.hasAnyClients, isTrue);
+    tester.testTextInput.enterText('10064');
+    await tester.pump();
+    expect(tester.widget<AppTextFormField>(listen).controller.text, '10064');
+    tester.testTextInput.enterText('10063');
+    await tester.pumpAndSettle();
+    await tester.tap(key('svc-start-a'));
+    await tester.pumpAndSettle();
+    expect(engine.sessions['a']!.startedPorts, original);
+    await tester.tap(key('svc-stop-a'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('行内复制地址、语言、启用状态及外部配置变化会刷新已挂载的行', (tester) async {
+    final (controller, _) = await openMappings(tester);
+    final original = controller.portsOf('a');
+    await tester.enterText(key('local-a-0'), '32101');
+    await tester.pump();
+    final copy = key('copy-a-32101');
+    expect(tester.widget<AppCopyButton>(copy).text, '127.0.0.1:32101');
+    expect(controller.portsOf('a'), original);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    await tester.tap(key('enable-a-0'));
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(controller.portsOf('a').first.enabled, isFalse);
+    expect(tester.widget<AppCopyButton>(copy).semanticLabel, '复制本地地址');
+    unawaited(Get.updateLocale(AppTranslations.englishLocale));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<AppCopyButton>(copy).semanticLabel,
+      'Copy local address',
+    );
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    await controller.updateServicePorts('a', original);
+    await tester.pumpAndSettle();
+    expect(copy, findsNothing);
+    expect(key('copy-a-10000').hitTestable(), findsOneWidget);
+    expect(
+      tester.widget<shadcn.Checkbox>(key('enable-a-0')).state,
+      shadcn.CheckboxState.checked,
+    );
+    expect(tester.takeException(), isNull);
+    unawaited(Get.updateLocale(AppTranslations.defaultLocale));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('拖到已滚出标题的转发卡片末行时在其后插入服务', (tester) async {
+    final (controller, _) = await openMappings(tester);
+    await Get.find<HostController>().save(
+      const Host(id: 'next', name: 'Next', hostname: 'next.example.test'),
+    );
+    await tester.pumpAndSettle();
+    final scroll = Scrollable.of(tester.element(note(0))).position;
+    scroll.jumpTo(scroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    final editor = tester.widget<AppTextFormField>(note(127));
+    final drag = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('sidebar-host-row-next'))),
+    );
+    await tester.pump();
+    await drag.moveTo(tester.getCenter(note(127)));
+    await tester.pump();
+    expect(tester.widget<AppTextFormField>(note(127)), same(editor));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(controller.orderedServices.map((host) => host.id), ['a', 'next']);
+    expect(key('svc-expand-next').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('在筛选后的服务前拖入新项保留隐藏项顺序和未完成映射', (tester) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(PagaShellApp(binding: InMemoryBinding()));
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final forward = Get.find<GlobalPortForwardController>();
+    await forward.ready;
+    for (final id in ['first', 'second', 'third']) {
+      await hosts.save(Host(id: id, name: id, hostname: '$id.example.test'));
+      if (id != 'third') await forward.addService(id);
+    }
+    Get.find<SessionController>().openGlobalPortForward();
+    await tester.pumpAndSettle();
+    Finder keyed(String key) => find.byKey(ValueKey(key));
+    final search = keyed('global-forward-search');
+    await tester.enterText(search, 'unknown');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的端口转发映射'), findsOneWidget);
+    await tester.enterText(search, 'SECOND');
+    await tester.pumpAndSettle();
+    expect(keyed('global-forward-svc-first'), findsNothing);
+    await tester.tap(keyed('global-forward-add-local-second'));
+    await tester.pumpAndSettle();
+    final listen = keyed('global-forward-local-second-0');
+    await tester.enterText(listen, '4321');
+    await tester.pump();
+    final field = tester.element(listen);
+    final target = tester.getRect(keyed('global-forward-svc-second'));
+    final drag = await tester.startGesture(
+      tester.getCenter(keyed('sidebar-host-row-third')),
+    );
+    await tester.pump();
+    await drag.moveTo(Offset(target.center.dx, target.top + 32));
+    await tester.pump();
+    expect(tester.element(listen), same(field));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(forward.orderedServices.map((h) => h.id), [
+      'first',
+      'third',
+      'second',
+    ]);
+    expect(tester.element(listen), same(field));
+    expect(find.text('4321'), findsOneWidget);
+    expect(forward.portsOf('second'), isEmpty);
+  });
 
   testWidgets('顶栏直达端口转发中心默认为空，支持添加 SSH 服务、侧栏跳转、跨服务搜索冲突、运行中禁移出、独立启停与关标签保活', (
     tester,

@@ -4,6 +4,9 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/repositories/identity_repository.dart';
 import 'app_database.dart';
+import 'drift_directory_watch.dart';
+import 'drift_tree_save.dart';
+import 'stored_tree_repository.dart';
 
 /// 凭证的 drift(SQLite) 持久化实现（仅元数据；密文在 SecretStore）。
 class DriftIdentityRepository implements IdentityRepository {
@@ -26,31 +29,55 @@ class DriftIdentityRepository implements IdentityRepository {
   );
 
   @override
-  Stream<List<Identity>> watchAll() => _db
-      .select(_db.identities)
-      .watch()
-      .map((rows) => rows.map(_toEntity).toList());
+  Stream<List<Identity>> watchAll() =>
+      watchDirectory(_db, _db.identities, getAll, _toEntity);
 
   @override
   Future<List<Identity>> getAll() async =>
       (await _db.select(_db.identities).get()).map(_toEntity).toList();
 
-  @override
-  Future<void> upsert(Identity identity) => _db
-      .into(_db.identities)
-      .insertOnConflictUpdate(
-        IdentitiesCompanion.insert(
-          id: identity.id,
-          name: identity.name,
-          username: identity.username,
-          authType: Value(identity.authType.index),
-          serviceType: Value(identity.serviceType.name),
-          rdpDomain: Value(identity.rdpDomain),
-          agentFingerprint: Value(identity.agentFingerprint),
-          secretRef: Value(identity.secretRef),
-          folderId: Value(identity.folderId),
-          sortOrder: Value(identity.sortOrder),
+  Future<List<Identity>> forTreeWrite(TreeRead read) async {
+    final i = _db.identities;
+    final rows = _db.select(i)
+      ..where(
+        (_) => treeWriteFilter(
+          read,
+          () => _db.selectOnly(i),
+          id: i.id,
+          name: i.name,
+          folderId: i.folderId,
+          sortOrder: i.sortOrder,
         ),
+      );
+    return (await rows.get()).map(_toEntity).toList();
+  }
+
+  @override
+  Future<Identity?> getById(String id) async {
+    final row = await (_db.select(
+      _db.identities,
+    )..where((i) => i.id.equals(id))).getSingleOrNull();
+    return row == null ? null : _toEntity(row);
+  }
+
+  @override
+  Future<void> upsert(Identity identity) => _db.batch((batch) {
+    batch.insertAllOnConflictUpdate(_db.identities, [toRow(identity)]);
+    batch.directoryEdit(_db.identities, identity.id);
+  });
+
+  static IdentitiesCompanion toRow(Identity identity) =>
+      IdentitiesCompanion.insert(
+        id: identity.id,
+        name: identity.name,
+        username: identity.username,
+        authType: Value(identity.authType.index),
+        serviceType: Value(identity.serviceType.name),
+        rdpDomain: Value(identity.rdpDomain),
+        agentFingerprint: Value(identity.agentFingerprint),
+        secretRef: Value(identity.secretRef),
+        folderId: Value(identity.folderId),
+        sortOrder: Value(identity.sortOrder),
       );
 
   @override

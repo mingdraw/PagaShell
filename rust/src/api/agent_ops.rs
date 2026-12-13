@@ -155,7 +155,7 @@ impl Utf8Chunks {
 }
 
 struct ExecBatcher<'a> {
-    sink: &'a StreamSink<SshExecEvent>,
+    sink: &'a (dyn Fn(SshExecEvent) -> bool + Sync),
     decoders: [Utf8Chunks; 2],
     pending_stderr: Option<bool>,
     pending: String,
@@ -165,7 +165,7 @@ struct ExecBatcher<'a> {
 }
 
 impl<'a> ExecBatcher<'a> {
-    fn new(sink: &'a StreamSink<SshExecEvent>) -> Self {
+    fn new(sink: &'a (dyn Fn(SshExecEvent) -> bool + Sync)) -> Self {
         Self {
             sink,
             decoders: [Utf8Chunks(Vec::new()), Utf8Chunks(Vec::new())],
@@ -194,12 +194,10 @@ impl<'a> ExecBatcher<'a> {
         }
         let data = std::mem::take(&mut self.pending);
         self.last_flush = Instant::now();
-        self.sink
-            .add(SshExecEvent::new(
-                if stderr { "stderr" } else { "stdout" },
-                data,
-            ))
-            .is_ok()
+        (self.sink)(SshExecEvent::new(
+            if stderr { "stderr" } else { "stdout" },
+            data,
+        ))
     }
 
     fn push(&mut self, stderr: bool, data: &[u8]) -> bool {
@@ -234,7 +232,7 @@ impl<'a> ExecBatcher<'a> {
         if !self.truncated {
             for (decoder, kind) in self.decoders.iter().zip(["stdout", "stderr"]) {
                 if !decoder.0.is_empty() {
-                    let _ = self.sink.add(SshExecEvent::new(
+                    (self.sink)(SshExecEvent::new(
                         kind,
                         String::from_utf8_lossy(&decoder.0).into(),
                     ));
@@ -251,13 +249,18 @@ enum ChannelExit {
     Error(anyhow::Error),
 }
 
+enum ChannelOutput<'a, 'sink> {
+    Capture(&'a mut (dyn FnMut(bool, &[u8]) -> bool + Send)),
+    Stream(&'a mut ExecBatcher<'sink>),
+}
+
 async fn run_channel(
     session_id: u32,
     command: String,
     input: &[u8],
     time_limit: Duration,
     cancellation: &CancellationToken,
-    mut on_data: impl FnMut(bool, &[u8]) -> bool,
+    mut output: ChannelOutput<'_, '_>,
 ) -> ChannelExit {
     let deadline = Instant::now() + time_limit;
     let opened = tokio::select! {
@@ -282,68 +285,9 @@ async fn run_channel(
             }
             channel.eof().await?;
             let mut status = None;
-            while let Some(message) = channel.wait().await {
-                let keep_reading = match message {
-                    ChannelMsg::Data { data } => on_data(false, &data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => on_data(true, &data),
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        status = Some(exit_status);
-                        true
-                    }
-                    ChannelMsg::Failure => bail!("远端拒绝后台执行"),
-                    ChannelMsg::ExitSignal { .. } => bail!("远端进程被信号终止"),
-                    ChannelMsg::Close => break,
-                    _ => true,
-                };
-                if !keep_reading {
-                    return Ok(ChannelExit::Cancelled);
-                }
-            }
-            Ok(ChannelExit::Status(status.ok_or_else(|| anyhow!("SSH 后台命令未返回退出码"))?))
-        }) => match result {
-            Ok(Ok(exit)) => exit,
-            Ok(Err(error)) => ChannelExit::Error(error),
-            Err(_) => ChannelExit::Timeout,
-        },
-    };
-    let _ = timeout(CLEANUP_TIMEOUT, async {
-        if matches!(result, ChannelExit::Timeout | ChannelExit::Cancelled) {
-            let _ = channel.signal(Sig::TERM).await;
-        }
-        channel.close().await
-    })
-    .await;
-    result
-}
-
-async fn run_channel_streaming(
-    session_id: u32,
-    command: String,
-    time_limit: Duration,
-    cancellation: &CancellationToken,
-    batcher: &mut ExecBatcher<'_>,
-) -> ChannelExit {
-    let deadline = Instant::now() + time_limit;
-    let opened = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return ChannelExit::Cancelled,
-        result = timeout_at(deadline, open_agent_channel(session_id)) => result,
-    };
-    let mut channel = match opened {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(error)) => return ChannelExit::Error(error),
-        Err(_) => return ChannelExit::Timeout,
-    };
-    let result = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => ChannelExit::Cancelled,
-        result = timeout_at(deadline, async {
-            channel.exec(true, command).await?;
-            channel.eof().await?;
-            let mut status = None;
             loop {
-                let message = if batcher.has_pending() {
-                    tokio::select! {
+                let message = match &mut output {
+                    ChannelOutput::Stream(batcher) if batcher.has_pending() => tokio::select! {
                         biased;
                         message = channel.wait() => message,
                         _ = tokio::time::sleep_until(batcher.next_flush_at()) => {
@@ -352,24 +296,24 @@ async fn run_channel_streaming(
                             }
                             continue;
                         }
-                    }
-                } else {
-                    channel.wait().await
+                    },
+                    _ => channel.wait().await,
                 };
-                let Some(message) = message else {
-                    break;
-                };
-                let keep_reading = match message {
-                    ChannelMsg::Data { data } => batcher.push(false, &data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => batcher.push(true, &data),
-                    ChannelMsg::ExitStatus { exit_status } => {
+                let (stderr, data) = match message {
+                    Some(ChannelMsg::Data { data }) => (false, data),
+                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => (true, data),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
                         status = Some(exit_status);
-                        true
+                        continue;
                     }
-                    ChannelMsg::Failure => bail!("远端拒绝后台执行"),
-                    ChannelMsg::ExitSignal { .. } => bail!("远端进程被信号终止"),
-                    ChannelMsg::Close => break,
-                    _ => true,
+                    Some(ChannelMsg::Failure) => bail!("远端拒绝后台执行"),
+                    Some(ChannelMsg::ExitSignal { .. }) => bail!("远端进程被信号终止"),
+                    Some(ChannelMsg::Close) | None => break,
+                    _ => continue,
+                };
+                let keep_reading = match &mut output {
+                    ChannelOutput::Capture(on_data) => on_data(stderr, &data),
+                    ChannelOutput::Stream(batcher) => batcher.push(stderr, &data),
                 };
                 if !keep_reading {
                     return Ok(ChannelExit::Cancelled);
@@ -426,13 +370,15 @@ pub async fn ssh_exec_stream(
     {
         return;
     }
-    let mut batcher = ExecBatcher::new(&sink);
-    let result = run_channel_streaming(
+    let emit = |event| sink.add(event).is_ok();
+    let mut batcher = ExecBatcher::new(&emit);
+    let result = run_channel(
         session_id,
         command,
+        &[],
         Duration::from_secs(timeout_secs.clamp(1, 600).into()),
         &cancellation,
-        &mut batcher,
+        ChannelOutput::Stream(&mut batcher),
     )
     .await;
     batcher.finish();
@@ -663,7 +609,7 @@ async fn run_file_command(
         input,
         Duration::from_secs(30),
         &cancellation,
-        |stderr, bytes| {
+        ChannelOutput::Capture(&mut |stderr, bytes| {
             received = received.saturating_add(bytes.len());
             if received > FILE_LIMIT + 1024 {
                 return false;
@@ -672,7 +618,7 @@ async fn run_file_command(
                 output.extend_from_slice(bytes);
             }
             true
-        },
+        }),
     )
     .await;
     ensure!(received <= FILE_LIMIT + 1024, "FILE_TOO_LARGE");

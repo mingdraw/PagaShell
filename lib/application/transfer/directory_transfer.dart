@@ -60,12 +60,17 @@ class _DirectoryCancellation {
   final _fileCancellations =
       <StreamIterator<SftpTransferProgress>, Future<void>>{};
   Future<void>? currentDirectoryWrite;
-  final _cancelled = Completer<void>();
+  Completer<Never>? _interrupt;
 
   bool get stopped => cancelled || failure != null;
 
   void _signal() {
-    if (!_cancelled.isCompleted) _cancelled.complete();
+    final pending = _interrupt;
+    _interrupt = null;
+    pending?.completeError(
+      failure ?? const DirectoryTransferCancelled(),
+      failureStack,
+    );
   }
 
   void cancel() {
@@ -118,13 +123,20 @@ class _DirectoryCancellation {
     ]);
   }
 
-  Future<T> wait<T>(Future<T> operation) => Future.any([
-    operation,
-    _cancelled.future.then<T>((_) {
+  /// 只有串行的目录读取和交互请求需要提前唤醒，已结束的请求不再监听取消。
+  Future<T> wait<T>(Future<T> operation) async {
+    assert(_interrupt == null);
+    final interrupt = _interrupt = Completer<Never>();
+    try {
+      final result = Future.any<T>([operation, interrupt.future]);
+      if (stopped) _signal();
+      final value = await result;
       check();
-      throw const DirectoryTransferCancelled();
-    }),
-  ]);
+      return value;
+    } finally {
+      _interrupt = null;
+    }
+  }
 
   Future<void> writeDirectory(Future<void> Function() write) async {
     check();
@@ -267,19 +279,14 @@ Stream<SftpTransferProgress> _transferDirectory({
   while (pending.isNotEmpty) {
     final directory = pending.removeFirst();
     final entries = upload
-        ? [
-            for (final entry in await listLocal(directory.localPath))
-              if (!entry.isSymbolicLink || !entry.isDir)
-                (name: entry.name, isDir: entry.isDir, size: entry.size),
-          ]
-        : [
-            for (final entry in await cancellation.wait(
-              engine.listDir(directory.remotePath),
-            ))
-              if (entry.name != '.' && entry.name != '..')
-                (name: entry.name, isDir: entry.isDir, size: entry.size),
-          ];
+        ? await listLocal(directory.localPath)
+        : await cancellation.wait(engine.listDir(directory.remotePath));
     for (final entry in entries) {
+      if (upload
+          ? entry.isSymlink && entry.isDir
+          : entry.name == '.' || entry.name == '..') {
+        continue;
+      }
       validateName(entry.name);
       final String targetLocalPath;
       try {
@@ -370,6 +377,7 @@ Stream<SftpTransferProgress> _transferDirectory({
     final DirectoryFileScheduler schedule =
         scheduleFile ?? (open) => fallbackLimiter.schedule(open);
     final workers = <Future<void>>{};
+    Completer<void>? vacancy;
     late final StreamController<SftpTransferProgress> output;
     Future<void>? work;
     var finished = false;
@@ -404,7 +412,9 @@ Stream<SftpTransferProgress> _transferDirectory({
       cancellation.currentFiles.add(current);
       var ended = false;
       try {
-        while (await cancellation.wait(current.moveNext())) {
+        // StreamIterator.cancel 会让正在等待的 moveNext 返回 false。
+        // 每块进度再监听一次取消会让回调一直累积到整个目录结束。
+        while (await current.moveNext()) {
           cancellation.check();
           final event = current.current;
           last = event;
@@ -416,8 +426,8 @@ Stream<SftpTransferProgress> _transferDirectory({
           fileTransferred = event.transferred;
           emit(source);
         }
-        ended = true;
         cancellation.check();
+        ended = true;
         if (last == null || last.transferred < fileSize) {
           throw const SshEngineException('传输未完成，请检查连接后重试');
         }
@@ -451,6 +461,7 @@ Stream<SftpTransferProgress> _transferDirectory({
           final name = upload ? p.posix.basename(target) : p.basename(target);
           final nameKey = targetNameKey(name);
           final entries = await targetEntries(parent);
+          cancellation.check();
           final resumeFile =
               resume && (state?._started.contains(target) ?? false);
           emit(source);
@@ -482,12 +493,18 @@ Stream<SftpTransferProgress> _transferDirectory({
             nameKey,
             entries,
             resumeFile,
-          );
+          ).catchError(cancellation.fail);
           workers.add(worker);
-          unawaited(worker.whenComplete(() => workers.remove(worker)));
-          // 不为超大目录同时创建无界数量的排队流。
+          unawaited(
+            worker.whenComplete(() {
+              workers.remove(worker);
+              vacancy?.complete();
+              vacancy = null;
+            }),
+          );
+          // 只等待下一次空位，避免每个小文件都给尚未结束的大文件注册回调。
           if (workers.length >= maxPendingFiles) {
-            await cancellation.wait(Future.any(workers));
+            await (vacancy = Completer<void>()).future;
           }
         }
       } on Object catch (error, stack) {

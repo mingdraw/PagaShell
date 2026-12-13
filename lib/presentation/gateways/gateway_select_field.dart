@@ -29,45 +29,26 @@ class GatewaySelectField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Obx(() {
-    final gateways = Get.find<GatewayController>().hosts;
-    final selected = value == null
-        ? null
-        : gateways.firstWhereOrNull((gateway) => gateway.id == value);
-    final exists = value == null || selected != null;
+    final gateways = Get.find<GatewayController>();
+    final byId = gateways.entriesById;
+    final selected = byId[value];
     final selectedError = value == null
         ? null
-        : describeGatewayChain(value!, gateways).error;
+        : describeGatewayChainById(value!, byId).error;
     final excludedSelected =
-        value != null && selected != null && excludedGatewayIds.contains(value);
-    final selectableGateways = [
-      for (final gateway in gateways)
-        if (!excludedGatewayIds.contains(gateway.id)) gateway,
-    ];
+        selected != null && excludedGatewayIds.contains(value);
+    Widget labelFor(Host gateway) =>
+        _GatewayLabel(gateway: gateway, showChain: showChainInLabel);
     return AppSelectField<String>(
       key: ValueKey('gateway-select-$value'),
       initialValue: value,
       canUnselect: true,
       label: label ?? '网关'.tr,
       items: [
-        for (final gateway in selectableGateways)
-          AppSelectOption(
-            value: gateway.id,
-            child: _GatewayLabel(
-              gateway: gateway,
-              allGateways: gateways,
-              showChain: showChainInLabel,
-            ),
-          ),
-        if (!exists)
-          AppSelectOption(value: value!, child: Text('所选网关已不存在'.tr))
-        else if (excludedSelected)
+        if (value != null)
           AppSelectOption(
             value: value!,
-            child: _GatewayLabel(
-              gateway: selected,
-              allGateways: gateways,
-              showChain: showChainInLabel,
-            ),
+            child: selected == null ? Text('所选网关已不存在'.tr) : labelFor(selected),
           ),
       ],
       popupBuilder: (_) => ConnectionTreeSelectPopup.gateways(
@@ -75,15 +56,12 @@ class GatewaySelectField extends StatelessWidget {
         selectedId: value,
         excludedIds: excludedGatewayIds,
         showEmptyFolders: true,
-        itemBuilder: (gateway) => _GatewayLabel(
-          gateway: gateway,
-          allGateways: gateways,
-          showChain: showChainInLabel,
-        ),
+        itemBuilder: labelFor,
         leadingBuilder: () {
           final unavailable =
               value != null &&
-              (describeGatewayChain(value!, gateways).error != null ||
+              (describeGatewayChainById(value!, gateways.entriesById).error !=
+                      null ||
                   excludedGatewayIds.contains(value));
           return [
             if (unavailable)
@@ -107,21 +85,16 @@ class GatewaySelectField extends StatelessWidget {
 }
 
 class _GatewayLabel extends StatelessWidget {
-  const _GatewayLabel({
-    required this.gateway,
-    required this.allGateways,
-    required this.showChain,
-  });
+  const _GatewayLabel({required this.gateway, required this.showChain});
 
   final Host gateway;
-  final Iterable<Host> allGateways;
   final bool showChain;
 
   @override
   Widget build(BuildContext context) {
-    final chain = describeGatewayChain(
+    final chain = describeGatewayChainById(
       gateway.id,
-      allGateways,
+      Get.find<GatewayController>().entriesById,
       upstreamOnly: true,
     );
     final details = [

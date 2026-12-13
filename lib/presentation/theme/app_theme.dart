@@ -276,6 +276,14 @@ abstract final class AppTheme {
     horizontal: 10,
     vertical: 6,
   );
+  static const double treeMenuMaxHeight = 260;
+
+  static double treeOptionHeight(BuildContext context) {
+    final scale = shadcn.Theme.of(context).scaling;
+    final line = MediaQuery.textScalerOf(context).scale(20 * scale);
+    return 16 * scale + (line < sidebarIconSize ? sidebarIconSize : line);
+  }
+
   static const double treeDropGuideHeight = 2;
   static const double treeFolderDropEdgeFraction = 0.25;
   static const double treeDragFeedbackOpacity = 0.8;

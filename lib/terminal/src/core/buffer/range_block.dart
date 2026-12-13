@@ -2,7 +2,6 @@ import 'dart:math';
 
 import 'package:pagashell/terminal/src/core/buffer/cell_offset.dart';
 import 'package:pagashell/terminal/src/core/buffer/range.dart';
-import 'package:pagashell/terminal/src/core/buffer/segment.dart';
 
 class BufferRangeBlock extends BufferRange {
   BufferRangeBlock(super.begin, super.end);
@@ -29,14 +28,7 @@ class BufferRangeBlock extends BufferRange {
   }
 
   @override
-  Iterable<BufferSegment> toSegments({int? firstLine, int? lastLine}) sync* {
-    final self = normalized;
-    final first = max(self.begin.y, firstLine ?? self.begin.y);
-    final last = min(self.end.y, lastLine ?? self.end.y);
-    for (var i = first; i <= last; i++) {
-      yield BufferSegment(this, i, self.begin.x, self.end.x);
-    }
-  }
+  bool get rectangular => true;
 
   @override
   bool contains(CellOffset position) {
@@ -82,22 +74,6 @@ class BufferRangeBlock extends BufferRange {
     );
     return BufferRangeBlock(extendBegin, extendEnd);
   }
-
-  @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) {
-      return true;
-    }
-
-    if (other is! BufferRangeBlock) {
-      return false;
-    }
-
-    return begin == other.begin && end == other.end;
-  }
-
-  @override
-  int get hashCode => begin.hashCode ^ end.hashCode;
 
   @override
   String toString() => 'Block Range($begin, $end)';

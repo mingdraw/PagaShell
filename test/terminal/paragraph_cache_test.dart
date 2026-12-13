@@ -1,4 +1,5 @@
-import 'dart:ui' show Paragraph;
+import 'dart:typed_data';
+import 'dart:ui' show Canvas, Paragraph, PictureRecorder;
 
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,83 @@ Paragraph _layout(String text) =>
     ParagraphCache.layout(text, const TextStyle(), TextScaler.noScaling);
 
 void main() {
+  test('跳过普通空格的字形，保留装饰和组合字符，切换主题时更新正反色', () {
+    const style = TerminalStyle(fontSize: 16);
+    const scaler = TextScaler.noScaling;
+    final cache = ParagraphCache.acquire(style, scaler);
+    addTearDown(() => ParagraphCache.release(style, scaler));
+    final painter = TerminalPainter(
+      theme: TerminalThemes.defaultTheme,
+      textStyle: style,
+      textScaler: scaler,
+    );
+    addTearDown(painter.dispose);
+    const space = 0x20 | (1 << CellContent.widthShift);
+    const letter = 0x41 | (1 << CellContent.widthShift);
+    final cells = Uint32List.fromList([
+      0,
+      0,
+      0,
+      space,
+      0,
+      0,
+      CellFlags.underline,
+      space,
+      0,
+      0,
+      CellFlags.strikethrough,
+      space,
+      0,
+      0,
+      0,
+      space,
+      0,
+      0,
+      0,
+      letter,
+      0,
+      0,
+      CellFlags.inverse,
+      letter,
+    ]);
+    final line = BufferLine.fromFrame(
+      TerminalLine(
+        id: 1,
+        wrapped: false,
+        cells: cells,
+        clusters: const {3: ' \u0301'},
+      ),
+      6,
+    );
+    for (final theme in [
+      TerminalThemes.defaultTheme,
+      TerminalThemes.whiteOnBlack,
+    ]) {
+      painter.theme = theme;
+      final recorder = PictureRecorder();
+      painter.paintLine(Canvas(recorder), Offset.zero, line);
+      recorder.endRecording().dispose();
+      final fg = theme.foreground.toARGB32();
+      final bg = theme.background.toARGB32();
+      expect(cache.glyph(ParagraphCache.glyphKey(space, fg, 0)), isNull);
+      for (final decoration in [
+        ParagraphCache.underline,
+        ParagraphCache.strikethrough,
+      ]) {
+        expect(
+          cache.glyph(ParagraphCache.glyphKey(space, fg, decoration)),
+          isNotNull,
+        );
+      }
+      expect(
+        cache.cluster(' \u0301', ParagraphCache.clusterStyle(fg, 0)),
+        isNotNull,
+      );
+      expect(cache.glyph(ParagraphCache.glyphKey(letter, fg, 0)), isNotNull);
+      expect(cache.glyph(ParagraphCache.glyphKey(letter, bg, 0)), isNotNull);
+    }
+  });
+
   test('字形键精确区分码点、颜色与样式', () {
     const content = 0x41 | (1 << CellContent.widthShift);
     final keys = {

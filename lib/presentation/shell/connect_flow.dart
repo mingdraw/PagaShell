@@ -98,7 +98,8 @@ Future<void> duplicateSessionConnection(
 Future<void> retryFailedSession(BuildContext context, Session session) =>
     _runConnectionFlow(context, () async {
       final controller = Get.find<SessionController>();
-      bool isCurrent() => controller.sessions.any((s) => identical(s, session));
+      bool isCurrent() =>
+          identical(controller.sessionById(session.id), session);
       if (!isCurrent() || !controller.canRetry(session.id)) return;
       final hosts = savedHostControllerForSession(session);
       final host = await hosts?.findSaved(session.host.id);
@@ -163,10 +164,8 @@ Future<void> _connectToHost(
     return;
   }
   if (splitTarget != null &&
-      sessionController.sessions.any(
-        (session) =>
-            session.id == splitTarget.sessionId && session.host.id == host.id,
-      )) {
+      sessionController.sessionById(splitTarget.sessionId)?.host.id ==
+          host.id) {
     await sessionController.splitTerminal(
       splitTarget.sessionId,
       splitTarget.edge.axis,
@@ -176,18 +175,19 @@ Future<void> _connectToHost(
   }
 
   if (kind.usesGatewayEndpoint) {
-    final session = sessionController.sessions.firstWhereOrNull(
-      (s) => s.id == forwardSessionId && s.host.id == host.id && s.kind == kind,
-    );
-    if (session == null || session.phase.isAlive) return;
+    if (forwardSessionId == null) return;
+    final session = sessionController.sessionById(forwardSessionId);
+    if (session == null ||
+        session.host.id != host.id ||
+        session.kind != kind ||
+        session.phase.isAlive) {
+      return;
+    }
     final controller = Get.find<GatewayController>();
-    final endpoint = await controller.findSaved(host.id);
-    if (endpoint == null) throw const SshEngineException('所选网关已不存在');
-    if (!context.mounted) return;
-    final gateway = await _prepareGateway(context, endpoint, controller);
+    final gateway = await _prepareGateway(context, host.id, controller);
     if (gateway != null && context.mounted) {
       await sessionController.startProxy(
-        forwardSessionId!,
+        forwardSessionId,
         gateway.host,
         gateway: gateway,
       );
@@ -254,10 +254,7 @@ _prepareHostConnection(
       throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
     }
     final controller = Get.find<GatewayController>();
-    final endpoint = await controller.findSaved(gatewayId);
-    if (!context.mounted) return null;
-    if (endpoint == null) throw const SshEngineException('所选网关已不存在');
-    gateway = await _prepareGateway(context, endpoint, controller);
+    gateway = await _prepareGateway(context, gatewayId, controller);
     if (gateway == null) return null;
   }
   return (host: login.$1, credentials: login.$2, gateway: gateway);
@@ -276,7 +273,7 @@ Future<SshGateway?> prepareGatewayCredentials(
   BuildContext context,
   Host endpoint,
   GatewayController controller,
-) => _prepareGateway(context, endpoint, controller);
+) => _prepareGateway(context, endpoint.id, controller);
 
 /// 为全局动态代理弹窗核验 SSH 网关主机指纹。
 Future<bool> showGatewayHostKeyReviewDialog(
@@ -302,12 +299,12 @@ Future<bool> showGatewayHostKeyReviewDialog(
 
 Future<SshGateway?> _prepareGateway(
   BuildContext context,
-  Host endpoint,
+  String gatewayId,
   GatewayController controller,
 ) async {
-  final allGateways = await controller.loadAll();
+  final nodes = await controller.loadChainNodes(gatewayId);
   if (!context.mounted) return null;
-  final chain = resolveGatewayChain(endpoint.id, allGateways);
+  final chain = resolveGatewayChainById(gatewayId, nodes);
   SshGateway? current;
   for (var i = 0; i < chain.length; i++) {
     final hop = chain[i];
@@ -568,16 +565,37 @@ class _ConnectDialogState extends State<_ConnectDialog> {
     }
   }
 
+  bool _eligible(Identity identity) =>
+      identity.supports(widget.host.serviceType) &&
+      (widget.canRemember || identity.username == widget.host.username);
+
+  AppSelectOption<String> _option(Identity? identity) {
+    final label = switch (identity) {
+      null => (widget.host.isDesktop ? '即时提供密码' : '即时提供 SSH 凭据').tr,
+      _ when widget.host.isVnc =>
+        identity.username.isEmpty
+            ? identity.name
+            : '@name（@username）'.trParams({
+                'name': identity.name,
+                'username': identity.username,
+              }),
+      _ => '@name（@username · @auth）'.trParams({
+        'name': identity.name,
+        'username': identity.username,
+        'auth': switch (identity.authType) {
+          AuthType.agent => 'SSH Agent',
+          AuthType.privateKey => '私钥'.tr,
+          _ => '密码'.tr,
+        },
+      }),
+    };
+    return AppSelectOption(value: identity?.id ?? '', child: Text(label));
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final identities = Get.find<IdentityController>().sorted
-        .where(
-          (identity) =>
-              identity.supports(widget.host.serviceType) &&
-              (widget.canRemember || identity.username == widget.host.username),
-        )
-        .toList();
+    final identityController = Get.find<IdentityController>();
 
     return PopScope(
       canPop: !_submitting,
@@ -610,45 +628,29 @@ class _ConnectDialogState extends State<_ConnectDialog> {
                     ),
                   ),
                   const SizedBox(height: 16),
-                  if (identities.isNotEmpty) ...[
+                  if (identityController.identities.any(_eligible)) ...[
                     AppSelectField<String>(
                       initialValue: _selectedIdentity?.id ?? '',
                       label: '凭证'.tr,
-                      items: [
-                        AppSelectOption(
-                          value: '',
-                          child: Text(
-                            (widget.host.isDesktop ? '即时提供密码' : '即时提供 SSH 凭据')
-                                .tr,
-                          ),
-                        ),
-                        for (final identity in identities)
-                          AppSelectOption(
-                            value: identity.id,
-                            child: Text(
-                              widget.host.isVnc
-                                  ? (identity.username.isEmpty
-                                        ? identity.name
-                                        : '@name（@username）'.trParams({
-                                            'name': identity.name,
-                                            'username': identity.username,
-                                          }))
-                                  : '@name（@username · @auth）'.trParams({
-                                      'name': identity.name,
-                                      'username': identity.username,
-                                      'auth': switch (identity.authType) {
-                                        AuthType.agent => 'SSH Agent',
-                                        AuthType.privateKey => '私钥'.tr,
-                                        _ => '密码'.tr,
-                                      },
-                                    }),
-                            ),
-                          ),
-                      ],
-                      onChanged: (id) => setState(() {
-                        _selectedIdentity = identities.firstWhereOrNull(
-                          (identity) => identity.id == id,
+                      items: [_option(_selectedIdentity)],
+                      popupBuilder: (_) {
+                        final choices = <Identity?>[
+                          null,
+                          ...identityController.sorted.where(_eligible),
+                        ];
+                        return AppSelectField.buildPopup(
+                          choices.length,
+                          (i) => _option(choices[i]),
                         );
+                      },
+                      onChanged: (id) => setState(() {
+                        final current = id == ''
+                            ? null
+                            : identityController.byId(id);
+                        _selectedIdentity =
+                            current != null && _eligible(current)
+                            ? current
+                            : null;
                       }),
                     ),
                     const SizedBox(height: 12),

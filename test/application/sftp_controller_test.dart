@@ -77,7 +77,14 @@ void main() {
     await controller.initialize();
     expect(controller.cwd.value, '/home/test');
     expect(controller.entries.map((e) => e.name), ['a', 'b', 'z']);
+    final snapshot = controller.browserEntries;
+    expect(snapshot.map((e) => e.name), ['z', 'b', 'a']);
+    expect(controller.entries, same(controller.entries));
+    expect(() => snapshot.clear(), throwsUnsupportedError);
+    expect(() => controller.entries.clear(), throwsUnsupportedError);
     expect(engine.result.map((e) => e.name), ['z', 'b', 'a', '.', '..']);
+    engine.result.clear();
+    expect(snapshot, hasLength(3));
     expect(controller.loading.value, isFalse);
     expect(controller.error.value, isNull);
   });

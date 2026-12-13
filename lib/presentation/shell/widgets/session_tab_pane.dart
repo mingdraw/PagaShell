@@ -10,9 +10,6 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/ai/ai_settings_controller.dart';
-import '../../../application/forward/global_port_forward_controller.dart';
-import '../../../application/identities/public_key_deploy_controller.dart';
-import '../../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
 import '../../../application/session/session_layout.dart';
@@ -29,30 +26,15 @@ import '../../rdp/rdp_network_indicator.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
 import '../session_close_confirmation.dart';
+import '../session_presentation.dart';
 import 'settings_menu_button.dart';
 import 'window_controls.dart';
 import 'workspace_header_actions.dart';
 
-String _sessionKindLabel(SessionKind kind) => switch (kind) {
-  SessionKind.terminal => '终端'.tr,
-  SessionKind.localTerminal => '本地终端'.tr,
-  SessionKind.containerTerminal => '容器终端'.tr,
-  SessionKind.containerLogs => '容器日志'.tr,
-  SessionKind.fileTransfer => '文件传输'.tr,
-  SessionKind.portForward => '端口转发'.tr,
-  SessionKind.dynamicProxy => '动态代理'.tr,
-  SessionKind.publicKeyDeploy => '公钥部署'.tr,
-  SessionKind.remoteDesktop => '远程桌面'.tr,
-  SessionKind.settings => '设置'.tr,
-};
-
-String? _centerTitle(Session session) => switch (session.id) {
-  SessionController.globalPortForwardSessionId => '端口转发'.tr,
-  SessionController.globalDynamicProxySessionId => '动态代理'.tr,
-  SessionController.globalPublicKeyDeploySessionId => '公钥部署'.tr,
-  SessionController.settingsSessionId => '设置'.tr,
-  _ => session.kind == SessionKind.publicKeyDeploy ? '公钥部署'.tr : null,
-};
+String? _centerTitle(Session session) =>
+    session.id == SessionController.settingsSessionId
+    ? '设置'.tr
+    : session.center?.title.tr;
 
 String _displayTitle(Session session) =>
     session.kind == SessionKind.containerLogs
@@ -65,8 +47,7 @@ String _sessionListLabel(Session session) =>
     session.kind == SessionKind.containerLogs ||
         session.kind == SessionKind.localTerminal
     ? _displayTitle(session)
-    : _centerTitle(session) ??
-          '${session.title} · ${_sessionKindLabel(session.kind)}';
+    : _centerTitle(session) ?? '${session.title} · ${session.kindLabel}';
 
 /// 会话标签与内容容器；内容的生命周期由工作区管理。
 class SessionTabPane extends StatefulWidget {
@@ -386,11 +367,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               final canReconnect = controller.canReconnect(session.id);
               final hasRightTabs = index < tabs.length - 1;
               final isGlobalCenterTab =
-                  session.id == SessionController.globalDynamicProxySessionId ||
-                  session.id == SessionController.globalPortForwardSessionId ||
-                  session.id ==
-                      SessionController.globalPublicKeyDeploySessionId ||
-                  session.kind == SessionKind.publicKeyDeploy ||
+                  session.center != null ||
                   session.kind == SessionKind.settings;
               final isLogs = session.kind == SessionKind.containerLogs;
               final isLocal = session.kind == SessionKind.localTerminal;
@@ -556,9 +533,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                           ? menu(saved: false)
                           : Obx(
                               () => menu(
-                                saved: hosts.hosts.any(
-                                  (h) => h.id == session.host.id,
-                                ),
+                                saved: hosts.byId(session.host.id) != null,
                               ),
                             ),
                     ),
@@ -617,16 +592,6 @@ class _SessionTabState extends State<_SessionTab> {
     super.dispose();
   }
 
-  bool get _isGlobalProxyTab =>
-      widget.session.id == SessionController.globalDynamicProxySessionId;
-
-  bool get _isGlobalForwardTab =>
-      widget.session.id == SessionController.globalPortForwardSessionId;
-
-  bool get _isGlobalPublicKeyDeployTab =>
-      widget.session.id == SessionController.globalPublicKeyDeploySessionId ||
-      widget.session.kind == SessionKind.publicKeyDeploy;
-
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
     if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
     if (widget.session.kind == SessionKind.localTerminal) {
@@ -650,69 +615,10 @@ class _SessionTabState extends State<_SessionTab> {
       };
       return '${_displayTitle(session)}\n$shortId · ${session.address} · ${status.tr}';
     }
-    if (_isGlobalForwardTab &&
-        Get.isRegistered<GlobalPortForwardController>()) {
-      final global = Get.find<GlobalPortForwardController>();
-      final running = global.runningServiceCount;
-      if (running > 0) {
-        return '端口转发：运行中 · @services 服务 · @mappings 映射'.trParams({
-          'services': '$running',
-          'mappings': '${global.runningMappingCount}',
-        });
-      }
-      if (global.busyServiceCount > 0) return '端口转发：连接中'.tr;
-      if (global.failedServiceCount > 0) return '端口转发：连接异常'.tr;
-      return '端口转发：未运行'.tr;
-    }
-    if (_isGlobalPublicKeyDeployTab) {
-      if (Get.isRegistered<PublicKeyDeployController>()) {
-        final deploy = Get.find<PublicKeyDeployController>();
-        if (deploy.isDeploying.value) {
-          final total = deploy.totalRunTargetCount;
-          if (total > 0) {
-            return '公钥部署：部署中 · @done/@total'.trParams({
-              'done': '${deploy.completedRunTargetCount}',
-              'total': '$total',
-            });
-          }
-          return '公钥部署：部署中'.tr;
-        }
-        if (deploy.hasActiveRunResults) {
-          final failed = deploy.failedRunTargetCount;
-          if (failed > 0) {
-            return '公钥部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'});
-          }
-          final cancelled = deploy.cancelledRunTargetCount;
-          final ok = deploy.succeededRunTargetCount;
-          if (cancelled > 0) {
-            return '公钥部署：已取消 · @ok/@total 成功'.trParams({
-              'ok': '$ok',
-              'total': '${deploy.totalRunTargetCount}',
-            });
-          }
-          return '公钥部署：已完成 · @ok 成功'.trParams({'ok': '$ok'});
-        }
-      }
-      return '公钥部署'.tr;
-    }
-    if (_isGlobalProxyTab && Get.isRegistered<GlobalDynamicProxyController>()) {
-      final global = Get.find<GlobalDynamicProxyController>();
-      if (global.needsRestoreCleanup) return '动态代理：待恢复'.tr;
-      return switch (global.phase.value) {
-        GlobalProxyPhase.stopped => '动态代理：未运行'.tr,
-        GlobalProxyPhase.starting => '动态代理：正在启动'.tr,
-        GlobalProxyPhase.stopping => '动态代理：正在停止'.tr,
-        GlobalProxyPhase.running => () {
-          final tags = <String>[
-            '@count 网关'.trParams({'count': '${global.connectedGatewayCount}'}),
-            if (global.systemProxyActive) '系统代理'.tr,
-            if (global.tunActive) '虚拟网卡'.tr,
-          ];
-          return '动态代理：运行中 · @tags'.trParams({'tags': tags.join(' · ')});
-        }(),
-      };
-    }
     final session = widget.session;
+    final center = session.center;
+    if (center != null && center.available) return center.status().tooltip;
+    if (center == WorkspaceCenter.deploy) return '公钥部署'.tr;
     final desktopSession = session.desktopSession;
     final networkStats =
         overrideNetworkStats ??
@@ -721,7 +627,7 @@ class _SessionTabState extends State<_SessionTab> {
             : null);
     final title =
         '${session.title} · ${session.address} · '
-        '${'@kind（@phase）'.trParams({'kind': _sessionKindLabel(session.kind), 'phase': _phaseLabel(session.kind, _groupPhase)})}';
+        '${'@kind（@phase）'.trParams({'kind': session.kindLabel, 'phase': _phaseLabel(session.kind, _groupPhase)})}';
     final networkLine =
         session.phase == SessionPhase.ready && networkStats != null
         ? rdpNetworkTooltip(networkStats)
@@ -811,55 +717,6 @@ class _SessionTabState extends State<_SessionTab> {
         SessionPhase.closed;
   }
 
-  Color get _statusColor {
-    if (_isGlobalForwardTab &&
-        Get.isRegistered<GlobalPortForwardController>()) {
-      final global = Get.find<GlobalPortForwardController>();
-      if (global.failedServiceCount > 0 && global.runningServiceCount == 0) {
-        return StatusColors.failed;
-      }
-      if (global.busyServiceCount > 0 || global.errorPortServiceCount > 0) {
-        return StatusColors.connecting;
-      }
-      return global.runningServiceCount > 0
-          ? StatusColors.ready
-          : StatusColors.closed;
-    }
-    if (_isGlobalPublicKeyDeployTab &&
-        Get.isRegistered<PublicKeyDeployController>()) {
-      final deploy = Get.find<PublicKeyDeployController>();
-      if (deploy.isDeploying.value) return StatusColors.connecting;
-      if (deploy.hasActiveRunResults) {
-        if (deploy.failedRunTargetCount > 0) return StatusColors.failed;
-        if (deploy.succeededRunTargetCount > 0 &&
-            deploy.cancelledRunTargetCount == 0) {
-          return StatusColors.ready;
-        }
-      }
-      return StatusColors.closed;
-    }
-    if (widget.session.id == SessionController.globalDynamicProxySessionId &&
-        Get.isRegistered<GlobalDynamicProxyController>()) {
-      final global = Get.find<GlobalDynamicProxyController>();
-      if (global.needsRestoreCleanup) return StatusColors.failed;
-      return switch (global.phase.value) {
-        GlobalProxyPhase.running =>
-          global.failedGatewayCount > 0
-              ? StatusColors.connecting
-              : StatusColors.ready,
-        GlobalProxyPhase.starting ||
-        GlobalProxyPhase.stopping => StatusColors.connecting,
-        GlobalProxyPhase.stopped => StatusColors.closed,
-      };
-    }
-    return switch (_groupPhase) {
-      SessionPhase.failed => StatusColors.failed,
-      SessionPhase.ready => StatusColors.ready,
-      SessionPhase.closed => StatusColors.closed,
-      _ => StatusColors.connecting,
-    };
-  }
-
   String _phaseLabel(SessionKind kind, SessionPhase phase) => switch (phase) {
     SessionPhase.ready => '已连接'.tr,
     SessionPhase.failed => '失败'.tr,
@@ -904,6 +761,7 @@ class _SessionTabState extends State<_SessionTab> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final session = widget.session;
     final tab = widget.tab;
+    final center = session.center;
     return MouseRegion(
       onEnter: (_) {
         if (!_hovered) setState(() => _hovered = true);
@@ -944,75 +802,22 @@ class _SessionTabState extends State<_SessionTab> {
             minWidth: AppTheme.sessionTabMinWidth,
           ),
           child: shadcn.Label(
-            leading:
-                _isGlobalForwardTab &&
-                    Get.isRegistered<GlobalPortForwardController>()
-                ? Obx(() {
-                    final global = Get.find<GlobalPortForwardController>();
-                    global.config.value;
-                    global.serviceRuntimes.length;
-                    for (final runtime in global.serviceRuntimes.values) {
-                      runtime.phase;
-                      runtime.hasPortLevelError;
-                    }
-                    return AppIcon(
-                      AppIcons.arrowLeftRight,
+            leading: center != null && center.available
+                ? Obx(
+                    () => AppIcon(
+                      center.icon,
                       size: 14,
-                      color: _statusColor,
-                    );
-                  })
-                : _isGlobalProxyTab &&
-                      Get.isRegistered<GlobalDynamicProxyController>()
-                ? Obx(() {
-                    final global = Get.find<GlobalDynamicProxyController>();
-                    // 订阅各运行状态，确保标签图标颜色随全局代理状态实时更新。
-                    global.phase.value;
-                    global.systemProxyPhase.value;
-                    global.tunPhase.value;
-                    global.gatewayRuntimes.length;
-                    for (final runtime in global.gatewayRuntimes.values) {
-                      runtime.phase;
-                    }
-                    return AppIcon(
-                      AppIcons.proxy,
-                      size: 14,
-                      color: _statusColor,
-                    );
-                  })
-                : _isGlobalPublicKeyDeployTab &&
-                      Get.isRegistered<PublicKeyDeployController>()
-                ? Obx(() {
-                    final deploy = Get.find<PublicKeyDeployController>();
-                    deploy.isDeploying.value;
-                    deploy.activeRunTargetIds.length;
-                    deploy.activeRunResults.length;
-                    return AppIcon(
-                      AppIcons.shieldKey,
-                      size: 14,
-                      color: _statusColor,
-                    );
-                  })
+                      color: center.status().dot ?? StatusColors.closed,
+                    ),
+                  )
                 : AppIcon(
-                    switch (session.kind) {
-                      SessionKind.fileTransfer => AppIcons.folderOpen,
-                      SessionKind.portForward => AppIcons.arrowLeftRight,
-                      SessionKind.dynamicProxy => AppIcons.proxy,
-                      SessionKind.publicKeyDeploy => AppIcons.shieldKey,
-                      SessionKind.terminal ||
-                      SessionKind.localTerminal => AppIcons.terminal,
-                      SessionKind.containerTerminal => AppIcons.container,
-                      SessionKind.containerLogs => AppIcons.fileText,
-                      SessionKind.settings => AppIcons.settings,
-                      SessionKind.remoteDesktop => AppIcons.forServiceType(
-                        session.host.serviceType,
-                      ),
-                    },
+                    session.sessionIcon,
                     size: 14,
                     color: session.kind == SessionKind.settings
                         ? (widget.active
                               ? colors.foreground
                               : colors.mutedForeground)
-                        : _statusColor,
+                        : _groupPhase.statusColor,
                   ),
             trailing: Opacity(
               opacity: widget.active || _hovered ? 1.0 : 0.0,

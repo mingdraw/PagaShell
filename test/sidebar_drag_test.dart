@@ -112,6 +112,14 @@ void main() {
     final hostController = Get.find<HostController>();
     final folder = await folderController.create(name: '生产环境');
     await hostController.save(
+      Host(
+        id: 'existing',
+        name: 'db-02',
+        hostname: '10.0.0.9',
+        folderId: folder.id,
+      ),
+    );
+    await hostController.save(
       const Host(id: 'h1', name: 'db-01', hostname: '10.0.0.8'),
     );
     await tester.pumpAndSettle();
@@ -123,14 +131,17 @@ void main() {
     await mouse.moveTo(tester.getCenter(find.text('生产环境')));
     await tester.pump(const Duration(milliseconds: 200));
     expect(folderController.isExpanded(folder.id), isFalse);
-    expect(hostController.hosts.single.folderId, isNull);
+    Host dragged() => hostController.hosts.singleWhere((h) => h.id == 'h1');
+    expect(dragged().folderId, isNull);
     await tester.pump(const Duration(milliseconds: 320));
     expect(folderController.isExpanded(folder.id), isTrue);
-    expect(hostController.hosts.single.folderId, isNull);
+    expect(dragged().folderId, isNull);
+    await tester.pumpAndSettle();
+    expect(find.text('db-02'), findsOneWidget);
     await mouse.up();
     await tester.pumpAndSettle();
 
-    expect(hostController.hosts.single.folderId, folder.id);
+    expect(dragged().folderId, folder.id);
     expect(folderController.isExpanded(folder.id), isTrue);
     // 主机仍显示在树里（此时位于展开的文件夹下）。
     expect(find.text('db-01'), findsOneWidget);

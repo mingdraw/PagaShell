@@ -1,12 +1,15 @@
 import 'folder.dart';
 import 'identity.dart';
+import 'tree_item.dart';
 
 /// 凭证树的引用，与主机树的拖放类型和存储空间分离。
-class IdentityTreeItem {
+class IdentityTreeItem implements TreeItem {
   const IdentityTreeItem.folder(this.id) : isFolder = true;
   const IdentityTreeItem.identity(this.id) : isFolder = false;
 
+  @override
   final String id;
+  @override
   final bool isFolder;
 
   @override
@@ -16,39 +19,30 @@ class IdentityTreeItem {
   int get hashCode => Object.hash(id, isFolder);
 }
 
-class IdentityTreeNode {
+class IdentityTreeNode implements TreeNode<IdentityTreeItem, Identity> {
   const IdentityTreeNode.folder(Folder value) : folder = value, identity = null;
   const IdentityTreeNode.identity(Identity value)
     : identity = value,
       folder = null;
 
+  @override
   final Folder? folder;
   final Identity? identity;
+  @override
   bool get isFolder => folder != null;
+  @override
   IdentityTreeItem get item => isFolder
       ? IdentityTreeItem.folder(folder!.id)
       : IdentityTreeItem.identity(identity!.id);
+  @override
   String get name => isFolder ? folder!.name : identity!.name;
+  @override
   String? get parentId => isFolder ? folder!.parentId : identity!.folderId;
+  @override
   int get sortOrder => isFolder ? folder!.sortOrder : identity!.sortOrder;
+  @override
+  Identity moveLeaf(String? parentId, int order, String? name) =>
+      identity!.copyWith(folderId: parentId, sortOrder: order, name: name);
 }
 
-class IdentityTreePlacement {
-  const IdentityTreePlacement({
-    required this.parentId,
-    this.anchor,
-    this.after = false,
-  });
-  final String? parentId;
-  final IdentityTreeItem? anchor;
-  final bool after;
-
-  @override
-  bool operator ==(Object other) =>
-      other is IdentityTreePlacement &&
-      other.parentId == parentId &&
-      other.anchor == anchor &&
-      other.after == after;
-  @override
-  int get hashCode => Object.hash(parentId, anchor, after);
-}
+typedef IdentityTreePlacement = TreePlacement<IdentityTreeItem>;

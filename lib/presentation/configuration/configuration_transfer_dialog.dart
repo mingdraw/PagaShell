@@ -36,16 +36,17 @@ Future<void> showConfigurationImportDialog({
     }
     final bytes = await file.readAsBytes();
     final transfer = Get.find<ConfigurationTransfer>();
-    if (transfer.isEncrypted(bytes)) {
+    // 在读取配置的 isolate 内识别加密文件，避免界面线程再解析整份 JSON。
+    try {
+      await transfer.importFile(bytes);
+      AppNotice.success('配置已导入'.tr);
+    } on ConfigurationPasswordRequired {
       await AppNavigation.dialog<void>(
         ConfigurationTransferDialog(
           importFileName: file.name,
           importBytes: bytes,
         ),
       );
-    } else {
-      await transfer.importFile(bytes);
-      AppNotice.success('配置已导入'.tr);
     }
   } on ConfigurationException catch (e) {
     AppNotice.error(e.message.tr);

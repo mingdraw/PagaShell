@@ -3,6 +3,32 @@ import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/forward/port_forward_conflict.dart';
 
 void main() {
+  test('多方占用同一端口时按首次出现顺序去重，保留每个端口行且不能修改共享列表', () {
+    final conflicts = detectPortForwardConflicts([
+      for (final id in ['a', 'b', 'a', 'c', 'd'])
+        PortForwardServiceSnapshot(
+          hostId: id,
+          hostName: 'server-$id',
+          ports: const [ForwardPort.local(localPort: 22, targetPort: 22)],
+        ),
+    ]);
+    expect(conflicts.map((c) => c.hostId), ['a', 'b', 'a', 'c', 'd']);
+    for (final conflict in conflicts) {
+      final other = ['a', 'b', 'c', 'd']..remove(conflict.hostId);
+      expect(conflict.conflictingHostIds, other);
+      expect(conflict.conflictingHostNames, other.map((id) => 'server-$id'));
+      expect(
+        () => conflict.conflictingHostIds[0] = 'x',
+        throwsUnsupportedError,
+      );
+      expect(
+        () => conflict.conflictingHostNames.clear(),
+        throwsUnsupportedError,
+      );
+      expect(() => conflict.conflictingHostNames[3], throwsRangeError);
+    }
+  });
+
   test('检测跨服务本地端口冲突，包含 127.0.0.1 与 0.0.0.0 交叉占用，忽略禁用项与远程转发', () {
     final services = [
       const PortForwardServiceSnapshot(

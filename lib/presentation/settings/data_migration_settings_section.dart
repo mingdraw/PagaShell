@@ -5,14 +5,11 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import '../../application/configuration/ssh_config_import.dart';
 import '../../application/configuration/ssh_tool_import_service.dart';
 import '../../application/folders/folder_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/identities/identity_controller.dart';
-import '../../domain/entities/folder.dart';
-import '../../domain/entities/host.dart';
 import '../../domain/import/parsers/ssh_tool_import_dispatcher.dart';
 import '../../domain/import/ssh_tool_import.dart';
 import '../../domain/repositories/local_file_repository.dart';
@@ -52,8 +49,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
 
   SshImportSource _source = SshImportSource.auto;
   SshToolImportPreview? _preview;
-  List<Host> _existingHosts = const [];
-  List<Folder> _existingFolders = const [];
+  late SshImportIndex _index;
   String _previewLabel = '';
   String _folderId = '';
   String _searchQuery = '';
@@ -100,10 +96,8 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
     setState(() => _searchQuery = next);
   }
 
-  bool _hasConflict(ImportedServiceEntry entry) => _import.hasConflict(
+  bool _hasConflict(ImportedServiceEntry entry) => _index.hasConflict(
     entry,
-    existingHosts: _existingHosts,
-    existingFolders: _existingFolders,
     baseFolderId: _targetFolder,
     preserveFolders: _preserveFolders,
   );
@@ -204,8 +198,7 @@ class _MigrationState extends State<DataMigrationSettingsSection> {
     setState(() {
       _previewLabel = label;
       _preview = preview;
-      _existingHosts = existingHosts;
-      _existingFolders = existingFolders;
+      _index = SshImportIndex(existingHosts, existingFolders);
       _keyPaths
         ..clear()
         ..addAll(keyPaths);

@@ -56,6 +56,25 @@ class _ActionSource implements NetworkPortsSource, ProcessManagerSource {
 }
 
 void main() {
+  test('筛选计数和列表共享只读快照，替换同一行或整批刷新都会失效', () {
+    final controller = NetworkPortsController(source: _Source());
+    addTearDown(controller.onClose);
+    final fixture = networkPortsFixture();
+    controller.ports.addAll(fixture.ports);
+    controller.query.value = ' WEB ';
+    final previous = controller.visiblePorts;
+    expect(previous.single.port, 8080);
+    expect(controller.visiblePorts, same(previous));
+    expect(previous.clear, throwsUnsupportedError);
+    controller.ports[2] = fixture.ports.first;
+    expect(controller.visiblePorts, isEmpty);
+    expect(previous.single.port, 8080);
+    controller.applySample(fixture, null);
+    expect(controller.visiblePorts.single.port, 8080);
+    controller.filter.value = NetworkPortsFilter.udp;
+    expect(controller.visiblePorts, isEmpty);
+  });
+
   testWidgets('端口快照更新终止资格，同端口名称冲突不影响另一协议', (tester) async {
     final source = _ActionSource();
     ListeningNetworkPort port(NetworkPortProtocol protocol, String owner) =>
@@ -117,6 +136,15 @@ void main() {
     source.ports = networkPortsFixture();
     source.processes = processSnapshot(processes: []);
     expect(await controller.prepareTermination(port), isNull);
+    source.processes = processSnapshot(
+      processes: [
+        remoteProcess(pid: 42, name: 'api'),
+        remoteProcess(pid: 42, name: 'api'),
+        remoteProcess(pid: 43, name: 'other'),
+      ],
+    );
+    expect(await controller.prepareTermination(port), isNull);
+    expect(controller.actionError.value, '端口对应的进程已变化，请刷新后重试');
     expect(
       controller.canTerminateProcess(
         const NetworkPortProcess(pid: 1, name: 'init'),

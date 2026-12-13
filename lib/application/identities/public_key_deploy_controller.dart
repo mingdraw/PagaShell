@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:get/get.dart';
 
@@ -17,6 +18,42 @@ import 'identity_controller.dart';
 import 'public_key_deploy_models.dart';
 
 export 'public_key_deploy_models.dart';
+
+/// Map 按目标首次加入的顺序展示。重试、删除和阶段变化只调整对应目标的统计。
+class _DeployRun {
+  final _results = <String, TargetDeployResult>{};
+  late final results = UnmodifiableMapView(_results);
+  int completed = 0,
+      deployed = 0,
+      existing = 0,
+      failed = 0,
+      cancelled = 0,
+      retryable = 0;
+
+  void replace(String id, TargetDeployResult? next) {
+    final previous = _results[id];
+    if (previous != null) _count(previous, -1);
+    if (next == null) {
+      _results.remove(id);
+    } else {
+      _results[id] = next;
+      _count(next, 1);
+    }
+  }
+
+  void _count(TargetDeployResult result, int delta) {
+    if (result.isFinished) completed += delta;
+    if (result.needsRetry) retryable += delta;
+    if (result.phase == TargetDeployPhase.cancelled) cancelled += delta;
+    if (result.phase == TargetDeployPhase.failed || result.hasPostDeployError) {
+      failed += delta;
+    } else if (result.phase == TargetDeployPhase.deployed) {
+      deployed += delta;
+    } else if (result.phase == TargetDeployPhase.alreadyPresent) {
+      existing += delta;
+    }
+  }
+}
 
 /// 统一 SSH 公钥部署与远端公钥管理编排控制器。
 ///
@@ -56,35 +93,21 @@ class PublicKeyDeployController extends GetxController {
   final activeRunIdentityId = RxnString();
   final activeRunSourceHostId = RxnString();
   final activeRunRemoteKeyFileName = RxnString();
-  final activeRunTargetIds = <String>[].obs;
-  final activeRunResults = <String, TargetDeployResult>{}.obs;
+  final _run = _DeployRun().obs;
 
   _CancelState? _activeCancelState;
 
-  int get totalRunTargetCount => activeRunTargetIds.length;
-
-  int get completedRunTargetCount =>
-      activeRunResults.values.where((result) => result.isFinished).length;
-
-  int get succeededRunTargetCount => activeRunResults.values
-      .where((result) => result.isSuccess && !result.hasPostDeployError)
-      .length;
-
-  int get failedRunTargetCount => activeRunResults.values
-      .where(
-        (result) =>
-            result.phase == TargetDeployPhase.failed ||
-            result.hasPostDeployError,
-      )
-      .length;
-
-  int get cancelledRunTargetCount => activeRunResults.values
-      .where((result) => result.phase == TargetDeployPhase.cancelled)
-      .length;
-
-  int get retryableRunTargetCount =>
-      activeRunResults.values.where((result) => result.needsRetry).length;
-
+  Map<String, TargetDeployResult> get activeRunResults => _run.value.results;
+  Iterable<String> get activeRunTargetIds => activeRunResults.keys;
+  int get totalRunTargetCount => activeRunResults.length;
+  int get completedRunTargetCount => _run.value.completed;
+  int get deployedRunTargetCount => _run.value.deployed;
+  int get existingRunTargetCount => _run.value.existing;
+  int get succeededRunTargetCount =>
+      deployedRunTargetCount + existingRunTargetCount;
+  int get failedRunTargetCount => _run.value.failed;
+  int get cancelledRunTargetCount => _run.value.cancelled;
+  int get retryableRunTargetCount => _run.value.retryable;
   bool get hasActiveRunResults => activeRunResults.isNotEmpty;
 
   /// 判断当前缓存结果是否匹配指定来源，防止跨模式或跨来源误复用重试状态。
@@ -148,8 +171,7 @@ class PublicKeyDeployController extends GetxController {
   /// 清空上次部署结果（部署进行中为无操作）。
   void clearActiveRunResults() {
     if (isDeploying.value) return;
-    activeRunResults.clear();
-    activeRunTargetIds.clear();
+    _run.value = _DeployRun();
     activeRunMode.value = null;
     activeRunPublicKey.value = null;
     activeRunIdentityId.value = null;
@@ -172,11 +194,10 @@ class PublicKeyDeployController extends GetxController {
       clearActiveRunResults();
       return;
     }
-    activeRunTargetIds.remove(hostId);
-    activeRunResults.remove(hostId);
-    if (activeRunResults.isEmpty) {
-      clearActiveRunResults();
+    if (activeRunResults.containsKey(hostId)) {
+      _run.update((run) => run!.replace(hostId, null));
     }
+    if (!hasActiveRunResults) clearActiveRunResults();
   }
 
   @override
@@ -330,41 +351,29 @@ class PublicKeyDeployController extends GetxController {
           ? remoteKeyFileName
           : null;
 
+      final run = retainPreviousResults ? _run.value : _DeployRun();
+      for (final target in targets) {
+        run.replace(
+          target.id,
+          TargetDeployResult(
+            host: target,
+            phase: TargetDeployPhase.pending,
+            effectiveUsername: effectiveUsernameOf(target),
+          ),
+        );
+      }
       if (retainPreviousResults) {
-        final existingIds = activeRunTargetIds.toSet();
-        for (final target in targets) {
-          if (existingIds.add(target.id)) {
-            activeRunTargetIds.add(target.id);
-          }
-          activeRunResults[target.id] = TargetDeployResult(
-            host: target,
-            phase: TargetDeployPhase.pending,
-            effectiveUsername: effectiveUsernameOf(target),
-          );
-        }
+        _run.refresh();
       } else {
-        final uniqueIds = <String>[];
-        final seen = <String>{};
-        final seeded = <String, TargetDeployResult>{};
-        for (final target in targets) {
-          if (seen.add(target.id)) {
-            uniqueIds.add(target.id);
-          }
-          seeded[target.id] = TargetDeployResult(
-            host: target,
-            phase: TargetDeployPhase.pending,
-            effectiveUsername: effectiveUsernameOf(target),
-          );
-        }
-        activeRunTargetIds.assignAll(uniqueIds);
-        activeRunResults.assignAll(seeded);
+        _run.value = run;
       }
 
       final ephemeralTrusted = <String, SshHostKey>{};
       final results = <TargetDeployResult>[];
 
       void emit(TargetDeployResult state) {
-        activeRunResults[state.host.id] = state;
+        run.replace(state.host.id, state);
+        _run.refresh();
         onTargetUpdate?.call(state);
       }
 
@@ -741,9 +750,9 @@ class PublicKeyDeployController extends GetxController {
     SshGateway? gateway;
     if (host.gatewayId case final gatewayId?) {
       _checkCancelled(cancelState);
-      final allGateways = await _gateways.loadAll();
+      final nodes = await _gateways.loadChainNodes(gatewayId);
       _checkCancelled(cancelState);
-      final chain = resolveGatewayChain(gatewayId, allGateways);
+      final chain = resolveGatewayChainById(gatewayId, nodes);
       SshGateway? current;
       for (final hop in chain) {
         _checkCancelled(cancelState);

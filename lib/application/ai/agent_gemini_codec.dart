@@ -1,6 +1,10 @@
 part of 'agent_api_codec.dart';
 
 abstract final class _GeminiCodec {
+  static final _tools = _toolList([
+    {'functionDeclarations': _toolList(AgentApiCodec.tools.map(_declaration))},
+  ]);
+
   static Map<String, Object> request(
     String system,
     List<AgentTurn> turns,
@@ -68,13 +72,7 @@ abstract final class _GeminiCodec {
         ],
       },
       'contents': contents,
-      'tools': [
-        {
-          'functionDeclarations': AgentApiCodec.tools
-              .map(_declaration)
-              .toList(),
-        },
-      ],
+      'tools': _tools,
     };
   }
 
@@ -89,20 +87,22 @@ abstract final class _GeminiCodec {
   }
 
   // Several compatible gateways accept the original Gemini Schema fields only.
-  static Map<String, Object> _schema(Map<String, Object> schema) => {
-    for (final entry in schema.entries)
-      if (entry.key == 'properties')
-        'properties': {
-          for (final property in (entry.value as Map<String, Object>).entries)
-            property.key: _schema(property.value as Map<String, Object>),
-        }
-      else if (entry.key == 'items')
-        'items': _schema(entry.value as Map<String, Object>)
-      else if (entry.key == 'type')
-        'type': (entry.value as String).toUpperCase()
-      else if (entry.key != 'additionalProperties')
-        entry.key: entry.value,
-  };
+  static Map<String, Object> _schema(Map<String, Object> schema) =>
+      Map.unmodifiable({
+        for (final entry in schema.entries)
+          if (entry.key == 'properties')
+            'properties': Map<String, Object>.unmodifiable({
+              for (final property
+                  in (entry.value as Map<String, Object>).entries)
+                property.key: _schema(property.value as Map<String, Object>),
+            })
+          else if (entry.key == 'items')
+            'items': _schema(entry.value as Map<String, Object>)
+          else if (entry.key == 'type')
+            'type': (entry.value as String).toUpperCase()
+          else if (entry.key != 'additionalProperties')
+            entry.key: entry.value,
+      });
 
   static Map<String, Object> _content(
     String role,

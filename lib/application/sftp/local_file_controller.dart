@@ -1,10 +1,11 @@
 import 'dart:async';
-import 'dart:collection';
 
 import 'package:get/get.dart';
 
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/local_file_entry.dart';
 import '../../domain/repositories/local_file_repository.dart';
+import 'directory_listing.dart';
 
 /// 每个文件传输标签独立的本地浏览状态。
 class LocalFileController extends GetxController {
@@ -14,8 +15,8 @@ class LocalFileController extends GetxController {
   final void Function(String path)? onRecordDirectory;
   final cwd = ''.obs;
   final roots = <String>[].obs;
-  final _entries = Rx<List<LocalFileEntry>>(const []);
-  List<LocalFileEntry> get entries => _entries.value;
+  final _listing = DirectoryListing<LocalFileEntry>(const []).obs;
+  List<LocalFileEntry> get entries => _listing.value.sorted;
   final loading = true.obs;
   final error = RxnString();
   final permissionDeniedPath = RxnString();
@@ -28,14 +29,12 @@ class LocalFileController extends GetxController {
   /// 系统选择窗口返回时，用于判断是否已有新的目录导航。
   int get navigationRevision => _request;
 
-  List<LocalFileEntry> get visibleEntries {
-    final all = entries;
-    if (showHidden.value) return all;
-    return [
-      for (final entry in all)
-        if (!entry.isHidden && !entry.name.startsWith('.')) entry,
-    ];
-  }
+  List<LocalFileEntry> get visibleEntries =>
+      showHidden.value ? entries : entries.where((e) => e.visible).toList();
+
+  List<LocalFileEntry> get allEntries => _listing.value.all;
+  List<LocalFileEntry> get browserEntries =>
+      showHidden.value ? allEntries : _listing.value.visible;
 
   @override
   void onInit() {
@@ -82,21 +81,21 @@ class LocalFileController extends GetxController {
     }
   }
 
-  Future<String?> rename(LocalFileEntry entry, String newName) =>
+  Future<String?> rename(FileEntry entry, String newName) =>
       _run(() => files.rename(entry.path, newName, isDir: entry.isDir));
 
-  Future<String?> remove(LocalFileEntry entry) =>
+  Future<String?> remove(FileEntry entry) =>
       _run(() => files.remove(entry.path, isDir: entry.isDir));
 
   /// 同一目录批量删除，完成后只刷新一次；失败项仍保留在列表中。
-  Future<String?> removeMany(List<LocalFileEntry> selected) async {
+  Future<String?> removeMany(List<FileEntry> selected) async {
     if (_disposed || selected.isEmpty) return null;
     final directory = cwd.value;
     final revision = navigationRevision;
     bool current() =>
         !_disposed && revision == navigationRevision && cwd.value == directory;
     var failed = false;
-    for (final entry in List<LocalFileEntry>.of(selected)) {
+    for (final entry in List.of(selected)) {
       if (!current()) return null;
       try {
         await files.remove(entry.path, isDir: entry.isDir);
@@ -154,13 +153,8 @@ class LocalFileController extends GetxController {
     try {
       final listed = await files.listDirectory(path);
       if (_disposed || request != _request) return;
-      final result = List<LocalFileEntry>.of(listed)
-        ..sort((a, b) {
-          if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-          return a.name.compareTo(b.name);
-        });
       cwd.value = path;
-      _entries.value = UnmodifiableListView(result);
+      _listing.value = DirectoryListing(listed);
       if (recordRecent) onRecordDirectory?.call(path);
     } on LocalDirectoryAccessDenied {
       if (!_disposed && request == _request) {

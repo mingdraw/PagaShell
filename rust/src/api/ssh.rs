@@ -1461,6 +1461,25 @@ pub(crate) async fn read_only_exec(
     policy: &ReadOnlyExecPolicy,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, u32)> {
+    bounded_exec(
+        session_id,
+        command,
+        policy,
+        max_bytes,
+        policy.connection,
+        None,
+    )
+    .await
+}
+
+async fn bounded_exec(
+    session_id: u32,
+    command: String,
+    policy: &ReadOnlyExecPolicy,
+    max_bytes: usize,
+    open_error: &'static str,
+    mut stderr: Option<&mut Vec<u8>>,
+) -> Result<(Vec<u8>, u32)> {
     let deadline = policy
         .overall_timeout
         .map(|limit| tokio::time::Instant::now() + limit);
@@ -1481,46 +1500,45 @@ pub(crate) async fn read_only_exec(
     } else {
         get_handle.await?
     };
-    let mut channel = tokio::time::timeout_at(
-        deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(8)),
-        async { handle.read().await.channel_open_session().await },
-    )
+    let step_deadline =
+        || deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(8));
+    let mut channel = tokio::time::timeout_at(step_deadline(), async {
+        handle.read().await.channel_open_session().await
+    })
     .await
     .map_err(|_| anyhow!(policy.timeout))?
-    .map_err(|_| anyhow!(policy.connection))?;
-    let result = tokio::time::timeout_at(
-        deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(8)),
-        async {
-            channel
-                .exec(true, command)
-                .await
-                .map_err(|_| anyhow!(policy.connection))?;
-            let mut output = Vec::new();
-            let mut received = 0;
-            let mut exit_status = None;
-            while let Some(message) = channel.wait().await {
-                match message {
-                    ChannelMsg::Data { data } => {
-                        received += data.len();
-                        if received > max_bytes {
-                            return Err(anyhow!(policy.too_large));
-                        }
-                        output.extend_from_slice(&data);
-                    }
-                    ChannelMsg::ExtendedData { data, .. } => received += data.len(),
-                    ChannelMsg::Failure => return Err(anyhow!(policy.denied)),
-                    ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
-                    ChannelMsg::Close => break,
-                    _ => {}
+    .map_err(|_| anyhow!(open_error))?;
+    let result = tokio::time::timeout_at(step_deadline(), async {
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|_| anyhow!(policy.connection))?;
+        let mut output = Vec::new();
+        let mut received = 0usize;
+        let mut exit_status = None;
+        while let Some(message) = channel.wait().await {
+            let (data, target) = match message {
+                ChannelMsg::Data { data } => (data, Some(&mut output)),
+                ChannelMsg::ExtendedData { data, ext: 1 } => (data, stderr.as_deref_mut()),
+                ChannelMsg::ExtendedData { data, .. } => (data, None),
+                ChannelMsg::Failure => return Err(anyhow!(policy.denied)),
+                ChannelMsg::ExitStatus { exit_status: code } => {
+                    exit_status = Some(code);
+                    continue;
                 }
-                if received > max_bytes {
-                    return Err(anyhow!(policy.too_large));
-                }
+                ChannelMsg::Close => break,
+                _ => continue,
+            };
+            // Count all received streams, even if the caller drops stderr.
+            received = received.saturating_add(data.len());
+            anyhow::ensure!(received <= max_bytes, policy.too_large);
+            if let Some(target) = target {
+                target.extend_from_slice(&data);
             }
-            let code = exit_status.ok_or_else(|| anyhow!(policy.incomplete))?;
-            Ok((output, code))
-        },
-    )
+        }
+        let code = exit_status.ok_or_else(|| anyhow!(policy.incomplete))?;
+        Ok((output, code))
+    })
     .await
     .map_err(|_| anyhow!(policy.timeout))
     .and_then(|value| value);
@@ -1544,70 +1562,30 @@ pub(crate) async fn key_ops_exec(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<KeyOpsExecOutput> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let handle = tokio::time::timeout_at(deadline, async {
-        let sessions = SESSIONS.lock().await;
-        Ok::<_, anyhow::Error>(
-            sessions
-                .get(&session_id)
-                .ok_or_else(|| anyhow!("SSH 会话已关闭，请重新连接"))?
-                .handle
-                .clone(),
-        )
+    let policy = ReadOnlyExecPolicy {
+        overall_timeout: Some(timeout),
+        closed: "SSH 会话已关闭，请重新连接",
+        timeout: "远端密钥操作超时",
+        connection: "无法执行远端密钥操作，请检查连接",
+        denied: "远端服务器拒绝执行密钥操作",
+        too_large: "远端返回数据过大，已中止操作",
+        incomplete: "远端密钥操作未正常结束，请检查连接",
+    };
+    let mut stderr = Vec::new();
+    let (stdout, exit_code) = bounded_exec(
+        session_id,
+        command,
+        &policy,
+        max_bytes,
+        "无法打开远端执行通道，请检查连接",
+        Some(&mut stderr),
+    )
+    .await?;
+    Ok(KeyOpsExecOutput {
+        stdout,
+        stderr,
+        exit_code,
     })
-    .await
-    .map_err(|_| anyhow!("远端密钥操作超时"))??;
-    let mut channel = tokio::time::timeout_at(deadline, async {
-        handle.read().await.channel_open_session().await
-    })
-    .await
-    .map_err(|_| anyhow!("远端密钥操作超时"))?
-    .map_err(|_| anyhow!("无法打开远端执行通道，请检查连接"))?;
-    let result = tokio::time::timeout_at(deadline, async {
-        channel
-            .exec(true, command)
-            .await
-            .map_err(|_| anyhow!("无法执行远端密钥操作，请检查连接"))?;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut received = 0usize;
-        let mut exit_status = None;
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    received = received.saturating_add(data.len());
-                    if received > max_bytes {
-                        return Err(anyhow!("远端返回数据过大，已中止操作"));
-                    }
-                    stdout.extend_from_slice(&data);
-                }
-                ChannelMsg::ExtendedData { data, ext } => {
-                    received = received.saturating_add(data.len());
-                    if received > max_bytes {
-                        return Err(anyhow!("远端返回数据过大，已中止操作"));
-                    }
-                    if ext == 1 {
-                        stderr.extend_from_slice(&data);
-                    }
-                }
-                ChannelMsg::Failure => return Err(anyhow!("远端服务器拒绝执行密钥操作")),
-                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
-                ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
-        let exit_code = exit_status.ok_or_else(|| anyhow!("远端密钥操作未正常结束，请检查连接"))?;
-        Ok(KeyOpsExecOutput {
-            stdout,
-            stderr,
-            exit_code,
-        })
-    })
-    .await
-    .map_err(|_| anyhow!("远端密钥操作超时"))
-    .and_then(|value| value);
-    let _ = tokio::time::timeout(SSH_CLEANUP_TIMEOUT, channel.close()).await;
-    result
 }
 
 /// Docker HTTP 使用独立无 PTY 通道，HTTP body 不进入 shell 参数或终端。
@@ -2423,6 +2401,48 @@ pub async fn sftp_list_dir(session_id: u32, path: String) -> Result<Vec<SftpEntr
     .await
 }
 
+/// Check a single upload target without following the final symlink. A missing
+/// parent must not be mistaken for an available filename.
+pub async fn sftp_target_is_dir(session_id: u32, path: String) -> Result<Option<bool>> {
+    let (parent, name) = path.rsplit_once('/').unwrap_or((".", &path));
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let path = path.as_str();
+    let result = with_metadata_sftp(session_id, false, |sftp| async move {
+        match sftp.symlink_metadata(path).await {
+            Ok(attrs) => Ok((true, attrs)),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
+                Ok((false, sftp.metadata(parent).await?))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await;
+    match result {
+        Ok((exists, attrs)) => {
+            let kind = attrs.file_type();
+            if kind.is_dir() {
+                return Ok(exists.then_some(true));
+            }
+            if exists && (kind.is_file() || kind.is_symlink()) {
+                return Ok(Some(false));
+            }
+        }
+        Err(error) => {
+            if !matches!(error.downcast_ref::<SftpError>(), Some(SftpError::Status(s))
+                if s.status_code == StatusCode::OpUnsupported)
+            {
+                return Err(error.context("读取目录失败"));
+            }
+        }
+    }
+    // Some servers lack LSTAT or omit the type bits from their attributes.
+    Ok(sftp_list_dir(session_id, parent.to_owned())
+        .await?
+        .into_iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.is_dir))
+}
+
 /// Modify a single remote file or directory. Do not change owner, group,
 /// timestamps, or the contents of a directory.
 pub async fn sftp_chmod(session_id: u32, path: String, mode: u32) -> Result<()> {
@@ -2540,11 +2560,7 @@ pub async fn sftp_download(
         .await
     }
     .await;
-    unregister_transfer(transfer_id).await;
-    // FRB 的调用 Result 与进度流是两条通道，错误必须发到进度流。
-    if let Err(error) = result {
-        let _ = progress.add_error(sftp_transfer_error(session_id, error).await);
-    }
+    finish_transfer(session_id, transfer_id, progress, result).await;
 }
 
 struct DownloadSftp {
@@ -2817,10 +2833,7 @@ pub async fn sftp_upload(
         .await
     }
     .await;
-    unregister_transfer(transfer_id).await;
-    if let Err(error) = result {
-        let _ = progress.add_error(sftp_transfer_error(session_id, error).await);
-    }
+    finish_transfer(session_id, transfer_id, progress, result).await;
 }
 
 async fn transfer_upload(
@@ -2906,36 +2919,44 @@ async fn upload_inner(
     };
 
     let mut local = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
-    let mut buf = vec![0u8; TRANSFER_CHUNK];
-    let mut last_emit = transferred;
-    let mut last_emit_at = tokio::time::Instant::now();
-    loop {
-        if cancel.is_cancelled() {
-            return Err(anyhow!("传输已取消"));
+    let written = async {
+        let mut buf = vec![0u8; TRANSFER_CHUNK];
+        let mut last_emit = transferred;
+        let mut last_emit_at = tokio::time::Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("传输已取消"));
+            }
+            let n = local.read(&mut buf).await.context("读取本地文件失败")?;
+            if n == 0 {
+                break;
+            }
+            transfer_io(cancel, remote.write_all(&buf[..n]))
+                .await
+                .context("写入远程文件失败")?;
+            transferred += n as u64;
+            if transferred - last_emit >= PROGRESS_EMIT_EVERY
+                || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+            {
+                last_emit = transferred;
+                last_emit_at = tokio::time::Instant::now();
+                progress(TransferProgress {
+                    transferred,
+                    total,
+                    completed: false,
+                });
+            }
         }
-        let n = local.read(&mut buf).await.context("读取本地文件失败")?;
-        if n == 0 {
-            break;
-        }
-        transfer_io(cancel, remote.write_all(&buf[..n]))
+        transfer_io(cancel, remote.flush())
             .await
-            .context("写入远程文件失败")?;
-        transferred += n as u64;
-        if transferred - last_emit >= PROGRESS_EMIT_EVERY
-            || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-        {
-            last_emit = transferred;
-            last_emit_at = tokio::time::Instant::now();
-            progress(TransferProgress {
-                transferred,
-                total,
-                completed: false,
-            });
-        }
+            .context("写入远程文件失败")
     }
-    transfer_io(cancel, remote.flush())
-        .await
-        .context("写入远程文件失败")?;
+    .await;
+    if let Err(error) = written {
+        // shutdown 等待在途写入确认。直接丢弃句柄会让重连或重试读到仍在增长的文件。
+        transfer_cleanup(remote.shutdown()).await;
+        return Err(error);
+    }
     transfer_io(cancel, remote.shutdown())
         .await
         .context("关闭远程文件失败")?;
@@ -3040,7 +3061,18 @@ async fn register_transfer(transfer_id: u32) -> CancellationToken {
     flag
 }
 
-async fn unregister_transfer(transfer_id: u32) {
+async fn finish_transfer(
+    session_id: u32,
+    transfer_id: u32,
+    progress: StreamSink<TransferProgress>,
+    result: Result<()>,
+) {
+    // FRB 的调用 Result 与进度流是两条通道，错误必须发到进度流。
+    if let Err(error) = result {
+        let _ = progress.add_error(sftp_transfer_error(session_id, error).await);
+    }
+    // StreamSink 析构时发送关闭消息，必须在唤醒取消方、释放 Dart 接收端之前完成。
+    drop(progress);
     if let Some(transfer) = TRANSFER_CANCELS.lock().await.remove(&transfer_id) {
         transfer.finished.cancel();
     }
@@ -5038,7 +5070,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             self.did_list = true;
             Ok(russh_sftp::protocol::Name {
                 id,
-                files: ["file", "link"]
+                files: ["file", "link", "unsupported", "unknown"]
                     .into_iter()
                     .map(|name| russh_sftp::protocol::File {
                         filename: name.into(),
@@ -5067,8 +5099,28 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     id,
                     attrs: self.file_attrs(path.rsplit('/').next().unwrap()),
                 }),
+                "/gateway-test/denied" => Err(StatusCode::PermissionDenied),
+                "/gateway-test/unsupported" => Err(StatusCode::OpUnsupported),
+                "/gateway-test/unknown" => Ok(russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: FileAttributes::empty(),
+                }),
+                "/gateway-test/sub" => self.stat(id, "/gateway-test".into()).await,
                 _ => Err(StatusCode::NoSuchFile),
             }
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            if path != "/gateway-test" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some(0o40755);
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
         }
 
         async fn readlink(
@@ -7425,6 +7477,26 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert_eq!(entries[0].permissions, Some(0o644));
         assert!(entries[1].is_symlink && !entries[1].is_dir);
         assert_eq!(entries[1].symlink_target.as_deref(), Some("file"));
+        for (name, expected) in [
+            ("file", Some(false)),
+            ("link", Some(false)),
+            ("sub", Some(true)),
+            ("missing", None),
+            ("unsupported", Some(false)),
+            ("unknown", Some(false)),
+        ] {
+            assert_eq!(
+                sftp_target_is_dir(id, format!("/gateway-test/{name}"))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        for name in ["denied", "missing/child"] {
+            assert!(sftp_target_is_dir(id, format!("/gateway-test/{name}"))
+                .await
+                .is_err());
+        }
         assert!(sftp_chmod(id, "/gateway-test/link".into(), 0o600)
             .await
             .is_err());

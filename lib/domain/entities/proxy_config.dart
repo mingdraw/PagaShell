@@ -11,6 +11,15 @@ class ProxyRule {
   final ProxyRuleType type;
   final String value;
 
+  static bool sameList(List<ProxyRule> a, List<ProxyRule> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].type != b[i].type || a[i].value != b[i].value) return false;
+    }
+    return true;
+  }
+
   void validate() {
     final text = value.trim();
     if (type == ProxyRuleType.ip) {

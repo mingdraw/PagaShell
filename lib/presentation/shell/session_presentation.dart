@@ -1,0 +1,222 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:get/get.dart';
+
+import '../../application/forward/global_port_forward_controller.dart';
+import '../../application/identities/public_key_deploy_controller.dart';
+import '../../application/proxy/global_dynamic_proxy_controller.dart';
+import '../../application/session/session.dart';
+import '../../application/session/session_controller.dart';
+import '../components/app_icon.dart';
+import '../components/app_text_badge.dart';
+import '../theme/app_theme.dart';
+
+extension SessionPresentation on Session {
+  WorkspaceCenter? get center => switch (id) {
+    SessionController.globalPortForwardSessionId => WorkspaceCenter.forward,
+    SessionController.globalDynamicProxySessionId => WorkspaceCenter.proxy,
+    SessionController.globalPublicKeyDeploySessionId => WorkspaceCenter.deploy,
+    _ => kind == SessionKind.publicKeyDeploy ? WorkspaceCenter.deploy : null,
+  };
+
+  String get kindLabel => switch (kind) {
+    SessionKind.terminal => '终端'.tr,
+    SessionKind.localTerminal => '本地终端'.tr,
+    SessionKind.containerTerminal => '容器终端'.tr,
+    SessionKind.containerLogs => '容器日志'.tr,
+    SessionKind.fileTransfer => '文件传输'.tr,
+    SessionKind.portForward => '端口转发'.tr,
+    SessionKind.dynamicProxy => '动态代理'.tr,
+    SessionKind.publicKeyDeploy => '公钥部署'.tr,
+    SessionKind.remoteDesktop => '远程桌面'.tr,
+    SessionKind.settings => '设置'.tr,
+  };
+
+  AppIcons get sessionIcon => switch (kind) {
+    SessionKind.fileTransfer => AppIcons.folderOpen,
+    SessionKind.portForward => AppIcons.arrowLeftRight,
+    SessionKind.dynamicProxy => AppIcons.proxy,
+    SessionKind.publicKeyDeploy => AppIcons.shieldKey,
+    SessionKind.terminal || SessionKind.localTerminal => AppIcons.terminal,
+    SessionKind.containerTerminal => AppIcons.container,
+    SessionKind.containerLogs => AppIcons.fileText,
+    SessionKind.settings => AppIcons.settings,
+    SessionKind.remoteDesktop => AppIcons.forServiceType(host.serviceType),
+  };
+}
+
+extension SessionPhaseColor on SessionPhase {
+  Color get statusColor => switch (this) {
+    SessionPhase.failed => StatusColors.failed,
+    SessionPhase.ready => StatusColors.ready,
+    SessionPhase.closed => StatusColors.closed,
+    _ => StatusColors.connecting,
+  };
+}
+
+typedef WorkspaceCenterStatus = ({Color? dot, String tooltip});
+
+/// 顶栏与页签使用同一组状态和提示；空闲时顶栏不画圆点，页签仍显示灰色图标。
+enum WorkspaceCenter {
+  forward('forward', AppIcons.arrowLeftRight, '端口转发'),
+  proxy('proxy', AppIcons.proxy, '动态代理'),
+  deploy('public-key-deploy', AppIcons.shieldKey, '公钥部署');
+
+  const WorkspaceCenter(this.id, this.icon, this.title);
+  final String id;
+  final AppIcons icon;
+  final String title;
+
+  Widget panelHeading(
+    String label,
+    Color color, {
+    required Key dotKey,
+    Color? iconColor,
+    Widget? trailing,
+  }) {
+    final size = this == deploy ? 7.0 : 6.0;
+    return Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        AppIcon(icon, size: 18, color: iconColor),
+        Text(
+          title.tr,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        AppTextBadge(
+          label,
+          key: this == deploy
+              ? const ValueKey('deploy-center-status-badge')
+              : null,
+          leading: Container(
+            key: dotKey,
+            width: size,
+            height: size,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+        ),
+        ?trailing,
+      ],
+    );
+  }
+
+  bool get available => switch (this) {
+    forward => Get.isRegistered<GlobalPortForwardController>(),
+    proxy => Get.isRegistered<GlobalDynamicProxyController>(),
+    deploy => Get.isRegistered<PublicKeyDeployController>(),
+  };
+
+  void open() {
+    switch (this) {
+      case forward:
+        unawaited(Get.find<GlobalPortForwardController>().openForwardCenter());
+      case proxy:
+        unawaited(Get.find<GlobalDynamicProxyController>().openProxyCenter());
+      case deploy:
+        Get.find<PublicKeyDeployController>().openDeployCenter();
+    }
+  }
+
+  WorkspaceCenterStatus status({bool header = false}) => switch (this) {
+    forward => _forwardStatus(Get.find<GlobalPortForwardController>()),
+    proxy => _proxyStatus(Get.find<GlobalDynamicProxyController>(), header),
+    deploy => _deployStatus(Get.find<PublicKeyDeployController>()),
+  };
+
+  static WorkspaceCenterStatus _forwardStatus(
+    GlobalPortForwardController controller,
+  ) {
+    final s = controller.summary;
+    final color = switch (s.running) {
+      0 when s.failed > 0 => StatusColors.failed,
+      _ when s.busy > 0 || s.withErrors > 0 => StatusColors.connecting,
+      > 0 => StatusColors.ready,
+      _ => null,
+    };
+    final label = switch (s.running) {
+      > 0 => '端口转发：运行中 · @services 服务 · @mappings 映射'.trParams({
+        'services': '${s.running}',
+        'mappings': '${s.mappings}',
+      }),
+      _ when s.busy > 0 => '端口转发：连接中'.tr,
+      _ when s.failed > 0 => '端口转发：连接异常'.tr,
+      _ => '端口转发：未运行'.tr,
+    };
+    return (dot: color, tooltip: label);
+  }
+
+  static WorkspaceCenterStatus _proxyStatus(
+    GlobalDynamicProxyController c,
+    bool header,
+  ) {
+    if (c.needsRestoreCleanup) {
+      return (dot: StatusColors.failed, tooltip: '动态代理：待恢复'.tr);
+    }
+    // 接管操作只改变顶栏圆点，页签持续表示代理本身的状态。
+    final busy = header && (c.systemProxyBusy || c.tunBusy);
+    switch (c.phase.value) {
+      case GlobalProxyPhase.stopped:
+        return (
+          dot: busy ? StatusColors.connecting : null,
+          tooltip: '动态代理：未运行'.tr,
+        );
+      case GlobalProxyPhase.starting:
+        return (dot: StatusColors.connecting, tooltip: '动态代理：正在启动'.tr);
+      case GlobalProxyPhase.stopping:
+        return (dot: StatusColors.connecting, tooltip: '动态代理：正在停止'.tr);
+      case GlobalProxyPhase.running:
+        final counts = c.gatewayCounts;
+        final tags = [
+          '@count 网关'.trParams({'count': '${counts.connected}'}),
+          if (c.systemProxyActive) '系统代理'.tr,
+          if (c.tunActive) '虚拟网卡'.tr,
+        ];
+        return (
+          dot: busy || counts.failed > 0
+              ? StatusColors.connecting
+              : StatusColors.ready,
+          tooltip: '动态代理：运行中 · @tags'.trParams({'tags': tags.join(' · ')}),
+        );
+    }
+  }
+
+  static WorkspaceCenterStatus _deployStatus(PublicKeyDeployController c) {
+    final total = c.totalRunTargetCount;
+    if (c.isDeploying.value) {
+      return (
+        dot: StatusColors.connecting,
+        tooltip: total == 0
+            ? '公钥部署：部署中'.tr
+            : '公钥部署：部署中 · @done/@total'.trParams({
+                'done': '${c.completedRunTargetCount}',
+                'total': '$total',
+              }),
+      );
+    }
+    if (total == 0) return (dot: null, tooltip: '公钥部署'.tr);
+    final failed = c.failedRunTargetCount;
+    if (failed > 0) {
+      return (
+        dot: StatusColors.failed,
+        tooltip: '公钥部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'}),
+      );
+    }
+    final ok = c.succeededRunTargetCount;
+    if (c.cancelledRunTargetCount > 0) {
+      return (
+        dot: StatusColors.closed,
+        tooltip: '公钥部署：已取消 · @ok/@total 成功'.trParams({
+          'ok': '$ok',
+          'total': '$total',
+        }),
+      );
+    }
+    return (
+      dot: ok > 0 ? StatusColors.ready : StatusColors.closed,
+      tooltip: '公钥部署：已完成 · @ok 成功'.trParams({'ok': '$ok'}),
+    );
+  }
+}

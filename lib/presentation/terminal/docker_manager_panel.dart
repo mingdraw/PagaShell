@@ -14,7 +14,6 @@ import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'docker_compose_dialog.dart';
 import 'docker_container_dialog.dart';
@@ -22,23 +21,20 @@ import 'docker_details_view.dart';
 import 'docker_image_dialog.dart';
 import 'docker_resource_labels.dart';
 import 'operations_details_scaffold.dart';
-import 'panel_refresh_pause_button.dart';
+import 'operations_panel.dart';
 import 'terminal_search_field.dart';
 
-class DockerManagerPanel extends StatefulWidget {
+class DockerManagerPanel extends OperationsPanel<DockerManagerSource> {
   const DockerManagerPanel({
-    required this.source,
-    required this.active,
-    this.selectedHost = true,
+    required super.source,
+    required super.active,
+    super.selectedHost,
     this.onOpenTerminal,
     this.onOpenLogs,
     this.onShowDetails,
     super.key,
   });
 
-  final DockerManagerSource? source;
-  final bool active;
-  final bool selectedHost;
   final Future<void> Function(DockerResource)? onOpenTerminal;
   final Future<void> Function(DockerResource)? onOpenLogs;
   final ShowOperationsDetails? onShowDetails;
@@ -47,9 +43,13 @@ class DockerManagerPanel extends StatefulWidget {
   State<DockerManagerPanel> createState() => _DockerManagerPanelState();
 }
 
-class _DockerManagerPanelState extends State<DockerManagerPanel>
-    with WorkspaceVisibilityObserver<DockerManagerPanel> {
-  DockerManagerController? _controller;
+class _DockerManagerPanelState
+    extends
+        OperationsPanelState<
+          DockerManagerSource,
+          DockerManagerPanel,
+          DockerManagerController
+        > {
   final _search = {
     for (final kind in DockerResourceKind.values) kind: TextEditingController(),
   };
@@ -65,43 +65,25 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
     super.initState();
     for (final entry in _search.entries) {
       entry.value.addListener(() {
-        _controller?.states[entry.key]?.query.value = entry.value.text;
+        panelController?.states[entry.key]?.query.value = entry.value.text;
       });
     }
-    _createController();
   }
 
-  void _createController() {
-    final source = widget.source;
-    _controller = source == null
-        ? null
-        : DockerManagerController(source: source);
+  @override
+  void clearDetails() => _detailResource = null;
+
+  @override
+  DockerManagerController createController(DockerManagerSource source) {
+    final controller = DockerManagerController(source: source);
     for (final entry in _search.entries) {
-      _controller?.states[entry.key]?.query.value = entry.value.text;
+      controller.states[entry.key]!.query.value = entry.value.text;
     }
-    onWorkspaceVisibilityChanged();
-  }
-
-  @override
-  void onWorkspaceVisibilityChanged() =>
-      _controller?.setEnabled(widget.active && workspaceVisible);
-
-  @override
-  void didUpdateWidget(DockerManagerPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.selectedHost) _detailResource = null;
-    if (!identical(oldWidget.source, widget.source)) {
-      _detailResource = null;
-      _controller?.onClose();
-      _createController();
-    } else {
-      onWorkspaceVisibilityChanged();
-    }
+    return controller;
   }
 
   @override
   void dispose() {
-    _controller?.onClose();
     for (final search in _search.values) {
       search.dispose();
     }
@@ -119,7 +101,7 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
         ? _list()
         : AppPanelDrillDown(
             panel: _list(),
-            details: switch ((_controller, _detailResource)) {
+            details: switch ((panelController, _detailResource)) {
               (final controller?, final resource?) => _detailsView(
                 controller,
                 resource,
@@ -154,89 +136,16 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
         : null,
   );
 
-  Widget _list() => Column(
-    children: [
-      SizedBox(
-        height: 44,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-          child: Row(
-            children: [
-              const AppIcon(
-                AppIcons.container,
-                size: 15,
-                color: AppTheme.serverStatusCpuColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(child: _heading()),
-              if (_controller case final controller?) ...[
-                PanelRefreshPauseButton(
-                  key: const ValueKey('docker-manager-pause'),
-                  paused: controller.autoRefreshPaused,
-                  onChanged: controller.setAutoRefreshPaused,
-                ),
-                Obx(
-                  () => AppIconButton(
-                    key: const ValueKey('docker-manager-refresh'),
-                    semanticLabel: '刷新 Docker 列表'.tr,
-                    tooltip: '刷新 Docker 列表'.tr,
-                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                    onPressed:
-                        controller.current.loading.value ||
-                            controller.busy ||
-                            !widget.active
-                        ? null
-                        : () => unawaited(controller.refreshResources()),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      Expanded(child: _body()),
-    ],
+  Widget _list() => panelBody(
+    id: 'docker-manager',
+    icon: AppIcons.container,
+    title: 'Docker 管理'.tr,
+    refreshLabel: '刷新 Docker 列表'.tr,
+    body: _body(),
   );
 
-  Widget _heading() {
-    final title = Text(
-      'Docker 管理'.tr,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-    );
-    final controller = _controller;
-    if (controller == null) return title;
-    return LayoutBuilder(
-      builder: (_, constraints) => Obx(() {
-        final updated = controller.current.updatedAt.value;
-        final time = updated == null
-            ? null
-            : '${updated.hour.toString().padLeft(2, '0')}:${updated.minute.toString().padLeft(2, '0')}:${updated.second.toString().padLeft(2, '0')}';
-        final label = '更新于 @time'.trParams({'time': time ?? ''});
-        return Row(
-          children: [
-            Flexible(child: title),
-            if (time != null) ...[
-              const SizedBox(width: 8),
-              Semantics(
-                label: label,
-                excludeSemantics: true,
-                child: Text(
-                  constraints.maxWidth >= 200 ? label : time,
-                  key: const ValueKey('docker-manager-updated'),
-                  style: _secondaryStyle.copyWith(fontSize: 10),
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-    );
-  }
-
   Widget _body() {
-    final controller = _controller;
+    final controller = panelController;
     if (controller == null) {
       return _message('连接未就绪，暂无 Docker 信息'.tr);
     }
@@ -877,7 +786,7 @@ class _DockerManagerPanelState extends State<DockerManagerPanel>
     DockerManagerController controller,
     DockerResource resource,
   ) async {
-    if (!widget.active || controller != _controller) return;
+    if (!widget.active || controller != panelController) return;
     if (widget.onShowDetails case final show?) {
       show(
         controller.source,

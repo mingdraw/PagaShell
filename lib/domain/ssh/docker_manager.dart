@@ -146,13 +146,13 @@ class DockerResource {
     return hex.length <= 12 ? hex : hex.substring(0, 12);
   }
 
-  bool matches(String query) {
-    final term = query.trim().toLowerCase();
-    return term.isEmpty ||
-        id.toLowerCase().contains(term) ||
-        name.toLowerCase().contains(term) ||
-        fields.values.any((value) => value.toLowerCase().contains(term));
-  }
+  bool matches(String query) => matchesTerm(query.trim().toLowerCase());
+
+  bool matchesTerm(String term) =>
+      term.isEmpty ||
+      id.toLowerCase().contains(term) ||
+      name.toLowerCase().contains(term) ||
+      fields.values.any((value) => value.toLowerCase().contains(term));
 }
 
 /// 只在打开详情或手动刷新详情时读取。

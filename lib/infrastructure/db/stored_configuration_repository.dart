@@ -1,9 +1,12 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show protected;
+
 import '../../domain/entities/connection_configuration.dart';
 import '../../domain/entities/folder.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/entities/named_entry.dart';
 import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/repositories/configuration_repository.dart';
 import '../../domain/repositories/folder_repository.dart';
@@ -151,30 +154,29 @@ abstract class StoredConfigurationRepository
         final oldServices = {
           for (final item in current.services) item.id: item,
         };
-        final importedIds = incoming.identities.map((v) => v.id).toSet();
+        late final oldRefs = _secretRefCounts(current.identities);
+        Identity restoreIdentity(Identity item) {
+          final old = oldIdentities[item.id];
+          final ref = old?.secretRef;
+          // 共享的本机键不能被单项导入覆盖。文件中的引用键不能跨设备复用。
+          final String? target;
+          if (incoming.identitySecrets.containsKey(item.id)) {
+            target = ref != null && oldRefs[ref] == 1 ? ref : _newSecretRef();
+          } else {
+            target =
+                old?.authType == item.authType &&
+                    old?.serviceType == item.serviceType
+                ? ref
+                : null;
+          }
+          return item.secretRef == target
+              ? item
+              : item.copyWith(secretRef: target);
+        }
+
         final finalIdentities = <Identity>[
           for (final item in identityTree.items.cast<Identity>())
-            if (importedIds.contains(item.id))
-              item.copyWith(
-                secretRef: incoming.identitySecrets.containsKey(item.id)
-                    ? (current.identities.any(
-                            (i) =>
-                                i.id != item.id &&
-                                i.secretRef != null &&
-                                i.secretRef ==
-                                    oldIdentities[item.id]?.secretRef,
-                          )
-                          ? _newSecretRef()
-                          : oldIdentities[item.id]?.secretRef ??
-                                _newSecretRef())
-                    : oldIdentities[item.id]?.authType == item.authType &&
-                          oldIdentities[item.id]?.serviceType ==
-                              item.serviceType
-                    ? oldIdentities[item.id]?.secretRef
-                    : null,
-              )
-            else
-              item,
+            restoreIdentity(item),
         ];
         final merged = ConnectionConfiguration(
           serviceFolders: serviceTree.folders,
@@ -204,17 +206,12 @@ abstract class StoredConfigurationRepository
           for (final service in merged.services)
             servicePrivateKeySecretRef(service.id),
         };
-        final identityRefs = <String, Set<String>>{};
-        for (final item in finalIdentities) {
-          if (item.secretRef case final ref?) {
-            (identityRefs[ref] ??= {}).add(item.id);
-          }
-        }
+        final identityRefs = _secretRefCounts(finalIdentities);
         // 一个凭据键只能属于一个项目，避免文件中的 ID 间接覆盖其他凭据。
         for (final item in finalIdentities) {
           if (incoming.identitySecrets.containsKey(item.id) &&
               (hostRefs.contains(item.secretRef) ||
-                  identityRefs[item.secretRef]!.length != 1)) {
+                  identityRefs[item.secretRef] != 1)) {
             throw const ConfigurationException('配置文件内容无效或引用不完整');
           }
         }
@@ -257,35 +254,17 @@ abstract class StoredConfigurationRepository
             }
           }
         }
-        for (final folder in merged.identityFolders) {
-          await identityFolders.upsert(folder);
-        }
-        for (final item in merged.identities) {
-          await identities.upsert(item);
-        }
+        // 反转父子关系前先断开变更的旧上级，再按上级优先顺序写入。
         final oldGateways = {
           for (final item in current.gateways) item.id: item,
         };
-        for (final folder in merged.gatewayFolders) {
-          await gatewayFolders.upsert(folder);
-        }
-        for (final item in merged.gateways) {
-          final previous = oldGateways[item.id];
-          if (previous != null &&
-              previous.gatewayId != null &&
-              previous.gatewayId != item.gatewayId) {
-            await gateways.upsert(previous.copyWith(gatewayId: null));
-          }
-        }
-        for (final item in sortGatewaysParentsFirst(merged.gateways)) {
-          await gateways.upsert(item);
-        }
-        for (final folder in merged.serviceFolders) {
-          await serviceFolders.upsert(folder);
-        }
-        for (final item in merged.services) {
-          await services.upsert(item);
-        }
+        await writeMergedMetadata(merged, [
+          for (final item in merged.gateways)
+            if (oldGateways[item.id] case final old?
+                when old.gatewayId != null && old.gatewayId != item.gatewayId)
+              old.copyWith(gatewayId: null),
+          ...sortGatewaysParentsFirst(merged.gateways),
+        ]);
       });
     } on Object {
       var restored = true;
@@ -315,6 +294,28 @@ abstract class StoredConfigurationRepository
       throw const ConfigurationException('配置导入失败，请检查文件或解锁钥匙串后重试');
     }
   }
+
+  /// 仅在合并事务内完成分组、引用和整棵网关树的校验后调用。
+  @protected
+  Future<void> writeMergedMetadata(
+    ConnectionConfiguration merged,
+    List<Host> gatewayWrites,
+  ) async {
+    await Future.forEach(merged.identityFolders, identityFolders.upsert);
+    await Future.forEach(merged.identities, identities.upsert);
+    await Future.forEach(merged.gatewayFolders, gatewayFolders.upsert);
+    await Future.forEach(gatewayWrites, gateways.upsert);
+    await Future.forEach(merged.serviceFolders, serviceFolders.upsert);
+    await Future.forEach(merged.services, services.upsert);
+  }
+}
+
+Map<String, int> _secretRefCounts(List<Identity> identities) {
+  final counts = <String, int>{};
+  for (final item in identities) {
+    if (item.secretRef case final ref?) counts[ref] = (counts[ref] ?? 0) + 1;
+  }
+  return counts;
 }
 
 String _newSecretRef() {
@@ -326,15 +327,14 @@ String _newSecretRef() {
   return 'sec-import-$suffix';
 }
 
-typedef _Tree = ({List<Folder> folders, List<Object> items});
-typedef _Entry = ({
-  String id,
-  String name,
-  String? parent,
-  int order,
-  bool folder,
-  Object value,
-});
+typedef _Tree = ({List<Folder> folders, List<NamedEntry> items});
+
+String? _parentOf(NamedEntry item) => switch (item) {
+  Folder() => item.parentId,
+  Host() => item.folderId,
+  Identity() => item.folderId,
+  _ => throw const FormatException(),
+};
 
 /// 导入项保留文件中的混合排序，本机独有项放在对应同级末尾。同名不同 ID 保留两份。
 ///
@@ -342,9 +342,9 @@ typedef _Entry = ({
 /// 在不引入目录循环的前提下沿用其本机目录，避免单项导入把共享凭证/网关移出原文件夹。
 _Tree _mergeTree(
   List<Folder> oldFolders,
-  List<Object> oldItems,
+  List<NamedEntry> oldItems,
   List<Folder> newFolders,
-  List<Object> newItems, {
+  List<NamedEntry> newItems, {
   bool preserveExistingRootParent = false,
 }) {
   var incomingFolders = newFolders;
@@ -376,17 +376,9 @@ _Tree _mergeTree(
         else
           folder,
     ];
-    final oldItemParent = <String, String?>{};
-    for (final item in oldItems) {
-      switch (item) {
-        case final Host value:
-          oldItemParent[value.id] = value.folderId;
-        case final Identity value:
-          oldItemParent[value.id] = value.folderId;
-        default:
-          throw const FormatException();
-      }
-    }
+    final oldItemParent = {
+      for (final item in oldItems) item.id: _parentOf(item),
+    };
     bool hasFolder(String? folderId) =>
         folderId != null &&
         (oldFolderById.containsKey(folderId) ||
@@ -404,43 +396,19 @@ _Tree _mergeTree(
         },
     ];
   }
-  _Entry entry(Object value) => switch (value) {
-    Folder() => (
-      id: value.id,
-      name: value.name,
-      parent: value.parentId,
-      order: value.sortOrder,
-      folder: true,
-      value: value,
-    ),
-    Host() => (
-      id: value.id,
-      name: value.name,
-      parent: value.folderId,
-      order: value.sortOrder,
-      folder: false,
-      value: value,
-    ),
-    Identity() => (
-      id: value.id,
-      name: value.name,
-      parent: value.folderId,
-      order: value.sortOrder,
-      folder: false,
-      value: value,
-    ),
-    _ => throw const FormatException(),
-  };
-  final imported = [...incomingFolders, ...incomingItems].map(entry).toList();
-  final ids = imported.map((v) => (v.folder, v.id)).toSet();
-  final remaining = [
-    ...oldFolders,
-    ...oldItems,
-  ].map(entry).where((v) => !ids.contains((v.folder, v.id))).toList();
-  int compare(_Entry a, _Entry b) {
-    final order = a.order.compareTo(b.order);
+  final imported = <NamedEntry>[...incomingFolders, ...incomingItems];
+  // 三类实体均按类型和 ID 判等，文件夹与同 ID 的内容互不覆盖。
+  final replacements = imported.toSet();
+  final remaining = <NamedEntry>[
+    for (final folder in oldFolders)
+      if (!replacements.contains(folder)) folder,
+    for (final item in oldItems)
+      if (!replacements.contains(item)) item,
+  ];
+  int compare(NamedEntry a, NamedEntry b) {
+    final order = a.sortOrder.compareTo(b.sortOrder);
     if (order != 0) return order;
-    if (a.folder != b.folder) return a.folder ? -1 : 1;
+    if ((a is Folder) != (b is Folder)) return a is Folder ? -1 : 1;
     final name = a.name.compareTo(b.name);
     return name == 0 ? a.id.compareTo(b.id) : name;
   }
@@ -449,34 +417,35 @@ _Tree _mergeTree(
   remaining.sort(compare);
   final names = <(String?, bool), Set<String>>{};
   for (final item in remaining) {
-    (names[(item.parent, item.folder)] ??= {}).add(item.name);
+    (names[(_parentOf(item), item is Folder)] ??= {}).add(item.name);
   }
   final orders = <String?, int>{};
   final folders = <Folder>[];
-  final items = <Object>[];
-  void append(_Entry item, {required bool rename}) {
+  final items = <NamedEntry>[];
+  void append(NamedEntry item, {required bool rename}) {
+    final parent = _parentOf(item);
     var name = item.name;
-    final taken = names[(item.parent, item.folder)] ??= {};
     if (rename) {
+      final taken = names[(parent, item is Folder)] ??= {};
       var suffix = 2;
-      while (taken.contains(name)) {
+      while (!taken.add(name)) {
         name = '${item.name} ($suffix)';
         suffix++;
       }
-      taken.add(name);
     }
-    final order = orders.update(
-      item.parent,
-      (value) => value + 1,
-      ifAbsent: () => 0,
-    );
-    switch (item.value) {
-      case final Folder value:
-        folders.add(value.copyWith(name: name, sortOrder: order));
-      case final Host value:
-        items.add(value.copyWith(name: name, sortOrder: order));
-      case final Identity value:
-        items.add(value.copyWith(name: name, sortOrder: order));
+    final order = orders[parent] = (orders[parent] ?? -1) + 1;
+    if (order != item.sortOrder || name != item.name) {
+      item = switch (item) {
+        Folder() => item.copyWith(name: name, sortOrder: order),
+        Host() => item.copyWith(name: name, sortOrder: order),
+        Identity() => item.copyWith(name: name, sortOrder: order),
+        _ => throw const FormatException(),
+      };
+    }
+    if (item is Folder) {
+      folders.add(item);
+    } else {
+      items.add(item);
     }
   }
 

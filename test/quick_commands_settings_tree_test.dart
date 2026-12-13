@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/terminal/quick_command.dart';
 import 'package:pagashell/presentation/settings/quick_commands_settings_section.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
@@ -14,6 +15,109 @@ void main() {
     Get.locale = null;
     Get.fallbackLocale = null;
     Get.clearTranslations();
+  });
+
+  testWidgets('长分组折叠时不挂载指令，展开后可跳到末行，内容变更及缩短列表后仍能操作', (tester) async {
+    tester.view.physicalSize = const Size(580, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final settings = Get.put(
+      SettingsController(
+        repository: InMemorySettingsRepository(
+          customQuickCommandGroups: [
+            QuickCommandCategory(
+              id: 'long',
+              title: '数据维护',
+              commands: [
+                for (var i = 0; i < 512; ++i)
+                  QuickCommand(
+                    id: 'q$i',
+                    command: 'echo $i ',
+                    summary: '',
+                    isBuiltIn: false,
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+    await settings.ready;
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: shadcn.Scaffold(
+          child: MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.linear(1.25)),
+            child: CustomScrollView(
+              controller: scroll,
+              slivers: const [QuickCommandsSettingsSection()],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final first = find.byKey(const ValueKey('settings-quick-cmd-edit-q0'));
+    final last = find.byKey(const ValueKey('settings-quick-cmd-edit-q511'));
+    final all = find.byKey(
+      const ValueKey('settings-quick-commands-toggle-all'),
+    );
+    expect(first, findsNothing);
+    await tester.tap(all);
+    await tester.pumpAndSettle();
+    expect(first.hitTestable(), findsOneWidget);
+    expect(last, findsNothing);
+    Future<void> bottom() async {
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(last.hitTestable(), findsOneWidget);
+      expect(first, findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+
+    await bottom();
+    final summary = '这是较长的用途说明' * 16;
+    await settings.updateQuickCommand(
+      'long',
+      'q511',
+      command: 'echo ${'abc' * 120} ',
+      summary: summary,
+    );
+    await tester.pumpAndSettle();
+    await bottom();
+    expect(find.text(summary), findsOneWidget);
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('settings-quick-cmd-input'));
+    await tester.enterText(input, 'echo last ');
+    await tester.tap(find.byKey(const ValueKey('settings-quick-cmd-save')));
+    await tester.pumpAndSettle();
+    expect(
+      settings.customQuickCommandGroups.single.commands.last.command,
+      'echo last ',
+    );
+    final group = settings.customQuickCommandGroups.single;
+    settings.customQuickCommandGroups.assignAll([
+      group.copyWith(commands: group.commands.take(25).toList()),
+    ]);
+    await tester.pumpAndSettle();
+    await settings.deleteQuickCommand('long', 'q24');
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('settings-quick-cmd-edit-q23')).hitTestable(),
+      findsOneWidget,
+    );
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(all);
+    await tester.pumpAndSettle();
+    expect(first, findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('Tree 组件支持按分组展开折叠、全部折叠/展开、拖拽排序及拖入折叠分组', (tester) async {
@@ -48,11 +152,15 @@ void main() {
     );
 
     await tester.pumpWidget(
-      const ShadcnTestApp(
+      ShadcnTestApp(
         home: shadcn.Scaffold(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.all(16),
-            child: QuickCommandsSettingsSection(),
+          child: CustomScrollView(
+            slivers: const [
+              SliverPadding(
+                padding: EdgeInsets.all(16),
+                sliver: QuickCommandsSettingsSection(),
+              ),
+            ],
           ),
         ),
       ),
@@ -74,7 +182,7 @@ void main() {
 
     // 1) 自定义分组默认折叠，顶栏按钮显示「全部展开」。
     expect(find.text('全部展开'), findsOneWidget);
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
     final treeItemFocusContext = tester.element(
       find.descendant(
         of: groupATreeItem,
@@ -120,7 +228,7 @@ void main() {
       find.descendant(of: groupATreeItem, matching: find.text('分组 A')),
     );
     await tester.pumpAndSettle();
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
     for (final outline in tester.widgetList<shadcn.FocusOutline>(
       find.descendant(
         of: groupATreeItem,
@@ -142,7 +250,7 @@ void main() {
     await tester.tap(toggleAll);
     await tester.pumpAndSettle();
     expect(find.text('全部展开'), findsOneWidget);
-    expect(tester.getSize(cmd1TreeItem).height, 0);
+    expect(cmd1TreeItem, findsNothing);
 
     await tester.tap(toggleAll);
     await tester.pumpAndSettle();

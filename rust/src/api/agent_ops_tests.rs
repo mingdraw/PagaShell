@@ -9,7 +9,7 @@ use russh::keys::PrivateKey;
 use russh::server;
 use std::sync::Arc;
 
-use crate::api::ssh::{ssh_authenticate, ssh_disconnect, ssh_handshake};
+use crate::api::ssh::{key_ops_exec, ssh_authenticate, ssh_disconnect, ssh_handshake};
 
 fn file_op(script: &str, arguments: &[&str], input: &[u8]) -> Output {
     let remote_command = file_command(script, arguments, false);
@@ -214,6 +214,16 @@ impl server::Handler for LoopbackExec {
         command: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if command == b"bounded" {
+            session.channel_success(channel)?;
+            session.data(channel, b"out".to_vec())?;
+            session.extended_data(channel, 1, b"err".to_vec())?;
+            session.extended_data(channel, 2, b"other".to_vec())?;
+            session.exit_status_request(channel, 7)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         self.channels
             .insert(channel, (command == b"fixture", Vec::new()));
         session.channel_success(channel)?;
@@ -247,6 +257,7 @@ impl server::Handler for LoopbackExec {
             session.eof(channel)?;
             session.close(channel)?;
         } else {
+            session.data(channel, b"waiting".to_vec())?;
             let _ = self.ready.send(());
         }
         Ok(())
@@ -267,9 +278,12 @@ impl server::Handler for LoopbackExec {
     }
 }
 
-#[tokio::test]
-async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel() {
-    let (ready, mut started) = tokio::sync::mpsc::unbounded_channel();
+async fn loopback_exec() -> (
+    u32,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (ready, started) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -305,6 +319,64 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
     )
     .await
     .unwrap();
+    (session, started, server)
+}
+
+#[tokio::test]
+async fn bounded_channels_count_all_streams_and_preserve_exit_and_errors() {
+    let (session, _, server) = loopback_exec().await;
+    let keys = |limit| key_ops_exec(session, "bounded".into(), Duration::from_secs(2), limit);
+    let profile = |limit| read_only_exec(session, "bounded".into(), &PROFILE_POLICY, limit);
+    let captured = keys(11).await.unwrap();
+    assert_eq!(captured.stdout, b"out");
+    assert_eq!(captured.stderr, b"err");
+    assert_eq!(captured.exit_code, 7);
+    assert_eq!(profile(11).await.unwrap(), (b"out".to_vec(), 7));
+    assert_eq!(
+        keys(10).await.err().unwrap().to_string(),
+        "远端返回数据过大，已中止操作"
+    );
+    assert_eq!(
+        profile(10).await.unwrap_err().to_string(),
+        PROFILE_POLICY.too_large
+    );
+    let timeout = key_ops_exec(session, "no reply".into(), Duration::from_millis(100), 11);
+    assert_eq!(timeout.await.err().unwrap().to_string(), "远端密钥操作超时");
+    assert_eq!(keys(11).await.unwrap().stdout, b"out");
+    ssh_disconnect(session).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn streaming_flushes_before_exit_and_stops_on_closed_sink() {
+    let (session, _, server) = loopback_exec().await;
+    let events = Mutex::new(Vec::new());
+    let emit = |event: SshExecEvent| {
+        events.lock().unwrap().push((event.kind, event.data));
+        false
+    };
+    let mut batcher = ExecBatcher::new(&emit);
+    let result = run_channel(
+        session,
+        "fixture waits".into(),
+        &[],
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        ChannelOutput::Stream(&mut batcher),
+    )
+    .await;
+    assert!(matches!(result, ChannelExit::Cancelled));
+    assert_eq!(
+        *events.lock().unwrap(),
+        [("stdout".into(), "waiting".into())]
+    );
+    ssh_disconnect(session).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel() {
+    let (session, mut started, server) = loopback_exec().await;
     let (registered, token) = ExecRegistration::register(session, 456).unwrap();
     let hanging = tokio::spawn(async move {
         run_channel(
@@ -313,7 +385,7 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
             &[],
             Duration::from_secs(8),
             &token,
-            |_, _| true,
+            ChannelOutput::Capture(&mut |_, _| true),
         )
         .await
     });
@@ -339,10 +411,10 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
         "测试 stdin\n".as_bytes(),
         Duration::from_secs(2),
         &CancellationToken::new(),
-        |stderr, bytes| {
+        ChannelOutput::Capture(&mut |stderr, bytes| {
             output[usize::from(stderr)].extend_from_slice(bytes);
             true
-        },
+        }),
     )
     .await;
     assert!(matches!(result, ChannelExit::Status(7)));
@@ -355,7 +427,7 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
         &[],
         Duration::from_millis(100),
         &CancellationToken::new(),
-        |_, _| true,
+        ChannelOutput::Capture(&mut |_, _| true),
     )
     .await;
     assert!(matches!(timeout_result, ChannelExit::Timeout));

@@ -10,99 +10,16 @@ import '../../application/ai/agent_controller.dart';
 import '../../application/session/session.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
 import 'agent_input_controller.dart';
 
-class _MentionOption {
-  const _MentionOption({
-    required this.id,
-    required this.label,
-    required this.detail,
-    required this.icon,
-    required this.selected,
-    required this.onSelected,
-  });
-  final String id;
-  final String label;
-  final String detail;
-  final AppIcons icon;
-  final bool selected;
-  final VoidCallback onSelected;
-}
-
-class _MentionGroup {
-  const _MentionGroup(this.id, this.label, this.options);
-  final String id;
-  final String label;
-  final List<_MentionOption> options;
-}
-
-class _MentionOptionRow extends StatefulWidget {
-  const _MentionOptionRow({
-    required this.option,
-    required this.highlighted,
-    required this.onHover,
-    super.key,
-  });
-
-  final _MentionOption option;
-  final bool highlighted;
-  final VoidCallback onHover;
-
-  @override
-  State<_MentionOptionRow> createState() => _MentionOptionRowState();
-}
-
-class _MentionOptionRowState extends State<_MentionOptionRow> {
-  @override
-  void didUpdateWidget(covariant _MentionOptionRow oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!oldWidget.highlighted && widget.highlighted) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && widget.highlighted) {
-          unawaited(Scrollable.ensureVisible(context));
-        }
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final option = widget.option;
-    return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(
-        child: Text('${option.label}\n${option.detail}'),
-      ),
-      child: ExcludeFocus(
-        child: MouseRegion(
-          onEnter: (_) => widget.onHover(),
-          child: shadcn.SelectedButton(
-            key: ValueKey('agent-mention-${option.id}'),
-            value: widget.highlighted,
-            alignment: Alignment.centerLeft,
-            onChanged: (_) => option.onSelected(),
-            child: Row(
-              children: [
-                AppIcon(
-                  option.selected ? AppIcons.check : option.icon,
-                  size: 15,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    option.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
+typedef _MentionOption = ({
+  Session session,
+  String label,
+  String reference,
+  bool selected,
+});
 
 /// @ 和 + 共用按来源分组的弹层；连接句柄只由用户选择，保留输入焦点。
 class AgentSessionInput extends StatefulWidget {
@@ -133,7 +50,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   static final _termsPattern = RegExp(r'\s+');
 
   final _popover = shadcn.OverlayController();
-  final _groups = ValueNotifier<List<_MentionGroup>>([]);
+  final _options = ValueNotifier<List<_MentionOption>>(const []);
+  final _scroll = ScrollController(keepScrollOffset: false);
   final _highlight = ValueNotifier<int>(-1);
   TextEditingValue? _lastValue;
   int? _dismissedMentionStart;
@@ -192,7 +110,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     widget.controller.removeListener(_referencesChanged);
     _referencesWorker.dispose();
     _popover.dispose();
-    _groups.dispose();
+    _options.dispose();
+    _scroll.dispose();
     _highlight.dispose();
     super.dispose();
   }
@@ -294,15 +213,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     );
   }
 
-  List<_MentionOption> get _options =>
-      _groups.value.expand((group) => group.options).toList();
-
-  void _chooseSession(Session session, String label) {
+  void _chooseSession(_MentionOption option) {
     final value = widget.controller.value;
     final query = _query(value);
     if (_composing(value) ||
         (query == null && !_requestedByButton(value)) ||
-        !widget.agent.canReferenceSession(session)) {
+        !widget.agent.canReferenceSession(option.session)) {
       return;
     }
     _buttonRequest = null;
@@ -311,8 +227,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
         ? value.selection
         : TextSelection.collapsed(offset: value.text.length);
     widget.controller.insertSession(
-      session,
-      label,
+      option.session,
+      option.reference,
       query == null
           ? TextRange(start: selection.start, end: selection.end)
           : TextRange(start: query.start, end: query.end),
@@ -321,14 +237,14 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   }
 
   void _accept() {
-    final options = _options;
+    final options = _options.value;
     if (options.isEmpty) return;
-    options[_highlight.value.clamp(0, options.length - 1)].onSelected();
+    _chooseSession(options[_highlight.value.clamp(0, options.length - 1)]);
   }
 
   void _enter() {
     if (_composing(widget.controller.value)) return;
-    if (_popover.hasOpenOverlay && _options.isNotEmpty) {
+    if (_popover.hasOpenOverlay && _options.value.isNotEmpty) {
       _accept();
     } else {
       _popover.close();
@@ -348,15 +264,26 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   }
 
   void _navigate(int direction) {
-    final options = _options;
-    if (options.isEmpty) return;
-    final previous = _highlight.value;
-    final index = previous < 0
-        ? direction > 0
-              ? 0
-              : options.length - 1
-        : (previous + direction) % options.length;
+    final count = _options.value.length;
+    if (count == 0) return;
+    final index = (_highlight.value + direction) % count;
     _highlight.value = index;
+    // 首尾循环时目标行还没挂载。列表用样例测量等高行，按实际滚动范围定位。
+    for (final position in _scroll.positions) {
+      if (!position.hasContentDimensions || position.maxScrollExtent <= 0) {
+        continue;
+      }
+      final height = position.viewportDimension;
+      final extent = (height + position.maxScrollExtent) / count;
+      final top = index * extent;
+      if (top < position.pixels) {
+        position.jumpTo(top);
+      } else if (top + extent > position.pixels + height) {
+        position.jumpTo(
+          (top + extent - height).clamp(0.0, position.maxScrollExtent),
+        );
+      }
+    }
   }
 
   Widget _popoverContent(BuildContext context) => TextFieldTapRegion(
@@ -367,199 +294,242 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
         theme: const shadcn.CardTheme(padding: EdgeInsets.all(6)),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxHeight: 240),
-          child: ListenableBuilder(
-            listenable: Listenable.merge([_groups, _highlight]),
-            builder: (context, _) {
-              var index = 0;
-              return SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final group in _groups.value) ...[
-                      Padding(
-                        key: ValueKey('agent-mention-group-${group.id}'),
-                        padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
-                        child: Text(
-                          group.label,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: shadcn.Theme.of(context)
-                                .colorScheme
-                                .mutedForeground,
-                          ),
-                        ),
-                      ),
-                      if (group.options.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.all(8),
-                          child: Text(
-                            '没有匹配的会话'.tr,
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                      for (final option in group.options)
-                        _option(option, index++),
-                    ],
-                  ],
+          child: ValueListenableBuilder(
+            valueListenable: _options,
+            builder: (context, options, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  key: const ValueKey('agent-mention-group-sessions'),
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
+                  child: Text(
+                    '会话'.tr,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: shadcn.Theme.of(context)
+                          .colorScheme
+                          .mutedForeground,
+                    ),
+                  ),
                 ),
-              );
-            },
+                if (options.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      '没有匹配的会话'.tr,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: ExcludeFocus(
+                      child: ListView.builder(
+                        key: ObjectKey(options),
+                        controller: _scroll,
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        prototypeItem: _button(null, false),
+                        itemCount: options.length,
+                        itemBuilder: (context, index) =>
+                            _option(options[index], index, options.length),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
     ),
   );
 
-  Widget _option(_MentionOption option, int index) => _MentionOptionRow(
-    key: ValueKey(option.id),
-    option: option,
-    highlighted: index == _highlight.value,
-    onHover: () => _highlight.value = index,
+  Widget _option(_MentionOption option, int index, int count) => shadcn.Tooltip(
+    tooltip: (_) => shadcn.TooltipContainer(
+      child: Text('${option.label}\n${option.session.host.address}'),
+    ),
+    child: MouseRegion(
+      onEnter: (_) => _highlight.value = index,
+      child: AppIndexedSelection(
+        selection: _highlight,
+        index: index,
+        itemCount: count,
+        builder: (context, highlighted) => _button(option, highlighted),
+      ),
+    ),
   );
 
-  @override
-  Widget build(
-    BuildContext context,
-  ) => ValueListenableBuilder<TextEditingValue>(
-    valueListenable: widget.controller,
-    builder: (context, value, _) => Obx(() {
-      final agent = widget.agent;
-      final query = _query(value);
-      final terms = (query?.query ?? '')
-          .split(_termsPattern)
-          .where((term) => term.isNotEmpty)
-          .toList();
-      final byButton = _requestedByButton(value);
-      final allSessions = agent.selectableSessions;
-      final sessions = query == null && !byButton
-          ? <Session>[]
-          : allSessions.where((session) {
-              final searchable = '${session.title} ${session.host.address}'
-                  .toLowerCase();
-              return terms.every(searchable.contains);
-            }).toList();
-      final selected = agent.selectedSessions.toList();
-      String label(Session session) =>
-          '${session.title} · ${session.kind == SessionKind.remoteDesktop ? '远程桌面'.tr : '终端'.tr}';
-      String displayLabel(Session session) =>
-          allSessions.where((item) => label(item) == label(session)).length > 1
-          ? '${label(session)} · ${allSessions.takeWhile((item) => item.id != session.id).where((item) => label(item) == label(session)).length + 1}'
-          : label(session);
-      bool isSelected(Session session) =>
-          selected.any((item) => item.id == session.id);
-      final identities = <Object?>[
-        query,
-        byButton,
-        for (final session in sessions)
-          (
-            session.id,
-            session.engineSession,
-            session.terminal,
-            session.desktopSession,
-            displayLabel(session),
-            session.host.address,
-            isSelected(session),
-          ),
-        '会话'.tr,
-      ];
-      if (_lastValue != value || !listEquals(_lastOptions, identities)) {
-        _lastValue = value;
-        _lastOptions = identities;
-        final revision = ++_revision;
-        final groups = [
-          _MentionGroup('sessions', '会话'.tr, [
-            for (var i = 0; i < sessions.length; i++)
-              _MentionOption(
-                id: sessions[i].id,
-                label: displayLabel(sessions[i]),
-                detail: sessions[i].host.address,
-                icon: AppIcons.forServiceType(sessions[i].host.serviceType),
-                selected: isSelected(sessions[i]),
-                onSelected: () => _chooseSession(
-                  sessions[i],
-                  allSessions
-                              .where((item) => item.title == sessions[i].title)
-                              .length >
-                          1
-                      ? displayLabel(sessions[i])
-                      : sessions[i].title,
-                ),
+  Widget _button(_MentionOption? option, bool highlighted) =>
+      shadcn.SelectedButton(
+        key: option == null
+            ? null
+            : ValueKey('agent-mention-${option.session.id}'),
+        value: highlighted,
+        alignment: Alignment.centerLeft,
+        onChanged: option == null ? null : (_) => _chooseSession(option),
+        child: Row(
+          children: [
+            if (option == null)
+              const SizedBox.square(dimension: 15)
+            else
+              AppIcon(
+                option.selected
+                    ? AppIcons.check
+                    : AppIcons.forServiceType(option.session.host.serviceType),
+                size: 15,
               ),
-          ]),
-        ];
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || revision != _revision) return;
-          _highlight.value = groups.any((group) => group.options.isNotEmpty)
-              ? 0
-              : -1;
-          _groups.value = groups;
-          _syncPopover();
-        });
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                option?.label ?? ' ',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      );
+
+  List<_MentionOption> _search(
+    List<Session> sessions,
+    Set<String> selected,
+    String query,
+  ) {
+    final terms = query
+        .split(_termsPattern)
+        .where((term) => term.isNotEmpty)
+        .toList();
+    final titles = <String, int>{}, counts = <String, int>{};
+    final matches = <(Session, String, int)>[];
+    final desktop = '远程桌面'.tr;
+    final terminal = '终端'.tr;
+    // 序号按全部可用会话计算，按地址筛选后仍能准确引用同名项。
+    for (final session in sessions) {
+      final title = session.title;
+      final label =
+          '$title · ${session.kind == SessionKind.remoteDesktop ? desktop : terminal}';
+      titles[title] = (titles[title] ?? 0) + 1;
+      final ordinal = counts[label] = (counts[label] ?? 0) + 1;
+      if (terms.isEmpty ||
+          terms.every(
+            '$title ${session.host.address}'.toLowerCase().contains,
+          )) {
+        matches.add((session, label, ordinal));
       }
-      return ListenableBuilder(
-        listenable: _popover,
-        builder: (context, _) => CallbackShortcuts(
-          bindings: {
-            if (!_composing(value)) ...{
-              const SingleActivator(LogicalKeyboardKey.enter): _enter,
-              const SingleActivator(LogicalKeyboardKey.numpadEnter): _enter,
-              const SingleActivator(LogicalKeyboardKey.enter, shift: true):
-                  _newline,
-              const SingleActivator(
-                LogicalKeyboardKey.numpadEnter,
-                shift: true,
-              ): _newline,
-              if (_popover.hasOpenOverlay) ...{
-                const SingleActivator(LogicalKeyboardKey.tab): _accept,
-                const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-                    _navigate(1),
-                const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-                    _navigate(-1),
-                const SingleActivator(LogicalKeyboardKey.escape):
-                    _dismissPopover,
+    }
+    return matches.map((match) {
+      final (session, label, ordinal) = match;
+      final display = counts[label]! > 1 ? '$label · $ordinal' : label;
+      return (
+        session: session,
+        label: display,
+        reference: titles[session.title]! > 1 ? display : session.title,
+        selected: selected.contains(session.id),
+      );
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: widget.controller,
+        builder: (context, value, _) => Obx(() {
+          final agent = widget.agent;
+          final query = _query(value);
+          final byButton = _requestedByButton(value);
+          final selected = agent.selectedSessions();
+          final sessions = query == null && !byButton
+              ? const <Session>[]
+              : agent.selectableSessions;
+          final identities = <Object?>[
+            query,
+            byButton,
+            // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
+            for (final session in sessions) ObjectKey(session),
+            for (final session in selected) session.id,
+            '会话'.tr,
+          ];
+          if (_lastValue != value || !listEquals(_lastOptions, identities)) {
+            _lastValue = value;
+            _lastOptions = identities;
+            final revision = ++_revision;
+            final options = sessions.isEmpty
+                ? const <_MentionOption>[]
+                : _search(sessions, {
+                    for (final session in selected) session.id,
+                  }, query?.query ?? '');
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || revision != _revision) return;
+              _highlight.value = options.isEmpty ? -1 : 0;
+              _options.value = options;
+              _syncPopover();
+            });
+          }
+          return ListenableBuilder(
+            listenable: _popover,
+            builder: (context, _) => CallbackShortcuts(
+              bindings: {
+                if (!_composing(value)) ...{
+                  const SingleActivator(LogicalKeyboardKey.enter): _enter,
+                  const SingleActivator(LogicalKeyboardKey.numpadEnter): _enter,
+                  const SingleActivator(LogicalKeyboardKey.enter, shift: true):
+                      _newline,
+                  const SingleActivator(
+                    LogicalKeyboardKey.numpadEnter,
+                    shift: true,
+                  ): _newline,
+                  if (_popover.hasOpenOverlay) ...{
+                    const SingleActivator(LogicalKeyboardKey.tab): _accept,
+                    const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+                        _navigate(1),
+                    const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+                        _navigate(-1),
+                    const SingleActivator(LogicalKeyboardKey.escape):
+                        _dismissPopover,
+                  },
+                },
               },
-            },
-          },
-          child: AppTextFormField(
-            key: const ValueKey('agent-input'),
-            controller: widget.controller,
-            focusNode: widget.focusNode,
-            maxLines: 4,
-            minLines: 2,
-            smartPunctuation: false,
-            decoration: AppInputDecoration(
-              hintText: '输入消息，@ 选择会话…'.tr,
-              footer: Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          AppIconButton.text(
-                            key: const ValueKey('agent-add-context'),
-                            density: shadcn.ButtonDensity.compact,
-                            semanticLabel: '添加上下文'.tr,
-                            icon: const AppIcon(AppIcons.plus, size: 15),
-                            onPressed: _composing(value) ? null : _openMentions,
+              child: AppTextFormField(
+                key: const ValueKey('agent-input'),
+                controller: widget.controller,
+                focusNode: widget.focusNode,
+                maxLines: 4,
+                minLines: 2,
+                smartPunctuation: false,
+                decoration: AppInputDecoration(
+                  hintText: '输入消息，@ 选择会话…'.tr,
+                  footer: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Expanded(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              AppIconButton.text(
+                                key: const ValueKey('agent-add-context'),
+                                density: shadcn.ButtonDensity.compact,
+                                semanticLabel: '添加上下文'.tr,
+                                icon: const AppIcon(AppIcons.plus, size: 15),
+                                onPressed: _composing(value)
+                                    ? null
+                                    : _openMentions,
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(child: widget.modeControls),
+                            ],
                           ),
-                          const SizedBox(width: 5),
-                          Expanded(child: widget.modeControls),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 6),
+                        widget.sendButton,
+                      ],
                     ),
-                    const SizedBox(width: 6),
-                    widget.sendButton,
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ),
+          );
+        }),
       );
-    }),
-  );
 }

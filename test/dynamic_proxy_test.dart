@@ -833,6 +833,47 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('长规则列表按需构建，筛选及新增末行后保留屏外草稿', (tester) async {
+    final host = _gateway.copyWith(
+      proxyConfig: ProxyConfig(
+        mode: ProxyMode.rule,
+        rules: [
+          for (var i = 0; i < 512; i++)
+            ProxyRule(type: ProxyRuleType.domainExact, value: 'rule-$i.test'),
+        ],
+      ),
+    );
+    final (_, _, sessions) = await pump(tester, host: host);
+    sessions.openProxy(host);
+    await tester.pumpAndSettle();
+    final fields = find.byKey(const ValueKey('proxy-rule-value'));
+    expect(fields.evaluate().length, inInclusiveRange(1, 64));
+    final filter = find.byKey(const ValueKey('proxy-rule-search'));
+    await tester.enterText(filter, 'rule-511.test');
+    await tester.pumpAndSettle();
+    expect(fields, findsOneWidget);
+    await tester.enterText(fields, 'last.test');
+    await tester.pump();
+    await tester.tap(find.text('添加规则'));
+    await tester.pumpAndSettle();
+    final added = tester.widget<AppTextFormField>(fields.last);
+    expect(added.controller.text, isEmpty);
+    final input = find.descendant(
+      of: fields.last,
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(input).focusNode.hasFocus, isTrue);
+    await tester.enterText(fields.last, 'new.test');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    final saved = await Get.find<GatewayController>().findSaved(host.id);
+    final rules = saved!.proxyConfig.rules;
+    expect(rules, hasLength(513));
+    expect(rules.first.value, 'rule-0.test');
+    expect(rules[511].value, 'last.test');
+    expect(rules.last.value, 'new.test');
+  });
+
   testWidgets('多规则支持筛选过滤（不丢隐藏规则）与批量编辑自动保存和热更新', (tester) async {
     final host = _gateway.copyWith(
       proxyConfig: ProxyConfig(
@@ -1792,6 +1833,58 @@ void main() {
     expect(engine.proxies.single.closed, isTrue);
     await sessions.closeAll();
     sessions.onClose();
+  });
+
+  test('批量关闭时其他标签独立释放，退出等待系统代理恢复并允许失败后重试', () async {
+    final engine = _Engine();
+    final gate = Completer<void>();
+    final backend = _SystemBackend()
+      ..restoreGate = gate
+      ..restoreFails = true;
+    final sessions = SessionController(
+      engine: engine,
+      systemProxy: DesktopSystemProxy(backend: backend),
+    );
+    addTearDown(sessions.onClose);
+    final id = sessions.openProxy(autoHost);
+    await sessions.startProxy(id, autoHost, gateway: route(autoHost));
+    const other = Host(id: 'other', name: 'Other', hostname: 'other.test');
+    final ordinary = sessions.openProxy(other);
+    await sessions.startProxy(ordinary, other, gateway: route(other));
+    final closing = sessions.requestTabClose(
+      [ordinary, id, id],
+      confirm: (list) async {
+        expect(list.map((s) => s.id), [id, ordinary]);
+        return true;
+      },
+    );
+    await Future<void>.delayed(Duration.zero);
+    var exited = false;
+    final exit = expectLater(
+      sessions.closeForExit(),
+      throwsA(isA<SystemProxyException>()),
+    ).then((_) => exited = true);
+    try {
+      await Future<void>.delayed(Duration.zero);
+      expect(exited, isFalse);
+      expect(backend.events, ['enable', 'restore']);
+      expect(engine.proxies.last.closed, isTrue);
+      expect(engine.proxies.first.closed, isFalse);
+      expect(sessions.sessions.single.id, id);
+      expect(sessions.activeSessionId.value, id);
+    } finally {
+      gate.complete();
+      await closing;
+      await exit;
+    }
+    expect(sessions.proxyNeedsCleanup(id), isTrue);
+    expect(sessions.sessions.single.id, id);
+    expect(engine.proxies.first.closed, isFalse);
+    backend.restoreFails = false;
+    await sessions.closeForExit();
+    expect(backend.events, ['enable', 'restore', 'restore']);
+    expect(engine.proxies.first.closed, isTrue);
+    expect(sessions.sessions, isEmpty);
   });
 
   testWidgets('确认关闭代理等待系统代理恢复，恢复失败保留监听和标签供重试', (tester) async {

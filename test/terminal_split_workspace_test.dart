@@ -587,8 +587,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(engine.sessions, hasLength(4));
       final divider = find.byKey(const ValueKey('terminal-side-panel-dragger'));
-      await tester.drag(divider, const Offset(600, 0));
+      final panel = find.byKey(const ValueKey('network-ports-panel'));
+      final width = tester.getSize(panel).width;
+      await tester.dragFrom(tester.getCenter(divider), const Offset(600, 0));
       await tester.pumpAndSettle();
+      expect(tester.getSize(panel).width, lessThan(width));
       expect(tester.takeException(), isNull);
       await _capture(
         tester,
@@ -1799,6 +1802,58 @@ void main() {
     expect(engine.sessions[1].closes, 1);
     expect(controller.tabs, hasLength(1));
     expect(tester.takeException(), isNull);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('后台连接失败等标签可见时显示，未选中的分屏和已访问的错误页正常保留', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    final first = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final original = tester.state<TerminalViewState>(
+      _terminal(controller, first),
+    );
+    final gate = Completer<void>();
+    engine.nextConnection = gate;
+    final opening = controller.splitTerminal(
+      first,
+      SessionSplitAxis.horizontal,
+    );
+    await tester.pump();
+    final split = controller.activeSessionId.value!;
+    expect(_pane(split), findsOneWidget);
+    controller.activate(first);
+    final other = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    gate.completeError(const SshEngineException('分屏连接失败'));
+    expect(await opening, split);
+    await tester.pumpAndSettle();
+    expect(controller.sessionById(split)?.phase, SessionPhase.failed);
+    final error = find.text('分屏连接失败', skipOffstage: false);
+    expect(error, findsNothing);
+
+    controller.activate(first);
+    await tester.pumpAndSettle();
+    expect(controller.activeSessionId.value, first);
+    expect(
+      find.descendant(of: _pane(split), matching: find.text('分屏连接失败')),
+      findsOneWidget,
+    );
+    expect(
+      tester.state<TerminalViewState>(_terminal(controller, first)),
+      same(original),
+    );
+    final displayed = tester.element(error);
+    controller.activate(other);
+    await tester.pumpAndSettle();
+    expect(tester.element(error), same(displayed));
+    controller.activate(split);
+    await tester.pumpAndSettle();
+    expect(tester.element(error), same(displayed));
+    await tester.tap(find.text('重试'.tr));
+    await tester.pumpAndSettle();
+    expect(error, findsNothing);
+    expect(_terminal(controller, split), findsOneWidget);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   });

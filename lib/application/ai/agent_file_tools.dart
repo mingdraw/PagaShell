@@ -34,7 +34,7 @@ class AgentFileChangeProposal {
   bool get createsFile => originalSha256 == null;
   late final String diffPreview = diff.toText(path, maxChars: 256 * 1024);
   late final String _archiveDiff = diff.toText(path);
-  String get terminalFallback => 'sudoedit -- ${_quotePath(path)}';
+  String get terminalFallback => 'sudoedit -- ${quotePosixPath(path)}';
   AgentArchivedFileChange? _archivedCache;
 
   void _invalidateArchive() => _archivedCache = null;
@@ -59,13 +59,6 @@ class AgentFileChangeProposal {
       );
 }
 
-String _quotePath(String path) => quotePosixPath(path);
-
-String _fileError(RemoteFileError error) => describeRemoteFileError(error);
-
-String _fileToolError(RemoteFileOpsException error, String path) =>
-    encodeRemoteFileToolError(error, path);
-
 extension _AgentFileOperations on AgentController {
   Future<RemoteTextSnapshot?> _readFileSnapshot(
     RemoteFileOpsSource source,
@@ -78,7 +71,7 @@ extension _AgentFileOperations on AgentController {
     AgentCommandProposal? review;
     if (sudo) {
       review = AgentCommandProposal(
-        command: 'sudo -n -- cat -- ${_quotePath(path)}',
+        command: 'sudo -n -- cat -- ${quotePosixPath(path)}',
         purpose: '以 sudo 读取远程文件',
         target: target,
         generation: generation,
@@ -100,7 +93,7 @@ extension _AgentFileOperations on AgentController {
       return snapshot;
     } on RemoteFileOpsException catch (error) {
       review?.sudoPasswordRequired.value = error.isSudoPasswordRequired;
-      review?.error.value = _fileError(error.error);
+      review?.error.value = describeRemoteFileError(error.error);
       rethrow;
     } finally {
       if (review != null) {
@@ -120,7 +113,7 @@ extension _AgentFileOperations on AgentController {
     AgentAccessMode mode,
   ) async {
     final path = call.arguments['path'];
-    if (!_validAgentPath(path)) return 'An absolute file path is required.';
+    if (!isValidAgentPath(path)) return 'An absolute file path is required.';
     final concretePath = path! as String;
     final source = _boundSession(target)?.engineSession;
     if (source is! RemoteFileOpsSource) {
@@ -148,7 +141,7 @@ extension _AgentFileOperations on AgentController {
         ),
       );
     } on RemoteFileOpsException catch (error) {
-      return _fileToolError(error, concretePath);
+      return encodeRemoteFileToolError(error, concretePath);
     }
   }
 
@@ -158,42 +151,28 @@ extension _AgentFileOperations on AgentController {
     int generation,
     AgentAccessMode mode,
   ) async {
-    final args = call.arguments;
-    final rawPath = args['path'];
-    final purpose = args['purpose'];
-    final content = args['content'];
-    final rawEdits = args['edits'];
-    final validation = args['validation_command'];
-    if (!_validAgentPath(rawPath) ||
-        purpose is! String ||
-        purpose.trim().isEmpty ||
-        purpose.length > 2000 ||
-        (content is String) == (rawEdits is List<dynamic>) ||
-        (validation != null &&
-            (validation is! String || !isAgentValidationCommand(validation)))) {
+    final edit = RemoteFileEdit.parse(call.arguments);
+    if (edit == null) {
       return 'Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation command. Nothing written.';
     }
-    final path = rawPath! as String;
+    final path = edit.path;
     final source = _boundSession(target)?.engineSession;
     if (source is! RemoteFileOpsSource) {
       return 'Remote configuration editing is unsupported.';
     }
-    if (validation != null && source is! SshExecSource) {
+    if (edit.validation != null && source is! SshExecSource) {
       return 'Validation is not available on this connection. Nothing written.';
     }
     final files = source as RemoteFileOpsSource;
-    final create = args['create_if_missing'] == true;
-    final parents = args['create_parent_dirs'] == true;
-    if (parents && !create) {
+    if (edit.parents && !edit.create) {
       return 'Parent directories can only be created with create_if_missing.';
     }
-    final explicitSudo = args['use_sudo'] == true;
-    final sudo =
-        explicitSudo ||
-        path.startsWith('/etc/') ||
-        path.startsWith('/private/etc/');
-    Future<RemoteTextSnapshot?> readPreview({required bool elevated}) =>
-        _readFileSnapshot(
+    final RemoteTextSnapshot? original;
+    final (String, UnifiedDiff)? change;
+    try {
+      original = await edit.readOriginal((elevated) async {
+        if (!_live(generation) || _boundSession(target) == null) return null;
+        return _readFileSnapshot(
           files,
           target,
           path,
@@ -201,81 +180,31 @@ extension _AgentFileOperations on AgentController {
           mode: mode,
           generation: generation,
         );
-    RemoteTextSnapshot? original;
-    try {
-      try {
-        original = await readPreview(elevated: explicitSudo);
-      } on RemoteFileOpsException catch (error) {
-        if (!sudo ||
-            explicitSudo ||
-            (error.error != RemoteFileError.failed &&
-                error.error != RemoteFileError.notFound) ||
-            !_live(generation)) {
-          rethrow;
-        }
-        // A protected system file can look absent without search permission.
-        // Obtain the approved elevated snapshot before treating it as new.
-        original = await readPreview(elevated: true);
+      });
+      if (!_live(generation) || _boundSession(target) == null) {
+        return _missingSshTarget;
       }
-      if (original == null) {
-        return 'File preview declined or cancelled. Nothing written.';
-      }
+      change = edit.prepare(original?.text);
+    } on InvalidRemoteEdit catch (error) {
+      return error.message;
     } on RemoteFileOpsException catch (error) {
-      if (!create || error.error != RemoteFileError.notFound) {
-        return _fileToolError(error, path);
-      }
+      return encodeRemoteFileToolError(error, path);
     }
-    if (!_live(generation) || _boundSession(target) == null) {
-      return _missingSshTarget;
-    }
-    String updated;
-    if (content is String) {
-      updated = content;
-    } else {
-      final edits = rawEdits! as List<dynamic>;
-      if (edits.isEmpty || edits.length > 32 || original == null) {
-        return 'Use 1–32 exact edits for an existing file, or content for a new file.';
-      }
-      final typed = <TextFileEdit>[];
-      for (final edit in edits) {
-        if (edit is! Map<String, dynamic> ||
-            edit['oldText'] is! String ||
-            edit['newText'] is! String) {
-          return 'Every edit needs exact oldText and newText strings. Nothing written.';
-        }
-        typed.add(
-          TextFileEdit(edit['oldText'] as String, edit['newText'] as String),
-        );
-      }
-      try {
-        updated = applyTextFileEdits(original.text, typed);
-      } on FormatException catch (error) {
-        return error.message;
-      }
-    }
-    if (_exceedsUtf8Limit(updated, 2 * 1024 * 1024)) {
-      return 'Configuration exceeds the 2 MiB limit.';
-    }
-    if (_containsSensitiveOutput(updated) ||
-        (original != null && _containsSensitiveOutput(original.text)) ||
-        hasSshControlCharacters(updated)) {
-      return 'Possible credentials, private key or nontext content. Nothing written.';
-    }
-    if (original?.text == updated) {
+    if (change == null) {
       return 'File already matches the proposed configuration. Nothing written.';
     }
-    final diff = UnifiedDiff.between(original?.text ?? '', updated);
+    final (updated, diff) = change;
     final proposal = AgentFileChangeProposal._(
       target: target,
       path: path,
-      purpose: _scrubAgentOutput(purpose),
+      purpose: scrubAgentOutput(edit.purpose),
       diff: diff,
       originalSha256: original?.sha256,
       content: updated,
-      createIfMissing: create,
-      createParentDirs: parents,
-      useSudo: sudo,
-      validationCommand: validation as String?,
+      createIfMissing: edit.create,
+      createParentDirs: edit.parents,
+      useSudo: edit.sudo,
+      validationCommand: edit.validation,
       generation: generation,
     );
     _addEntry(
@@ -312,10 +241,10 @@ extension _AgentFileOperations on AgentController {
         path,
         proposal._content!,
         expectedSha256: original?.sha256,
-        createIfMissing: create,
-        createParentDirs: parents,
+        createIfMissing: edit.create,
+        createParentDirs: edit.parents,
         backupSuffix: suffix,
-        useSudo: sudo,
+        useSudo: edit.sudo,
       );
       proposal.backupPath.value = result.backupPath;
       proposal._appliedSha256 = result.sha256;
@@ -327,14 +256,7 @@ extension _AgentFileOperations on AgentController {
           command,
           30,
         );
-        proposal.validationOutput.value = _truncateToolOutput(
-          [
-            checked.stdout,
-            checked.stderr,
-            checked.terminal.data,
-          ].where((value) => value.isNotEmpty).join('\n'),
-          maxChars: 8000,
-        );
+        proposal.validationOutput.value = checked.validationOutput;
         proposal.validationPassed.value = checked.success;
       }
       return jsonEncode({
@@ -352,13 +274,15 @@ extension _AgentFileOperations on AgentController {
       });
     } on RemoteFileOpsException catch (error) {
       proposal.state.value = AgentFileChangeState.failed;
-      proposal.error.value = _fileError(error.error);
+      proposal.error.value = describeRemoteFileError(error.error);
       proposal.sudoPasswordRequired.value = error.isSudoPasswordRequired;
-      return _fileToolError(error, path);
+      return encodeRemoteFileToolError(error, path);
     } on Object {
       proposal.state.value = AgentFileChangeState.failed;
-      proposal.error.value = _fileError(RemoteFileError.outcomeUnknown);
-      return _fileToolError(
+      proposal.error.value = describeRemoteFileError(
+        RemoteFileError.outcomeUnknown,
+      );
+      return encodeRemoteFileToolError(
         const RemoteFileOpsException(RemoteFileError.outcomeUnknown),
         path,
       );
@@ -428,10 +352,12 @@ extension _AgentFileOperations on AgentController {
       return true;
     } on RemoteFileOpsException catch (error) {
       proposal.sudoPasswordRequired.value = error.isSudoPasswordRequired;
-      proposal.error.value = _fileError(error.error);
+      proposal.error.value = describeRemoteFileError(error.error);
       return false;
     } on Object {
-      proposal.error.value = _fileError(RemoteFileError.outcomeUnknown);
+      proposal.error.value = describeRemoteFileError(
+        RemoteFileError.outcomeUnknown,
+      );
       return false;
     } finally {
       proposal.working.value = false;

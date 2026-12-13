@@ -9,6 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/host.dart';
@@ -1518,6 +1519,7 @@ class _RustEngineSession
     implements
         SshEngineSession,
         ResumableSftpSession,
+        TransferTargetSource,
         SftpPermissionsSource,
         SmallTextFileAccess,
         ServerStatusSource,
@@ -2085,6 +2087,10 @@ class _RustEngineSession
 
   /// 每个传输的进程内唯一 id，供取消指令定位 Rust 侧的取消标志。
   static int _nextTransferId = 1;
+
+  @override
+  Future<bool?> targetIsDir(String path) =>
+      _guard(() => rust.sftpTargetIsDir(sessionId: _sessionId, path: path));
 
   @override
   Future<List<SftpDirEntry>> listDir(String path) => _guard(() async {

@@ -1,9 +1,9 @@
 import 'dart:async';
-import 'dart:collection';
 
 import 'package:get/get.dart';
 
 import '../../domain/ssh/ssh_engine.dart';
+import 'directory_listing.dart';
 
 /// 每个文件传输标签独立的远程浏览状态；连接归会话所有。
 class SftpController extends GetxController {
@@ -17,8 +17,9 @@ class SftpController extends GetxController {
   final Future<SshEngineSession> Function()? reconnect;
   final cwd = ''.obs;
   final recentDirectories = <String>[].obs;
-  final _entries = Rx<List<SftpDirEntry>>(const []);
-  List<SftpDirEntry> get entries => _entries.value;
+  final _listing = DirectoryListing<SftpDirEntry>(const []).obs;
+  List<SftpDirEntry> get entries => _listing.value.sorted;
+  List<SftpDirEntry> get browserEntries => _listing.value.all;
   final loading = true.obs;
   final error = RxnString();
   final needsReconnect = false.obs;
@@ -189,16 +190,10 @@ class SftpController extends GetxController {
     try {
       final listed = await engine.listDir(path);
       if (_disposed || request != _request) return;
-      final result =
-          [
-            for (final entry in listed)
-              if (entry.name != '.' && entry.name != '..') entry,
-          ]..sort((a, b) {
-            if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
-            return a.name.compareTo(b.name);
-          });
       cwd.value = path;
-      _entries.value = UnmodifiableListView(result);
+      _listing.value = DirectoryListing(
+        listed.where((e) => e.name != '.' && e.name != '..'),
+      );
       if (recordRecent) recordRecentDirectory(path);
     } on Object catch (e) {
       if (_disposed || request != _request) return;
@@ -265,10 +260,9 @@ class SftpController extends GetxController {
         if (!current()) return null;
         if (e is SshEngineException && e.isConnectionClosed) {
           // 无法刷新失效连接，先从当前列表移除已确认成功的条目。
-          _entries.value = UnmodifiableListView([
-            for (final entry in entries)
-              if (!removed.contains(entry.name)) entry,
-          ]);
+          _listing.value = DirectoryListing(
+            browserEntries.where((entry) => !removed.contains(entry.name)),
+          );
           _recordError(e, '远程文件操作失败，请重试');
           return null;
         }

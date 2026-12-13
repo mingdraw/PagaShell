@@ -87,181 +87,177 @@ class UnifiedDiff {
     String updated, {
     int context = 3,
   }) {
-    final oldLines = _lines(original);
-    final newLines = _lines(updated);
+    RangeError.checkNotNegative(context, 'context');
+    if (original == updated) return UnifiedDiff._(const [], 0, 0);
+    // Trim whole matching lines before allocating strings for the change.
+    final firstBreak = original.indexOf('\n');
+    final singleLine = firstBreak < 0 || firstBreak == original.length - 1;
+    final common = singleLine && original.length == updated.length
+        ? 0
+        : min(original.length, updated.length);
     var prefix = 0;
-    while (prefix < oldLines.length &&
-        prefix < newLines.length &&
-        oldLines[prefix] == newLines[prefix]) {
-      prefix++;
+    var first = 0;
+    for (var i = 0; i < common; i++) {
+      final unit = original.codeUnitAt(i);
+      if (unit != updated.codeUnitAt(i)) break;
+      if (unit == 10) {
+        first = i + 1;
+        prefix++;
+      }
     }
-    var oldEnd = oldLines.length;
-    var newEnd = newLines.length;
-    while (oldEnd > prefix &&
-        newEnd > prefix &&
-        oldLines[oldEnd - 1] == newLines[newEnd - 1]) {
-      oldEnd--;
-      newEnd--;
+    var suffix = 0;
+    for (var i = 1; i <= common - first; i++) {
+      final a = original.length - i;
+      final b = updated.length - i;
+      if (original.codeUnitAt(a) != updated.codeUnitAt(b)) break;
+      if ((a == first || original.codeUnitAt(a - 1) == 10) &&
+          (b == first || updated.codeUnitAt(b - 1) == 10)) {
+        suffix = i;
+      }
     }
     final leading = max(0, prefix - context);
+    var before = first;
+    for (var i = leading; i < prefix; i++) {
+      before = before < 2 ? 0 : original.lastIndexOf('\n', before - 2) + 1;
+    }
+    final last = original.length - suffix;
     final lines = [
-      for (var i = leading; i < prefix; i++)
-        DiffLine(DiffLineKind.context, oldLines[i]),
+      for (final line in _lines(original, before, first))
+        DiffLine(DiffLineKind.context, line),
       ..._changes(
-        oldLines.sublist(prefix, oldEnd),
-        newLines.sublist(prefix, newEnd),
+        singleLine && last > first ? [original] : _lines(original, first, last),
+        _lines(updated, first, updated.length - suffix),
       ),
-      for (var i = oldEnd; i < min(oldEnd + context, oldLines.length); i++)
-        DiffLine(DiffLineKind.context, oldLines[i]),
+      for (final line in _lines(
+        original,
+        last,
+        original.length,
+        limit: context,
+      ))
+        DiffLine(DiffLineKind.context, line),
     ];
-    final ranges = <(int, int)>[];
+    final hunks = <DiffHunk>[];
     var added = 0;
     var removed = 0;
-    for (var i = 0; i < lines.length; i++) {
-      switch (lines[i].kind) {
-        case DiffLineKind.context:
-          continue;
-        case DiffLineKind.added:
-          added++;
-        case DiffLineKind.removed:
-          removed++;
+    var i = 0;
+    while (i < lines.length) {
+      if (lines[i].kind == DiffLineKind.context) {
+        i++;
+        continue;
       }
       final start = max(0, i - context);
-      final end = min(lines.length, i + context + 1);
-      if (ranges.isNotEmpty && start <= ranges.last.$2) {
-        ranges[ranges.length - 1] = (ranges.last.$1, end);
-      } else {
-        ranges.add((start, end));
+      final oldStart = leading + start - added + 1;
+      final newStart = leading + start - removed + 1;
+      var end = i;
+      // Changes with touching context belong to the same hunk.
+      while (i < lines.length && i - context <= end) {
+        switch (lines[i++].kind) {
+          case DiffLineKind.context:
+            continue;
+          case DiffLineKind.added:
+            added++;
+          case DiffLineKind.removed:
+            removed++;
+        }
+        end = min(lines.length, i + context);
       }
-    }
-    var oldStart = leading + 1;
-    var newStart = leading + 1;
-    var position = 0;
-    final hunks = <DiffHunk>[];
-    for (final (start, end) in ranges) {
-      while (position < start) {
-        final line = lines[position++];
-        if (line.kind != DiffLineKind.added) oldStart++;
-        if (line.kind != DiffLineKind.removed) newStart++;
-      }
-      final hunkLines = lines.sublist(start, end);
-      final oldCount = hunkLines
-          .where((line) => line.kind != DiffLineKind.added)
-          .length;
-      final newCount = hunkLines
-          .where((line) => line.kind != DiffLineKind.removed)
-          .length;
+      final oldCount = leading + end - added + 1 - oldStart;
+      final newCount = leading + end - removed + 1 - newStart;
       hunks.add(
         DiffHunk(
           oldCount == 0 ? oldStart - 1 : oldStart,
           newCount == 0 ? newStart - 1 : newStart,
           oldCount,
           newCount,
-          List.unmodifiable(hunkLines),
+          List.unmodifiable(lines.getRange(start, end)),
         ),
       );
-      position = end;
-      oldStart += oldCount;
-      newStart += newCount;
     }
     return UnifiedDiff._(List.unmodifiable(hunks), added, removed);
   }
 }
 
-List<String> _lines(String text) {
-  if (text.isEmpty) return const [];
+List<String> _lines(String text, int start, int end, {int? limit}) {
   final lines = <String>[];
-  var start = 0;
-  while (start < text.length) {
+  while (start < end && lines.length != limit) {
     final newline = text.indexOf('\n', start);
-    if (newline < 0) {
-      lines.add(text.substring(start));
-      break;
-    }
-    lines.add(text.substring(start, newline + 1));
-    start = newline + 1;
+    final next = newline < 0 ? end : newline + 1;
+    lines.add(text.substring(start, next));
+    start = next;
   }
   return lines;
 }
 
 const _maxMyersDistance = 1500;
 
-/// Myers O((M + N) * D) shortest edit script with line-hash prefiltering.
+/// Myers O((M + N) * D) shortest edit script.
 /// Falls back to a single remove/add block only when the edit distance itself
 /// exceeds [_maxMyersDistance], rather than failing on large files with small
 /// edits near both ends.
 Iterable<DiffLine> _changes(List<String> oldLines, List<String> newLines) {
   final m = oldLines.length;
   final n = newLines.length;
-  if (m == 0) {
-    return [for (final line in newLines) DiffLine(DiffLineKind.added, line)];
-  }
-  if (n == 0) {
-    return [for (final line in oldLines) DiffLine(DiffLineKind.removed, line)];
+  List<DiffLine> replaceAll() => [
+    for (final line in oldLines) DiffLine(DiffLineKind.removed, line),
+    for (final line in newLines) DiffLine(DiffLineKind.added, line),
+  ];
+  if (m == 0 ||
+      n == 0 ||
+      (m == 1 && n == 1) ||
+      (m - n).abs() > _maxMyersDistance) {
+    return replaceAll();
   }
   final maxD = min(m + n, _maxMyersDistance);
-  final offset = maxD;
-  final v = Int32List(2 * maxD + 1);
-  final oldHashes = Int32List(m);
-  for (var i = 0; i < m; i++) {
-    oldHashes[i] = oldLines[i].hashCode;
+  // Avoid repeatedly comparing long lines with the same prefix.
+  Int32List hashes(List<String> lines) {
+    final values = Int32List(lines.length);
+    for (var i = 0; i < lines.length; i++) {
+      values[i] = lines[i].hashCode;
+    }
+    return values;
   }
-  final newHashes = Int32List(n);
-  for (var j = 0; j < n; j++) {
-    newHashes[j] = newLines[j].hashCode;
-  }
+
+  late final oldHashes = hashes(oldLines);
+  late final newHashes = hashes(newLines);
+  // At distance d there are d+1 possible deletion counts. The other edits
+  // are insertions, so y = x + d - 2 * deletions.
+  bool insert(Int32List prev, int deletions) =>
+      deletions == 0 ||
+      (deletions < prev.length && prev[deletions - 1] < prev[deletions]);
   final trace = <Int32List>[];
-  var foundD = -1;
+  var prev = Int32List(1);
+  var deletions = -1;
+  search:
   for (var d = 0; d <= maxD; d++) {
-    for (var k = -d; k <= d; k += 2) {
-      final int startX;
-      if (k == -d || (k != d && v[offset + k - 1] < v[offset + k + 1])) {
-        startX = v[offset + k + 1];
-      } else {
-        startX = v[offset + k - 1] + 1;
-      }
-      var x = startX;
-      var y = x - k;
+    final next = Int32List(d + 1);
+    for (var i = 0; i <= d; i++) {
+      var x = insert(prev, i) ? prev[i] : prev[i - 1] + 1;
+      var y = x + d - 2 * i;
       while (x < m &&
           y < n &&
-          oldHashes[x] == newHashes[y] &&
+          (d < 8 || oldHashes[x] == newHashes[y]) &&
           oldLines[x] == newLines[y]) {
         x++;
         y++;
       }
-      v[offset + k] = x;
+      next[i] = x;
       if (x >= m && y >= n) {
-        foundD = d;
-        break;
+        deletions = i;
+        break search;
       }
     }
-    if (foundD >= 0) break;
-    final snapshot = Int32List(2 * d + 1);
-    snapshot.setRange(0, snapshot.length, v, offset - d);
-    trace.add(snapshot);
+    trace.add(next);
+    prev = next;
   }
-  if (foundD < 0) {
-    return [
-      for (final line in oldLines) DiffLine(DiffLineKind.removed, line),
-      for (final line in newLines) DiffLine(DiffLineKind.added, line),
-    ];
-  }
+  if (deletions < 0) return replaceAll();
   final reversed = <DiffLine>[];
   var x = m;
   var y = n;
-  for (var d = foundD; d > 0; d--) {
-    final prev = trace[d - 1];
-    final prevOffset = d - 1;
-    final k = x - y;
-    final int prevK;
-    if (k == -d ||
-        (k != d && prev[prevOffset + k - 1] < prev[prevOffset + k + 1])) {
-      prevK = k + 1;
-    } else {
-      prevK = k - 1;
-    }
-    final prevX = prev[prevOffset + prevK];
-    final prevY = prevX - prevK;
+  for (var d = trace.length - 1; d >= 0; d--) {
+    final row = trace[d];
+    if (!insert(row, deletions)) deletions--;
+    final prevX = row[deletions];
+    final prevY = prevX + d - 2 * deletions;
     while (x > prevX && y > prevY) {
       x--;
       y--;
@@ -275,10 +271,6 @@ Iterable<DiffLine> _changes(List<String> oldLines, List<String> newLines) {
       reversed.add(DiffLine(DiffLineKind.added, newLines[y]));
     }
   }
-  while (x > 0 && y > 0) {
-    x--;
-    y--;
-    reversed.add(DiffLine(DiffLineKind.context, oldLines[x]));
-  }
+  assert(x == 0 && y == 0); // Common prefix already trimmed.
   return reversed.reversed;
 }

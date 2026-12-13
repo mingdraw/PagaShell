@@ -1,20 +1,19 @@
-/// 本地目录条目。路径使用宿主平台格式，文件名不包含目录分隔符。
-class LocalFileEntry {
-  const LocalFileEntry({
-    required this.path,
-    required this.name,
-    required this.isDir,
-    required this.size,
-    this.modified,
-    this.isHidden = false,
-    this.isSymbolicLink = false,
-  });
+import 'file_entry.dart';
 
-  final String path;
-  final String name;
-  final bool isDir;
-  final int size;
-  final DateTime? modified;
+/// 本地目录条目。路径使用宿主平台格式，文件名不包含目录分隔符。
+class LocalFileEntry extends FileEntry {
+  const LocalFileEntry({
+    required super.path,
+    required super.name,
+    required super.isDir,
+    required super.size,
+    super.modified,
+    this.isHidden = false,
+    bool isSymbolicLink = false,
+  }) : super(isSymlink: isSymbolicLink);
+
   final bool isHidden;
-  final bool isSymbolicLink;
+  bool get isSymbolicLink => isSymlink;
+  @override
+  bool get visible => !isHidden && super.visible;
 }

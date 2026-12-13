@@ -32,14 +32,15 @@ class DriftFolderRepository implements FolderRepository {
   @override
   Future<void> upsert(Folder folder) => _db
       .into(_db.folders)
-      .insertOnConflictUpdate(
-        FoldersCompanion.insert(
-          id: folder.id,
-          name: folder.name,
-          parentId: Value(folder.parentId),
-          sortOrder: Value(folder.sortOrder),
-          isGateway: Value(gateways),
-        ),
+      .insertOnConflictUpdate(toRow(folder, gateways: gateways));
+
+  static FoldersCompanion toRow(Folder folder, {required bool gateways}) =>
+      FoldersCompanion.insert(
+        id: folder.id,
+        name: folder.name,
+        parentId: Value(folder.parentId),
+        sortOrder: Value(folder.sortOrder),
+        isGateway: Value(gateways),
       );
 
   @override

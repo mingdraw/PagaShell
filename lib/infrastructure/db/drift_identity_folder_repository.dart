@@ -23,16 +23,17 @@ class DriftIdentityFolderRepository implements IdentityFolderRepository {
   Future<List<Folder>> getAll() async =>
       (await _db.select(_db.identityFolders).get()).map(_toEntity).toList();
   @override
-  Future<void> upsert(Folder folder) => _db
-      .into(_db.identityFolders)
-      .insertOnConflictUpdate(
-        IdentityFoldersCompanion.insert(
-          id: folder.id,
-          name: folder.name,
-          parentId: Value(folder.parentId),
-          sortOrder: Value(folder.sortOrder),
-        ),
+  Future<void> upsert(Folder folder) =>
+      _db.into(_db.identityFolders).insertOnConflictUpdate(toRow(folder));
+
+  static IdentityFoldersCompanion toRow(Folder folder) =>
+      IdentityFoldersCompanion.insert(
+        id: folder.id,
+        name: folder.name,
+        parentId: Value(folder.parentId),
+        sortOrder: Value(folder.sortOrder),
       );
+
   @override
   Future<void> remove(String id) =>
       (_db.delete(_db.identityFolders)..where((row) => row.id.equals(id))).go();

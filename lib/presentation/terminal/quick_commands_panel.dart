@@ -39,9 +39,9 @@ class QuickCommandsPanel extends StatefulWidget {
 
 class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   final _search = TextEditingController();
-  final _tabsScroll = ScrollController();
   final _commandsScroll = ScrollController();
   String? _selectedCategoryId;
+  String _query = '';
 
   @override
   void initState() {
@@ -53,12 +53,14 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   void dispose() {
     _search.removeListener(_onSearchChanged);
     _search.dispose();
-    _tabsScroll.dispose();
     _commandsScroll.dispose();
     super.dispose();
   }
 
-  void _onSearchChanged() => setState(() {});
+  void _onSearchChanged() {
+    final query = _search.text.trim().toLowerCase();
+    if (_query != query) setState(() => _query = query);
+  }
 
   void _selectCategory(List<QuickCommandCategory> categories, int index) {
     if (index < 0 || index >= categories.length) return;
@@ -93,11 +95,7 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   Widget build(BuildContext context) {
     if (Get.isRegistered<SettingsController>()) {
       final settings = Get.find<SettingsController>();
-      return Obx(
-        () => _buildContent(
-          settings.customQuickCommandGroups.toList(growable: false),
-        ),
-      );
+      return Obx(() => _buildContent(settings.customQuickCommandGroups));
     }
     return _buildContent(const []);
   }
@@ -109,15 +107,11 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
       categories.indexWhere((item) => item.id == _selectedCategoryId),
     );
     final selectedCategory = categories[selectedIndex];
-    final query = _search.text.trim();
-    final searching = query.isNotEmpty;
-    final searchMatches = searching
-        ? QuickCommandCatalog.search(
-            query,
-            translate: (key) => key.tr,
-            sourceCategories: categories,
-          )
-        : const <QuickCommandMatch>[];
+    final searchMatches = QuickCommandCatalog.search(
+      _query,
+      translate: (key) => key.tr,
+      sourceCategories: categories,
+    );
 
     return ColoredBox(
       key: const ValueKey('quick-commands-panel'),
@@ -139,12 +133,10 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
                       customCount: customGroups.length,
                       selectedIndex: selectedIndex,
                       width: tabRailWidth,
-                      searching: searching,
                     ),
                     Expanded(
                       child: _commandsArea(
                         selectedCategory: selectedCategory,
-                        searching: searching,
                         searchMatches: searchMatches,
                       ),
                     ),
@@ -160,6 +152,7 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
 
   Widget _header(double width) {
     final targetLabel = widget.targetLabel;
+    final showTarget = targetLabel != null && width >= 440;
     return Container(
       key: const ValueKey('quick-commands-header'),
       height: 40,
@@ -192,25 +185,14 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
                     ),
                   ),
                 ),
-                if (targetLabel != null && width >= 440) ...[
+                if (showTarget || width >= 520) ...[
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
-                      '· $targetLabel',
-                      key: const ValueKey('quick-commands-target'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: AppTheme.terminalMutedForeground,
-                      ),
-                    ),
-                  ),
-                ] else if (width >= 520) ...[
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      '点击填入聚焦终端，悬停查看说明'.tr,
+                      showTarget ? '· $targetLabel' : '点击填入聚焦终端，悬停查看说明'.tr,
+                      key: showTarget
+                          ? const ValueKey('quick-commands-target')
+                          : null,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -266,129 +248,109 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
     required int customCount,
     required int selectedIndex,
     required double width,
-    required bool searching,
   }) => Container(
     key: const ValueKey('quick-commands-tabs'),
     width: width,
     decoration: const BoxDecoration(
       border: Border(right: BorderSide(color: AppTheme.terminalBorder)),
     ),
-    child: SingleChildScrollView(
-      controller: _tabsScroll,
+    child: ListView.builder(
+      primary: false,
       padding: const EdgeInsets.all(6),
-      child: shadcn.TabContainer(
-        selected: searching ? -1 : selectedIndex,
-        onSelect: (index) => _selectCategory(categories, index),
-        builder: (context, children) => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var i = 0; i < children.length; i++) ...[
-              if (customCount > 0 && i == customCount)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                  child: SizedBox(
-                    height: 1,
-                    child: ColoredBox(color: AppTheme.terminalBorder),
-                  ),
-                ),
-              children[i],
-            ],
-          ],
-        ),
-        childBuilder: (context, data, child) {
-          final category = categories[data.index];
-          final label = _categoryLabel(category);
-          final active = !searching && data.index == data.selected;
-          return ExcludeFocus(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 2),
-              child: Semantics(
-                button: true,
-                selected: active,
-                label: label,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    key: ValueKey('quick-commands-tab-${category.id}'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => data.onSelect?.call(data.index),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 90),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: active
-                            ? AppTheme.terminalControlBackground
-                            : null,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 2.5,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              color: active
-                                  ? AppTheme.serverStatusCpuColor
-                                  : const Color(0x00000000),
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          AppIcon(
-                            _iconFor(category),
-                            size: 13,
+      itemCount: categories.length + (customCount > 0 ? 1 : 0),
+      itemBuilder: (context, i) {
+        if (customCount > 0 && i == customCount) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: SizedBox(
+              height: 1,
+              child: ColoredBox(color: AppTheme.terminalBorder),
+            ),
+          );
+        }
+        final index = customCount > 0 && i > customCount ? i - 1 : i;
+        final category = categories[index];
+        final label = _categoryLabel(category);
+        final active = _query.isEmpty && index == selectedIndex;
+        return ExcludeFocus(
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Semantics(
+              button: true,
+              selected: active,
+              label: label,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  key: ValueKey('quick-commands-tab-${category.id}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _selectCategory(categories, index),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 90),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: active ? AppTheme.terminalControlBackground : null,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 2.5,
+                          height: 12,
+                          decoration: BoxDecoration(
                             color: active
-                                ? AppTheme.terminalForeground
-                                : AppTheme.terminalMutedForeground,
+                                ? AppTheme.serverStatusCpuColor
+                                : const Color(0x00000000),
+                            borderRadius: BorderRadius.circular(2),
                           ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: DefaultTextStyle.merge(
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: active
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                color: active
-                                    ? AppTheme.terminalForeground
-                                    : AppTheme.terminalMutedForeground,
-                              ),
-                              child: child,
+                        ),
+                        const SizedBox(width: 6),
+                        AppIcon(
+                          _iconFor(category),
+                          size: 13,
+                          color: active
+                              ? AppTheme.terminalForeground
+                              : AppTheme.terminalMutedForeground,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: active
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: active
+                                  ? AppTheme.terminalForeground
+                                  : AppTheme.terminalMutedForeground,
                             ),
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
             ),
-          );
-        },
-        children: [
-          for (final category in categories)
-            shadcn.TabItem(
-              child: Text(
-                _categoryLabel(category),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-        ],
-      ),
+          ),
+        );
+      },
     ),
   );
 
   Widget _commandsArea({
     required QuickCommandCategory selectedCategory,
-    required bool searching,
     required List<QuickCommandMatch> searchMatches,
   }) => LayoutBuilder(
     builder: (context, constraints) {
       final maxTextWidth = math.max(0.0, constraints.maxWidth - 46);
+      final searching = _query.isNotEmpty;
       if (searching && searchMatches.isEmpty) {
         return Center(
           child: Text(
@@ -426,34 +388,36 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
           ),
         );
       }
-      final items = searching
-          ? searchMatches
-          : [
-              for (final command in selectedCategory.commands)
-                QuickCommandMatch(category: selectedCategory, command: command),
-            ];
-      return SingleChildScrollView(
+      final commands = selectedCategory.commands;
+      final count = searching ? searchMatches.length : commands.length;
+      Widget badge(int index) {
+        final match = searching ? searchMatches[index] : null;
+        final command = match?.command ?? commands[index];
+        return _QuickCommandBadge(
+          command: command,
+          categoryTitle: match == null ? null : _categoryLabel(match.category),
+          maxTextWidth: maxTextWidth,
+          onPressed: () => widget.onSelectCommand(command),
+        );
+      }
+
+      // 每块保留按内容宽度换行，长列表仅创建视口附近的按钮和提示。
+      const blockSize = 24;
+      return ListView.separated(
         key: const ValueKey('quick-commands-list'),
         controller: _commandsScroll,
         padding: const EdgeInsets.all(12),
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: Wrap(
+        itemCount: (count + blockSize - 1) ~/ blockSize,
+        separatorBuilder: (_, _) => const SizedBox(height: 8),
+        itemBuilder: (_, block) {
+          final start = block * blockSize;
+          final end = math.min(count, start + blockSize);
+          return Wrap(
             spacing: 8,
             runSpacing: 8,
-            children: [
-              for (final match in items)
-                _QuickCommandBadge(
-                  command: match.command,
-                  categoryTitle: searching
-                      ? _categoryLabel(match.category)
-                      : null,
-                  maxTextWidth: maxTextWidth,
-                  onPressed: () => widget.onSelectCommand(match.command),
-                ),
-            ],
-          ),
-        ),
+            children: [for (var i = start; i < end; i++) badge(i)],
+          );
+        },
       );
     },
   );
@@ -506,6 +470,11 @@ class _QuickCommandBadge extends StatelessWidget {
     final summary = command.isBuiltIn ? command.summary.tr : command.summary;
     final category = categoryTitle;
     final semanticSummary = summary.isEmpty ? '' : ' · $summary';
+    final title = summary.isEmpty
+        ? category
+        : category == null
+        ? summary
+        : '[$category] $summary';
     return shadcn.Tooltip(
       alignment: Alignment.bottomCenter,
       anchorAlignment: Alignment.topCenter,
@@ -521,19 +490,9 @@ class _QuickCommandBadge extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (summary.isNotEmpty) ...[
+                  if (title != null) ...[
                     Text(
-                      category == null ? summary : '[$category] $summary',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        height: 1.35,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                  ] else if (category != null) ...[
-                    Text(
-                      category,
+                      title,
                       style: const TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,

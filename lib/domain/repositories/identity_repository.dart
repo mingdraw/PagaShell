@@ -9,6 +9,8 @@ abstract interface class IdentityRepository {
 
   Future<List<Identity>> getAll();
 
+  Future<Identity?> getById(String id);
+
   Future<void> upsert(Identity identity);
 
   /// 是否仍有服务或网关使用该凭证。

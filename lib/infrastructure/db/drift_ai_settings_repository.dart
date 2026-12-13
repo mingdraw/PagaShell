@@ -21,17 +21,17 @@ class DriftAiSettingsRepository implements AiSettingsRepository {
     if (decoded is! Map<String, dynamic> || decoded['models'] is! List) {
       throw const FormatException('Invalid AI settings');
     }
-    final models = <AiModelConfig>[];
+    final models = <String, AiModelConfig>{};
     for (final value in decoded['models'] as List<dynamic>) {
       final model = AiModelConfig.fromJson(value);
-      if (model == null || models.any((m) => m.id == model.id)) {
+      if (model == null || models.containsKey(model.id)) {
         throw const FormatException('Invalid AI model');
       }
-      models.add(model);
+      models[model.id] = model;
     }
     final width = decoded['panelWidth'];
     return AiSettings(
-      models: List.unmodifiable(models),
+      models: List.unmodifiable(models.values),
       selectedModelId: decoded['selectedModelId'] as String?,
       panelVisible: decoded['panelVisible'] == true,
       panelWidth: width is num && width.isFinite

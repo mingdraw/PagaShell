@@ -159,70 +159,95 @@ GlobalProxyRulePreview previewGlobalProxyRules({
   return const GlobalProxyRulePreview(route: ProxyPreviewRoute.direct);
 }
 
-/// 检测多网关间被更高优先级网关规则完全覆盖的冲突项。
+/// 每个键只保留首次出现的位置。多种规则都覆盖当前规则时，按网关和规则
+/// 的原始顺序取最早的一条，不能按域名或网络前缀的长短决定优先级。
 List<ProxyRuleConflict> detectGlobalProxyRuleConflicts(
   List<GlobalProxyGatewayRules> orderedGateways,
 ) {
+  if (orderedGateways.length < 2) return const [];
   final conflicts = <ProxyRuleConflict>[];
-  for (var i = 1; i < orderedGateways.length; i++) {
-    final current = orderedGateways[i];
-    for (var ruleIndex = 0; ruleIndex < current.rules.length; ruleIndex++) {
-      final rule = current.rules[ruleIndex];
-      ProxyRuleConflict? hit;
-      for (var priorIndex = 0; priorIndex < i && hit == null; priorIndex++) {
-        final prior = orderedGateways[priorIndex];
-        for (final priorRule in prior.rules) {
-          if (_ruleShadows(priorRule, rule)) {
-            hit = ProxyRuleConflict(
-              gatewayId: current.gatewayId,
-              ruleIndex: ruleIndex,
-              rule: rule,
-              shadowedByGatewayId: prior.gatewayId,
-              shadowedByGatewayName: prior.gatewayName,
-              shadowedByRule: priorRule,
-            );
-            break;
+  final sources = <(GlobalProxyGatewayRules, ProxyRule)>[];
+  final exact = <String, int>{};
+  final suffixes = <String, int>{};
+  final prefixes = <int, Map<String, int>>{};
+  final networks = <(int, int), Map<BigInt, int>>{};
+  final trailingDots = RegExp(r'\.+$');
+  for (final current in orderedGateways) {
+    // 同一网关内的规则不会互相产生跨网关冲突。
+    final start = sources.length;
+    for (final (ruleIndex, rule) in current.rules.indexed) {
+      var best = start;
+      void consider(int? index) {
+        if (index != null && index < best) best = index;
+      }
+
+      final order = sources.length;
+      if (rule.type == ProxyRuleType.ip) {
+        final cidr = _parseCidr(rule.value);
+        if (cidr == null) continue;
+        final size = cidr.bytes.length;
+        final shift = size * 8 - cidr.prefix;
+        final ip = cidr.bytes.fold(
+          BigInt.zero,
+          (v, b) => (v << 8) | BigInt.from(b),
+        );
+        for (final entry in networks.entries) {
+          final (bytes, hostBits) = entry.key;
+          if (bytes == size && hostBits >= shift) {
+            consider(entry.value[ip >> hostBits]);
           }
         }
+        (networks[(size, shift)] ??= {})[ip >> shift] ??= order;
+      } else {
+        final raw = rule.value.trim().toLowerCase();
+        final domain = raw.replaceFirst(trailingDots, '');
+        if (domain.isEmpty) continue;
+        if (rule.type == ProxyRuleType.domainExact) consider(exact[domain]);
+        if (rule.type != ProxyRuleType.domainPrefix && suffixes.isNotEmpty) {
+          consider(suffixes[domain]);
+          for (
+            var dot = domain.indexOf('.');
+            dot >= 0;
+            dot = domain.indexOf('.', dot + 1)
+          ) {
+            consider(suffixes[domain.substring(dot + 1)]);
+          }
+        }
+        if (rule.type != ProxyRuleType.domainSuffix) {
+          final text = rule.type == ProxyRuleType.domainPrefix ? raw : domain;
+          for (final entry in prefixes.entries) {
+            if (text.length >= entry.key) {
+              consider(entry.value[text.substring(0, entry.key)]);
+            }
+          }
+        }
+        switch (rule.type) {
+          case ProxyRuleType.domainExact:
+            exact[domain] ??= order;
+          case ProxyRuleType.domainSuffix:
+            suffixes[domain] ??= order;
+          case ProxyRuleType.domainPrefix:
+            (prefixes[raw.length] ??= {})[raw] ??= order;
+          case ProxyRuleType.ip:
+            break;
+        }
       }
-      if (hit != null) conflicts.add(hit);
+      sources.add((current, rule));
+      if (best == start) continue;
+      final (prior, priorRule) = sources[best];
+      conflicts.add(
+        ProxyRuleConflict(
+          gatewayId: current.gatewayId,
+          ruleIndex: ruleIndex,
+          rule: rule,
+          shadowedByGatewayId: prior.gatewayId,
+          shadowedByGatewayName: prior.gatewayName,
+          shadowedByRule: priorRule,
+        ),
+      );
     }
   }
   return List.unmodifiable(conflicts);
-}
-
-bool _ruleShadows(ProxyRule higher, ProxyRule lower) {
-  if (higher.type == ProxyRuleType.ip && lower.type == ProxyRuleType.ip) {
-    final a = _parseCidr(higher.value);
-    final b = _parseCidr(lower.value);
-    if (a == null || b == null) return false;
-    return a.bytes.length == b.bytes.length &&
-        a.prefix <= b.prefix &&
-        _prefixMatches(a.bytes, b.bytes, a.prefix);
-  }
-  if (higher.type == ProxyRuleType.ip || lower.type == ProxyRuleType.ip) {
-    return false;
-  }
-  final hRaw = higher.value.trim().toLowerCase();
-  final lRaw = lower.value.trim().toLowerCase();
-  final hDom = hRaw.replaceFirst(RegExp(r'\.+$'), '');
-  final lDom = lRaw.replaceFirst(RegExp(r'\.+$'), '');
-  if (hDom.isEmpty || lDom.isEmpty) return false;
-  return switch ((higher.type, lower.type)) {
-    (ProxyRuleType.domainExact, ProxyRuleType.domainExact) => hDom == lDom,
-    (ProxyRuleType.domainSuffix, ProxyRuleType.domainExact) ||
-    (
-      ProxyRuleType.domainSuffix,
-      ProxyRuleType.domainSuffix,
-    ) => lDom == hDom || lDom.endsWith('.$hDom'),
-    (ProxyRuleType.domainPrefix, ProxyRuleType.domainExact) => lDom.startsWith(
-      hRaw,
-    ),
-    (ProxyRuleType.domainPrefix, ProxyRuleType.domainPrefix) => lRaw.startsWith(
-      hRaw,
-    ),
-    _ => false,
-  };
 }
 
 bool _domainRuleMatches(ProxyRule rule, String normalized) {

@@ -12,83 +12,43 @@ import '../components/app_icon_button.dart';
 import '../components/app_panel_drill_down.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
-import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'operations_details_scaffold.dart';
-import 'panel_refresh_pause_button.dart';
+import 'operations_panel.dart';
 import 'process_details_view.dart';
 import 'process_termination_dialog.dart';
-import 'terminal_search_field.dart';
 
-class ProcessManagerPanel extends StatefulWidget {
+class ProcessManagerPanel extends OperationsPanel<ProcessManagerSource> {
   const ProcessManagerPanel({
-    required this.source,
-    required this.active,
-    this.selectedHost = true,
+    required super.source,
+    required super.active,
+    super.selectedHost,
     this.onShowDetails,
     super.key,
   });
 
-  final ProcessManagerSource? source;
-  final bool active;
-  final bool selectedHost;
   final ShowOperationsDetails? onShowDetails;
 
   @override
   State<ProcessManagerPanel> createState() => _ProcessManagerPanelState();
 }
 
-class _ProcessManagerPanelState extends State<ProcessManagerPanel>
-    with WorkspaceVisibilityObserver<ProcessManagerPanel> {
-  ProcessManagerController? _controller;
-  final _search = TextEditingController();
-  final _scroll = ScrollController();
+class _ProcessManagerPanelState
+    extends
+        OperationsListPanelState<
+          ProcessManagerSource,
+          ProcessManagerPanel,
+          ProcessManagerController
+        > {
   final _confirming = <String>{};
   RemoteProcess? _detailProcess;
 
   @override
-  void initState() {
-    super.initState();
-    _search.addListener(_searchChanged);
-    _createController();
-  }
-
-  void _searchChanged() => _controller?.query.value = _search.text;
-
-  void _createController() {
-    final source = widget.source;
-    _controller = source == null
-        ? null
-        : ProcessManagerController(source: source);
-    _searchChanged();
-    onWorkspaceVisibilityChanged();
-  }
+  void clearDetails() => _detailProcess = null;
 
   @override
-  void onWorkspaceVisibilityChanged() =>
-      _controller?.setEnabled(widget.active && workspaceVisible);
-
-  @override
-  void didUpdateWidget(ProcessManagerPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.selectedHost) _detailProcess = null;
-    if (!identical(oldWidget.source, widget.source)) {
-      _detailProcess = null;
-      _controller?.onClose();
-      _createController();
-    } else {
-      onWorkspaceVisibilityChanged();
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller?.onClose();
-    _search.removeListener(_searchChanged);
-    _search.dispose();
-    _scroll.dispose();
-    super.dispose();
-  }
+  ProcessManagerController createController(ProcessManagerSource source) =>
+      ProcessManagerController(source: source);
 
   @override
   Widget build(BuildContext context) => ColoredBox(
@@ -98,7 +58,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
         ? _list()
         : AppPanelDrillDown(
             panel: _list(),
-            details: switch ((_controller, _detailProcess)) {
+            details: switch ((panelController, _detailProcess)) {
               (final controller?, final process?) => ProcessDetailsView(
                 key: const ValueKey('process-details-view'),
                 process: process,
@@ -110,142 +70,30 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
           ),
   );
 
-  Widget _list() => Column(
-    children: [
-      SizedBox(
-        height: 44,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-          child: Row(
-            children: [
-              const AppIcon(
-                AppIcons.processes,
-                size: 15,
-                color: AppTheme.serverStatusCpuColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(child: _heading()),
-              if (_controller case final controller?) ...[
-                PanelRefreshPauseButton(
-                  key: const ValueKey('process-manager-pause'),
-                  paused: controller.autoRefreshPaused,
-                  onChanged: controller.setAutoRefreshPaused,
-                ),
-                Obx(
-                  () => AppIconButton(
-                    key: const ValueKey('process-manager-refresh'),
-                    semanticLabel: '刷新进程列表'.tr,
-                    tooltip: '刷新进程列表'.tr,
-                    icon: const AppIcon(AppIcons.refreshCw, size: 15),
-                    onPressed: controller.loading.value || !widget.active
-                        ? null
-                        : () => unawaited(controller.refreshProcesses()),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      Expanded(child: _body()),
-    ],
+  Widget _list() => panelBody(
+    id: 'process-manager',
+    icon: AppIcons.processes,
+    title: '进程管理'.tr,
+    refreshLabel: '刷新进程列表'.tr,
+    body: _body(),
   );
 
-  Widget _heading() {
-    final title = Text(
-      '进程管理'.tr,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-    );
-    final controller = _controller;
-    if (controller == null) return title;
-    return LayoutBuilder(
-      builder: (_, constraints) => Obx(() {
-        final updated = controller.updatedAt.value;
-        final time = updated == null
-            ? null
-            : '${updated.hour.toString().padLeft(2, '0')}:${updated.minute.toString().padLeft(2, '0')}:${updated.second.toString().padLeft(2, '0')}';
-        final label = '更新于 @time'.trParams({'time': time ?? ''});
-        return Row(
-          children: [
-            Flexible(child: title),
-            if (time != null) ...[
-              const SizedBox(width: 8),
-              Semantics(
-                label: label,
-                excludeSemantics: true,
-                child: Text(
-                  constraints.maxWidth >= 200 ? label : time,
-                  key: const ValueKey('process-manager-updated'),
-                  style: _secondaryStyle.copyWith(fontSize: 10),
-                ),
-              ),
-            ],
-          ],
-        );
-      }),
-    );
-  }
-
   Widget _body() {
-    final controller = _controller;
-    if (controller == null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Text(
-            '连接未就绪，暂无进程信息'.tr,
-            style: _secondaryStyle,
-            textAlign: TextAlign.center,
-          ),
-        ),
-      );
-    }
+    final controller = panelController;
+    if (controller == null) return panelMessage('连接未就绪，暂无进程信息'.tr);
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: TerminalSearchField(
-            fieldKey: const ValueKey('process-manager-search'),
-            clearKey: const ValueKey('process-manager-search-clear'),
-            controller: _search,
-            semanticLabel: '搜索进程'.tr,
-            hintText: '搜索名称、PID 或用户'.tr,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: LayoutBuilder(
-            builder: (_, constraints) => Obx(() {
-              final count = Text(
-                '@shown / @total 个进程'.trParams({
-                  'shown': '${controller.visibleProcesses.length}',
-                  'total': '${controller.processes.length}',
-                }),
-                key: const ValueKey('process-manager-count'),
-                style: _secondaryStyle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              );
-              final sort = SizedBox(
-                width: Get.locale?.languageCode == 'en' ? 152 : 136,
-                child: _sortSelector(controller),
-              );
-              if (constraints.maxWidth < 256) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [count, const SizedBox(height: 5), sort],
-                );
-              }
-              return Row(
-                children: [
-                  Expanded(child: count),
-                  const SizedBox(width: 8),
-                  sort,
-                ],
-              );
-            }),
+        panelSearch('process-manager', '搜索进程'.tr, '搜索名称、PID 或用户'.tr),
+        panelFilters(
+          id: 'process-manager',
+          countText: () => '@shown / @total 个进程'.trParams({
+            'shown': '${controller.visibleProcesses.length}',
+            'total': '${controller.processes.length}',
+          }),
+          gap: 8,
+          controls: () => SizedBox(
+            width: Get.locale?.languageCode == 'en' ? 152 : 136,
+            child: _sortSelector(controller),
           ),
         ),
         Expanded(
@@ -267,7 +115,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
                       child: Text(
                         AppTranslations.error(error),
                         key: const ValueKey('process-manager-message'),
-                        style: _secondaryStyle.copyWith(
+                        style: panelSecondary.copyWith(
                           color: StatusColors.failed,
                         ),
                       ),
@@ -276,30 +124,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
                 if (actionError != null || notice != null)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(10, 0, 4, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            actionError == null
-                                ? notice!.tr
-                                : AppTranslations.error(actionError),
-                            style: _secondaryStyle.copyWith(
-                              color: actionError == null
-                                  ? AppTheme.serverStatusCpuColor
-                                  : StatusColors.failed,
-                            ),
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        AppIconButton(
-                          semanticLabel: '关闭提示'.tr,
-                          tooltip: '关闭提示'.tr,
-                          onPressed: controller.clearActionFeedback,
-                          icon: const AppIcon(AppIcons.x, size: 12),
-                        ),
-                      ],
-                    ),
+                    child: panelFeedback(controller, maxLines: 3),
                   ),
                 Expanded(
                   child: entries.isEmpty
@@ -313,13 +138,13 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
                                       ? '没有匹配的进程'
                                       : '暂无进程数据')
                                   .tr,
-                              style: _secondaryStyle,
+                              style: panelSecondary,
                             ),
                           ),
                         )
                       : ListView.builder(
                           key: const ValueKey('process-manager-list'),
-                          controller: _scroll,
+                          controller: listScroll,
                           padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
                           itemCount: entries.length,
                           itemBuilder: (_, index) => _processCard(
@@ -411,7 +236,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
               children: [
                 Text(
                   '#$rank',
-                  style: _secondaryStyle.copyWith(
+                  style: panelSecondary.copyWith(
                     color: AppTheme.serverStatusCpuColor,
                   ),
                 ),
@@ -482,7 +307,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
                     'PID ${process.pid} · ${process.user}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: _secondaryStyle,
+                    style: panelSecondary,
                   ),
                 ),
                 const SizedBox(width: 3),
@@ -555,13 +380,13 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
             const SizedBox(width: 4),
             Text(
               '${percent.toStringAsFixed(1)}%',
-              style: _secondaryStyle.copyWith(
+              style: panelSecondary.copyWith(
                 color: color,
                 fontWeight: FontWeight.w600,
                 fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
-            if (detail != null) Text(' / $detail', style: _secondaryStyle),
+            if (detail != null) Text(' / $detail', style: panelSecondary),
           ],
         ),
       ),
@@ -572,7 +397,7 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
     ProcessManagerController controller,
     RemoteProcess process,
   ) async {
-    if (!widget.active || controller != _controller) return;
+    if (!widget.active || controller != panelController) return;
     if (widget.onShowDetails case final show?) {
       show(
         controller.source,
@@ -606,18 +431,13 @@ class _ProcessManagerPanelState extends State<ProcessManagerPanel>
       if (confirmed == true &&
           mounted &&
           widget.active &&
-          identical(controller, _controller)) {
+          identical(controller, panelController)) {
         await controller.terminate(process);
       }
     } finally {
       if (mounted) setState(() => _confirming.remove(process.identity));
     }
   }
-
-  static const _secondaryStyle = TextStyle(
-    fontSize: 11,
-    color: AppTheme.terminalMutedForeground,
-  );
 
   static String _processName(RemoteProcess process) {
     final name = process.name.split('/').last;

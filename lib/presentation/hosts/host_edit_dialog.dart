@@ -359,10 +359,10 @@ class _HostEditDialogState extends State<HostEditDialog> {
       _applyTypedAddress();
       if (_gatewayId case final gatewayId? when !_isPage) {
         final gateways = Get.isRegistered<GatewayController>()
-            ? await Get.find<GatewayController>().loadAll()
-            : const <Host>[];
+            ? await Get.find<GatewayController>().loadChainNodes(gatewayId)
+            : const <String, Host>{};
         if (!mounted) return;
-        if (describeGatewayChain(gatewayId, gateways).error
+        if (describeGatewayChainById(gatewayId, gateways).error
             case final message?) {
           if (!widget.gateway) setState(() => _advancedExpanded = true);
           throw StateError(message);

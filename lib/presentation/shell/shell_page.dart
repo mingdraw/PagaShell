@@ -195,16 +195,13 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 
   Session? get _activeDesktop {
-    final id = _sessions.activeSessionId.value;
-    return id == null
-        ? null
-        : _sessions.sessions.firstWhereOrNull(
-            (s) =>
-                s.id == id &&
-                s.kind == SessionKind.remoteDesktop &&
-                s.phase == SessionPhase.ready &&
-                s.desktopSession != null,
-          );
+    final session = _sessions.activeSession;
+    return session != null &&
+            session.kind == SessionKind.remoteDesktop &&
+            session.phase == SessionPhase.ready &&
+            session.desktopSession != null
+        ? session
+        : null;
   }
 
   bool _isDesktopReady(String id) => _activeDesktop?.id == id;

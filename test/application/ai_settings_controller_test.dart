@@ -303,6 +303,29 @@ void main() {
     }
   });
 
+  test('旧版多模型配置按原顺序读取，拒绝非相邻的重复 ID', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = DriftAiSettingsRepository(db);
+    final models = [
+      for (final id in ['z', 'b', 'a'])
+        AiModelConfig(
+          id: id,
+          name: id,
+          model: id,
+          format: AiApiFormat.openai,
+          baseUrl: 'https://example.test',
+          secretRef: 'ref-$id',
+        ),
+    ];
+    await repo.save(AiSettings(models: models));
+    final saved = await repo.read();
+    expect(saved.models.map((model) => model.id), ['z', 'b', 'a']);
+    expect(saved.apiConfig!.id, 'z');
+    await repo.save(AiSettings(models: [...models, models.first]));
+    await expectLater(repo.read(), throwsFormatException);
+  });
+
   test('损坏 AI 配置读取报错并保留原文', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
@@ -485,6 +508,14 @@ void main() {
     final reloaded = await repo.read();
     expect(reloaded.apiConfig!.model, 'model-b');
     expect(reloaded.apiConfig!.cachedModels, const ['model-b', 'model-c']);
+    final before = controller.state.value;
+    await controller.updateCachedModels(before.apiConfig!.id, const [
+      ' model-b ',
+      '',
+      'model-c',
+      'model-b',
+    ]);
+    expect(controller.state.value, same(before));
 
     // 仅更换服务商地址且未传入新列表时清空旧服务商的缓存。
     await controller.saveApi(

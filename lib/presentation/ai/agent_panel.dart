@@ -292,21 +292,20 @@ class AgentPanelState extends State<AgentPanel> {
       ),
       Expanded(
         child: Obx(() {
-          final entries = _agent.entries.toList();
+          final entries = _agent.entries();
           if (entries.isEmpty) return _welcome();
           final rows = <List<AgentEntry>>[];
+          final rowIndices = Map<AgentEntry, int>.identity();
           for (final entry in entries) {
             if (entry.kind.isActivity &&
                 rows.isNotEmpty &&
                 rows.last.first.kind.isActivity) {
               rows.last.add(entry);
             } else {
+              rowIndices[entry] = rows.length;
               rows.add([entry]);
             }
           }
-          final rowIndices = {
-            for (var i = 0; i < rows.length; i++) ObjectKey(rows[i].first): i,
-          };
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -323,7 +322,8 @@ class AgentPanelState extends State<AgentPanel> {
                   controller: _scroll,
                   padding: const EdgeInsets.all(12),
                   itemCount: rows.length,
-                  findChildIndexCallback: (key) => rowIndices[key],
+                  findChildIndexCallback: (key) =>
+                      key is ObjectKey ? rowIndices[key.value] : null,
                   itemBuilder: (context, index) {
                     final row = rows[index];
                     return row.first.kind.isActivity
@@ -477,13 +477,9 @@ class AgentPanelState extends State<AgentPanel> {
                   focusNode: _focus,
                   onSend: _send,
                   modeControls: _ComposerControlsRow(
-                    spacing: 6,
-                    minModelWidth: 36,
-                    children: [
-                      _modelSelector(),
-                      _reasoningSelector(),
-                      _accessSelector(),
-                    ],
+                    model: _modelSelector(),
+                    reasoning: _reasoningSelector(),
+                    access: _accessSelector(),
                   ),
                   sendButton: ValueListenableBuilder<TextEditingValue>(
                     valueListenable: _input,
@@ -1309,23 +1305,7 @@ class _AgentModelPicker extends StatefulWidget {
 }
 
 class _AgentModelPickerState extends State<_AgentModelPicker> {
-  late final TextEditingController _search = TextEditingController();
   String _query = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _search.addListener(() {
-      final next = _search.text.trim().toLowerCase();
-      if (next != _query) setState(() => _query = next);
-    });
-  }
-
-  @override
-  void dispose() {
-    _search.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -1348,7 +1328,10 @@ class _AgentModelPickerState extends State<_AgentModelPicker> {
               if (widget.models.length > 6) ...[
                 shadcn.TextField(
                   key: const ValueKey('agent-model-search'),
-                  controller: _search,
+                  onChanged: (text) {
+                    final next = text.trim().toLowerCase();
+                    if (next != _query) setState(() => _query = next);
+                  },
                   placeholder: Text(
                     '搜索模型…'.tr,
                     style: const TextStyle(fontSize: 12),
@@ -1374,42 +1357,40 @@ class _AgentModelPickerState extends State<_AgentModelPicker> {
                           ),
                         ),
                       )
-                    : SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final id in filtered)
-                              shadcn.SelectedButton(
-                                key: ValueKey('agent-model-option-$id'),
-                                value: id == widget.selected,
-                                alignment: Alignment.centerLeft,
-                                onChanged: (_) => widget.onSelected(id),
-                                child: Row(
-                                  children: [
-                                    SizedBox.square(
-                                      dimension: 14,
-                                      child: id == widget.selected
-                                          ? const AppIcon(
-                                              AppIcons.check,
-                                              size: 13,
-                                            )
-                                          : null,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Expanded(
-                                      child: Text(
-                                        id,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                    ),
-                                  ],
+                    : ListView.builder(
+                        key: ValueKey(_query),
+                        padding: EdgeInsets.zero,
+                        primary: false,
+                        shrinkWrap: true,
+                        itemCount: filtered.length,
+                        itemBuilder: (context, index) {
+                          final id = filtered[index];
+                          return shadcn.SelectedButton(
+                            key: ValueKey('agent-model-option-$id'),
+                            value: id == widget.selected,
+                            alignment: Alignment.centerLeft,
+                            onChanged: (_) => widget.onSelected(id),
+                            child: Row(
+                              children: [
+                                SizedBox.square(
+                                  dimension: 14,
+                                  child: id == widget.selected
+                                      ? const AppIcon(AppIcons.check, size: 13)
+                                      : null,
                                 ),
-                              ),
-                          ],
-                        ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    id,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
                       ),
               ),
               Padding(
@@ -1456,31 +1437,15 @@ class _ComposerControlsRowParentData
 
 /// 单行紧密排列输入框底部控制项：空间不足时不换行，优先压缩首位模型名称并以省略号显示。
 class _ComposerControlsRow extends MultiChildRenderObjectWidget {
-  const _ComposerControlsRow({
-    required this.spacing,
-    required this.minModelWidth,
-    required super.children,
-  });
-
-  final double spacing;
-  final double minModelWidth;
+  _ComposerControlsRow({
+    required Widget model,
+    required Widget reasoning,
+    required Widget access,
+  }) : super(children: [model, reasoning, access]);
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderComposerControlsRow(
-        spacing: spacing,
-        minModelWidth: minModelWidth,
-      );
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    covariant _RenderComposerControlsRow renderObject,
-  ) {
-    renderObject
-      ..spacing = spacing
-      ..minModelWidth = minModelWidth;
-  }
+      _RenderComposerControlsRow();
 }
 
 class _RenderComposerControlsRow extends RenderBox
@@ -1490,26 +1455,11 @@ class _RenderComposerControlsRow extends RenderBox
           RenderBox,
           _ComposerControlsRowParentData
         > {
-  _RenderComposerControlsRow({
-    required this._spacing,
-    required this._minModelWidth,
-  });
-
-  double _spacing;
-  double get spacing => _spacing;
-  set spacing(double value) {
-    if (_spacing == value) return;
-    _spacing = value;
-    markNeedsLayout();
-  }
-
-  double _minModelWidth;
-  double get minModelWidth => _minModelWidth;
-  set minModelWidth(double value) {
-    if (_minModelWidth == value) return;
-    _minModelWidth = value;
-    markNeedsLayout();
-  }
+  static const _spacing = 6.0;
+  static const _minModelWidth = 36.0;
+  RenderBox get _model => firstChild!;
+  RenderBox get _reasoning => childAfter(_model)!;
+  RenderBox get _access => lastChild!;
 
   @override
   void setupParentData(RenderBox child) {
@@ -1522,40 +1472,24 @@ class _RenderComposerControlsRow extends RenderBox
   double computeMinIntrinsicWidth(double height) => 0;
 
   @override
-  double computeMaxIntrinsicWidth(double height) {
-    var total = 0.0;
-    var count = 0;
-    var child = firstChild;
-    while (child != null) {
-      total += child.getMaxIntrinsicWidth(height);
-      count++;
-      child = childAfter(child);
-    }
-    if (count > 1) total += spacing * (count - 1);
-    return total;
-  }
+  double computeMaxIntrinsicWidth(double height) =>
+      _model.getMaxIntrinsicWidth(height) +
+      _reasoning.getMaxIntrinsicWidth(height) +
+      _access.getMaxIntrinsicWidth(height) +
+      2 * _spacing;
+
+  double _tallest(double Function(RenderBox) measure) => math.max(
+    measure(_model),
+    math.max(measure(_reasoning), measure(_access)),
+  );
 
   @override
-  double computeMinIntrinsicHeight(double width) {
-    var height = 0.0;
-    var child = firstChild;
-    while (child != null) {
-      height = math.max(height, child.getMinIntrinsicHeight(width));
-      child = childAfter(child);
-    }
-    return height;
-  }
+  double computeMinIntrinsicHeight(double width) =>
+      _tallest((item) => item.getMinIntrinsicHeight(width));
 
   @override
-  double computeMaxIntrinsicHeight(double width) {
-    var height = 0.0;
-    var child = firstChild;
-    while (child != null) {
-      height = math.max(height, child.getMaxIntrinsicHeight(width));
-      child = childAfter(child);
-    }
-    return height;
-  }
+  double computeMaxIntrinsicHeight(double width) =>
+      _tallest((item) => item.getMaxIntrinsicHeight(width));
 
   @override
   double? computeDistanceToActualBaseline(TextBaseline baseline) =>
@@ -1563,92 +1497,34 @@ class _RenderComposerControlsRow extends RenderBox
 
   @override
   void performLayout() {
-    final items = <RenderBox>[];
-    var child = firstChild;
-    while (child != null) {
-      items.add(child);
-      child = childAfter(child);
-    }
-    if (items.isEmpty) {
-      size = constraints.smallest;
-      return;
-    }
-
-    final maxWidth = constraints.maxWidth;
-    final maxHeight = constraints.maxHeight;
-    final totalSpacing = spacing * (items.length - 1);
-    final available = maxWidth.isFinite
-        ? math.max(0.0, maxWidth - totalSpacing)
-        : double.infinity;
-
-    if (items.length == 1 || !available.isFinite) {
-      final loose = BoxConstraints(maxWidth: available, maxHeight: maxHeight);
-      for (final item in items) {
-        item.layout(loose, parentUsesSize: true);
-      }
+    final available = math.max(0.0, constraints.maxWidth - 2 * _spacing);
+    void fit(RenderBox item, double width) => item.layout(
+      BoxConstraints(maxWidth: width, maxHeight: constraints.maxHeight),
+      parentUsesSize: true,
+    );
+    fit(_reasoning, available);
+    fit(_access, available);
+    final modes = _reasoning.size.width + _access.size.width;
+    final minimum = math.min(_minModelWidth, available);
+    if (modes + minimum <= available) {
+      fit(_model, available - modes);
     } else {
-      final model = items.first;
-      final others = items.sublist(1);
-      final loose = BoxConstraints(maxWidth: available, maxHeight: maxHeight);
-      var othersWidth = 0.0;
-      for (final item in others) {
-        item.layout(loose, parentUsesSize: true);
-        othersWidth += item.size.width;
-      }
-      final preferredMinModel = math.min(minModelWidth, available);
-      if (othersWidth + preferredMinModel <= available) {
-        final modelBudget = math.max(0.0, available - othersWidth);
-        model.layout(
-          BoxConstraints(maxWidth: modelBudget, maxHeight: maxHeight),
-          parentUsesSize: true,
-        );
-      } else {
-        final modelBudget = math.min(preferredMinModel, available * 0.34);
-        model.layout(
-          BoxConstraints(maxWidth: modelBudget, maxHeight: maxHeight),
-          parentUsesSize: true,
-        );
-        final othersBudget = math.max(0.0, available - model.size.width);
-        if (othersWidth > 0 && othersWidth > othersBudget) {
-          var remainingBudget = othersBudget;
-          var remainingNatural = othersWidth;
-          for (var i = 0; i < others.length; i++) {
-            final item = others[i];
-            final natural = item.size.width;
-            final share = i == others.length - 1
-                ? remainingBudget
-                : (remainingBudget * (natural / remainingNatural)).clamp(
-                    0.0,
-                    remainingBudget,
-                  );
-            item.layout(
-              BoxConstraints(maxWidth: share, maxHeight: maxHeight),
-              parentUsesSize: true,
-            );
-            remainingBudget = math.max(0.0, remainingBudget - item.size.width);
-            remainingNatural = math.max(0.0, remainingNatural - natural);
-          }
-        }
+      // 窄栏先为模型留出最小空间，再按两个模式按钮的自然宽度分配余量。
+      fit(_model, math.min(minimum, available * 0.34));
+      final remaining = math.max(0.0, available - _model.size.width);
+      if (modes > remaining) {
+        fit(_reasoning, remaining * (_reasoning.size.width / modes));
+        fit(_access, math.max(0.0, remaining - _reasoning.size.width));
       }
     }
-
-    var rowHeight = 0.0;
-    var totalWidth = 0.0;
-    for (var i = 0; i < items.length; i++) {
-      final itemSize = items[i].size;
-      rowHeight = math.max(rowHeight, itemSize.height);
-      totalWidth += itemSize.width;
-      if (i > 0) totalWidth += spacing;
-    }
-
+    final rowHeight = _tallest((item) => item.size.height);
     var x = 0.0;
-    for (final item in items) {
+    for (var item = firstChild; item != null; item = childAfter(item)) {
       final data = item.parentData! as _ComposerControlsRowParentData;
       data.offset = Offset(x, (rowHeight - item.size.height) / 2);
-      x += item.size.width + spacing;
+      x += item.size.width + _spacing;
     }
-
-    size = constraints.constrain(Size(totalWidth, rowHeight));
+    size = constraints.constrain(Size(x - _spacing, rowHeight));
   }
 
   @override

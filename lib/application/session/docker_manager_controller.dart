@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import 'operations_controller.dart';
 
 typedef _DockerResourceSnapshot = ({
   int revision,
@@ -18,7 +19,7 @@ typedef DockerPendingAction = ({
 });
 
 class DockerResourceState {
-  final RxList<DockerResource> resources = <DockerResource>[].obs;
+  final resources = PanelRows<DockerResource>();
   final RxString query = ''.obs;
   final RxBool loading = false.obs;
   final RxnString error = RxnString();
@@ -26,13 +27,19 @@ class DockerResourceState {
   int _revision = 0;
   int _nextRequest = 0;
 
-  List<DockerResource> get visibleResources => resources
-      .where((resource) => resource.matches(query.value))
-      .toList(growable: false);
+  List<DockerResource> get visibleResources {
+    final term = query.value.trim().toLowerCase();
+    return resources.filtered(
+      term,
+      (rows) => term.isEmpty
+          ? rows
+          : rows.where((resource) => resource.matchesTerm(term)),
+    );
+  }
 }
 
 /// 分类各自保留列表和搜索；只刷新当前可见分类，详情另行按需读取。
-class DockerManagerController extends GetxController {
+class DockerManagerController extends AutoRefreshController {
   DockerManagerController({
     required this.source,
     this.interval = const Duration(seconds: 5),
@@ -51,7 +58,14 @@ class DockerManagerController extends GetxController {
   bool get canMutate => source is DockerContainerActions;
   bool get canMutateImages => source is DockerImageActions;
   bool get canMutateCompose => source is DockerComposeActions;
+  @override
   bool get busy => pendingAction.value != null;
+  @override
+  RxBool get loading => current.loading;
+  @override
+  Rxn<DateTime> get updatedAt => current.updatedAt;
+  @override
+  Future<void> refreshPanel() => refreshResources();
   Timer? _timer;
   bool _enabled = false;
   bool _disposed = false;
@@ -60,11 +74,11 @@ class DockerManagerController extends GetxController {
   bool _manualRefreshQueued = false;
   bool _automaticRefreshPaused = false;
   bool _userPaused = false;
-  final autoRefreshPaused = false.obs;
   int _failureRevision = 0;
   int _generation = 0;
   bool _refreshAfterAction = false;
 
+  @override
   void setEnabled(bool enabled) {
     if (_disposed || enabled == _enabled) return;
     _enabled = enabled;
@@ -97,6 +111,7 @@ class DockerManagerController extends GetxController {
   /// 工具栏手动刷新；只有手动请求成功后才能解除错误造成的暂停。
   Future<void> refreshResources() => _refreshResources(automatic: false);
 
+  @override
   void setAutoRefreshPaused(bool paused) {
     if (_disposed || autoRefreshPaused.value == paused) return;
     _userPaused = paused;

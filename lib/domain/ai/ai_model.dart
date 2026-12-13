@@ -121,30 +121,17 @@ class AiModelConfig {
   final List<String> cachedModels;
 
   static List<String> normalizeModelIds(Iterable<String> values) {
-    final seen = <String>{};
-    final result = <String>[];
-    for (final raw in values) {
-      final id = raw.trim();
-      if (id.isNotEmpty && seen.add(id)) {
-        result.add(id);
-      }
-    }
-    return List.unmodifiable(result);
+    final ids = <String>{for (final value in values) value.trim()}..remove('');
+    return List.unmodifiable(ids);
   }
 
   /// Agent 切换模型，保留当前 API 配置与缓存模型目录。
-  AiModelConfig withModel(String value) => AiModelConfig(
-    id: id,
-    name: name,
-    format: format,
-    baseUrl: baseUrl,
-    model: value,
-    secretRef: secretRef,
-    geminiApiKeyHeader: geminiApiKeyHeader,
-    cachedModels: cachedModels,
-  );
+  AiModelConfig withModel(String value) => _copy(value, cachedModels);
 
-  AiModelConfig withCachedModels(Iterable<String> models) => AiModelConfig(
+  AiModelConfig withCachedModels(Iterable<String> models) =>
+      _copy(model, normalizeModelIds(models));
+
+  AiModelConfig _copy(String model, List<String> models) => AiModelConfig(
     id: id,
     name: name,
     format: format,
@@ -152,7 +139,7 @@ class AiModelConfig {
     model: model,
     secretRef: secretRef,
     geminiApiKeyHeader: geminiApiKeyHeader,
-    cachedModels: normalizeModelIds(models),
+    cachedModels: models,
   );
 
   /// 接受服务根地址、带版本的地址或完整接口地址。

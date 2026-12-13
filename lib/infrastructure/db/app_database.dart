@@ -10,6 +10,7 @@ import '../../domain/entities/identity.dart';
 import '../../domain/entities/rdp_drive_mapping.dart';
 import '../../domain/services/identity_protocol_migration.dart';
 import '../storage/application_directories.dart';
+import 'drift_directory_watch.dart';
 
 part 'app_database.g.dart';
 
@@ -132,6 +133,20 @@ class AppDatabase extends _$AppDatabase {
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
+    beforeOpen: (_) => batch((batch) {
+      // 旧库补齐字段后再建索引。索引只加速查询，旧版本仍可以读写同一份数据。
+      batch.customStatement(
+        'CREATE INDEX IF NOT EXISTS hosts_by_gateway '
+        'ON hosts(gateway_id, is_gateway) WHERE gateway_id IS NOT NULL',
+      );
+      batch.customStatement(
+        'CREATE INDEX IF NOT EXISTS host_names ON hosts(name, folder_id)',
+      );
+      batch.customStatement(
+        'CREATE INDEX IF NOT EXISTS identity_names ON identities(name, folder_id)',
+      );
+      createDirectoryEdits(batch);
+    }),
     onUpgrade: (m, from, to) async {
       // 先补齐新列（均按实际 schema 幂等检查），后面的历史迁移会使用生成的整行查询。
       if (from < 23) {

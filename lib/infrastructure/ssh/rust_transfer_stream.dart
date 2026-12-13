@@ -51,8 +51,15 @@ Stream<SftpTransferProgress> rustTransferStream(
     );
   };
   controller.onCancel = () async {
-    await sub?.cancel();
-    if (!finished) await cancel();
+    // 先停止向 UI 转发，保留接收端直到 Rust 发完最后一条消息并确认清理。
+    try {
+      if (!finished) {
+        finished = true;
+        await cancel();
+      }
+    } finally {
+      await sub?.cancel();
+    }
   };
   return controller.stream;
 }

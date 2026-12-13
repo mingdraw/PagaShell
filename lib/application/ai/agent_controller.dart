@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
@@ -112,7 +113,7 @@ class AgentController extends GetxController {
   final _api = _AgentApiState();
   final _tools = _AgentToolState();
   final _queue = _AgentQueueState();
-  int get queuedCount => _queue.pending.length;
+  int get queuedCount => _queue.pending.value.length;
   RxList<AgentConversationSummary> get conversations => _storage.conversations;
   RxnString get currentConversationId => _storage.currentConversationId;
   RxBool get loadingHistory => _storage.loadingHistory;
@@ -335,20 +336,19 @@ class AgentController extends GetxController {
       _openConversation(id, canApply: canApply);
   Future<bool> deleteConversation(String id) => _deleteConversation(id);
 
-  List<Session> get selectableSessions => _sessions.sessions
-      .where(
-        (session) =>
-            session.phase == SessionPhase.ready &&
-            (session.kind == SessionKind.remoteDesktop ||
-                (session.kind == SessionKind.terminal &&
-                    session.engineSession != null &&
-                    session.terminal != null)),
-      )
-      .toList();
+  static bool _selectable(Session? session) =>
+      session != null &&
+      session.phase == SessionPhase.ready &&
+      (session.kind == SessionKind.remoteDesktop ||
+          (session.kind == SessionKind.terminal &&
+              session.engineSession != null &&
+              session.terminal != null));
+
+  List<Session> get selectableSessions =>
+      _sessions.sessions.where(_selectable).toList();
 
   bool canReferenceSession(Session session) =>
-      _boundSession(session) != null &&
-      selectableSessions.any((item) => item.id == session.id);
+      _selectable(_boundSession(session));
 
   /// 当前草稿的关联。发送后使用独立快照，编辑下一条草稿不改变运行目标。
   void setReferencedSessions(Iterable<Session> sessions) {
@@ -362,7 +362,7 @@ class AgentController extends GetxController {
         ).every((index) => identical(selectedSessions[index], next[index]))) {
       return;
     }
-    selectedSessions.assignAll(next);
+    selectedSessions.value = next;
   }
 
   void selectAccessMode(AgentAccessMode mode) {

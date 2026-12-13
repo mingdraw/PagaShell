@@ -50,8 +50,9 @@ class Terminal with Observable implements TerminalState {
   bool _alternate = false;
   bool _disposed = false;
   final _cursor = CursorStyle();
-  late final mainBuffer = Buffer(this);
-  late final altBuffer = Buffer(this);
+  Buffer? _mainBuffer, _altBuffer;
+  Buffer get mainBuffer => _mainBuffer ??= Buffer(this);
+  Buffer get altBuffer => _altBuffer ??= Buffer(this);
 
   @override
   int get viewWidth => _columns;
@@ -198,8 +199,8 @@ class Terminal with Observable implements TerminalState {
     onResize = null;
     onBell = null;
     onTitleChange = null;
-    mainBuffer.release();
-    altBuffer.release();
+    _mainBuffer?.release();
+    _altBuffer?.release();
     listeners.clear();
   }
 }

@@ -13,9 +13,6 @@ const _inspectionLabels = {
 
 bool _readySshTarget(Session? target) => isReadySshSession(target);
 
-bool _validAgentPath(Object? value, {bool directory = false}) =>
-    isValidAgentPath(value, directory: directory);
-
 extension _AgentInspectionOperations on AgentController {
   Future<String> _inspectSsh(AgentToolCall call, Session target) async {
     final outcome = await runSshInspectionTool(

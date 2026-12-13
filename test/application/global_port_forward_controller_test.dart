@@ -393,6 +393,54 @@ void main() {
     expect(env.controller.runningServiceCount, 0);
   });
 
+  test('准备连接期间重新保存的映射和新出现的端口冲突在启动前生效', () async {
+    final env = await _setup(initialServices: const [_svcDb, _svcApp]);
+    final controller = env.controller;
+    addTearDown(controller.onClose);
+    const original = [ForwardPort.local(localPort: 13306, targetPort: 3306)];
+    const updated = [ForwardPort.local(localPort: 23306, targetPort: 3306)];
+    await controller.addService(_svcApp.id, ports: original);
+    await controller.addService(_svcDb.id, ports: updated);
+    final preparing = Completer<void>();
+    final resume = Completer<void>();
+    final first = controller.startService(
+      _svcApp.id,
+      resolveTarget: (host) async {
+        preparing.complete();
+        await resume.future;
+        return controller.onResolveTarget!(host);
+      },
+    );
+    await preparing.future;
+    await controller.updateServicePorts(_svcApp.id, updated);
+    resume.complete();
+    await first;
+    await Future<void>.delayed(Duration.zero);
+    expect(env.engine.sessions[_svcApp.id]!.startedPorts, updated);
+    expect(controller.runtimeOf(_svcApp.id).activePorts, updated);
+    await controller.stopService(_svcApp.id);
+
+    // 另一服务在凭据解析期间先启动并占用了同一个本地端口。
+    await expectLater(
+      controller.startService(
+        _svcDb.id,
+        resolveTarget: (host) async {
+          await controller.startService(_svcApp.id);
+          return controller.onResolveTarget!(host);
+        },
+      ),
+      throwsA(
+        isA<SshEngineException>().having(
+          (e) => e.message,
+          'message',
+          contains('23306'),
+        ),
+      ),
+    );
+    expect(env.engine.sessions, isNot(contains(_svcDb.id)));
+    await controller.shutdownForExit();
+  });
+
   test('连接中取消会释放迟到句柄，SSH 主机指纹变更可清除并重试', () async {
     final env = await _setup(
       initialServices: const [_svcDb],

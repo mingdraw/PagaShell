@@ -5,22 +5,16 @@ class _SessionTabs {
   final _layouts = <String, SessionTab>{}.obs;
   final _membershipVersion = 0.obs;
   int _cachedVersion = -1;
-  List<String> _sessionIds = const [];
+  Map<String, int> _indices = const {};
   List<SessionTab>? _cached;
   Map<String, SessionTab> _byTab = const {};
   Map<String, SessionTab> _bySession = const {};
   int _nextDetachedTab = 1;
 
-  void updateSessions(List<Session> sessions) {
-    if (_sessionIds.length == sessions.length) {
-      var index = 0;
-      while (index < sessions.length &&
-          _sessionIds[index] == sessions[index].id) {
-        index++;
-      }
-      if (index == sessions.length) return;
-    }
-    _sessionIds = [for (final session in sessions) session.id];
+  int? indexOf(String id) => _indices[id];
+
+  void indexSessions(List<Session> sessions) {
+    _indices = {for (var i = 0; i < sessions.length; i++) sessions[i].id: i};
     _membershipVersion.value++;
   }
 
@@ -34,13 +28,12 @@ class _SessionTabs {
       for (final tab in layouts.values)
         for (final id in tab.sessionIds) id: tab,
     };
-    final added = <String>{};
     _bySession = {};
     _byTab = {};
-    for (final id in _sessionIds) {
+    for (final id in _indices.keys) {
       final tab = memberships[id] ?? SessionTab.single(id);
       _bySession[id] = tab;
-      if (added.add(tab.id)) _byTab[tab.id] = tab;
+      _byTab[tab.id] = tab;
     }
     _cachedVersion = version;
     return _cached = List.unmodifiable(_byTab.values);
@@ -84,31 +77,38 @@ class _SessionTabs {
   }
 
   void activate(String id) {
-    for (final tab in _layouts.values.toList()) {
-      if (tab.selectedSessionId != id && tab.sessionIds.contains(id)) {
-        _cached = null;
-        _layouts[tab.id] = SessionTab(
-          id: tab.id,
-          layout: tab.layout,
-          selectedSessionId: id,
-        );
-        return;
-      }
-    }
+    if (_layouts.isEmpty) return;
+    final tab = forSession(id);
+    if (tab == null || tab.selectedSessionId == id) return;
+    _cached = null;
+    _layouts[tab.id] = SessionTab(
+      id: tab.id,
+      layout: tab.layout,
+      selectedSessionId: id,
+    );
   }
 
-  void remove(String id) {
-    for (final tab in _layouts.values.toList()) {
-      if (!tab.sessionIds.contains(id)) continue;
-      _cached = null;
-      final remaining = _withoutPane(tab, id);
+  void remove(Map<String, String> tabIds) {
+    if (_layouts.isEmpty) return;
+    Map<String, SessionTab>? updated;
+    for (final entry in tabIds.entries) {
+      final tab = (updated ?? _layouts)[entry.value];
+      if (tab == null) continue;
+      updated ??= {..._layouts};
+      // 整个分屏组一起关闭时，无需为每个中间状态重新构建布局树。
+      final remaining =
+          tabIds.length > 1 && tab.sessionIds.every(tabIds.containsKey)
+          ? null
+          : _withoutPane(tab, entry.key);
       if (remaining == null) {
-        _layouts.remove(tab.id);
+        updated.remove(tab.id);
       } else {
-        _layouts[tab.id] = remaining;
+        updated[tab.id] = remaining;
       }
-      return;
     }
+    if (updated == null) return;
+    _cached = null;
+    _layouts.value = updated;
   }
 
   SessionTab? _withoutPane(SessionTab tab, String id) {

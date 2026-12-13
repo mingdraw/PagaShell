@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/transfer/directory_transfer.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:path/path.dart' as p;
 
 /// 进度流可控的假引擎会话（每个实例承载一次传输）。
 class _FakeTransferSession implements SshEngineSession, ResumableSftpSession {
@@ -115,6 +116,18 @@ class _RetrySession extends _FakeTransferSession {
   }
 }
 
+class _DisconnectOnOpen extends _RetrySession {
+  @override
+  Stream<SftpTransferProgress> download(String remotePath, String localPath) {
+    if (remotePath == '/lost') {
+      throw const SshEngineException(
+        SshEngineException.connectionClosedMessage,
+      );
+    }
+    return super.download(remotePath, localPath);
+  }
+}
+
 void main() {
   for (final upload in [true, false]) {
     test('${upload ? '上传' : '下载'}重连等待旧任务收尾，再用新连接续传原任务', () async {
@@ -159,6 +172,8 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(task.status.value, TransferStatus.failed);
       expect(task.error.value, SshEngineException.connectionClosedMessage);
+      expect(controller.summaryOf('s1').failed, [task]);
+      expect(controller.summaryOf('s2').running, [otherTask]);
       expect(otherTask.status.value, TransferStatus.running);
       expect(controller.canRetry(task), isFalse);
       await controller.retry(task.id);
@@ -175,6 +190,8 @@ void main() {
       expect(task.transferred.value, 20);
       expect(task.total.value, 100);
       expect(task.verifyingResume.value, isTrue);
+      expect(controller.summaryOf('s1').fraction, 0.2);
+      expect(controller.summaryOf('s1').failed, isEmpty);
       replacement.attempts.single.add(
         const SftpTransferProgress(transferred: 25, total: 100),
       );
@@ -185,6 +202,8 @@ void main() {
       await replacement.attempts.single.close();
       await Future<void>.delayed(Duration.zero);
       expect(task.status.value, TransferStatus.done);
+      expect(controller.summaryOf('s1').running, isEmpty);
+      expect(controller.summaryOf('s1').count, 1);
     });
 
     test('${upload ? '上传' : '下载'}失败后原任务重试，保留进度且连点只启动一次', () async {
@@ -235,6 +254,109 @@ void main() {
     });
   }
 
+  test('首次等待的任务只计数，失败后排队续传的任务仍计入总进度', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(session.dispose);
+    addTearDown(controller.onClose);
+    TransferTask upload(String name) => controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/local/$name',
+      remotePath: '/remote/$name',
+    );
+
+    final retry = upload('a');
+    final running = upload('b');
+    session.attempts.first
+      ..add(const SftpTransferProgress(transferred: 20, total: 100))
+      ..addError(const SshEngineException('failed'));
+    await Future<void>.delayed(Duration.zero);
+    expect(retry.status.value, TransferStatus.failed);
+    expect(running.status.value, TransferStatus.running);
+    await controller.retry(retry.id);
+    final waiting = upload('c');
+    session.attempts.last.add(
+      const SftpTransferProgress(transferred: 15, total: 50),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(retry.status.value, TransferStatus.queued);
+    expect(waiting.status.value, TransferStatus.queued);
+    final summary = controller.summaryOf('s');
+    expect(summary.queued, 2);
+    expect(summary.fraction, 35 / 150);
+    await session.attempts.last.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(session.resumes, [false, false, true]);
+    expect(controller.summaryOf('s').running, [retry]);
+    expect(controller.summaryOf('s').fraction, .2);
+    await controller.cancelSession('s');
+  });
+
+  test('传输显示名支持混合分隔符、末尾目录分隔符和仅有根路径', () async {
+    final controller = TransferController();
+    final session = _RetrySession();
+    addTearDown(session.dispose);
+    addTearDown(controller.onClose);
+    for (final (path, name) in [
+      (r'C:\目录/子目录\数据📄.txt', '数据📄.txt'),
+      (r'/a/资料\/', '资料'),
+      ('///', '///'),
+      ('', ''),
+      ('单文件', '单文件'),
+    ]) {
+      final task = controller.startUpload(
+        sessionId: 's',
+        engineSession: session,
+        localPath: path,
+        remotePath: '/remote/$name',
+      );
+      expect(task.fileName, name);
+    }
+    await controller.cancelSession('s');
+  });
+
+  test('汇总保留重试顺序和历史总数，交错结束、清理及替换时不会沿用旧任务', () {
+    final controller = TransferController();
+    addTearDown(controller.onClose);
+    TransferTask task(int index, [String sessionId = 's']) => TransferTask(
+      id: 'id-$index',
+      sessionId: sessionId,
+      kind: TransferKind.download,
+      fileName: '$index',
+      localPath: '/a/$index',
+      remotePath: '/b/$index',
+    );
+    final tasks = List.generate(100, task);
+    final other = task(100, 'other');
+    controller.tasks.addAll([...tasks, other]);
+    expect(controller.summaryOf('s').running, tasks);
+    for (var i = 0; i < tasks.length; i++) {
+      tasks[i].status.value = TransferStatus.values[i % 5];
+    }
+    final summary = controller.summaryOf('s');
+    expect(summary.count, 100);
+    expect(summary.queued, 20);
+    expect(
+      summary.running,
+      tasks.where((t) => t.status.value == TransferStatus.running),
+    );
+    expect(
+      summary.failed,
+      tasks.where((t) => t.status.value == TransferStatus.failed),
+    );
+    expect(controller.summaryOf('s').failed, summary.failed);
+    controller.clearFinished(sessionId: 's');
+    expect(controller.summaryOf('s').count, 40);
+    expect(controller.summaryOf('other').running, [other]);
+    final replacement = task(0);
+    controller.tasks[0] = replacement;
+    expect(controller.summaryOf('s').running.first, same(replacement));
+    controller.tasks.clear();
+    expect(controller.summaryOf('s').count, 0);
+    expect(controller.summaryOf('other').running, isEmpty);
+  });
+
   test('每个会话限制并发，排队任务可取消并在关闭时释放权限', () async {
     final controller = TransferController(maxConcurrentFiles: 2);
     final session = _RetrySession();
@@ -277,10 +399,19 @@ void main() {
     expect(queued.status.value, TransferStatus.queued);
     expect(fourth.status.value, TransferStatus.queued);
     expect(isolated.status.value, TransferStatus.running);
+    final initial = controller.summaryOf('s1');
+    expect(initial.running, [second, first]);
+    expect(initial.queued, 3);
+    expect(initial.fraction, isNull);
+    expect(initial.bytesPerSecond, 0);
+    expect(queued.currentPath.value, '/local/c');
+    expect(queued.verifyingResume.value, isFalse);
+    expect(queued.error.value, isNull);
     controller.clearFinished(sessionId: 's1');
     expect(controller.tasksOf('s1'), hasLength(5));
     await controller.cancel(queued.id);
     expect(queued.status.value, TransferStatus.cancelled);
+    expect(controller.summaryOf('s1').queued, 2);
     expect(releases, 1);
     await controller.retry(queued.id);
     expect(acquisitions, 0);
@@ -299,6 +430,265 @@ void main() {
     expect(queued.status.value, TransferStatus.cancelled);
     expect(releases, 1);
     expect(isolated.status.value, TransferStatus.running);
+  });
+
+  test('取消队中多项不占名额，剩余任务按原顺序开始，全部取消不再启动等待项', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final engine = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(engine.dispose);
+    final tasks = [
+      for (var i = 0; i < 64; i++)
+        controller.startDownload(
+          sessionId: 's1',
+          engineSession: engine,
+          remotePath: '/remote/$i',
+          localPath: '/local/$i',
+        ),
+    ];
+    for (var i = 63; i > 0; i -= 2) {
+      await controller.cancel(tasks[i].id);
+    }
+    expect(engine.attempts, hasLength(1));
+    await engine.attempts.single.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(engine.targets.last, ('/local/2', '/remote/2'));
+    expect(tasks[2].status.value, TransferStatus.running);
+    await Future.wait([
+      for (final task in controller.tasksOf('s1'))
+        if (task.status.value.active) controller.cancel(task.id),
+    ]);
+    expect(engine.attempts, hasLength(2));
+    expect(
+      tasks
+          .skip(1)
+          .every((task) => task.status.value == TransferStatus.cancelled),
+      isTrue,
+    );
+  });
+
+  test('跨多次扩容、清理再入队，每次只发布一次完整的新任务顺序', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    final expected = <TransferTask>[];
+    final updates = <List<TransferTask>>[];
+    final sub = controller.tasks.listen((rows) => updates.add(rows.toList()));
+    addTearDown(sub.cancel);
+    for (var i = 0; i < 80; i++) {
+      final task = controller.startUpload(
+        sessionId: 's',
+        engineSession: session,
+        localPath: i.isEven ? 'C:\\目录\\$i.txt' : '/tmp/$i.txt///',
+        remotePath: '/dest/$i.txt',
+      );
+      expected.insert(0, task);
+      expect(task.fileName, '$i.txt');
+      expect(updates.single, expected);
+      updates.clear();
+      if (i == 45) {
+        for (final item in expected.take(20)) {
+          await controller.cancel(item.id);
+        }
+        controller.clearFinished();
+        expected.removeRange(0, 20);
+        expect(updates.single, expected);
+        updates.clear();
+      }
+    }
+    expect(controller.tasksOf('s'), expected);
+    expect(controller.summaryOf('s').queued, expected.length - 1);
+    await controller.cancelSession('s');
+    expect(session.attempts, hasLength(1));
+  });
+
+  test('排队文件出队时同步取消，不打开该文件或重复释放并发名额', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    TransferTask start(String path) => controller.startDownload(
+      sessionId: 's',
+      engineSession: session,
+      remotePath: path,
+      localPath: path,
+    );
+    start('/a');
+    final queued = start('/b');
+    final next = start('/c');
+    final last = start('/d');
+    final sub = queued.status.listen((status) {
+      if (status == TransferStatus.running) {
+        unawaited(controller.cancel(queued.id));
+      }
+    });
+    addTearDown(sub.cancel);
+    await session.attempts.single.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(queued.status.value, TransferStatus.cancelled);
+    expect(session.targets, [('/a', '/a'), ('/c', '/c')]);
+    expect(next.status.value, TransferStatus.running);
+    expect(last.status.value, TransferStatus.queued);
+    await controller.cancelSession('s');
+  });
+
+  test('建立订阅时同步取消，等待引擎收尾后才释放源权限并启动下一项', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _FakeTransferSession(), next = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    addTearDown(next.dispose);
+    final stopped = Completer<void>();
+    final gate = Completer<void>();
+    late Future<void> cancellation;
+    var releases = 0;
+    session.progress.onListen = () {
+      cancellation = controller.cancel(controller.tasks.first.id);
+      session.progress.add(
+        const SftpTransferProgress(transferred: 1, total: 1),
+      );
+    };
+    session.progress.onCancel = () {
+      stopped.complete();
+      return gate.future;
+    };
+    final first = controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/a',
+      remotePath: '/a',
+      releaseSource: () async => releases++,
+    );
+    final second = controller.startDownload(
+      sessionId: 's',
+      engineSession: next,
+      localPath: '/b',
+      remotePath: '/b',
+    );
+    await stopped.future;
+    expect(first.status.value, TransferStatus.cancelled);
+    expect(first.transferred.value, 0);
+    expect(second.status.value, TransferStatus.queued);
+    expect(next.attempts, isEmpty);
+    expect(releases, 0);
+    gate.complete();
+    await cancellation;
+    expect(next.attempts, hasLength(1));
+    expect(releases, 1);
+    await controller.cancelSession('s');
+    expect(releases, 1);
+  });
+
+  test('清空传输历史后关闭仍释放暂停的限流器和断线状态', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    TransferTask start() => controller.startDownload(
+      sessionId: 's',
+      engineSession: session,
+      remotePath: '/a',
+      localPath: '/a',
+    );
+    start();
+    await session.attempts.single.close();
+    await Future<void>.delayed(Duration.zero);
+    controller.clearFinished(sessionId: 's');
+    expect(controller.tasks, isEmpty);
+    await controller.interruptSession('s');
+    await controller.cancelSession('s');
+
+    final next = start();
+    expect(next.status.value, TransferStatus.running);
+    expect(session.attempts, hasLength(2));
+    session.attempts.last.addError(const SshEngineException('传输失败'));
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.canRetry(next), isTrue);
+    await controller.cancelSession('s');
+  });
+
+  test('出队时同步抛出断线错误，后续文件等待重连并继续原任务', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _DisconnectOnOpen(), replacement = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    addTearDown(replacement.dispose);
+    TransferTask start(String path) => controller.startDownload(
+      sessionId: 's',
+      engineSession: session,
+      remotePath: path,
+      localPath: path,
+    );
+    start('/a');
+    final lost = start('/lost');
+    final last = start('/last');
+    await session.attempts.single.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(lost.status.value, TransferStatus.failed);
+    expect(lost.connectionInterrupted, isTrue);
+    expect(last.status.value, TransferStatus.queued);
+    expect(session.attempts, hasLength(1));
+    await controller.interruptSession('s');
+    controller.bindSession('s', replacement);
+    await Future<void>.delayed(Duration.zero);
+    expect(replacement.targets, [('/lost', '/lost')]);
+    expect(controller.summaryOf('s').running, [lost]);
+    await replacement.attempts.single.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(replacement.targets.last, ('/last', '/last'));
+    expect(replacement.resumes, [true, false]);
+    expect(controller.summaryOf('s').running, [last]);
+    await controller.cancelSession('s');
+  });
+
+  test('单项取消等待出队时尚未取得的源权限释放，期间不打开源文件', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    final started = Completer<void>();
+    final acquired = Completer<Future<void> Function()>();
+    final release = Completer<void>();
+    var released = 0;
+    controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/a',
+      remotePath: '/a',
+    );
+    final task = controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/b',
+      remotePath: '/b',
+      releaseSource: () async => released++,
+      acquireSource: () {
+        started.complete();
+        return acquired.future;
+      },
+    );
+    await session.attempts.first.close();
+    await started.future;
+    var finished = false;
+    final cancellation = controller
+        .cancel(task.id)
+        .then((_) => finished = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(finished, isFalse);
+    expect(released, 1);
+    acquired.complete(() {
+      released++;
+      return release.future;
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(released, 2);
+    expect(finished, isFalse);
+    release.complete();
+    await cancellation;
+    expect(task.status.value, TransferStatus.cancelled);
+    expect(session.attempts, hasLength(1));
+    expect(released, 2);
   });
 
   test('重连后仅续传已启动的文件，排队未启动的文件从头开始', () async {
@@ -346,6 +736,8 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(replacement.resumes, [true, false]);
     expect(queued.status.value, TransferStatus.running);
+    expect(queued.transferred.value, 0);
+    expect(queued.total.value, 0);
     expect(failed.status.value, TransferStatus.failed);
     expect(failed.error.value, '没有访问权限');
   });
@@ -449,6 +841,300 @@ void main() {
     expect(session.attempts, hasLength(1));
     expect(releaseCount, 1);
     expect(task.retrying.value, isFalse);
+  });
+
+  test('已建索引时添加运行和排队任务，取消立即解除对应占用', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    bool busy(String target) =>
+        controller.pathBusy(TransferPath.uploadTarget, target, sessionId: 's');
+    bool folder({String? except}) => controller.pathBusy(
+      TransferPath.uploadTarget,
+      '/out',
+      sessionId: 's',
+      isDirectory: true,
+      exceptId: except,
+    );
+    TransferTask upload(String target) => controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/src',
+      remotePath: target,
+    );
+    expect(busy('/out/1'), isFalse);
+    final first = upload('/out/1');
+    expect(busy('/out/1'), isTrue);
+    for (var i = 0; i < 3; i++) {
+      expect(folder(), isTrue);
+      expect(folder(except: first.id), isFalse);
+    }
+    final queued = upload('/out/2');
+    expect(busy('/out/./1'), isTrue);
+    expect(queued.status.value, TransferStatus.queued);
+    expect(busy('/out/2'), isTrue);
+    expect(folder(except: first.id), isTrue);
+    await controller.cancel(queued.id);
+    expect(busy('/out/2'), isFalse);
+    expect(folder(except: first.id), isFalse);
+    expect(busy('/out/1'), isTrue);
+    await controller.cancel(first.id);
+    expect(busy('/out/1'), isFalse);
+    expect(folder(), isFalse);
+  });
+
+  test('移动和编辑同时检查传输源与目标，本地跨会话，远程只限当前会话', () {
+    final controller = TransferController();
+    addTearDown(controller.onClose);
+    bool busy(
+      TransferPath side,
+      String path, {
+      bool dir = false,
+      String id = 's',
+    }) => controller.pathBusy(side, path, sessionId: id, isDirectory: dir);
+    const local = TransferPath.local, remote = TransferPath.remote;
+    final upload = TransferTask(
+      id: 'a',
+      sessionId: 's',
+      kind: TransferKind.upload,
+      fileName: 'a',
+      localPath: '/src/a',
+      remotePath: '/dest/a',
+    )..status.value = TransferStatus.queued;
+    final download = TransferTask(
+      id: 'b',
+      sessionId: 'other',
+      kind: TransferKind.download,
+      fileName: 'b',
+      localPath: '/dest/b',
+      remotePath: '/src/b',
+      isDirectory: true,
+    );
+    controller.tasks.addAll([upload, download]);
+    expect(busy(local, '/src/./a', id: 'other'), isTrue);
+    expect(busy(local, '/src', dir: true), isTrue);
+    expect(busy(local, '/dest/b/child'), isTrue);
+    expect(busy(local, '/dest/b2'), isFalse);
+    expect(busy(remote, '/dest/a'), isTrue);
+    expect(busy(remote, '/src/b/child'), isFalse);
+    expect(busy(remote, '/src/b/child', id: 'other'), isTrue);
+    expect(busy(remote, '/src', dir: true), isFalse);
+    expect(busy(TransferPath.downloadTarget, '/src/a'), isFalse);
+    expect(busy(TransferPath.uploadTarget, '/src/b', id: 'other'), isFalse);
+    upload.status.value = TransferStatus.failed;
+    expect(busy(local, '/src/a'), isFalse);
+    upload.retrying.value = true;
+    expect(busy(remote, '/dest/a'), isTrue);
+    controller.tasks.remove(upload);
+    expect(busy(local, '/src/a'), isFalse);
+    expect(busy(remote, '/dest/a'), isFalse);
+  });
+
+  test('目标索引区分方向和会话，支持目录、路径等价和任务列表替换', () {
+    final controller = TransferController();
+    addTearDown(controller.onClose);
+    TransferTask task(String path, {bool directory = false}) => TransferTask(
+      id: path,
+      sessionId: 's',
+      kind: TransferKind.download,
+      fileName: 'a',
+      localPath: path,
+      remotePath: '/src',
+      isDirectory: directory,
+    );
+    bool busy(
+      String path, {
+      bool directory = false,
+      String id = 's',
+      TransferKind kind = TransferKind.download,
+    }) => controller.pathBusy(
+      kind == TransferKind.upload
+          ? TransferPath.uploadTarget
+          : TransferPath.downloadTarget,
+      kind == TransferKind.upload ? '/src' : path,
+      sessionId: id,
+      isDirectory: directory,
+    );
+    expect(busy('/a/b'), isFalse);
+    final first = task('/a/b');
+    final windows = task(r'C:\Temp\File');
+    controller.tasks.addAll([first, windows, task('/d', directory: true)]);
+    expect(busy('/a/./b'), isTrue);
+    expect(busy('/a/b', id: 'other'), isFalse);
+    expect(busy('/a/b', kind: TransferKind.upload), isFalse);
+    expect(busy('/ab'), isFalse);
+    expect(busy('/a', directory: true), isTrue);
+    expect(busy('/d/x/y'), isTrue);
+    expect(busy('/dd/x/y'), isFalse);
+    expect(busy('c:/temp/FILE'), isTrue);
+    first.status.value = TransferStatus.failed;
+    expect(busy('/a/b'), isFalse);
+    first.retrying.value = true;
+    expect(busy('/a/b'), isTrue);
+    controller.tasks[0] = task('/a/c');
+    expect(busy('/a/b'), isFalse);
+    expect(busy('/a/c'), isTrue);
+    windows.status.value = TransferStatus.done;
+    controller.clearFinished();
+    expect(busy('c:/temp/FILE'), isFalse);
+  });
+
+  test('目录占用核对真实层级，保留跨平台路径、重试和列表清空语义', () {
+    final controller = TransferController();
+    addTearDown(controller.onClose);
+    TransferTask task(String path, {bool directory = false}) => TransferTask(
+      id: path,
+      sessionId: 's',
+      kind: TransferKind.download,
+      fileName: 'value',
+      localPath: path,
+      remotePath: '/source',
+      isDirectory: directory,
+    );
+    bool busy(String path, {bool directory = true, String? except}) =>
+        controller.pathBusy(
+          TransferPath.downloadTarget,
+          path,
+          sessionId: 's',
+          isDirectory: directory,
+          exceptId: except,
+        );
+    final failed = task(r'\\Server\Share\Dir', directory: true)
+      ..status.value = TransferStatus.failed;
+    final deep = '/deep/${List.filled(50, 'folder').join('/')}';
+    controller.tasks.addAll([
+      task('/x/a/b/c'),
+      task(r'C:\Root\Nested\file.txt'),
+      task('./rel/nested', directory: true),
+      task('/path/../dest/item'),
+      task('$deep/item'),
+      failed,
+    ]);
+    for (var i = 0; i < 3; i++) {
+      expect(busy('/x/ab'), isFalse);
+      expect(busy('/x/abc', directory: false), isFalse);
+      expect(busy('/x/a/b'), isTrue);
+      expect(busy('/x/a', except: '/x/a/b/c'), isFalse);
+      expect(busy('c:/ROOT'), isTrue);
+      expect(busy(r'C:\root\nest'), isFalse);
+      expect(busy('rel'), isTrue);
+      expect(busy('rel/nested/child', directory: false), isTrue);
+      expect(busy('/dest'), isTrue);
+      expect(busy('/deep'), isTrue);
+      expect(busy(deep), isTrue);
+      expect(busy(r'\\Server\Share'), isFalse);
+    }
+    failed.retrying.value = true;
+    expect(busy(r'\\Server\Share'), isTrue);
+    expect(busy(r'\\Server\Share\DIR\file', directory: false), isTrue);
+    expect(busy(r'\\Server\Share\DIR\file', except: failed.id), isFalse);
+    controller.tasks.clear();
+    expect(busy('rel'), isFalse);
+    expect(busy(r'\\Server\Share'), isFalse);
+    expect(busy('/dest'), isFalse);
+  });
+
+  test('父目录分量按原始路径比较，跨根目录不会因计算哈希而报错', () {
+    final controller = TransferController();
+    addTearDown(controller.onClose);
+    controller.tasks.add(
+      TransferTask(
+        id: 'root',
+        sessionId: 's',
+        kind: TransferKind.upload,
+        fileName: 'dir',
+        localPath: '/local',
+        remotePath: '/a/.',
+        isDirectory: true,
+      ),
+    );
+    bool busy(String path) =>
+        controller.pathBusy(TransferPath.remote, path, sessionId: 's');
+    expect(busy('/a/child'), isTrue);
+    expect(busy('/a/b/../child'), isTrue);
+    expect(busy('/a/..'), p.posix.equals('/a/.', '/a/..'));
+    expect(busy('/../../other'), isFalse);
+  });
+
+  for (final (path, alias) in [
+    ('/tmp/d/a', '/tmp/d/../d/a'),
+    (r'C:\Temp\file.txt', 'c:/temp/FILE.txt'),
+    (r'\\Server\Share\file.txt', r'\\Server\Share\FILE.TXT'),
+  ]) {
+    test('批量重连时等价目标只恢复一项 $path', () async {
+      final controller = TransferController();
+      final old = _RetrySession();
+      final next = _RetrySession();
+      addTearDown(controller.onClose);
+      addTearDown(old.dispose);
+      addTearDown(next.dispose);
+      TransferTask download(String target) => controller.startDownload(
+        sessionId: 's',
+        engineSession: old,
+        localPath: target,
+        remotePath: '/src',
+      );
+      final first = download(path);
+      final independent = download('$path.other');
+      final duplicate = download(alias);
+      await controller.interruptSession('s');
+      controller.bindSession('s', next);
+      await Future<void>.delayed(Duration.zero);
+      expect(next.targets.map((t) => t.$1), [path, '$path.other']);
+      expect(first.status.value, TransferStatus.running);
+      expect(independent.status.value, TransferStatus.running);
+      expect(duplicate.status.value, TransferStatus.failed);
+      expect(duplicate.retrying.value, isFalse);
+      await controller.cancel(first.id);
+      expect(controller.canRetry(first), isFalse);
+      await controller.retry(duplicate.id);
+      expect(duplicate.status.value, TransferStatus.running);
+      expect(next.targets.last.$1, alias);
+      await controller.cancelSession('s');
+    });
+  }
+
+  test('多项重试等待授权时新增写入，恢复前重新检查目标并释放授权', () async {
+    final controller = TransferController();
+    final session = _RetrySession();
+    final gate = Completer<void>();
+    var released = 0;
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    TransferTask upload(String path) => controller.startUpload(
+      sessionId: 's',
+      engineSession: session,
+      localPath: '/local',
+      remotePath: path,
+      acquireSource: () async {
+        await gate.future;
+        return () async {
+          released++;
+        };
+      },
+    );
+    final a = upload('/remote/a');
+    final b = upload('/remote/b');
+    final c = upload('/remote/c');
+    for (final stream in session.attempts) {
+      stream.addError(const SshEngineException('failed'));
+    }
+    await Future<void>.delayed(Duration.zero);
+    final retries = Future.wait([
+      for (final t in [a, b, c]) controller.retry(t.id),
+    ]);
+    await Future<void>.delayed(Duration.zero);
+    final newTask = upload('/remote/./b');
+    gate.complete();
+    await retries;
+    expect(b.status.value, TransferStatus.failed);
+    expect(b.retrying.value, isFalse);
+    expect(newTask.status.value, TransferStatus.running);
+    expect(released, 1);
+    expect(session.targets.where((t) => t.$2 == '/remote/b'), hasLength(1));
+    await controller.cancelSession('s');
+    expect(released, 3);
   });
 
   test('同一目标正在传输时不重试，重试再次失败后仍可继续重试', () async {
@@ -764,6 +1450,34 @@ void main() {
       await pump();
       expect(task.transferred.value, 0);
       expect(task.status.value, TransferStatus.cancelled);
+    });
+
+    test('批量清理只发布一次完整列表，其他会话的顺序保持不变', () async {
+      TransferTask finished(String id, String session) => TransferTask(
+        id: id,
+        sessionId: session,
+        kind: TransferKind.download,
+        fileName: id,
+        remotePath: '/$id',
+        localPath: '/tmp/$id',
+      )..status.value = TransferStatus.done;
+      controller.tasks.addAll([
+        finished('a', 's1'),
+        finished('b', 's2'),
+        finished('c', 's1'),
+        finished('d', 's2'),
+      ]);
+      final updates = <List<String>>[];
+      final sub = controller.tasks.listen((rows) {
+        updates.add(rows.map((row) => row.id).toList());
+      });
+      addTearDown(sub.cancel);
+      controller.clearFinished(sessionId: 's1');
+      controller.clearFinished(sessionId: 's1');
+      await pump();
+      expect(updates, [
+        ['b', 'd'],
+      ]);
     });
 
     test('clearFinished 保留进行中和可重试的失败任务', () async {

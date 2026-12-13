@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:get/get.dart';
 
 import '../../domain/entities/host.dart';
@@ -11,19 +9,20 @@ import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_private_key_secret.dart';
 import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/vault/secret_store.dart';
+import '../folders/directory_controller.dart';
 
 /// 凭证控制器：管理可复用的密码、私钥或 SSH Agent 登录身份。
 ///
 /// 密码、私钥及口令经 [SecretStore] 存取，实体上只保留引用；
 /// 依赖通过构造函数显式注入（装配见 AppBinding）。
-class IdentityController extends GetxController {
+class IdentityController extends DirectoryController<Identity> {
   IdentityController({
     required this._repository,
     required this._secretStore,
     this._privateKeyValidator,
     this._keyGenerator,
     this._treeRepository,
-  });
+  }) : super(_repository.watchAll);
 
   final IdentityRepository _repository;
   final SecretStore _secretStore;
@@ -33,45 +32,12 @@ class IdentityController extends GetxController {
 
   bool get canGenerateKeyPair => _keyGenerator != null;
 
-  final RxList<Identity> identities = <Identity>[].obs;
-
-  StreamSubscription<List<Identity>>? _subscription;
+  RxList<Identity> get identities => entries;
   static int _idSequence = 0;
 
-  @override
-  void onInit() {
-    super.onInit();
-    _subscription = _repository.watchAll().listen(identities.assignAll);
-  }
-
-  @override
-  void onClose() {
-    _subscription?.cancel();
-    super.onClose();
-  }
-
-  List<Identity> get sorted {
-    final result = List<Identity>.of(identities);
-    result.sort((a, b) => a.name.compareTo(b.name));
-    return result;
-  }
-
-  Identity? byId(String? id) {
-    if (id == null) return null;
-    for (final identity in identities) {
-      if (identity.id == id) return identity;
-    }
-    return null;
-  }
-
   /// 读仓库中的最新凭证，不依赖侧边栏订阅是否已完成首帧刷新。
-  Future<Identity?> findSaved(String? id) async {
-    if (id == null) return null;
-    for (final identity in await _repository.getAll()) {
-      if (identity.id == id) return identity;
-    }
-    return null;
-  }
+  Future<Identity?> findSaved(String? id) =>
+      id == null ? Future.value() : _repository.getById(id);
 
   bool isNameTaken(String name, {String? folderId, String? excludeId}) =>
       identities.any(

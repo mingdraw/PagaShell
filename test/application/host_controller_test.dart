@@ -48,6 +48,39 @@ void main() {
       expect(controller.sorted.map((h) => h.name), ['db-01', 'web-01']);
     });
 
+    test('排序与 ID 索引复用到列表变更，立即识别同一 ID 替换和删除', () {
+      controller.hosts.addAll([_web, _db]);
+      final before = controller.sorted;
+      expect(controller.sorted, same(before));
+      expect(controller.byId('h1'), same(_web));
+      expect(() => before.clear(), throwsUnsupportedError);
+      final renamed = _web.copyWith(name: 'api', hostname: 'new.test');
+      controller.hosts[0] = renamed;
+      expect(controller.sorted.first, same(renamed));
+      expect(controller.byId('h1'), same(renamed));
+      expect(before.last, same(_web));
+      controller.hosts.removeAt(0);
+      expect(controller.byId('h1'), isNull);
+      expect(controller.sorted.single, same(_db));
+    });
+
+    test('重复通知复用排序，保留同标识字段更新和对本地列表的校正', () async {
+      await repo.upsert(_web);
+      await pump();
+      final sorted = controller.sorted;
+      await repo.upsert(_web);
+      await pump();
+      expect(controller.sorted, same(sorted));
+      final changed = _web.copyWith(note: 'changed');
+      await repo.upsert(changed);
+      await pump();
+      expect(controller.sorted.single.note, 'changed');
+      controller.hosts.clear();
+      await repo.upsert(changed);
+      await pump();
+      expect(controller.sorted.single, same(changed));
+    });
+
     test('搜索词过滤名称与标签', () async {
       await controller.save(_web);
       await controller.save(_db);

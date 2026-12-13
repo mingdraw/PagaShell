@@ -285,19 +285,25 @@ void main() {
           'propose_ssh_command',
         ]),
       );
-      final outputTool = tools.firstWhere(
-        (tool) => tool['name'] == 'read_terminal_output',
-      );
-      final schema =
-          outputTool[format == AiApiFormat.anthropic
-                  ? 'input_schema'
-                  : 'parameters']
-              as Map;
+      final key = format == AiApiFormat.anthropic
+          ? 'input_schema'
+          : 'parameters';
+      Map<String, dynamic> toolSchema(String name) =>
+          tools.firstWhere((tool) => tool['name'] == name)[key]
+              as Map<String, dynamic>;
+      final schema = toolSchema('read_terminal_output');
       expect(((schema['properties'] as Map)['lines'] as Map)['maximum'], 200);
       expect(
         ((schema['properties'] as Map)['wait_ms'] as Map)['maximum'],
         5000,
       );
+      expect(toolSchema('exec_ssh_command')['required'], [
+        'command',
+        'purpose',
+      ]);
+      final editFields = toolSchema('edit_remote_file')['properties'] as Map;
+      expect(editFields.containsKey('expected_sha256'), isFalse);
+      expect((editFields['edits'] as Map)['maxItems'], 32);
       if (format == AiApiFormat.openai) {
         expect(headers.first.value('authorization'), 'Bearer fixture-key');
         expect(

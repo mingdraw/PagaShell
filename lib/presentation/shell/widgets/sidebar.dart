@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -9,11 +8,11 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/folders/folder_controller.dart';
+import '../../../application/folders/tree_snapshot_controller.dart';
 import '../../../application/forward/global_port_forward_controller.dart';
 import '../../../application/gateways/gateway_controller.dart';
 import '../../../application/hosts/host_controller.dart';
 import '../../../application/hosts/host_tree_controller.dart';
-import '../../../application/identities/identity_controller.dart';
 import '../../../application/identities/identity_folder_controller.dart';
 import '../../../application/identities/identity_tree_controller.dart';
 import '../../../application/identities/public_key_deploy_controller.dart';
@@ -30,11 +29,16 @@ import '../../../domain/entities/identity.dart';
 import '../../../domain/entities/identity_tree_item.dart';
 import '../../../domain/entities/settings_tab.dart';
 import '../../../domain/entities/sidebar_state.dart';
+import '../../../domain/entities/tree_item.dart';
+import '../../../domain/services/host_tree.dart';
+import '../../../domain/services/identity_tree.dart';
+import '../../../domain/services/tree_snapshot.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_indexed_selection.dart';
 import '../../components/app_list_row.dart';
 import '../../components/app_menu.dart';
+import '../../components/app_text_badge.dart';
 import '../../components/app_tree_drag.dart';
 import '../../components/app_tree_expansion.dart';
 import '../../configuration/configuration_transfer_dialog.dart';
@@ -48,7 +52,6 @@ import '../../navigation/app_notice.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
 import 'host_tree_drag.dart';
-import 'identity_tree_drag.dart';
 
 part 'sidebar_search.dart';
 part 'sidebar_tree.dart';
@@ -78,8 +81,9 @@ class SidebarStateView extends State<Sidebar> {
   int _locateRequest = 0;
   Timer? _highlightTimer;
   final _searchIndex = ValueNotifier(0);
-  List<_SidebarSearchHit> _searchHits = const [];
-  _SidebarSearchCatalog? _searchCatalog;
+  _SidebarMatches? _searchHits;
+  final _searchCatalog =
+      <SidebarSection, ({Object source, List<_SearchDocument> rows})>{};
   late final _dragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _identityDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _gatewayDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
@@ -123,7 +127,8 @@ class SidebarStateView extends State<Sidebar> {
     final tree = gateway
         ? Get.find<GatewayTreeController>()
         : Get.find<HostTreeController>();
-    final host = tree.hosts.hosts.firstWhereOrNull((host) => host.id == id);
+    final snapshot = tree.snapshot;
+    final host = snapshot[HostTreeItem.host(id)]?.host;
     if (host == null) return;
     if (!gateway && _hasActiveFilters && !_hostMatchesFilters(host)) {
       setState(() {
@@ -139,9 +144,11 @@ class SidebarStateView extends State<Sidebar> {
     final ancestors = <String>{};
     var parent = host.folderId;
     while (parent != null && ancestors.add(parent)) {
-      parent = tree.folders.byId(parent)?.parentId;
+      parent = snapshot.folderById(parent)?.parentId;
     }
-    tree.folders.expanded.addAll(ancestors);
+    if (ancestors.isNotEmpty && !tree.folders.expanded.containsAll(ancestors)) {
+      tree.folders.expanded.addAll(ancestors);
+    }
     final section = gateway ? SidebarSection.gateways : SidebarSection.services;
     await _settings.setSidebarSectionExpanded(section, true);
     await WidgetsBinding.instance.endOfFrame;
@@ -151,7 +158,7 @@ class SidebarStateView extends State<Sidebar> {
     final rows = (gateway ? _gatewayRows : _serviceRows).currentState;
     if (rows == null) return;
     final revealed = await rows.reveal(
-      ValueKey(HostTreeItem.host(id)),
+      ValueKey<TreeItem>(HostTreeItem.host(id)),
       _treeScroll.position,
       current: () =>
           mounted && request == _locateRequest && _treeScroll.hasClients,
@@ -222,15 +229,16 @@ class SidebarStateView extends State<Sidebar> {
   }
 
   void _moveSearchSelection(int direction) {
-    final hits = _searchHits;
-    if (hits.isEmpty) return;
+    final matches = _searchHits;
+    if (matches == null || matches.hits.isEmpty) return;
+    final hits = matches.hits;
     final index =
         (_searchIndex.value.clamp(0, hits.length - 1) + direction) %
         hits.length;
     _searchIndex.value = index;
     if (!_searchScroll.hasClients) return;
     final position = _searchScroll.position;
-    final top = hits[index].slot * _searchResultHeight;
+    final top = matches.slotOf(index) * _searchResultHeight;
     final bottom = top + _searchResultHeight;
     final visibleBottom = position.pixels + position.viewportDimension;
     final offset = top < position.pixels
@@ -278,6 +286,11 @@ class SidebarStateView extends State<Sidebar> {
       }
     }
     if (_selectedFilterTags.isNotEmpty) {
+      if (host.tags.length < _selectedFilterTags.length) return false;
+      if (_selectedFilterTags.length == 1) {
+        final target = _selectedFilterTags.first;
+        return host.tags.any((tag) => normalizeHostTagName(tag) == target);
+      }
       final hostTags = {
         for (final raw in host.tags)
           if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty) tag,
@@ -287,14 +300,15 @@ class SidebarStateView extends State<Sidebar> {
     return true;
   }
 
-  List<String> _hashtagMatches(String prefix, HostLabelCatalog catalog) {
+  Iterable<String> _hashtagMatches(String prefix, HostLabelCatalog catalog) {
     final lower = prefix.toLowerCase();
-    return [
-      for (final tag in _hostController.knownTags(catalog))
-        if (!_selectedFilterTags.contains(tag) &&
-            (lower.isEmpty || tag.toLowerCase().contains(lower)))
-          tag,
-    ];
+    return _hostController
+        .knownTags(catalog)
+        .where(
+          (tag) =>
+              !_selectedFilterTags.contains(tag) &&
+              (lower.isEmpty || tag.toLowerCase().contains(lower)),
+        );
   }
 
   void _acceptHashtagSuggestion(String tag) {
@@ -331,15 +345,12 @@ class SidebarStateView extends State<Sidebar> {
           final catalog = _settings.hostLabelCatalog.value;
           final allTags = _hostController.knownTags(catalog);
           final counts = _hostController.tagUsageCounts();
-          final usedColors = _hostController.usedColorValues().toList()
-            ..sort((a, b) {
-              final ai = catalog.allColors.indexOf(a);
-              final bi = catalog.allColors.indexOf(b);
-              if (ai >= 0 && bi >= 0) return ai.compareTo(bi);
-              if (ai >= 0) return -1;
-              if (bi >= 0) return 1;
-              return a.compareTo(b);
-            });
+          final used = _hostController.usedColorValues();
+          final usedColors = [
+            for (final color in catalog.allColors)
+              if (used.remove(color)) color,
+            ...(used.toList()..sort()),
+          ];
           final colors = shadcn.Theme.of(popoverContext).colorScheme;
           return StatefulBuilder(
             builder: (context, setPopoverState) {
@@ -485,15 +496,15 @@ class SidebarStateView extends State<Sidebar> {
         hashtag,
         _settings.hostLabelCatalog.value,
       );
-      if (matches.isNotEmpty) {
-        _acceptHashtagSuggestion(matches.first);
+      if (matches.firstOrNull case final tag?) {
+        _acceptHashtagSuggestion(tag);
         return;
       }
     }
     final terms = _effectiveSearchTerms(query);
     if (terms.isEmpty) return;
     // A key event can arrive before a query or data change rebuilds the list.
-    final hits = _lookupSearch(terms);
+    final hits = _lookupSearch(terms).hits;
     if (hits.isEmpty) return;
     final hit = hits[_searchIndex.value.clamp(0, hits.length - 1)];
     if (hit.identity case final identity?) {
@@ -507,54 +518,63 @@ class SidebarStateView extends State<Sidebar> {
     }
   }
 
-  List<_SidebarSearchHit> _lookupSearch(List<String> terms) {
-    final gateways = Get.isRegistered<GatewayController>()
-        ? Get.find<GatewayController>().hosts()
-        : const <Host>[];
-    final sources = (
-      hosts: _hostController.hosts(),
-      folders: Get.find<FolderController>().folders(),
-      identities: Get.find<IdentityController>().identities(),
-      identityFolders: Get.find<IdentityFolderController>().folders(),
-      gateways: gateways,
-      gatewayFolders: gateways.isEmpty
-          ? const <Folder>[]
-          : Get.find<GatewayFolderController>().folders(),
-      locale: Localizations.maybeLocaleOf(context) ?? Get.locale,
-    );
-    var catalog = _searchCatalog;
-    if (catalog == null || !catalog.isCurrent(sources)) {
-      _searchCatalog = catalog = _SidebarSearchCatalog(sources);
+  _SidebarMatches _lookupSearch(List<String> terms) {
+    final matches = _SidebarMatches();
+    final filtering = _hasActiveFilters;
+    final gateways = Get.isRegistered<GatewayTreeController>()
+        ? Get.find<GatewayTreeController>().snapshot
+        : null;
+    final locale = Localizations.maybeLocaleOf(context) ?? Get.locale;
+
+    void scan(
+      SidebarSection section,
+      Object source,
+      List<_SearchDocument> Function() build,
+    ) {
+      var group = _searchCatalog[section];
+      if (group == null || group.source != source) {
+        _searchCatalog[section] = group = (source: source, rows: build());
+      }
+      for (final row in group.rows) {
+        if (terms.every(row.text.contains) &&
+            (!filtering || _hostMatchesFilters(row.host!))) {
+          matches.add(row);
+        }
+      }
     }
-    return catalog.search(
-      terms,
-      _hasActiveFilters ? _hostMatchesFilters : null,
+
+    void scanHosts(SidebarSection section, HostTreeSnapshot tree) => scan(
+      section,
+      (tree, gateways, locale),
+      () => _hostDocuments(tree, section, gateways),
     );
+
+    scanHosts(SidebarSection.services, Get.find<HostTreeController>().snapshot);
+    if (!filtering) {
+      final identities = Get.find<IdentityTreeController>().snapshot;
+      scan(
+        SidebarSection.identities,
+        identities,
+        () => _identityDocuments(identities),
+      );
+      if (gateways != null) scanHosts(SidebarSection.gateways, gateways);
+    }
+    return matches;
   }
 
   Widget _searchResults(List<String> terms) {
-    final hits = _searchHits = _lookupSearch(terms);
+    final matches = _searchHits = _lookupSearch(terms);
+    final hits = matches.hits;
     if (hits.isEmpty) return _EmptyHint(text: '没有匹配的结果'.tr);
     final pattern = _searchPattern(terms);
-    final headingBySlot = <int, SidebarSection>{};
-    final rowBySlot = <int, int>{};
-    SidebarSection? section;
-    for (var i = 0; i < hits.length; i++) {
-      final hit = hits[i];
-      if (hit.section != section) {
-        section = hit.section;
-        headingBySlot[hit.slot - 1] = section;
-      }
-      rowBySlot[hit.slot] = i;
-    }
     return ListView.builder(
       key: const ValueKey('sidebar-search-results'),
       controller: _searchScroll,
       padding: EdgeInsets.zero,
-      itemCount: hits.last.slot + 1,
+      itemCount: hits.length + matches.headings.length,
       itemExtent: _searchResultHeight,
       itemBuilder: (_, slot) {
-        final heading = headingBySlot[slot];
+        final heading = matches.headings[slot];
         if (heading != null) {
           final label = switch (heading) {
             SidebarSection.services => '服务',
@@ -577,7 +597,7 @@ class SidebarStateView extends State<Sidebar> {
             ),
           );
         }
-        final index = rowBySlot[slot]!;
+        final index = matches.indexAt(slot);
         final hit = hits[index];
         final key = ValueKey((hit.section, hit.identity?.id ?? hit.host!.id));
         return AppIndexedSelection(
@@ -734,9 +754,9 @@ class SidebarStateView extends State<Sidebar> {
                   Obx(() {
                     final catalog = _settings.hostLabelCatalog.value;
                     final hasLabels =
-                        _hostController.knownTags(catalog).isNotEmpty ||
-                        _hostController.usedColorValues().isNotEmpty ||
-                        _hasActiveFilters;
+                        _hasActiveFilters ||
+                        catalog.tags.isNotEmpty ||
+                        _hostController.hasLabels;
                     if (!hasLabels) return const SizedBox.shrink();
                     final colors = shadcn.Theme.of(context).colorScheme;
                     return Padding(
@@ -913,8 +933,8 @@ class SidebarStateView extends State<Sidebar> {
                 final query = _hostController.searchQuery.value;
                 final terms = _effectiveSearchTerms(query);
                 if (terms.isNotEmpty) return _searchResults(terms);
-                _searchHits = const [];
-                _searchCatalog = null;
+                _searchHits = null;
+                _searchCatalog.clear();
                 return _tree();
               }),
             ),
@@ -980,9 +1000,7 @@ class _SectionHeader extends StatelessWidget {
                     ),
                   ),
                 ),
-                shadcn.OutlineBadge(
-                  child: Text('$count', style: const TextStyle(fontSize: 10)),
-                ),
+                AppTextBadge('$count', style: const TextStyle(fontSize: 10)),
                 AppMenuButton<String>(
                   icon: const AppIcon(AppIcons.plus, size: 16),
                   semanticLabel: menuSemanticLabel,
@@ -1102,7 +1120,6 @@ class _FolderTile extends StatelessWidget {
             ('delete', '删除'.tr),
           ]
         : _folderActions;
-    final item = HostTreeItem.folder(folder.id);
     final row = AppSurfaceAction(
       onTap: () => controller.toggleExpanded(folder.id),
       child: Padding(
@@ -1143,41 +1160,34 @@ class _FolderTile extends StatelessWidget {
       items: appMenuItems(actions, (action) => _onAction(context, action)),
       child: row,
     );
-    if (containsIdentities) {
-      final identityItem = IdentityTreeItem.folder(folder.id);
-      return IdentityTreeDropTarget(
-        item: identityItem,
-        parentId: folder.parentId,
-        depth: depth,
-        tree: Get.find<IdentityTreeController>(),
-        onHoverInside: expanded
-            ? null
-            : () => controller.expanded.add(folder.id),
-        dragAnchor: dragAnchor,
-        child: IdentityTreeDraggable(
-          item: identityItem,
+    Widget folderTarget<I extends TreeItem>(I item, TreeMover<I> tree) =>
+        _treeDropTarget<I>(
+          item: item,
+          parentId: folder.parentId,
+          depth: depth,
+          tree: tree,
+          onHoverInside: expanded
+              ? null
+              : () => controller.expanded.add(folder.id),
           dragAnchor: dragAnchor,
-          preview: (_) => row,
-          child: tile,
-        ),
-      );
-    }
-    return HostTreeDropTarget(
-      item: item,
-      parentId: folder.parentId,
-      depth: depth,
-      tree: containsGateways
-          ? Get.find<GatewayTreeController>()
-          : Get.find<HostTreeController>(),
-      onHoverInside: expanded ? null : () => controller.expanded.add(folder.id),
-      dragAnchor: dragAnchor,
-      child: HostTreeDraggable(
-        item: item,
-        dragAnchor: dragAnchor,
-        preview: (_) => row,
-        child: tile,
-      ),
-    );
+          child: AppTreeDraggable<I>(
+            item: item,
+            dragAnchor: dragAnchor,
+            preview: (_) => row,
+            child: tile,
+          ),
+        );
+    return containsIdentities
+        ? folderTarget(
+            IdentityTreeItem.folder(folder.id),
+            Get.find<IdentityTreeController>(),
+          )
+        : folderTarget(
+            HostTreeItem.folder(folder.id),
+            containsGateways
+                ? Get.find<GatewayTreeController>()
+                : Get.find<HostTreeController>(),
+          );
   }
 }
 
@@ -1417,7 +1427,7 @@ class _IdentityTileState extends State<_IdentityTile> {
 
     final row = buildRow(showQuickActions: _hovered);
     final item = IdentityTreeItem.identity(identity.id);
-    final draggable = IdentityTreeDraggable(
+    final draggable = AppTreeDraggable<IdentityTreeItem>(
       item: item,
       dragAnchor: widget.dragAnchor,
       preview: (_) => buildRow(showQuickActions: false),
@@ -1435,7 +1445,7 @@ class _IdentityTileState extends State<_IdentityTile> {
       ),
     );
     if (search != null) return draggable;
-    return IdentityTreeDropTarget(
+    return _treeDropTarget<IdentityTreeItem>(
       item: item,
       parentId: identity.folderId,
       depth: widget.depth,
@@ -1925,6 +1935,26 @@ class _HostTileState extends State<_HostTile> {
           : null,
       onTap: _handleTap,
     );
+    Widget activityRow(
+      HostSessionActivity summary, {
+      bool focused = false,
+      bool hasActivity = false,
+      bool ready = false,
+      bool connecting = false,
+    }) => buildRow(
+      showQuickActions: _hovered,
+      showStatus: true,
+      active: summary.active || focused,
+      sessionCount: summary.count,
+      statusColor: summary.count == 0 && !hasActivity
+          ? null
+          : summary.ready || ready
+          ? StatusColors.ready
+          : summary.connecting || connecting
+          ? StatusColors.connecting
+          : StatusColors.failed,
+    );
+
     final Widget row = Get.isRegistered<SessionController>()
         ? GetBuilder<SessionController>(
             id: SessionController.hostActivityUpdateId(
@@ -1949,24 +1979,11 @@ class _HostTileState extends State<_HostTile> {
                   final proxyRuntime = proxyActive
                       ? globalProxy.runtimeOf(host.id)
                       : null;
-                  final hasActivity = summary.count > 0 || proxyRuntime != null;
-                  final ready =
-                      summary.ready ||
-                      proxyRuntime?.phase == ProxyGatewayPhase.connected;
-                  final connecting =
-                      summary.connecting || (proxyRuntime?.isBusy ?? false);
-                  return buildRow(
-                    showQuickActions: _hovered,
-                    showStatus: true,
-                    active: summary.active,
-                    sessionCount: summary.count,
-                    statusColor: !hasActivity
-                        ? null
-                        : ready
-                        ? StatusColors.ready
-                        : connecting
-                        ? StatusColors.connecting
-                        : StatusColors.failed,
+                  return activityRow(
+                    summary,
+                    hasActivity: proxyRuntime != null,
+                    ready: proxyRuntime?.phase == ProxyGatewayPhase.connected,
+                    connecting: proxyRuntime?.isBusy ?? false,
                   );
                 });
               }
@@ -1976,47 +1993,23 @@ class _HostTileState extends State<_HostTile> {
                 final globalForward = Get.find<GlobalPortForwardController>();
                 return Obx(() {
                   final forwardRuntime = globalForward.runtimeOf(host.id);
-                  final forwardActive =
-                      forwardRuntime.phase.isAlive ||
-                      forwardRuntime.phase == PortForwardServicePhase.failed;
-                  final hasActivity = summary.count > 0 || forwardActive;
-                  final ready =
-                      summary.ready ||
-                      forwardRuntime.phase == PortForwardServicePhase.ready;
-                  final connecting =
-                      summary.connecting || forwardRuntime.isBusy;
-                  final forwardFocused =
-                      controller.activeSessionId.value ==
-                          SessionController.globalPortForwardSessionId &&
-                      globalForward.focusedHostId.value == host.id;
-                  return buildRow(
-                    showQuickActions: _hovered,
-                    showStatus: true,
-                    active: summary.active || forwardFocused,
-                    sessionCount: summary.count,
-                    statusColor: !hasActivity
-                        ? null
-                        : ready
-                        ? StatusColors.ready
-                        : connecting
-                        ? StatusColors.connecting
-                        : StatusColors.failed,
+                  return activityRow(
+                    summary,
+                    // 先匹配转发目标，避免让整屏服务行都订阅标签切换。
+                    focused:
+                        globalForward.focusedHostId.value == host.id &&
+                        controller.activeSessionId.value ==
+                            SessionController.globalPortForwardSessionId,
+                    hasActivity:
+                        forwardRuntime.phase.isAlive ||
+                        forwardRuntime.phase == PortForwardServicePhase.failed,
+                    ready:
+                        forwardRuntime.phase == PortForwardServicePhase.ready,
+                    connecting: forwardRuntime.isBusy,
                   );
                 });
               }
-              return buildRow(
-                showQuickActions: _hovered,
-                showStatus: true,
-                active: summary.active,
-                sessionCount: summary.count,
-                statusColor: summary.count == 0
-                    ? null
-                    : summary.ready
-                    ? StatusColors.ready
-                    : summary.connecting
-                    ? StatusColors.connecting
-                    : StatusColors.failed,
-              );
+              return activityRow(summary);
             },
           )
         : buildRow(showQuickActions: _hovered, showStatus: true);
@@ -2045,14 +2038,14 @@ class _HostTileState extends State<_HostTile> {
     final item = widget.gateway
         ? GatewayProxyDrag(host.id)
         : ServiceTerminalDrag(host.id);
-    final draggable = HostTreeDraggable(
+    final draggable = AppTreeDraggable<HostTreeItem>(
       item: item,
       dragAnchor: widget.dragAnchor,
       preview: (_) => buildRow(showQuickActions: false, showStatus: false),
       child: tile,
     );
     if (!widget.reorderable) return draggable;
-    return HostTreeDropTarget(
+    return _treeDropTarget<HostTreeItem>(
       item: item,
       parentId: host.folderId,
       depth: widget.depth,

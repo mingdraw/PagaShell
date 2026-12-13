@@ -425,21 +425,21 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
       ),
       SettingsTab.dataMigration => const DataMigrationSettingsSection(),
-      SettingsTab.security => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 16,
-        children: [
-          SshAgentSettingsSection(settings: _appSettings),
-          const TrustedHostsSettingsSection(),
-        ],
-      ),
+      SettingsTab.security => SshAgentSettingsSection(settings: _appSettings),
       SettingsTab.about => const AboutSettingsSection(),
     };
     return SettingsPageLayout(
       tab: tab,
       onSelected: busy ? null : _sessions.selectSettingsTab,
       mcpRunning: mcp?.running.value ?? false,
-      child: content,
+      trailingSliver: switch (tab) {
+        SettingsTab.general => const HostLabelsSettingsSection(),
+        SettingsTab.security => const TrustedHostsSettingsSection(),
+        _ => null,
+      },
+      sliver: tab == SettingsTab.quickCommands
+          ? content
+          : SliverToBoxAdapter(child: content),
     );
   });
 
@@ -1074,7 +1074,6 @@ class _GeneralSettings extends StatelessWidget {
               ],
             ),
           ),
-          const HostLabelsSettingsSection(),
         ],
       ),
     );

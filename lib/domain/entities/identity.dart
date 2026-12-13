@@ -1,4 +1,5 @@
 import 'host.dart';
+import 'named_entry.dart';
 
 /// 认证方式。
 enum AuthType { password, privateKey, keyboardInteractive, agent }
@@ -7,7 +8,7 @@ enum AuthType { password, privateKey, keyboardInteractive, agent }
 ///
 /// 密码 / 私钥 / 私钥口令不在实体上，存放于系统钥匙串，
 /// 此处仅保留引用键 [secretRef]。
-class Identity {
+class Identity implements NamedEntry {
   const Identity({
     required this.id,
     required this.name,
@@ -21,12 +22,15 @@ class Identity {
     this.agentFingerprint,
   });
 
+  @override
   final String id;
+  @override
   final String name;
   final String username;
   final AuthType authType;
   final String? secretRef;
   final String? folderId;
+  @override
   final int sortOrder;
   final ServiceType serviceType;
 

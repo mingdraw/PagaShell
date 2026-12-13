@@ -9,6 +9,7 @@ environment:
   flutter: '>=3.50.0'
 
 dependencies:
+  collection: ^1.19.1
   colorful_iconify_flutter: ^0.0.5
   crypto: ^3.0.8
   cryptography: ^2.9.0

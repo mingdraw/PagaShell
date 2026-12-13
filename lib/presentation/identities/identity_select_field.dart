@@ -31,24 +31,21 @@ class IdentitySelectField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Obx(() {
-    final identities = Get.find<IdentityController>().identities
-        .where(_supported)
-        .toList();
-    final selected = identities.any((identity) => identity.id == value)
-        ? value
-        : null;
+    final controller = Get.find<IdentityController>();
+    final current = controller.byId(value);
+    final selected = current != null && _supported(current) ? current : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         AppSelectField<String>(
-          key: ValueKey(selected),
-          initialValue: selected,
+          key: ValueKey(selected?.id),
+          initialValue: selected?.id,
           label: '凭证'.tr,
           items: [
-            for (final identity in identities)
+            if (selected != null)
               AppSelectOption(
-                value: identity.id,
-                child: _IdentityLabel(identity: identity),
+                value: selected.id,
+                child: _IdentityLabel(identity: selected),
               ),
           ],
           popupBuilder: (_) => ConnectionTreeSelectPopup.identities(
@@ -56,15 +53,16 @@ class IdentitySelectField extends StatelessWidget {
             serviceType: serviceType,
             authTypes: passwordOnly ? const {AuthType.password} : null,
             showEmptyFolders: true,
-            selectedId: selected,
+            selectedId: selected?.id,
             itemBuilder: (identity) => _IdentityLabel(identity: identity),
           ),
           onChanged: onChanged,
-          validator: (id) => identities.any((identity) => identity.id == id)
-              ? null
-              : '请选择凭证'.tr,
+          validator: (id) {
+            final identity = controller.byId(id);
+            return identity != null && _supported(identity) ? null : '请选择凭证'.tr;
+          },
         ),
-        if (identities.isEmpty)
+        if (selected == null && !controller.identities.any(_supported))
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Text(

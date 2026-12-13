@@ -31,6 +31,7 @@ struct FileState {
     writes: AtomicUsize,
     max_read: AtomicUsize,
     max_write: AtomicUsize,
+    closes: AtomicUsize,
     removes: AtomicUsize,
     exists: AtomicBool,
     write_offsets: StdMutex<Vec<u64>>,
@@ -238,6 +239,7 @@ impl russh_sftp::server::Handler for FileServer {
     }
 
     async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+        self.state.closes.fetch_add(1, Ordering::Relaxed);
         if self.options.fail_close {
             return Err(StatusCode::Failure);
         }
@@ -745,6 +747,63 @@ async fn download_retains_written_file_after_cancellation() {
     let persisted = tokio::fs::read(path).await.unwrap();
     assert_eq!(persisted.len(), expected);
     assert!(persisted == bytes[..expected], "persisted prefix changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_upload_waits_for_queued_writes_with_a_bounded_timeout() {
+    let bytes = payload(PROGRESS_EMIT_EVERY as usize + TRANSFER_CHUNK + 17);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cancelled.bin");
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    for (offset, responds) in [(0, true), (17, true), (0, false)] {
+        let gate = Arc::new(Notify::new());
+        let (session, state) = transfer_fixture(
+            Options {
+                write_gate: Some(gate.clone()),
+                ..Options::default()
+            },
+            bytes[..offset].to_vec(),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let reported = AtomicUsize::new(0);
+        let cancelled_at = std::sync::OnceLock::new();
+        let result = transfer_file(
+            session,
+            &cancel,
+            path.to_str().unwrap(),
+            "file",
+            TransferMode {
+                upload: true,
+                resume: offset > 0,
+            },
+            &|event| {
+                assert!(!event.completed);
+                if event.transferred as usize > offset {
+                    reported.store(event.transferred as usize, Ordering::Relaxed);
+                    cancelled_at.set(tokio::time::Instant::now()).unwrap();
+                    cancel.cancel();
+                    if responds {
+                        gate.notify_one();
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "传输已取消");
+        let expected = reported.load(Ordering::Relaxed);
+        assert!((offset + 1..bytes.len()).contains(&expected));
+        if !responds {
+            assert_eq!(
+                cancelled_at.get().unwrap().elapsed(),
+                TRANSFER_CLEANUP_TIMEOUT
+            );
+            assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+            continue;
+        }
+        assert_eq!(state.closes.load(Ordering::Relaxed), 1);
+        assert_eq!(state.bytes.lock().unwrap().as_slice(), &bytes[..expected]);
+    }
 }
 
 #[tokio::test]

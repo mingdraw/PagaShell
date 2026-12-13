@@ -8,6 +8,11 @@ import 'package:cryptography/cryptography.dart';
 import '../../domain/entities/connection_configuration.dart';
 import '../../domain/repositories/configuration_repository.dart';
 
+/// 文件格式校验已通过，需要输入密码才能继续读取。
+class ConfigurationPasswordRequired extends ConfigurationException {
+  const ConfigurationPasswordRequired() : super('请输入配置文件密码');
+}
+
 /// 密码仅存在于本次操作内存，不缓存、不存入应用偏好。
 class ConfigurationTransfer {
   const ConfigurationTransfer({required this.repository});
@@ -61,7 +66,7 @@ class ConfigurationTransfer {
       );
     }
     if (password == null || password.isEmpty) {
-      throw const ConfigurationException('请输入配置文件密码');
+      throw const ConfigurationPasswordRequired();
     }
     return ConnectionConfiguration.fromJson(await _decrypt(envelope, password));
   });

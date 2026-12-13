@@ -14,14 +14,16 @@ class SettingsPageLayout extends StatefulWidget {
     required this.tab,
     required this.onSelected,
     required this.mcpRunning,
-    required this.child,
+    required this.sliver,
+    this.trailingSliver,
     super.key,
   });
 
   final SettingsTab tab;
   final ValueChanged<SettingsTab>? onSelected;
   final bool mcpRunning;
-  final Widget child;
+  final Widget sliver;
+  final Widget? trailingSliver;
 
   @override
   State<SettingsPageLayout> createState() => _SettingsPageLayoutState();
@@ -177,56 +179,65 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
     );
   }
 
-  Widget _content(BuildContext context) {
+  Widget _content(BuildContext context, BoxConstraints constraints) {
     final theme = shadcn.Theme.of(context);
     final maxWidth = widget.tab == SettingsTab.quickCommands
         ? AppTheme.settingsWideContentMaxWidth
         : AppTheme.settingsContentMaxWidth;
-    Widget constrained(Widget child) => Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth),
-        child: SizedBox(width: double.infinity, child: child),
-      ),
+    final inset = ((constraints.maxWidth - maxWidth) / 2).clamp(
+      24.0,
+      double.infinity,
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 18, 24, 14),
-          child: constrained(
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 4,
-              children: [
-                Text(
-                  widget.tab.label.tr,
-                  key: const ValueKey('settings-page-title'),
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
+          padding: EdgeInsets.fromLTRB(inset, 18, inset, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 4,
+            children: [
+              Text(
+                widget.tab.label.tr,
+                key: const ValueKey('settings-page-title'),
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
                 ),
-                Text(
-                  widget.tab.description.tr,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: theme.colorScheme.mutedForeground,
-                  ),
+              ),
+              Text(
+                widget.tab.description.tr,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: theme.colorScheme.mutedForeground,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
         SizedBox(height: 1, child: ColoredBox(color: AppTheme.border(context))),
         Expanded(
           child: PageStorage(
             bucket: _scrollPositions,
-            child: SingleChildScrollView(
+            child: CustomScrollView(
               key: PageStorageKey(widget.tab),
               primary: false,
-              padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-              child: constrained(widget.child),
+              slivers: [
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    inset,
+                    20,
+                    inset,
+                    widget.trailingSliver == null ? 24 : 16,
+                  ),
+                  sliver: widget.sliver,
+                ),
+                if (widget.trailingSliver case final section?)
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(inset, 0, inset, 24),
+                    sliver: section,
+                  ),
+              ],
             ),
           ),
         ),
@@ -252,7 +263,7 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
               height: 1,
               child: ColoredBox(color: AppTheme.border(context)),
             ),
-          Expanded(child: _content(context)),
+          Expanded(child: LayoutBuilder(builder: _content)),
         ],
       );
     },
@@ -265,21 +276,44 @@ class SettingsSectionCard extends StatelessWidget {
   final Widget child;
   final String? title;
 
+  static List<Widget> heading(String title) => [
+    Text(
+      title.tr,
+      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+    ),
+    const SizedBox(height: 16),
+  ];
+
+  static Widget sliver(
+    BuildContext context, {
+    Key? key,
+    double padding = 16,
+    required List<Widget> slivers,
+  }) {
+    final theme = shadcn.Theme.of(context);
+    return DecoratedSliver(
+      key: key,
+      decoration: BoxDecoration(
+        color: theme.colorScheme.card,
+        border: Border.all(
+          color: theme.colorScheme.muted,
+          width: theme.scaling,
+        ),
+        borderRadius: theme.borderRadiusXl,
+      ),
+      sliver: SliverPadding(
+        padding: EdgeInsets.all(padding + theme.scaling),
+        sliver: SliverMainAxisGroup(slivers: slivers),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => shadcn.Card(
     theme: const shadcn.CardTheme(padding: EdgeInsets.all(16)),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (title case final heading?) ...[
-          Text(
-            heading.tr,
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 16),
-        ],
-        child,
-      ],
+      children: [if (title case final label?) ...heading(label), child],
     ),
   );
 }

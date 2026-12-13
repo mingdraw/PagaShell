@@ -45,22 +45,12 @@ class GlobalProxyGatewayEntry {
   }
 
   @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) return true;
-    if (other is! GlobalProxyGatewayEntry ||
-        other.gatewayId != gatewayId ||
-        other.enabled != enabled ||
-        other.rules.length != rules.length) {
-      return false;
-    }
-    for (var i = 0; i < rules.length; i++) {
-      if (rules[i].type != other.rules[i].type ||
-          rules[i].value != other.rules[i].value) {
-        return false;
-      }
-    }
-    return true;
-  }
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GlobalProxyGatewayEntry &&
+          other.gatewayId == gatewayId &&
+          other.enabled == enabled &&
+          ProxyRule.sameList(rules, other.rules);
 
   @override
   int get hashCode => Object.hash(

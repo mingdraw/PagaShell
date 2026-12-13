@@ -51,16 +51,27 @@ void main() {
     final controller = LocalFileController(files: files);
     await controller.navigate('/local');
     expect(controller.entries, hasLength(5));
+    final visible = controller.browserEntries;
+    expect(visible, same(controller.browserEntries));
+    expect(
+      visible.map((e) => e.name),
+      unorderedEquals(['downloads', 'upload.txt']),
+    );
+    expect(() => visible.clear(), throwsUnsupportedError);
     expect(controller.visibleEntries.map((entry) => entry.name), [
       'downloads',
       'upload.txt',
     ]);
     controller.showHidden.value = true;
     expect(controller.visibleEntries, hasLength(5));
+    expect(controller.browserEntries, hasLength(5));
+    expect(controller.browserEntries, isNot(same(visible)));
+    expect(visible, hasLength(2));
     await controller.refreshDirectory();
     expect(controller.showHidden.value, isTrue);
     controller.showHidden.value = false;
     expect(controller.visibleEntries, hasLength(2));
+    expect(controller.browserEntries, isNot(same(visible)));
     expect(controller.cwd.value, '/local');
     controller.onClose();
   });

@@ -991,6 +991,20 @@ void main() {
     expect(data['cpuFraction'], isNull);
   });
 
+  test('移动标签保留已引用的终端，批量关闭只去掉实际关闭的引用', () async {
+    final app = await setup(FakeAiConnect((_) => openAiReply('OK')));
+    app.agent.onInit();
+    final first = terminal('first', []);
+    final second = terminal('second', []);
+    final third = terminal('third', []);
+    app.sessions.sessions.addAll([first, second, third]);
+    app.agent.setReferencedSessions([first, third]);
+    app.sessions.reorder([third.id, second.id, first.id]);
+    expect(app.agent.selectedSessions, [first, third]);
+    await app.sessions.closeOthers(first.id);
+    expect(app.agent.selectedSessions, [first]);
+  });
+
   test('只读取 @ 所选终端，自动携带近期输出且读取工具能获得新输出', () async {
     late Session selected;
     var count = 0;

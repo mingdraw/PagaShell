@@ -24,6 +24,14 @@ enum PortForwardServicePhase {
   bool get isBusy => this == connecting || this == stopping;
 }
 
+typedef PortForwardSummary = ({
+  int running,
+  int busy,
+  int failed,
+  int withErrors,
+  int mappings,
+});
+
 /// 单个 SSH 服务在端口转发中心中的实时运行快照（不可变）。
 class PortForwardServiceRuntime {
   const PortForwardServiceRuntime({
@@ -134,26 +142,23 @@ class GlobalPortForwardController extends GetxController {
   final _startings = <String, Completer<void>>{};
   final _cleanups = <String, Future<void>>{};
   final _hostKeyDecisions = <String, Completer<bool>>{};
+  final _portWrites = <String, Future<void>>{};
   final _configQueue = _SerialQueue();
-  Future<void> _saveQueue = Future<void>.value();
 
   bool _disposed = false;
   Worker? _hostWorker;
   late final Future<void> ready = _initialize();
 
-  /// 等待待落盘的配置保存完成（供测试与关闭流程使用）。
-  Future<void> get configSaved => _saveQueue;
+  /// 等待已排队的配置操作完成（供测试与关闭流程使用）。
+  Future<void> get configSaved => _configQueue.done;
 
   /// 已加入端口转发中心且仍存在的 SSH 服务（按中心排序，含独立映射配置）。
   List<({GlobalPortForwardServiceEntry entry, Host host})>
   get configuredServices {
-    final hostsById = {
-      for (final host in _hosts.hosts)
-        if (!host.isDesktop) host.id: host,
-    };
+    final hostsById = _hosts.entriesById;
     return [
       for (final entry in config.value.services)
-        if (hostsById[entry.hostId] case final host?)
+        if (hostsById[entry.hostId] case final host? when !host.isDesktop)
           (entry: entry, host: host),
     ];
   }
@@ -173,10 +178,7 @@ class GlobalPortForwardController extends GetxController {
   }
 
   /// 判断指定服务 ID 是否为可加入端口转发中心的 SSH 服务。
-  bool canAddService(String hostId) {
-    final host = _hosts.hosts.firstWhereOrNull((h) => h.id == hostId);
-    return host != null && !host.isDesktop;
-  }
+  bool canAddService(String hostId) => _hosts.byId(hostId)?.isDesktop == false;
 
   /// 读取单个 SSH 服务在端口转发中心中保存的映射列表。
   List<ForwardPort> portsOf(String hostId) => config.value.portsFor(hostId);
@@ -191,61 +193,51 @@ class GlobalPortForwardController extends GetxController {
       if (runtimeOf(host.id).phase.isAlive) host,
   ];
 
-  int get runningServiceCount => orderedServices
-      .where(
-        (host) => runtimeOf(host.id).phase == PortForwardServicePhase.ready,
-      )
-      .length;
-
-  int get busyServiceCount =>
-      orderedServices.where((host) => runtimeOf(host.id).phase.isBusy).length;
-
-  int get failedServiceCount => orderedServices
-      .where(
-        (host) => runtimeOf(host.id).phase == PortForwardServicePhase.failed,
-      )
-      .length;
-
-  int get errorPortServiceCount => orderedServices
-      .where(
-        (host) =>
-            runtimeOf(host.id).phase == PortForwardServicePhase.ready &&
-            runtimeOf(host.id).hasPortLevelError,
-      )
-      .length;
-
-  int get runningMappingCount {
-    var count = 0;
-    for (final host in orderedServices) {
-      final runtime = runtimeOf(host.id);
-      if (runtime.phase == PortForwardServicePhase.ready) {
-        count += runtime.activePorts.length;
+  Iterable<PortForwardServiceRuntime> get _configuredRuntimes sync* {
+    if (serviceRuntimes.isEmpty) return;
+    final hosts = _hosts.entriesById;
+    for (final entry in config.value.services) {
+      final runtime = serviceRuntimes[entry.hostId];
+      if (runtime != null && hosts[entry.hostId]?.isDesktop == false) {
+        yield runtime;
       }
     }
-    return count;
   }
 
-  int get runningLocalMappingCount {
-    var count = 0;
-    for (final host in orderedServices) {
-      final runtime = runtimeOf(host.id);
+  PortForwardSummary get summary {
+    var running = 0, busy = 0, failed = 0, withErrors = 0, mappings = 0;
+    for (final runtime in _configuredRuntimes) {
       if (runtime.phase == PortForwardServicePhase.ready) {
-        count += runtime.activePorts.where((p) => p.isLocal).length;
+        running++;
+        mappings += runtime.activePorts.length;
+        if (runtime.hasPortLevelError) withErrors++;
+      } else if (runtime.isBusy) {
+        busy++;
+      } else if (runtime.phase == PortForwardServicePhase.failed) {
+        failed++;
       }
     }
-    return count;
+    return (
+      running: running,
+      busy: busy,
+      failed: failed,
+      withErrors: withErrors,
+      mappings: mappings,
+    );
   }
 
-  int get runningRemoteMappingCount {
-    var count = 0;
-    for (final host in orderedServices) {
-      final runtime = runtimeOf(host.id);
-      if (runtime.phase == PortForwardServicePhase.ready) {
-        count += runtime.activePorts.where((p) => p.isRemote).length;
-      }
-    }
-    return count;
-  }
+  int get runningServiceCount => summary.running;
+  int get busyServiceCount => summary.busy;
+  int get failedServiceCount => summary.failed;
+  int get errorPortServiceCount => summary.withErrors;
+  int get runningMappingCount => summary.mappings;
+  Iterable<ForwardPort> get _runningPorts => _configuredRuntimes
+      .where((r) => r.phase == PortForwardServicePhase.ready)
+      .expand((r) => r.activePorts);
+  int get runningLocalMappingCount =>
+      _runningPorts.where((p) => p.isLocal).length;
+  int get runningRemoteMappingCount =>
+      _runningPorts.where((p) => p.isRemote).length;
 
   bool get hasActiveOrCleaningUp =>
       serviceRuntimes.values.any((r) => r.phase.isAlive) ||
@@ -258,7 +250,6 @@ class GlobalPortForwardController extends GetxController {
         hostId: item.host.id,
         hostName: item.host.name,
         ports: item.entry.ports,
-        active: runtimeOf(item.host.id).phase.isAlive,
       ),
   ]);
 
@@ -310,18 +301,17 @@ class GlobalPortForwardController extends GetxController {
     servicesVersion.value++;
   }
 
-  Future<void> _persistConfig(GlobalPortForwardConfig next) {
-    final save = _saveQueue.then((_) async {
-      if (_disposed) return;
-      await _settingsRepository.saveGlobalPortForwardConfig(next);
-    });
-    _saveQueue = save.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return save;
-  }
-
+  // 所有修改均在 _configQueue 内串行执行，写入失败时恢复上次配置，允许重试。
   Future<void> _setConfig(GlobalPortForwardConfig next) async {
+    if (_disposed) return;
+    final previous = config.value;
     config.value = next;
-    await _persistConfig(next);
+    try {
+      await _settingsRepository.saveGlobalPortForwardConfig(next);
+    } on Object {
+      if (!_disposed && identical(config.value, next)) config.value = previous;
+      rethrow;
+    }
   }
 
   /// 打开「端口转发中心」页签；若指定了 SSH 服务 [hostId] 且尚未加入中心，则自动加入并定位展开。
@@ -343,7 +333,7 @@ class GlobalPortForwardController extends GetxController {
     int? insertAt,
     List<ForwardPort> ports = const [],
   }) => _configQueue.run(() async {
-    final host = _hosts.hosts.firstWhereOrNull((h) => h.id == hostId);
+    final host = _hosts.byId(hostId);
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
@@ -399,23 +389,32 @@ class GlobalPortForwardController extends GetxController {
   );
 
   /// 更新单个 SSH 服务在端口转发中心中的独立端口映射（不修改服务实体）。
-  Future<void> updateServicePorts(String hostId, List<ForwardPort> ports) =>
-      _configQueue.run(() async {
-        if (isServiceAlive(hostId)) {
-          throw StateError('请先停止端口转发再编辑配置');
-        }
-        ForwardPort.validateAll(ports);
-        final current = config.value;
-        final index = current.services.indexWhere(
-          (entry) => entry.hostId == hostId,
-        );
-        if (index < 0) return;
-        final updatedEntries = current.services.toList();
-        updatedEntries[index] = updatedEntries[index].copyWith(
-          ports: List.unmodifiable(ports),
-        );
-        await _setConfig(current.copyWith(services: updatedEntries));
-      });
+  Future<void> updateServicePorts(String hostId, List<ForwardPort> ports) {
+    final write = _configQueue.run(() async {
+      if (isServiceAlive(hostId)) {
+        throw StateError('请先停止端口转发再编辑配置');
+      }
+      ForwardPort.validateAll(ports);
+      final current = config.value;
+      final index = current.services.indexWhere(
+        (entry) => entry.hostId == hostId,
+      );
+      if (index < 0) return;
+      final updatedEntries = current.services.toList();
+      // 配置 copyWith 统一冻结映射列表。
+      updatedEntries[index] = GlobalPortForwardServiceEntry(
+        hostId: hostId,
+        ports: ports,
+      );
+      await _setConfig(current.copyWith(services: updatedEntries));
+    });
+    _portWrites[hostId] = write;
+    return write.whenComplete(() {
+      if (identical(_portWrites[hostId], write)) {
+        unawaited(_portWrites.remove(hostId));
+      }
+    });
+  }
 
   /// 将 SSH 服务从端口转发中心移出（不删除侧栏原服务）；启用中不允许移出，需先停止转发。
   Future<void> removeService(String hostId) => _configQueue.run(() async {
@@ -438,12 +437,37 @@ class GlobalPortForwardController extends GetxController {
         if (entry.hostId != hostId) entry,
     ];
     serviceRuntimes.remove(hostId);
-    serviceRuntimes.refresh();
     if (focusedHostId.value == hostId) {
       focusedHostId.value = null;
     }
     if (remaining.length != current.services.length) {
       await _setConfig(current.copyWith(services: remaining));
+    }
+  }
+
+  void _checkRunningConflicts(String hostId, List<ForwardPort> ports) {
+    if (!serviceRuntimes.values.any((r) => r.isAlive)) return;
+    final conflict = findRunningPortConflict(
+      targetHostId: hostId,
+      targetPorts: ports,
+      services: [
+        for (final item in configuredServices)
+          if (serviceRuntimes[item.host.id] case final runtime?
+              when runtime.isAlive)
+            PortForwardServiceSnapshot(
+              hostId: item.host.id,
+              hostName: item.host.name,
+              ports: runtime.activePorts.isNotEmpty
+                  ? runtime.activePorts
+                  : item.entry.ports,
+              active: true,
+            ),
+      ],
+    );
+    if (conflict != null) {
+      throw SshEngineException(
+        '本地端口 ${conflict.localPort} 已被运行中的服务「${conflict.occupyingHostName}」占用',
+      );
     }
   }
 
@@ -457,9 +481,13 @@ class GlobalPortForwardController extends GetxController {
     if (_disposed) return;
     final previousCleanup = _cleanups[hostId];
     if (previousCleanup != null) await previousCleanup;
+    // 托盘可直接启动服务，只等当前服务的映射写入。
+    while (_portWrites.containsKey(hostId)) {
+      await _portWrites[hostId];
+    }
     if (_disposed || isServiceAlive(hostId)) return;
 
-    final host = _hosts.hosts.firstWhereOrNull((h) => h.id == hostId);
+    final host = _hosts.byId(hostId);
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
@@ -467,47 +495,29 @@ class GlobalPortForwardController extends GetxController {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
 
-    final ports = config.value.portsFor(hostId);
+    final initial = config.value;
+    var ports = initial.portsFor(hostId);
     ForwardPort.validateAll(ports, allowEmpty: false);
-    final enabledPorts = [
-      for (final port in ports)
-        if (port.enabled) port,
-    ];
-    if (enabledPorts.isEmpty) {
-      throw const SshEngineException('请至少启用一组端口映射');
-    }
-
-    // 启动前检查是否与其他正在运行的 SSH 服务存在本地端口冲突。
-    final conflict = findRunningPortConflict(
-      targetHostId: hostId,
-      targetPorts: enabledPorts,
-      services: [
-        for (final item in configuredServices)
-          () {
-            final runtime = runtimeOf(item.host.id);
-            return PortForwardServiceSnapshot(
-              hostId: item.host.id,
-              hostName: item.host.name,
-              ports: runtime.activePorts.isNotEmpty
-                  ? runtime.activePorts
-                  : item.entry.ports,
-              active: runtime.phase.isAlive,
-            );
-          }(),
-      ],
-    );
-    if (conflict != null) {
-      throw SshEngineException(
-        '本地端口 ${conflict.localPort} 已被运行中的服务「${conflict.occupyingHostName}」占用',
-      );
-    }
-
+    _checkRunningConflicts(hostId, ports);
     final resolver = resolveTarget ?? onResolveTarget;
     final target =
         resolvedTarget ?? (resolver == null ? null : await resolver(host));
-    if (_disposed || target == null) return;
-    if (isServiceAlive(hostId)) return;
+    while (_portWrites.containsKey(hostId)) {
+      await _portWrites[hostId];
+    }
+    if (_disposed || target == null || isServiceAlive(hostId)) return;
 
+    // 等待凭据时，用户仍可编辑映射，其他服务也可能开始监听。
+    if (resolvedTarget == null) {
+      if (!identical(initial, config.value)) {
+        ports = portsOf(hostId);
+        ForwardPort.validateAll(ports, allowEmpty: false);
+      }
+      _checkRunningConflicts(hostId, ports);
+    }
+    final enabledPorts = List<ForwardPort>.unmodifiable(
+      ports.where((p) => p.enabled),
+    );
     final cancel = Completer<void>();
     final starting = Completer<void>();
     _cancels[hostId] = cancel;
@@ -517,7 +527,7 @@ class GlobalPortForwardController extends GetxController {
       PortForwardServiceRuntime(
         hostId: hostId,
         phase: PortForwardServicePhase.connecting,
-        activePorts: List.unmodifiable(enabledPorts),
+        activePorts: enabledPorts,
       ),
     );
 
@@ -820,7 +830,6 @@ class GlobalPortForwardController extends GetxController {
   void _setRuntime(String hostId, PortForwardServiceRuntime runtime) {
     if (_disposed) return;
     serviceRuntimes[hostId] = runtime;
-    serviceRuntimes.refresh();
   }
 
   String _displayFailure(Object err, String fallback) => switch (err) {
@@ -833,17 +842,11 @@ class GlobalPortForwardController extends GetxController {
 class _SerialQueue {
   Future<void> _tail = Future<void>.value();
 
+  Future<void> get done => _tail;
+
   Future<T> run<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    final next = _tail.then((_) async {
-      try {
-        completer.complete(await action());
-      } on Object catch (err, st) {
-        completer.completeError(err, st);
-      }
-    });
+    final next = _tail.then<T>((_) => action());
     _tail = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    unawaited(_tail);
-    return completer.future;
+    return next;
   }
 }
