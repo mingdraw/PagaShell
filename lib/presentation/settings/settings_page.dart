@@ -954,23 +954,27 @@ class _GeneralSettings extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                AppSelectField<AppThemeMode>(
-                  key: ValueKey(settings.themeMode.value),
+                AppRadioCardField<AppThemeMode>(
                   label: '主题模式'.tr,
                   initialValue: settings.themeMode.value,
                   items: [
-                    for (final option in [
-                      (AppThemeMode.system, '自动'),
-                      (AppThemeMode.light, '浅色'),
-                      (AppThemeMode.dark, '深色'),
-                    ])
-                      AppSelectOption(
-                        value: option.$1,
-                        child: Text(option.$2.tr),
-                      ),
+                    AppRadioCardOption(
+                      value: AppThemeMode.system,
+                      icon: AppIcons.monitor,
+                      child: Text('自动'.tr),
+                    ),
+                    AppRadioCardOption(
+                      value: AppThemeMode.light,
+                      icon: AppIcons.sun,
+                      child: Text('浅色'.tr),
+                    ),
+                    AppRadioCardOption(
+                      value: AppThemeMode.dark,
+                      icon: AppIcons.moon,
+                      child: Text('深色'.tr),
+                    ),
                   ],
                   onChanged: (value) async {
-                    if (value == null) return;
                     try {
                       await settings.setThemeMode(value);
                     } on Object {

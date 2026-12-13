@@ -12,7 +12,6 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
-import 'package:pagashell/presentation/components/app_select_field.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
@@ -71,10 +70,9 @@ void main() {
   Future<void> chooseMode(WidgetTester tester, String label) async {
     await tester.tap(findAppIconButton('设置'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byType(shadcn.Select<AppThemeMode>));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text(label).last);
+    await tester.tap(
+      find.widgetWithText(shadcn.RadioCard<AppThemeMode>, label),
+    );
     await tester.pumpAndSettle();
     await closeSettingsTab(tester);
   }
@@ -106,8 +104,13 @@ void main() {
     for (final label in ['主题模式', '语言']) {
       expect(find.text(label).hitTestable(), findsOneWidget);
     }
-    expect(find.byType(AppSelectField<AppThemeMode>), findsOneWidget);
-    expect(find.byType(AppSelectField<Locale>), findsOneWidget);
+    expect(
+      find.byType(shadcn.RadioCard<AppThemeMode>).hitTestable(),
+      findsNWidgets(3),
+    );
+    expect(find.byType(shadcn.Select<AppThemeMode>), findsNothing);
+    expect(find.byType(shadcn.Select<Locale>), findsOneWidget);
+    expect(find.byType(shadcn.RadioCard<Locale>), findsNothing);
     await tapSettingsNav(tester, SettingsTab.ai);
     expect(find.byKey(const ValueKey('ai-model-url')), findsOneWidget);
     expect(find.byKey(const ValueKey('ai-model-id')), findsOneWidget);
@@ -269,16 +272,23 @@ void main() {
     Get.locale = AppTranslations.englishLocale;
     await pumpApp(tester);
     await tester.tap(findAppIconButton('Settings'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.byType(shadcn.Select<AppThemeMode>));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Auto'), findsNWidgets(2));
-    expect(find.text('Light'), findsOneWidget);
-    expect(find.text('Dark'), findsOneWidget);
+    await tester.pumpAndSettle();
+    for (final label in ['Auto', 'Light', 'Dark']) {
+      expect(
+        find.widgetWithText(shadcn.RadioCard<AppThemeMode>, label),
+        findsOneWidget,
+      );
+    }
     await tester.tap(find.text('Dark'));
     await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<shadcn.RadioGroup<AppThemeMode>>(
+            find.byType(shadcn.RadioGroup<AppThemeMode>),
+          )
+          .value,
+      AppThemeMode.dark,
+    );
     expect(colors(tester).brightness, Brightness.dark);
   });
 
