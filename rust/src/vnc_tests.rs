@@ -1076,6 +1076,8 @@ fn true_color_blit_preserves_neighbors_and_ignores_padding_in_all_byte_orders() 
     };
     let source: Vec<u8> = (0..37 * 3 * 4 + 1).map(|i| (i * 73 + 17) as u8).collect();
     let pixels = &source[1..];
+    let (source_pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
     for r in 0..4 {
         for g in 0..4 {
             for b in 0..4 {
@@ -1095,7 +1097,7 @@ fn true_color_blit_preserves_neighbors_and_ignores_padding_in_all_byte_orders() 
                 image.resize(41, 5).unwrap();
                 let mut native = (*image.pixels).clone();
                 let mut rgba = native.clone();
-                for (i, src) in pixels.chunks_exact(4).enumerate() {
+                for (i, src) in source_pixels.iter().enumerate() {
                     let offset = ((i / 37 + 1) * 41 + i % 37 + 1) * 4;
                     native[offset..offset + 4]
                         .copy_from_slice(&framebuffer_pixel(src[r], src[g], src[b]));
