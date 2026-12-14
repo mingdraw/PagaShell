@@ -2803,5 +2803,11 @@
   "按标签": "By tag",
   "清空筛选": "Clear filters",
   "按标签筛选（回车选择）": "Filter by tag (press Enter to select)",
-  "没有符合筛选条件的服务": "No services match the current filters"
+  "没有符合筛选条件的服务": "No services match the current filters",
+  "搜索服务、输入 user@host:port 临时连接…": "Search services or enter user@host:port…",
+  "添加 SSH、RDP、VNC 或跳板服务": "Add SSH, RDP, VNC, or jump host",
+  "打开本机命令行终端": "Open a local shell session",
+  "外观、快捷键与安全": "Appearance, shortcuts & security",
+  "@count 项凭证": "@count credentials",
+  "@count 个网关": "@count gateways"
 }

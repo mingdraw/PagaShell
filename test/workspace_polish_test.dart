@@ -844,4 +844,146 @@ void main() {
     await tester.pumpAndSettle();
     expect(sessions.tabs.map((t) => t.id), [s2]);
   });
+
+  testWidgets('欢迎页最近连接卡片显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final settingsRepo = InMemorySettingsRepository()
+      ..sidebarState = SidebarState(recentHostIds: const ['ssh-1', 'rdp-1']);
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(
+          settingsRepository: settingsRepo,
+          sshEngine: _FakeEngine(),
+        ),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      const Host(
+        id: 'ssh-1',
+        name: 'prod-ssh',
+        hostname: '10.0.0.21',
+        username: 'ops',
+        tags: ['prod', 'core', 'eu'],
+        colorValue: 0xFFEA580C,
+      ),
+    );
+    await hosts.savePassword('ssh-1', 'secret');
+    await hosts.save(
+      const Host(
+        id: 'rdp-1',
+        name: 'win-bastion',
+        hostname: '10.0.0.22',
+        port: 3389,
+        username: 'administrator',
+        serviceType: ServiceType.rdp,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('2 台服务'), findsOneWidget);
+
+    final sshCard = find.byKey(const ValueKey('welcome-host-ssh-1'));
+    final rdpCard = find.byKey(const ValueKey('welcome-host-rdp-1'));
+    expect(
+      find.descendant(of: sshCard, matching: find.text('SSH')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sshCard, matching: find.text('prod')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sshCard, matching: find.text('core')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sshCard, matching: find.text('+1')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: rdpCard, matching: find.text('RDP')),
+      findsOneWidget,
+    );
+    final addressWidget = tester.widget<Text>(
+      find.descendant(of: sshCard, matching: find.text('ops@10.0.0.21')),
+    );
+    expect(
+      addressWidget.style?.fontFamily,
+      'packages/shadcn_flutter/GeistMono',
+    );
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+
+    await mouse.moveTo(tester.getCenter(sshCard));
+    await tester.pumpAndSettle();
+    final sshSftp = find.byKey(const ValueKey('welcome-host-sftp-ssh-1'));
+    expect(sshSftp, findsOneWidget);
+
+    await mouse.moveTo(tester.getCenter(rdpCard));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('welcome-host-sftp-rdp-1')), findsNothing);
+
+    await tester.tap(sshCard, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(shadcn.MenuButton, '连接'), findsOneWidget);
+    expect(find.widgetWithText(shadcn.MenuButton, '新建会话'), findsOneWidget);
+    expect(find.widgetWithText(shadcn.MenuButton, '文件传输'), findsOneWidget);
+    expect(find.widgetWithText(shadcn.MenuButton, '编辑'), findsOneWidget);
+    await tester.tap(find.widgetWithText(shadcn.MenuButton, '编辑'));
+    await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsOneWidget);
+    expect(find.text('prod-ssh'), findsWidgets);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+
+    await mouse.moveTo(tester.getCenter(sshCard));
+    await tester.pumpAndSettle();
+    await tester.tap(sshSftp);
+    await tester.pumpAndSettle();
+
+    final sessions = Get.find<SessionController>();
+    expect(sessions.sessions, hasLength(1));
+    expect(sessions.sessions.single.host.id, 'ssh-1');
+    expect(sessions.sessions.single.kind, SessionKind.fileTransfer);
+  });
+
+  testWidgets('欢迎页命令启动栏与快捷动作卡片可直接打开快速连接、新建服务与设置', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('welcome-actions')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('welcome-command-bar')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('welcome-action-new-service')));
+    await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('welcome-action-settings')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SettingsPage), findsOneWidget);
+  });
 }

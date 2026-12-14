@@ -5,19 +5,13 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import '../../../application/hosts/host_controller.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
 import '../../../application/session/session_layout.dart';
-import '../../../application/settings/settings_controller.dart';
-import '../../../domain/entities/host.dart';
 import '../../../domain/repositories/local_file_repository.dart';
-import '../../components/app_brand_icon.dart';
 import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
-import '../../components/app_list_row.dart';
-import '../../components/app_text_badge.dart';
 import '../../forward/port_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../identities/public_key_deploy_center_panel.dart';
@@ -28,7 +22,6 @@ import '../../rdp/rdp_certificate_prompt.dart';
 import '../../rdp/rdp_desktop_panel.dart';
 import '../../rdp/rdp_fullscreen_scope.dart';
 import '../../settings/settings_page.dart';
-import '../../settings/shortcut_bindings.dart';
 import '../../sftp/sftp_panel.dart';
 import '../../ssh/host_key_confirmation.dart';
 import '../../terminal/app_terminal_view.dart';
@@ -36,10 +29,10 @@ import '../../terminal/docker_logs_panel.dart';
 import '../../terminal/terminal_tab_workspace.dart';
 import '../../theme/app_theme.dart';
 import '../agent_sidebar_scope.dart';
-import '../command_palette.dart';
 import '../connect_flow.dart';
 import '../session_close_confirmation.dart';
 import 'session_tab_pane.dart';
+import 'welcome_view.dart';
 
 /// 主工作区：会话标签与内容。
 ///
@@ -212,7 +205,7 @@ class _WorkspaceState extends State<Workspace> {
             child: KeyedSubtree(
               key: _contentKey,
               child: sessions.isEmpty
-                  ? const _WelcomeView()
+                  ? const WelcomeView()
                   : Stack(
                       fit: StackFit.expand,
                       children: [
@@ -251,261 +244,6 @@ class _RenderWorkspaceOffstage extends RenderOffstage {
       _lastChildConstraints = constraints;
       super.performLayout();
     }
-  }
-}
-
-class _WelcomeView extends StatelessWidget {
-  const _WelcomeView();
-
-  List<Host> _recentHosts() {
-    final hosts = Get.find<HostController>();
-    if (hosts.hosts.isEmpty) return const [];
-    final recentIds = <String>[
-      if (Get.isRegistered<SessionController>())
-        ...Get.find<SessionController>().recentHostIds,
-      if (Get.isRegistered<SettingsController>())
-        ...Get.find<SettingsController>().sidebarState.value.recentHostIds,
-    ];
-    final result = <Host>[];
-    final seen = <String>{};
-    for (final id in recentIds) {
-      final host = hosts.byId(id);
-      if (host != null && seen.add(id)) {
-        result.add(host);
-        if (result.length >= 4) break;
-      }
-    }
-    return result;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = shadcn.Theme.of(context);
-    final colors = theme.colorScheme;
-    final hintStyle = TextStyle(fontSize: 13, color: colors.mutedForeground);
-
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(28),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 540),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const AppBrandIcon(size: 52),
-              const SizedBox(height: 24),
-              AppTextBadge('本地工作区'.tr),
-              const SizedBox(height: 16),
-              Text(
-                '连接你的下一台服务器'.tr,
-                style: const TextStyle(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -0.8,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '从左侧选择服务，或创建一个新连接。凭据安全保存在本机，工作流始终由你掌控。'.tr,
-                style: hintStyle.copyWith(height: 1.8),
-              ),
-              const SizedBox(height: 24),
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                children: [
-                  shadcn.PrimaryButton(
-                    onPressed: () => showCommandPalette(context),
-                    leading: const AppIcon(AppIcons.arrowUpRight, size: 16),
-                    child: Text('快速连接'.tr),
-                  ),
-                  shadcn.GhostButton(
-                    onPressed: () => showHostEditDialog(context),
-                    leading: const AppIcon(AppIcons.plus, size: 16),
-                    child: Text('新建服务'.tr),
-                  ),
-                ],
-              ),
-              if (Get.isRegistered<HostController>())
-                Obx(() {
-                  final hosts = _recentHosts();
-                  if (hosts.isEmpty) return const SizedBox.shrink();
-                  return Padding(
-                    key: const ValueKey('welcome-recent-hosts'),
-                    padding: const EdgeInsets.only(top: 28),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '最近连接'.tr,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: colors.mutedForeground,
-                                ),
-                              ),
-                            ),
-                            shadcn.GhostButton(
-                              size: shadcn.ButtonSize.small,
-                              onPressed: () => showCommandPalette(context),
-                              child: Text(
-                                '查看全部'.tr,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: colors.mutedForeground,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        LayoutBuilder(
-                          builder: (context, constraints) {
-                            const spacing = 10.0;
-                            final columns = constraints.maxWidth >= 420 ? 2 : 1;
-                            final cardWidth =
-                                (constraints.maxWidth -
-                                    spacing * (columns - 1)) /
-                                columns;
-                            return Wrap(
-                              spacing: spacing,
-                              runSpacing: spacing,
-                              children: [
-                                for (final host in hosts)
-                                  SizedBox(
-                                    width: cardWidth,
-                                    child: _WelcomeHostCard(host: host),
-                                  ),
-                              ],
-                            );
-                          },
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-              const SizedBox(height: 24),
-              ShortcutBindingBuilder(
-                builder: (bindings) => shadcn.Card(
-                  theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
-                  child: Column(
-                    spacing: 14,
-                    children: [
-                      for (final (command, label) in const [
-                        (AppShortcut.palette, '快速连接'),
-                        (AppShortcut.newService, '新建服务'),
-                        (AppShortcut.settings, '打开设置'),
-                      ])
-                        Row(
-                          children: [
-                            Expanded(child: Text(label.tr, style: hintStyle)),
-                            AppTextBadge(
-                              bindings.label(command),
-                              style: hintStyle.copyWith(fontSize: 11),
-                            ),
-                          ],
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              Row(
-                children: [
-                  AppIcon(
-                    AppIcons.shieldCheck,
-                    size: 14,
-                    color: colors.mutedForeground,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '数据保存在本机 · AI 按需连接外部 API'.tr,
-                      style: hintStyle.copyWith(fontSize: 11),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WelcomeHostCard extends StatelessWidget {
-  const _WelcomeHostCard({required this.host});
-
-  final Host host;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: AppSurfaceAction(
-        key: ValueKey('welcome-host-${host.id}'),
-        borderRadius: BorderRadius.circular(10),
-        onTap: () => unawaited(connectToHost(context, host)),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              AppIcon(
-                AppIcons.forServiceType(host.serviceType),
-                size: 18,
-                color: host.colorValue != null
-                    ? Color(host.colorValue!)
-                    : colors.primary,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      host.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      host.address,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colors.mutedForeground,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 6),
-              AppIcon(
-                AppIcons.arrowRight,
-                size: 14,
-                color: colors.mutedForeground,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 }
 
