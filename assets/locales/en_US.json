@@ -2393,7 +2393,6 @@
   "切换模型": "Switch model",
   "搜索模型…": "Search models…",
   "没有匹配的模型": "No matching models",
-  "在 AI 设置中刷新模型列表": "Refresh models in AI settings",
   "模型切换保存失败，请重试": "Failed to save model selection. Try again.",
   "启用本地 MCP 服务": "Enable Local MCP Server",
   "允许本机 Codex、Claude Code 等外部工具通过 MCP 协议调用 PagaShell 的 SSH 会话与运维能力。仅监听 127.0.0.1，强制 Bearer 令牌鉴权。": "Allow local tools such as Codex and Claude Code to invoke PagaShell SSH sessions and ops tools via MCP. Listens on 127.0.0.1 only with mandatory Bearer token authentication.",

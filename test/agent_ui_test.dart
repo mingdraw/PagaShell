@@ -914,6 +914,10 @@ ss -lntp
     await pumpModelOptions(tester);
     expect(modelFetchCount, 1);
     expect(find.byKey(const ValueKey('agent-model-popover')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('agent-model-open-settings')),
+      findsNothing,
+    );
     expect(find.text('api-alpha').hitTestable(), findsOneWidget);
     expect(find.text('api-beta').hitTestable(), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('agent-model-option-api-beta')));
@@ -968,8 +972,10 @@ ss -lntp
     expect(unselectedColor?.a ?? 0, 0);
     expect(selectedColor?.a ?? 0, greaterThan(0));
 
-    // 通过底部入口进入 AI 设置重新拉取模型列表，立即刷新缓存。
-    await tester.tap(find.byKey(const ValueKey('agent-model-open-settings')));
+    // 从 Agent 顶部进入 AI 设置重新拉取模型列表，立即刷新缓存。
+    await tester.tap(selectedOption);
+    await tester.pumpAndSettle();
+    await tester.tap(findAppIconButton('AI 设置'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
     await pumpModelOptions(tester);

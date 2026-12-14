@@ -551,10 +551,6 @@ class AgentPanelState extends State<AgentPanel> {
           models: options,
           selected: latest.model,
           onSelected: (id) => unawaited(_selectActiveModel(id)),
-          onOpenSettings: () {
-            _modelPopover.close();
-            openSettingsPage(tab: SettingsTab.ai);
-          },
         ),
       ),
     );
@@ -1292,13 +1288,11 @@ class _AgentModelPicker extends StatefulWidget {
     required this.models,
     required this.selected,
     required this.onSelected,
-    required this.onOpenSettings,
   });
 
   final List<String> models;
   final String selected;
   final ValueChanged<String> onSelected;
-  final VoidCallback onOpenSettings;
 
   @override
   State<_AgentModelPicker> createState() => _AgentModelPickerState();
@@ -1392,37 +1386,6 @@ class _AgentModelPickerState extends State<_AgentModelPicker> {
                           );
                         },
                       ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Container(height: 1, color: AppTheme.border(context)),
-              ),
-              shadcn.GhostButton(
-                key: const ValueKey('agent-model-open-settings'),
-                density: shadcn.ButtonDensity.compact,
-                alignment: Alignment.centerLeft,
-                onPressed: widget.onOpenSettings,
-                child: Row(
-                  children: [
-                    AppIcon(
-                      AppIcons.refreshCw,
-                      size: 13,
-                      color: colors.mutedForeground,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '在 AI 设置中刷新模型列表'.tr,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: colors.mutedForeground,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
               ),
             ],
           ),
