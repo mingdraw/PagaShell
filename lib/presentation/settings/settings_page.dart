@@ -404,9 +404,7 @@ class _SettingsPageState extends State<SettingsPage> {
           if (mounted) setState(() {});
         },
       ),
-      SettingsTab.terminal => const SettingsSectionCard(
-        child: TerminalSettingsSection(),
-      ),
+      SettingsTab.terminal => const TerminalSettingsSection(),
       SettingsTab.shortcuts => ShortcutSettingsSection(settings: _appSettings),
       SettingsTab.rdp => const SettingsSectionCard(child: RdpSettingsSection()),
       SettingsTab.quickCommands => const QuickCommandsSettingsSection(),

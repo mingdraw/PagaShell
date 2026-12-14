@@ -17,6 +17,7 @@ import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_settings_repository.dart';
 import 'package:pagashell/infrastructure/storage/application_directories.dart';
+import 'package:pagashell/presentation/settings/settings_page_layout.dart';
 import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 import 'package:pagashell/presentation/terminal/terminal_recording.dart';
 import 'package:path/path.dart' as p;
@@ -219,7 +220,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('终端设置展示录制目录，恢复默认不影响历史列表', (tester) async {
+  testWidgets('终端预览、断开行为和录制目录分卡显示，恢复默认目录不影响历史列表', (tester) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
     final library = _Library(DriftSettingsRepository(db), _Engine());
@@ -233,6 +234,18 @@ void main() {
     await tester.pumpAndSettle();
     Get.find<SessionController>().openSettings(tab: SettingsTab.terminal);
     await tester.pumpAndSettle();
+    Rect cardFor(Finder child) => tester.getRect(
+      find.ancestor(of: child, matching: find.byType(SettingsSectionCard)),
+    );
+    final appearance = cardFor(find.text('终端配色'));
+    final disconnect = cardFor(
+      find.byKey(const ValueKey('close-terminal-on-disconnect')),
+    );
+    final recording = cardFor(find.text(custom));
+    expect(disconnect.top - appearance.bottom, closeTo(16, 0.01));
+    expect(recording.top - disconnect.bottom, closeTo(16, 0.01));
+    expect(disconnect.width, appearance.width);
+    expect(recording.width, appearance.width);
     expect(find.text(custom), findsOneWidget);
     expect(
       find.byKey(const ValueKey('recording-directory-choose')),

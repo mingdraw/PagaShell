@@ -9,6 +9,7 @@ import '../../domain/entities/terminal_appearance.dart';
 import '../components/app_select_field.dart';
 import '../navigation/app_notice.dart';
 import '../terminal/terminal_appearance_style.dart';
+import 'settings_page_layout.dart';
 import 'terminal_appearance_preview.dart';
 
 class TerminalSettingsSection extends StatefulWidget {
@@ -151,10 +152,53 @@ class _TerminalSettingsSectionState extends State<TerminalSettingsSection> {
 
   @override
   Widget build(BuildContext context) {
+    const closeLabel = '断开后自动关闭窗格';
+    final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 16,
+      children: [
+        SettingsSectionCard(title: '终端预览', child: _appearanceSettings(context)),
+        SettingsSectionCard(
+          title: closeLabel,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '开启后关闭断开的 SSH 窗格；最后一个窗格断开时关闭标签。未开启时保留历史输出并提示重连。'.tr,
+                  style: TextStyle(fontSize: 12, color: muted),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Semantics(
+                label: closeLabel.tr,
+                child: Obx(
+                  () => shadcn.Switch(
+                    key: const ValueKey('close-terminal-on-disconnect'),
+                    value: _settings.closeTerminalOnDisconnect.value,
+                    onChanged: _settings.savingCloseTerminalOnDisconnect.value
+                        ? null
+                        : (value) => _save(
+                            _settings.setCloseTerminalOnDisconnect(value),
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (Get.isRegistered<RecordingLibrary>())
+          SettingsSectionCard(
+            title: '会话录制保存目录',
+            child: _RecordingDirectory(library: Get.find<RecordingLibrary>()),
+          ),
+      ],
+    );
+  }
+
+  Widget _appearanceSettings(BuildContext context) {
     final theme = shadcn.Theme.of(context);
-    final muted = theme.colorScheme.mutedForeground;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final closeLabel = '断开后自动关闭窗格'.tr;
     return Obx(() {
       final fontSize = _settings.terminalFontSize.value;
       final appearance = _settings.terminalAppearance.value;
@@ -164,11 +208,6 @@ class _TerminalSettingsSectionState extends State<TerminalSettingsSection> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            '终端预览'.tr,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-          ),
-          const SizedBox(height: 6),
           TerminalAppearancePreview(
             textStyle: appearance.textStyle(fontSize, theme.platform, dpr),
             theme: appearance.colorSchemeId.theme,
@@ -245,47 +284,6 @@ class _TerminalSettingsSectionState extends State<TerminalSettingsSection> {
             onChanged: (palette) =>
                 _change((value) => value.copyWith(colorSchemeId: palette)),
           ),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      closeLabel,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '开启后关闭断开的 SSH 窗格；最后一个窗格断开时关闭标签。未开启时保留历史输出并提示重连。'.tr,
-                      style: TextStyle(fontSize: 12, color: muted),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 16),
-              Semantics(
-                label: closeLabel,
-                child: shadcn.Switch(
-                  key: const ValueKey('close-terminal-on-disconnect'),
-                  value: _settings.closeTerminalOnDisconnect.value,
-                  onChanged: _settings.savingCloseTerminalOnDisconnect.value
-                      ? null
-                      : (value) => _save(
-                          _settings.setCloseTerminalOnDisconnect(value),
-                        ),
-                ),
-              ),
-            ],
-          ),
-          if (Get.isRegistered<RecordingLibrary>()) ...[
-            const SizedBox(height: 20),
-            _RecordingDirectory(library: Get.find<RecordingLibrary>()),
-          ],
         ],
       );
     });
@@ -324,12 +322,8 @@ class _RecordingDirectoryState extends State<_RecordingDirectory> {
     future: widget.library.load(),
     builder: (context, snapshot) => Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 8,
+      spacing: 10,
       children: [
-        Text(
-          '会话录制保存目录'.tr,
-          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-        ),
         if (snapshot.hasError)
           Text('无法读取录制设置'.tr)
         else
@@ -348,11 +342,13 @@ class _RecordingDirectoryState extends State<_RecordingDirectory> {
           children: [
             shadcn.OutlineButton(
               key: const ValueKey('recording-directory-choose'),
+              size: shadcn.ButtonSize.small,
               onPressed: _saving ? null : () => _change(),
               child: Text('选择目录…'.tr),
             ),
             shadcn.GhostButton(
               key: const ValueKey('recording-directory-reset'),
+              size: shadcn.ButtonSize.small,
               onPressed: _saving ? null : () => _change(reset: true),
               child: Text('恢复默认'.tr),
             ),
