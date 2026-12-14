@@ -103,14 +103,18 @@ class HostController extends DirectoryController<Host> {
     final keyRef = servicePrivateKeySecretRef(host.id);
     final passwordRef = hostPasswordSecretRef(host.id);
     final changes = <String, String?>{};
-    if (host.sshAuth != null && (host.isDesktop || host.identityId != null)) {
+    if (!host.hasValidServiceAuth) {
       throw const SshEngineException('凭证类型与服务不匹配，请修改所选凭证');
     }
     final usedPassword =
         previous != null &&
+        !previous.serviceType.usesTerminalLogin &&
         previous.sshAuth == null &&
         previous.identityId == null;
-    final usesPassword = host.sshAuth == null && host.identityId == null;
+    final usesPassword =
+        !host.serviceType.usesTerminalLogin &&
+        host.sshAuth == null &&
+        host.identityId == null;
     if (usesPassword && password.isNotEmpty) {
       changes[passwordRef] = password;
     } else if (usedPassword &&
@@ -148,6 +152,7 @@ class HostController extends DirectoryController<Host> {
 
   /// Resolve a service's own login for SSH, desktop, or an SSH gateway.
   Future<SshCredentials?> credentialsOf(Host host) async {
+    if (host.serviceType.usesTerminalLogin) return null;
     switch (host.sshAuth) {
       case SshServiceAuth.privateKey:
         final key = await _readServiceKey(host.id);

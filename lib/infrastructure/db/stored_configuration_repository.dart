@@ -59,7 +59,8 @@ abstract class StoredConfigurationRepository
     final store = secretStore;
     final exportHosts = [
       for (final host in [...data.services, ...data.gateways])
-        if (host.sshAuth == null &&
+        if (!host.serviceType.usesTerminalLogin &&
+            host.sshAuth == null &&
             (host.identityId == null || host.gatewayType == GatewayType.page))
           host,
     ];

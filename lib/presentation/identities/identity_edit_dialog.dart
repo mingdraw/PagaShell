@@ -420,7 +420,9 @@ class _IdentityEditDialogState extends State<_IdentityEditDialog> {
                   initialValue: _serviceType,
                   label: '凭证类型'.tr,
                   items: [
-                    for (final type in ServiceType.values)
+                    for (final type in ServiceType.values.where(
+                      (t) => !t.usesTerminalLogin,
+                    ))
                       AppRadioCardOption(
                         value: type,
                         icon: AppIcons.forServiceType(type),

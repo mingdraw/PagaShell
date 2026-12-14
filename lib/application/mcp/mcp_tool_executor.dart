@@ -591,7 +591,7 @@ class McpToolExecutor implements McpServerDelegate {
   Future<List<Map<String, Object?>>> _hostSummaries({String? query}) async {
     final sshHosts =
         (await hosts.loadAll(query: query))
-            .where((host) => !host.isDesktop)
+            .where((host) => host.isSsh)
             .toList()
           ..sort((a, b) => a.name.compareTo(b.name));
 
@@ -661,7 +661,7 @@ class McpToolExecutor implements McpServerDelegate {
       saved = await hosts.findSaved(hostId);
     } else {
       final matches = (await hosts.loadAll(name: name))
-          .where((item) => !item.isDesktop)
+          .where((item) => item.isSsh)
           .toList();
       if (matches.length > 1) {
         final ids = matches.map((item) => item.id).join(', ');
@@ -693,7 +693,7 @@ class McpToolExecutor implements McpServerDelegate {
 
     final host = saved;
     final target = '${host.name} · ${host.address}';
-    if (host.isDesktop) {
+    if (!host.isSsh) {
       return (
         result: const McpToolResult(
           text: 'RDP and VNC desktop services are not supported by MCP SSH tools.',

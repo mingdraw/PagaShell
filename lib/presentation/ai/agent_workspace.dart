@@ -155,14 +155,21 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
   @override
   Widget build(BuildContext context) {
     final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
+    final generalSettings = Get.find<SettingsController>();
     if (!Get.isRegistered<AiSettingsController>()) {
-      return LayoutBuilder(
-        builder: (context, constraints) =>
-            _buildLayout(context, constraints.maxWidth, fullscreen: fullscreen),
-      );
+      return Obx(() {
+        final width = generalSettings.sidebarWidth.value;
+        return LayoutBuilder(
+          builder: (context, constraints) => _buildLayout(
+            context,
+            constraints.maxWidth,
+            fullscreen: fullscreen,
+            toolbarWidth: width,
+          ),
+        );
+      });
     }
     final settings = Get.find<AiSettingsController>();
-    final generalSettings = Get.find<SettingsController>();
     final theme = shadcn.Theme.of(context);
     final isMac = theme.platform == TargetPlatform.macOS;
     return Obx(() {
@@ -303,6 +310,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
               context,
               constraints.maxWidth,
               fullscreen: fullscreen,
+              toolbarWidth: currentSidebarWidth,
               panel: panel,
               agentButton: AgentToggleButton(expanded: visible),
             ),
@@ -316,6 +324,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
     BuildContext context,
     double windowWidth, {
     required bool fullscreen,
+    required double toolbarWidth,
     Widget? panel,
     Widget? agentButton,
   }) {
@@ -325,7 +334,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
     final toolbarRight = isMac
         ? AppTheme.macWindowToolbarRightInset
         : AppTheme.captionButtonWidth(context) * 3;
-    final leadingWidth = left + buttonSize + WorkspaceHeaderActions.width;
+    // 收起侧栏时保留展开宽度下的按钮，动画期间仅调整页签避让。
+    final actions = WorkspaceHeaderActions(
+      availableWidth: toolbarWidth - left - buttonSize,
+    );
+    final leadingWidth = left + buttonSize + actions.width;
     final trailingCount = agentButton == null ? 1 : 2;
     final trailingWidth = toolbarRight + buttonSize * trailingCount;
     final workspace = TerminalResizeSuspension(
@@ -374,11 +387,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
             top: 0,
             left: left,
             height: AppTheme.windowHeaderHeight,
-            child: const Row(
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                WindowHeaderButton(child: SidebarToggleButton()),
-                WorkspaceHeaderActions(),
+                const WindowHeaderButton(child: SidebarToggleButton()),
+                actions,
               ],
             ),
           ),

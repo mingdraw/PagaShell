@@ -11,6 +11,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/identities/public_key_deploy_controller.dart';
+import '../../application/session/recording_library.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/session/session_layout.dart';
@@ -258,7 +259,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
         ...tab.sessionIds.where((id) => id != tab.selectedSessionId),
       ]) {
         final session = sessionsById[id];
-        if (session == null || session.kind == SessionKind.settings) continue;
+        if (session == null || session.kind.isToolPage) continue;
         final tabEntry = _TabPaletteEntry(tab: tab, session: session);
         final searchTarget =
             '${session.title} ${session.address} '
@@ -321,6 +322,14 @@ class _CommandPaletteState extends State<_CommandPalette> {
             title: '打开本地终端'.tr,
             keywords: 'local shell terminal powershell zsh bash cmd 本地终端',
             onRun: (_) => unawaited(sessionController!.openLocalTerminal()),
+          ),
+        if (sessionController != null && Get.isRegistered<RecordingLibrary>())
+          _ActionPaletteEntry(
+            id: 'open-playback',
+            icon: AppIcons.playback,
+            title: '会话回放'.tr,
+            keywords: 'asciinema cast replay playback recording 录制 回放',
+            onRun: (_) => sessionController.openRecordings(),
           ),
       ];
       for (final action in actions) {
@@ -398,7 +407,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
     final entry = entries[_selected.value.clamp(0, entries.length - 1)];
     switch (entry) {
       case _HostPaletteEntry(:final host):
-        if (openTransfer && !host.isDesktop) {
+        if (openTransfer && host.isSsh) {
           unawaited(
             connectToHost(
               workspaceContext,
@@ -483,7 +492,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
   };
 
   String _shortcutHint(_PaletteEntry entry, bool isMac) => switch (entry) {
-    _HostPaletteEntry(:final host) when host.isDesktop => '回车连接 · ⇧↵ 新建会话',
+    _HostPaletteEntry(:final host) when !host.isSsh => '回车连接 · ⇧↵ 新建会话',
     _HostPaletteEntry() =>
       isMac ? '回车连接 · ⌘↵ 文件传输 · ⇧↵ 新建会话' : '回车连接 · Ctrl+↵ 文件传输 · ⇧↵ 新建会话',
     _TabPaletteEntry(:final isSplit) => isSplit ? '回车聚焦窗格' : '回车切换标签',
@@ -825,9 +834,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
             : session.phase.statusColor;
         final title =
             center?.title.tr ??
-            (session.kind == SessionKind.localTerminal
-                ? '本地终端'.tr
-                : session.title);
+            (session.isLocalShell ? '本地终端'.tr : session.title);
         return row(
           session.id == tab.selectedSessionId
               ? 'palette-tab-${tab.id}'
@@ -881,7 +888,7 @@ class _HostActions extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (!host.isDesktop)
+        if (host.isSsh)
           button(
             'sftp',
             '文件传输'.tr,

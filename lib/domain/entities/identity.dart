@@ -41,6 +41,7 @@ class Identity implements NamedEntry {
   final String? agentFingerprint;
 
   bool supports(ServiceType type) =>
+      !type.usesTerminalLogin &&
       serviceType == type &&
       (authType == AuthType.password ||
           (type == ServiceType.ssh &&

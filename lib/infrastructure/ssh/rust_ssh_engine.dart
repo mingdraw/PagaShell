@@ -47,6 +47,7 @@ import '../../src/rust/api/ssh.dart' as rust;
 import '../../src/rust/api/ssh_keys.dart' as ssh_keys;
 import '../../src/rust/api/vnc.dart' as vnc;
 import '../terminal/rust_terminal_frame.dart';
+import '../terminal/rust_terminal_recording.dart';
 import 'docker_parser.dart';
 import 'firewall_parser.dart';
 import 'network_ports_parser.dart';
@@ -339,12 +340,12 @@ class RustSshEngine
     SshGateway? gateway,
     List<String> directAddresses = const [],
   }) async {
-    if (host.isDesktop) {
+    if (!host.isSsh) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (final hop in hops) {
-      if (hop.host.isDesktop) {
+      if (!hop.host.isSsh) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
     }
@@ -538,7 +539,7 @@ class RustRdpEngine implements RdpEngine {
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (var i = 0; i < hops.length; i++) {
       final hop = hops[i];
-      if (hop.host.isDesktop) {
+      if (!hop.host.isSsh) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
       final expectedParentId = hop.host.gatewayId;
@@ -717,7 +718,7 @@ class RustVncEngine implements VncEngine {
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (var i = 0; i < hops.length; i++) {
       final hop = hops[i];
-      if (hop.host.isDesktop) {
+      if (!hop.host.isSsh) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
       final expectedParentId = hop.host.gatewayId;
@@ -1516,6 +1517,7 @@ class _RustSshExecHandle implements SshExecHandle {
 }
 
 class _RustEngineSession
+    with RustTerminalRecorder
     implements
         SshEngineSession,
         ResumableSftpSession,
@@ -1541,6 +1543,11 @@ class _RustEngineSession
         TerminalHistorySource,
         TerminalScreenSource {
   _RustEngineSession(this._sessionId);
+
+  @override
+  int get recordingId => _sessionId;
+  @override
+  bool get recordsSsh => true;
 
   static int _nextExecId = 0;
 

@@ -39,14 +39,17 @@ import '../infrastructure/proxy/desktop_system_proxy.dart';
 import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
 import '../infrastructure/ssh/rdp_bitmap_cache.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
+import '../infrastructure/storage/application_directories.dart';
 import '../infrastructure/terminal/native_system_font_provider.dart';
 import '../infrastructure/terminal/rust_local_terminal_engine.dart';
+import '../infrastructure/terminal/rust_terminal_recording.dart';
 import '../infrastructure/tray/native_system_tray.dart';
 import '../infrastructure/updates/desktop_update_installer.dart';
 import '../infrastructure/vault/encrypted_secret_store.dart';
 import '../infrastructure/vault/encrypted_vault_storage.dart';
 import '../infrastructure/vault/secure_secret_store.dart';
 import '../infrastructure/window/native_app_window.dart';
+import '../src/rust/api/app_password.dart' as password;
 import 'ai/agent_controller.dart';
 import 'ai/ai_settings_controller.dart';
 import 'configuration/configuration_transfer.dart';
@@ -63,7 +66,9 @@ import 'mcp/mcp_server_controller.dart';
 import 'network/app_connect.dart';
 import 'network/app_proxy_resolver.dart';
 import 'proxy/global_dynamic_proxy_controller.dart';
+import 'session/recording_library.dart';
 import 'session/session_controller.dart';
+import 'settings/app_password_controller.dart';
 import 'settings/settings_controller.dart';
 import 'transfer/transfer_controller.dart';
 import 'tray/system_tray_controller.dart';
@@ -79,6 +84,22 @@ class AppBinding extends Bindings {
 
   final String? localHomeDirectory;
 
+  // Traditional login keychain also works for ad hoc signed macOS builds.
+  static const _keychain = SecureSecretStore(
+    FlutterSecureStorage(
+      mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+    ),
+  );
+
+  AppPasswordController bindAppPassword() => Get.put(
+    AppPasswordController(
+      store: _keychain,
+      derive: password.createAppPassword,
+      verify: password.verifyAppPassword,
+    ),
+    permanent: true,
+  );
+
   @override
   void dependencies() {
     final db = AppDatabase();
@@ -90,15 +111,21 @@ class AppBinding extends Bindings {
         DriftIdentityFolderRepository(db);
     final IdentityTreeRepository identityTree = DriftIdentityTreeRepository(db);
     final KnownHostRepository knownHosts = DriftKnownHostRepository(db);
-    final SettingsRepository settingsRepository = DriftSettingsRepository(db);
+    final settingsRepository = DriftSettingsRepository(db);
+    final recordings = Get.put(
+      RecordingLibrary(
+        settingsRepository,
+        const RustTerminalPlaybackEngine(),
+        () => ApplicationDirectories.recordings(
+          userHomeDirectory: localHomeDirectory,
+        ),
+      ),
+      permanent: true,
+    );
     // macOS 上默认的 Data Protection Keychain 需要 keychain-access-groups
     // 授权 + 开发者证书签名，否则写入报 -34018（A required entitlement isn't
     // present）。改用传统 login keychain：无需特殊授权，密文仍由系统钥匙串加密。
-    const keychain = SecureSecretStore(
-      FlutterSecureStorage(
-        mOptions: MacOsOptions(usesDataProtectionKeychain: false),
-      ),
-    );
+    const keychain = _keychain;
     // 传统钥匙串逐条授权；只托管一把主密钥，更新后无需对每个服务再次授权。
     final SecretStore secretStore = (Platform.isMacOS || Platform.isWindows)
         ? EncryptedSecretStore(
@@ -139,6 +166,7 @@ class AppBinding extends Bindings {
       SessionController(
         engine: sshEngine,
         localTerminalEngine: const RustLocalTerminalEngine(),
+        recordingsLibrary: recordings,
         rdpEngine: RustRdpEngine(
           preferences: settings.readRdpPreferences,
           bitmapCache: RdpBitmapCache(secretStore),

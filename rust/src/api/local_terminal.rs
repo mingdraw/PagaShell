@@ -19,6 +19,11 @@ use crate::frb_generated::StreamSink;
 use crate::terminal::stream::{FrameAcks, FrameEmitter, FramePacer, ShellOutput};
 use crate::terminal::TerminalCore;
 
+#[path = "local_terminal/telnet.rs"]
+mod telnet;
+#[path = "local_terminal/telnet_session.rs"]
+mod telnet_session;
+
 #[cfg(windows)]
 #[path = "local_terminal/windows_pty.rs"]
 mod windows_pty;
@@ -34,6 +39,7 @@ const CHUNK_SIZE: usize = 8192;
 const INPUT_CHUNK_LIMIT: usize = 65536;
 
 struct LocalTerminal {
+    recorder: Arc<crate::terminal::recording::Recorder>,
     input: mpsc::Sender<Vec<u8>>,
     size: watch::Sender<TerminalSize>,
     renderer: Mutex<Option<oneshot::Sender<Renderer>>>,
@@ -79,17 +85,43 @@ pub async fn local_terminal_open(cols: u32, rows: u32) -> Result<u32> {
     open_terminal(size(cols, rows), None).await
 }
 
+pub async fn telnet_open(host: String, port: u16, cols: u32, rows: u32) -> Result<u32> {
+    let socket = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    .context("Telnet 连接超时")?
+    .context("无法连接 Telnet 服务")?;
+    let _ = socket.set_nodelay(true);
+    register(size(cols, rows), Backend::Telnet(socket)).await
+}
+
+pub(super) async fn recorder(id: u32) -> Result<Arc<crate::terminal::recording::Recorder>> {
+    Ok(terminal(id).await?.recorder.clone())
+}
+
 async fn open_terminal(initial_size: TerminalSize, command: Option<ShellCommand>) -> Result<u32> {
-    let terminal_id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
     let process = tokio::task::spawn_blocking(move || PtyProcess::open(initial_size, command))
         .await
         .context(START_FAILED)?
         .context(START_FAILED)?;
+    register(initial_size, Backend::Pty(process)).await
+}
+
+enum Backend {
+    Pty(PtyProcess),
+    Telnet(tokio::net::TcpStream),
+}
+
+async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
+    let terminal_id = NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed);
     let (input, input_rx) = mpsc::channel(16);
     let (size_tx, size_rx) = watch::channel(initial_size);
     let (renderer_tx, renderer_rx) = oneshot::channel();
     let (stopped_tx, stopped) = watch::channel(false);
     let local = Arc::new(LocalTerminal {
+        recorder: Arc::default(),
         input,
         size: size_tx,
         renderer: Mutex::new(Some(renderer_tx)),
@@ -106,7 +138,15 @@ async fn open_terminal(initial_size: TerminalSize, command: Option<ShellCommand>
         .unwrap_or_else(|error| error.into_inner())
         .insert(terminal_id, local.acks.clone());
     tokio::spawn(async move {
-        run_terminal(process, &local, input_rx, size_rx, renderer_rx).await;
+        match backend {
+            Backend::Pty(process) => {
+                run_terminal(process, &local, input_rx, size_rx, renderer_rx).await
+            }
+            Backend::Telnet(socket) => {
+                telnet_session::run(socket, &local, input_rx, size_rx, renderer_rx).await
+            }
+        }
+        let _ = local.recorder.stop().await;
         LOCAL_ACKS
             .write()
             .unwrap_or_else(|error| error.into_inner())
@@ -281,7 +321,7 @@ async fn run_terminal(
             sizes,
             &mut exited,
             #[cfg(unix)]
-            master,
+            Some(master),
             #[cfg(unix)]
             opened_size,
         )
@@ -352,13 +392,13 @@ async fn run_frames(
     output: &mut mpsc::Receiver<Vec<u8>>,
     mut sizes: watch::Receiver<TerminalSize>,
     exited: &mut watch::Receiver<bool>,
-    #[cfg(unix)] master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    #[cfg(unix)] master: Option<Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>>,
     #[cfg(unix)] opened_size: TerminalSize,
 ) {
     let initial = *sizes.borrow_and_update();
     #[cfg(unix)]
-    if initial != opened_size {
-        resize_pty(&master, initial);
+    if let Some(master) = master.as_ref().filter(|_| initial != opened_size) {
+        resize_pty(master, initial);
     }
     let mut screen = ShellOutput {
         core: Box::new(TerminalCore::new(
@@ -368,6 +408,7 @@ async fn run_frames(
         )),
         emit: renderer.emit,
     };
+    screen.core.recorder = Some(local.recorder.clone());
     let mut pace = FramePacer::new(local.acks.clone());
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut parsed = 0usize;
@@ -407,7 +448,7 @@ async fn run_frames(
                 let size = *sizes.borrow_and_update();
                 screen.resize(size.cols.into(), size.rows.into());
                 #[cfg(unix)]
-                resize_pty(&master, size);
+                if let Some(master) = &master { resize_pty(master, size); }
             },
             _ = pace.due(), if screen.pending() => {
                 let reply = screen.expire_sync();
@@ -442,9 +483,13 @@ fn monitor_child(
                     }
                 }
             }
+            // Closing the PTY master lets an exiting client finish tty cleanup.
+            // Never hold the master across a blocking wait for that client.
+            drop(master);
             let _ = child.kill();
             let _ = child.wait();
-            break;
+            let _ = exited.send(true);
+            return;
         }
         std::thread::sleep(Duration::from_millis(30));
     }

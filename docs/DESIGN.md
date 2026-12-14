@@ -116,9 +116,13 @@
 - **16+ SSH 客户端导入**支持自动识别并预览导入 OpenSSH、Xshell、FinalShell、PuTTY/KiTTY、MobaXterm、Termius、Tabby/Terminus、Royal TSX/TS、SecureCRT、WindTerm、Electerm、FileZilla、WinSCP、mRemoteNG、SuperPuTTY、Remmina 及通用 CSV/JSON，解析器位于 `lib/domain/import/parsers/`。导入可保留文件夹层级和可解析的跳板配置，支持 OpenSSH `ProxyJump` 与 Electerm 的多级链路。私钥与密码须经用户勾选后才入库校验。
 - **软件更新**：从 GitHub Releases 检查元数据与校验和，下载后通过原生更新器替换并保留启动失败回滚备份（详见 [软件更新](software-updates.md)）。
 
-### 2.9 后续规划与明确边界
+### 2.9 终端扩展与应用解锁
 
-- **v1.0+** 计划加入会话录制回放（asciinema 格式）、可选应用主密码（Argon2id 派生），以及串口 / Telnet / Mosh 支持。
+- **Telnet** 作为 `ServiceType` 存入服务目录，使用 `SessionKind.terminal`，包含 Telnet 服务时导出配置版本 7。Telnet 使用 Tokio TCP 和跨包协商状态机，复用本地引擎的帧、输入、重连和释放流程，不绑定应用内 SSH 凭据、跳板机、命令历史或 SFTP。
+- **回放入口** 位于顶栏末尾，打开独立的「会话回放」页签。顶栏按左侧栏宽度将放不下的按钮收进「更多工具」菜单。
+- **会话录制与回放** 在 `TerminalCore` 接收输出、尺寸变化时按窗格采集，异步写入 [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) 文件。仅用户主动开启的窗格会写入，用户输入不会作为独立事件保存。回放使用隔离的终端内核，忽略输入和终端应答。
+- **录制目录与列表** 默认目录为当前用户主目录下的 `PagaShell/Recordings`。终端设置可覆盖目录。本机开始录制及成功打开第三方文件时，`RecordingLibrary` 将路径、加入时间和来源写入本机设置。更换目录或文件丢失不清除索引。
+- **可选应用主密码** 在 `AppBinding.dependencies()` 前校验，避免未解锁时启动工作区、系统托盘和 MCP 服务。采用 [RFC 9106 第二组推荐参数](https://www.rfc-editor.org/rfc/rfc9106.html#section-4) 的 Argon2id，64 MiB、3 轮、4 路并行、随机 16 字节盐和 32 字节输出。校验串独立保存于系统安全存储，校验失败时保持锁定。此功能保护应用启动入口，原有保险库主密钥和 SQLite 的加密边界保持不变。
 - **明确不做**：Web 版、移动端、任何形式的云同步或自建账号体系。
 
 ---
@@ -204,6 +208,11 @@
      └─ VNC → RFB 握手（标准 VNC 密码 / Apple ARD 账号密码）
  → 按 SessionKind 启动交互终端、SFTP、RDP 表面或 VNC 表面
 
+连接服务（Telnet）
+ → 按服务 ID 聚焦已有终端，或通过 SessionController.openTerminalService 新建会话
+ → Telnet 直连 TCP 并协商终端参数
+ → 通过本地终端引擎转发帧、输入和尺寸变化
+
 全局动态代理启动
  → 校验端口与规则 → 探测已有上游系统代理（若启用串联）
  → 若启用虚拟网卡：prepareGlobal → 解析网关控制直连地址（防隧道自环）
@@ -216,7 +225,7 @@
 
 ## 5. 数据模型与存储边界
 
-当前数据库（`AppDatabase`）位于系统应用支持目录，**Drift schema 版本为 `21`**，包含 6 张核心表：
+当前数据库（`AppDatabase`）位于系统应用支持目录，**Drift schema 版本为 `23`**，包含 6 张核心表：
 
 | 表名 | 用途说明 |
 | --- | --- |
@@ -350,7 +359,7 @@ PagaShell/
 | **v0.1 – v0.3** | 三平台桌面壳、Drift + SecretStore 加密保险库、Rust SSH/SFTP 与 `alacritty_terminal` 集成、嵌套分屏、SFTP 递归/并发/断点续传、服务状态/进程/端口/Docker 监控与容器终端/日志、SSH 与 Page 网关、RDP/VNC 远程桌面、AI 运维助手与 `.pagashell` 加密迁移 |
 | **v0.4.0 – v0.4.9+** | 全局动态代理中心（多网关拖拽分流、热更新、系统代理串联、原生虚拟网卡 + 分域 DNS、Clash/v2rayN 导出）、端口转发中心、Linux 防火墙面板、终端底部常用指令与外观实时预览、本机终端（Unix PTY / Windows ConPTY）、RDP 磁盘映射与硬件加速、VNC macOS 屏幕共享（ARD）、Gemini API 与本地 MCP 服务、自定义快捷键工作区设置页，以及 16+ 常见 SSH 工具一键导入 |
 | **当前开发版** | 远程端口转发（`-R`）、多级链式跳板机、SSH 密钥生成与公钥一键部署、本机 SSH Agent 密钥选择与 SSH 登录 |
-| **v1.0+（规划中）** | 会话录制回放、可选应用主密码（Argon2id）、串口 / Telnet / Mosh 支持 |
+| **当前开发版 · 终端与安全** | asciicast v2 会话录制与回放、可选应用主密码（Argon2id）、Telnet |
 
 ### 已定架构决策
 

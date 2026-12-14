@@ -517,6 +517,10 @@ abstract final class AppTheme {
     horizontal: 10,
     vertical: 6,
   );
+  static const EdgeInsets compactTypeRadioCardPadding = EdgeInsets.symmetric(
+    horizontal: 5,
+    vertical: 6,
+  );
   static const double treeMenuMaxHeight = 260;
 
   static double treeOptionHeight(BuildContext context) {

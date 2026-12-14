@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../../application/session/recording_library.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
 import '../../../application/session/session_layout.dart';
@@ -26,6 +27,7 @@ import '../../sftp/sftp_panel.dart';
 import '../../ssh/host_key_confirmation.dart';
 import '../../terminal/app_terminal_view.dart';
 import '../../terminal/docker_logs_panel.dart';
+import '../../terminal/terminal_recording.dart';
 import '../../terminal/terminal_tab_workspace.dart';
 import '../../theme/app_theme.dart';
 import '../agent_sidebar_scope.dart';
@@ -266,6 +268,12 @@ class _SessionView extends StatelessWidget {
     if (session.kind == SessionKind.settings) {
       return const SettingsPage();
     }
+    if (session.kind == SessionKind.recordings) {
+      return RecordingPage(
+        library: Get.find<RecordingLibrary>(),
+        active: active,
+      );
+    }
     if (session.kind == SessionKind.containerLogs) {
       final controller = Get.find<SessionController>();
       final id = session.id;
@@ -410,7 +418,7 @@ class _ConnectingView extends StatelessWidget {
             const shadcn.CircularProgressIndicator(),
             const SizedBox(height: 16),
             Text(
-              session.kind == SessionKind.localTerminal
+              session.isLocalShell
                   ? '正在启动本地终端…'.tr
                   : '正在连接到 @address…'.trParams({'address': session.address}),
               key: const ValueKey('connecting-status-text'),
@@ -499,7 +507,7 @@ class _TerminalHostState extends State<_TerminalHost> {
     final canSplit = controller.canSplitTerminal(session.id);
     final canTransfer = controller.canOpenFileTransfer(session.id);
     final canReconnect = controller.canReconnect(session.id);
-    final local = session.kind == SessionKind.localTerminal;
+    final local = session.usesLocalEngine;
     final zoomed = widget.placement?.zoomed == true;
     final terminalView = AppTerminalView(
       session.terminal!,
@@ -530,7 +538,7 @@ class _TerminalHostState extends State<_TerminalHost> {
       onReconnect: canReconnect
           ? () => unawaited(controller.reconnect(session.id))
           : null,
-      reconnectLabel: local ? '重新启动' : '重新连接',
+      reconnectLabel: session.isLocalShell ? '重新启动' : '重新连接',
       onQuoteSelection: local
           ? null
           : AgentSidebarScope.maybeOf(context)?.onQuoteTerminalSelection,
@@ -565,7 +573,7 @@ class _TerminalHostState extends State<_TerminalHost> {
                     ],
                   ),
                   child: _DisconnectedTerminalActions(
-                    local: local,
+                    local: session.isLocalShell,
                     onClose: () => unawaited(controller.close(session.id)),
                     onReconnect: canReconnect
                         ? () => unawaited(controller.retry(session.id))
@@ -700,7 +708,7 @@ class _FailedView extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             Text(
-              session.kind == SessionKind.localTerminal
+              session.isLocalShell
                   ? '本地终端'.tr
                   : container == null
                   ? '无法连接到 @address'.trParams({'address': session.address})

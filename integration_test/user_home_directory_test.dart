@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:pagashell/infrastructure/files/io_local_file_repository.dart';
+import 'package:pagashell/infrastructure/storage/application_directories.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -21,5 +22,9 @@ void main() {
       expect(home, isNot(containerHome));
     }
     expect(IoLocalFileRepository(userHomeDirectory: home).homeDirectory, home);
+    expect(
+      await ApplicationDirectories.recordings(),
+      '$home/PagaShell/Recordings',
+    );
   }, skip: !Platform.isMacOS);
 }

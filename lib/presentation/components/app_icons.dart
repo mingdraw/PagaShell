@@ -90,11 +90,13 @@ enum AppIcons {
   pin(Mdi.pin),
   pinOff(Mdi.pin_off),
   play(Mdi.play),
+  playback(Mdi.movie_play_outline),
   plus(Mdi.plus),
   processes(Mdi.view_list),
   proxy(Mdi.web),
   quickCommands(Mdi.console_line),
   rdp(Mdi.microsoft_windows),
+  record(Mdi.record_circle_outline),
   refreshCw(Mdi.refresh),
   rotateCw(Mdi.rotate_right),
   rows2(Mdi.view_split_horizontal),
@@ -120,6 +122,7 @@ enum AppIcons {
   squarePen(Mdi.square_edit_outline),
   sun(Mdi.weather_sunny),
   tag(Mdi.tag_outline),
+  telnet(Mdi.console_network),
   terminal(Mdi.console),
   trash2(Mdi.delete_outline),
   triangleAlert(Mdi.alert),
@@ -137,5 +140,6 @@ enum AppIcons {
     ServiceType.ssh => fileTerminal,
     ServiceType.rdp => rdp,
     ServiceType.vnc => screenShare,
+    ServiceType.telnet => telnet,
   };
 }

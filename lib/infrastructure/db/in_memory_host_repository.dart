@@ -63,7 +63,7 @@ class InMemoryHostRepository extends InMemoryRepository<Host>
   @override
   Future<void> upsert(Host host) async {
     if (gateways) {
-      if (host.isDesktop) throw StateError('网关支持 SSH 或 Page 类型');
+      if (!host.isSsh) throw StateError('网关支持 SSH 或 Page 类型');
       validateGatewayParent(gateway: host, allGateways: values);
     }
     storeAll([host]);

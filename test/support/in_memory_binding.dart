@@ -16,6 +16,7 @@ import 'package:pagashell/application/identities/public_key_deploy_controller.da
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
+import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
@@ -68,6 +69,7 @@ class InMemoryBinding extends Bindings {
     this.sshEngine = const _StubEngine(),
     this.sshKeyGenerator,
     this.localTerminalEngine,
+    this.recordingsLibrary,
     this.globalProxyEngine,
     this.rdpEngine,
     this.vncEngine,
@@ -88,6 +90,7 @@ class InMemoryBinding extends Bindings {
   final SshEngine sshEngine;
   final SshKeyGenerator? sshKeyGenerator;
   final LocalTerminalEngine? localTerminalEngine;
+  final RecordingLibrary? recordingsLibrary;
   final GlobalDynamicProxyEngine? globalProxyEngine;
   final RdpEngine? rdpEngine;
   final VncEngine? vncEngine;
@@ -127,10 +130,12 @@ class InMemoryBinding extends Bindings {
         secretStore: secretStore,
       ),
     );
+    if (recordingsLibrary case final library?) Get.put(library);
     final sessions = Get.put(
       SessionController(
         engine: sshEngine,
         localTerminalEngine: localTerminalEngine,
+        recordingsLibrary: recordingsLibrary,
         transfers: transfers,
         rdpEngine: rdpEngine,
         savedServices: hostRepository,

@@ -97,7 +97,7 @@ bool isReadySshSession(Session? target) =>
     target != null &&
     target.kind == SessionKind.terminal &&
     target.phase == SessionPhase.ready &&
-    !target.host.isDesktop &&
+    target.host.isSsh &&
     target.engineSession != null;
 
 /// 不分配临时 Uint8List 即可校验 UTF-8 字节上限。
@@ -585,7 +585,7 @@ String? rawTerminalSnapshotText(Session? session, {int lines = 120}) {
   if (session == null ||
       session.kind != SessionKind.terminal ||
       session.phase != SessionPhase.ready ||
-      session.host.isDesktop ||
+      !session.host.isSsh ||
       terminal == null) {
     return null;
   }

@@ -6,6 +6,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'application/app_binding.dart';
+import 'presentation/settings/app_password.dart';
 import 'presentation/theme/app_theme.dart';
 import 'src/rust/frb_generated.dart';
 
@@ -48,10 +49,22 @@ Future<void> main() async {
     window?.focus();
   }
 
+  final binding = AppBinding(localHomeDirectory: homeDirectory);
+  var deferred = Platform.isWindows;
+  void showWindow() {
+    if (!deferred) return;
+    deferred = false;
+    widgets.allowFirstFrame();
+  }
+
   runApp(
-    PagaShellApp(
-      binding: AppBinding(localHomeDirectory: homeDirectory),
-      onWindowsWindowReady: Platform.isWindows ? widgets.allowFirstFrame : null,
+    AppPasswordGate(
+      controller: binding.bindAppPassword(),
+      showWindow: showWindow,
+      child: PagaShellApp(
+        binding: binding,
+        onWindowsWindowReady: Platform.isWindows ? showWindow : null,
+      ),
     ),
   );
 }

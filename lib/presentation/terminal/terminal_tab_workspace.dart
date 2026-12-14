@@ -33,6 +33,7 @@ import 'terminal_appearance_style.dart';
 import 'terminal_bottom_panel.dart';
 import 'terminal_history_panel.dart';
 import 'terminal_pane_zoom_intent.dart';
+import 'terminal_recording.dart';
 import 'terminal_side_panel.dart';
 
 typedef _InspectorSelection = ({
@@ -310,6 +311,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     final controller = Get.find<SessionController>();
     if (!widget.active ||
         session.kind != SessionKind.terminal ||
+        !session.host.isSsh ||
         !controller.canSplitTerminal(session.id)) {
       return child;
     }
@@ -673,6 +675,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             children: [
               _toolbar(selected, palette, [
                 ..._splitButtons(controller, selected),
+                ..._recordingButtons(controller, selected),
                 _toolbarDivider(palette),
                 _quickCommandsButton(
                   canExpand: canExpandBottom,
@@ -693,7 +696,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         },
       );
     }
-    final ssh = selected.kind == SessionKind.terminal;
+    final ssh = selected.kind == SessionKind.terminal && selected.host.isSsh;
     final tabId = widget.tab.id;
     final statusSource = ssh ? controller.serverStatusSource(tabId) : null;
     final processSource = ssh ? controller.processManagerSource(tabId) : null;
@@ -724,6 +727,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             palette,
             [
               ..._splitButtons(controller, selected),
+              ..._recordingButtons(controller, selected),
               _toolbarDivider(palette),
               if (ssh) ...[
                 _toolbarButton(
@@ -742,12 +746,13 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                 selectedSessionId: selected.id,
               ),
               const SizedBox(width: 4),
-              _historyButton(
-                controller,
-                selected,
-                visible: panel == TerminalSidePanelKind.history,
-                canExpand: canExpand,
-              ),
+              if (!selected.isTelnet)
+                _historyButton(
+                  controller,
+                  selected,
+                  visible: panel == TerminalSidePanelKind.history,
+                  canExpand: canExpand,
+                ),
               if (ssh) ...[
                 _toolbarDivider(palette),
                 _toolbarButton(
@@ -872,7 +877,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             ),
           )
         : const SizedBox.shrink();
-    if (selected.kind == SessionKind.localTerminal) {
+    if (selected.usesLocalEngine) {
       return history;
     }
     return IndexedStack(
@@ -1193,7 +1198,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   }
 
   static String _displayTitle(Session session) =>
-      session.kind == SessionKind.localTerminal ? '本地终端'.tr : session.title;
+      session.isLocalShell ? '本地终端'.tr : session.title;
 
   Widget _panePicker(Session selected, {required bool compact}) {
     final panes = widget.sessions;
@@ -1244,6 +1249,28 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     margin: const EdgeInsets.symmetric(horizontal: 4),
     color: palette.toolbarBorder,
   );
+
+  List<Widget> _recordingButtons(
+    SessionController controller,
+    Session selected,
+  ) => [
+    if (controller.canRecord(selected)) ...[
+      const SizedBox(width: 4),
+      Obx(() {
+        final recording = controller.isRecording(selected.id);
+        return _toolbarButton(
+          name: 'record',
+          label: (recording ? '停止录制' : '录制当前窗格').tr,
+          icon: recording ? AppIcons.square : AppIcons.record,
+          selected: recording,
+          accent: recording ? StatusColors.failed : null,
+          onPressed: controller.changingRecording(selected.id)
+              ? null
+              : () => unawaited(toggleRecording(controller, selected)),
+        );
+      }),
+    ],
+  ];
 
   List<Widget> _splitButtons(SessionController controller, Session selected) {
     final canSplit = controller.canSplitTerminal(selected.id);

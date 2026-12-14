@@ -319,7 +319,7 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
               ))
             .getSingleOrNull();
     if (otherGroup != null) throw StateError('服务与网关不能使用相同标识');
-    if (gateways && host.isDesktop) throw StateError('网关支持 SSH 或 Page 类型');
+    if (gateways && !host.isSsh) throw StateError('网关支持 SSH 或 Page 类型');
     final gatewayId = host.gatewayId;
     if (gateways) {
       await checkGatewayParent(host);
@@ -368,7 +368,7 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
           if (host.folderId != parent ||
               host.gatewayId != null ||
               host.identityId != null ||
-              host.isDesktop ||
+              !host.isSsh ||
               host.gatewayType != GatewayType.ssh ||
               host.sshAuth != null ||
               !host.hasValidServiceAuth ||

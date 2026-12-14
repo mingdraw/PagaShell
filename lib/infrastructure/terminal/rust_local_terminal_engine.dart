@@ -8,9 +8,20 @@ import '../../domain/terminal/terminal_history.dart';
 import '../../src/rust/api/local_terminal.dart' as native;
 import 'local_terminal_history.dart';
 import 'rust_terminal_frame.dart';
+import 'rust_terminal_recording.dart';
 
 class RustLocalTerminalEngine implements LocalTerminalEngine {
   const RustLocalTerminalEngine();
+
+  @override
+  Future<LocalTerminalProcess> openTelnet({
+    required String host,
+    required int port,
+    required int cols,
+    required int rows,
+  }) async => _RustLocalTerminal(
+    await native.telnetOpen(host: host, port: port, cols: cols, rows: rows),
+  );
 
   @override
   Future<LocalTerminalProcess> open({
@@ -22,11 +33,16 @@ class RustLocalTerminalEngine implements LocalTerminalEngine {
 }
 
 class _RustLocalTerminal
+    with RustTerminalRecorder
     implements LocalTerminalProcess, TerminalHistorySource {
   _RustLocalTerminal(this._id);
 
   static const _chunkSize = 65536;
   final int _id;
+  @override
+  int get recordingId => _id;
+  @override
+  bool get recordsSsh => false;
   final _input = BytesBuilder(copy: false);
   bool _writing = false;
   bool _resizing = false;

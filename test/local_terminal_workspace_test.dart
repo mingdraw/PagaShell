@@ -5,15 +5,40 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/forward/global_port_forward_controller.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/session/session_layout.dart';
+import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/terminal/local_terminal.dart';
 import 'package:pagashell/domain/terminal/terminal_history.dart';
+import 'package:pagashell/domain/terminal/terminal_recording.dart';
+import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
+import 'package:pagashell/presentation/shell/connect_flow.dart';
 
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 
 class _LocalEngine implements LocalTerminalEngine {
+  final connections = <({String host, int port})>[];
+  bool failNext = false;
+
+  @override
+  Future<LocalTerminalProcess> openTelnet({
+    required String host,
+    required int port,
+    required int cols,
+    required int rows,
+  }) {
+    connections.add((host: host, port: port));
+    if (failNext) {
+      failNext = false;
+      throw StateError('unavailable');
+    }
+    return open(cols: cols, rows: rows);
+  }
+
   final processes = <_LocalProcess>[];
   Completer<void>? gate;
 
@@ -26,7 +51,16 @@ class _LocalEngine implements LocalTerminalEngine {
   }
 }
 
-class _LocalProcess implements LocalTerminalProcess, TerminalHistorySource {
+class _LocalProcess
+    implements LocalTerminalProcess, TerminalHistorySource, TerminalRecorder {
+  int stops = 0;
+  @override
+  Future<void> startRecording(String path, int columns, int rows) async {}
+  @override
+  Future<void> stopRecording() async {
+    stops++;
+  }
+
   final output = StreamController<String>();
   final writes = <String>[];
   final resizes = <(int, int)>[];
@@ -65,6 +99,119 @@ class _LocalProcess implements LocalTerminalProcess, TerminalHistorySource {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(Get.reset);
+
+  testWidgets('Telnet 保存为服务、重试时加载新地址并按服务 ID 聚焦', (tester) async {
+    const type = ServiceType.telnet;
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _LocalEngine()..failNext = true;
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(localTerminalEngine: engine),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final context = tester.element(
+      find.byKey(const ValueKey('open-local-terminal')),
+    );
+    unawaited(showHostEditDialog(context));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(type.label));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-password')), findsNothing);
+    expect(find.text('认证方式'), findsNothing);
+    final username = find.byKey(const ValueKey('host-username'));
+    expect(username, findsNothing);
+    expect(find.textContaining('Telnet 不加密'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('host-address')),
+      'first.test',
+    );
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    final session = sessions.activeSession!;
+    final host = (await hosts.findSaved(session.host.id))!;
+    expect(host.serviceType, type);
+    expect(host.port, type.defaultPort);
+    expect(host.username, isEmpty);
+    expect(session.phase, SessionPhase.failed);
+    expect(savedHostControllerForSession(session), same(hosts));
+    expect(
+      Get.find<GlobalPortForwardController>().canAddService(host.id),
+      isFalse,
+    );
+    await tester.tap(find.byKey(const ValueKey('failed-edit-host')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('host-address')),
+      'second.test',
+    );
+    await tester.tap(find.byKey(const ValueKey('host-save-connect')));
+    await tester.pumpAndSettle();
+    expect(sessions.activeSession!.id, session.id);
+    expect(sessions.activeSession!.phase, SessionPhase.ready);
+    expect(engine.connections.last.host, 'second.test');
+    expect(find.byKey(const ValueKey('terminal-toolbar-status')), findsNothing);
+    expect(sessions.canOpenFileTransfer(session.id), isFalse);
+    await connectToHost(tester.element(find.byType(TerminalView)), host);
+    expect(engine.connections, hasLength(2));
+    final other = await sessions.splitTerminal(
+      session.id,
+      SessionSplitAxis.horizontal,
+    );
+    await tester.pumpAndSettle();
+    expect(sessions.sessionById(other!)!.host.id, host.id);
+    expect(sessions.isTemporarySession(other), isFalse);
+    expect(engine.connections.last.host, 'second.test');
+    await tester.runAsync(sessions.closeAll);
+    await tester.pumpAndSettle();
+    expect(engine.processes.map((p) => p.closes), [1, 1]);
+  });
+
+  test('Telnet 重连沿用地址和端口，不使用 SSH、本机历史或过期的录制目标', () async {
+    final engine = _LocalEngine();
+    InMemoryBinding(localTerminalEngine: engine).dependencies();
+    final sessions = Get.find<SessionController>();
+    const host = Host(
+      id: 'telnet',
+      name: 'Telnet',
+      hostname: 'example.org',
+      username: '',
+      port: 2323,
+      serviceType: ServiceType.telnet,
+    );
+    final id = (await sessions.openTerminalService(host))!;
+    final old = sessions.activeSession!;
+    expect(old.kind, SessionKind.terminal);
+    expect(old.address, 'example.org:2323');
+    expect(sessions.isTemporarySession(id), isFalse);
+    expect(sessions.terminalHistorySource(id), isNull);
+    expect(sessions.canOpenFileTransfer(id), isFalse);
+    expect(sessions.canSplitTerminal(id), isTrue);
+    expect(await sessions.startRecording(old, 'first.cast'), isTrue);
+    expect(await sessions.startRecording(old, 'duplicate.cast'), isFalse);
+    final first = engine.processes.last;
+    await sessions.reconnect(id);
+    expect(first.stops, 1);
+    expect(first.closes, 1);
+    expect(sessions.isRecording(id), isFalse);
+    expect(await sessions.startRecording(old, 'stale.cast'), isFalse);
+    expect(engine.connections, [
+      (host: host.hostname, port: host.port),
+      (host: host.hostname, port: host.port),
+    ]);
+    expect(
+      await sessions.startRecording(sessions.activeSession!, 'next.cast'),
+      isTrue,
+    );
+    await sessions.close(id);
+    expect(engine.processes.last.stops, 1);
+  });
 
   testWidgets('本地终端入口、分屏和退出重启均使用独立进程', (tester) async {
     tester.view.physicalSize = const Size(1280, 720);

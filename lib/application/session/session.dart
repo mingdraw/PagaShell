@@ -49,7 +49,10 @@ enum SessionKind {
   dynamicProxy,
   remoteDesktop,
   publicKeyDeploy,
+  recordings,
   settings;
+
+  bool get isToolPage => this == settings || this == recordings;
 
   bool get isInteractiveTerminal =>
       this == terminal || this == containerTerminal || this == localTerminal;
@@ -80,13 +83,17 @@ class Session {
 
   final String id;
   final Host host;
+  bool get isLocalShell => kind == SessionKind.localTerminal;
+  bool get isTelnet =>
+      kind == SessionKind.terminal && host.serviceType == ServiceType.telnet;
+  bool get usesLocalEngine => isLocalShell || isTelnet;
 
   /// 实际连接的目标用户名；与服务配置分开保留，不包含密码或密钥。
   final String? loginUsername;
 
   String get address {
     if (kind == SessionKind.localTerminal ||
-        kind == SessionKind.settings ||
+        kind.isToolPage ||
         kind == SessionKind.publicKeyDeploy) {
       return '';
     }

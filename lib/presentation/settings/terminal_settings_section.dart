@@ -1,7 +1,9 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/session/recording_library.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/terminal_appearance.dart';
 import '../components/app_select_field.dart';
@@ -280,10 +282,85 @@ class _TerminalSettingsSectionState extends State<TerminalSettingsSection> {
               ),
             ],
           ),
+          if (Get.isRegistered<RecordingLibrary>()) ...[
+            const SizedBox(height: 20),
+            _RecordingDirectory(library: Get.find<RecordingLibrary>()),
+          ],
         ],
       );
     });
   }
+}
+
+class _RecordingDirectory extends StatefulWidget {
+  const _RecordingDirectory({required this.library});
+  final RecordingLibrary library;
+
+  @override
+  State<_RecordingDirectory> createState() => _RecordingDirectoryState();
+}
+
+class _RecordingDirectoryState extends State<_RecordingDirectory> {
+  bool _saving = false;
+
+  Future<void> _change({bool reset = false}) async {
+    setState(() => _saving = true);
+    try {
+      final library = widget.library;
+      final folder = reset
+          ? null
+          : await getDirectoryPath(initialDirectory: library.directory.value);
+      if (!mounted || (!reset && folder == null)) return;
+      await library.setDirectory(folder);
+    } on Object {
+      if (mounted) AppNotice.error('保存失败，请重试'.tr);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<void>(
+    future: widget.library.load(),
+    builder: (context, snapshot) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 8,
+      children: [
+        Text(
+          '会话录制保存目录'.tr,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        ),
+        if (snapshot.hasError)
+          Text('无法读取录制设置'.tr)
+        else
+          Obx(
+            () => Text(
+              widget.library.directory.value,
+              style: TextStyle(
+                fontSize: 12,
+                color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+              ),
+            ),
+          ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            shadcn.OutlineButton(
+              key: const ValueKey('recording-directory-choose'),
+              onPressed: _saving ? null : () => _change(),
+              child: Text('选择目录…'.tr),
+            ),
+            shadcn.GhostButton(
+              key: const ValueKey('recording-directory-reset'),
+              onPressed: _saving ? null : () => _change(reset: true),
+              child: Text('恢复默认'.tr),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
 }
 
 class _FontGroupHeader extends StatelessWidget {

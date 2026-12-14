@@ -444,7 +444,11 @@ class ConnectionConfiguration {
   }
 
   Map<String, Object?> toJson() => {
-    'version': services.any((host) => host.sshAuth != null) ? 6 : 5,
+    'version': services.any((host) => host.serviceType.usesTerminalLogin)
+        ? 7
+        : services.any((host) => host.sshAuth != null)
+        ? 6
+        : 5,
     if (partial) 'partial': true,
     'serviceFolders': serviceFolders.map(_folderJson).toList(),
     'services': services.map(_hostJson).toList(),
@@ -479,7 +483,8 @@ class ConnectionConfiguration {
           json['version'] != 3 &&
           json['version'] != 4 &&
           json['version'] != 5 &&
-          json['version'] != 6) {
+          json['version'] != 6 &&
+          json['version'] != 7) {
         throw const FormatException();
       }
       final partialValue = json['partial'];
@@ -574,6 +579,9 @@ class ConnectionConfiguration {
       final protocols = {for (final i in identities) i.id: i.serviceType};
       final gatewaysById = {for (final g in gateways) g.id: g};
       for (final identity in identities) {
+        if (identity.serviceType.usesTerminalLogin) {
+          throw const FormatException();
+        }
         if (identity.serviceType != ServiceType.ssh &&
             identity.authType != AuthType.password) {
           throw const FormatException();
@@ -617,7 +625,8 @@ class ConnectionConfiguration {
       }
       for (final host in services) {
         if (!host.hasValidServiceAuth ||
-            (host.sshAuth != null && hostSecrets.containsKey(host.id)) ||
+            ((host.sshAuth != null || host.serviceType.usesTerminalLogin) &&
+                hostSecrets.containsKey(host.id)) ||
             host.gatewayType != GatewayType.ssh ||
             (host.gatewayId != null &&
                 !gatewaysById.containsKey(host.gatewayId))) {
@@ -625,7 +634,7 @@ class ConnectionConfiguration {
         }
       }
       for (final gateway in gateways) {
-        if (gateway.isDesktop ||
+        if (!gateway.isSsh ||
             gateway.sshAuth != null ||
             !gateway.hasValidServiceAuth ||
             !isValidGatewayPath(gateway, gatewaysById)) {

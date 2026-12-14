@@ -13,19 +13,35 @@ enum GatewayType {
 enum ServiceType {
   ssh,
   rdp,
-  vnc;
+  vnc,
+  telnet;
 
-  String get label => name.toUpperCase();
+  String get label => switch (this) {
+    telnet => 'Telnet',
+    _ => name.toUpperCase(),
+  };
+
+  /// Login happens inside the terminal, without a PagaShell identity or gateway.
+  bool get usesTerminalLogin => this == telnet;
   int get defaultPort => switch (this) {
     ssh => 22,
+    telnet => 23,
     rdp => 3389,
     vnc => 5900,
   };
   String get defaultUsername => switch (this) {
     ssh => 'root',
     rdp => 'administrator',
-    vnc => '',
+    vnc || telnet => '',
   };
+
+  bool validTerminalLogin(String host, String username) {
+    if (host.isEmpty || host.contains(RegExp(r'[\x00-\x1f]'))) return false;
+    return switch (this) {
+      telnet => username.isEmpty && !host.contains(RegExp(r'[\s@/\\]')),
+      _ => false,
+    };
+  }
 }
 
 /// SSH authentication configured directly on a service.
@@ -77,8 +93,17 @@ class Host implements NamedEntry {
   final String? sshAgentFingerprint;
 
   bool get hasValidServiceAuth {
+    if (serviceType.usesTerminalLogin) {
+      return port >= 1 &&
+          port <= 65535 &&
+          identityId == null &&
+          gatewayId == null &&
+          sshAuth == null &&
+          sshAgentFingerprint == null &&
+          serviceType.validTerminalLogin(hostname, username);
+    }
     if (sshAuth == null) return sshAgentFingerprint == null;
-    if (isDesktop || gatewayType != GatewayType.ssh || identityId != null) {
+    if (!isSsh || gatewayType != GatewayType.ssh || identityId != null) {
       return false;
     }
     final fingerprint = sshAgentFingerprint;
@@ -94,7 +119,8 @@ class Host implements NamedEntry {
   final ServiceType serviceType;
   bool get isRdp => serviceType == ServiceType.rdp;
   bool get isVnc => serviceType == ServiceType.vnc;
-  bool get isDesktop => serviceType != ServiceType.ssh;
+  bool get isSsh => serviceType == ServiceType.ssh;
+  bool get isDesktop => isRdp || isVnc;
   final String rdpDomain;
 
   /// Local folders shared with only this RDP service.
@@ -119,11 +145,12 @@ class Host implements NamedEntry {
   final int sortOrder;
 
   /// 形如 `user@host:port` 的展示地址。
-  String get address => isVnc
-      ? (username.isEmpty ? '$hostname:$port' : '$username@$hostname:$port')
-      : port == 22
-      ? '$username@$hostname'
-      : '$username@$hostname:$port';
+  String get address {
+    final user = username.isEmpty ? '' : '$username@';
+    if (isSsh && port == 22) return '$user$hostname';
+    final target = hostname.contains(':') ? '[$hostname]' : hostname;
+    return '$user$target:$port';
+  }
 
   /// 用于搜索匹配的归一化文本。
   String get searchText =>

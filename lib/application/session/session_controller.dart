@@ -22,8 +22,10 @@ import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/terminal/local_terminal.dart';
 import '../../domain/terminal/terminal_history.dart';
+import '../../domain/terminal/terminal_recording.dart';
 import '../../domain/vnc/vnc_engine.dart';
 import '../transfer/transfer_controller.dart';
+import 'recording_library.dart';
 import 'server_status_connection.dart';
 import 'session.dart';
 import 'session_layout.dart';
@@ -66,6 +68,7 @@ class SessionController extends GetxController {
   SessionController({
     required this._engine,
     this._localTerminalEngine,
+    this._recordingsLibrary,
     this._knownHosts,
     this._transfers,
     this._rdpEngine,
@@ -83,6 +86,7 @@ class SessionController extends GetxController {
 
   final SshEngine _engine;
   final LocalTerminalEngine? _localTerminalEngine;
+  final RecordingLibrary? _recordingsLibrary;
   final RdpEngine? _rdpEngine;
   final HostRepository? _savedServices;
   final VncEngine? _vncEngine;
@@ -126,6 +130,7 @@ class SessionController extends GetxController {
 
   static _HostKey? _hostKey(Session? session) => switch (session?.kind) {
     null ||
+    SessionKind.recordings ||
     SessionKind.settings ||
     SessionKind.localTerminal ||
     SessionKind.publicKeyDeploy => null,
@@ -229,8 +234,69 @@ class SessionController extends GetxController {
 
   bool canOpenLocalTerminal() => !_disposed && _localTerminalEngine != null;
 
-  bool canSplitTerminal(String id) =>
-      _find(id)?.kind == SessionKind.localTerminal
+  final _recordings =
+      <String, ({TerminalRecorder recorder, String path})>{}.obs;
+  final _recordingChanges = <String>{}.obs;
+  bool isRecording(String id) => _recordings.containsKey(id);
+  bool changingRecording(String id) => _recordingChanges.contains(id);
+
+  TerminalRecorder? _recorder(Session target) {
+    final session = boundSession(target);
+    if (session == null || !session.kind.isInteractiveTerminal) return null;
+    final source = session.engineSession ?? _runtimes[target.id]?.localTerminal;
+    return source is TerminalRecorder ? source : null;
+  }
+
+  bool canRecord(Session session) => _recorder(session) != null;
+
+  Future<bool> startRecording(Session target, String path) async {
+    final id = target.id;
+    final recorder = _recorder(target);
+    final terminal = target.terminal;
+    if (recorder == null ||
+        terminal == null ||
+        isRecording(id) ||
+        !_recordingChanges.add(id)) {
+      return false;
+    }
+    try {
+      await recorder.startRecording(
+        path,
+        terminal.viewWidth,
+        terminal.viewHeight,
+      );
+      if (!identical(recorder, _recorder(target))) {
+        // A file already exists even if the pane closed during native startup.
+        final indexed = _recordingsLibrary?.started(path);
+        try {
+          await recorder.stopRecording();
+        } finally {
+          _recordingsLibrary?.stopped(path);
+          await indexed;
+        }
+        return false;
+      }
+      _recordings[id] = (recorder: recorder, path: path);
+      await _recordingsLibrary?.started(path);
+      return true;
+    } finally {
+      _recordingChanges.remove(id);
+    }
+  }
+
+  Future<void> stopRecording(String id) async {
+    final recording = _recordings.remove(id);
+    if (recording == null) return;
+    _recordingChanges.add(id);
+    try {
+      await recording.recorder.stopRecording();
+    } finally {
+      _recordingsLibrary?.stopped(recording.path);
+      _recordingChanges.remove(id);
+    }
+  }
+
+  bool canSplitTerminal(String id) => _find(id)?.usesLocalEngine == true
       ? canOpenLocalTerminal() && _find(id)?.phase == SessionPhase.ready
       : _canReuseTerminalConnection(id);
 
@@ -338,8 +404,14 @@ class SessionController extends GetxController {
   }) async {
     if (!canSplitTerminal(id)) return null;
     final session = _find(id)!;
-    if (session.kind == SessionKind.localTerminal) {
-      return _openLocalTerminal(splitFrom: id, axis: axis, before: before);
+    if (session.usesLocalEngine) {
+      return _openLocalTerminal(
+        service: session.isTelnet ? session.host : null,
+        temporary: isTemporarySession(id),
+        splitFrom: id,
+        axis: axis,
+        before: before,
+      );
     }
     final runtime = _runtimes[id]!;
     return _openSession(
@@ -358,7 +430,8 @@ class SessionController extends GetxController {
   bool canSplitToHost(String id, Host host) {
     final current = _find(id);
     return current?.kind == SessionKind.terminal &&
-        !host.isDesktop &&
+        current!.host.isSsh &&
+        host.isSsh &&
         canSplitTerminal(id);
   }
 
@@ -473,6 +546,7 @@ class SessionController extends GetxController {
     if (_disposed ||
         source == null ||
         source.kind != SessionKind.terminal ||
+        !source.host.isSsh ||
         source.dockerTarget != null) {
       return false;
     }
@@ -617,7 +691,7 @@ class SessionController extends GetxController {
       session.terminal?.onOutput != null;
 
   static bool _canUseLocalInput(Session session) =>
-      session.kind == SessionKind.localTerminal &&
+      session.usesLocalEngine &&
       session.phase == SessionPhase.ready &&
       session.terminal?.onOutput != null;
 
@@ -651,8 +725,7 @@ class SessionController extends GetxController {
     final tab = tabById(tabId);
     if (tab == null || tab.layout is! SessionSplit) return null;
     final targets = <String, Terminal>{};
-    final local =
-        _find(tab.selectedSessionId)?.kind == SessionKind.localTerminal;
+    final local = _find(tab.selectedSessionId)?.usesLocalEngine == true;
     for (final id in tab.sessionIds) {
       final pane = _find(id);
       if (pane == null ||
@@ -828,22 +901,39 @@ class SessionController extends GetxController {
 
   Future<String?> openLocalTerminal() => _openLocalTerminal();
 
+  Future<String?> openTerminalService(Host host, {bool temporary = false}) {
+    if (!host.serviceType.usesTerminalLogin || !host.hasValidServiceAuth) {
+      throw const SshEngineException('终端连接参数无效');
+    }
+    return _openLocalTerminal(service: host, temporary: temporary);
+  }
+
   Future<String?> _openLocalTerminal({
+    Host? service,
+    bool temporary = true,
     String? splitFrom,
     SessionSplitAxis axis = SessionSplitAxis.horizontal,
     bool before = false,
   }) async {
     if (!canOpenLocalTerminal()) return null;
     final id = 'ssn-${_nextId++}';
-    _runtimes[id] = _SessionRuntime(temporary: true);
-    const host = Host(
-      id: 'local-terminal',
-      name: '本地终端',
-      hostname: '',
-      username: '',
-    );
+    _runtimes[id] = _SessionRuntime(temporary: temporary);
+    final host =
+        service ??
+        const Host(
+          id: 'local-terminal',
+          name: '本地终端',
+          hostname: '',
+          username: '',
+        );
     _insertWorkspaceSession(
-      Session(id: id, host: host, kind: SessionKind.localTerminal),
+      Session(
+        id: id,
+        host: host,
+        kind: service == null
+            ? SessionKind.localTerminal
+            : SessionKind.terminal,
+      ),
       splitFrom: splitFrom,
       axis: axis,
       before: before,
@@ -881,13 +971,22 @@ class SessionController extends GetxController {
     _SessionRuntime runtime,
   ) async {
     final display = Terminal(platform: _currentTerminalPlatform());
+    final session = _find(id)!;
+    final failure = session.isTelnet ? '无法连接 Telnet 服务，请检查地址和端口' : '无法启动本地终端';
     LocalTerminalProcess? process;
     var attached = false;
     try {
-      final opened = await engine.open(
-        cols: display.viewWidth,
-        rows: display.viewHeight,
-      );
+      final opened = session.isTelnet
+          ? await engine.openTelnet(
+              host: session.host.hostname,
+              port: session.host.port,
+              cols: display.viewWidth,
+              rows: display.viewHeight,
+            )
+          : await engine.open(
+              cols: display.viewWidth,
+              rows: display.viewHeight,
+            );
       process = opened;
       if (_disposed || _find(id)?.phase != SessionPhase.connecting) return;
       final frames = opened.startTerminalShell(
@@ -908,17 +1007,17 @@ class SessionController extends GetxController {
         opened,
         frames,
         onError: (error) {
-          _onTerminalFailed(id, display, error, '无法启动本地终端');
+          _onTerminalFailed(id, display, error, failure);
         },
       );
     } on Object catch (error) {
       if (_disposed || _find(id) == null) return;
       if (attached) {
-        _onTerminalFailed(id, display, error, '无法启动本地终端');
+        _onTerminalFailed(id, display, error, failure);
       } else {
         _update(
           id,
-          (s) => s.copyWith(phase: SessionPhase.failed, error: '无法启动本地终端'),
+          (s) => s.copyWith(phase: SessionPhase.failed, error: failure),
         );
       }
     } finally {
@@ -975,8 +1074,11 @@ class SessionController extends GetxController {
     bool requireTrustedHostKey = false,
     Future<String?>? fileTransferDirectory,
   }) async {
-    if (kind == SessionKind.settings) {
-      throw ArgumentError('请通过设置入口打开设置标签');
+    if (host.serviceType.usesTerminalLogin) {
+      throw ArgumentError('请通过终端服务入口打开会话');
+    }
+    if (kind.isToolPage) {
+      throw ArgumentError('请通过工作区工具入口打开标签');
     }
     if (kind == SessionKind.localTerminal) {
       throw ArgumentError('请通过本地终端入口打开会话');
@@ -1050,25 +1152,34 @@ class SessionController extends GetxController {
   static const globalPortForwardSessionId = 'global:port-forward';
   static const globalPublicKeyDeploySessionId = 'global:public-key-deploy';
   static const settingsSessionId = 'global:settings';
+  static const recordingsSessionId = 'global:recordings';
+
+  String openRecordings() =>
+      _openTool(recordingsSessionId, SessionKind.recordings, '会话回放');
 
   /// 打开或切换到应用唯一的设置标签。普通入口保留当前分类。
   String openSettings({SettingsTab? tab}) {
-    if (_find(settingsSessionId) != null) {
-      if (tab != null) selectSettingsTab(tab);
-      activate(settingsSessionId);
-      return settingsSessionId;
+    if (tab != null || _find(settingsSessionId) == null) {
+      selectSettingsTab(tab ?? SettingsTab.general);
     }
-    selectSettingsTab(tab ?? SettingsTab.general);
+    return _openTool(settingsSessionId, SessionKind.settings, '设置');
+  }
+
+  String _openTool(String id, SessionKind kind, String title) {
+    if (_find(id) != null) {
+      activate(id);
+      return id;
+    }
     sessions.add(
-      const Session(
-        id: settingsSessionId,
-        host: Host(id: settingsSessionId, name: '设置', hostname: ''),
-        kind: SessionKind.settings,
+      Session(
+        id: id,
+        host: Host(id: id, name: title, hostname: ''),
+        kind: kind,
         phase: SessionPhase.closed,
       ),
     );
-    _selectSession(settingsSessionId);
-    return settingsSessionId;
+    _selectSession(id);
+    return id;
   }
 
   void selectSettingsTab(SettingsTab tab) => settingsTab.value = tab;
@@ -1516,7 +1627,7 @@ class SessionController extends GetxController {
 
   bool canRetry(String id) {
     final session = _find(id);
-    if (session?.kind == SessionKind.localTerminal) {
+    if (session?.usesLocalEngine == true) {
       return canOpenLocalTerminal() &&
           (session!.phase == SessionPhase.failed ||
               session.phase == SessionPhase.closed);
@@ -1526,7 +1637,7 @@ class SessionController extends GetxController {
         session.kind == SessionKind.portForward ||
         session.kind == SessionKind.dynamicProxy ||
         session.kind == SessionKind.publicKeyDeploy ||
-        session.kind == SessionKind.settings ||
+        session.kind.isToolPage ||
         _runtimes[id]?.credentials == null) {
       return false;
     }
@@ -1541,6 +1652,9 @@ class SessionController extends GetxController {
   bool canReconnect(String id) {
     if (canRetry(id)) return true;
     final session = _find(id);
+    if (session?.isTelnet == true && session?.phase == SessionPhase.ready) {
+      return !_disposed;
+    }
     return !_disposed &&
         session != null &&
         session.phase == SessionPhase.ready &&
@@ -1555,6 +1669,24 @@ class SessionController extends GetxController {
 
   /// 在原标签和窗格中重新连接，允许用户主动替换仍存活的连接。
   Future<void> reconnect(String id) => _reconnect(id, allowReady: true);
+
+  Future<void> retryTerminalService(String id, Host host) async {
+    final session = _find(id);
+    if (session == null ||
+        session.host.id != host.id ||
+        !canRetry(id) ||
+        isTemporarySession(id) ||
+        !host.serviceType.usesTerminalLogin ||
+        !host.hasValidServiceAuth) {
+      return;
+    }
+    if (session.host.serviceType.usesTerminalLogin) {
+      await _reconnect(id, allowReady: false, updatedHost: host);
+    } else {
+      await close(id);
+      if (!_disposed) await openTerminalService(host);
+    }
+  }
 
   /// 用重新准备的凭据重试失败的服务。协议改变导致视图不兼容时另开标签。
   Future<void> retryWithLogin(
@@ -1574,7 +1706,8 @@ class SessionController extends GetxController {
     if (session.kind == SessionKind.fileTransfer && host.isDesktop) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
-    if (host.isDesktop != (session.kind == SessionKind.remoteDesktop)) {
+    if (session.host.serviceType.usesTerminalLogin ||
+        host.isDesktop != (session.kind == SessionKind.remoteDesktop)) {
       await close(id);
       if (!_disposed) await open(host, credentials, gateway: gateway);
       return;
@@ -1592,8 +1725,11 @@ class SessionController extends GetxController {
   }) async {
     if (!(allowReady ? canReconnect(id) : canRetry(id))) return;
     final session = _find(id);
-    if (session?.kind == SessionKind.localTerminal) {
-      _update(id, (s) => Session(id: s.id, host: s.host, kind: s.kind));
+    if (session?.usesLocalEngine == true) {
+      _update(
+        id,
+        (s) => Session(id: s.id, host: updatedHost ?? s.host, kind: s.kind),
+      );
       await _releaseResources(session!);
       await _startLocalTerminal(id);
       return;
@@ -1744,7 +1880,7 @@ class SessionController extends GetxController {
         session.kind == SessionKind.portForward ||
         session.kind == SessionKind.dynamicProxy ||
         session.kind == SessionKind.publicKeyDeploy ||
-        session.kind == SessionKind.settings ||
+        session.kind.isToolPage ||
         session.phase != SessionPhase.failed ||
         review == null ||
         !review.hasChanged ||
@@ -2659,7 +2795,7 @@ class SessionController extends GetxController {
       _removeSessions({id: tabId});
     }
     _runtimes[id]?.cancelPending();
-    if (session.kind == SessionKind.settings ||
+    if (session.kind.isToolPage ||
         session.kind == SessionKind.publicKeyDeploy) {
       _forgetClosedRuntime(id);
       return;
@@ -2705,7 +2841,7 @@ class SessionController extends GetxController {
     Session session, {
     bool keepTerminal = false,
   }) async {
-    if (session.kind == SessionKind.settings ||
+    if (session.kind.isToolPage ||
         session.kind == SessionKind.publicKeyDeploy) {
       return;
     }
@@ -2723,12 +2859,19 @@ class SessionController extends GetxController {
     }
     final terminal = session.terminal;
     if (!keepTerminal) terminal?.dispose();
+    if (isRecording(session.id)) {
+      try {
+        await stopRecording(session.id);
+      } on Object {
+        // A failed disk write must never prevent session cleanup.
+      }
+    }
     final shellCleanup = _runtimes[session.id]?.shellCleanup;
     if (shellCleanup != null) {
       await shellCleanup;
       return;
     }
-    if (session.kind == SessionKind.localTerminal) {
+    if (session.usesLocalEngine) {
       final runtime = _runtimes[session.id];
       await runtime?.localOpening;
       final process = runtime?.localTerminal;

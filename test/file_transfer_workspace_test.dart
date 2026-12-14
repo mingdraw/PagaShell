@@ -11,6 +11,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
+import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
@@ -25,6 +26,7 @@ import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
+import 'support/fake_terminal_tools.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_local_file_repository.dart';
@@ -115,7 +117,10 @@ void main() {
   });
   tearDown(Get.reset);
 
-  Future<(_Engine, GlobalKey)> pumpApp(WidgetTester tester) async {
+  Future<(_Engine, GlobalKey)> pumpApp(
+    WidgetTester tester, {
+    FakeTerminalTools? tools,
+  }) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -127,7 +132,14 @@ void main() {
       RepaintBoundary(
         key: key,
         child: PagaShellApp(
-          binding: InMemoryBinding(sshEngine: engine, localFiles: localFiles),
+          binding: InMemoryBinding(
+            sshEngine: engine,
+            localFiles: localFiles,
+            localTerminalEngine: tools,
+            recordingsLibrary: tools == null
+                ? null
+                : RecordingLibrary(tools, tools, () async => '/recordings'),
+          ),
           platform: TargetPlatform.macOS,
         ),
       ),
@@ -497,7 +509,7 @@ void main() {
   });
 
   testWidgets('各类标签拖动中刷新仍能排序，后续可选中和右键关闭', (tester) async {
-    await pumpApp(tester);
+    await pumpApp(tester, tools: FakeTerminalTools());
     tester.view.physicalSize = Size(SessionKind.values.length * 320.0, 800);
     final controller = Get.find<SessionController>();
     final ids = [for (final kind in SessionKind.values) kind.name];

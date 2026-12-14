@@ -1689,9 +1689,9 @@ class _HostTileState extends State<_HostTile> {
     final host = widget.host;
     final actions = [
       if (!widget.gateway) ('new-session', '新建会话'.tr),
-      if (!widget.gateway && !host.isDesktop) ('open-transfer', '文件传输'.tr),
-      if (!widget.gateway && !host.isDesktop) ('port-forward', '端口转发'.tr),
-      if (!widget.gateway && !host.isDesktop) ('deploy-public-key', '公钥部署'.tr),
+      if (!widget.gateway && host.isSsh) ('open-transfer', '文件传输'.tr),
+      if (!widget.gateway && host.isSsh) ('port-forward', '端口转发'.tr),
+      if (!widget.gateway && host.isSsh) ('deploy-public-key', '公钥部署'.tr),
       if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
@@ -1882,7 +1882,7 @@ class _HostTileState extends State<_HostTile> {
           ? Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (!widget.gateway && !host.isDesktop) ...[
+                if (!widget.gateway && host.isSsh) ...[
                   _SidebarQuickActionButton(
                     key: ValueKey('host-quick-sftp-${host.id}'),
                     icon: AppIcons.folderOpen,
@@ -1988,7 +1988,7 @@ class _HostTileState extends State<_HostTile> {
                 });
               }
               if (!widget.gateway &&
-                  !host.isDesktop &&
+                  host.isSsh &&
                   Get.isRegistered<GlobalPortForwardController>()) {
                 final globalForward = Get.find<GlobalPortForwardController>();
                 return Obx(() {

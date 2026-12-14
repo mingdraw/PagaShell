@@ -289,6 +289,7 @@ struct IncomingRemoteForward {
 type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
 
 struct SessionEntry {
+    recorder: Arc<crate::terminal::recording::Recorder>,
     // 认证需要独占访问；已认证连接的开通道和 disconnect 均只需共享访问。
     // 慢速 exec 通道不能挡住其他通道及退出时发送 disconnect。
     handle: Arc<RwLock<Handle<PinningHandler>>>,
@@ -901,6 +902,7 @@ async fn authenticate(
     SESSIONS.lock().await.insert(
         session_id,
         SessionEntry {
+            recorder: Arc::default(),
             handle,
             gateway_id: entry.gateway_id,
             shell_tx: None,
@@ -915,6 +917,15 @@ async fn authenticate(
         },
     );
     Ok(session_id)
+}
+
+pub(super) async fn recorder(id: u32) -> Result<Arc<crate::terminal::recording::Recorder>> {
+    SESSIONS
+        .lock()
+        .await
+        .get(&id)
+        .map(|s| s.recorder.clone())
+        .ok_or_else(|| anyhow!("终端已关闭"))
 }
 
 /// Open a shell whose raw bytes are parsed and retained entirely in Rust.
@@ -1063,6 +1074,7 @@ async fn start_shell_output_with_command(
     // 不必把 Close 排在可能已经填满的输入队列后面。
     let mut pacer = FramePacer::new(acks.clone());
     let ack_registration = FrameAckRegistration::new(session_id, acks);
+    output.core.recorder = Some(entry.recorder.clone());
     let (mut channel, writer) = channel.split();
     entry.shell_task = Some(tokio::spawn(async move {
         let _ack_registration = ack_registration;
@@ -1668,6 +1680,7 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
             task.abort();
             let _ = task.await;
         }
+        let _ = entry.recorder.stop().await;
         disconnect_handle(&entry.handle).await;
         if let Some(id) = entry.gateway_id {
             Box::pin(ssh_disconnect(id)).await?;

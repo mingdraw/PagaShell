@@ -158,7 +158,7 @@ class GlobalPortForwardController extends GetxController {
     final hostsById = _hosts.entriesById;
     return [
       for (final entry in config.value.services)
-        if (hostsById[entry.hostId] case final host? when !host.isDesktop)
+        if (hostsById[entry.hostId] case final host? when host.isSsh)
           (entry: entry, host: host),
     ];
   }
@@ -173,12 +173,12 @@ class GlobalPortForwardController extends GetxController {
     final added = {for (final entry in config.value.services) entry.hostId};
     return [
       for (final host in _hosts.hosts)
-        if (!host.isDesktop && !added.contains(host.id)) host,
+        if (host.isSsh && !added.contains(host.id)) host,
     ];
   }
 
   /// 判断指定服务 ID 是否为可加入端口转发中心的 SSH 服务。
-  bool canAddService(String hostId) => _hosts.byId(hostId)?.isDesktop == false;
+  bool canAddService(String hostId) => _hosts.byId(hostId)?.isSsh == true;
 
   /// 读取单个 SSH 服务在端口转发中心中保存的映射列表。
   List<ForwardPort> portsOf(String hostId) => config.value.portsFor(hostId);
@@ -198,7 +198,7 @@ class GlobalPortForwardController extends GetxController {
     final hosts = _hosts.entriesById;
     for (final entry in config.value.services) {
       final runtime = serviceRuntimes[entry.hostId];
-      if (runtime != null && hosts[entry.hostId]?.isDesktop == false) {
+      if (runtime != null && hosts[entry.hostId]?.isSsh == true) {
         yield runtime;
       }
     }
@@ -337,7 +337,7 @@ class GlobalPortForwardController extends GetxController {
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
-    if (host.isDesktop) {
+    if (!host.isSsh) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
     ForwardPort.validateAll(ports);
@@ -491,7 +491,7 @@ class GlobalPortForwardController extends GetxController {
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
-    if (host.isDesktop) {
+    if (!host.isSsh) {
       throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
     }
 

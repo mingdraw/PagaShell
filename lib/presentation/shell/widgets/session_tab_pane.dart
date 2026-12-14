@@ -32,14 +32,12 @@ import 'window_controls.dart';
 import 'workspace_header_actions.dart';
 
 String? _centerTitle(Session session) =>
-    session.id == SessionController.settingsSessionId
-    ? '设置'.tr
-    : session.center?.title.tr;
+    session.kind.isToolPage ? session.kindLabel : session.center?.title.tr;
 
 String _displayTitle(Session session) =>
     session.kind == SessionKind.containerLogs
     ? '日志 · @title'.trParams({'title': session.title})
-    : session.kind == SessionKind.localTerminal
+    : session.isLocalShell
     ? '本地终端'.tr
     : _centerTitle(session) ?? session.title;
 
@@ -194,29 +192,39 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     if (headerInsets != null) return _layoutPane(headerInsets: headerInsets);
     final settings = Get.find<SettingsController>();
     return Obx(
-      () => _layoutPane(sidebarVisible: settings.sidebarVisible.value),
+      () => _layoutPane(
+        sidebarVisible: settings.sidebarVisible.value,
+        toolbarWidth: settings.sidebarWidth.value,
+      ),
     );
   }
 
-  Widget _layoutPane({EdgeInsets? headerInsets, bool sidebarVisible = false}) =>
-      LayoutBuilder(
-        builder: (context, constraints) {
-          if (_paneWidth != constraints.maxWidth ||
-              _headerInsets != headerInsets ||
-              _sidebarVisible != sidebarVisible) {
-            _paneWidth = constraints.maxWidth;
-            _headerInsets = headerInsets;
-            _sidebarVisible = sidebarVisible;
-            _scheduleReveal();
-          }
-          if (widget.fullscreen) return widget.child;
-          return headerInsets == null
-              ? _buildStandalonePane(context, sidebarVisible)
-              : _buildPane(context, headerInsets);
-        },
-      );
+  Widget _layoutPane({
+    EdgeInsets? headerInsets,
+    bool sidebarVisible = false,
+    double toolbarWidth = 0,
+  }) => LayoutBuilder(
+    builder: (context, constraints) {
+      if (_paneWidth != constraints.maxWidth ||
+          _headerInsets != headerInsets ||
+          _sidebarVisible != sidebarVisible) {
+        _paneWidth = constraints.maxWidth;
+        _headerInsets = headerInsets;
+        _sidebarVisible = sidebarVisible;
+        _scheduleReveal();
+      }
+      if (widget.fullscreen) return widget.child;
+      return headerInsets == null
+          ? _buildStandalonePane(context, sidebarVisible, toolbarWidth)
+          : _buildPane(context, headerInsets);
+    },
+  );
 
-  Widget _buildStandalonePane(BuildContext context, bool sidebarVisible) {
+  Widget _buildStandalonePane(
+    BuildContext context,
+    bool sidebarVisible,
+    double toolbarWidth,
+  ) {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
     const buttonSize = AppTheme.windowToolbarButtonSize;
     final left = isMac && !sidebarVisible
@@ -226,16 +234,16 @@ class _SessionTabPaneState extends State<SessionTabPane> {
         ? AppTheme.macWindowToolbarRightInset
         : AppTheme.captionButtonWidth(context) * 3;
     final actions = _trailingHeaderActions();
+    final leading = WorkspaceHeaderActions(
+      availableWidth: toolbarWidth - left - (sidebarVisible ? 0 : buttonSize),
+    );
     return Stack(
       fit: StackFit.expand,
       children: [
         _buildPane(
           context,
           EdgeInsets.only(
-            left:
-                left +
-                WorkspaceHeaderActions.width +
-                (sidebarVisible ? 0 : buttonSize),
+            left: left + leading.width + (sidebarVisible ? 0 : buttonSize),
             right: toolbarRight + actions.length * buttonSize,
           ),
         ),
@@ -248,7 +256,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             children: [
               if (!sidebarVisible)
                 const WindowHeaderButton(child: SidebarToggleButton()),
-              const WorkspaceHeaderActions(),
+              leading,
             ],
           ),
         ),
@@ -362,13 +370,12 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               final canDuplicate =
                   session.kind == SessionKind.terminal ||
                   session.kind == SessionKind.remoteDesktop ||
-                  session.kind == SessionKind.localTerminal;
+                  session.isLocalShell;
               final canTransfer = controller.canOpenFileTransfer(session.id);
               final canReconnect = controller.canReconnect(session.id);
               final hasRightTabs = index < tabs.length - 1;
               final isGlobalCenterTab =
-                  session.center != null ||
-                  session.kind == SessionKind.settings;
+                  session.center != null || session.kind.isToolPage;
               final isLogs = session.kind == SessionKind.containerLogs;
               final isLocal = session.kind == SessionKind.localTerminal;
               final hosts = isGlobalCenterTab
@@ -379,12 +386,15 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                     );
               final sessionActions = <(String, String)>[
                 if (canDuplicate)
-                  ('new-session', (isLocal ? '打开本地终端' : '新建会话').tr),
+                  (
+                    'new-session',
+                    (session.isLocalShell ? '打开本地终端' : '新建会话').tr,
+                  ),
                 if (canTransfer) ('open-transfer', '文件传输'.tr),
                 if (canReconnect)
                   (
                     'reconnect',
-                    (isLocal
+                    (session.isLocalShell
                             ? '重新启动'
                             : isLogs
                             ? '重新拉流'
@@ -594,7 +604,8 @@ class _SessionTabState extends State<_SessionTab> {
 
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
     if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
-    if (widget.session.kind == SessionKind.localTerminal) {
+    if (widget.session.kind.isToolPage) return widget.session.kindLabel;
+    if (widget.session.isLocalShell) {
       final status = switch (_groupPhase) {
         SessionPhase.ready => '运行中',
         SessionPhase.closed => '本地终端已退出',
@@ -813,7 +824,7 @@ class _SessionTabState extends State<_SessionTab> {
                 : AppIcon(
                     session.sessionIcon,
                     size: 14,
-                    color: session.kind == SessionKind.settings
+                    color: session.kind.isToolPage
                         ? (widget.active
                               ? colors.foreground
                               : colors.mutedForeground)

@@ -225,6 +225,51 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('四种服务类型在默认宽度同行显示，窄窗口自动换行', (tester) async {
+    await pumpApp(tester, FakeRdpEngine());
+    final width = ValueNotifier<double>(800);
+    addTearDown(width.dispose);
+    unawaited(
+      AppNavigation.dialog<Host>(
+        ValueListenableBuilder<double>(
+          valueListenable: width,
+          builder: (_, value, child) => Center(
+            child: SizedBox(width: value, child: child),
+          ),
+          child: const HostEditDialog(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final cards = find.byType(shadcn.RadioCard<ServiceType>);
+    expect(cards, findsNWidgets(4));
+    List<Rect> positions() =>
+        List.generate(4, (i) => tester.getRect(cards.at(i)));
+    final normal = positions();
+    expect(normal.map((r) => r.center.dy).toSet(), hasLength(1));
+    expect(
+      normal.map((r) => r.width),
+      everyElement(closeTo(normal.first.width, 0.01)),
+    );
+    await capture(tester, 'service-types');
+    final telnetCard = find.widgetWithText(
+      shadcn.RadioCard<ServiceType>,
+      'Telnet',
+    );
+    expect(
+      find.descendant(of: telnetCard, matching: findAppIcon(AppIcons.telnet)),
+      findsOneWidget,
+    );
+    expect(AppIcons.telnet.svg, isNot(AppIcons.network.svg));
+    await tester.tap(telnetCard);
+    await tester.pumpAndSettle();
+    width.value = 400;
+    await tester.pumpAndSettle();
+    expect(positions().map((r) => r.center.dy).toSet(), hasLength(2));
+    expect(find.textContaining('Telnet 不加密'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('服务和凭证切换协议只替换默认用户名，保留自定义值', (tester) async {
     await pumpApp(tester, FakeRdpEngine());
     for (final credential in [false, true]) {

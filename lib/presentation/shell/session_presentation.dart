@@ -21,7 +21,7 @@ extension SessionPresentation on Session {
   };
 
   String get kindLabel => switch (kind) {
-    SessionKind.terminal => '终端'.tr,
+    SessionKind.terminal => host.isSsh ? '终端'.tr : host.serviceType.label,
     SessionKind.localTerminal => '本地终端'.tr,
     SessionKind.containerTerminal => '容器终端'.tr,
     SessionKind.containerLogs => '容器日志'.tr,
@@ -31,6 +31,7 @@ extension SessionPresentation on Session {
     SessionKind.publicKeyDeploy => '公钥部署'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
     SessionKind.settings => '设置'.tr,
+    SessionKind.recordings => '会话回放'.tr,
   };
 
   AppIcons get sessionIcon => switch (kind) {
@@ -38,7 +39,12 @@ extension SessionPresentation on Session {
     SessionKind.portForward => AppIcons.arrowLeftRight,
     SessionKind.dynamicProxy => AppIcons.proxy,
     SessionKind.publicKeyDeploy => AppIcons.shieldKey,
-    SessionKind.terminal || SessionKind.localTerminal => AppIcons.terminal,
+    SessionKind.terminal =>
+      host.isSsh
+          ? AppIcons.terminal
+          : AppIcons.forServiceType(host.serviceType),
+    SessionKind.localTerminal => AppIcons.terminal,
+    SessionKind.recordings => AppIcons.playback,
     SessionKind.containerTerminal => AppIcons.container,
     SessionKind.containerLogs => AppIcons.fileText,
     SessionKind.settings => AppIcons.settings,

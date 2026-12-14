@@ -24,7 +24,7 @@ void main() {
         pageServerFingerprint: 'ab' * 32,
       ),
     );
-    for (final type in ServiceType.values) {
+    for (final type in [ServiceType.ssh, ServiceType.rdp, ServiceType.vnc]) {
       await DriftHostRepository(db).upsert(
         Host(
           id: type.name,

@@ -49,6 +49,8 @@ http-body-util = "0.1"
 ipnet = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 unicode-width = "0.2"
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+zeroize = "1"
 
 [patch."https://github.com/Devolutions/IronRDP"]
 ironrdp-connector = { path = "vendor/ironrdp-connector" }

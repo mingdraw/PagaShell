@@ -9,6 +9,7 @@ import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
 import '../../application/session/session_controller.dart';
+import '../../application/settings/app_password_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../domain/ai/ai_model.dart';
@@ -24,6 +25,7 @@ import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
+import 'app_password.dart';
 import 'data_migration_settings_section.dart';
 import 'host_labels_settings_section.dart';
 import 'mcp_settings_section.dart';
@@ -425,7 +427,15 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
       ),
       SettingsTab.dataMigration => const DataMigrationSettingsSection(),
-      SettingsTab.security => SshAgentSettingsSection(settings: _appSettings),
+      SettingsTab.security => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 16,
+        children: [
+          if (Get.isRegistered<AppPasswordController>())
+            const AppPasswordSection(),
+          SshAgentSettingsSection(settings: _appSettings),
+        ],
+      ),
       SettingsTab.about => const AboutSettingsSection(),
     };
     return SettingsPageLayout(

@@ -62,7 +62,8 @@ HostController? savedHostControllerForSession(
   Session session, {
   bool allowContainer = false,
 }) {
-  if (session.kind == SessionKind.localTerminal ||
+  if (session.kind.isToolPage ||
+      session.kind == SessionKind.localTerminal ||
       (!allowContainer && session.kind == SessionKind.containerTerminal) ||
       Get.find<SessionController>().isTemporarySession(session.id)) {
     return null;
@@ -108,8 +109,12 @@ Future<void> retryFailedSession(BuildContext context, Session session) =>
         await controller.retry(session.id);
         return;
       }
-      if (session.kind == SessionKind.fileTransfer && host.isDesktop) {
+      if (session.kind == SessionKind.fileTransfer && !host.isSsh) {
         throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+      }
+      if (host.serviceType.usesTerminalLogin) {
+        await controller.retryTerminalService(session.id, host);
+        return;
       }
       final login = await _prepareHostConnection(context, host, hosts);
       if (login == null || !context.mounted || !isCurrent()) return;
@@ -158,6 +163,19 @@ Future<void> _connectToHost(
     kind = SessionKind.remoteDesktop;
   }
   final sessionController = Get.find<SessionController>();
+  if (host.serviceType.usesTerminalLogin) {
+    if (kind != SessionKind.terminal || splitTarget != null) return;
+    if (!forceNew && sessionController.focusExisting(host.id)) return;
+    if (await sessionController.openTerminalService(
+          host,
+          temporary: temporary,
+        ) ==
+        null) {
+      throw const SshEngineException('无法准备连接，请重试');
+    }
+    if (!temporary) _recordRecentHost(host.id);
+    return;
+  }
   if (splitTarget != null &&
       (kind != SessionKind.terminal ||
           !sessionController.canSplitToHost(splitTarget.sessionId, host))) {
@@ -213,13 +231,7 @@ Future<void> _connectToHost(
       sessionController.focusExisting(host.id, kind: kind)) {
     return;
   }
-  if (!temporary && Get.isRegistered<SettingsController>()) {
-    unawaited(
-      Get.find<SettingsController>()
-          .recordRecentHost(host.id)
-          .catchError((Object _) {}),
-    );
-  }
+  if (!temporary) _recordRecentHost(host.id);
   if (splitTarget != null) {
     await sessionController.splitToHost(
       splitTarget.sessionId,
@@ -240,12 +252,23 @@ Future<void> _connectToHost(
   );
 }
 
+void _recordRecentHost(String id) {
+  if (Get.isRegistered<SettingsController>()) {
+    unawaited(
+      Get.find<SettingsController>()
+          .recordRecentHost(id)
+          .catchError((Object _) {}),
+    );
+  }
+}
+
 Future<({Host host, SshCredentials credentials, SshGateway? gateway})?>
 _prepareHostConnection(
   BuildContext context,
   Host host,
   HostController? hostController,
 ) async {
+  if (host.serviceType.usesTerminalLogin) return null;
   final login = await _prepareLogin(context, host, hostController);
   if (login == null || !context.mounted) return null;
   SshGateway? gateway;

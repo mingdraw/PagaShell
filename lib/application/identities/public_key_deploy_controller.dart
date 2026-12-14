@@ -390,7 +390,7 @@ class PublicKeyDeployController extends GetxController {
           continue;
         }
 
-        if (target.isDesktop) {
+        if (!target.isSsh) {
           final failedResult = TargetDeployResult(
             host: target,
             phase: TargetDeployPhase.failed,
@@ -898,7 +898,7 @@ class PublicKeyDeployController extends GetxController {
   }
 
   void _ensureSshHost(Host host) {
-    if (host.isDesktop) {
+    if (!host.isSsh) {
       throw const SshEngineException('远程桌面服务不支持 SSH 公钥部署');
     }
   }

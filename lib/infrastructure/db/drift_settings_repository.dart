@@ -11,12 +11,14 @@ import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
+import '../../domain/terminal/terminal_recording.dart';
 import '../../domain/window/window_placement.dart';
 import 'app_database.dart';
 
 class DriftSettingsRepository
     implements
         SettingsRepository,
+        RecordingRepository,
         BatchSettingsSnapshot,
         WindowPlacementRepository {
   DriftSettingsRepository(this._db, {bool? isMacOS})
@@ -54,6 +56,66 @@ class DriftSettingsRepository
   static const _globalPortForwardKey = 'global_port_forward_config';
   static const _hostLabelCatalogKey = 'host_label_catalog';
   static const _windowPlacementKey = 'window_placement';
+  static const _recordingDirectoryKey = 'recording_directory';
+  static const _recordingsKey = 'recordings_v1';
+
+  @override
+  Future<String?> readRecordingDirectory() =>
+      _readSetting(_recordingDirectoryKey);
+
+  @override
+  Future<void> saveRecordingDirectory(String? directory) async {
+    if (directory == null) {
+      await (_db.delete(
+        _db.appSettings,
+      )..where((row) => row.key.equals(_recordingDirectoryKey))).go();
+      return;
+    }
+    await _db
+        .into(_db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: _recordingDirectoryKey,
+            value: directory,
+          ),
+        );
+  }
+
+  @override
+  Future<List<RecordingEntry>> readRecordings() async {
+    final saved = await _readSetting(_recordingsKey);
+    if (saved == null) return const [];
+    return [
+      for (final row in jsonDecode(saved) as List<dynamic>)
+        if (row case {
+          'path': final String path,
+          'added': final int added,
+          'external': final bool external,
+        })
+          (
+            path: path,
+            added: DateTime.fromMillisecondsSinceEpoch(added),
+            external: external,
+          ),
+    ];
+  }
+
+  @override
+  Future<void> saveRecordings(List<RecordingEntry> entries) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _recordingsKey,
+          value: jsonEncode([
+            for (final entry in entries)
+              {
+                'path': entry.path,
+                'added': entry.added.millisecondsSinceEpoch,
+                'external': entry.external,
+              },
+          ]),
+        ),
+      );
 
   // app_settings is shared with other repositories, including potentially
   // large conversation bodies. Fetch only the preferences this repository reads.

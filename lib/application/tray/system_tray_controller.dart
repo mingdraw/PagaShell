@@ -194,7 +194,7 @@ class SystemTrayController extends GetxController {
         if (session.kind != SessionKind.portForward &&
             session.kind != SessionKind.dynamicProxy &&
             session.kind != SessionKind.publicKeyDeploy &&
-            session.kind != SessionKind.settings &&
+            !session.kind.isToolPage &&
             session.phase.isAlive)
           session,
     ];
@@ -650,9 +650,7 @@ class SystemTrayController extends GetxController {
       _ => null,
     };
     final status = _phaseTag(session.phase);
-    final title = session.kind == SessionKind.localTerminal
-        ? '本地终端'.tr
-        : session.title;
+    final title = session.isLocalShell ? '本地终端'.tr : session.title;
     final base = kind == null ? title : '$title ($kind)';
     return status == null ? base : '$base · $status';
   }

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 mod frame;
 #[cfg(test)]
 mod frame_tests;
+pub(crate) mod recording;
 pub(crate) mod stream;
 mod tracking;
 pub use frame::{TerminalCluster, TerminalFrame, TerminalLine};
@@ -53,6 +54,7 @@ struct ShrinkReflowPlan {
 }
 
 pub struct TerminalCore {
+    pub(crate) recorder: Option<Arc<recording::Recorder>>,
     term: Term<Events>,
     parser: Processor,
     events: Events,
@@ -74,6 +76,7 @@ impl TerminalCore {
             ..Config::default()
         };
         Self {
+            recorder: None,
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             events,
@@ -90,6 +93,9 @@ impl TerminalCore {
         let target = size(columns, rows);
         if self.term.columns() == target.0 && self.term.screen_lines() == target.1 {
             return;
+        }
+        if let Some(recorder) = &self.recorder {
+            recorder.resize(target.0 as u32, target.1 as u32);
         }
         self.identities.record_cursor(&self.term);
         if self.term.columns() == target.0 {
@@ -189,6 +195,9 @@ impl TerminalCore {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if let Some(recorder) = &self.recorder {
+            recorder.output(bytes);
+        }
         let mut handler = TrackingHandler::new(&mut self.term, &mut self.identities);
         self.parser.advance(&mut handler, bytes);
         self.pending = true;

@@ -173,7 +173,7 @@ class _PublicKeyDeployCenterPanelState
         : null;
 
     if (initialHost != null &&
-        !initialHost.isDesktop &&
+        initialHost.isSsh &&
         initialIdentity == null) {
       _mode = PublicKeySourceMode.remoteHost;
       _selectedSourceHostId = initialHost.id;
@@ -373,12 +373,12 @@ class _PublicKeyDeployCenterPanelState
   }
 
   List<Host> _sshHosts() => _hostController.sorted
-      .where((host) => !host.isDesktop)
+      .where((host) => host.isSsh)
       .toList(growable: false);
 
   Host? _selectedSourceHost() {
     final host = _hostController.byId(_selectedSourceHostId);
-    return host?.isDesktop == false ? host : null;
+    return host?.isSsh == true ? host : null;
   }
 
   String? _jumpGatewayLabel(Host host) {

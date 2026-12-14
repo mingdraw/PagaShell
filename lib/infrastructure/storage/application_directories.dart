@@ -4,10 +4,15 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import '../files/io_local_file_repository.dart';
+
 /// Continue using existing sandbox data after the GitHub macOS build becomes
 /// unsandboxed for Authorization Services. Never copy an open SQLite database.
 abstract final class ApplicationDirectories {
   static const _bundle = 'io.github.zhongxuming.pagashell';
+
+  static Future<String> recordings({String? userHomeDirectory}) async =>
+      path.join(await _home(userHomeDirectory), 'PagaShell', 'Recordings');
 
   static Future<Directory> database() async {
     final documents = await getApplicationDocumentsDirectory();
@@ -42,9 +47,16 @@ abstract final class ApplicationDirectories {
     return preferExisting(legacy, current, 'credentials.vault');
   }
 
-  static Future<String> _home() async {
-    final home = await const MethodChannel('pagashell/files')
-        .invokeMethod<String>('getUserHomeDirectory');
+  static Future<String> _home([String? userHomeDirectory]) async {
+    final home =
+        userHomeDirectory ??
+        (Platform.isMacOS
+            ? await const MethodChannel('pagashell/files')
+                  .invokeMethod<String>('getUserHomeDirectory')
+            : IoLocalFileRepository.resolveHomeDirectory(
+                Platform.environment,
+                windows: Platform.isWindows,
+              ));
     if (home == null || !path.isAbsolute(home)) {
       throw const FileSystemException('User home directory unavailable');
     }
