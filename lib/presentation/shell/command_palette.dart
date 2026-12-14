@@ -1,9 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:collection/collection.dart' show IterableEquality;
-import 'package:flutter/foundation.dart' show setEquals;
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -17,7 +14,6 @@ import '../../application/session/session_controller.dart';
 import '../../application/session/session_layout.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
-import '../../domain/ssh/ssh_endpoint.dart';
 import '../ai/agent_workspace.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -30,6 +26,7 @@ import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'connect_flow.dart';
+import 'connection_search.dart';
 import 'session_presentation.dart';
 
 /// 命令面板（⌘K / Ctrl+Shift+K）：多词模糊搜服务、切换已打开标签、快捷执行工作区操作。
@@ -75,12 +72,9 @@ sealed class _PaletteEntry {
   const _PaletteEntry();
 }
 
-final class _HostPaletteEntry extends _PaletteEntry {
-  _HostPaletteEntry(this.host);
+final class _HostPaletteEntry extends HostSearchEntry implements _PaletteEntry {
+  _HostPaletteEntry(super.host);
 
-  final Host host;
-  late final searchText =
-      '${host.searchText} ${host.port} ${host.note.toLowerCase()} ${host.serviceType.name}';
   late final actions = _HostActions(host);
 }
 
@@ -132,9 +126,9 @@ class _CommandPaletteState extends State<_CommandPalette> {
   final _input = TextEditingController();
   String _query = '';
   final _selected = ValueNotifier(0);
-  static final _space = RegExp(r'\s+');
+  final _search = HostSearchIndex(_HostPaletteEntry.new);
+  final _keys = ConnectionSearchKeys();
   bool _confirming = false;
-  ({PhysicalKeyboardKey key, bool transfer, bool newSession})? _pendingEnter;
 
   @override
   void dispose() {
@@ -144,80 +138,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
     super.dispose();
   }
 
-  List<Host>? _indexedHosts;
-  List<_HostPaletteEntry> _byName = const [];
-  List<_HostPaletteEntry> _all = const [];
-  List<_HostPaletteEntry> _matches = const [];
-  String _lastQuery = '';
   Set<String> _recent = const {};
   Set<String> _connected = const {};
-
-  void _updateHosts(
-    List<Host> sorted,
-    Set<String> recentIds,
-    Set<String> connectedIds,
-  ) {
-    if (!identical(_indexedHosts, sorted)) {
-      _indexedHosts = sorted;
-      // 编辑单条服务后可沿用其余对象的搜索文本。Host 的相等比较只判断 ID。
-      _byName = List.generate(sorted.length, (i) {
-        final host = sorted[i];
-        return i < _byName.length && identical(_byName[i].host, host)
-            ? _byName[i]
-            : _HostPaletteEntry(host);
-      }, growable: false);
-    } else if (const IterableEquality<String>().equals(_recent, recentIds) &&
-        setEquals(_connected, connectedIds)) {
-      return;
-    }
-    _recent = recentIds;
-    _connected = connectedIds;
-    _lastQuery = '';
-    _matches = const [];
-    _all = _byName;
-    if (recentIds.isEmpty && connectedIds.isEmpty) return;
-    final recent = <String, _HostPaletteEntry>{};
-    final connected = <_HostPaletteEntry>[];
-    final others = <_HostPaletteEntry>[];
-    for (final entry in _byName) {
-      final id = entry.host.id;
-      if (recentIds.contains(id)) {
-        recent[id] = entry;
-      } else if (connectedIds.contains(id)) {
-        connected.add(entry);
-      } else {
-        others.add(entry);
-      }
-    }
-    others.insertAll(0, [
-      for (final id in recentIds) ?recent[id],
-      ...connected,
-    ]);
-    _all = others;
-  }
-
-  List<_HostPaletteEntry> _filterHosts(List<String> terms) {
-    if (terms.isEmpty) return _all;
-    final query = terms.join(' ');
-    if (query == _lastQuery) return _matches;
-    // 末尾追加时只核对上轮命中的服务，从被续写的词或第一个新词开始。
-    var source = _all;
-    if (_lastQuery.isNotEmpty && query.startsWith(_lastQuery)) {
-      source = _matches;
-      final start = query.lastIndexOf(' ', _lastQuery.length) + 1;
-      terms = query.substring(start).split(' ');
-    }
-    _lastQuery = query;
-    final matches = <_HostPaletteEntry>[];
-    outer:
-    for (final entry in source) {
-      for (final term in terms) {
-        if (!entry.searchText.contains(term)) continue outer;
-      }
-      matches.add(entry);
-    }
-    return _matches = matches;
-  }
 
   _PaletteEntries _buildEntries(HostController controller) {
     final sessionController = Get.isRegistered<SessionController>()
@@ -240,18 +162,21 @@ class _CommandPaletteState extends State<_CommandPalette> {
             s.kind != SessionKind.containerTerminal)
           s.host.id,
     };
-    final tokens = _query
-        .trim()
-        .toLowerCase()
-        .split(_space)
-        .where((token) => token.isNotEmpty)
-        .toList();
+    final tokens = HostSearchIndex.tokens(_query);
     bool matches(String haystack) =>
         tokens.isEmpty || tokens.every(haystack.contains);
 
     final sorted = controller.sorted;
-    _updateHosts(sorted, recentIds, connectedHostIds);
-    final entries = _PaletteEntries(_filterHosts(tokens));
+    _recent = recentIds;
+    _connected = connectedHostIds;
+    final entries = _PaletteEntries(
+      _search.search(
+        sorted,
+        tokens,
+        recentIds: recentIds,
+        connectedIds: connectedHostIds,
+      ),
+    );
 
     for (final tab in tabs) {
       for (final id in [
@@ -340,34 +265,15 @@ class _CommandPaletteState extends State<_CommandPalette> {
       }
     }
 
-    final endpoint = parseSshEndpoint(_query);
+    final endpoint = TemporarySshTarget.parse(_query);
     if (sessionController != null && endpoint != null) {
-      final username = endpoint.username ?? ServiceType.ssh.defaultUsername;
-      final port = endpoint.port ?? ServiceType.ssh.defaultPort;
-      final hostname = endpoint.hostname;
-      final address = hostname.contains(':') ? '[$hostname]' : hostname;
       entries.actions.add(
         _ActionPaletteEntry(
           id: 'temporary-ssh',
           icon: AppIcons.terminal,
-          title: '临时连接 @address'.trParams({
-            'address': '$username@$address:$port',
-          }),
+          title: endpoint.title,
           keywords: '',
-          onRun: (context) => unawaited(
-            connectToHost(
-              context,
-              Host(
-                id: 'temporary-${DateTime.now().microsecondsSinceEpoch}',
-                name: hostname,
-                hostname: hostname,
-                username: username,
-                port: port,
-              ),
-              temporary: true,
-              forceNew: true,
-            ),
-          ),
+          onRun: endpoint.connect,
         ),
       );
     }
@@ -432,58 +338,23 @@ class _CommandPaletteState extends State<_CommandPalette> {
     _PaletteEntries entries,
     HostController controller,
     List<_PaletteGroup> groups,
-  ) {
-    final enter =
-        event.logicalKey == LogicalKeyboardKey.enter ||
-        event.logicalKey == LogicalKeyboardKey.numpadEnter;
-    if (enter && event is KeyUpEvent) {
-      final pending = _pendingEnter;
-      if (pending == null || event.physicalKey != pending.key) {
-        return KeyEventResult.ignored;
-      }
-      _pendingEnter = null;
-      if (!event.synthesized && _input.value.composing.isCollapsed) {
-        _confirm(
-          // Text input can change before the next frame rebuilds the rows.
-          _buildEntries(controller),
-          controller.hosts,
-          openTransfer: pending.transfer,
-          forceNew: pending.newSession,
-        );
-      }
-      return KeyEventResult.handled;
-    }
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    if (enter && event is KeyDownEvent) _pendingEnter = null;
-    if (!_input.value.composing.isCollapsed) {
-      return KeyEventResult.skipRemainingHandlers;
-    }
-    switch (event.logicalKey) {
-      case LogicalKeyboardKey.arrowDown:
-      case LogicalKeyboardKey.arrowUp:
-        if (entries.isEmpty) return KeyEventResult.handled;
-        final current = _selected.value.clamp(0, entries.length - 1);
-        final step = event.logicalKey == LogicalKeyboardKey.arrowUp ? -1 : 1;
-        _selected.value = (current + step) % entries.length;
-        _reveal(groups, _selected.value);
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.enter:
-      case LogicalKeyboardKey.numpadEnter:
-        if (event is KeyRepeatEvent) return KeyEventResult.handled;
-        final keyboard = HardwareKeyboard.instance;
-        // Wait for release so repeats cannot reach the newly focused terminal.
-        _pendingEnter = (
-          key: event.physicalKey,
-          transfer: keyboard.isMetaPressed || keyboard.isControlPressed,
-          newSession: keyboard.isShiftPressed,
-        );
-        return KeyEventResult.handled;
-      default:
-        return KeyEventResult.ignored;
-    }
-  }
+  ) => _keys.handle(
+    event,
+    input: _input.value,
+    onMove: (step) {
+      if (entries.isEmpty) return;
+      final current = _selected.value.clamp(0, entries.length - 1);
+      _selected.value = (current + step) % entries.length;
+      _reveal(groups, _selected.value);
+    },
+    onConfirm: (transfer, forceNew) => _confirm(
+      // Text input can change before the next frame rebuilds the rows.
+      _buildEntries(controller),
+      controller.hosts,
+      openTransfer: transfer,
+      forceNew: forceNew,
+    ),
+  );
 
   String _sectionTitle(_PaletteSection section) => switch (section) {
     _PaletteSection.hosts => '最近与服务'.tr,
@@ -492,12 +363,10 @@ class _CommandPaletteState extends State<_CommandPalette> {
   };
 
   String _shortcutHint(_PaletteEntry entry, bool isMac) => switch (entry) {
-    _HostPaletteEntry(:final host) when !host.isSsh => '回车连接 · ⇧↵ 新建会话',
-    _HostPaletteEntry() =>
-      isMac ? '回车连接 · ⌘↵ 文件传输 · ⇧↵ 新建会话' : '回车连接 · Ctrl+↵ 文件传输 · ⇧↵ 新建会话',
-    _TabPaletteEntry(:final isSplit) => isSplit ? '回车聚焦窗格' : '回车切换标签',
-    _ActionPaletteEntry(id: 'temporary-ssh') => '回车连接',
-    _ActionPaletteEntry() => '回车执行',
+    _HostPaletteEntry(:final host) => connectionShortcutHint(host, isMac),
+    _TabPaletteEntry(:final isSplit) => isSplit ? '回车聚焦窗格'.tr : '回车切换标签'.tr,
+    _ActionPaletteEntry(id: 'temporary-ssh') => '回车连接'.tr,
+    _ActionPaletteEntry() => '回车执行'.tr,
   };
 
   List<_PaletteGroup> _groups(BuildContext context, _PaletteEntries entries) {
@@ -725,7 +594,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
                             _shortcutHint(
                               entries[index.clamp(0, entries.length - 1)],
                               isMac,
-                            ).tr,
+                            ),
                             key: const ValueKey('command-palette-shortcuts'),
                             style: TextStyle(
                               fontSize: 11,

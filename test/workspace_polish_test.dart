@@ -78,7 +78,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('sidebar-search-clear')), findsNothing);
-    await tester.enterText(find.byType(shadcn.TextField), 'web');
+    final sidebarSearch = find.byKey(const ValueKey('sidebar-search'));
+    await tester.enterText(sidebarSearch, 'web');
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('sidebar-search-clear')), findsOneWidget);
@@ -91,7 +92,7 @@ void main() {
     expect(find.byKey(const ValueKey('sidebar-search-clear')), findsNothing);
     expect(find.text('db-prod'), findsOneWidget);
 
-    await tester.enterText(find.byType(shadcn.TextField), 'db');
+    await tester.enterText(sidebarSearch, 'db');
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('sidebar-search-clear')));
     await tester.pumpAndSettle();
@@ -155,7 +156,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('欢迎页展示最近连接卡片，点击后直接打开会话', (tester) async {
+  testWidgets('欢迎页点击最近连接后直接打开会话', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -845,7 +846,7 @@ void main() {
     expect(sessions.tabs.map((t) => t.id), [s2]);
   });
 
-  testWidgets('欢迎页最近连接卡片显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
+  testWidgets('欢迎页最近连接显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -928,6 +929,11 @@ void main() {
     await tester.pumpAndSettle();
     final sshSftp = find.byKey(const ValueKey('welcome-host-sftp-ssh-1'));
     expect(sshSftp, findsOneWidget);
+    final menu = find.byKey(const ValueKey('welcome-host-menu-ssh-1'));
+    expect(
+      tester.getTopLeft(menu).dx - tester.getTopRight(sshSftp).dx,
+      greaterThanOrEqualTo(8),
+    );
 
     await mouse.moveTo(tester.getCenter(rdpCard));
     await tester.pumpAndSettle();
@@ -957,7 +963,374 @@ void main() {
     expect(sessions.sessions.single.kind, SessionKind.fileTransfer);
   });
 
-  testWidgets('欢迎页命令启动栏与快捷动作卡片可直接打开快速连接、新建服务与设置', (tester) async {
+  testWidgets('欢迎页只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final settings = InMemorySettingsRepository(
+      sidebarState: SidebarState(
+        recentHostIds: const ['old', 'deleted', 'new'],
+      ),
+    );
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(settingsRepository: settings),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    hosts.hosts.assignAll([
+      const Host(id: 'old', name: 'Bastion', hostname: 'b.example.test'),
+      const Host(
+        id: 'new',
+        name: 'Desktop',
+        hostname: 'd.example.test',
+        serviceType: ServiceType.rdp,
+        port: 3389,
+      ),
+      const Host(
+        id: 'other',
+        name: 'Agent',
+        hostname: 'a.example.test',
+        serviceType: ServiceType.vnc,
+        port: 5900,
+        username: '',
+      ),
+      for (var i = 0; i < 80; i++)
+        Host(
+          id: 'h$i',
+          name: 'Node ${i.toString().padLeft(2, '0')}',
+          hostname: 'node$i.example.test',
+        ),
+    ]);
+    Get.find<SessionController>().recentHostIds.assignAll(['new', 'old']);
+    hosts.searchQuery.value = 'example';
+    await tester.pumpAndSettle();
+
+    Finder row(String id) => find.byKey(ValueKey('welcome-host-$id'));
+    final heading = find.byKey(const ValueKey('welcome-recent-heading'));
+    expect(find.text('全部服务'), findsNothing);
+    final rdp = find.byKey(const ValueKey('welcome-filter-rdp'));
+    expect(
+      find.descendant(of: heading, matching: find.text('2')),
+      findsOneWidget,
+    );
+    expect(row('deleted'), findsNothing);
+    expect(row('other'), findsNothing);
+    expect(
+      tester.getTopLeft(row('new')).dy,
+      lessThan(tester.getTopLeft(row('old')).dy),
+    );
+    final before = tester.getCenter(rdp);
+    await tester.tap(rdp);
+    await tester.pumpAndSettle();
+    expect(row('new'), findsOneWidget);
+    expect(row('old'), findsNothing);
+    expect(tester.getCenter(rdp), before);
+
+    final input = find.byKey(const ValueKey('welcome-search-input'));
+    final popover = find.byKey(const ValueKey('welcome-search-popover'));
+    Finder result(String id) => find.byKey(ValueKey('welcome-search-host-$id'));
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsNothing);
+    expect(find.text('切换侧边栏'), findsNothing);
+    expect(popover, findsOneWidget);
+    final bar = tester.getRect(
+      find.byKey(const ValueKey('welcome-command-bar')),
+    );
+    expect(tester.getRect(popover).width, closeTo(bar.width, 1));
+    expect(tester.getRect(popover).top, closeTo(bar.bottom + 6, 1));
+    expect(
+      tester.getTopLeft(result('new')).dy,
+      lessThan(tester.getTopLeft(result('old')).dy),
+    );
+    await tester.enterText(input, 'Node SSH');
+    await tester.pumpAndSettle();
+    expect(result('old'), findsNothing);
+    expect(result('h0').hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(result('h79').hitTestable(), findsOneWidget);
+    expect(tester.widget<AppListRow>(result('h79')).selected, isTrue);
+    await tester.enterText(input, 'Agent 5900');
+    await tester.pumpAndSettle();
+    expect(result('other').hitTestable(), findsOneWidget);
+    await tester.enterText(input, '不存在的服务');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的服务'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('welcome-search-clear')));
+    await tester.pumpAndSettle();
+    expect(result('new').hitTestable(), findsOneWidget);
+    await tester.tapAt(const Offset(720, 85));
+    await tester.pumpAndSettle();
+    expect(popover, findsNothing);
+    expect(row('old'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('welcome-filter-all')));
+    await tester.pumpAndSettle();
+    expect(row('new').hitTestable(), findsOneWidget);
+    expect(row('old').hitTestable(), findsOneWidget);
+    expect(row('other'), findsNothing);
+    expect(hosts.searchQuery.value, 'example');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('欢迎页无历史时隐藏列表，有历史时可在窄窗筛选并通过更多操作编辑', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      const Host(id: 'a', name: 'alpha', hostname: 'a.example.test'),
+    );
+    await hosts.save(
+      const Host(
+        id: 'b',
+        name: 'beta',
+        hostname: 'b.example.test',
+        username: '',
+        port: 23,
+        serviceType: ServiceType.telnet,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('welcome-recent-hosts')), findsNothing);
+    expect(find.text('全部服务'), findsNothing);
+    Get.find<SessionController>().recentHostIds.assignAll(['a', 'b']);
+    await tester.pumpAndSettle();
+    final filter = find.byKey(const ValueKey('welcome-filter-menu'));
+    final a = find.byKey(const ValueKey('welcome-host-a'));
+    final b = find.byKey(const ValueKey('welcome-host-b'));
+    expect(a, findsOneWidget);
+    await tester.tap(filter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.widgetWithText(shadcn.MenuButton, 'Telnet'));
+    await tester.pumpAndSettle();
+    expect(a, findsNothing);
+    expect(b, findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(b));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('welcome-host-sftp-b')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('welcome-host-menu-b')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final edit = find.widgetWithText(shadcn.MenuButton, '编辑');
+    await mouse.moveTo(tester.getCenter(edit));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(Get.find<SessionController>().sessions, isEmpty);
+    await hosts.remove('b');
+    await tester.pumpAndSettle();
+    expect(a, findsOneWidget);
+    expect(filter, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('欢迎页用方向键选择相邻服务，回车只连接该行', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final settings = InMemorySettingsRepository(
+      sidebarState: SidebarState(recentHostIds: const ['first', 'second']),
+    );
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(
+          settingsRepository: settings,
+          sshEngine: _FakeEngine(),
+        ),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    for (final id in ['first', 'second']) {
+      await hosts.save(Host(id: id, name: id, hostname: '$id.example.test'));
+      await hosts.savePassword(id, 'secret');
+    }
+    await tester.pumpAndSettle();
+    FocusNode focusOf(String id) => tester
+        .widget<FocusableActionDetector>(
+          find
+              .descendant(
+                of: find.byKey(ValueKey('welcome-host-$id')),
+                matching: find.byType(FocusableActionDetector),
+              )
+              .first,
+        )
+        .focusNode!;
+    focusOf('first').requestFocus();
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('welcome-host-sftp-first')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(focusOf('second').hasPrimaryFocus, isTrue);
+    expect(
+      find.byKey(const ValueKey('welcome-host-sftp-second')),
+      findsOneWidget,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>().sessions;
+    expect(sessions.single.host.id, 'second');
+    expect(sessions.single.kind, SessionKind.terminal);
+  });
+
+  testWidgets('欢迎页搜索跟随窗口缩放，命令面板快捷键保持独立', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('welcome-search-input'));
+    final bar = find.byKey(const ValueKey('welcome-command-bar'));
+    final popover = find.byKey(const ValueKey('welcome-search-popover'));
+    await tester.enterText(input, 'test');
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      const Host(id: 'item', name: 'Test', hostname: 'server.test'),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('welcome-search-host-item')),
+      findsOneWidget,
+    );
+    tester.view.physicalSize = const Size(800, 600);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(popover).width,
+      closeTo(tester.getSize(bar).width, 1),
+    );
+    expect(
+      tester.getTopLeft(popover).dy,
+      closeTo(tester.getBottomLeft(bar).dy + 6, 1),
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsOneWidget);
+    expect(popover, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final method in ['键盘', '点选', '快速连接按钮', '文件传输']) {
+    testWidgets('欢迎页用$method连接搜索结果，不打开命令面板', (tester) async {
+      await tester.pumpWidget(
+        PagaShellApp(
+          binding: InMemoryBinding(sshEngine: _FakeEngine()),
+          platform: TargetPlatform.macOS,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final hosts = Get.find<HostController>();
+      final sessions = Get.find<SessionController>();
+      for (final id in ['one', 'two']) {
+        await hosts.save(Host(id: id, name: 'Lab $id', hostname: '$id.test'));
+        await hosts.savePassword(id, 'fixture');
+      }
+      final input = find.byKey(const ValueKey('welcome-search-input'));
+      await tester.enterText(input, 'Lab');
+      await tester.pumpAndSettle();
+      final popover = find.byKey(const ValueKey('welcome-search-popover'));
+      expect(popover, findsOneWidget);
+      expect(find.byKey(const ValueKey('command-palette-input')), findsNothing);
+      if (method == '点选') {
+        await tester.tap(find.byKey(const ValueKey('welcome-search-host-two')));
+      } else {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        if (method == '文件传输') {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        } else if (method == '键盘') {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+          await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+          await tester.pump();
+          expect(sessions.sessions, isEmpty);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        } else {
+          await tester.tap(
+            find.byKey(const ValueKey('welcome-search-connect')),
+          );
+        }
+      }
+      await tester.pumpAndSettle();
+      expect(popover, findsNothing);
+      expect(sessions.sessions.single.host.id, 'two');
+      expect(
+        sessions.sessions.single.kind,
+        method == '文件传输' ? SessionKind.fileTransfer : SessionKind.terminal,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('欢迎页支持临时 SSH，输入法组词不触发连接，地址不会保存到历史', (tester) async {
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(sshEngine: _FakeEngine()),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('welcome-search-input'));
+    final popover = find.byKey(const ValueKey('welcome-search-popover'));
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    const address = 'deploy@server.test:2222';
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: address,
+        selection: TextSelection.collapsed(offset: address.length),
+        composing: TextRange(start: 0, end: address.length),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(popover, findsOneWidget);
+    expect(find.text('临时连接 $address'), findsOneWidget);
+    await tester.enterText(input, address);
+    await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+    await tester.pumpAndSettle();
+    expect(popover, findsNothing);
+    await tester.enterText(find.byType(AppTextFormField).last, 'fixture');
+    await tester.tap(find.widgetWithText(shadcn.PrimaryButton, '连接'));
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    expect(sessions.sessions.single.host.address, address);
+    expect(sessions.recentHostIds, isEmpty);
+    expect(Get.find<HostController>().hosts, isEmpty);
+    expect(Get.find<SettingsController>().sidebarRecentHostIds, isEmpty);
+  });
+
+  testWidgets('欢迎页快速连接就地展开，保留新建服务与设置快捷操作', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -970,11 +1343,37 @@ void main() {
 
     expect(find.byKey(const ValueKey('welcome-actions')), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('welcome-command-bar')));
+    FocusNode actionFocus(String key) => tester
+        .widget<FocusableActionDetector>(
+          find
+              .descendant(
+                of: find.byKey(ValueKey(key)),
+                matching: find.byType(FocusableActionDetector),
+              )
+              .first,
+        )
+        .focusNode!;
+    final input = find.byKey(const ValueKey('welcome-search-input'));
+    await tester.tap(input);
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('command-palette-input')), findsOneWidget);
+    expect(find.text('还没有服务，回车直接新建'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(actionFocus('welcome-action-new-service').hasPrimaryFocus, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('welcome-search-connect')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('welcome-search-popover')),
+      findsOneWidget,
+    );
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('welcome-action-new-service')));
     await tester.pumpAndSettle();

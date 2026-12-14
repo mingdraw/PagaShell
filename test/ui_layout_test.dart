@@ -9,13 +9,21 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/host_label_catalog.dart';
 import 'package:pagashell/domain/entities/host_tree_item.dart';
 import 'package:pagashell/domain/entities/identity.dart';
+import 'package:pagashell/domain/entities/shortcut_chord.dart';
+import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/terminal/local_terminal.dart';
+import 'package:pagashell/presentation/components/app_brand_icon.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
@@ -29,17 +37,25 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_binding.dart';
+import 'support/in_memory_settings_repository.dart';
 import 'support/shadcn_test_app.dart';
+
+class _LayoutTerminalEngine extends Fake implements LocalTerminalEngine {}
 
 // 可选截图用于人工布局检查，不依赖平台截图或 golden 基线。
 const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
 
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
+Future<void> _capture(
+  WidgetTester tester,
+  GlobalKey key,
+  String name, {
+  double pixelRatio = 1,
+}) async {
   if (_captureDir.isEmpty) return;
   final boundary =
       key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
   await tester.runAsync(() async {
-    final image = await boundary.toImage();
+    final image = await boundary.toImage(pixelRatio: pixelRatio);
     try {
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
       await Directory(_captureDir).create(recursive: true);
@@ -90,6 +106,8 @@ void main() {
     for (final entry in {
       'packages/shadcn_flutter/GeistSans':
           'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
+      'packages/shadcn_flutter/GeistMono':
+          'packages/shadcn_flutter/lib/fonts/GeistMono-Regular.otf',
       'packages/shadcn_flutter/LucideIcons':
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
     }.entries) {
@@ -408,7 +426,277 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('启动页在最小窗口及放大字体下保留服务和快捷操作，显示自定义按键', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    Get.locale = AppTranslations.englishLocale;
+    final repo = InMemorySettingsRepository(
+      shortcutOverrides: {
+        'palette': ShortcutChord(
+          LogicalKeyboardKey.keyP.keyId,
+          ShortcutChord.control | ShortcutChord.shift,
+        ),
+      },
+      sidebarState: SidebarState(
+        width: SidebarState.maxWidth,
+        recentHostIds: const ['desktop', 'shell'],
+      ),
+    );
+    await tester.pumpWidget(
+      PagaShellApp(
+        platform: TargetPlatform.windows,
+        binding: InMemoryBinding(
+          settingsRepository: repo,
+          localTerminalEngine: _LayoutTerminalEngine(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Get.find<HostController>().hosts.assignAll(const [
+      Host(
+        id: 'desktop',
+        name: 'Windows',
+        hostname: 'desktop.example.test',
+        serviceType: ServiceType.rdp,
+        port: 3389,
+      ),
+      Host(id: 'shell', name: 'Remote shell', hostname: 'remote.example.test'),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('Ctrl + Shift + P'), findsOneWidget);
+    expect(find.text('Ctrl + Shift + K'), findsNothing);
+    tester.view.physicalSize = const Size(860, 540);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.35;
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    for (final key in [
+      'welcome-command-bar',
+      'welcome-action-new-service',
+      'welcome-action-local-terminal',
+      'welcome-action-settings',
+      'welcome-filter-menu',
+      'welcome-host-shell',
+    ]) {
+      final target = find.byKey(ValueKey(key));
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      expect(target.hitTestable(), findsOneWidget);
+    }
+    final input = find.byKey(const ValueKey('welcome-search-input'));
+    await tester.ensureVisible(input);
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    await tester.enterText(input, 'remote');
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('welcome-search-host-shell')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+  });
+
   for (final locale in AppTranslations.supportedLocales) {
+    testWidgets('$locale 启动页在深浅主题和紧凑窗口显示六条等高连接', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(960, 756);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      Get.locale = locale;
+      const preview = [
+        Host(
+          id: 'edge',
+          name: '边缘网关',
+          hostname: '192.0.2.10',
+          username: 'ops',
+          tags: ['Edge'],
+        ),
+        Host(
+          id: 'api',
+          name: 'API Server',
+          hostname: 'api.example.test',
+          username: 'deploy',
+          port: 2222,
+          colorValue: 0xFFEA580C,
+          tags: ['Production', 'API'],
+        ),
+        Host(
+          id: 'db',
+          name: 'PostgreSQL',
+          hostname: '192.0.2.18',
+          username: 'dbadmin',
+        ),
+        Host(
+          id: 'desktop',
+          name: 'Windows 开发机',
+          hostname: '192.0.2.21',
+          username: 'admin',
+          port: 3389,
+          serviceType: ServiceType.rdp,
+          gatewayId: 'gw-0',
+          tags: ['Office'],
+        ),
+        Host(
+          id: 'build',
+          name: 'Build Runner',
+          hostname: 'ci.example.test',
+          username: 'runner',
+          tags: ['CI'],
+        ),
+        Host(
+          id: 'mac',
+          name: 'Mac mini',
+          hostname: '192.0.2.30',
+          username: '',
+          port: 5900,
+          serviceType: ServiceType.vnc,
+        ),
+      ];
+      final repo = InMemorySettingsRepository(
+        themeMode: AppThemeMode.dark,
+        sidebarState: SidebarState(
+          visible: false,
+          recentHostIds: [for (final h in preview) h.id],
+        ),
+        hostLabelCatalog: HostLabelCatalog(
+          tags: const [
+            HostTagMeta(name: 'Production', colorValue: 0xFFEA580C),
+            HostTagMeta(name: 'Office', colorValue: 0xFF2563EB),
+          ],
+        ),
+      );
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: key,
+          child: PagaShellApp(
+            platform: TargetPlatform.macOS,
+            binding: InMemoryBinding(
+              settingsRepository: repo,
+              localTerminalEngine: _LayoutTerminalEngine(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final prefix = locale.toLanguageTag();
+      final hosts = Get.find<HostController>();
+      final settings = Get.find<SettingsController>();
+      if (_captureDir.isNotEmpty) {
+        final logo = tester.widget<Image>(
+          find.descendant(
+            of: find.byType(AppBrandIcon),
+            matching: find.byType(Image),
+          ),
+        );
+        await tester.runAsync(
+          () => precacheImage(logo.image, key.currentContext!),
+        );
+      }
+      Get.find<IdentityController>().identities.assignAll([
+        for (var i = 0; i < 7; i++)
+          Identity(
+            id: 'account-$i',
+            name: 'Account $i',
+            username: 'ops',
+            authType: AuthType.password,
+          ),
+      ]);
+      Get.find<GatewayController>().hosts.assignAll([
+        for (var i = 0; i < 3; i++)
+          Host(id: 'gw-$i', name: 'Gateway $i', hostname: 'gw$i.example.test'),
+      ]);
+      hosts.hosts.assignAll([
+        ...preview,
+        for (var i = 1; i <= 18; i++)
+          Host(
+            id: 'web-$i',
+            name: 'Web Node $i',
+            hostname: '192.0.2.${40 + i}',
+          ),
+      ]);
+      await tester.pumpAndSettle();
+      Finder row(Host h) => find.byKey(ValueKey('welcome-host-${h.id}'));
+      for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
+        settings.themeMode.value = mode;
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        for (final host in preview) {
+          expect(row(host).hitTestable(), findsOneWidget);
+          expect(tester.getSize(row(host)), tester.getSize(row(preview.first)));
+        }
+        expect(
+          find
+              .byKey(const ValueKey('welcome-action-local-terminal'))
+              .hitTestable(),
+          findsOneWidget,
+        );
+        await _capture(
+          tester,
+          key,
+          '$prefix-welcome-${mode.name}',
+          pixelRatio: 2,
+        );
+        if (_captureDir.isNotEmpty && mode == AppThemeMode.dark) {
+          final pointer = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await pointer.addPointer(location: Offset.zero);
+          await pointer.moveTo(
+            tester.getTopLeft(row(preview.first)) + const Offset(26, 24),
+          );
+          await tester.pumpAndSettle();
+          await _capture(tester, key, '$prefix-welcome-hover', pixelRatio: 2);
+          await pointer.removePointer();
+          await tester.tap(find.byKey(const ValueKey('welcome-filter-rdp')));
+          await tester.pumpAndSettle();
+          await _capture(tester, key, '$prefix-welcome-filtered');
+          await tester.tap(find.byKey(const ValueKey('welcome-filter-all')));
+          await tester.pumpAndSettle();
+        }
+        final input = find.byKey(const ValueKey('welcome-search-input'));
+        await tester.enterText(input, '192.0.2');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('welcome-search-host-edge')).hitTestable(),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+        await _capture(
+          tester,
+          key,
+          '$prefix-welcome-search-${mode.name}',
+          pixelRatio: 2,
+        );
+        await tester.tap(find.byKey(const ValueKey('welcome-search-clear')));
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+      }
+
+      tester.view.physicalSize = const Size(800, 600);
+      await settings.setSidebarVisible(true);
+      hosts.hosts[0] = preview.first.copyWith(
+        name:
+            'a-very-long-service-name-for-the-edge-network-with-multiple-tags',
+        hostname: 'gateway.stage.edge.network.example.test',
+        tags: const ['long-primary-tag-for-service', 'second', 'third'],
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(row(preview.first).hitTestable(), findsOneWidget);
+      expect(row(preview.last).hitTestable(), findsOneWidget);
+      expect(
+        find.text('数据保存在本机 · AI 按需连接外部 API'.tr).hitTestable(),
+        findsOneWidget,
+      );
+      await _capture(tester, key, '$prefix-welcome-compact');
+    });
+
     for (final size in [const Size(800, 600), const Size(1280, 800)]) {
       testWidgets('$locale $size 欢迎页、快速连接与表单无溢出，操作可见', (tester) async {
         tester.view.devicePixelRatio = 1;
@@ -477,14 +765,25 @@ void main() {
         }
         await tester.tap(find.widgetWithText(shadcn.PrimaryButton, '快速连接'.tr));
         await tester.pumpAndSettle();
+        final popover = find.byKey(const ValueKey('welcome-search-popover'));
+        expect(popover, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('command-palette-input')),
+          findsNothing,
+        );
         for (final host in previewHosts) {
-          expect(find.text(host.address).hitTestable(), findsOneWidget);
+          expect(
+            find
+                .descendant(of: popover, matching: find.text(host.address))
+                .hitTestable(),
+            findsOneWidget,
+          );
         }
         expect(tester.takeException(), isNull);
         await _capture(tester, key, '$prefix-quick-connect');
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
-        expect(find.text('输入服务名称 / 地址，回车连接…'.tr), findsNothing);
+        expect(popover, findsNothing);
         for (final host in previewHosts) {
           await hosts.remove(host.id);
         }

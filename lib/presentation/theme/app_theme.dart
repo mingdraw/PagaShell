@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/entities/host.dart';
 import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/sidebar_state.dart';
 
@@ -14,20 +15,6 @@ class HostTagPillStyle {
   final Color background;
   final Color border;
   final Color foreground;
-}
-
-class WelcomeHostIconStyle {
-  const WelcomeHostIconStyle({
-    required this.background,
-    required this.border,
-    required this.foreground,
-    this.accent,
-  });
-
-  final Color background;
-  final Color border;
-  final Color foreground;
-  final Color? accent;
 }
 
 /// 应用外壳使用 shadcn Neutral 主题；终端配色独立。
@@ -233,232 +220,103 @@ abstract final class AppTheme {
     );
   }
 
-  static const double welcomeMaxWidth = 680;
-  static const double welcomeRecentTwoColumnMinWidth = 460;
-  static const double welcomeHostCardRadius = 12;
-  static const double welcomeBrandIconSize = 52;
-  static const Duration welcomeHoverDuration = Duration(milliseconds: 160);
+  static const double welcomeMaxWidth = 740;
+  static const double welcomePanelRadius = 14;
+  static const double welcomeBrandIconSize = 62;
+  static const double welcomeRowHeight = 58;
+  static const double welcomeCompactRowHeight = 48;
+  static const int welcomeVisibleRows = 6;
+  static const double welcomeRowActionSize = 28;
+  static const double welcomeRowActionGap = 8;
+  static const double welcomeSuggestionHeight = 50;
+  static const double welcomeSuggestionGap = 6;
+
+  static Color welcomeAccent(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF71E6BC)
+      : const Color(0xFF04785B);
+
+  static Color welcomeOnAccent(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF052D23)
+      : const Color(0xFFFFFFFF);
 
   static Color welcomeBackdropGlow(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x0E34D399)
-      : const Color(0x0C10B981);
+      ? const Color(0x1834D399)
+      : const Color(0x1310B981);
 
   static Color welcomeBackdropSecondaryGlow(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x0A60A5FA)
-      : const Color(0x083B82F6);
+      ? const Color(0x0E60A5FA)
+      : const Color(0x0B3B82F6);
 
   static Color welcomeBackdropDot(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
       ? const Color(0x10FFFFFF)
       : const Color(0x0E0A0A0A);
 
-  static List<BoxShadow> welcomeBrandFrameShadow(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
+  static Color welcomePanel(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF151719)
+      : const Color(0xFFFFFFFF);
+
+  static Color welcomeBorder(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF2B3031)
+      : const Color(0xFFDEE5E4);
+
+  static List<BoxShadow> welcomePanelShadow(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
       ? const [
-          BoxShadow(color: Color(0x2834D399), blurRadius: 28),
           BoxShadow(
-            color: Color(0x55000000),
-            blurRadius: 16,
-            offset: Offset(0, 6),
+            color: Color(0x30000000),
+            blurRadius: 22,
+            offset: Offset(0, 8),
           ),
         ]
       : const [
           BoxShadow(
-            color: Color(0x14000000),
-            blurRadius: 8,
-            offset: Offset(0, 2),
-          ),
-          BoxShadow(
-            color: Color(0x12000000),
-            blurRadius: 24,
-            offset: Offset(0, 10),
+            color: Color(0x0C163D31),
+            blurRadius: 20,
+            offset: Offset(0, 6),
           ),
         ];
 
-  static Color welcomeCommandBarBackground(
-    BuildContext context, {
-    required bool hovered,
-  }) => shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? (hovered ? const Color(0xFF19191E) : const Color(0xFF141417))
-      : const Color(0xFFFFFFFF);
-
-  static Color welcomeCommandBarBorder(
-    BuildContext context, {
-    required bool hovered,
-  }) => shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? (hovered ? const Color(0xFF3F3F48) : const Color(0xFF2A2A30))
-      : (hovered ? const Color(0xFFBCBCC4) : const Color(0xFFE2E2E6));
-
-  static List<BoxShadow> welcomeCommandBarShadow(
-    BuildContext context, {
-    required bool hovered,
-  }) {
-    final dark =
-        shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark;
-    if (dark) {
-      return hovered
-          ? const [
-              BoxShadow(color: Color(0x1634D399), blurRadius: 22),
-              BoxShadow(
-                color: Color(0x52000000),
-                blurRadius: 20,
-                offset: Offset(0, 8),
-              ),
-            ]
-          : const [
-              BoxShadow(
-                color: Color(0x40000000),
-                blurRadius: 18,
-                offset: Offset(0, 6),
-              ),
-            ];
-    }
-    return hovered
-        ? const [
-            BoxShadow(
-              color: Color(0x16000000),
-              blurRadius: 24,
-              offset: Offset(0, 8),
-            ),
-            BoxShadow(
-              color: Color(0x0A000000),
-              blurRadius: 4,
-              offset: Offset(0, 1),
-            ),
-          ]
-        : const [
-            BoxShadow(
-              color: Color(0x0E000000),
-              blurRadius: 20,
-              offset: Offset(0, 6),
-            ),
-            BoxShadow(
-              color: Color(0x0A000000),
-              blurRadius: 4,
-              offset: Offset(0, 1),
-            ),
-          ];
-  }
-
-  static Color welcomeNewServiceAccent(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFF34D399)
-      : const Color(0xFF059669);
+  static List<BoxShadow> welcomePopoverShadow(BuildContext context) => [
+    BoxShadow(
+      color: shadcn.Theme.of(context).brightness == Brightness.dark
+          ? const Color(0x70000000)
+          : const Color(0x2110332A),
+      blurRadius: 26,
+      offset: const Offset(0, 10),
+    ),
+  ];
 
   static Color welcomeLocalTerminalAccent(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFF60A5FA)
-      : const Color(0xFF2563EB);
+      ? const Color(0xFF89B8FF)
+      : const Color(0xFF2563BA);
 
   static Color welcomeSettingsAccent(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFFA1A1AA)
-      : const Color(0xFF52525B);
+      ? const Color(0xFFBCB0F8)
+      : const Color(0xFF7156BB);
 
-  static Color welcomeCardBackground(
-    BuildContext context, {
-    required bool hovered,
-  }) => shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? (hovered ? const Color(0xFF1F1F23) : const Color(0xFF18181B))
-      : const Color(0xFFFFFFFF);
-
-  static Color welcomeCardBorder(
-    BuildContext context, {
-    required bool hovered,
-    Color? accent,
-  }) {
-    final dark =
-        shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark;
-    if (hovered && accent != null) {
-      return accent.withValues(alpha: dark ? 0.50 : 0.45);
+  static Color welcomeHostAccent(BuildContext context, Host host) {
+    if (host.colorValue != null) {
+      return hostTagStyle(context, host.colorValue).foreground;
     }
-    if (hovered) {
-      return dark ? const Color(0xFF3F3F46) : const Color(0xFFD4D4D8);
-    }
-    return border(context);
+    return switch (host.serviceType) {
+      ServiceType.ssh => welcomeAccent(context),
+      ServiceType.rdp => welcomeLocalTerminalAccent(context),
+      ServiceType.vnc => welcomeSettingsAccent(context),
+      ServiceType.telnet =>
+        shadcn.Theme.of(context).brightness == Brightness.dark
+            ? const Color(0xFFF3BE7C)
+            : const Color(0xFF985210),
+    };
   }
-
-  static List<BoxShadow> welcomeCardShadow(
-    BuildContext context, {
-    required bool hovered,
-  }) {
-    final dark =
-        shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark;
-    if (dark) {
-      return hovered
-          ? const [
-              BoxShadow(
-                color: Color(0x38000000),
-                blurRadius: 14,
-                offset: Offset(0, 4),
-              ),
-            ]
-          : const [];
-    }
-    return hovered
-        ? const [
-            BoxShadow(
-              color: Color(0x14000000),
-              blurRadius: 14,
-              offset: Offset(0, 4),
-            ),
-          ]
-        : const [
-            BoxShadow(
-              color: Color(0x07000000),
-              blurRadius: 6,
-              offset: Offset(0, 2),
-            ),
-          ];
-  }
-
-  static WelcomeHostIconStyle welcomeHostIconStyle(
-    BuildContext context,
-    int? colorValue, {
-    required bool hovered,
-  }) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final dark = colors.brightness == Brightness.dark;
-    if (colorValue == null) {
-      return WelcomeHostIconStyle(
-        background: dark
-            ? (hovered ? const Color(0xFF27272A) : const Color(0xFF222226))
-            : (hovered ? const Color(0xFFEEEEF1) : const Color(0xFFF4F4F5)),
-        border: dark
-            ? (hovered ? const Color(0xFF3F3F46) : const Color(0xFF2E2E34))
-            : (hovered ? const Color(0xFFD4D4D8) : const Color(0xFFE4E4E7)),
-        foreground: colors.foreground.withValues(alpha: hovered ? 0.96 : 0.78),
-      );
-    }
-    final accent = Color(normalizeOpaqueArgb(colorValue));
-    return WelcomeHostIconStyle(
-      background: accent.withValues(
-        alpha: dark ? (hovered ? 0.22 : 0.16) : (hovered ? 0.15 : 0.10),
-      ),
-      border: accent.withValues(
-        alpha: dark ? (hovered ? 0.44 : 0.30) : (hovered ? 0.36 : 0.22),
-      ),
-      foreground: accent,
-      accent: accent,
-    );
-  }
-
-  static Color welcomeKeycapBackground(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFF141417)
-      : const Color(0xFFFFFFFF);
-
-  static Color welcomeKeycapBorder(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFF323238)
-      : const Color(0xFFDCDCE0);
-
-  static Color welcomeKeycapShadow(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x55000000)
-      : const Color(0x14000000);
 
   static const double sidebarMinWidth = 200;
   static const double sidebarMaxWidth = 420;
