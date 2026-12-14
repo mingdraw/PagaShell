@@ -1681,6 +1681,34 @@ void main() {
       expect(background.written, isEmpty);
     });
 
+    test('insertTextToSession 支持直接执行并按括号粘贴模式原子发送回车', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.closeAll);
+      final id = await controller.open(_host, _credentials);
+      final session = engine.created.single;
+      final terminal = controller.activeSession!.terminal!;
+
+      expect(
+        controller.insertTextToSession(id, 'ls -la\n', execute: true),
+        TerminalInsertResult.inserted,
+      );
+      expect(session.written, ['ls -la\r']);
+
+      terminal.applyFrame(session._terminalFixture!.setBracketedPaste(true));
+      expect(
+        controller.insertTextToSession(id, 'echo 1\necho 2', execute: true),
+        TerminalInsertResult.inserted,
+      );
+      expect(session.written.last, '\x1b[200~echo 1\necho 2\x1b[201~\r');
+
+      expect(
+        controller.insertTextToSession(id, 'bad\x1b[201~', execute: true),
+        TerminalInsertResult.invalidText,
+      );
+      expect(session.written.length, 2);
+    });
+
     test('关闭当前激活标签时激活邻位标签，并释放引擎会话', () async {
       final engine = _FakeEngine();
       final controller = SessionController(engine: engine);

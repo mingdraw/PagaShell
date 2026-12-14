@@ -64,6 +64,12 @@ enum AppShortcut {
     ShortcutGroup.terminal,
     ShortcutScope.terminal,
   ),
+  terminalHistory(
+    'terminal-history',
+    '切换命令历史',
+    ShortcutGroup.terminal,
+    ShortcutScope.terminal,
+  ),
   terminalCopy(
     'terminal-copy',
     '复制终端选区',
@@ -208,6 +214,7 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       _fromKey(LogicalKeyboardKey.bracketRight, primary | _alt),
     ],
     AppShortcut.terminalSearch => [_fromKey(LogicalKeyboardKey.keyF, action)],
+    AppShortcut.terminalHistory => [_fromKey(LogicalKeyboardKey.keyR, action)],
     AppShortcut.terminalCopy => [
       _fromKey(LogicalKeyboardKey.keyC, action),
       if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _ctrl),

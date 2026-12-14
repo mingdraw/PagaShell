@@ -103,7 +103,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     if (value == _resizeSuspended) return;
     _resizeSuspended = value;
     if (!value) {
-      if (_resizePending) _resizeTerminalIfNeeded();
+      if (_resizePending) markNeedsLayout();
       _onTerminalChange();
     }
   }
@@ -228,7 +228,12 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   static const scrollBottomTolerance = 1.0;
 
   void _onScroll() {
-    _stickToBottom = _maxScrollExtent - _scrollOffset <= scrollBottomTolerance;
+    final maxExtent = switch (_offset) {
+      final ScrollPosition position when position.hasContentDimensions =>
+        position.maxScrollExtent,
+      _ => _maxScrollExtent,
+    };
+    _stickToBottom = maxExtent - _scrollOffset <= scrollBottomTolerance;
     markNeedsPaint();
     _scheduleEditableRect();
   }
@@ -451,6 +456,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
     if (_viewportSize != viewportSize) {
       _viewportSize = viewportSize;
+      _resizeTerminalIfNeeded();
+    } else if (_resizePending && !_resizeSuspended && _resizeCooldown == null) {
       _resizeTerminalIfNeeded();
     }
   }

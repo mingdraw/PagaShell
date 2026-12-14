@@ -29,10 +29,15 @@ class _LocalEngine implements LocalTerminalEngine {
 class _LocalProcess implements LocalTerminalProcess, TerminalHistorySource {
   final output = StreamController<String>();
   final writes = <String>[];
+  final resizes = <(int, int)>[];
   int closes = 0;
 
   @override
-  Future<List<String>> readTerminalHistory() async => ['git status'];
+  Future<TerminalHistorySnapshot> readTerminalHistory() async =>
+      const TerminalHistorySnapshot(
+        shell: 'zsh',
+        entries: [TerminalHistoryEntry(command: 'git status')],
+      );
 
   @override
   Stream<TerminalFrame> startTerminalShell({
@@ -49,7 +54,7 @@ class _LocalProcess implements LocalTerminalProcess, TerminalHistorySource {
   @override
   void write(String data) => writes.add(data);
   @override
-  void resizeTerminal(int cols, int rows) {}
+  void resizeTerminal(int cols, int rows) => resizes.add((cols, rows));
   @override
   Future<void> close() async {
     closes++;
@@ -178,5 +183,56 @@ void main() {
     await closing;
     expect(engine.processes.single.closes, 1);
     expect(sessions.sessions, isEmpty);
+  });
+
+  testWidgets('反复展开收起历史与常用指令面板期间不发送中间尺寸，稳定后仅同步一次', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _LocalEngine();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(localTerminalEngine: engine),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('open-local-terminal')));
+    await tester.pumpAndSettle();
+    final process = engine.processes.single;
+    final initialCount = process.resizes.length;
+    expect(initialCount, 1);
+
+    final historyButton = find.byKey(
+      const ValueKey('terminal-toolbar-history'),
+    );
+    final quickButton = find.byKey(
+      const ValueKey('terminal-toolbar-quick-commands'),
+    );
+
+    Future<void> toggleAndVerifySingleFinalResize(Finder button) async {
+      final before = process.resizes.length;
+      await tester.tap(button);
+      await tester.pump();
+      // 220ms 动画期间（已超过 150ms 的冷却期）不能发送任何中间宽度/高度。
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(process.resizes.length, before);
+      }
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(process.resizes.length, before + 1);
+    }
+
+    await toggleAndVerifySingleFinalResize(historyButton);
+    await toggleAndVerifySingleFinalResize(historyButton);
+    await toggleAndVerifySingleFinalResize(quickButton);
+    await toggleAndVerifySingleFinalResize(quickButton);
+    await toggleAndVerifySingleFinalResize(historyButton);
+    await toggleAndVerifySingleFinalResize(historyButton);
+
+    await tester.runAsync(Get.find<SessionController>().closeAll);
+    await tester.pumpAndSettle();
   });
 }

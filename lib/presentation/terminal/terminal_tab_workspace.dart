@@ -18,6 +18,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
 import '../navigation/app_notice.dart';
+import '../settings/shortcut_bindings.dart';
 import '../shell/connect_flow.dart';
 import '../shell/widgets/host_tree_drag.dart';
 import '../theme/app_theme.dart';
@@ -66,7 +67,9 @@ class TerminalTabWorkspace extends StatefulWidget {
 class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   final _splitKeys = <String, GlobalKey>{};
   final _mountedPanels = <(String, TerminalSidePanelKind)>{};
+  final _sidePanelKey = GlobalKey<TerminalSidePanelState>();
   final _historySearchFocus = FocusNode(debugLabel: 'Terminal history search');
+  bool _historyMounted = false;
   String? _zoomed;
   bool _quickCommandsExpanded = false;
   _InspectorSelection? _inspector;
@@ -417,6 +420,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
         onInvoke: (intent) => _cyclePane(intent.direction),
       ),
+      TerminalHistoryToggleIntent: CallbackAction<TerminalHistoryToggleIntent>(
+        onInvoke: (_) => _toggleHistoryShortcut(),
+      ),
     },
     child: shadcn.Theme(
       data: AppTheme.terminalTheme(context),
@@ -448,6 +454,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     Session selected,
     String text, {
     bool syncInput = false,
+    bool execute = false,
   }) {
     final syncing = syncInput && controller.isInputSyncEnabled(widget.tab.id);
     final result = controller.insertTextToSession(
@@ -455,6 +462,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       text,
       allowLocal: true,
       syncInput: syncInput,
+      execute: execute,
     );
     switch (result) {
       case TerminalInsertResult.inserted:
@@ -472,34 +480,65 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     }
   }
 
+  bool _toggleHistoryShortcut() {
+    if (!widget.active) return false;
+    final selected = widget.sessions.firstWhereOrNull(
+      (session) => session.id == widget.tab.selectedSessionId,
+    );
+    if (selected == null || selected.kind == SessionKind.containerTerminal) {
+      return false;
+    }
+    final sidePanel = _sidePanelKey.currentState;
+    if (sidePanel == null) return false;
+    final controller = Get.find<SessionController>();
+    final visible = sidePanel.visiblePanel == TerminalSidePanelKind.history;
+    if (!visible && controller.terminalHistorySource(selected.id) == null) {
+      return false;
+    }
+    return _toggleHistoryPanel(selected);
+  }
+
+  bool _toggleHistoryPanel(Session selected) {
+    final sidePanel = _sidePanelKey.currentState;
+    if (sidePanel == null) return false;
+    final opened = sidePanel.toggle(TerminalSidePanelKind.history);
+    if (opened) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.active) {
+          _historySearchFocus.requestFocus();
+        }
+      });
+    } else {
+      widget.onFocusSession?.call(selected.id);
+    }
+    return true;
+  }
+
   Widget _historyButton(
     SessionController controller,
     Session selected, {
     required bool visible,
     required bool canExpand,
-    required VoidCallback toggle,
-  }) => _toolbarButton(
-    name: 'toolbar-history',
-    label: (visible ? '折叠命令历史' : '展开命令历史').tr,
-    tooltip: '命令历史'.tr,
-    icon: AppIcons.history,
-    selected: visible,
-    onPressed:
-        canExpand &&
-            (visible || controller.terminalHistorySource(selected.id) != null)
-        ? () {
-            toggle();
-            if (visible) {
-              widget.onFocusSession?.call(selected.id);
-            } else {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && widget.active) {
-                  _historySearchFocus.requestFocus();
-                }
-              });
-            }
-          }
-        : null,
+  }) => ShortcutBindingBuilder(
+    builder: (bindings) {
+      final keys = bindings.label(AppShortcut.terminalHistory);
+      final tooltip = keys.isEmpty
+          ? '命令历史'.tr
+          : '命令历史 (@keys)'.trParams({'keys': keys});
+      return _toolbarButton(
+        name: 'toolbar-history',
+        label: (visible ? '折叠命令历史' : '展开命令历史').tr,
+        tooltip: tooltip,
+        icon: AppIcons.history,
+        selected: visible,
+        onPressed:
+            canExpand &&
+                (visible ||
+                    controller.terminalHistorySource(selected.id) != null)
+            ? () => _toggleHistoryPanel(selected)
+            : null,
+      );
+    },
   );
 
   Widget _terminalHistoryPanel(
@@ -514,6 +553,15 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             'index': '${widget.sessions.indexOf(selected) + 1}',
             'total': '${widget.sessions.length}',
           });
+    bool canActOnSelected() {
+      final active = controller.activeSession;
+      return widget.active &&
+          visible &&
+          active?.id == selected.id &&
+          identical(active?.terminal, selected.terminal) &&
+          identical(controller.terminalHistorySource(selected.id), source);
+    }
+
     return Obx(
       () => TerminalHistoryPanel(
         source: source,
@@ -524,18 +572,23 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             ? null
             : '${_displayTitle(selected)} · $paneLabel',
         onSelectCommand: (command) {
-          final active = controller.activeSession;
-          if (widget.active &&
-              visible &&
-              active?.id == selected.id &&
-              identical(active?.terminal, selected.terminal) &&
-              identical(
-                controller.terminalHistorySource(selected.id),
-                source,
-              )) {
+          if (canActOnSelected()) {
             _insertTerminalText(controller, selected, command, syncInput: true);
           }
         },
+        onExecuteCommand: (command) {
+          if (canActOnSelected()) {
+            _insertTerminalText(
+              controller,
+              selected,
+              command,
+              syncInput: false,
+              execute: true,
+            );
+          }
+        },
+        onFocusTerminal: () => widget.onFocusSession?.call(selected.id),
+        onTogglePanel: () => _toggleHistoryPanel(selected),
       ),
     );
   }
@@ -657,6 +710,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           contentHeight,
         );
         return TerminalSidePanel(
+          key: _sidePanelKey,
           availableWidth: constraints.maxWidth,
           availableHeight: contentHeight,
           preferredWidth: sideWidth,
@@ -693,7 +747,6 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                 selected,
                 visible: panel == TerminalSidePanelKind.history,
                 canExpand: canExpand,
-                toggle: () => toggle(TerminalSidePanelKind.history),
               ),
               if (ssh) ...[
                 _toolbarDivider(palette),
@@ -808,8 +861,19 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     bool visible,
   ) {
     final historySelected = panel == TerminalSidePanelKind.history;
+    if (historySelected) _historyMounted = true;
+    final history = _historyMounted
+        ? ExcludeFocus(
+            excluding: !(widget.active && visible && historySelected),
+            child: _terminalHistoryPanel(
+              controller,
+              selected,
+              visible: visible && historySelected,
+            ),
+          )
+        : const SizedBox.shrink();
     if (selected.kind == SessionKind.localTerminal) {
-      return _terminalHistoryPanel(controller, selected, visible: visible);
+      return history;
     }
     return IndexedStack(
       index: historySelected ? 1 : 0,
@@ -821,8 +885,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           historySelected ? null : panel,
           visible && !historySelected,
         ),
-        if (historySelected)
-          _terminalHistoryPanel(controller, selected, visible: visible),
+        history,
       ],
     );
   }

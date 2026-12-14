@@ -9,3 +9,7 @@ class TerminalPaneCycleIntent extends Intent {
 
   final int direction;
 }
+
+class TerminalHistoryToggleIntent extends Intent {
+  const TerminalHistoryToggleIntent();
+}

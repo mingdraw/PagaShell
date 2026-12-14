@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../theme/app_theme.dart';
@@ -51,10 +52,10 @@ class TerminalSidePanel extends StatefulWidget {
   panelBuilder;
 
   @override
-  State<TerminalSidePanel> createState() => _TerminalSidePanelState();
+  State<TerminalSidePanel> createState() => TerminalSidePanelState();
 }
 
-class _TerminalSidePanelState extends State<TerminalSidePanel>
+class TerminalSidePanelState extends State<TerminalSidePanel>
     with TickerProviderStateMixin {
   final _terminalPane = shadcn.FlexibleResizablePaneController(1);
   final _sidePane = shadcn.AbsoluteResizablePaneController(0);
@@ -64,6 +65,7 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
   TerminalSidePanelKind _selected = TerminalSidePanelKind.status;
   bool _expanded = false;
   bool _panelMounted = false;
+  bool _syncingLifecycle = false;
   Widget? _retainedDetails;
   double _panelWidth = AppTheme.serverStatusDefaultWidth;
   double? _preferredWidth;
@@ -71,6 +73,16 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
   bool get _canExpand =>
       widget.availableWidth >= 520 && widget.availableHeight >= 160;
   bool get _visible => _expanded && _canExpand;
+  TerminalSidePanelKind? get visiblePanel => _visible ? _selected : null;
+  bool get isHistoryVisible =>
+      _visible && _selected == TerminalSidePanelKind.history;
+
+  bool toggle(TerminalSidePanelKind kind) {
+    if (!_canExpand) return false;
+    _toggle(kind);
+    return _visible && _selected == kind;
+  }
+
   double get _detailsRoom =>
       widget.availableWidth -
       AppTheme.terminalPaneMinWidth -
@@ -90,6 +102,8 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
       _visible &&
       _expansion.isCompleted &&
       !(_docked && _detailsExpansion.isAnimating);
+  bool get _animating =>
+      _expansion.isAnimating || (_docked && _detailsExpansion.isAnimating);
   double get _fraction => Curves.easeInOutCubic.transform(_expansion.value);
   double get _maxWidth => math.min(
     AppTheme.serverStatusMaxWidth,
@@ -124,7 +138,11 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
     });
   }
 
-  void _syncAnimations() {
+  void _onAnimationStatus(AnimationStatus _) {
+    if (!_syncingLifecycle && mounted) setState(() {});
+  }
+
+  void _syncAnimations({bool fromLifecycle = false}) {
     if (_visible) _panelMounted = true;
     if (widget.details case final details?) _retainedDetails = details;
     final animate = _canExpand && !MediaQuery.disableAnimationsOf(context);
@@ -143,8 +161,13 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
       }
     }
 
-    sync(_expansion, _visible);
-    sync(_detailsExpansion, _visible && widget.details != null);
+    _syncingLifecycle = fromLifecycle;
+    try {
+      sync(_expansion, _visible);
+      sync(_detailsExpansion, _visible && widget.details != null);
+    } finally {
+      _syncingLifecycle = false;
+    }
     if (widget.details == null && _detailsExpansion.value == 0) {
       _retainedDetails = null;
     }
@@ -163,14 +186,20 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void initState() {
     super.initState();
-    _expansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addListener(_animateWidth);
-    _detailsExpansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addListener(_animateDetails);
+    _expansion =
+        AnimationController(
+            vsync: this,
+            duration: AppTheme.sidebarTransitionDuration,
+          )
+          ..addListener(_animateWidth)
+          ..addStatusListener(_onAnimationStatus);
+    _detailsExpansion =
+        AnimationController(
+            vsync: this,
+            duration: AppTheme.sidebarTransitionDuration,
+          )
+          ..addListener(_animateDetails)
+          ..addStatusListener(_onAnimationStatus);
     _preferredWidth = widget.preferredWidth;
     _syncWidth();
   }
@@ -178,7 +207,7 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncAnimations();
+    _syncAnimations(fromLifecycle: true);
   }
 
   @override
@@ -192,7 +221,7 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
         oldWidget.preferredWidth != widget.preferredWidth) {
       _syncWidth();
     }
-    _syncAnimations();
+    _syncAnimations(fromLifecycle: true);
   }
 
   @override
@@ -321,7 +350,10 @@ class _TerminalSidePanelState extends State<TerminalSidePanel>
       shadcn.ResizablePane.controlled(
         controller: _terminalPane,
         minSize: math.min(AppTheme.terminalPaneMinWidth, widget.availableWidth),
-        child: widget.terminal,
+        child: TerminalResizeSuspension(
+          suspended: _animating,
+          child: widget.terminal,
+        ),
       ),
       shadcn.ResizablePane.controlled(
         controller: _sidePane,

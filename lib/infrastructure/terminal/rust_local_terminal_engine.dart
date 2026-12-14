@@ -34,7 +34,8 @@ class _RustLocalTerminal
   Future<void>? _closing;
 
   @override
-  Future<List<String>> readTerminalHistory() => readLocalTerminalHistory();
+  Future<TerminalHistorySnapshot> readTerminalHistory() =>
+      readLocalTerminalHistory();
 
   @override
   Stream<TerminalFrame> startTerminalShell({

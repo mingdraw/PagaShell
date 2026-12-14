@@ -1,19 +1,38 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-enum ShellHistoryFormat { bash, zsh, fish, powerShell }
+import '../../domain/terminal/terminal_history.dart';
+
+enum ShellHistoryFormat { bash, zsh, fish, ash, powerShell }
 
 const shellHistoryMaxBytes = 256 * 1024;
 const _maxCommands = 1000;
+const _minValidEpochSeconds = 946684800; // 2000-01-01T00:00:00Z
+const _maxValidEpochSeconds = 4102444800; // 2100-01-01T00:00:00Z
+
 final _unsafeInput = RegExp(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]');
-final _bashTimestamp = RegExp(r'^#[0-9]+$');
-final _zshPrefix = RegExp(r'^: [0-9]+:[0-9]+;');
+final _bashTimestamp = RegExp(r'^#([0-9]+)$');
+final _zshPrefix = RegExp(r'^: ([0-9]+):[0-9]+;');
 final _zshTrailingEscape = RegExp(r'\\ +$');
 final _fishEscape = RegExp(r'\\[\\n]');
+final _fishWhen = RegExp(r'^\s+when:\s*([0-9]+)\s*$');
+
+typedef _ParsedEntry = ({String command, DateTime? executedAt});
 
 /// The reader takes at most [shellHistoryMaxBytes] plus one byte, so we can
 /// recognize when the window begins in the middle of a history record.
-List<String> parseShellHistory(Uint8List bytes, ShellHistoryFormat format) {
+List<String> parseShellHistory(Uint8List bytes, ShellHistoryFormat format) =>
+    parseShellHistoryEntries(
+      bytes,
+      format,
+    ).map((entry) => entry.command).toList(growable: false);
+
+/// Parses saved shell history into deduplicated entries sorted newest-first,
+/// preserving frequency counts and timestamps when available.
+List<TerminalHistoryEntry> parseShellHistoryEntries(
+  Uint8List bytes,
+  ShellHistoryFormat format,
+) {
   final clipped = bytes.length > shellHistoryMaxBytes;
   final start = clipped
       ? bytes.indexOf(0x0a, bytes.length - shellHistoryMaxBytes - 1) + 1
@@ -39,7 +58,7 @@ List<String> parseShellHistory(Uint8List bytes, ShellHistoryFormat format) {
   }
   // Ignore a last line the shell has not finished writing yet.
   final entries = switch (format) {
-    ShellHistoryFormat.bash => _bashEntries(
+    ShellHistoryFormat.bash || ShellHistoryFormat.ash => _bashEntries(
       lines,
       clipped: clipped,
       incomplete: lineStart < bytes.length,
@@ -48,59 +67,116 @@ List<String> parseShellHistory(Uint8List bytes, ShellHistoryFormat format) {
       lines,
       r'\',
       clipped: clipped,
-    ).map(_stripZshMetadata),
-    ShellHistoryFormat.fish =>
-      lines
-          .where((line) => line.startsWith('- cmd: '))
-          .map(
-            (line) => line
-                .substring(7)
-                .replaceAllMapped(
-                  _fishEscape,
-                  (match) => match[0] == r'\n' ? '\n' : r'\',
-                ),
-          ),
+    ).map(_parseZshEntry),
+    ShellHistoryFormat.fish => _fishEntries(lines),
     ShellHistoryFormat.powerShell => _continuedEntries(
       lines,
       '`',
       clipped: clipped,
-    ),
+    ).map((command) => (command: command, executedAt: null)),
   };
-  final seen = <String>{};
-  return entries
-      .toList()
-      .reversed
-      .where(
-        (entry) =>
-            entry.trim().isNotEmpty &&
-            !_unsafeInput.hasMatch(entry) &&
-            seen.add(entry),
-      )
-      .take(_maxCommands)
-      .toList(growable: false);
+
+  final aggregated =
+      <String, ({int count, int latestOrder, DateTime? latestTime})>{};
+  var order = 0;
+  for (final item in entries) {
+    final command = item.command;
+    if (command.trim().isEmpty || _unsafeInput.hasMatch(command)) continue;
+    final current = aggregated[command];
+    aggregated[command] = (
+      count: (current?.count ?? 0) + 1,
+      latestOrder: order++,
+      latestTime: item.executedAt ?? current?.latestTime,
+    );
+  }
+  if (aggregated.isEmpty) return const [];
+  final sorted = aggregated.entries.toList()
+    ..sort((a, b) => b.value.latestOrder.compareTo(a.value.latestOrder));
+  return List.unmodifiable([
+    for (final entry in sorted.take(_maxCommands))
+      TerminalHistoryEntry(
+        command: entry.key,
+        executedAt: entry.value.latestTime,
+        count: entry.value.count,
+      ),
+  ]);
 }
 
-Iterable<String> _bashEntries(
+DateTime? _parseEpochSeconds(String raw) {
+  final seconds = int.tryParse(raw);
+  if (seconds == null ||
+      seconds < _minValidEpochSeconds ||
+      seconds > _maxValidEpochSeconds) {
+    return null;
+  }
+  return DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
+}
+
+Iterable<_ParsedEntry> _bashEntries(
   List<String> lines, {
   required bool clipped,
   required bool incomplete,
 }) sync* {
   final first = lines.indexWhere(_bashTimestamp.hasMatch);
   if (first < 0) {
-    yield* lines;
+    for (final line in lines) {
+      yield (command: line, executedAt: null);
+    }
     return;
   }
-  if (!clipped) yield* lines.take(first);
+  if (!clipped) {
+    for (final line in lines.take(first)) {
+      yield (command: line, executedAt: null);
+    }
+  }
+  var timestamp = _parseEpochSeconds(
+    _bashTimestamp.firstMatch(lines[first])![1]!,
+  );
   final entry = <String>[];
   for (final line in lines.skip(first + 1)) {
-    if (_bashTimestamp.hasMatch(line)) {
-      if (entry.isNotEmpty) yield entry.join('\n');
+    final match = _bashTimestamp.firstMatch(line);
+    if (match != null) {
+      if (entry.isNotEmpty) {
+        yield (command: entry.join('\n'), executedAt: timestamp);
+      }
       entry.clear();
+      timestamp = _parseEpochSeconds(match[1]!);
     } else {
       entry.add(line);
     }
   }
-  if (!incomplete && entry.isNotEmpty) yield entry.join('\n');
+  if (!incomplete && entry.isNotEmpty) {
+    yield (command: entry.join('\n'), executedAt: timestamp);
+  }
+}
+
+Iterable<_ParsedEntry> _fishEntries(List<String> lines) sync* {
+  String? currentCommand;
+  DateTime? currentTime;
+  for (final line in lines) {
+    if (line.startsWith('- cmd: ')) {
+      if (currentCommand != null) {
+        yield (command: currentCommand, executedAt: currentTime);
+      }
+      currentCommand = line
+          .substring(7)
+          .replaceAllMapped(
+            _fishEscape,
+            (match) => match[0] == r'\n' ? '\n' : r'\',
+          );
+      currentTime = null;
+      continue;
+    }
+    if (currentCommand != null && currentTime == null) {
+      final whenMatch = _fishWhen.firstMatch(line);
+      if (whenMatch != null) {
+        currentTime = _parseEpochSeconds(whenMatch[1]!);
+      }
+    }
+  }
+  if (currentCommand != null) {
+    yield (command: currentCommand, executedAt: currentTime);
+  }
 }
 
 Iterable<String> _continuedEntries(
@@ -125,17 +201,19 @@ Iterable<String> _continuedEntries(
   }
 }
 
-String _stripZshMetadata(String entry) {
+_ParsedEntry _parseZshEntry(String entry) {
   final prefix = _zshPrefix.firstMatch(entry);
+  final executedAt = prefix == null ? null : _parseEpochSeconds(prefix[1]!);
   final text = prefix != null
       ? entry.substring(prefix.end)
       : entry.startsWith(r'\:')
       ? entry.substring(1)
       : entry;
   // Zsh pads a trailing backslash with a space so it is not read as a newline.
-  return _zshTrailingEscape.hasMatch(text)
+  final command = _zshTrailingEscape.hasMatch(text)
       ? text.substring(0, text.length - 1)
       : text;
+  return (command: command, executedAt: executedAt);
 }
 
 String _decodeZshLine(Uint8List bytes) {

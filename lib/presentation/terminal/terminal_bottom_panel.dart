@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../theme/app_theme.dart';
@@ -65,6 +66,10 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
     if (!_syncingLifecycle) setState(() {});
   }
 
+  void _onAnimationStatus(AnimationStatus _) {
+    if (!_syncingLifecycle && mounted) setState(() {});
+  }
+
   void _syncAnimation({bool fromLifecycle = false}) {
     if (_visible) _panelMounted = true;
     final target = _visible ? 1.0 : 0.0;
@@ -86,10 +91,13 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
   @override
   void initState() {
     super.initState();
-    _expansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addListener(_animateHeight);
+    _expansion =
+        AnimationController(
+            vsync: this,
+            duration: AppTheme.sidebarTransitionDuration,
+          )
+          ..addListener(_animateHeight)
+          ..addStatusListener(_onAnimationStatus);
     _preferredHeight = widget.preferredHeight;
     _syncHeight();
   }
@@ -145,7 +153,10 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
           AppTheme.terminalPaneMinHeight,
           widget.availableHeight,
         ),
-        child: widget.terminal,
+        child: TerminalResizeSuspension(
+          suspended: _expansion.isAnimating,
+          child: widget.terminal,
+        ),
       ),
       shadcn.ResizablePane.controlled(
         controller: _bottomPane,

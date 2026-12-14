@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../domain/ssh/agent_ops.dart';
+import '../../domain/terminal/terminal_history.dart';
 import '../terminal/shell_history.dart';
 
 const _marker = 'PAGA_TERMINAL_HISTORY\x00';
@@ -11,7 +12,9 @@ final _whitespace = RegExp(r'\s+');
 
 /// Take a snapshot of the remote user's saved history in a separate SSH
 /// channel. Only the command chosen later in the UI is sent to the terminal.
-Future<List<String>> queryTerminalHistory(SshExecSource source) async {
+Future<TerminalHistorySnapshot> queryTerminalHistory(
+  SshExecSource source,
+) async {
   final script = _script.replaceAll('%READ_BYTES%', '$_readBytes');
   final command = "exec sh -c '${script.replaceAll("'", r"'\''")}'";
   final output = StringBuffer();
@@ -37,7 +40,7 @@ Future<List<String>> queryTerminalHistory(SshExecSource source) async {
   throw StateError('Terminal history read did not complete');
 }
 
-List<String> _parseOutput(String output) {
+TerminalHistorySnapshot _parseOutput(String output) {
   // Login scripts can print banners before the command starts.
   final marker = output.indexOf(_marker);
   if (marker < 0) {
@@ -48,20 +51,49 @@ List<String> _parseOutput(String output) {
   if (end < 0) {
     throw const FormatException('Incomplete terminal history header');
   }
+  final shellToken = output.substring(start, end);
   final payload = output.substring(end + 1).replaceAll(_whitespace, '');
-  if (payload.isEmpty) return const [];
-  final format = switch (output.substring(start, end)) {
+  if (shellToken.isEmpty && payload.isEmpty) {
+    return const TerminalHistorySnapshot(
+      entries: [],
+      shell: null,
+      supported: false,
+    );
+  }
+  final format = switch (shellToken) {
     'bash' => ShellHistoryFormat.bash,
     'zsh' => ShellHistoryFormat.zsh,
     'fish' => ShellHistoryFormat.fish,
-    _ => throw const FormatException('Unexpected terminal history format'),
+    'ash' => ShellHistoryFormat.ash,
+    _ => null,
   };
+  if (format == null) {
+    if (payload.isEmpty) {
+      return TerminalHistorySnapshot(
+        entries: const [],
+        shell: shellToken.isEmpty ? null : shellToken,
+        supported: false,
+      );
+    }
+    throw const FormatException('Unexpected terminal history format');
+  }
+  if (payload.isEmpty) {
+    return TerminalHistorySnapshot(
+      entries: const [],
+      shell: shellToken,
+      supported: true,
+    );
+  }
   try {
     final bytes = base64.decode(payload);
     if (bytes.length > _readBytes) {
       throw const FormatException('Oversized terminal history');
     }
-    return parseShellHistory(bytes, format);
+    return TerminalHistorySnapshot(
+      entries: parseShellHistoryEntries(bytes, format),
+      shell: shellToken,
+      supported: true,
+    );
   } on FormatException {
     // Keep the received history out of errors reported to the UI.
     throw const FormatException('Invalid terminal history payload');
@@ -73,16 +105,42 @@ List<String> _parseOutput(String output) {
 const _script = r'''
 case "$HOME" in /*) ;; *) exit 1 ;; esac
 shell=${SHELL##*/}
+file=''
 case "$shell" in
-  bash|zsh)
-    file=${HISTFILE-"$HOME/.${shell}_history"}
+  bash|ash)
+    file=${HISTFILE:-"$HOME/.${shell}_history"}
+    ;;
+  zsh)
+    if [ -n "$HISTFILE" ]; then
+      file=$HISTFILE
+    else
+      case "$ZDOTDIR" in
+        /*)
+          if [ -f "$ZDOTDIR/.zsh_history" ]; then
+            file="$ZDOTDIR/.zsh_history"
+          else
+            file="$HOME/.zsh_history"
+          fi
+          ;;
+        *) file="$HOME/.zsh_history" ;;
+      esac
+    fi
     ;;
   fish)
-    name=${fish_history-fish}
+    name=${fish_history:-fish}
     case "$name" in ''|*[!A-Za-z0-9_-]*) name='' ;; esac
     case "$XDG_DATA_HOME" in /*) data="$XDG_DATA_HOME" ;; *) data="$HOME/.local/share" ;; esac
-    file=''
     [ -n "$name" ] && file="$data/fish/${name}_history"
+    ;;
+  ''|sh)
+    shell=''
+    for candidate in ash bash zsh; do
+      if [ -f "$HOME/.${candidate}_history" ]; then
+        shell=$candidate
+        file="$HOME/.${candidate}_history"
+        break
+      fi
+    done
     ;;
   *)
     shell=''

@@ -13,6 +13,7 @@ import 'package:pagashell/terminal/src/ui/input_map.dart';
 import 'package:pagashell/terminal/src/ui/keyboard_listener.dart';
 import 'package:pagashell/terminal/src/ui/keyboard_visibility.dart';
 import 'package:pagashell/terminal/src/ui/render.dart';
+import 'package:pagashell/terminal/src/ui/resize_suspension.dart';
 import 'package:pagashell/terminal/src/ui/scroll_handler.dart';
 import 'package:pagashell/terminal/src/ui/shortcut/actions.dart';
 import 'package:pagashell/terminal/src/ui/shortcut/shortcuts.dart';
@@ -618,13 +619,16 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   @override
   RenderTerminal createRenderObject(BuildContext context) {
+    final resizeSuspended =
+        !TickerMode.valuesOf(context).enabled ||
+        TerminalResizeSuspension.of(context);
     return RenderTerminal(
       terminal: terminal,
       controller: controller,
       offset: offset,
       padding: padding,
       autoResize: autoResize,
-      resizeSuspended: !TickerMode.valuesOf(context).enabled,
+      resizeSuspended: resizeSuspended,
       textStyle: textStyle,
       textScaler: textScaler,
       devicePixelRatio: devicePixelRatio,
@@ -639,13 +643,16 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   @override
   void updateRenderObject(BuildContext context, RenderTerminal renderObject) {
+    final resizeSuspended =
+        !TickerMode.valuesOf(context).enabled ||
+        TerminalResizeSuspension.of(context);
     renderObject
       ..terminal = terminal
       ..controller = controller
       ..offset = offset
       ..padding = padding
       ..autoResize = autoResize
-      ..resizeSuspended = !TickerMode.valuesOf(context).enabled
+      ..resizeSuspended = resizeSuspended
       ..textStyle = textStyle
       ..textScaler = textScaler
       ..devicePixelRatio = devicePixelRatio

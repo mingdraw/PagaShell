@@ -1976,7 +1976,8 @@ class _RustEngineSession
       _closed ? null : queryTerminalDirectory(this);
 
   @override
-  Future<List<String>> readTerminalHistory() => queryTerminalHistory(this);
+  Future<TerminalHistorySnapshot> readTerminalHistory() =>
+      queryTerminalHistory(this);
 
   @override
   Stream<TerminalFrame> startTerminalShell({

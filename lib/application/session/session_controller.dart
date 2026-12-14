@@ -752,6 +752,7 @@ class SessionController extends GetxController {
     String text, {
     bool allowLocal = false,
     bool syncInput = false,
+    bool execute = false,
   }) {
     final selected = _find(sessionId);
     final terminal =
@@ -792,7 +793,14 @@ class SessionController extends GetxController {
     }
     try {
       for (final target in targets) {
-        target.paste(cleaned);
+        if (execute) {
+          final payload = target.bracketedPasteMode
+              ? '\x1b[200~$cleaned\x1b[201~\r'
+              : '${cleaned.replaceAll('\n', '\r')}\r';
+          target.textInput(payload);
+        } else {
+          target.paste(cleaned);
+        }
       }
       return TerminalInsertResult.inserted;
     } on Object {

@@ -264,4 +264,75 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('布局动画期间暂停 PTY 尺寸同步，动画结束后仅同步一次最终尺寸', (tester) async {
+    Future<void> pumpSuspended(
+      double width, {
+      required bool outerSuspended,
+      required bool innerSuspended,
+    }) => tester.pumpWidget(
+      ShadcnTestApp(
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: TerminalResizeSuspension(
+            suspended: outerSuspended,
+            child: TerminalResizeSuspension(
+              suspended: innerSuspended,
+              child: SizedBox(
+                width: width,
+                height: 300,
+                child: TerminalView(
+                  terminal,
+                  focusNode: focus,
+                  padding: EdgeInsets.zero,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await pumpSuspended(600, outerSuspended: false, innerSuspended: false);
+    expect(resizes, hasLength(1));
+    await tester.pump(RenderTerminal.resizeInterval);
+
+    // 模拟嵌套的展开/折叠动画帧（包含超过 resizeInterval 的总耗时），期间不得发中间尺寸。
+    for (final width in [560.0, 500.0, 440.0, 380.0]) {
+      await pumpSuspended(width, outerSuspended: true, innerSuspended: false);
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(resizes, hasLength(1));
+
+    // 动画结束恢复同步，只上报一次最终布局的精确列数。
+    await pumpSuspended(380, outerSuspended: false, innerSuspended: false);
+    expect(resizes, hasLength(2));
+    expect(resizes.last.$1, columns(tester));
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('布局前触发滚动监听不会因未更新的行数误判脱离贴底', (tester) async {
+    final source = TerminalFrameFixture()
+      ..writeText(List.generate(40, (i) => 'line $i\r\n').join());
+    terminal.applyFrame(source.snapshot());
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    await pumpTerminal(
+      tester,
+      width: 600,
+      height: 200,
+      scrollController: scroll,
+    );
+    expect(scroll.offset, closeTo(scroll.position.maxScrollExtent, .001));
+
+    // 新输出到达但下一帧尚未布局，此时若触发位置同步仍以当前已布局最大范围判断是否贴底。
+    source.writeText(List.generate(10, (i) => 'extra $i\r\n').join());
+    terminal.applyFrame(source.snapshot());
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(scroll.offset, closeTo(scroll.position.maxScrollExtent, .001));
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }

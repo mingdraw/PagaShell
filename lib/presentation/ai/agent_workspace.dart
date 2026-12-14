@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
+import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
@@ -53,12 +54,85 @@ class AgentWorkspace extends StatefulWidget {
   State<AgentWorkspace> createState() => _AgentWorkspaceState();
 }
 
-class _AgentWorkspaceState extends State<AgentWorkspace> {
+class _AgentWorkspaceState extends State<AgentWorkspace>
+    with SingleTickerProviderStateMixin {
   final _panelKey = GlobalKey();
   final _agentPanel = GlobalKey<AgentPanelState>();
   final _workspaceKey = GlobalKey();
+  late final AnimationController _panelExpansion;
+  Worker? _aiWorker;
   double? _dragWidth;
   bool _panelMounted = false;
+  bool _panelInitialized = false;
+  bool _panelTarget = false;
+  bool _fullscreen = false;
+  bool _disableAnimations = false;
+  bool _syncingPanel = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _panelExpansion = AnimationController(
+      vsync: this,
+      duration: AppTheme.sidebarTransitionDuration,
+    )..addStatusListener(_onPanelStatus);
+    if (Get.isRegistered<AiSettingsController>()) {
+      _aiWorker = ever(
+        Get.find<AiSettingsController>().state,
+        (_) => _syncPanelAnimation(),
+      );
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
+    _disableAnimations = MediaQuery.disableAnimationsOf(context);
+    _syncPanelAnimation(fromLifecycle: true);
+  }
+
+  @override
+  void dispose() {
+    _aiWorker?.dispose();
+    _panelExpansion.dispose();
+    super.dispose();
+  }
+
+  void _onPanelStatus(AnimationStatus _) {
+    if (!_syncingPanel && mounted) setState(() {});
+  }
+
+  void _syncPanelAnimation({bool fromLifecycle = false}) {
+    final visible =
+        Get.isRegistered<AiSettingsController>() &&
+        Get.find<AiSettingsController>().state.value.panelVisible &&
+        !_fullscreen;
+    if (visible) _panelMounted = true;
+    final duration = _fullscreen || _disableAnimations
+        ? Duration.zero
+        : AppTheme.sidebarTransitionDuration;
+    _panelExpansion.duration = duration;
+    final wasAnimating = _panelExpansion.isAnimating;
+    _syncingPanel = fromLifecycle;
+    try {
+      if (!_panelInitialized || duration == Duration.zero) {
+        _panelInitialized = true;
+        _panelTarget = visible;
+        _panelExpansion.value = visible ? 1 : 0;
+      } else if (_panelTarget != visible) {
+        _panelTarget = visible;
+        _panelExpansion.animateTo(visible ? 1 : 0);
+      }
+    } finally {
+      _syncingPanel = false;
+    }
+    if (!fromLifecycle &&
+        mounted &&
+        wasAnimating != _panelExpansion.isAnimating) {
+      setState(() {});
+    }
+  }
 
   void _quoteTerminalSelection(String text) {
     unawaited(_openAgentWithQuote(text));
@@ -91,9 +165,6 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final generalSettings = Get.find<SettingsController>();
     final theme = shadcn.Theme.of(context);
     final isMac = theme.platform == TargetPlatform.macOS;
-    final duration = fullscreen || MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : AppTheme.sidebarTransitionDuration;
     return Obx(() {
       final state = settings.state.value;
       final sidebarVisible = generalSettings.sidebarVisible.value;
@@ -122,33 +193,36 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
             math.min(AppTheme.agentMinWidth, maxWidth),
             maxWidth,
           );
-          final panel = TweenAnimationBuilder<double>(
-            tween: Tween(begin: visible ? 1 : 0, end: visible ? 1 : 0),
-            duration: duration,
-            curve: Curves.easeInOutCubic,
-            builder: (context, value, child) => IgnorePointer(
-              ignoring: !visible,
-              child: ExcludeSemantics(
-                excluding: !visible,
-                child: ExcludeFocus(
+          final panel = AnimatedBuilder(
+            animation: _panelExpansion,
+            builder: (context, child) {
+              final value = Curves.easeInOutCubic.transform(
+                _panelExpansion.value,
+              );
+              return IgnorePointer(
+                ignoring: !visible,
+                child: ExcludeSemantics(
                   excluding: !visible,
-                  child: ClipRect(
-                    key: const ValueKey('agent-sidebar-viewport'),
-                    child: Offstage(
-                      offstage: value == 0,
-                      child: TickerMode(
-                        enabled: value > 0,
-                        child: Align(
-                          alignment: Alignment.centerRight,
-                          widthFactor: value,
-                          child: child,
+                  child: ExcludeFocus(
+                    excluding: !visible,
+                    child: ClipRect(
+                      key: const ValueKey('agent-sidebar-viewport'),
+                      child: Offstage(
+                        offstage: value == 0,
+                        child: TickerMode(
+                          enabled: value > 0,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            widthFactor: value,
+                            child: child,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
             child: SizedBox(
               key: _panelKey,
               width: width + AppTheme.agentResizeWidth,
@@ -254,7 +328,10 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final leadingWidth = left + buttonSize + WorkspaceHeaderActions.width;
     final trailingCount = agentButton == null ? 1 : 2;
     final trailingWidth = toolbarRight + buttonSize * trailingCount;
-    final workspace = KeyedSubtree(key: _workspaceKey, child: widget.child);
+    final workspace = TerminalResizeSuspension(
+      suspended: _panelExpansion.isAnimating,
+      child: KeyedSubtree(key: _workspaceKey, child: widget.child),
+    );
     return Stack(
       fit: StackFit.expand,
       children: [

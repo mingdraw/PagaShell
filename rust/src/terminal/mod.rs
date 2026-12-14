@@ -11,8 +11,8 @@ pub use frame::{TerminalCluster, TerminalFrame, TerminalLine};
 use tracking::{Identities, TrackingHandler};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{Colors, COUNT};
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -46,11 +46,18 @@ impl EventListener for Events {
     }
 }
 
+struct ShrinkReflowPlan {
+    pull: usize,
+    cursor_point: Point,
+    cursor_input_needs_wrap: bool,
+}
+
 pub struct TerminalCore {
     term: Term<Events>,
     parser: Processor,
     events: Events,
     identities: Identities,
+    scrolling_history: usize,
     palette: [Option<Rgb>; COUNT],
     pending: bool,
     title: Option<String>,
@@ -61,15 +68,17 @@ impl TerminalCore {
     pub fn new(columns: u32, rows: u32, history: u32) -> Self {
         let events = Events::default();
         let size = size(columns, rows);
+        let scrolling_history = (history as usize).min(MAX_HISTORY);
         let config = Config {
-            scrolling_history: (history as usize).min(MAX_HISTORY),
+            scrolling_history,
             ..Config::default()
         };
         Self {
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             events,
-            identities: Identities::new(size.1, (history as usize).min(MAX_HISTORY)),
+            identities: Identities::new(size.1, scrolling_history),
+            scrolling_history,
             palette: [None; COUNT],
             pending: true,
             title: None,
@@ -78,19 +87,105 @@ impl TerminalCore {
     }
 
     pub fn resize(&mut self, columns: u32, rows: u32) {
-        let size = size(columns, rows);
-        if self.term.columns() == size.0 && self.term.screen_lines() == size.1 {
+        let target = size(columns, rows);
+        if self.term.columns() == target.0 && self.term.screen_lines() == target.1 {
             return;
         }
         self.identities.record_cursor(&self.term);
-        if self.term.columns() == size.0 {
-            self.identities.resize_height(size.1);
+        if self.term.columns() == target.0 {
+            self.identities.resize_height(target.1);
+            self.term.resize(target);
         } else {
-            self.identities.resize(size.1);
+            self.identities.resize(target.1);
+            self.resize_with_width_change(target);
         }
-        self.term.resize(size);
         self.identities.record_cursor(&self.term);
         self.pending = true;
+    }
+
+    fn resize_with_width_change(&mut self, target: Size) {
+        let old_cols = self.term.columns();
+        let old_rows = self.term.screen_lines();
+        if self.term.mode().contains(TermMode::ALT_SCREEN) || target.0 >= old_cols {
+            self.term.resize(target);
+            return;
+        }
+        if old_rows != target.1 {
+            self.term.resize(Size(old_cols, target.1));
+        }
+        let plan = self.plan_shrink_reflow(target.0);
+        self.term.resize(target);
+        if let Some(plan) = plan {
+            let pull = plan.pull.min(self.term.grid().history_size());
+            if pull > 0 {
+                let rows = target.1;
+                let grid = self.term.grid_mut();
+                grid.resize(false, rows - pull, target.0);
+                grid.resize(false, rows, target.0);
+                grid.cursor.point = plan.cursor_point;
+                grid.cursor.input_needs_wrap = plan.cursor_input_needs_wrap;
+            }
+        }
+    }
+
+    /// 窄化主屏宽度时，若下方仍有空行，不应把顶行 prompt 挤进历史并让光标停在折行末位。
+    fn plan_shrink_reflow(&self, new_cols: usize) -> Option<ShrinkReflowPlan> {
+        let grid = self.term.grid();
+        let old_cols = grid.columns();
+        let rows = grid.screen_lines();
+        if rows <= 1 || new_cols >= old_cols || self.scrolling_history == 0 {
+            return None;
+        }
+        if grid.history_size() > 0
+            && grid[Line(-1)][Column(old_cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            return None;
+        }
+        let cursor_line = grid.cursor.point.line.0.max(0) as usize;
+        let saved_line = grid.saved_cursor.point.line.0.max(0) as usize;
+        let occupied_bottom = (0..rows)
+            .rev()
+            .find(|&row| !grid[Line(row as i32)].is_clear())
+            .map_or(0, |row| row + 1);
+        let used_lines = occupied_bottom
+            .max(cursor_line + 1)
+            .max(saved_line + 1)
+            .min(rows);
+        let blank_bottom = rows - used_lines;
+        let max_pull = blank_bottom.min(self.scrolling_history);
+        if max_pull == 0 {
+            return None;
+        }
+
+        let scratch_rows = used_lines + max_pull;
+        let mut scratch = Grid::<Cell>::new(scratch_rows, old_cols, scratch_rows);
+        for row in 0..used_lines {
+            scratch[Line((max_pull + row) as i32)] = grid[Line(row as i32)].clone();
+        }
+        scratch.cursor.point = Point::new(
+            Line((cursor_line + max_pull) as i32),
+            grid.cursor.point.column,
+        );
+        scratch.cursor.input_needs_wrap = grid.cursor.input_needs_wrap;
+        scratch.saved_cursor.point = Point::new(
+            Line((saved_line + max_pull) as i32),
+            grid.saved_cursor.point.column,
+        );
+        scratch.resize(true, scratch_rows, new_cols);
+
+        let pull = scratch.history_size().min(max_pull);
+        if pull == 0 {
+            return None;
+        }
+        let shift = (max_pull - pull) as i32;
+        let cursor_line_after = (scratch.cursor.point.line.0 - shift).clamp(0, rows as i32 - 1);
+        Some(ShrinkReflowPlan {
+            pull,
+            cursor_point: Point::new(Line(cursor_line_after), scratch.cursor.point.column),
+            cursor_input_needs_wrap: scratch.cursor.input_needs_wrap,
+        })
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {

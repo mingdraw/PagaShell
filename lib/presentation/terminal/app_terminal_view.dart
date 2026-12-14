@@ -332,6 +332,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
           AppShortcut.previousPane,
           AppShortcut.nextPane,
           AppShortcut.terminalSearch,
+          AppShortcut.terminalHistory,
         ].firstWhereOrNull(
           (command) => bindings.accepts(command, event, repeats: true),
         );
@@ -352,6 +353,8 @@ class AppTerminalViewState extends State<AppTerminalView> {
           );
         case AppShortcut.terminalSearch:
           _showFind();
+        case AppShortcut.terminalHistory:
+          Actions.maybeInvoke(context, const TerminalHistoryToggleIntent());
         default:
           break;
       }

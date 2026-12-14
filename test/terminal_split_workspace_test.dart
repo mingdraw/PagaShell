@@ -67,17 +67,22 @@ class _Session extends FakeSftpSession
         TerminalHistorySource {
   Future<String?>? terminalDirectory;
   List<String> history = const [];
-  Completer<List<String>>? historyGate;
+  Completer<TerminalHistorySnapshot>? historyGate;
   int historyReads = 0;
 
   @override
   Future<String?> readTerminalDirectory() async => await terminalDirectory;
 
   @override
-  Future<List<String>> readTerminalHistory() async {
+  Future<TerminalHistorySnapshot> readTerminalHistory() async {
     historyReads++;
     if (historyGate case final gate?) return gate.future;
-    return history;
+    return TerminalHistorySnapshot(
+      shell: 'bash',
+      entries: [
+        for (final command in history) TerminalHistoryEntry(command: command),
+      ],
+    );
   }
 
   int portReads = 0;
@@ -1689,15 +1694,29 @@ void main() {
       isTrue,
     );
 
-    final lateHistory = Completer<List<String>>();
+    final lateHistory = Completer<TerminalHistorySnapshot>();
     engine.sessions.first.historyGate = lateHistory;
     await tester.tap(find.byKey(const ValueKey('terminal-history-refresh')));
     await tester.pump();
-    expect(find.text('git status --short'), findsNothing);
+    // 非破坏性刷新：刷新过程中保留当前列表，同时刷新按钮禁用。
+    expect(find.text('git status --short'), findsOneWidget);
+    expect(
+      tester
+          .widget<AppIconButton>(
+            find.byKey(const ValueKey('terminal-history-refresh')),
+          )
+          .onPressed,
+      isNull,
+    );
     await tester.tap(_terminal(controller, second));
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, second);
-    lateHistory.complete(['git log']);
+    lateHistory.complete(
+      const TerminalHistorySnapshot(
+        shell: 'bash',
+        entries: [TerminalHistoryEntry(command: 'git log')],
+      ),
+    );
     await tester.pumpAndSettle();
     expect(engine.sessions.map((session) => session.historyReads), [2, 1]);
     expect(find.text('git log'), findsNothing);

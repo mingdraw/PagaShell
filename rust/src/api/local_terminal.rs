@@ -53,7 +53,7 @@ static LOCAL_ACKS: LazyLock<RwLock<HashMap<u32, Arc<FrameAcks>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static NEXT_LOCAL_ID: AtomicU32 = AtomicU32::new(1);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct TerminalSize {
     cols: u16,
     rows: u16,
@@ -256,10 +256,14 @@ async fn run_terminal(
     );
     let (exited_tx, mut exited) = watch::channel(false);
     #[cfg(unix)]
+    let master = Arc::new(std::sync::Mutex::new(process.master));
+    #[cfg(unix)]
+    let opened_size = *sizes.borrow();
+    #[cfg(unix)]
     let monitor = tokio::task::spawn_blocking({
         let cancel = local.cancel.clone();
-        let sizes = sizes.clone();
-        move || monitor_child(process.master, process.child, sizes, cancel, exited_tx)
+        let master = master.clone();
+        move || monitor_child(master, process.child, cancel, exited_tx)
     });
     #[cfg(windows)]
     let monitor = process
@@ -270,7 +274,18 @@ async fn run_terminal(
         value = tokio::time::timeout(Duration::from_secs(15), renderer) => value.ok().and_then(Result::ok),
     };
     if let Some(renderer) = renderer {
-        run_frames(local, renderer, &mut output, sizes, &mut exited).await;
+        run_frames(
+            local,
+            renderer,
+            &mut output,
+            sizes,
+            &mut exited,
+            #[cfg(unix)]
+            master,
+            #[cfg(unix)]
+            opened_size,
+        )
+        .await;
     }
     local.cancel.cancel();
     // Unblock a reader sending to an unacknowledged frame. On Windows the
@@ -282,14 +297,69 @@ async fn run_terminal(
     }
 }
 
+#[cfg(unix)]
+fn resize_pty(master: &Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>, next: TerminalSize) {
+    if let Ok(master) = master.lock() {
+        let _ = master.resize(next.into());
+    }
+}
+
+fn drain_before_resize(
+    local: &LocalTerminal,
+    screen: &mut ShellOutput,
+    output: &mut mpsc::Receiver<Vec<u8>>,
+    pending: &mut Option<(Vec<u8>, usize)>,
+    parsed: &mut usize,
+    eof: &mut bool,
+) {
+    const MAX_DRAIN_BYTES: usize = 65536;
+    let mut feed_slice = |data: &[u8], mut offset: usize| {
+        while offset < data.len() {
+            let end = (offset + screen.parse_chunk_size()).min(data.len());
+            let reply = screen.feed(&data[offset..end]);
+            *parsed += end - offset;
+            offset = end;
+            if !reply.is_empty() {
+                let _ = local.input.try_send(reply);
+            }
+        }
+    };
+
+    let mut drained = 0usize;
+    if let Some((data, offset)) = pending.take() {
+        drained += data.len().saturating_sub(offset);
+        feed_slice(&data, offset);
+    }
+    while !*eof && drained < MAX_DRAIN_BYTES {
+        match output.try_recv() {
+            Ok(data) => {
+                drained += data.len();
+                feed_slice(&data, 0);
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *eof = true;
+                screen.finish();
+                break;
+            }
+        }
+    }
+}
+
 async fn run_frames(
     local: &LocalTerminal,
     renderer: Renderer,
     output: &mut mpsc::Receiver<Vec<u8>>,
     mut sizes: watch::Receiver<TerminalSize>,
     exited: &mut watch::Receiver<bool>,
+    #[cfg(unix)] master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    #[cfg(unix)] opened_size: TerminalSize,
 ) {
     let initial = *sizes.borrow_and_update();
+    #[cfg(unix)]
+    if initial != opened_size {
+        resize_pty(&master, initial);
+    }
     let mut screen = ShellOutput {
         core: Box::new(TerminalCore::new(
             initial.cols.into(),
@@ -332,8 +402,12 @@ async fn run_frames(
             },
             result = sizes.changed(), if !eof => {
                 if result.is_err() { break; }
+                // 变更内核列宽前先消化旧宽度已入队的 PTY 输出，再与 TIOCSWINSZ 同步更新。
+                drain_before_resize(local, &mut screen, output, &mut pending, &mut parsed, &mut eof);
                 let size = *sizes.borrow_and_update();
                 screen.resize(size.cols.into(), size.rows.into());
+                #[cfg(unix)]
+                resize_pty(&master, size);
             },
             _ = pace.due(), if screen.pending() => {
                 let reply = screen.expire_sync();
@@ -347,9 +421,8 @@ async fn run_frames(
 
 #[cfg(unix)]
 fn monitor_child(
-    master: Box<dyn MasterPty + Send>,
+    master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
     mut child: Box<dyn Child + Send + Sync>,
-    mut sizes: watch::Receiver<TerminalSize>,
     cancel: CancellationToken,
     exited: watch::Sender<bool>,
 ) {
@@ -358,21 +431,20 @@ fn monitor_child(
             break;
         }
         if cancel.is_cancelled() {
-            if let Some(group) = master.process_group_leader() {
-                // The PTY belongs to this child and has its own session.
-                // Notify the foreground job so it can terminate as well.
-                if group != unsafe { libc::getpgrp() } {
-                    unsafe {
-                        libc::kill(-group, libc::SIGHUP);
+            if let Ok(guard) = master.lock() {
+                if let Some(group) = guard.process_group_leader() {
+                    // The PTY belongs to this child and has its own session.
+                    // Notify the foreground job so it can terminate as well.
+                    if group != unsafe { libc::getpgrp() } {
+                        unsafe {
+                            libc::kill(-group, libc::SIGHUP);
+                        }
                     }
                 }
             }
             let _ = child.kill();
             let _ = child.wait();
             break;
-        }
-        if sizes.has_changed().unwrap_or(false) {
-            let _ = master.resize((*sizes.borrow_and_update()).into());
         }
         std::thread::sleep(Duration::from_millis(30));
     }

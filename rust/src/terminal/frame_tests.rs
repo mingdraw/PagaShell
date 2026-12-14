@@ -210,3 +210,140 @@ fn height_resize_preserves_rows_in_both_buffers_and_width_reflow_invalidates_ids
     core.resize(5, 5);
     assert!(core.frame().is_none(), "same dimensions must be a no-op");
 }
+
+fn grid_line_text(core: &TerminalCore, line: i32) -> String {
+    let row = &core.term.grid()[Line(line)];
+    let end = row
+        .into_iter()
+        .rposition(|c| c.c != ' ' || c.zerowidth().is_some_and(|z| !z.is_empty()))
+        .map_or(0, |i| i + 1);
+    row.into_iter().take(end).map(|c| c.c).collect()
+}
+
+#[test]
+fn narrowing_fresh_prompt_with_blank_bottom_keeps_prompt_out_of_history_and_cursor_on_prompt() {
+    let mut core = TerminalCore::new(120, 30, 100);
+    let mut mirror = Mirror::default();
+    let prompt_120 = concat!(
+        "zsh> ",
+        "                                                                                ",
+        "RIGHT_EDGE_PROMPT",
+    );
+    let write_prompt = |core: &mut TerminalCore, cols: usize| {
+        let right = "RIGHT_EDGE_PROMPT";
+        let left = "zsh> ";
+        let pad = cols - left.len() - right.len();
+        let bytes = format!(
+            "\r\x1b[J{left}{}{right}\r\x1b[{}C",
+            " ".repeat(pad),
+            left.len()
+        );
+        core.feed(bytes.as_bytes());
+    };
+    core.feed(format!("{prompt_120}\r\x1b[5C").as_bytes());
+    mirror.check(&mut core, "initial 120 cols");
+    assert_eq!(core.term.grid().history_size(), 0);
+
+    for cycle in 0..4 {
+        core.resize(80, 30);
+        mirror.check(&mut core, &format!("narrowed cycle {cycle}"));
+        assert_eq!(core.term.grid().history_size(), 0);
+        assert_eq!(
+            (
+                core.term.grid().cursor.point.line.0,
+                core.term.grid().cursor.point.column.0,
+            ),
+            (0, 5),
+            "cursor must remain on the top prompt line rather than wrapped RPROMPT row",
+        );
+        // Simulate SIGWINCH ZLE prompt redraw at 80 columns, then widen back.
+        write_prompt(&mut core, 80);
+        mirror.check(&mut core, &format!("zle redraw 80 cycle {cycle}"));
+
+        core.resize(120, 30);
+        mirror.check(&mut core, &format!("widened cycle {cycle}"));
+        assert_eq!(core.term.grid().history_size(), 0);
+        write_prompt(&mut core, 120);
+        mirror.check(&mut core, &format!("zle redraw 120 cycle {cycle}"));
+        assert!(grid_line_text(&core, 0).starts_with("zsh>"));
+        assert_eq!(grid_line_text(&core, 1), "");
+    }
+}
+
+#[test]
+fn narrowing_multiline_prompt_with_blank_bottom_keeps_all_lines_in_viewport() {
+    let mut core = TerminalCore::new(120, 20, 100);
+    let mut mirror = Mirror::default();
+    let spaces = " ".repeat(90);
+    let initial = format!("top-left{spaces}RIGHT\r\n%~> ");
+    core.feed(initial.as_bytes());
+    mirror.check(&mut core, "multiline prompt initial");
+    assert_eq!(
+        (
+            core.term.grid().cursor.point.line.0,
+            core.term.grid().cursor.point.column.0,
+        ),
+        (1, 4),
+    );
+
+    core.resize(80, 20);
+    mirror.check(&mut core, "multiline prompt narrowed");
+    assert_eq!(core.term.grid().history_size(), 0);
+    assert_eq!(
+        (
+            core.term.grid().cursor.point.line.0,
+            core.term.grid().cursor.point.column.0,
+        ),
+        (2, 4),
+    );
+
+    // Clear all 3 wrapped lines up to top line and redraw at 80 cols.
+    core.feed(b"\x1b[2A\r\x1b[Jclean-line1\r\n%~> ");
+    mirror.check(&mut core, "multiline prompt redrawn");
+    assert_eq!(core.term.grid().history_size(), 0);
+    assert_eq!(grid_line_text(&core, 0), "clean-line1");
+    assert_eq!(grid_line_text(&core, 1), "%~>");
+}
+
+#[test]
+fn narrowing_with_prior_history_never_pulls_old_scrollback_into_viewport() {
+    let mut core = TerminalCore::new(120, 20, 100);
+    let mut mirror = Mirror::default();
+    for i in 0..25 {
+        core.feed(format!("old-history-{i}\r\n").as_bytes());
+    }
+    // Clear screen while preserving prior history in scrollback, then print wide prompt.
+    core.feed(format!("\x1b[H\x1b[2Jzsh> {}RIGHT\r\x1b[5C", " ".repeat(100)).as_bytes());
+    mirror.check(&mut core, "after clear");
+    let history_before = core.term.grid().history_size();
+    assert!(history_before > 0);
+
+    core.resize(80, 20);
+    mirror.check(&mut core, "narrowed after clear");
+    assert_eq!(core.term.grid().history_size(), history_before);
+    assert!(grid_line_text(&core, 0).starts_with("zsh>"));
+    assert_eq!(
+        (
+            core.term.grid().cursor.point.line.0,
+            core.term.grid().cursor.point.column.0,
+        ),
+        (0, 5),
+    );
+}
+
+#[test]
+fn narrowing_without_history_or_without_blank_bottom_is_safe() {
+    let mut no_hist = TerminalCore::new(100, 10, 0);
+    let mut mirror = Mirror::default();
+    no_hist.feed(format!("a{}z", " ".repeat(90)).as_bytes());
+    mirror.check(&mut no_hist, "no-history initial");
+    no_hist.resize(60, 10);
+    mirror.check(&mut no_hist, "no-history narrowed");
+
+    let mut full = TerminalCore::new(100, 4, 20);
+    let mut full_mirror = Mirror::default();
+    full.feed(format!("l0\r\nl1\r\nl2\r\nl3{}Z", " ".repeat(80)).as_bytes());
+    full_mirror.check(&mut full, "full screen initial");
+    full.resize(60, 4);
+    full_mirror.check(&mut full, "full screen narrowed");
+}
