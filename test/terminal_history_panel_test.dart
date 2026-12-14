@@ -292,6 +292,7 @@ void main() {
     final searchFocus = FocusNode(debugLabel: 'history-search');
     addTearDown(searchFocus.dispose);
     final now = DateTime.now().toUtc();
+    final twoHoursAgo = now.subtract(const Duration(hours: 2));
     final source = _StubHistorySource(
       () async => TerminalHistorySnapshot(
         shell: 'fish',
@@ -303,7 +304,7 @@ void main() {
           ),
           TerminalHistoryEntry(
             command: 'kubectl get pods -A',
-            executedAt: now.subtract(const Duration(hours: 2)),
+            executedAt: twoHoursAgo,
             count: 7,
           ),
           const TerminalHistoryEntry(
@@ -334,7 +335,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('5 分钟前'), findsOneWidget);
-    expect(find.text('2 小时前'), findsOneWidget);
+    // 凌晨执行时，两小时前的命令按本地时间显示为「昨天 HH:mm」。
+    final local = twoHoursAgo.toLocal();
+    final hour = local.hour.toString().padLeft(2, '0');
+    final minute = local.minute.toString().padLeft(2, '0');
+    final expectedTime = local.day == now.toLocal().day
+        ? '2 小时前'
+        : '昨天 $hour:$minute';
+    expect(find.text(expectedTime), findsOneWidget);
     expect(find.text('×7'), findsOneWidget);
     expect(find.text('3 行'), findsOneWidget);
 
