@@ -179,6 +179,12 @@ class AppTerminalViewState extends State<AppTerminalView> {
     widget.focusNode.requestFocus();
   }
 
+  void _clearQuery() {
+    if (_query.text.isEmpty) return;
+    _query.clear();
+    _findFocus.requestFocus();
+  }
+
   void _clearFindResults() {
     _findTimer?.cancel();
     _findTimer = null;
@@ -726,138 +732,343 @@ class AppTerminalViewState extends State<AppTerminalView> {
       ],
     );
     return LayoutBuilder(
-      builder: (context, constraints) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (_finding)
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                8,
-                4,
-                widget.hasPaneControls
-                    ? 8 +
-                          AppTheme.terminalPaneControlsInset +
-                          AppTheme.terminalPaneControlsWidth
-                    : 8,
-                4,
-              ),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: shadcn.Theme(
-                  data: AppTheme.terminalTheme(context),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: math.max(0, constraints.maxHeight - 8) * .65,
-                      maxWidth: 440,
+      builder: (context, constraints) {
+        final rightInset = widget.hasPaneControls
+            ? 8.0 +
+                  AppTheme.terminalPaneControlsInset +
+                  AppTheme.terminalPaneControlsWidth
+            : 10.0;
+        final maxFindWidth = math.min(
+          420.0,
+          math.max(0.0, constraints.maxWidth - 8 - rightInset),
+        );
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            body,
+            if (_finding)
+              Positioned(
+                top: 8,
+                left: 8,
+                right: rightInset,
+                child: Align(
+                  alignment: Alignment.topRight,
+                  child: shadcn.Theme(
+                    data: AppTheme.terminalTheme(context),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: math.max(0.0, constraints.maxHeight - 16),
+                        maxWidth: 420,
+                      ),
+                      child: SingleChildScrollView(
+                        child: _findBar(availableWidth: maxFindWidth),
+                      ),
                     ),
-                    child: SingleChildScrollView(child: _findBar()),
                   ),
                 ),
               ),
-            ),
-          Expanded(child: body),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 
-  Widget _findBar() {
+  Widget _findBar({required double availableWidth}) {
     Widget option(
       String label,
       String text,
       bool selected,
       VoidCallback toggle,
-    ) => AppIconButton.text(
-      semanticLabel: label.tr,
-      tooltip: label.tr,
-      onPressed: toggle,
-      icon: Text(
-        text,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
-          color: selected
-              ? AppTheme.terminalSearchOption
-              : AppTheme.terminalMutedForeground,
-        ),
+    ) => DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected
+            ? AppTheme.terminalSearchOption.withValues(alpha: .16)
+            : const Color(0x00000000),
+        border: selected
+            ? Border.all(
+                color: AppTheme.terminalSearchOption.withValues(alpha: .42),
+              )
+            : null,
+        borderRadius: BorderRadius.circular(5),
       ),
-    );
-    Widget button(String label, AppIcons icon, VoidCallback? action) =>
-        AppIconButton(
-          semanticLabel: label.tr,
-          tooltip: label.tr,
-          onPressed: action,
-          icon: AppIcon(icon, size: 14),
-        );
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 440),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: AppTheme.terminalControlBackground,
-          border: Border.all(color: AppTheme.terminalSelectedBorder),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Focus(
-            canRequestFocus: false,
-            onKeyEvent: _findKey,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                shadcn.TextField(
-                  key: const ValueKey('terminal-find-input'),
-                  controller: _query,
-                  focusNode: _findFocus,
-                  smartDashesType: SmartDashesType.disabled,
-                  smartQuotesType: SmartQuotesType.disabled,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
-                  ),
-                  placeholder: Text('查找终端输出'.tr),
-                  onEditingComplete: () {},
+      child: ExcludeFocus(
+        child: SizedBox(
+          width: 26,
+          height: 22,
+          child: AppIconButton.text(
+            semanticLabel: label.tr,
+            tooltip: label.tr,
+            density: shadcn.ButtonDensity.compact,
+            onPressed: toggle,
+            icon: Center(
+              child: Text(
+                text,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? AppTheme.terminalSearchOption : null,
                 ),
-                Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 4,
-                  children: [
-                    option('区分大小写', 'Aa', _caseSensitive, () {
-                      setState(() => _caseSensitive = !_caseSensitive);
-                      _scheduleSearch(reveal: true);
-                    }),
-                    option('正则表达式', '.*', _regex, () {
-                      setState(() => _regex = !_regex);
-                      _scheduleSearch(reveal: true);
-                    }),
-                    if (_query.text.isNotEmpty)
-                      Text(
-                        _findError?.tr ??
-                            '${_matchIndex + 1}/${_matches.length}${_matches.length == terminalSearchLimit ? '+' : ''}',
-                        key: const ValueKey('terminal-find-count'),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: AppTheme.terminalForeground,
-                        ),
-                      ),
-                    button(
-                      '上一个匹配',
-                      AppIcons.chevronUp,
-                      _matches.isEmpty ? null : () => _stepMatch(-1),
-                    ),
-                    button(
-                      '下一个匹配',
-                      AppIcons.chevronDown,
-                      _matches.isEmpty ? null : () => _stepMatch(1),
-                    ),
-                    button('关闭查找', AppIcons.x, _hideFind),
-                  ],
-                ),
-              ],
+              ),
             ),
           ),
         ),
+      ),
+    );
+    Widget actionButton(
+      String label,
+      AppIcons icon,
+      VoidCallback? action, {
+      double iconSize = 14,
+    }) => ExcludeFocus(
+      child: SizedBox.square(
+        dimension: 22,
+        child: AppIconButton.text(
+          semanticLabel: label.tr,
+          tooltip: label.tr,
+          density: shadcn.ButtonDensity.compact,
+          onPressed: action,
+          icon: Center(
+            child: AppIcon(
+              icon,
+              size: iconSize,
+              color: action == null
+                  ? AppTheme.terminalMutedForeground.withValues(alpha: .4)
+                  : null,
+            ),
+          ),
+        ),
+      ),
+    );
+    final compact = availableWidth < 340;
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: _findKey,
+      child: ListenableBuilder(
+        listenable: Listenable.merge([_findFocus, _query]),
+        builder: (context, _) {
+          final theme = shadcn.Theme.of(context);
+          final borderlessTheme = theme.copyWith(
+            colorScheme: () =>
+                theme.colorScheme.copyWith(ring: () => const Color(0x00000000)),
+          );
+          final hasQuery = _query.text.isNotEmpty;
+          final error = _findError;
+          final borderColor = error != null
+              ? StatusColors.failed.withValues(alpha: .72)
+              : _findFocus.hasFocus
+              ? AppTheme.terminalSelectedBorder
+              : AppTheme.terminalBorder;
+          final searchIcon = Padding(
+            padding: const EdgeInsets.only(left: 2, right: 2),
+            child: AppIcon(
+              AppIcons.search,
+              size: 13,
+              color: error != null
+                  ? StatusColors.failed
+                  : AppTheme.terminalMutedForeground,
+            ),
+          );
+          final input = Expanded(
+            child: shadcn.TextField(
+              key: const ValueKey('terminal-find-input'),
+              controller: _query,
+              focusNode: _findFocus,
+              decoration: const BoxDecoration(),
+              smartDashesType: SmartDashesType.disabled,
+              smartQuotesType: SmartQuotesType.disabled,
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppTheme.terminalForeground,
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
+              placeholder: Text(
+                '查找终端输出'.tr,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.terminalMutedForeground,
+                ),
+              ),
+              onEditingComplete: () {},
+            ),
+          );
+          final clearButton = hasQuery
+              ? ExcludeFocus(
+                  child: SizedBox.square(
+                    dimension: 20,
+                    child: AppIconButton.text(
+                      key: const ValueKey('terminal-find-clear'),
+                      semanticLabel: '清空搜索'.tr,
+                      tooltip: '清空搜索'.tr,
+                      density: shadcn.ButtonDensity.compact,
+                      onPressed: _clearQuery,
+                      icon: const AppIcon(
+                        AppIcons.x,
+                        size: 11,
+                        color: AppTheme.terminalMutedForeground,
+                      ),
+                    ),
+                  ),
+                )
+              : null;
+          final caseOption = option('区分大小写', 'Aa', _caseSensitive, () {
+            setState(() => _caseSensitive = !_caseSensitive);
+            _scheduleSearch(reveal: true);
+            _findFocus.requestFocus();
+          });
+          final regexOption = option('正则表达式', '.*', _regex, () {
+            setState(() => _regex = !_regex);
+            _scheduleSearch(reveal: true);
+            _findFocus.requestFocus();
+          });
+          final showCount = hasQuery && error == null;
+          final countText = Text(
+            '${_matchIndex + 1}/${_matches.length}${_matches.length == terminalSearchLimit ? '+' : ''}',
+            key: const ValueKey('terminal-find-count'),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.fade,
+            style: TextStyle(
+              fontSize: 11,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: _matches.isEmpty
+                  ? StatusColors.failed
+                  : AppTheme.terminalMutedForeground,
+            ),
+          );
+          final divider = Container(
+            width: 1,
+            height: 14,
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            color: AppTheme.terminalBorder,
+          );
+          final prevButton = actionButton(
+            '上一个匹配',
+            AppIcons.chevronUp,
+            _matches.isEmpty
+                ? null
+                : () {
+                    _stepMatch(-1);
+                    _findFocus.requestFocus();
+                  },
+          );
+          final nextButton = actionButton(
+            '下一个匹配',
+            AppIcons.chevronDown,
+            _matches.isEmpty
+                ? null
+                : () {
+                    _stepMatch(1);
+                    _findFocus.requestFocus();
+                  },
+          );
+          final closeButton = actionButton(
+            '关闭查找',
+            AppIcons.x,
+            _hideFind,
+            iconSize: 13,
+          );
+          return shadcn.Theme(
+            data: borderlessTheme,
+            child: DecoratedBox(
+              key: const ValueKey('terminal-find-bar'),
+              decoration: BoxDecoration(
+                color: AppTheme.terminalControlBackground,
+                border: Border.all(color: borderColor),
+                borderRadius: BorderRadius.circular(8),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x66000000),
+                    blurRadius: 14,
+                    offset: Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (!compact)
+                      Row(
+                        children: [
+                          searchIcon,
+                          input,
+                          ?clearButton,
+                          const SizedBox(width: 2),
+                          caseOption,
+                          const SizedBox(width: 2),
+                          regexOption,
+                          if (showCount)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 6),
+                              child: countText,
+                            ),
+                          divider,
+                          prevButton,
+                          nextButton,
+                          closeButton,
+                        ],
+                      )
+                    else ...[
+                      Row(
+                        children: [
+                          searchIcon,
+                          input,
+                          ?clearButton,
+                          closeButton,
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          caseOption,
+                          const SizedBox(width: 4),
+                          regexOption,
+                          const SizedBox(width: 6),
+                          if (showCount)
+                            Expanded(child: countText)
+                          else
+                            const Spacer(),
+                          prevButton,
+                          nextButton,
+                        ],
+                      ),
+                    ],
+                    if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
+                        child: Row(
+                          children: [
+                            const AppIcon(
+                              AppIcons.circleAlert,
+                              size: 12,
+                              color: StatusColors.failed,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                error.tr,
+                                key: const ValueKey('terminal-find-count'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: StatusColors.failed,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

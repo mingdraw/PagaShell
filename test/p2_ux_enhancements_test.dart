@@ -503,6 +503,142 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('终端查找悬浮条不挤压终端高度，支持单行紧凑工具与窄分屏回退', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final terminal = Terminal()..writeText('hello world\r\nsecond line');
+    addTearDown(terminal.dispose);
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    final width = ValueNotifier<double>(600);
+    addTearDown(width.dispose);
+
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: ValueListenableBuilder<double>(
+            valueListenable: width,
+            builder: (context, paneWidth, _) => SizedBox(
+              width: paneWidth,
+              height: 420,
+              child: AppTerminalView(terminal, focusNode: focus, active: true),
+            ),
+          ),
+        ),
+      ),
+    );
+    focus.requestFocus();
+    await tester.pumpAndSettle();
+
+    final initialPaneRect = tester.getRect(find.byType(TerminalPane));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+
+    final findBar = find.byKey(const ValueKey('terminal-find-bar'));
+    expect(findBar, findsOneWidget);
+    expect(tester.getRect(find.byType(TerminalPane)), initialPaneRect);
+    expect(tester.getSize(findBar).height, lessThan(48));
+
+    final aaCenter = tester.getCenter(find.text('Aa'));
+    final aaButtonCenter = tester.getCenter(findAppIconButton('区分大小写'));
+    expect(aaCenter.dx, closeTo(aaButtonCenter.dx, 1.0));
+    expect(aaCenter.dy, closeTo(aaButtonCenter.dy, 1.0));
+
+    final regexCenter = tester.getCenter(find.text('.*'));
+    final regexButtonCenter = tester.getCenter(findAppIconButton('正则表达式'));
+    expect(regexCenter.dx, closeTo(regexButtonCenter.dx, 1.0));
+    expect(regexCenter.dy, closeTo(regexButtonCenter.dy, 1.0));
+
+    final search = find.byKey(const ValueKey('terminal-find-input'));
+    final clear = find.byKey(const ValueKey('terminal-find-clear'));
+    expect(clear, findsNothing);
+
+    await tester.enterText(search, 'hello');
+    await tester.pumpAndSettle();
+    expect(clear, findsOneWidget);
+
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    final editor = tester.widget<EditableText>(
+      find.descendant(of: search, matching: find.byType(EditableText)),
+    );
+    expect(editor.controller.text, isEmpty);
+    expect(editor.focusNode.hasFocus, isTrue);
+    expect(clear, findsNothing);
+
+    // 点击筛选按钮不抢占输入框焦点，也不使用 Ghost 背景叠色或焦点框。
+    final aaButton = tester.widget<shadcn.IconButton>(
+      find.descendant(
+        of: findAppIconButton('区分大小写'),
+        matching: find.byType(shadcn.IconButton),
+      ),
+    );
+    expect(aaButton.variance, shadcn.ButtonVariance.text);
+    final regexButton = tester.widget<shadcn.IconButton>(
+      find.descendant(
+        of: findAppIconButton('正则表达式'),
+        matching: find.byType(shadcn.IconButton),
+      ),
+    );
+    expect(regexButton.variance, shadcn.ButtonVariance.text);
+
+    await tester.tap(findAppIconButton('区分大小写'));
+    await tester.pumpAndSettle();
+    expect(editor.focusNode.hasFocus, isTrue);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(findAppIconButton('区分大小写')));
+    await tester.pump();
+    expect(
+      tester.getCenter(find.text('Aa')).dx,
+      closeTo(tester.getCenter(findAppIconButton('区分大小写')).dx, 1.0),
+    );
+    expect(
+      tester.getCenter(find.text('Aa')).dy,
+      closeTo(tester.getCenter(findAppIconButton('区分大小写')).dy, 1.0),
+    );
+
+    // 切换到正则模式并输入非法正则，应独立一行提示错误。
+    await tester.tap(findAppIconButton('正则表达式'));
+    await tester.pump();
+    expect(editor.focusNode.hasFocus, isTrue);
+    expect(
+      tester.getCenter(find.text('.*')).dx,
+      closeTo(tester.getCenter(findAppIconButton('正则表达式')).dx, 1.0),
+    );
+    expect(
+      tester.getCenter(find.text('.*')).dy,
+      closeTo(tester.getCenter(findAppIconButton('正则表达式')).dy, 1.0),
+    );
+    await mouse.moveTo(const Offset(500, 500));
+    await tester.pump();
+    await tester.enterText(search, '[');
+    await tester.pump(const Duration(milliseconds: 170));
+    for (var i = 0; i < 50 && find.text('正则表达式无效').evaluate().isEmpty; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('terminal-find-count')), findsOneWidget);
+    expect(find.text('正则表达式无效'), findsOneWidget);
+
+    // 窄分屏宽度回退双行展示且不溢出。
+    width.value = 240;
+    await tester.pumpAndSettle();
+    expect(findBar, findsOneWidget);
+    expect(tester.getSize(findBar).width, lessThanOrEqualTo(240));
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('终端链接仅在主修饰键点击时打开，忽略句末标点', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
