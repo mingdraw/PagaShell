@@ -1,10 +1,14 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 
 import '../../domain/entities/proxy_config.dart';
+import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
+import 'desktop_proxy_tun.dart';
 import 'linux_system_proxy.dart';
+import 'mac_network_session.dart';
 import 'system_proxy_backend.dart';
 
 /// One owner for the entire app, including concurrent starts on different gateways.
@@ -34,7 +38,7 @@ class DesktopSystemProxy implements SystemProxy {
   );
 }
 
-class _DesktopProxyLease implements SystemProxyLease {
+class _DesktopProxyLease implements TunAwareSystemProxyLease {
   _DesktopProxyLease(this.service, this.id, this.config);
   final DesktopSystemProxy service;
   final String id;
@@ -42,6 +46,7 @@ class _DesktopProxyLease implements SystemProxyLease {
   Future<void>? _enabling;
   Future<void>? _restoring;
   UpstreamProxyConfig? _chainedUpstream;
+  MacNetworkSession? _networkSession;
   bool _released = false;
 
   @override
@@ -50,13 +55,31 @@ class _DesktopProxyLease implements SystemProxyLease {
   @override
   Future<void> enable() => _enabling ??= _enable();
 
-  Future<void> _enable() async {
+  @override
+  Future<void> enableWithTun(ProxyTunLease pendingTun) =>
+      _enabling ??= _enable(pendingTun);
+
+  Future<void> _enable([ProxyTunLease? pendingTun]) async {
     if (_released || service._owner != null) {
       throw const SystemProxyException('系统代理已被占用，请先停止其他代理或取消自动设置');
     }
     service._owner = this;
     // Keep ownership even on failure: restore must handle partial platform writes.
-    _chainedUpstream = await service._backend.enable(id, config);
+    final backend = service._backend;
+    if (backend is NativeSystemProxy && pendingTun is DesktopTunLease) {
+      final session = _networkSession = pendingTun.prepareNetworkSession();
+      if (session != null) {
+        final result = await session.prepare(backend._portArgs(config));
+        if (result.startsWith('proxy_')) {
+          throw NativeSystemProxy._mapError(PlatformException(code: result));
+        }
+        _chainedUpstream = NativeSystemProxy.parseUpstreamResult(
+          jsonDecode(result),
+        );
+        return;
+      }
+    }
+    _chainedUpstream = await backend.enable(id, config);
   }
 
   @override
@@ -80,7 +103,12 @@ class _DesktopProxyLease implements SystemProxyLease {
     }
     if (identical(service._owner, this)) {
       try {
-        await service._backend.restore(id);
+        final session = _networkSession;
+        if (session == null) {
+          await service._backend.restore(id);
+        } else if (!await session.restore()) {
+          await (service._backend as NativeSystemProxy)._verifyReleased(config);
+        }
       } on SystemProxyException {
         rethrow;
       } on Object {
@@ -98,6 +126,16 @@ class NativeSystemProxy implements SystemProxyBackend {
     this._channel = const MethodChannel('pagashell/system_proxy'),
   });
   final MethodChannel _channel;
+
+  Future<void> _verifyReleased(ProxyConfig config) async {
+    final released = await _channel.invokeMethod<bool>(
+      'verifyReleased',
+      _portArgs(config),
+    );
+    if (released != true) {
+      throw const SystemProxyException('系统代理配置已被部分修改，请在系统设置中移除本应用代理后重试停止');
+    }
+  }
 
   static SystemProxyException _mapError(PlatformException error) =>
       SystemProxyException(switch (error.code) {

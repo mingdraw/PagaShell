@@ -945,7 +945,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(15));
 
-    // 启动运行后通过批量编辑一次性替换规则，应直接校验错误、去重并热更新。
+    // 运行中批量编辑不能移除已生效的规则，但可以追加和去重。
     await tester.tap(find.text('启动代理'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('proxy-batch-rules')));
@@ -967,22 +967,29 @@ void main() {
       '# 常用内网\n10.74.20.125\n*.sslip.io\napi.internal.test\ndev.*\n*SSLIP.IO\nAPI.INTERNAL.TEST\n',
     );
     await tester.tap(find.byKey(const ValueKey('proxy-batch-apply')));
+    await tester.pumpAndSettle();
+    expect(find.text('请先停用网关或停止代理再移除规则'), findsOneWidget);
+    expect(engine.proxies.single.reloadedConfigs, isEmpty);
+    await tester.enterText(
+      editor,
+      editorText.replaceFirst('*.apps.sslip.io', '*.replaced.test'),
+    );
+    await tester.tap(find.byKey(const ValueKey('proxy-batch-apply')));
+    await tester.pumpAndSettle();
+    expect(find.text('请先停用网关或停止代理再移除规则'), findsOneWidget);
+    expect(engine.proxies.single.reloadedConfigs, isEmpty);
+    await tester.enterText(
+      editor,
+      '$editorText\n*.new-service.test\n*.NEW-SERVICE.TEST',
+    );
+    await tester.tap(find.byKey(const ValueKey('proxy-batch-apply')));
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('proxy-batch-editor')), findsNothing);
-    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(4));
-    expect(engine.proxies.single.reloadedConfigs.last.rules, hasLength(4));
-    expect(
-      engine.proxies.single.reloadedConfigs.last.rules
-          .map((r) => (r.type, r.value))
-          .toList(),
-      [
-        (ProxyRuleType.ip, '10.74.20.125'),
-        (ProxyRuleType.domainSuffix, 'sslip.io'),
-        (ProxyRuleType.domainExact, 'api.internal.test'),
-        (ProxyRuleType.domainPrefix, 'dev.'),
-      ],
-    );
+    expect(find.byKey(const ValueKey('proxy-rule-value')), findsNWidgets(16));
+    final updated = engine.proxies.single.reloadedConfigs.last.rules;
+    expect(updated, hasLength(16));
+    expect(updated.last.value, 'new-service.test');
     expect(tester.takeException(), isNull);
     await sessions.closeAll();
     await tester.pumpAndSettle();
@@ -1397,7 +1404,7 @@ void main() {
     expect(tester.widget<shadcn.Checkbox>(toggle).onChanged, isNull);
     await capture(tester, 'proxy-virtual-adapter-install');
     final help = find.byKey(const ValueKey('proxy-tun-help'));
-    const helpText = '虚拟网卡模式将接替系统全部流量';
+    const helpText = '虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理';
     expect(find.text(helpText), findsNothing);
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);

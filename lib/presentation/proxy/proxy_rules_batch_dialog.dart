@@ -9,9 +9,14 @@ import '../navigation/app_navigation.dart';
 import '../theme/app_theme.dart';
 
 class ProxyRulesBatchDialog extends StatefulWidget {
-  const ProxyRulesBatchDialog({required this.rules, super.key});
+  const ProxyRulesBatchDialog({
+    required this.rules,
+    this.active = const [],
+    super.key,
+  });
 
   final List<ProxyRule> rules;
+  final List<ProxyRule> active;
 
   @override
   State<ProxyRulesBatchDialog> createState() => _ProxyRulesBatchDialogState();
@@ -44,7 +49,10 @@ class _ProxyRulesBatchDialogState extends State<ProxyRulesBatchDialog> {
   void _apply() {
     try {
       final parsed = parseProxyRulesBatch(_controller.text);
+      ProxyRule.checkRemoval(widget.active, parsed, batch: true);
       AppNavigation.closeDialog<List<ProxyRule>>(result: parsed);
+    } on StateError catch (error) {
+      setState(() => _error = error.message.tr);
     } on ProxyRuleBatchException catch (error) {
       setState(() {
         _error = '第 @line 行：@reason'.trParams({

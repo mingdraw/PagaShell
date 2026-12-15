@@ -81,7 +81,7 @@ Widget proxyOptions(
           color: shadcn.Theme.of(context).colorScheme.mutedForeground,
         )
       : null;
-  final hint = '虚拟网卡模式将接替系统全部流量'.tr;
+  final hint = '虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理'.tr;
   final iconSize = global ? 14.0 : 16.0;
   Widget progress([double size = 13]) => SizedBox.square(
     dimension: size,
@@ -129,13 +129,9 @@ Widget proxyOptions(
           ),
           if (tunBusy) progress(),
           shadcn.Tooltip(
-            key: global ? null : const ValueKey('proxy-tun-help'),
+            key: ValueKey(global ? 'global-proxy-tun-help' : 'proxy-tun-help'),
             tooltip: (_) => shadcn.TooltipContainer(child: Text(hint)),
-            child: AppIcon(
-              AppIcons.circleHelp,
-              size: 14,
-              semanticLabel: global ? null : hint,
-            ),
+            child: AppIcon(AppIcons.circleHelp, size: 14, semanticLabel: hint),
           ),
         ],
       ),

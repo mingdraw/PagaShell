@@ -140,6 +140,18 @@ async fn tunnel(port: u16, target: &str) -> TcpStream {
     socket
 }
 
+async fn adapter_tunnel(port: u16, target: &str, route: &str) -> (TcpStream, String) {
+    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let request = format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{ADAPTER_ROUTE_HEADER}: {route}\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let reply = header(&mut socket).await;
+    (socket, reply)
+}
+
 async fn socks_connect(port: u16, host: &str, target_port: u16) -> TcpStream {
     let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
@@ -1305,6 +1317,124 @@ async fn proxy_chains_to_socks5_upstream() {
 }
 
 #[tokio::test]
+async fn gateway_only_requests_fail_closed_on_stale_rules_disabled_tun_and_tcp_only_replies() {
+    let (direct, mut connections) = echo(false).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = unavailable_page(server.local_addr().unwrap().port());
+    let proxy_port = port().await;
+    for tun in [false, true] {
+        let settings = json!({
+            "mode": "rule", "httpPort": proxy_port, "httpsPort": proxy_port, "tunActive": tun,
+            "rules": [{"type":"domainSuffix", "value":"office.test"}]
+        });
+        let proxy = start(&settings.to_string(), None, Some(gateway.clone()))
+            .await
+            .unwrap();
+        for route in ["gateway", "udp"] {
+            let response = adapter_tunnel(proxy_port, &direct.address.to_string(), route)
+                .await
+                .1;
+            assert!(response.starts_with("HTTP/1.1 502"));
+            assert!(connections.try_recv().is_err());
+        }
+        if !tun {
+            let response = adapter_tunnel(proxy_port, "git.office.test:443", "udp")
+                .await
+                .1;
+            assert!(response.starts_with("HTTP/1.1 502"));
+        } else {
+            let old_peer = async {
+                let (mut peer, _) = server.accept().await.unwrap();
+                let mut buf = vec![0; peer.read_u32().await.unwrap() as usize];
+                peer.read_exact(&mut buf).await.unwrap();
+                let request: Value = serde_json::from_slice(&buf).unwrap();
+                assert_eq!(request["kind"], "openUdp");
+                assert_eq!(request["host"], "git.office.test");
+                let reply = br#"{"version":1,"kind":"ready"}"#;
+                peer.write_u32(reply.len() as u32).await.unwrap();
+                peer.write_all(reply).await.unwrap();
+                assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+            };
+            let (_, (_, response)) = tokio::join!(
+                old_peer,
+                adapter_tunnel(proxy_port, "git.office.test:443", "udp")
+            );
+            assert!(response.starts_with("HTTP/1.1 502"));
+        }
+        proxy.stop().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PAGAGATEWAY_BIN with Page UDP support"]
+async fn proxy_page_relay_udp_over_tls_and_plain_tcp_survives_gateway_toggle() {
+    for tls in [false, true] {
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        let (echo, _) = echo(false).await;
+        let relay =
+            crate::page::GoRelay::start_with_udp(&[echo.address.port()], &[address.port()], tls)
+                .await;
+        let proxy_port = port().await;
+        let cfg = json!({
+            "mode": "rule", "httpPort": proxy_port, "httpsPort": proxy_port, "tunActive":true,
+            "gateways": [{"id":"office","rules":[{"type":"ip","value":"127.0.0.1"}]}]
+        })
+        .to_string();
+        let bind = ProxyGatewayBinding {
+            gateway_id: "office".into(),
+            ssh_gateway_id: None,
+            page_gateway: Some(relay.gateway.clone()),
+        };
+        let proxy = start_multi(&cfg, vec![bind.clone()]).await.unwrap();
+        assert!(adapter_tunnel(proxy_port, "127.0.0.1:1", "udp")
+            .await
+            .1
+            .starts_with("HTTP/1.1 502"));
+        for _ in 0..2 {
+            let (mut conn, response) =
+                adapter_tunnel(proxy_port, &address.to_string(), "udp").await;
+            assert!(
+                response.starts_with("HTTP/1.1 200")
+                    && response.contains("x-pagashell-adapter-route: udp"),
+                "{response}"
+            );
+            let mut source = None;
+            timeout(Duration::from_secs(4), async {
+                let mut buf = vec![0; 65535];
+                for n in [0, 1350, 4096, 65507, 1] {
+                    let data = vec![n as u8; n];
+                    conn.write_u16(n as u16).await.unwrap();
+                    conn.write_all(&data).await.unwrap();
+                    let (received, peer) = target.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..received], &data);
+                    assert_eq!(*source.get_or_insert(peer), peer);
+                    let reply = &data[..n.min(4096)];
+                    target.send_to(reply, peer).await.unwrap();
+                    assert_eq!(usize::from(conn.read_u16().await.unwrap()), reply.len());
+                    conn.read_exact(&mut buf[..reply.len()]).await.unwrap();
+                    assert_eq!(&buf[..reply.len()], reply);
+                }
+                proxy.update_routes(&cfg, vec![]).await.unwrap();
+                assert!(matches!(conn.read(&mut [0; 1]).await, Ok(0) | Err(_)));
+            })
+            .await
+            .expect("Page UDP transfer or gateway shutdown stalled");
+            assert!(adapter_tunnel(proxy_port, &address.to_string(), "udp")
+                .await
+                .1
+                .starts_with("HTTP/1.1 502"));
+            proxy.update_routes(&cfg, vec![bind.clone()]).await.unwrap();
+            let (mut tcp, response) =
+                adapter_tunnel(proxy_port, &echo.address.to_string(), "gateway").await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            echo_bytes(&mut tcp).await;
+        }
+        proxy.stop().await;
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires PAGAGATEWAY_BIN pointing to the Go relay binary"]
 async fn proxy_page_relay_http_connect_and_socks_work_over_tls_and_plain_tcp() {
     for tls in [true, false] {
@@ -1312,6 +1442,19 @@ async fn proxy_page_relay_http_connect_and_socks_work_over_tls_and_plain_tcp() {
         let (origin, mut requests) = origin().await;
         let relay =
             crate::page::GoRelay::start(&[echo.address.port(), origin.address.port()], tls).await;
+        // This fixture also runs against earlier Server and Client releases.
+        // A UDP request must be rejected without opening the allowed TCP target
+        // or disrupting the following HTTP, CONNECT and SOCKS5 connections.
+        let connector = PageConnector::new(relay.gateway.clone()).unwrap();
+        let result = connector
+            .connect_target(
+                "127.0.0.1",
+                echo.address.port(),
+                Instant::now() + Duration::from_secs(3),
+                TargetProtocol::Udp,
+            )
+            .await;
+        assert!(matches!(result, Err(ref e) if e.to_string().contains("未启用 UDP")));
         let port = port().await;
         let proxy = start(
             &config(port, "global", json!([])),
@@ -1433,6 +1576,68 @@ async fn http_get_full(port: u16, target: &str) -> String {
         .unwrap()
         .unwrap();
     out
+}
+
+#[tokio::test]
+async fn tun_rule_mode_restores_last_page_gateway_after_unchecking_it() {
+    let (_relay, mut page) = start_tagged_page_relay("page").await;
+    page.server_host = "gateway.public.test".into();
+    let binding = ProxyGatewayBinding {
+        gateway_id: "page".into(),
+        ssh_gateway_id: None,
+        page_gateway: Some(page),
+    };
+    let proxy_port = port().await;
+    let mut config = json!({
+        "mode": "rule",
+        "httpEnabled": true,
+        "httpPort": proxy_port,
+        "httpsEnabled": true,
+        "httpsPort": proxy_port,
+        "socks5Enabled": true,
+        "socks5Port": proxy_port,
+        "tunActive": true,
+        "tunControlAddresses": {"gateway.public.test": ["127.0.0.1"]},
+        "gateways": [{
+            "id": "page",
+            "rules": [
+                {"type": "domainSuffix", "value": "alpha.test"},
+                {"type": "domainSuffix", "value": "beta.test"},
+                {"type": "ip", "value": "10.74.20.125"}
+            ]
+        }]
+    });
+    let enabled = config.to_string();
+    let proxy = start_multi(&enabled, vec![binding.clone()]).await.unwrap();
+    let target = "gitlab.beta.test:443";
+    let mut old = tunnel(proxy_port, target).await;
+    proxy.update_routes(&enabled, vec![]).await.unwrap();
+    let closed = timeout(Duration::from_secs(2), old.read(&mut [0; 1]))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    assert!(http_request(proxy_port, "gitlab.beta.test:80")
+        .await
+        .starts_with("HTTP/1.1 502"));
+    config["gateways"] = json!([]);
+    config["tunControlAddresses"] = json!({});
+    proxy
+        .update_routes(&config.to_string(), vec![])
+        .await
+        .unwrap();
+    proxy.update_routes(&enabled, vec![binding]).await.unwrap();
+    let mut new = tunnel(proxy_port, target).await;
+    new.write_all(b"ok").await.unwrap();
+    let mut reply = [0; 7];
+    timeout(Duration::from_secs(2), new.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"page:ok");
+    assert!(http_get_full(proxy_port, "10.74.20.125:80")
+        .await
+        .ends_with("page"));
+    proxy.stop().await;
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -260,6 +261,38 @@ void main() {
       sessions: Get.find<SessionController>(),
     );
   }
+
+  testWidgets('切换分流模式和系统代理串联选项后，虚拟网卡提示保持一致', (tester) async {
+    final env = await pumpApp(tester);
+    await env.globalProxy.addGateway('gw-a');
+    env.sessions.openGlobalDynamicProxy();
+    await tester.pumpAndSettle();
+    final help = find.byKey(const ValueKey('global-proxy-tun-help'));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    Future<void> checkHint() async {
+      await mouse.moveTo(tester.getCenter(help));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理'), findsOneWidget);
+      await mouse.moveTo(Offset.zero);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+    }
+
+    await checkHint();
+    await tester.tap(find.byKey(const ValueKey('global-proxy-system-toggle')));
+    await tester.pumpAndSettle();
+    await checkHint();
+    await tester.tap(find.byKey(const ValueKey('global-proxy-chain-toggle')));
+    await tester.pumpAndSettle();
+    await checkHint();
+    await tester.tap(find.byKey(const ValueKey('global-proxy-mode-global')));
+    await tester.pumpAndSettle();
+    await checkHint();
+  });
 
   testWidgets('输入仅刷新当前规则，保存保留焦点并继续处理校验和筛选', (tester) async {
     final env = await pumpApp(tester);
@@ -685,10 +718,29 @@ void main() {
       ['gw-b', 'gw-a'],
     );
 
-    // 运行中点击移出按钮将 gw-b 移出动态代理中心，触发虚拟网卡 reconfigure，且侧栏网关保留。
-    await tester.tap(find.byKey(const ValueKey('global-proxy-gw-remove-gw-b')));
+    // 活跃的网关与已生效的规则没有移出入口。停用后才可确认移出。
+    final remove = find.byKey(const ValueKey('global-proxy-gw-remove-gw-b'));
+    final removeRule = find.byKey(
+      const ValueKey('global-proxy-rule-remove-gw-b-0'),
+    );
+    expect(remove, findsNothing);
+    expect(removeRule, findsNothing);
+    await tester.tap(find.byKey(const ValueKey('global-proxy-gw-toggle-gw-b')));
     await tester.pumpAndSettle();
-    expect(env.tun.reconfigureCount, greaterThanOrEqualTo(1));
+    expect(removeRule, findsOneWidget);
+    final reconfigures = env.tun.reconfigureCount;
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    expect(find.text('将移除此网关的代理规则，侧栏中的网关会保留。'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-card-remove-cancel')));
+    await tester.pumpAndSettle();
+    expect(env.globalProxy.rulesOf('gw-b'), hasLength(2));
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-card-remove-confirm')));
+    await tester.pumpAndSettle();
+    expect(remove, findsNothing);
+    expect(env.tun.reconfigureCount, reconfigures);
     expect(
       env.engine.activeSession!.latestRoutes.map((r) => r.gatewayId).toList(),
       ['gw-a'],

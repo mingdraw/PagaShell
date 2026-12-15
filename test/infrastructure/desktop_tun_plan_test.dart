@@ -12,6 +12,29 @@ ProxyConfig config(List<ProxyRule> rules) => ProxyConfig(
 );
 
 void main() {
+  test('只开启规则分流网卡时才沿用原网络和手动代理例外', () {
+    for (final global in [true, false]) {
+      for (final system in [true, false]) {
+        final config = ProxyConfig(
+          mode: global ? ProxyMode.global : ProxyMode.rule,
+          autoSystemProxy: system,
+          tunEnabled: true,
+        );
+        final single = DesktopTunPlan.fromConfig(config, exactDns: false);
+        final multi = DesktopTunPlan.fromSpec(
+          TunRoutingSpec(
+            port: 18080,
+            global: global,
+            systemProxyEnabled: system,
+          ),
+          exactDns: false,
+        );
+        expect(single.standaloneRules, !global && !system);
+        expect(multi.standaloneRules, single.standaloneRules);
+      }
+    }
+  });
+
   test('旧配置默认关闭，保存 TUN 偏好但不发送给 Rust', () {
     final old = ProxyConfig.fromJson({});
     expect(old.tunEnabled, isFalse);

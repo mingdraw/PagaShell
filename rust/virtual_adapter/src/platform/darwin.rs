@@ -255,28 +255,53 @@ pub fn bind_original_socket(sock: &Socket, iface: &NetInterface, ipv6: bool) -> 
     Ok(())
 }
 
+// Match domain and server within the same scutil resolver, never across blocks.
+fn scoped_resolvers(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    text.split("resolver #").filter_map(|block| {
+        let mut domain = None;
+        let mut server = None;
+        for line in block.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            match key.trim() {
+                "domain" => domain = value.split_whitespace().next(),
+                "nameserver[0]" => server = value.split_whitespace().next(),
+                _ => {}
+            }
+        }
+        Some((domain?.trim_end_matches('.'), server))
+    })
+}
+
 pub async fn check_dns(plan: &Plan, probe: &str, limit: Duration) -> Result<()> {
-    let output = run_unix_command(limit, "/usr/sbin/scutil", &["--dns"]).await?;
-    let text = String::from_utf8_lossy(&output);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("domain") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix(':') else {
-            continue;
-        };
-        let Some(existing) = rest.split_whitespace().next() else {
-            continue;
-        };
-        if dns_overlap(existing, probe)
-            || plan.suffix.iter().any(|name| dns_overlap(existing, name))
-        {
+    let deadline = Instant::now() + limit.min(Duration::from_secs(2));
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let output = run_unix_command(rem, "/usr/sbin/scutil", &["--dns"]).await?;
+        let text = String::from_utf8_lossy(&output);
+        let mut pending = false;
+        for (existing, server) in scoped_resolvers(&text) {
+            if !dns_overlap(existing, probe)
+                && !plan.suffix.iter().any(|name| dns_overlap(existing, name))
+            {
+                continue;
+            }
+            // A just-removed resolver can still appear in SystemConfiguration.
+            // Never ignore a conflict or overwrite a resolver owned by another app.
+            if !ADDRESS_SETS.iter().any(|a| Some(a.dns) == server) {
+                bail!("a resolver already handles the domain");
+            }
+            pending = true;
+        }
+        if !pending {
+            return Ok(());
+        }
+        if Instant::now() + Duration::from_millis(100) >= deadline {
             bail!("a resolver already handles the domain");
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 pub struct DnsUndo {
@@ -342,14 +367,7 @@ pub async fn configure_dns(
             continue;
         }
         let path = dir.join(&domain);
-        let write_result = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&path)
-            .and_then(|mut f| f.write_all(content.as_bytes()));
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&path);
+        if let Err(err) = create_resolver(&path, &content) {
             return (
                 Some(DnsUndo {
                     files,
@@ -371,12 +389,24 @@ pub async fn configure_dns(
     )
 }
 
+fn create_resolver(path: &Path, content: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(path)?;
+    file.write_all(content.as_bytes()).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
 fn resolver_content(probe: &str, dns: &str) -> String {
     format!("# PagaShell TUN {probe}\nnameserver {dns}\n")
 }
 
 pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
+    crate::mac_proxy::clear_exceptions().await?;
     if plan.has_dns() {
         let probe = plan.probe_domain();
         for domain in plan.resolver_domains(&probe) {
@@ -441,9 +471,33 @@ pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
     Ok(())
 }
 
-pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
+fn resolvers_ready(text: &str, domains: &[String], dns: &str) -> bool {
+    let mut missing: HashSet<_> = domains.iter().map(String::as_str).collect();
+    for (domain, server) in scoped_resolvers(text) {
+        if server == Some(dns) {
+            missing.remove(domain);
+        }
+    }
+    missing.is_empty()
+}
+
+pub async fn verify_dns(
+    probe: &str,
+    fake: IpNet,
+    limit: Duration,
+    domains: &[String],
+    dns: &str,
+) -> bool {
+    // A cached reply for the first suffix is insufficient after a quick toggle.
+    let deadline = Instant::now() + limit;
+    let Ok(output) = run_unix_command(limit, "/usr/sbin/scutil", &["--dns"]).await else {
+        return false;
+    };
+    if !resolvers_ready(&String::from_utf8_lossy(&output), domains, dns) {
+        return false;
+    }
     match run_unix_command(
-        limit,
+        deadline.saturating_duration_since(Instant::now()),
         "/usr/bin/dscacheutil",
         &["-q", "host", "-a", "name", probe],
     )
@@ -451,5 +505,36 @@ pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
     {
         Ok(output) => contains_address(&String::from_utf8_lossy(&output), fake),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_requires_every_suffix_on_the_current_adapter() {
+        let domains = vec!["alpha.test".to_string(), "beta.test".to_string()];
+        let dns = ADDRESS_SETS[0].dns;
+        let first = format!("resolver #2\n  domain   : alpha.test\n  nameserver[0] : {dns}\n");
+        assert!(!resolvers_ready(&first, &domains, dns));
+        let second = "resolver #3\n  domain   : beta.test.\n  nameserver[0] : ";
+        let wrong = format!("{first}{second}192.0.2.5\nresolver #4\n  nameserver[0] : {dns}\n");
+        assert!(!resolvers_ready(&wrong, &domains, dns));
+        assert!(resolvers_ready(
+            &format!("{first}{second}{dns}\n"),
+            &domains,
+            dns
+        ));
+    }
+
+    #[test]
+    fn existing_resolver_is_not_removed_when_creation_fails() {
+        let path = std::env::temp_dir().join(format!("pagashell-resolver-{}", std::process::id()));
+        create_resolver(&path, "existing").unwrap();
+        let result = create_resolver(&path, "replacement");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
+        fs::remove_file(path).unwrap();
     }
 }

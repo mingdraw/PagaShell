@@ -136,18 +136,16 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     );
   }
 
-  void _handleRemoveService(String hostId) {
-    unawaited(
-      _runAction(() async {
-        await _controller.removeService(hostId);
-        if (mounted) {
-          setState(() {
-            _expandedServices.remove(hostId);
-            if (_revealedHostId == hostId) _revealedHostId = null;
-          });
-        }
-      }),
-    );
+  Future<void> _handleRemoveService(Host host) async {
+    if (!await confirmHostCardRemoval(host, gateway: false) || !mounted) return;
+    await _runAction(() async {
+      await _controller.removeService(host.id);
+      if (!mounted) return;
+      setState(() {
+        _expandedServices.remove(host.id);
+        if (_revealedHostId == host.id) _revealedHostId = null;
+      });
+    });
   }
 
   void _moveService(String draggedId, String targetId, {required bool after}) {
@@ -303,7 +301,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                 _controller.confirmHostKey(host.id, trust: trust),
             onClearHostKeyAndRetry: () =>
                 _runAction(() => _controller.clearHostKeyAndRetry(host.id)),
-            onRemove: () => _handleRemoveService(host.id),
+            onRemove: () => unawaited(_handleRemoveService(host)),
             onDragStarted: () => setState(() => _draggingHostId = host.id),
             onDragEnded: () {
               if (mounted && _draggingHostId == host.id) {
@@ -1072,12 +1070,15 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                     child: Text('启动转发'.tr),
                   ),
                 const SizedBox(width: 4),
-                AppIconButton(
-                  key: ValueKey('global-forward-svc-remove-${widget.host.id}'),
-                  icon: const AppIcon(AppIcons.x, size: 14),
-                  tooltip: (editable ? '移出端口转发' : '请先停止端口转发后再移出服务').tr,
-                  onPressed: editable ? widget.onRemove : null,
-                ),
+                if (editable)
+                  AppIconButton(
+                    key: ValueKey(
+                      'global-forward-svc-remove-${widget.host.id}',
+                    ),
+                    icon: const AppIcon(AppIcons.x, size: 14),
+                    tooltip: '移出端口转发'.tr,
+                    onPressed: widget.onRemove,
+                  ),
                 AppIconButton(
                   key: ValueKey('global-forward-svc-expand-${widget.host.id}'),
                   icon: AppIcon(

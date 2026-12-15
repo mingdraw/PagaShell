@@ -3,6 +3,8 @@ mod dns;
 #[cfg(windows)]
 mod elevation;
 mod install;
+#[cfg(target_os = "macos")]
+mod mac_proxy;
 mod packet;
 mod platform;
 mod tun_device;
@@ -82,7 +84,13 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(_) => return ExitCode::FAILURE,
     };
-    let res = runtime.block_on(run(&args[1..]));
+    let res = runtime.block_on(async {
+        #[cfg(target_os = "macos")]
+        if args.get(1).map(String::as_str) == Some("mac-network") {
+            return mac_proxy::run_combined(&args[2..]).await;
+        }
+        run(&args[1..]).await
+    });
     runtime.shutdown_timeout(Duration::from_millis(500));
     if res.is_ok() {
         ExitCode::SUCCESS
@@ -92,6 +100,8 @@ fn main() -> ExitCode {
 }
 
 struct ActiveResources {
+    #[cfg(target_os = "macos")]
+    proxy_exceptions: bool,
     undo_dns: Option<DnsUndo>,
     undo_routes: Option<RouteUndo>,
     stack: Option<StackHandle>,
@@ -103,6 +113,8 @@ struct ActiveResources {
 impl ActiveResources {
     fn new() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            proxy_exceptions: false,
             undo_dns: None,
             undo_routes: None,
             stack: None,
@@ -114,6 +126,11 @@ impl ActiveResources {
 
     async fn rollback(&mut self) -> Result<()> {
         let limit = Duration::from_secs(10);
+        #[cfg(target_os = "macos")]
+        if self.proxy_exceptions {
+            mac_proxy::clear_exceptions().await?;
+            self.proxy_exceptions = false;
+        }
         if let Some(undo_dns) = &self.undo_dns {
             undo_dns.undo(limit).await?;
             self.undo_dns = None;
@@ -160,6 +177,8 @@ struct ActiveState {
 enum ControlCmd {
     Stop,
     Reconfigure(String),
+    #[cfg(target_os = "macos")]
+    RefreshProxy,
 }
 
 async fn run(args: &[String]) -> Result<()> {
@@ -213,6 +232,10 @@ async fn run(args: &[String]) -> Result<()> {
 
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCmd>(8);
+    #[cfg(target_os = "macos")]
+    if !plan.restore {
+        mac_proxy::watch_proxy(cmd_tx.clone(), run_cancel.clone());
+    }
     let disconnected = CancellationToken::new();
     {
         let run_cancel = run_cancel.clone();
@@ -270,18 +293,28 @@ async fn run(args: &[String]) -> Result<()> {
                 cmd = cmd_rx.recv() => match cmd {
                     Some(ControlCmd::Reconfigure(raw)) => {
                         let reply = if let Some(state) = active.as_mut() {
-                            timeout(
-                                Duration::from_secs(45),
-                                reconfigure_adapter(&raw, app_token, state, &mut resources),
-                            )
-                            .await
-                            .unwrap_or("reconfigure-failed:timeout")
+                            let Some(reply) = reconfigure_adapter(
+                                &raw, app_token, state, &mut resources, &run_cancel,
+                            ).await else {
+                                break;
+                            };
+                            reply
                         } else {
                             "reconfigure-failed:failed"
                         };
                         send_line(&mut write_half, reply).await;
                     }
                     Some(ControlCmd::Stop) | None => break,
+                    #[cfg(target_os = "macos")]
+                    Some(ControlCmd::RefreshProxy) => {
+                        if let Some(state) = active.as_ref().filter(|s| s.plan.standalone_rules) {
+                            if let Some(Err(_)) = run_cancel.run_until_cancelled(
+                                mac_proxy::sync_exceptions(&state.plan)
+                            ).await {
+                                eprintln!("could not refresh manual proxy exceptions");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -393,6 +426,11 @@ async fn start_adapter(
             Ok(()) => "stopped",
             Err(_) => "restore-failed",
         };
+    }
+
+    #[cfg(target_os = "macos")]
+    if mac_proxy::clear_exceptions().await.is_err() {
+        return "proxy-bypass";
     }
 
     let current = match platform::read_routes(rem()).await {
@@ -521,14 +559,21 @@ async fn start_adapter(
         let (dns_undo, dns_res) =
             platform::configure_dns(plan, &probe, &iface, addresses.dns, rem()).await;
         resources.undo_dns = dns_undo;
-        let fake4 = IpNet::from_str(addresses.fake4).expect("valid fake4");
         if let Err(err) = dns_res {
             eprintln!("start_adapter: configure_dns failed: {err}");
             return "dns";
         }
-        if !wait_for_dns(&probe, fake4, rem()).await {
+        if !wait_for_dns(plan, &probe, addresses, rem()).await {
             eprintln!("start_adapter: wait_for_dns failed");
             return "dns";
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        resources.proxy_exceptions = true;
+        if mac_proxy::sync_exceptions(plan).await.is_err() {
+            return "proxy-bypass";
         }
     }
 
@@ -580,17 +625,20 @@ async fn restore_route_delta(
     }
 }
 
+// None means stop was requested. Only interrupt read-only probes. Let each
+// network change finish and record its undo before handing off to rollback.
 async fn reconfigure_adapter(
     raw_json: &str,
     app_token: &str,
     active: &mut ActiveState,
     resources: &mut ActiveResources,
-) -> &'static str {
+    stop: &CancellationToken,
+) -> Option<&'static str> {
     let deadline = Instant::now() + Duration::from_secs(45);
     let rem = || deadline.saturating_duration_since(Instant::now());
 
     let Ok(mut next_plan) = serde_json::from_str::<Plan>(raw_json) else {
-        return "reconfigure-failed:invalid";
+        return Some("reconfigure-failed:invalid");
     };
     if next_plan.token != app_token
         || next_plan.id != active.plan.id
@@ -598,22 +646,22 @@ async fn reconfigure_adapter(
         || next_plan.port != active.plan.port
         || next_plan.validate(cfg!(windows)).is_err()
     {
-        return "reconfigure-failed:invalid";
+        return Some("reconfigure-failed:invalid");
     }
     if !plan_compatible_with_addresses(&next_plan, active.addresses, &active.baseline_routes) {
-        return "reconfigure-failed:conflict";
+        return Some("reconfigure-failed:conflict");
     }
     let Ok(next_routes) = capture_routes(&next_plan, active.addresses, &active.baseline_routes)
     else {
-        return "reconfigure-failed:conflict";
+        return Some("reconfigure-failed:conflict");
     };
 
     let (to_add, to_remove) = route_delta(&active.applied_routes, &next_routes);
     if !to_add.is_empty() {
         let (added_undo, res) = platform::configure_routes(&active.iface, &to_add, rem()).await;
-        if res.is_err() {
+        if res.is_err() && !stop.is_cancelled() {
             let _ = added_undo.undo(Duration::from_secs(8)).await;
-            return "reconfigure-failed:conflict";
+            return Some("reconfigure-failed:conflict");
         }
         if let Some(undo) = resources.undo_routes.as_mut() {
             undo.merge(added_undo);
@@ -621,11 +669,17 @@ async fn reconfigure_adapter(
             resources.undo_routes = Some(added_undo);
         }
     }
+    if stop.is_cancelled() {
+        return None;
+    }
     if !to_remove.is_empty() {
         let remove_res = match resources.undo_routes.as_mut() {
             Some(undo) => undo.remove_routes(&to_remove, rem()).await,
             None => Ok(()),
         };
+        if stop.is_cancelled() {
+            return None;
+        }
         if remove_res.is_err() {
             restore_route_delta(
                 &active.iface,
@@ -635,21 +689,22 @@ async fn reconfigure_adapter(
                 Duration::from_secs(8),
             )
             .await;
-            return "reconfigure-failed:failed";
+            return Some("reconfigure-failed:failed");
         }
     }
     if (!to_add.is_empty() || !to_remove.is_empty())
-        && wait_for_routes(
-            &active.iface,
-            &next_routes,
-            &next_plan,
-            active.addresses,
-            &active.baseline_routes,
-            &active.control_routes,
-            rem(),
-        )
-        .await
-        .is_err()
+        && stop
+            .run_until_cancelled(wait_for_routes(
+                &active.iface,
+                &next_routes,
+                &next_plan,
+                active.addresses,
+                &active.baseline_routes,
+                &active.control_routes,
+                rem(),
+            ))
+            .await?
+            .is_err()
     {
         restore_route_delta(
             &active.iface,
@@ -659,18 +714,20 @@ async fn reconfigure_adapter(
             Duration::from_secs(8),
         )
         .await;
-        return "reconfigure-failed:conflict";
+        return Some("reconfigure-failed:conflict");
     }
 
     // Update PacketPlane & SplitDns before verifying any newly configured DNS rules.
     active.plane.update_plan(next_plan.clone());
 
     let dns_changed = active.plan.dns_signature() != next_plan.dns_signature();
+    let mut apply_error = None;
     if dns_changed {
-        let previous_dns = resources.undo_dns.take();
-        if let Some(undo) = previous_dns {
+        if let Some(undo) = &resources.undo_dns {
             if undo.undo(rem()).await.is_err() {
-                resources.undo_dns = Some(undo);
+                if stop.is_cancelled() {
+                    return None;
+                }
                 active.plane.update_plan(active.plan.clone());
                 restore_route_delta(
                     &active.iface,
@@ -680,13 +737,15 @@ async fn reconfigure_adapter(
                     Duration::from_secs(8),
                 )
                 .await;
-                return "reconfigure-failed:dns";
+                return Some("reconfigure-failed:dns");
             }
+            resources.undo_dns = None;
         }
         if next_plan.has_dns() {
             let probe = next_plan.probe_domain();
-            let dns_err: Option<&'static str> = if platform::check_dns(&next_plan, &probe, rem())
-                .await
+            apply_error = if stop
+                .run_until_cancelled(platform::check_dns(&next_plan, &probe, rem()))
+                .await?
                 .is_err()
             {
                 Some("reconfigure-failed:conflict")
@@ -699,45 +758,67 @@ async fn reconfigure_adapter(
                     rem(),
                 )
                 .await;
-                let fake4 = IpNet::from_str(active.addresses.fake4).expect("valid fake4");
-                if dns_res.is_err() || !wait_for_dns(&probe, fake4, rem()).await {
-                    if let Some(partial) = dns_undo {
-                        let _ = partial.undo(Duration::from_secs(8)).await;
-                    }
+                resources.undo_dns = dns_undo;
+                if stop.is_cancelled() {
+                    return None;
+                }
+                if dns_res.is_err()
+                    || !stop
+                        .run_until_cancelled(wait_for_dns(
+                            &next_plan,
+                            &probe,
+                            active.addresses,
+                            rem(),
+                        ))
+                        .await?
+                {
                     Some("reconfigure-failed:dns")
                 } else {
-                    resources.undo_dns = dns_undo;
                     None
                 }
             };
-            if let Some(code) = dns_err {
-                active.plane.update_plan(active.plan.clone());
-                if active.plan.has_dns() {
-                    let old_probe = active.plan.probe_domain();
-                    let (restored_dns, _) = platform::configure_dns(
-                        &active.plan,
-                        &old_probe,
-                        &active.iface,
-                        active.addresses.dns,
-                        Duration::from_secs(8),
-                    )
-                    .await;
-                    resources.undo_dns = restored_dns;
-                }
-                restore_route_delta(
-                    &active.iface,
-                    &mut resources.undo_routes,
-                    &to_add,
-                    &to_remove,
-                    Duration::from_secs(8),
-                )
-                .await;
-                return code;
-            }
         }
     }
 
-    if let Ok(resolved_controls) = original_control_routes(&next_plan.control_ips, rem()).await {
+    #[cfg(target_os = "macos")]
+    if apply_error.is_none() && mac_proxy::sync_exceptions(&next_plan).await.is_err() {
+        let _ = mac_proxy::sync_exceptions(&active.plan).await;
+        apply_error = Some("reconfigure-failed:proxy-bypass");
+    }
+    if let Some(code) = apply_error {
+        active.plane.update_plan(active.plan.clone());
+        if dns_changed {
+            if let Some(partial) = resources.undo_dns.take() {
+                let _ = partial.undo(Duration::from_secs(8)).await;
+            }
+            if active.plan.has_dns() {
+                let old_probe = active.plan.probe_domain();
+                let (restored_dns, _) = platform::configure_dns(
+                    &active.plan,
+                    &old_probe,
+                    &active.iface,
+                    active.addresses.dns,
+                    Duration::from_secs(8),
+                )
+                .await;
+                resources.undo_dns = restored_dns;
+            }
+        }
+        restore_route_delta(
+            &active.iface,
+            &mut resources.undo_routes,
+            &to_add,
+            &to_remove,
+            Duration::from_secs(8),
+        )
+        .await;
+        return Some(code);
+    }
+
+    if let Ok(resolved_controls) = stop
+        .run_until_cancelled(original_control_routes(&next_plan.control_ips, rem()))
+        .await?
+    {
         for (ip, iface_name) in resolved_controls {
             if !iface_name.is_empty() && !iface_name.eq_ignore_ascii_case(&active.iface) {
                 active.control_routes.entry(ip).or_insert(iface_name);
@@ -746,7 +827,7 @@ async fn reconfigure_adapter(
     }
     active.plan = next_plan;
     active.applied_routes = next_routes;
-    "reconfigured"
+    Some("reconfigured")
 }
 
 #[cfg(target_os = "macos")]
@@ -828,14 +909,21 @@ async fn wait_for_interface(addresses: AddressSet, iface: &str, limit: Duration)
     }
 }
 
-async fn wait_for_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
+async fn wait_for_dns(_plan: &Plan, probe: &str, addresses: AddressSet, limit: Duration) -> bool {
+    let fake = IpNet::from_str(addresses.fake4).expect("valid fake4");
+    #[cfg(target_os = "macos")]
+    let domains = _plan.resolver_domains(probe);
     let deadline = Instant::now() + limit;
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return false;
         }
-        if platform::verify_dns(probe, fake, rem).await {
+        #[cfg(target_os = "macos")]
+        let ready = platform::verify_dns(probe, fake, rem, &domains, addresses.dns).await;
+        #[cfg(not(target_os = "macos"))]
+        let ready = platform::verify_dns(probe, fake, rem).await;
+        if ready {
             return true;
         }
         if Instant::now() >= deadline {
@@ -903,6 +991,40 @@ async fn wait_for_routes(
 mod tests {
     use super::*;
     use crate::config::ADDRESS_SETS;
+
+    #[test]
+    fn switching_modes_keeps_default_coverage_and_only_changes_explicit_routes() {
+        let plan = Plan {
+            routes: vec!["10.88.0.0/16".into()],
+            control_ips: vec!["192.0.2.102".into()],
+            ..Default::default()
+        };
+        let addresses = ADDRESS_SETS[0];
+        let rule_routes = capture_routes(&plan, addresses, &[]).unwrap();
+        let global = Plan {
+            global: true,
+            routes: vec![],
+            ..plan.clone()
+        };
+        let global_routes = capture_routes(&global, addresses, &[]).unwrap();
+        for routes in [&rule_routes, &global_routes] {
+            let nets = prefixes(routes);
+            for sample in [SAMPLE4, SAMPLE6] {
+                let ip = IpAddr::from_str(sample).unwrap();
+                assert!(nets.iter().any(|net| net.contains(&ip)));
+            }
+            let control = IpAddr::from_str(&plan.control_ips[0]).unwrap();
+            assert!(!nets.iter().any(|net| net.contains(&control)));
+        }
+        assert_eq!(
+            route_delta(&global_routes, &rule_routes),
+            (plan.routes.clone(), vec![])
+        );
+        assert_eq!(
+            route_delta(&rule_routes, &global_routes),
+            (vec![], plan.routes)
+        );
+    }
 
     #[test]
     fn route_delta_computes_added_and_removed_prefixes_only() {

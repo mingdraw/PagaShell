@@ -203,6 +203,7 @@ _setup({
     hosts: hosts,
     knownHosts: knownHosts,
   );
+  hosts.checkRemoval = controller.checkServiceRemoval;
   hosts.addHostRemovingHandler(controller.handleServiceRemoving);
   controller.onResolveTarget = (host) async => (
     host: host,
@@ -382,8 +383,12 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(env.controller.runtimeOf('svc-db').hasPortLevelError, isFalse);
 
-    // 删除侧栏 SSH 服务前自动停止并清理中心配置。
+    // 侧栏不能绕过启用中的服务保护。停止后再删除，清理中心配置。
     final dbSession = env.engine.sessions['svc-db']!;
+    await expectLater(env.hosts.remove('svc-db'), throwsStateError);
+    expect(dbSession.closed, isFalse);
+    expect(await env.hosts.findSaved('svc-db'), isNotNull);
+    await env.controller.stopService('svc-db');
     await env.hosts.remove('svc-db');
     expect(dbSession.closed, isTrue);
     expect(env.controller.orderedServices.map((h) => h.id), ['svc-app']);
@@ -391,6 +396,26 @@ void main() {
     await env.controller.shutdownForExit();
     expect(env.engine.sessions['svc-app']!.closed, isTrue);
     expect(env.controller.runningServiceCount, 0);
+  });
+
+  test('文件夹包含转发中的服务时，前面的空闲服务也不删除', () async {
+    final env = await _setup(
+      initialServices: [
+        _svcApp.copyWith(folderId: 'folder'),
+        _svcDb.copyWith(folderId: 'folder'),
+      ],
+    );
+    addTearDown(env.controller.onClose);
+    await env.controller.addService(
+      'svc-db',
+      ports: const [ForwardPort.local(localPort: 13306, targetPort: 3306)],
+    );
+    await env.controller.startService('svc-db');
+    await expectLater(env.hosts.removeInFolders({'folder'}), throwsStateError);
+    expect(await env.hosts.findSaved('svc-app'), isNotNull);
+    expect(await env.hosts.findSaved('svc-db'), isNotNull);
+    expect(env.engine.sessions['svc-db']!.closed, isFalse);
+    await env.controller.shutdownForExit();
   });
 
   test('准备连接期间重新保存的映射和新出现的端口冲突在启动前生效', () async {

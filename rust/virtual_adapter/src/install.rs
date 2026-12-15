@@ -105,6 +105,8 @@ pub fn change_installation(action: &str) -> Result<()> {
             Ok(_) => {}
         }
         platform::verify_installation_root(&root)?;
+        #[cfg(target_os = "macos")]
+        crate::mac_proxy::recover_exceptions(&_lock)?;
         match fs::symlink_metadata(&active) {
             Ok(_) => platform::verify_installation_directory(&active)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -116,6 +118,8 @@ pub fn change_installation(action: &str) -> Result<()> {
     }
 
     platform::ensure_installation_root(&root)?;
+    #[cfg(target_os = "macos")]
+    crate::mac_proxy::recover_exceptions(&_lock)?;
     let exe = std::env::current_exe()?;
     let exe_dir = exe
         .parent()

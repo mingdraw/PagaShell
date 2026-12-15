@@ -416,19 +416,23 @@ class GlobalPortForwardController extends GetxController {
     });
   }
 
-  /// 将 SSH 服务从端口转发中心移出（不删除侧栏原服务）；启用中不允许移出，需先停止转发。
-  Future<void> removeService(String hostId) => _configQueue.run(() async {
+  void checkServiceRemoval(String hostId) {
     if (isServiceAlive(hostId)) {
       throw StateError('请先停止端口转发后再移出服务');
     }
-    await _removeServiceEntryLocked(hostId);
-  });
-
-  /// 删除侧栏 SSH 服务前由 `HostController.remove` 调用：先停止转发，再清理中心条目。
-  Future<void> handleServiceRemoving(String hostId) async {
-    await stopService(hostId);
-    await _configQueue.run(() => _removeServiceEntryLocked(hostId));
   }
+
+  /// 将 SSH 服务从端口转发中心移出（不删除侧栏原服务）；启用中不允许移出，需先停止转发。
+  Future<void> removeService(String hostId) async {
+    checkServiceRemoval(hostId);
+    await _configQueue.run(() {
+      checkServiceRemoval(hostId);
+      return _removeServiceEntryLocked(hostId);
+    });
+  }
+
+  /// 从侧栏删除服务时同样要求先停止转发。
+  Future<void> handleServiceRemoving(String hostId) => removeService(hostId);
 
   Future<void> _removeServiceEntryLocked(String hostId) async {
     final current = config.value;

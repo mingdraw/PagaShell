@@ -41,7 +41,10 @@ class HostController extends DirectoryController<Host> {
 
   final _hostRemovingHandlers = <Future<void> Function(String hostId)>[];
 
-  /// 注册删除主机前的异步清理回调（如停止端口转发中心中该 SSH 服务的活跃转发）。
+  /// 批量删除之前先检查所有条目，避免遇到正在使用的条目时已经删掉一部分。
+  void Function(String id)? checkRemoval;
+
+  /// 注册删除主机前的异步清理回调。
   void addHostRemovingHandler(Future<void> Function(String hostId) handler) =>
       _hostRemovingHandlers.add(handler);
 
@@ -242,6 +245,10 @@ class HostController extends DirectoryController<Host> {
           !session.host.proxyConfig.sameListenerSettings(config)) {
         throw StateError('请先停止动态代理再编辑配置');
       }
+      final active = session.host.proxyConfig;
+      if (active.mode == ProxyMode.rule) {
+        ProxyRule.checkRemoval(active.rules, config.rules);
+      }
       await _sessions.applyLiveProxyRouting(session.id, config);
     }
     try {
@@ -282,12 +289,16 @@ class HostController extends DirectoryController<Host> {
         .where((host) => folderIds.contains(host.folderId))
         .toList();
     for (final host in targets) {
+      checkRemoval?.call(host.id);
+    }
+    for (final host in targets) {
       await remove(host.id);
     }
   }
 
-  /// 删除主机时一并停止关联的后台端口转发并清掉其自有密文。
+  /// 删除主机前检查关联的后台服务，再清掉其自有密文。
   Future<void> remove(String id) async {
+    checkRemoval?.call(id);
     for (final handler in List<Future<void> Function(String)>.of(
       _hostRemovingHandlers,
     )) {

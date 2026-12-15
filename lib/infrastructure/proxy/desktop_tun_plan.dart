@@ -14,6 +14,7 @@ class DesktopTunPlan {
     this.exact,
     this.suffix,
     this._networks,
+    this.standaloneRules,
   );
 
   factory DesktopTunPlan.fromConfig(
@@ -25,6 +26,7 @@ class DesktopTunPlan {
       TunRoutingSpec(
         port: config.httpsPort,
         global: config.mode == ProxyMode.global,
+        systemProxyEnabled: config.autoSystemProxy,
         gateways: [
           TunGatewayRules(
             gatewayId: 'default',
@@ -108,6 +110,7 @@ class DesktopTunPlan {
       List.unmodifiable(exact),
       List.unmodifiable(suffix),
       List.unmodifiable(networks.values),
+      !spec.global && !spec.systemProxyEnabled,
     );
   }
 
@@ -116,6 +119,7 @@ class DesktopTunPlan {
   final List<String> exact;
   final List<String> suffix;
   final List<_Network> _networks;
+  final bool standaloneRules;
   static final _reserved = [
     for (final cidr in [
       '0.0.0.0/8',

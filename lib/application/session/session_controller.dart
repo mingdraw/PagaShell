@@ -1424,7 +1424,7 @@ class SessionController extends GetxController {
         final systemProxy = _systemProxy!;
         final lease = systemProxy.createLease(host.proxyConfig);
         _runtimes[id]?.systemProxyLease = lease;
-        await lease.enable();
+        await lease.enableBeforeTun(tun);
         chainedUpstream = lease.chainedUpstream;
         if (chainedUpstream != previewUpstream) {
           if (tun != null) {

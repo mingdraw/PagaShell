@@ -57,6 +57,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+tokio = { version = "1.54", features = ["test-util"] }
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ip",

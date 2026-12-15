@@ -161,6 +161,8 @@ class GlobalDynamicProxyController extends GetxController {
 
   Future<void> _opQueue = Future<void>.value();
   Future<void> _saveQueue = Future<void>.value();
+  Future<void>? _pendingStop;
+  Completer<void>? _cancelRouteUpdate;
   bool _hasPersistedConfig = false;
   bool _userModifiedConfig = false;
   bool _disposed = false;
@@ -574,34 +576,35 @@ class GlobalDynamicProxyController extends GetxController {
         _proxySession != null &&
         enabled &&
         next.mode == ProxyMode.rule) {
-      if (tunActive && _tunLease != null) {
-        try {
-          await _reconfigureTunLocked(
-            configOverride: next,
-            extraControlHosts: [_controlHostnameFor(host)],
-          );
-        } on Object {
-          await _setConfigPreference(current);
-          rethrow;
-        }
-      }
-      await _connectGatewayLocked(
+      await _activateGatewayLocked(
         host,
+        previous: current,
         resolveCredentials: resolveCredentials ?? onResolveGatewayCredentials,
         reviewHostKey: reviewHostKey ?? onReviewHostKey,
       );
-      await _syncRustRoutesLocked(configOverride: next);
-      if (tunActive && _tunLease != null) {
-        await _reconfigureTunLocked(configOverride: next);
-        await _syncRustRoutesLocked(configOverride: next);
-      }
     }
     return true;
   });
 
-  /// 将网关从动态代理中心移出（不删除侧栏网关本身）；运行中即时断开隧道并热更新路由与 TUN。
-  Future<void> removeGateway(String gatewayId) =>
-      _enqueue(() => _removeGatewayLocked(gatewayId));
+  bool gatewayInUse(String gatewayId) {
+    if (!isActiveOrCleaningUp) return false;
+    final cfg = config.value;
+    return cfg.mode == ProxyMode.global
+        ? cfg.globalGatewayId == gatewayId
+        : cfg.entryFor(gatewayId)?.enabled == true;
+  }
+
+  void checkGatewayRemoval(String gatewayId) {
+    if (gatewayInUse(gatewayId)) {
+      throw StateError('网关正在用于动态代理，请先停用该网关或停止代理');
+    }
+  }
+
+  /// 在提交请求和执行时分别检查，防止排队期间网关状态变化。
+  Future<void> removeGateway(String gatewayId) async {
+    checkGatewayRemoval(gatewayId);
+    await _enqueue(() => _removeGatewayLocked(gatewayId));
+  }
 
   /// 拖拽调整网关匹配优先级顺序，运行中即时热更新 Rust 路由表。
   Future<void> reorderGateways(List<String> newOrder) => _enqueue(() async {
@@ -629,6 +632,9 @@ class GlobalDynamicProxyController extends GetxController {
           (entry) => entry.gatewayId == gatewayId,
         );
         if (index < 0) return;
+        if (current.mode == ProxyMode.rule && gatewayInUse(gatewayId)) {
+          ProxyRule.checkRemoval(current.gateways[index].rules, rules);
+        }
         final updatedEntries = current.gateways.toList();
         updatedEntries[index] = updatedEntries[index].copyWith(
           rules: List.unmodifiable(rules),
@@ -829,7 +835,7 @@ class GlobalDynamicProxyController extends GetxController {
           current.toListenerProxyConfig(),
         );
         _systemProxyLease = createdSystemProxy;
-        await createdSystemProxy.enable();
+        await createdSystemProxy.enableBeforeTun(preparedTun);
         final appliedUpstream = createdSystemProxy.chainedUpstream;
         chainedUpstream.value = appliedUpstream;
         if (appliedUpstream != previewUpstream) {
@@ -847,15 +853,19 @@ class GlobalDynamicProxyController extends GetxController {
             tunControlAddresses: _tunControlAddresses,
           );
         }
-        systemProxyPhase.value = GlobalTakeoverPhase.active;
       }
       _checkCancelled(cancel);
 
       if (preparedTun != null) {
         _tunLease = preparedTun;
         await preparedTun.enable(cancelled: cancel.future);
+        _checkCancelled(cancel);
         tunPhase.value = GlobalTakeoverPhase.active;
         _watchTunLease(preparedTun);
+      }
+      // The macOS combined lease publishes the proxy only after TUN is ready.
+      if (createdSystemProxy != null) {
+        systemProxyPhase.value = GlobalTakeoverPhase.active;
       }
 
       _watchProxySession(startedProxy);
@@ -889,7 +899,18 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   /// 停止全局动态代理：依次恢复虚拟网卡 → 恢复系统代理 → 释放监听 → 关闭网关会话。
-  Future<void> stop() => _enqueue(() => _stopLocked());
+  Future<void> stop() {
+    if (_pendingStop case final stopping?) return stopping;
+    final stopping = _pendingStop = _enqueue(_stopLocked).whenComplete(() {
+      _pendingStop = null;
+    });
+    if (isRunning) {
+      phase.value = GlobalProxyPhase.stopping;
+      cancelStart();
+      _cancelRouteUpdate?.complete();
+    }
+    return stopping;
+  }
 
   /// 应用退出清理入口：返回未恢复时的错误描述，供壳层展示确认风险弹窗。
   Future<String?> shutdownForExit() async {
@@ -1039,14 +1060,24 @@ class GlobalDynamicProxyController extends GetxController {
       systemProxyError.value = null;
       SystemProxyLease? lease;
       try {
+        // 先退出网卡独立分流。macOS 还会撤回临时例外，避免写入上游快照。
+        if (tunActive && current.mode == ProxyMode.rule) {
+          await _reconfigureTunLocked(
+            configOverride: next,
+            keepControlAddresses: true,
+          );
+          if (!isRunning) return;
+        }
         final listenerConfig = next.toListenerProxyConfig();
         final previewUpstream = await backend.inspectUpstream(listenerConfig);
+        if (!isRunning) return;
         if (previewUpstream != null) {
           await _syncRustRoutesLocked(
             configOverride: next,
             upstreamOverride: previewUpstream,
           );
         }
+        if (!isRunning) return;
         lease = backend.createLease(listenerConfig);
         await lease.enable();
         final applied = lease.chainedUpstream;
@@ -1065,53 +1096,48 @@ class GlobalDynamicProxyController extends GetxController {
         );
         systemProxyPhase.value = GlobalTakeoverPhase.active;
       } on Object catch (err) {
-        if (lease != null) {
-          try {
-            await lease.restore();
-          } on Object {
-            _systemProxyLease = lease;
-            systemProxyPhase.value = GlobalTakeoverPhase.restoreFailed;
-            systemProxyError.value = _messageOf(err);
-            rethrow;
-          }
-        }
-        chainedUpstream.value = null;
-        systemProxyPhase.value = GlobalTakeoverPhase.off;
-        systemProxyError.value = _messageOf(err);
-        await _syncRustRoutesLocked(clearUpstream: true);
+        await _resumeWithoutSystemProxy(lease, current, error: err);
         rethrow;
       }
     } else {
       final next = current.copyWith(autoSystemProxy: false);
-      if (_systemProxyLease == null) {
-        await _setConfigPreference(next);
-        systemProxyPhase.value = GlobalTakeoverPhase.off;
-        systemProxyError.value = null;
-        chainedUpstream.value = null;
-        return;
-      }
       systemProxyPhase.value = GlobalTakeoverPhase.disabling;
       systemProxyError.value = null;
-      try {
-        await _systemProxyLease!.restore();
-        _systemProxyLease = null;
-        chainedUpstream.value = null;
-        systemProxyPhase.value = GlobalTakeoverPhase.off;
-        await _setConfigPreference(next);
-        if (tunActive && _tunLease != null) {
-          await _reconfigureTunLocked(
-            configOverride: next,
-            clearUpstream: true,
-          );
-        }
-        await _syncRustRoutesLocked(configOverride: next, clearUpstream: true);
-      } on Object catch (err) {
-        systemProxyPhase.value = GlobalTakeoverPhase.restoreFailed;
-        systemProxyError.value = _messageOf(err);
-        rethrow;
-      }
+      await _resumeWithoutSystemProxy(_systemProxyLease, next);
     }
   });
+
+  Future<void> _resumeWithoutSystemProxy(
+    SystemProxyLease? lease,
+    GlobalDynamicProxyConfig next, {
+    Object? error,
+  }) async {
+    try {
+      await lease?.restore();
+    } on Object catch (restoreError) {
+      _systemProxyLease = lease;
+      systemProxyPhase.value = GlobalTakeoverPhase.restoreFailed;
+      systemProxyError.value = _messageOf(restoreError);
+      rethrow;
+    }
+    _systemProxyLease = null;
+    chainedUpstream.value = null;
+    systemProxyPhase.value = GlobalTakeoverPhase.off;
+    systemProxyError.value = error == null ? null : _messageOf(error);
+    if (!identical(next, config.value)) await _setConfigPreference(next);
+    try {
+      if (tunActive) {
+        await _reconfigureTunLocked(configOverride: next, clearUpstream: true);
+        tunError.value = null;
+      }
+    } on Object catch (tunFailure) {
+      tunError.value = _messageOf(tunFailure);
+      rethrow;
+    } finally {
+      // 即使系统例外被其他程序锁定，已撤销的上游也不能继续参与分流。
+      await _syncRustRoutesLocked(configOverride: next, clearUpstream: true);
+    }
+  }
 
   /// 切换「串联已有系统代理」，若系统代理正在运行则无缝重应用。
   Future<void> setChainSystemProxy(bool chain) => _enqueue(() async {
@@ -1131,15 +1157,18 @@ class GlobalDynamicProxyController extends GetxController {
       rethrow;
     }
     systemProxyPhase.value = GlobalTakeoverPhase.enabling;
+    SystemProxyLease? lease;
     try {
       final listenerConfig = next.toListenerProxyConfig();
       final preview = await backend.inspectUpstream(listenerConfig);
+      if (!isRunning) return;
       await _syncRustRoutesLocked(
         configOverride: next,
         upstreamOverride: preview,
         clearUpstream: preview == null,
       );
-      final lease = backend.createLease(listenerConfig);
+      if (!isRunning) return;
+      lease = backend.createLease(listenerConfig);
       await lease.enable();
       final applied = lease.chainedUpstream;
       _systemProxyLease = lease;
@@ -1159,10 +1188,8 @@ class GlobalDynamicProxyController extends GetxController {
       systemProxyPhase.value = GlobalTakeoverPhase.active;
       systemProxyError.value = null;
     } on Object catch (err) {
-      systemProxyPhase.value = GlobalTakeoverPhase.off;
-      systemProxyError.value = _messageOf(err);
-      await _setConfigPreference(next.copyWith(autoSystemProxy: false));
-      await _syncRustRoutesLocked(clearUpstream: true);
+      final restored = next.copyWith(autoSystemProxy: false);
+      await _resumeWithoutSystemProxy(lease, restored, error: err);
       rethrow;
     }
   });
@@ -1197,6 +1224,7 @@ class GlobalDynamicProxyController extends GetxController {
       tunPhase.value = GlobalTakeoverPhase.enabling;
       tunError.value = null;
       ProxyTunLease? lease;
+      final cancel = _startCancellation = Completer<void>();
       try {
         final targets = activeRuleGateways;
         final spec = _buildTunSpec(next, targets);
@@ -1209,12 +1237,20 @@ class GlobalDynamicProxyController extends GetxController {
           configOverride: next,
           tunActiveOverride: true,
         );
-        await lease.enable(cancelled: Completer<void>().future);
+        _checkCancelled(cancel);
+        await lease.enable(cancelled: cancel.future);
+        _checkCancelled(cancel);
         _tunLease = lease;
         tunPhase.value = GlobalTakeoverPhase.active;
         await _setConfigPreference(next);
         _watchTunLease(lease);
       } on Object catch (err) {
+        if (cancel.isCompleted && phase.value == GlobalProxyPhase.stopping) {
+          // 由已经排队的停止操作统一恢复，避免重复停止或提前释放系统代理。
+          _tunLease = lease;
+          if (lease == null) tunPhase.value = GlobalTakeoverPhase.off;
+          return;
+        }
         if (lease != null) {
           try {
             await lease.restore();
@@ -1230,6 +1266,8 @@ class GlobalDynamicProxyController extends GetxController {
         tunError.value = _messageOf(err);
         await _syncRustRoutesLocked(tunActiveOverride: false);
         rethrow;
+      } finally {
+        _startCancellation = null;
       }
     } else {
       final next = current.copyWith(tunEnabled: false);
@@ -1286,36 +1324,25 @@ class GlobalDynamicProxyController extends GetxController {
     if (enabled) {
       final host = _gateways.byId(gatewayId);
       if (host == null) return;
-      // Anti-loop invariant: punch this gateway's outermost hop IP out of TUN
-      // routes BEFORE opening its SSH/Page control connection.
-      if (tunActive && _tunLease != null) {
-        try {
-          await _reconfigureTunLocked(
-            configOverride: next,
-            extraControlHosts: [_controlHostnameFor(host)],
-          );
-        } on Object {
-          await _setConfigPreference(current);
-          rethrow;
-        }
-      }
-      await _connectGatewayLocked(
+      await _activateGatewayLocked(
         host,
+        previous: current,
         resolveCredentials: resolveCredentials ?? onResolveGatewayCredentials,
         reviewHostKey: reviewHostKey ?? onReviewHostKey,
       );
-      await _syncRustRoutesLocked(configOverride: next);
-      if (tunActive && _tunLease != null) {
-        await _reconfigureTunLocked(configOverride: next);
-        await _syncRustRoutesLocked(configOverride: next);
-      }
     } else {
       await _disconnectGatewayLocked(gatewayId);
       _setGatewayRuntime(gatewayId, null);
-      await _syncRustRoutesLocked(configOverride: next);
-      if (tunActive && _tunLease != null) {
-        await _reconfigureTunLocked(configOverride: next);
+      try {
+        if (tunActive && _tunLease != null) {
+          // DNS 撤销前保留规则但移除绑定，避免虚拟地址被当成直连目标再次解析。
+          await _syncRustRoutesLocked(configOverride: current);
+          await _reconfigureTunLocked(configOverride: next);
+        }
         await _syncRustRoutesLocked(configOverride: next);
+      } on Object catch (err) {
+        await _rollbackGatewayChangeLocked(gatewayId, current, err);
+        rethrow;
       }
     }
   });
@@ -1329,25 +1356,89 @@ class GlobalDynamicProxyController extends GetxController {
     if (!isRunning || _proxySession == null) return;
     final host = _gateways.byId(gatewayId);
     if (host == null) return;
-    await _disconnectGatewayLocked(gatewayId);
-    if (tunActive && _tunLease != null) {
-      await _reconfigureTunLocked(
-        extraControlHosts: [_controlHostnameFor(host)],
-      );
-    }
-    await _connectGatewayLocked(
+    if (!_targetsForConfig(config.value).any((h) => h.id == gatewayId)) return;
+    await _activateGatewayLocked(
       host,
+      previous: config.value,
       resolveCredentials: resolveCredentials ?? onResolveGatewayCredentials,
       reviewHostKey: reviewHostKey ?? onReviewHostKey,
     );
-    await _syncRustRoutesLocked();
   });
 
-  /// 网关被删除前调用：断开该网关并移出动态代理中心；若全局模式正指向该网关则先停止代理。
+  Future<void> _activateGatewayLocked(
+    Host host, {
+    required GlobalDynamicProxyConfig previous,
+    GatewayCredentialResolver? resolveCredentials,
+    GatewayHostKeyReviewer? reviewHostKey,
+  }) async {
+    final next = config.value;
+    try {
+      final ready = await _connectGatewayLocked(
+        host,
+        resolveCredentials: resolveCredentials,
+        reviewHostKey: reviewHostKey,
+        beforeActivation: previous,
+      );
+      if (!isRunning) return;
+      // 认证失败也要先安装无绑定的规则，保证命中目标不会回落到直连。
+      await _syncRustRoutesLocked(configOverride: next);
+      if (tunActive && _tunLease != null && !identical(next, previous)) {
+        await _reconfigureTunLocked(
+          configOverride: next,
+          keepControlAddresses: true,
+        );
+      }
+      if (ready && isRunning) {
+        _setGatewayRuntime(
+          host.id,
+          runtimeOf(host.id).copyWith(phase: ProxyGatewayPhase.connected),
+        );
+      }
+    } on Object catch (err) {
+      await _rollbackGatewayChangeLocked(host.id, previous, err);
+      rethrow;
+    }
+  }
+
+  Future<void> _rollbackGatewayChangeLocked(
+    String id,
+    GlobalDynamicProxyConfig previous,
+    Object cause,
+  ) async {
+    if (!isRunning) return;
+    await _disconnectGatewayLocked(id);
+    final wasActive = _targetsForConfig(previous).any((host) => host.id == id);
+    _setGatewayRuntime(
+      id,
+      wasActive
+          ? ProxyGatewayRuntime(
+              gatewayId: id,
+              phase: ProxyGatewayPhase.failed,
+              error: _messageOf(cause),
+            )
+          : null,
+    );
+    if (!identical(previous, config.value)) {
+      await _setConfigPreference(previous);
+    }
+    try {
+      await _reconfigureTunLocked(configOverride: previous);
+    } on Object catch (err) {
+      tunError.value = _messageOf(err);
+    }
+    try {
+      await _syncRustRoutesLocked(configOverride: previous);
+    } on Object catch (err) {
+      error.value = _messageOf(err);
+    }
+  }
+
+  /// 侧栏删除同样不能绕过运行中的网关保护。
   Future<void> handleGatewayRemoving(String gatewayId) =>
-      _enqueue(() => _removeGatewayLocked(gatewayId));
+      removeGateway(gatewayId);
 
   Future<void> _removeGatewayLocked(String gatewayId) async {
+    checkGatewayRemoval(gatewayId);
     final current = config.value;
     final remainingEntries = [
       for (final entry in current.gateways)
@@ -1365,29 +1456,21 @@ class GlobalDynamicProxyController extends GetxController {
       focusedGatewayId.value = null;
     }
 
-    if (isRunning &&
-        current.mode == ProxyMode.global &&
-        current.globalGatewayId == gatewayId) {
-      await _stopLocked();
-      await _setConfigPreference(next);
-      return;
-    }
-
-    if (isRunning && _proxySession != null) {
+    // 切换全局出口后可能仍缓存旧网关的连接。仅在释放此类连接时更新防回环地址。
+    final hadConnection =
+        _sshConnections.containsKey(gatewayId) ||
+        _pageGateways.containsKey(gatewayId);
+    if (isRunning && current.hasGateway(gatewayId)) {
       await _disconnectGatewayLocked(gatewayId);
       _setGatewayRuntime(gatewayId, null);
-      await _setConfigPreference(next);
-      await _syncRustRoutesLocked(configOverride: next);
-      if (tunActive && _tunLease != null) {
-        await _reconfigureTunLocked(configOverride: next);
-        await _syncRustRoutesLocked(configOverride: next);
-      }
-      return;
     }
-
     if (remainingEntries.length != current.gateways.length ||
         nextGlobal != current.globalGatewayId) {
       await _setConfigPreference(next);
+      if (isRunning && hadConnection && tunActive) {
+        await _reconfigureTunLocked(configOverride: next);
+        await _syncRustRoutesLocked(configOverride: next);
+      }
     }
   }
 
@@ -1396,8 +1479,10 @@ class GlobalDynamicProxyController extends GetxController {
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
     Future<void>? cancelled,
+    GlobalDynamicProxyConfig? beforeActivation,
   }) async {
     await _disconnectGatewayLocked(host.id);
+    if (phase.value == GlobalProxyPhase.stopping) return false;
     _setGatewayRuntime(
       host.id,
       ProxyGatewayRuntime(
@@ -1405,6 +1490,14 @@ class GlobalDynamicProxyController extends GetxController {
         phase: ProxyGatewayPhase.connecting,
       ),
     );
+    if (beforeActivation != null && tunActive) {
+      // 只放行新首跳。此时网卡仍按旧规则处理 DNS 和 IP，不能提前引入新流量。
+      await _reconfigureTunLocked(
+        configOverride: beforeActivation,
+        extraControlHosts: [_controlHostnameFor(host)],
+      );
+      if (!isRunning) return false;
+    }
     final gwCancel = _gatewayCancels[host.id] = Completer<void>();
     final effectiveCancel = cancelled == null
         ? gwCancel.future
@@ -1416,6 +1509,7 @@ class GlobalDynamicProxyController extends GetxController {
       } else {
         resolved = await _resolveSavedCredentialsSilently(host);
       }
+      if (gwCancel.isCompleted) return false;
       if (resolved == null) {
         _setGatewayRuntime(
           host.id,
@@ -1429,21 +1523,27 @@ class GlobalDynamicProxyController extends GetxController {
       }
       if (resolved.host.gatewayType == GatewayType.page) {
         _pageGateways[host.id] = resolved;
-        _setGatewayRuntime(
-          host.id,
-          ProxyGatewayRuntime(
-            gatewayId: host.id,
-            phase: ProxyGatewayPhase.connected,
-          ),
-        );
+        if (beforeActivation == null) {
+          _setGatewayRuntime(
+            host.id,
+            ProxyGatewayRuntime(
+              gatewayId: host.id,
+              phase: ProxyGatewayPhase.connected,
+            ),
+          );
+        }
         return true;
       }
 
       final controlHostname = tunControlHostnameForGateway(resolved);
       final normalizedHost = normalizeTunControlHostname(controlHostname);
       if (tunActive && !_tunControlAddresses.containsKey(normalizedHost)) {
-        await _reconfigureTunLocked(extraControlHosts: [controlHostname]);
+        await _reconfigureTunLocked(
+          configOverride: beforeActivation,
+          extraControlHosts: [controlHostname],
+        );
       }
+      if (phase.value == GlobalProxyPhase.stopping) return false;
       final directAddresses =
           _tunControlAddresses[normalizedHost] ?? const <String>[];
       HostKeyReview? lastMismatch;
@@ -1493,7 +1593,9 @@ class GlobalDynamicProxyController extends GetxController {
         host.id,
         ProxyGatewayRuntime(
           gatewayId: host.id,
-          phase: ProxyGatewayPhase.connected,
+          phase: beforeActivation == null
+              ? ProxyGatewayPhase.connected
+              : ProxyGatewayPhase.connecting,
           hostKeyFailure: lastMismatch,
         ),
       );
@@ -1719,10 +1821,13 @@ class GlobalDynamicProxyController extends GetxController {
 
   TunRoutingSpec _buildTunSpec(
     GlobalDynamicProxyConfig cfg,
-    List<Host> targets,
-  ) => TunRoutingSpec(
+    List<Host> targets, {
+    bool keepControlAddresses = false,
+  }) => TunRoutingSpec(
     port: cfg.httpPort,
     global: cfg.mode == ProxyMode.global,
+    systemProxyEnabled: cfg.autoSystemProxy,
+    keepControlAddresses: keepControlAddresses,
     gateways: [
       for (final host in targets)
         TunGatewayRules(
@@ -1762,26 +1867,52 @@ class GlobalDynamicProxyController extends GetxController {
       ),
   ];
 
+  // 热更新与停止共用操作队列。停止时让出队列，由 _stopLocked 顺序恢复
+  // 网卡和系统代理。迟到的更新结果不能写回已结束或重新启动的会话。
+  Future<T?> _waitForRouteUpdate<T>(Future<T> update) async {
+    final cancel = _cancelRouteUpdate = Completer<void>();
+    try {
+      return await Future.any<T?>([
+        update,
+        cancel.future.then<T?>((_) => null),
+      ]);
+    } finally {
+      _cancelRouteUpdate = null;
+    }
+  }
+
   Future<void> _reconfigureTunLocked({
     GlobalDynamicProxyConfig? configOverride,
     UpstreamProxyConfig? upstreamOverride,
     bool clearUpstream = false,
     Iterable<String> extraControlHosts = const [],
+    bool keepControlAddresses = false,
   }) async {
     final lease = _tunLease;
-    if (lease == null || !tunActive) return;
+    if (lease == null ||
+        !tunActive ||
+        phase.value == GlobalProxyPhase.stopping) {
+      return;
+    }
     final cfg = configOverride ?? config.value;
     final targets = _targetsForConfig(cfg);
     final upstream = clearUpstream
         ? null
         : (upstreamOverride ?? chainedUpstream.value);
-    final spec = _buildTunSpec(cfg, targets);
+    final spec = _buildTunSpec(
+      cfg,
+      targets,
+      keepControlAddresses: keepControlAddresses,
+    );
     final hosts = _collectControlHosts(
       targets,
       upstream,
       extra: extraControlHosts,
     );
-    _tunControlAddresses = await lease.reconfigure(spec, controlHosts: hosts);
+    final addresses = await _waitForRouteUpdate(
+      lease.reconfigure(spec, controlHosts: hosts),
+    );
+    if (addresses != null) _tunControlAddresses = addresses;
   }
 
   Future<void> _syncRustRoutesLocked({
@@ -1791,19 +1922,21 @@ class GlobalDynamicProxyController extends GetxController {
     bool? tunActiveOverride,
   }) async {
     final session = _proxySession;
-    if (session == null) return;
+    if (session == null || phase.value == GlobalProxyPhase.stopping) return;
     final cfg = configOverride ?? config.value;
     final targets = _targetsForConfig(cfg);
     final upstream = clearUpstream
         ? null
         : (upstreamOverride ?? chainedUpstream.value);
     final isTunOn = tunActiveOverride ?? (tunActive || _tunLease != null);
-    await session.updateRoutes(
-      cfg,
-      gateways: _buildRustGatewayRoutes(cfg, targets),
-      upstream: upstream,
-      tunActive: isTunOn,
-      tunControlAddresses: isTunOn ? _tunControlAddresses : const {},
+    await _waitForRouteUpdate(
+      session.updateRoutes(
+        cfg,
+        gateways: _buildRustGatewayRoutes(cfg, targets),
+        upstream: upstream,
+        tunActive: isTunOn,
+        tunControlAddresses: isTunOn ? _tunControlAddresses : const {},
+      ),
     );
   }
 

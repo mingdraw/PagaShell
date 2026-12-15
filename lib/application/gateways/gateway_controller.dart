@@ -44,6 +44,9 @@ class GatewayController extends HostController {
         .where((gateway) => folderIds.contains(gateway.folderId))
         .toList();
     final ids = targets.map((gateway) => gateway.id).toSet();
+    for (final id in ids) {
+      checkRemoval?.call(id);
+    }
     if ((await services.getAll()).any((host) => ids.contains(host.gatewayId))) {
       throw const SshEngineException('网关正在被服务使用，请先修改服务的网关配置');
     }
@@ -59,6 +62,7 @@ class GatewayController extends HostController {
 
   @override
   Future<void> remove(String id) async {
+    checkRemoval?.call(id);
     if (await services.usesGateway(id)) {
       throw const SshEngineException('网关正在被服务使用，请先修改服务的网关配置');
     }

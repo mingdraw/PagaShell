@@ -11,6 +11,29 @@ class ProxyRule {
   final ProxyRuleType type;
   final String value;
 
+  /// 单行编辑仍可热更新。清空输入框和批量编辑也不能减少生效中的规则。
+  static void checkRemoval(
+    List<ProxyRule> active,
+    List<ProxyRule> next, {
+    bool batch = false,
+  }) {
+    if (active.isEmpty) return;
+    // 批量替换时无法按行区分编辑和移除，要求原有规则仍在列表中。
+    late final retained = {
+      for (final rule in next) (rule.type, rule.value.trim().toLowerCase()),
+    };
+    if (next.length < active.length ||
+        batch &&
+            active.any(
+              (rule) => !retained.contains((
+                rule.type,
+                rule.value.trim().toLowerCase(),
+              )),
+            )) {
+      throw StateError('请先停用网关或停止代理再移除规则');
+    }
+  }
+
   static bool sameList(List<ProxyRule> a, List<ProxyRule> b) {
     if (identical(a, b)) return true;
     if (a.length != b.length) return false;

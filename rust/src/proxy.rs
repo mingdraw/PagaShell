@@ -32,7 +32,7 @@ use tokio_util::task::TaskTracker;
 use crate::api::page::PageGateway;
 use crate::api::proxy::ProxyGatewayBinding;
 use crate::api::ssh::{ssh_gateway_handle, SshGatewayHandle};
-use crate::page::PageConnector;
+use crate::page::{PageConnector, TargetProtocol};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -549,6 +549,13 @@ enum TrafficKind {
     Socks5,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectPolicy {
+    Normal,
+    SelectExit,
+    GatewayOnly(TargetProtocol),
+}
+
 enum Rule {
     Ip(IpNet),
     Domain(RuleType, String),
@@ -1000,6 +1007,19 @@ struct RoutingTable {
 }
 
 impl RoutingTable {
+    fn matching_gateway(&self, normalized: &str, ip: Option<IpAddr>) -> Option<String> {
+        if self.mode == Mode::Global {
+            return Some(self.global_target_id().unwrap_or_default());
+        }
+        self.gateways
+            .iter()
+            .find(|g| match ip {
+                Some(ip) => g.rules.ip_matches(ip),
+                None => g.rules.domain_matches(normalized),
+            })
+            .map(|g| g.id.clone())
+    }
+
     fn has_ip_rules(&self) -> bool {
         self.gateways.iter().any(|g| !g.rules.networks.is_empty())
     }
@@ -1471,23 +1491,13 @@ impl Router {
         port: u16,
         kind: TrafficKind,
     ) -> Result<Route> {
-        if routing.mode == Mode::Global {
-            let target = routing.global_target_id().unwrap_or_default();
-            return Ok(Route::Gateway(target));
-        }
         let normalized = normalize_host(host);
-        if let Ok(ip) = normalized.parse::<IpAddr>() {
-            if let Some(gateway) = routing.gateways.iter().find(|g| g.rules.ip_matches(ip)) {
-                return Ok(Route::Gateway(gateway.id.clone()));
-            }
-            return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
+        let ip = normalized.parse::<IpAddr>().ok();
+        if let Some(id) = routing.matching_gateway(&normalized, ip) {
+            return Ok(Route::Gateway(id));
         }
-        if let Some(gateway) = routing
-            .gateways
-            .iter()
-            .find(|g| g.rules.domain_matches(&normalized))
-        {
-            return Ok(Route::Gateway(gateway.id.clone()));
+        if ip.is_some() {
+            return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
         }
         // Only IP rules need DNS before routing. A domain match retains DNS on
         // the gateway; direct access reuses the very addresses we evaluated.
@@ -1534,7 +1544,7 @@ impl Router {
     }
 
     async fn connect(&self, host: &str, port: u16, kind: TrafficKind) -> Result<DialedStream> {
-        self.connect_or_use_original_network(host, port, kind, false)
+        self.connect_or_use_original_network(host, port, kind, ConnectPolicy::Normal)
             .await?
             .context("代理目标连接失败")
     }
@@ -1556,13 +1566,26 @@ impl Router {
         host: &str,
         port: u16,
         kind: TrafficKind,
-        allow_original_network: bool,
+        policy: ConnectPolicy,
     ) -> Result<Option<DialedStream>> {
         let routing = self.current_routing();
         let deadline = Instant::now() + OPEN_TIMEOUT;
         let dialed = timeout_at(deadline, async {
+            if let ConnectPolicy::GatewayOnly(protocol) = policy {
+                // Never resolve a stale synthetic name locally or let an old
+                // adapter rule escape via a system proxy during a hot update.
+                ensure!(self.is_tun_active(&routing), "虚拟网卡未运行");
+                let name = normalize_host(host);
+                let id = routing
+                    .matching_gateway(&name, name.parse().ok())
+                    .context("所选网关不可用")?;
+                return self
+                    .dial_route(&routing, Route::Gateway(id), host, port, deadline, protocol)
+                    .await
+                    .map(Some);
+            }
             let route = self.route_with(&routing, host, port, kind).await?;
-            if allow_original_network {
+            if policy == ConnectPolicy::SelectExit && self.is_tun_active(&routing) {
                 match &route {
                     Route::Direct | Route::Resolved(_) => return Ok(None),
                     Route::Upstream(endpoint) if self.uses_local_upstream(&routing, endpoint) => {
@@ -1571,7 +1594,7 @@ impl Router {
                     _ => {}
                 }
             }
-            self.dial_route(&routing, route, host, port, deadline)
+            self.dial_route(&routing, route, host, port, deadline, TargetProtocol::Tcp)
                 .await
                 .map(Some)
         })
@@ -1587,7 +1610,12 @@ impl Router {
         host: &str,
         port: u16,
         deadline: Instant,
+        protocol: TargetProtocol,
     ) -> Result<DialedStream> {
+        ensure!(
+            protocol == TargetProtocol::Tcp || matches!(route, Route::Gateway(_)),
+            "所选网关不可用"
+        );
         let (io, gateway_traffic, cancel) = match route {
             Route::Gateway(gateway_id) => {
                 // A selected gateway failure is never retried using direct access.
@@ -1600,11 +1628,14 @@ impl Router {
                 };
                 let stream: Stream = match runtime.gateway.as_ref() {
                     Gateway::Ssh(gateway) => {
+                        ensure!(protocol == TargetProtocol::Tcp, "SSH 网关不支持 UDP 转发");
                         Box::new(gateway.open_direct_tcpip(host.to_owned(), port).await?)
                     }
-                    Gateway::Page(gateway) => {
-                        Box::new(gateway.connect(host, port, deadline).await?)
-                    }
+                    Gateway::Page(gateway) => Box::new(
+                        gateway
+                            .connect_target(host, port, deadline, protocol)
+                            .await?,
+                    ),
                 };
                 (
                     stream,
@@ -1689,7 +1720,8 @@ impl Router {
                     })
                 }
                 HttpPlan::Origin(route) => {
-                    self.dial_route(routing, route, host, port, deadline).await
+                    self.dial_route(routing, route, host, port, deadline, TargetProtocol::Tcp)
+                        .await
                 }
             }
         })
@@ -2376,20 +2408,21 @@ async fn http(
         };
         // Only the local adapter requests an original-network decision, and
         // only for the literal destination address seen in an IP packet.
-        let routing = router.current_routing();
-        let allow_original_network = router.is_tun_active(&routing)
-            && host.parse::<IpAddr>().is_ok()
-            && req.headers().get(ADAPTER_ROUTE_HEADER) == Some(&HeaderValue::from_static("select"));
+        let policy = match req
+            .headers()
+            .get(ADAPTER_ROUTE_HEADER)
+            .map(HeaderValue::as_bytes)
+        {
+            Some(b"select") if host.parse::<IpAddr>().is_ok() => ConnectPolicy::SelectExit,
+            Some(b"gateway") => ConnectPolicy::GatewayOnly(TargetProtocol::Tcp),
+            Some(b"udp") => ConnectPolicy::GatewayOnly(TargetProtocol::Udp),
+            _ => ConnectPolicy::Normal,
+        };
         let DialedStream {
             io: mut target,
             cancel: gw_cancel,
         } = match router
-            .connect_or_use_original_network(
-                &host,
-                port,
-                TrafficKind::Https,
-                allow_original_network,
-            )
+            .connect_or_use_original_network(&host, port, TrafficKind::Https, policy)
             .await
         {
             Ok(Some(dialed)) => dialed,
@@ -2429,11 +2462,17 @@ async fn http(
                 }
             }
         });
-        return Ok(Response::new(
+        let mut connected = Response::new(
             Empty::<Bytes>::new()
                 .map_err(|never: Infallible| match never {})
                 .boxed(),
-        ));
+        );
+        if policy == ConnectPolicy::GatewayOnly(TargetProtocol::Udp) {
+            connected
+                .headers_mut()
+                .insert(ADAPTER_ROUTE_HEADER, HeaderValue::from_static("udp"));
+        }
+        return Ok(connected);
     }
     if protocols & HTTP == 0 {
         return Ok(response(

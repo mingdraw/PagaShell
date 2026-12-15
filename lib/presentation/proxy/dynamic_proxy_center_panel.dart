@@ -242,15 +242,12 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     );
   }
 
-  void _handleRemoveGateway(String gatewayId) {
-    unawaited(
-      _runAction(() async {
-        await _controller.removeGateway(gatewayId);
-        if (mounted) {
-          setState(() => _expandedGateways.remove(gatewayId));
-        }
-      }),
-    );
+  Future<void> _handleRemoveGateway(Host host) async {
+    if (!await confirmHostCardRemoval(host, gateway: true) || !mounted) return;
+    await _runAction(() async {
+      await _controller.removeGateway(host.id);
+      if (mounted) setState(() => _expandedGateways.remove(host.id));
+    });
   }
 
   Future<void> _toggleAddGatewayMenu(BuildContext anchorContext) async {
@@ -369,7 +366,9 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             onReconnect: () => unawaited(
               _runAction(() => _controller.reconnectGateway(host.id)),
             ),
-            onRemove: () => _handleRemoveGateway(host.id),
+            onRemove: enabled && !listenerEditable
+                ? null
+                : () => unawaited(_handleRemoveGateway(host)),
             dragging: _draggingGatewayId == host.id,
             onDragStarted: () => setState(() => _draggingGatewayId = host.id),
             onDragEnded: () {
@@ -491,13 +490,20 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
                   onPressed: _openPreview,
                   child: Text('测试路由'.tr),
                 ),
-                if (running || needsRestore)
+                if (running || stopping || needsRestore)
                   shadcn.DestructiveButton(
                     key: const ValueKey('global-proxy-stop-button'),
                     size: shadcn.ButtonSize.small,
                     onPressed: stopping ? null : _toggleStartStop,
                     leading: const AppIcon(AppIcons.square, size: 14),
-                    child: Text((needsRestore ? '重试停止' : '停止代理').tr),
+                    child: Text(
+                      (stopping
+                              ? '正在停止'
+                              : needsRestore
+                              ? '重试停止'
+                              : '停止代理')
+                          .tr,
+                    ),
                   )
                 else if (starting)
                   shadcn.OutlineButton(
@@ -924,7 +930,7 @@ class _GatewayProxyCard extends StatefulWidget {
   final VoidCallback onToggleExpand;
   final ValueChanged<bool> onToggleEnabled;
   final VoidCallback onReconnect;
-  final VoidCallback onRemove;
+  final VoidCallback? onRemove;
   final VoidCallback onDragStarted;
   final VoidCallback onDragEnded;
   final void Function(String draggedId, {required bool after}) onAcceptDrop;
@@ -944,6 +950,8 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
   Timer? _saveTimer;
   String? _ruleError;
   Object? _pendingEdit;
+  bool get _rulesInUse =>
+      widget.mode == ProxyMode.rule && widget.onRemove == null;
 
   @override
   void initState() {
@@ -998,6 +1006,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     final pending = _pendingEdit;
     final draft = _rows.draft;
     try {
+      if (_rulesInUse) ProxyRule.checkRemoval(widget.rules, draft);
       for (final rule in draft) {
         rule.validate();
       }
@@ -1023,7 +1032,9 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
   }
 
   Future<void> _openBatchEdit() async {
-    final edited = await _rows.editBatch();
+    final edited = await _rows.editBatch(
+      active: _rulesInUse ? widget.rules : const [],
+    );
     if (edited == null || !mounted) return;
     _saveTimer?.cancel();
     setState(() {
@@ -1168,11 +1179,15 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                 color: StatusColors.connecting,
               ),
             ),
-          AppIconButton(
-            icon: const AppIcon(AppIcons.trash2, size: 15),
-            tooltip: '删除规则'.tr,
-            onPressed: () => _removeRow(rowIndex),
-          ),
+          if (!_rulesInUse || rowIndex >= widget.rules.length)
+            AppIconButton(
+              key: ValueKey(
+                'global-proxy-rule-remove-${widget.host.id}-$rowIndex',
+              ),
+              icon: const AppIcon(AppIcons.trash2, size: 15),
+              tooltip: '删除规则'.tr,
+              onPressed: () => _removeRow(rowIndex),
+            ),
         ],
       );
     }
@@ -1253,12 +1268,13 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                       child: Text('重连'.tr),
                     ),
                   ),
-                AppIconButton(
-                  key: ValueKey('global-proxy-gw-remove-${widget.host.id}'),
-                  icon: const AppIcon(AppIcons.x, size: 14),
-                  tooltip: '移出动态代理'.tr,
-                  onPressed: widget.onRemove,
-                ),
+                if (widget.onRemove != null)
+                  AppIconButton(
+                    key: ValueKey('global-proxy-gw-remove-${widget.host.id}'),
+                    icon: const AppIcon(AppIcons.x, size: 14),
+                    tooltip: '移出动态代理'.tr,
+                    onPressed: widget.onRemove,
+                  ),
                 AppIconButton(
                   key: ValueKey('global-proxy-gw-expand-${widget.host.id}'),
                   icon: AppIcon(

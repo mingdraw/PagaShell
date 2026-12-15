@@ -39,10 +39,12 @@ class ConnectHandler(socketserver.StreamRequestHandler):
         request = self.rfile.readline(4096).decode("ascii").strip().split()
         if len(request) != 3 or request[0] != "CONNECT":
             return
-        while self.rfile.readline(4096) not in (b"\r\n", b""):
-            pass
+        select_route = False
+        while (line := self.rfile.readline(4096)) not in (b"\r\n", b""):
+            if line.strip().lower() == b"x-pagashell-adapter-route: select":
+                select_route = True
         authority = request[1]
-        self.server.requests.put(authority)
+        self.server.requests.put((authority, select_route))
         if authority in self.server.rejected:
             self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             return
@@ -57,18 +59,18 @@ class Helper:
         self.socket = None
         self.lines = None
         try:
-            token, app_token = secrets.token_hex(24), secrets.token_hex(24)
+            token, self.app_token = secrets.token_hex(24), secrets.token_hex(24)
             with socket.create_server(("127.0.0.1", 0)) as listener:
                 listener.settimeout(10)
                 self.process = subprocess.Popen(
-                    [str(executable), str(listener.getsockname()[1]), token, app_token],
+                    [str(executable), str(listener.getsockname()[1]), token, self.app_token],
                     stdin=subprocess.DEVNULL,
                 )
                 self.socket, _ = listener.accept()
             self.socket.settimeout(65)
             self.lines = self.socket.makefile("rb")
             require(self.status() == token, "unexpected helper token")
-            request = json.dumps({**plan, "token": app_token})
+            request = json.dumps({**plan, "token": self.app_token})
             self.socket.sendall(request.encode() + b"\n")
         except BaseException:
             self.close()
@@ -76,6 +78,11 @@ class Helper:
 
     def status(self):
         return self.lines.readline(4096).decode("ascii").strip()
+
+    def reconfigure(self, plan):
+        request = json.dumps({**plan, "token": self.app_token})
+        self.socket.sendall(b"reconfigure " + request.encode() + b"\n")
+        self.expect("reconfigured")
 
     def stop(self):
         self.socket.sendall(b"stop\n")
@@ -164,7 +171,7 @@ def clean_dns(plan, suffix):
                 "Linux TUN policy routing rule was not removed")
 
 
-def exchange(proxy, address, succeeds=True):
+def exchange(proxy, address, succeeds=True, *, select_route=False):
     host = f"[{address}]" if ":" in address else address
     expected = f"{host}:{CONNECT_PORT}"
     if not succeeds:
@@ -177,14 +184,16 @@ def exchange(proxy, address, succeeds=True):
     except OSError:
         if succeeds:
             raise
-    actual = proxy.requests.get(timeout=5)
+    actual, selected = proxy.requests.get(timeout=5)
     require(actual == expected, f"expected CONNECT {expected}, got {actual}")
+    require(selected == select_route, f"unexpected exit selection for {address}")
     require((reply == b"pong") == succeeds, f"unexpected TCP result for {address}")
 
 
 def native_case(executable, proxy, ending, *, global_mode=False):
     lease_id = secrets.token_hex(24)
     suffix = f"paga-{lease_id[:12]}.test"
+    second_suffix = f"paga-{lease_id[12:24]}.test"
     hostname = f"git.{suffix}"
     exact = [f"exact.paga-{lease_id[12:24]}.test"] if sys.platform == "win32" else []
     plan = {
@@ -193,28 +202,56 @@ def native_case(executable, proxy, ending, *, global_mode=False):
         "routes": [] if global_mode else [f"{TARGET_IP}/32"],
         "suffix": [suffix], "exact": exact,
     }
+    if sys.platform == "darwin" and ending == "stop" and not global_mode:
+        plan["suffix"].append(second_suffix)
     target_before, unrelated_before, ipv6_before, control_before = map(
         route, (TARGET_IP, UNRELATED_IP, UNRELATED_IPV6, CONTROL_IP)
     )
-    helper = Helper(executable, plan)
-    try:
-        helper.expect("ready")
+
+    def check_routes():
         require(route(TARGET_IP) != target_before, "matching IP route was not installed")
         require(route(UNRELATED_IP) != unrelated_before, "default IPv4 traffic was not captured")
         require(route(UNRELATED_IPV6) != ipv6_before, "default IPv6 traffic was not captured")
         require(route(CONTROL_IP) == control_before, "gateway control path changed")
+
+    helper = Helper(executable, plan)
+    try:
+        helper.expect("ready")
+        check_routes()
         ip = ipaddress.ip_address(socket.getaddrinfo(hostname, CONNECT_PORT, socket.AF_INET)[0][4][0])
         require(any(ip in ipaddress.ip_network(block) for block in FAKE_IP_RANGES),
                 f"system DNS did not return a TUN fake IP for {hostname}")
         exchange(proxy, hostname)
         exchange(proxy, suffix)
         exchange(proxy, TARGET_IP)
-        if global_mode:
-            exchange(proxy, UNRELATED_IP)
-            exchange(proxy, UNRELATED_IPV6)
+        exchange(proxy, UNRELATED_IP, select_route=not global_mode)
+        exchange(proxy, UNRELATED_IPV6, select_route=not global_mode)
         if exact:
             exchange(proxy, exact[0])
         exchange(proxy, f"rejected.{suffix}", succeeds=False)
+
+        if ending == "stop" and not global_mode:
+            if sys.platform == "darwin":
+                # Remove the last gateway, prepare only its control bypass, then
+                # republish both suffixes without restarting the adapter.
+                exchange(proxy, f"git.{second_suffix}")
+                controls_only = {**plan, "suffix": [], "routes": []}
+                helper.reconfigure({**controls_only, "controlIps": []})
+                for domain in plan["suffix"]:
+                    clean_dns(plan, domain)
+                helper.reconfigure(controls_only)
+                helper.reconfigure(plan)
+                check_routes()
+                exchange(proxy, f"git.{second_suffix}")
+                exchange(proxy, f"uncached.{second_suffix}")
+                exchange(proxy, TARGET_IP)
+            helper.reconfigure({**plan, "global": True, "routes": []})
+            check_routes()
+            exchange(proxy, UNRELATED_IP)
+            helper.reconfigure(plan)
+            check_routes()
+            exchange(proxy, UNRELATED_IP, select_route=True)
+            exchange(proxy, TARGET_IP)
 
         if ending == "stop":
             helper.stop()
@@ -232,7 +269,8 @@ def native_case(executable, proxy, ending, *, global_mode=False):
         require(route(UNRELATED_IP) == unrelated_before, "unmatched route changed during cleanup")
         require(route(UNRELATED_IPV6) == ipv6_before, "IPv6 route was not restored")
         require(route(CONTROL_IP) == control_before, "gateway control path changed during cleanup")
-        clean_dns(plan, suffix)
+        for domain in plan["suffix"]:
+            clean_dns(plan, domain)
     except BaseException:
         try:
             helper.close()

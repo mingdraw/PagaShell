@@ -166,7 +166,7 @@ impl StackBuilder {
             None
         };
 
-        let udp_socket = udp_rx.map(|udp_rx| UdpSocket::new(udp_rx, stack_tx.clone()));
+        let udp_socket = udp_rx.map(|udp_rx| UdpSocket::new(udp_rx, stack_tx.clone(), self.mtu));
 
         let (tcp_runner, tcp_listener) = if let Some(tcp_rx) = tcp_rx {
             let (tcp_runner, tcp_listener) = TcpListener::new(
@@ -281,7 +281,17 @@ impl Sink<AnyIpPktFrame> for Stack {
             return Ok(());
         }
 
-        let protocol = packet.protocol();
+        // An IPv6 fragment carries its transport protocol in the fragment
+        // header. Only UDP has a reassembly path in this stack.
+        let protocol = match packet.protocol() {
+            IpProtocol::Ipv6Frag
+                if matches!(packet, IpPacket::Ipv6(_))
+                    && packet.payload().first() == Some(&u8::from(IpProtocol::Udp)) =>
+            {
+                IpProtocol::Udp
+            }
+            other => other,
+        };
         if matches!(
             protocol,
             IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmp | IpProtocol::Icmpv6

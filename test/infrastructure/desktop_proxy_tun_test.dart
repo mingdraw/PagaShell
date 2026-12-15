@@ -3,15 +3,207 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
 import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_proxy_tun.dart';
+import 'package:pagashell/infrastructure/proxy/desktop_system_proxy.dart';
 import 'package:pagashell/infrastructure/proxy/desktop_tun_plan.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 
 void main() {
+  test('macOS 同时启动只提权一次，保留串联上游和独立的停止、恢复重试', () async {
+    final launches = <List<String>>[];
+    final workerReady = Completer<_Worker>();
+    final exit = Completer<int>();
+    final tun = _lease((args) async {
+      launches.add(args);
+      expect(args.first, 'mac-network');
+      workerReady.complete(await _Worker.connectNetwork(args));
+      return _Bootstrap(exit.future);
+    }, shared: true);
+    final proxy = DesktopSystemProxy().createLease(
+      const ProxyConfig(
+        httpPort: 18080,
+        httpsPort: 18080,
+        socks5Enabled: true,
+        socks5Port: 1080,
+      ),
+    );
+    await tun.prepareControlHosts(['192.0.2.21', '127.0.0.1']);
+    final enabling = proxy.enableBeforeTun(tun);
+    final worker = await workerReady.future;
+    addTearDown(worker.disconnect);
+    expect(jsonDecode(await worker.next()), {
+      'httpPort': 18080,
+      'httpsPort': 18080,
+      'socksPort': 1080,
+      'chainExisting': true,
+    });
+    worker.reply(
+      '{"https":{"host":"127.0.0.1","port":7897,"protocol":"http"}}',
+    );
+    await enabling;
+    expect(proxy.chainedUpstream?.https?.port, 7897);
+    final activating = tun.enable(cancelled: Completer<void>().future);
+    final adapter = await worker.connectAdapter();
+    addTearDown(adapter.disconnect);
+    expect(adapter.request['global'], isFalse);
+    expect(adapter.request['standaloneRules'], isFalse);
+    expect(adapter.request['controlIps'], contains('192.0.2.21'));
+    var ready = false;
+    final started = activating.then((_) => ready = true);
+    adapter.reply('ready');
+    expect(await worker.next(), 'apply');
+    expect(ready, isFalse);
+    worker.reply('applied');
+    await started;
+    expect(proxy.chainedUpstream?.https?.port, 7897);
+    final stopping = tun.restore();
+    expect(await adapter.next(), 'stop');
+    adapter.reply('stopped');
+    await stopping;
+
+    final failure = expectLater(
+      proxy.restore(),
+      throwsA(isA<SystemProxyException>()),
+    );
+    expect(await worker.next(), 'restore');
+    worker.reply('restore-failed');
+    await failure;
+    final restoring = proxy.restore();
+    expect(await worker.next(), 'restore');
+    worker.reply('restored');
+    await restoring;
+    exit.complete(0);
+    expect(launches, hasLength(1));
+  }, skip: !Platform.isMacOS);
+
+  test('macOS 网卡就绪后系统代理未生效，联合启动失败且可用原授权回滚', () async {
+    final workerReady = Completer<_Worker>();
+    final exit = Completer<int>();
+    var launches = 0;
+    final tun = _lease((args) async {
+      launches++;
+      workerReady.complete(await _Worker.connectNetwork(args));
+      return _Bootstrap(exit.future);
+    }, shared: true);
+    final proxy = DesktopSystemProxy().createLease(const ProxyConfig());
+    final preparing = proxy.enableBeforeTun(tun);
+    final worker = await workerReady.future;
+    addTearDown(worker.disconnect);
+    await worker.next();
+    worker.reply('{}');
+    await preparing;
+    final failed = expectLater(
+      tun.enable(cancelled: Completer<void>().future),
+      throwsA(
+        isA<SystemProxyException>().having(
+          (error) => error.message,
+          'message',
+          contains('系统代理未生效'),
+        ),
+      ),
+    );
+    final adapter = await worker.connectAdapter();
+    addTearDown(adapter.disconnect);
+    adapter.reply('ready');
+    expect(await worker.next(), 'apply');
+    worker.reply('proxy_inactive');
+    await failed;
+    final stopping = tun.restore();
+    expect(await adapter.next(), 'stop');
+    adapter.reply('stopped');
+    await stopping;
+    final restoring = proxy.restore();
+    expect(await worker.next(), 'restore');
+    worker.reply('restored');
+    await restoring;
+    exit.complete(0);
+    expect(launches, 1);
+  }, skip: !Platform.isMacOS);
+
+  test('macOS 助手意外退出后只读检查系统设置，仍指向本机时保留所有权并允许重试', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('pagashell/system_proxy');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var checks = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'verifyReleased');
+      expect(call.arguments, {
+        'httpPort': 0,
+        'httpsPort': 18080,
+        'socksPort': 0,
+        'chainExisting': true,
+      });
+      return ++checks == 2;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final workerReady = Completer<_Worker>();
+    final exit = Completer<int>();
+    final tun = _lease((args) async {
+      workerReady.complete(await _Worker.connectNetwork(args));
+      return _Bootstrap(exit.future);
+    }, shared: true);
+    final service = DesktopSystemProxy();
+    const config = ProxyConfig(httpEnabled: false);
+    final proxy = service.createLease(config);
+    final enabling = proxy.enableBeforeTun(tun);
+    final worker = await workerReady.future;
+    expect(jsonDecode(await worker.next()), containsPair('httpPort', 0));
+    worker.reply('{}');
+    await enabling;
+    final activating = tun.enable(cancelled: Completer<void>().future);
+    final adapter = await worker.connectAdapter();
+    addTearDown(adapter.disconnect);
+    adapter.reply('ready');
+    expect(await worker.next(), 'apply');
+    worker.reply('applied');
+    await activating;
+    final stopping = tun.restore();
+    expect(await adapter.next(), 'stop');
+    adapter.reply('stopped');
+    await stopping;
+    await worker.disconnect();
+    exit.complete(1);
+    await expectLater(proxy.restore(), throwsA(isA<SystemProxyException>()));
+    expect(checks, 1);
+    await expectLater(
+      service.inspectUpstream(config),
+      throwsA(isA<SystemProxyException>()),
+    );
+    await proxy.restore();
+    await proxy.restore();
+    expect(checks, 2);
+  }, skip: !Platform.isMacOS);
+
+  test('macOS 联合授权被取消后释放所有权，不再单独请求系统代理授权', () async {
+    var launches = 0;
+    final tun = _lease((args) async {
+      launches++;
+      expect(args.first, 'mac-network');
+      return _Bootstrap(Future.value(1));
+    }, shared: true);
+    final service = DesktopSystemProxy();
+    final proxy = service.createLease(const ProxyConfig());
+    await expectLater(
+      proxy.enableBeforeTun(tun),
+      throwsA(
+        isA<SystemProxyException>().having(
+          (error) => error.message,
+          'message',
+          '没有修改系统代理的权限，请授权后重试',
+        ),
+      ),
+    );
+    await tun.restore();
+    await proxy.restore();
+    expect(launches, 1);
+  }, skip: !Platform.isMacOS);
+
   test('助手断开后按原会话恢复，恢复失败可以重试', () async {
     final workers = <_Worker>[];
     final logins = <List<String>>[];
@@ -86,6 +278,33 @@ void main() {
     expect(launches, 1);
   });
 
+  test('助手未回复重配时可直接停止，迟到的成功应答不覆盖原计划', () async {
+    late _Worker worker;
+    final lease = _lease((args) async {
+      worker = await _Worker.connect(args);
+      worker.reply('ready');
+      return _Bootstrap();
+    });
+    await lease.enable(cancelled: Completer<void>().future);
+    addTearDown(worker.disconnect);
+    final previous = lease.plan;
+    final updating = lease.reconfigure(
+      const TunRoutingSpec(port: 18080, global: false, gateways: []),
+      controlHosts: const ['192.0.2.21'],
+    );
+    final cancelled = expectLater(
+      updating,
+      throwsA(isA<SystemProxyException>()),
+    );
+    expect(await worker.next(), startsWith('reconfigure '));
+    final stopping = lease.restore();
+    expect(await worker.next().timeout(const Duration(seconds: 1)), 'stop');
+    worker.reply('reconfigured');
+    worker.reply('stopped');
+    await Future.wait([cancelled, stopping]);
+    expect(lease.plan, same(previous));
+  });
+
   test('取消启动后，延迟获得授权的助手无法取得配置', () async {
     final launched = Completer<List<String>>();
     final cancelled = Completer<void>();
@@ -105,6 +324,36 @@ void main() {
       Socket.connect(InternetAddress.loopbackIPv4, int.parse(args[0])),
       throwsA(isA<SocketException>()),
     );
+  });
+
+  test('系统代理例外发布失败立即报告并可恢复网卡', () async {
+    final ready = Completer<_Worker>();
+    final lease = _lease((args) async {
+      final worker = await _Worker.connect(args);
+      ready.complete(worker);
+      worker.reply('proxy-bypass');
+      return _Bootstrap();
+    }, standalone: true);
+    final failed = expectLater(
+      lease
+          .enable(cancelled: Completer<void>().future)
+          .timeout(const Duration(seconds: 2)),
+      throwsA(
+        isA<SystemProxyException>().having(
+          (e) => e.message,
+          'message',
+          contains('系统代理例外'),
+        ),
+      ),
+    );
+    final worker = await ready.future;
+    addTearDown(worker.disconnect);
+    expect(worker.request['standaloneRules'], isTrue);
+    await failed;
+    final stopping = lease.restore();
+    expect(await worker.next(), 'stop');
+    worker.reply('stopped');
+    await stopping;
   });
 
   test('运行中热更新通过现有鉴权通道下发 reconfigure，失败保留旧计划，成功同步最新计划', () async {
@@ -156,6 +405,8 @@ void main() {
     ) as Map<String, Object?>;
     expect(payload['token'], worker.request['token']);
     expect(payload['id'], worker.request['id']);
+    expect(worker.request['standaloneRules'], isFalse);
+    expect(payload['standaloneRules'], isTrue);
     expect(payload['suffix'], ['alpha.test', 'beta.test']);
     expect(payload['routes'], ['10.88.0.0/16']);
     expect(payload['controlIps'], containsAll(['192.0.2.21', '198.51.100.22']));
@@ -163,6 +414,31 @@ void main() {
     final pinned = await reconfigured;
     expect(pinned.keys, containsAll(['192.0.2.21', '198.51.100.22']));
     expect(lease.plan.suffix, ['alpha.test', 'beta.test']);
+
+    // Publishing rules must not change the addresses already bound by the proxy.
+    const publish = TunRoutingSpec(
+      port: 18080,
+      global: false,
+      keepControlAddresses: true,
+      gateways: [
+        TunGatewayRules(
+          gatewayId: 'gw-a',
+          gatewayName: 'A',
+          rules: [
+            ProxyRule(type: ProxyRuleType.domainSuffix, value: 'alpha.test'),
+            ProxyRule(type: ProxyRuleType.domainSuffix, value: 'beta.test'),
+          ],
+        ),
+      ],
+    );
+    await expectLater(
+      lease.reconfigure(publish, controlHosts: const ['192.0.2.21']),
+      throwsA(isA<SystemProxyException>()),
+    );
+    final publishing = lease.reconfigure(publish, controlHosts: pinned.keys);
+    expect(await worker.next(), startsWith('reconfigure '));
+    worker.reply('reconfigured');
+    expect(await publishing, same(pinned));
 
     // 2. Failed reconfigure throws and leaves previous active plan intact.
     final failing = lease.reconfigure(
@@ -280,21 +556,25 @@ void main() {
   });
 }
 
-DesktopTunLease _lease(Future<Process> Function(List<String>) launch) =>
-    DesktopTunLease(
-      plan: DesktopTunPlan.fromConfig(
-        const ProxyConfig(
-          autoSystemProxy: true,
-          tunEnabled: true,
-          mode: ProxyMode.rule,
-          rules: [
-            ProxyRule(type: ProxyRuleType.domainSuffix, value: 'gateway.test'),
-          ],
-        ),
-        exactDns: false,
-      ),
-      launch: launch,
-    );
+DesktopTunLease _lease(
+  Future<Process> Function(List<String>) launch, {
+  bool shared = false,
+  bool standalone = false,
+}) => DesktopTunLease(
+  shareMacAuthorization: shared,
+  plan: DesktopTunPlan.fromConfig(
+    ProxyConfig(
+      autoSystemProxy: !standalone,
+      tunEnabled: true,
+      mode: ProxyMode.rule,
+      rules: const [
+        ProxyRule(type: ProxyRuleType.domainSuffix, value: 'gateway.test'),
+      ],
+    ),
+    exactDns: false,
+  ),
+  launch: launch,
+);
 
 class _Worker {
   _Worker(this.socket, this.lines, this.request);
@@ -302,6 +582,32 @@ class _Worker {
   final Socket socket;
   final StreamIterator<String> lines;
   final Map<String, Object?> request;
+
+  Future<_Worker> connectAdapter() async {
+    final start = await next();
+    expect(start, startsWith('tun '));
+    return connect(
+      (jsonDecode(start.substring(4)) as List<Object?>).cast<String>(),
+    );
+  }
+
+  static Future<_Worker> connectNetwork(List<String> args) async {
+    // Ownership passes to the worker, which destroys the socket in disconnect.
+    // ignore: close_sinks
+    final socket = await Socket.connect(
+      InternetAddress(args[1], type: InternetAddressType.unix),
+      0,
+    );
+    socket.done.ignore();
+    final lines = StreamIterator(
+      socket
+          .cast<List<int>>()
+          .transform(utf8.decoder)
+          .transform(const LineSplitter()),
+    );
+    socket.writeln(args[2]);
+    return _Worker(socket, lines, {});
+  }
 
   static Future<_Worker> connect(List<String> args) async {
     // Ownership passes to the worker, which destroys the socket in disconnect.
@@ -338,8 +644,11 @@ class _Worker {
 }
 
 class _Bootstrap implements Process {
+  _Bootstrap([this.exit]);
+  final Future<int>? exit;
+
   @override
-  Future<int> get exitCode async => 0;
+  Future<int> get exitCode => exit ?? Future.value(0);
 
   @override
   Stream<Uint8List> get stdout => const Stream.empty();

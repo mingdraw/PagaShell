@@ -1,6 +1,7 @@
 import '../entities/host.dart';
 import '../entities/proxy_config.dart';
 import '../ssh/ssh_engine.dart';
+import 'system_proxy.dart';
 
 enum ProxyTunInstallation {
   unavailable,
@@ -28,11 +29,19 @@ class TunRoutingSpec {
     required this.port,
     required this.global,
     this.gateways = const [],
+    this.keepControlAddresses = false,
+    this.systemProxyEnabled = false,
   });
 
   final int port;
   final bool global;
   final List<TunGatewayRules> gateways;
+
+  /// 发布分流规则时沿用本次连接已放行的首跳地址，避免再次解析后与代理绑定不一致。
+  final bool keepControlAddresses;
+
+  /// 系统代理由 PagaShell 接管时，不再为其他代理添加临时绕过项。
+  final bool systemProxyEnabled;
 }
 
 String normalizeTunControlHostname(String raw) {
@@ -105,4 +114,19 @@ abstract interface class ProxyTunLease {
 
   /// Stop routing to the proxy before the listener is closed. Safe to retry.
   Future<void> restore();
+}
+
+/// A platform may share one authorization when both leases start together.
+abstract interface class TunAwareSystemProxyLease implements SystemProxyLease {
+  Future<void> enableWithTun(ProxyTunLease pendingTun);
+}
+
+extension SystemProxyStartup on SystemProxyLease {
+  Future<void> enableBeforeTun(ProxyTunLease? pendingTun) {
+    final lease = this;
+    if (pendingTun != null && lease is TunAwareSystemProxyLease) {
+      return lease.enableWithTun(pendingTun);
+    }
+    return enable();
+  }
 }

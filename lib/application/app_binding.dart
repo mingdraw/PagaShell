@@ -214,6 +214,7 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    gateways.checkRemoval = globalProxy.checkGatewayRemoval;
     gateways.onGatewayRemoving = globalProxy.handleGatewayRemoving;
     final gatewayFolderController = Get.put<GatewayFolderController>(
       GatewayFolderController(
@@ -315,6 +316,7 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    hosts.checkRemoval = globalForward.checkServiceRemoval;
     hosts.addHostRemovingHandler(globalForward.handleServiceRemoving);
     final folders = Get.put<FolderController>(
       FolderController(

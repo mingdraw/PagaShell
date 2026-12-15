@@ -5,12 +5,42 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../domain/entities/host.dart';
 import '../../../domain/entities/host_tree_item.dart';
+import '../../components/app_dialog.dart';
 import '../../components/app_icon.dart';
+import '../../navigation/app_navigation.dart';
 import '../../theme/app_theme.dart';
 import 'host_tree_drag.dart';
 
 typedef HostCardDrop = void Function(String id, {required bool after});
 typedef HostCardDropArea = Widget Function(Widget child);
+
+Future<bool> confirmHostCardRemoval(Host host, {required bool gateway}) async {
+  final confirmed = await AppNavigation.dialog<bool>(
+    AppDialog(
+      title: Text(
+        (gateway ? '从动态代理移出网关「@name」？' : '从端口转发移出服务「@name」？').trParams({
+          'name': host.name,
+        }),
+      ),
+      content: Text(
+        (gateway ? '将移除此网关的代理规则，侧栏中的网关会保留。' : '将移除此服务的端口映射，侧栏中的服务会保留。').tr,
+      ),
+      actions: [
+        shadcn.OutlineButton(
+          key: const ValueKey('host-card-remove-cancel'),
+          onPressed: () => AppNavigation.closeDialog(result: false),
+          child: Text('取消'.tr),
+        ),
+        shadcn.DestructiveButton(
+          key: const ValueKey('host-card-remove-confirm'),
+          onPressed: () => AppNavigation.closeDialog(result: true),
+          child: Text('移出'.tr),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true;
+}
 
 List<String>? reorderedHostIds(
   Iterable<Host> hosts,

@@ -115,6 +115,15 @@ impl DirectTransport for OriginalDirectDialer {
                 )
             };
             let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+            // Darwin limits a single outgoing datagram to SO_SNDBUF (often
+            // 9216 bytes). Reassembled packets can be much larger. Increase
+            // only this socket's limit, preserving larger system defaults.
+            #[cfg(target_os = "macos")]
+            if socket.send_buffer_size().unwrap_or_default() < 256 * 1024
+                && socket.set_send_buffer_size(256 * 1024).is_err()
+            {
+                let _ = socket.set_send_buffer_size(64 * 1024);
+            }
             socket.set_nonblocking(true)?;
             platform::bind_original_socket(&socket, &link, target.is_ipv6())?;
             socket.bind(&SockAddr::from(bind_addr))?;
@@ -130,7 +139,7 @@ struct TokioUdpConn(UdpSocket);
 
 impl DatagramConn for TokioUdpConn {
     fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<usize>> {
-        Box::pin(async move { Ok(self.0.send(data).await?) })
+        Box::pin(async move { Ok(crate::packet::send_packet(|| self.0.send(data)).await?) })
     }
 
     fn recv<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize>> {
@@ -216,4 +225,43 @@ pub async fn verify_route_selection(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn darwin_direct_udp_accepts_reassembled_datagrams_on_both_families() {
+        let link = platform::interface_by_name("lo0").unwrap();
+        let dialer = OriginalDirectDialer {
+            v4: Some(link.clone()),
+            v6: Some(link),
+        };
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let server = UdpSocket::bind(addr).await.unwrap();
+            socket2::SockRef::from(&server)
+                .set_send_buffer_size(65536)
+                .unwrap();
+            let peer = dialer.dial_udp(server.local_addr().unwrap()).await.unwrap();
+            let mut buffer = vec![0; 65535];
+            let mut client = None;
+            for len in [0, 1350, 9216, 9217, 32768, 65507] {
+                let payload: Vec<_> = (0..len).map(|n| (n % 251) as u8).collect();
+                assert_eq!(peer.send(&payload).await.unwrap(), len);
+                let (n, source) = timeout(Duration::from_secs(2), server.recv_from(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buffer[..n], payload);
+                assert_eq!(*client.get_or_insert(source), source);
+                server.send_to(&payload, source).await.unwrap();
+                let n = timeout(Duration::from_secs(2), peer.recv(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buffer[..n], payload);
+            }
+        }
+    }
 }

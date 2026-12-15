@@ -1,4 +1,4 @@
-//! PagaGateway Page v1: optional pinned TLS and a bounded opening frame, then TCP.
+//! PagaGateway Page v1: optional pinned TLS, then TCP bytes or framed UDP.
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,12 @@ use crate::api::page::PageGateway;
 
 const MAX_FRAME: usize = 8192;
 const SERVER_DNS_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetProtocol {
+    Tcp,
+    Udp,
+}
 
 pub(crate) enum PageStream {
     Tcp(TcpStream),
@@ -279,6 +285,17 @@ impl PageConnector {
     }
 
     pub async fn connect(&self, host: &str, port: u16, deadline: Instant) -> Result<PageStream> {
+        self.connect_target(host, port, deadline, TargetProtocol::Tcp)
+            .await
+    }
+
+    pub(crate) async fn connect_target(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        protocol: TargetProtocol,
+    ) -> Result<PageStream> {
         let gateway = &self.gateway;
         let tcp = self.dial_server(deadline).await?;
         tcp.set_nodelay(true)?;
@@ -291,9 +308,12 @@ impl PageConnector {
         } else {
             PageStream::Tcp(tcp)
         };
-        timeout_at(deadline, open_target(gateway, host, port, stream, deadline))
-            .await
-            .context("Page 隧道建立超时")?
+        timeout_at(
+            deadline,
+            open_target(gateway, host, port, stream, deadline, protocol),
+        )
+        .await
+        .context("Page 隧道建立超时")?
     }
 }
 
@@ -314,7 +334,14 @@ async fn open_target(
     port: u16,
     mut stream: PageStream,
     deadline: Instant,
+    protocol: TargetProtocol,
 ) -> Result<PageStream> {
+    // An old Server rejects an unknown kind. An extra field on "open" could
+    // otherwise cause it to silently connect to a TCP service on the same port.
+    let (kind, ready) = match protocol {
+        TargetProtocol::Tcp => ("open", "ready"),
+        TargetProtocol::Udp => ("openUdp", "readyUdp"),
+    };
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .as_millis();
@@ -326,7 +353,7 @@ async fn open_target(
         &mut frame,
         &Open {
             version: 1,
-            kind: "open",
+            kind,
             client_id: &gateway.client_id,
             token: &gateway.token,
             host,
@@ -351,12 +378,14 @@ async fn open_target(
     if reply.version != 1 {
         bail!("Page Server 协议版本不支持");
     }
-    if reply.kind != "ready" {
+    if reply.kind != ready {
         bail!(match reply.error.as_str() {
             "unauthorized" => "Page 访问令牌或 Client ID 无效",
             "clientOffline" => "Page Client 未连接中转 Server",
             "gatewayBusy" => "Page Server 连接额度已满，请稍后重试",
             "clientBusy" => "Page Client 隧道额度已满，请稍后重试",
+            "udpUnavailable" | "invalidKind" if protocol == TargetProtocol::Udp =>
+                "Page 网关未启用 UDP 转发",
             "workUnavailable" => "Page Client 无法建立到 Server 的工作连接",
             "targetDenied" => "Page Client 未允许此目标地址和端口",
             "targetUnavailable" => "Page Client 无法连接目标服务",
@@ -391,6 +420,10 @@ impl Drop for GoRelay {
 #[cfg(test)]
 impl GoRelay {
     pub async fn start(target_ports: &[u16], use_tls: bool) -> Self {
+        Self::start_with_udp(target_ports, &[], use_tls).await
+    }
+
+    pub async fn start_with_udp(target_ports: &[u16], udp_ports: &[u16], use_tls: bool) -> Self {
         use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -433,7 +466,19 @@ impl GoRelay {
         } else {
             String::new()
         };
-        let client_config = serde_json::json!({"server":address.to_string(), "server_fingerprint":fingerprint, "id":"test", "token":"client", "allowed_targets":target_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect::<Vec<_>>()});
+        let targets = |ports: &[u16]| {
+            ports
+                .iter()
+                .map(|p| format!("127.0.0.1:{p}"))
+                .collect::<Vec<_>>()
+        };
+        let mut client_config = serde_json::json!({
+            "server":address.to_string(), "server_fingerprint":fingerprint, "id":"test",
+            "token":"client", "allowed_targets":targets(target_ports)
+        });
+        if !udp_ports.is_empty() {
+            client_config["allowed_udp_targets"] = serde_json::json!(targets(udp_ports));
+        }
         std::fs::write(directory.join("server.json"), server_config.to_string()).unwrap();
         std::fs::write(directory.join("client.json"), client_config.to_string()).unwrap();
         let spawn = |binary: &str, kind: &str| {

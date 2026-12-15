@@ -123,9 +123,10 @@ extension ProxyRuleEditors on List<ProxyRuleEditor> {
       if (row.text.isNotEmpty) ProxyRule(type: row.type, value: row.text),
   ];
 
-  Future<List<ProxyRule>?> editBatch() => AppNavigation.dialog<List<ProxyRule>>(
-    ProxyRulesBatchDialog(rules: draft),
-  );
+  Future<List<ProxyRule>?> editBatch({List<ProxyRule> active = const []}) =>
+      AppNavigation.dialog<List<ProxyRule>>(
+        ProxyRulesBatchDialog(rules: draft, active: active),
+      );
 
   List<(int, ProxyRuleEditor)> filtered(
     String filter, {

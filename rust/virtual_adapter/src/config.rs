@@ -27,6 +27,10 @@ pub struct Plan {
     pub port: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub global: bool,
+    // Rule mode without taking over the system proxy. Older owners omit this
+    // flag and keep asking the proxy listener to select the upstream.
+    #[serde(default)]
+    pub standalone_rules: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub exact: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -301,9 +305,8 @@ pub fn choose_addresses(plan: &Plan, current: &[HostRoute]) -> Option<AddressSet
         .find(|&candidate| plan_compatible_with_addresses(plan, candidate, current))
 }
 
-/// Install default coverage without replacing any existing on-link or VPN route.
-/// Control addresses are holes in the coverage, so their original route remains
-/// usable even after a forced stop; no persistent bypass route is necessary.
+/// Both modes capture default traffic. The packet plane and CONNECT router
+/// choose the exit, while explicit routes also cover matches inside LAN/VPNs.
 pub fn capture_routes(
     plan: &Plan,
     addresses: AddressSet,
@@ -313,8 +316,32 @@ pub fn capture_routes(
     explicit_raw.push(format!("{}/32", addresses.dns));
     explicit_raw.push(addresses.fake4.to_string());
     explicit_raw.push(addresses.fake6.to_string());
-    let explicit = prefixes(&explicit_raw);
+    let controls = plan
+        .control_ips
+        .iter()
+        .map(|raw| raw.parse().map(unmap_ip))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut result = BTreeSet::new();
+    for block in prefixes(&explicit_raw) {
+        if controls.iter().any(|ip| block.contains(ip)) {
+            bail!("rule captures a control address");
+        }
+        result.insert(block.to_string());
+    }
+    add_default_routes(addresses, current, &controls, &mut result)?;
+    if result.len() > 512 {
+        bail!("too many route exceptions");
+    }
+    Ok(result.into_iter().collect())
+}
 
+/// Keep existing on-link and VPN routes, leaving holes for control connections.
+fn add_default_routes(
+    addresses: AddressSet,
+    current: &[HostRoute],
+    controls: &[IpAddr],
+    result: &mut BTreeSet<String>,
+) -> Result<()> {
     let mut excluded = reserved_prefixes();
     excluded.extend(prefixes(&[addresses.link4, addresses.link6]));
 
@@ -328,18 +355,12 @@ pub fn capture_routes(
         }
     }
 
-    let mut controls = Vec::new();
-    for raw in &plan.control_ips {
-        let ip = unmap_ip(IpAddr::from_str(raw)?);
-        let block = IpNet::from(ip);
-        controls.push(block);
-        let covered = protected.iter().any(|original| original.contains(&ip));
-        if !covered {
-            excluded.push(block);
+    for ip in controls {
+        if !protected.iter().any(|original| original.contains(ip)) {
+            excluded.push(IpNet::from(*ip));
         }
     }
 
-    let mut result = BTreeSet::new();
     fn visit(block: IpNet, protected: &[IpNet], excluded: &[IpNet], result: &mut BTreeSet<String>) {
         for original in protected {
             if original.prefix_len() <= block.prefix_len() && original.contains(&block.addr()) {
@@ -362,23 +383,9 @@ pub fn capture_routes(
     }
 
     for root in prefixes(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]) {
-        visit(root, &protected, &excluded, &mut result);
+        visit(root, &protected, &excluded, result);
     }
-
-    for block in explicit {
-        for control in &controls {
-            if prefixes_overlap(block, *control) {
-                bail!("rule captures a control address");
-            }
-        }
-        result.insert(block.to_string());
-    }
-
-    if result.len() > 512 {
-        bail!("too many route exceptions");
-    }
-
-    Ok(result.into_iter().collect())
+    Ok(())
 }
 
 pub fn split_prefix(block: IpNet) -> (IpNet, IpNet) {
@@ -483,6 +490,40 @@ mod tests {
     use crate::underlay::{default_route_probe, SAMPLE4, SAMPLE6};
 
     const TEST_ID: &str = "1234567890abcdef1234567890abcdef1234567890abcdef";
+
+    #[test]
+    fn rule_mode_captures_unmatched_traffic_and_excludes_controls() {
+        let addresses = ADDRESS_SETS[0];
+        let mut plan = Plan {
+            routes: vec!["10.110.167.11/32".into(), "2001:db8:1::/48".into()],
+            suffix: vec!["gateway.test".into()],
+            control_ips: vec!["192.0.2.102".into(), "2001:db8::102".into()],
+            ..Default::default()
+        };
+        let routes = capture_routes(&plan, addresses, &[]).unwrap();
+        let parsed = prefixes(&routes);
+        for (address, expected) in [
+            ("203.0.113.19", true),
+            ("2001:db8:dead::19", true),
+            ("192.0.2.102", false),
+            ("2001:db8::102", false),
+            ("127.0.0.1", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("224.0.0.1", false),
+            ("10.110.167.11", true),
+            ("2001:db8:1::1", true),
+            (addresses.dns, true),
+            ("198.19.0.10", true),
+            ("fdac:198:19:e000::10", true),
+        ] {
+            let ip = IpAddr::from_str(address).unwrap();
+            assert_eq!(parsed.iter().any(|net| net.contains(&ip)), expected, "{ip}");
+        }
+        assert!(plan.routes.iter().all(|route| routes.contains(route)));
+        plan.control_ips.push("2001:db8:1::42".into());
+        assert!(capture_routes(&plan, addresses, &[]).is_err());
+    }
 
     #[test]
     fn capture_routes_preserve_vpn_and_control() {

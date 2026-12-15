@@ -10,6 +10,7 @@ import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import 'desktop_tun_plan.dart';
+import 'mac_network_session.dart';
 
 /// The GUI stays unprivileged. Only the helper that owns the TUN
 /// adapter and DNS policies is elevated, after the HTTP CONNECT listener starts.
@@ -171,6 +172,7 @@ class DesktopProxyTun implements ProxyTun {
       plan: plan,
       launch: (args) => _launch(helper, args),
       exactDns: Platform.isWindows,
+      shareMacAuthorization: Platform.isMacOS,
     );
   }
 
@@ -210,7 +212,19 @@ class DesktopTunLease implements ProxyTunLease {
     required this._plan,
     required this.launch,
     this.exactDns = false,
+    this.shareMacAuthorization = false,
   });
+
+  final bool shareMacAuthorization;
+  MacNetworkSession? _networkSession;
+
+  MacNetworkSession? prepareNetworkSession() {
+    if (!shareMacAuthorization) return null;
+    if (_requested || _stopping || _networkSession != null) {
+      throw const SystemProxyException('无法启动虚拟网卡');
+    }
+    return _networkSession = MacNetworkSession(launch, _token());
+  }
 
   DesktopTunPlan _plan;
   final bool exactDns;
@@ -247,6 +261,16 @@ class DesktopTunLease implements ProxyTunLease {
       cancelled.then((_) => 'cancelled'),
     ]).timeout(const Duration(seconds: 75), onTimeout: () => 'timeout');
     if (result != 'ready') throw SystemProxyException(_message(result));
+    final session = _networkSession;
+    if (session != null) {
+      if (_stopping || _done.isCompleted) {
+        throw SystemProxyException(_message('cancelled'));
+      }
+      await session.applyProxy();
+      if (_stopping || _done.isCompleted) {
+        throw const SystemProxyException('虚拟网卡连接已中断');
+      }
+    }
   }
 
   @override
@@ -256,14 +280,24 @@ class DesktopTunLease implements ProxyTunLease {
 
   Future<Map<String, List<String>>> _resolveControlHosts(
     DesktopTunPlan targetPlan,
-    Iterable<String> raw,
-  ) async {
+    Iterable<String> raw, {
+    bool keepControlAddresses = false,
+  }) async {
     final hosts = raw
         .map(normalizeTunControlHostname)
         .where((host) => host.isNotEmpty)
         .toSet();
     if (hosts.any(targetPlan.captures)) {
       throw SystemProxyException(_message('loop'));
+    }
+    if (keepControlAddresses) {
+      if (hosts.length != _pinned.length || !hosts.every(_pinned.containsKey)) {
+        throw SystemProxyException(_message('control'));
+      }
+      if (_pinned.values.expand((ips) => ips).any(targetPlan.captures)) {
+        throw SystemProxyException(_message('loop'));
+      }
+      return _pinned;
     }
     final ips = await Future.wait(hosts.map(_resolve));
     if (ips.any((addresses) => addresses.isEmpty) ||
@@ -314,7 +348,11 @@ class DesktopTunLease implements ProxyTunLease {
     if (nextPlan.port != _plan.port) {
       throw const SystemProxyException('虚拟网卡运行中无法变更代理端口');
     }
-    final nextPinned = await _resolveControlHosts(nextPlan, controlHosts);
+    final nextPinned = await _resolveControlHosts(
+      nextPlan,
+      controlHosts,
+      keepControlAddresses: spec.keepControlAddresses,
+    );
     final attempt = _attempt;
     final appToken = attempt?.appToken;
     if (attempt == null ||
@@ -355,6 +393,7 @@ class DesktopTunLease implements ProxyTunLease {
     'token': appToken,
     'id': _id,
     'restore': restore,
+    'standaloneRules': targetPlan.standaloneRules,
     'global': targetPlan.global,
     'routes': targetPlan.routes,
     'exact': targetPlan.exact,
@@ -383,7 +422,13 @@ class DesktopTunLease implements ProxyTunLease {
         (socket) => _connect(attempt, socket, workerToken, appToken),
         onError: (Object _) => attempt.complete('failed'),
       );
-      final process = await launch(['${listener.port}', workerToken, appToken]);
+      final args = ['${listener.port}', workerToken, appToken];
+      final session = _networkSession;
+      if (session != null && !attempt.recovery) {
+        await session.startAdapter(args);
+        return;
+      }
+      final process = await launch(args);
       process.stdout.drain<void>().ignore();
       process.stderr.drain<void>().ignore();
       if (!identical(_attempt, attempt)) {
@@ -500,7 +545,7 @@ class DesktopTunLease implements ProxyTunLease {
         _completeReconfigure('reconfigure-failed:failed');
         _completeStop(false);
         _notifyDone();
-      case 'driver' || 'conflict' || 'dns' || 'failed':
+      case 'driver' || 'conflict' || 'dns' || 'proxy-bypass' || 'failed':
         attempt.complete(line);
     }
   }
@@ -609,6 +654,7 @@ class DesktopTunLease implements ProxyTunLease {
     'control' => '无法确定网关或上游代理的原网络出口，虚拟网卡未启用',
     'conflict' => '虚拟网卡与现有路由或 DNS 策略冲突，请检查 VPN 或其他虚拟网卡',
     'dns' => '虚拟网卡的分域 DNS 验证失败，已尝试恢复原网络设置',
+    'proxy-bypass' => '无法为网关规则设置系统代理例外，请检查其他代理是否锁定了系统设置',
     'loop' => '虚拟网卡规则覆盖了网关或上游代理地址，请缩小范围',
     'permission' => '虚拟网卡需要管理员授权，授权后请重试',
     'cancelled' => '连接已取消',

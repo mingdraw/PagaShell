@@ -761,9 +761,10 @@ void main() {
     expect(globalForward.runningMappingCount, 1);
     expect(engine.gatewaysUsed['svc-a']?.host.id, 'gw-jump');
 
-    // 启用中的服务不允许移出端口转发中心（移出按钮禁用，点击无效果）。
-    await tester.tap(
+    // 启用中的服务隐藏移出按钮。
+    expect(
       find.byKey(const ValueKey('global-forward-svc-remove-svc-a')),
+      findsNothing,
     );
     await tester.pumpAndSettle();
     expect(globalForward.orderedServices.map((h) => h.id), ['svc-a', 'svc-b']);
@@ -791,9 +792,18 @@ void main() {
     expect(engine.sessions['svc-a']!.closed, isTrue);
 
     // 移出 svc-b，侧栏服务保留。
-    await tester.tap(
-      find.byKey(const ValueKey('global-forward-svc-remove-svc-b')),
+    final remove = find.byKey(
+      const ValueKey('global-forward-svc-remove-svc-b'),
     );
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    expect(find.text('将移除此服务的端口映射，侧栏中的服务会保留。'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-card-remove-cancel')));
+    await tester.pumpAndSettle();
+    expect(globalForward.orderedServices.map((h) => h.id), ['svc-a', 'svc-b']);
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-card-remove-confirm')));
     await tester.pumpAndSettle();
     expect(globalForward.orderedServices.map((h) => h.id), ['svc-a']);
     expect(hosts.hosts.map((h) => h.id), ['svc-a', 'svc-b', 'svc-rdp']);

@@ -258,8 +258,16 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     });
   }
 
+  List<ProxyRule> get _activeRules {
+    final session = widget.session;
+    final config = session.host.proxyConfig;
+    return session.phase.isAlive && config.mode == ProxyMode.rule
+        ? config.rules
+        : const [];
+  }
+
   Future<void> _showBatchEditor() async {
-    final updated = await _rules.editBatch();
+    final updated = await _rules.editBatch(active: _activeRules);
     if (updated == null || !mounted) return;
     setState(() {
       _rules.retire();
@@ -678,18 +686,20 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           SizedBox(
             width: 28,
             height: 28,
-            child: AppIconButton(
-              semanticLabel: '移除规则'.tr,
-              tooltip: '移除规则'.tr,
-              icon: const AppIcon(AppIcons.trash2, size: 14),
-              onPressed: editable
-                  ? () {
-                      setState(() => _rules.remove(row));
-                      [row].retire();
-                      _changed();
-                    }
-                  : null,
-            ),
+            child: index < _activeRules.length
+                ? null
+                : AppIconButton(
+                    semanticLabel: '移除规则'.tr,
+                    tooltip: '移除规则'.tr,
+                    icon: const AppIcon(AppIcons.trash2, size: 14),
+                    onPressed: editable
+                        ? () {
+                            setState(() => _rules.remove(row));
+                            [row].retire();
+                            _changed();
+                          }
+                        : null,
+                  ),
           ),
         ],
       ),
