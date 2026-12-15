@@ -20,6 +20,7 @@ Future<void> closeSettingsTab(WidgetTester tester) async {
   final close = find.byKey(
     const ValueKey('session-tab-close-${SessionController.settingsSessionId}'),
   );
+  expect(close.hitTestable(), findsOneWidget);
   await tester.tap(close);
   await tester.pumpAndSettle();
 }

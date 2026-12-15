@@ -233,6 +233,14 @@ class _CommandPaletteState extends State<_CommandPalette> {
             onRun: (_) =>
                 Get.find<PublicKeyDeployController>().openDeployCenter(),
           ),
+        if (sessionController != null)
+          _ActionPaletteEntry(
+            id: 'open-dashboard',
+            icon: AppIcons.dashboard,
+            title: '仪表盘'.tr,
+            keywords: 'dashboard home overview 仪表盘 首页 概览 工作区',
+            onRun: (_) => sessionController.openDashboard(),
+          ),
         _ActionPaletteEntry(
           id: 'open-settings',
           icon: AppIcons.settings,

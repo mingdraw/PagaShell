@@ -92,6 +92,17 @@ void main() {
         const ValueKey('global-public-key-deploy-header-button'),
       );
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
+      final dashboard = find.byKey(const ValueKey('open-dashboard'));
+      final dashboardBounds = tester.getRect(dashboard);
+      expect(
+        dashboardBounds,
+        const Rect.fromLTWH(
+          AppTheme.sidebarWidth,
+          AppTheme.sessionPaneTopMargin,
+          AppTheme.dashboardTabWidth,
+          AppTheme.sessionTabBarHeight,
+        ),
+      );
       final agentBounds = tester.getRect(agentButton);
       final settingsBounds = tester.getRect(settingsButton);
       final leftButtons = [sidebarToggle, forward, proxy, deploy];
@@ -107,7 +118,13 @@ void main() {
       for (var i = 1; i < leftBounds.length; i++) {
         expect(leftBounds[i].left, leftBounds[i - 1].right);
       }
-      for (final button in [forward, proxy, deploy, settingsButton]) {
+      for (final button in [
+        forward,
+        proxy,
+        deploy,
+        dashboard,
+        settingsButton,
+      ]) {
         expect(button, findsOneWidget);
         await tester.drag(button, const Offset(40, 0));
       }
@@ -127,6 +144,21 @@ void main() {
       );
       await mouse.addPointer(location: headerBlank);
       addTearDown(mouse.removePointer);
+      Future<void> checkDashboardHover() async {
+        final tab = tester.widget<shadcn.Clickable>(dashboard);
+        expect(tab.disableHoverEffect, isTrue);
+        await mouse.moveTo(tester.getCenter(dashboard));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        expect(tester.getRect(dashboard), dashboardBounds);
+        expect(find.byType(shadcn.TooltipContainer), findsNothing);
+        expect(find.text('仪表盘'), findsNothing);
+        await mouse.moveTo(headerBlank);
+        await tester.pumpAndSettle();
+      }
+
+      await checkDashboardHover();
       for (final entry in {
         settingsButton: '设置',
         forward: '端口转发：未运行',
@@ -143,25 +175,55 @@ void main() {
         await tester.pump(const Duration(milliseconds: 600));
         await tester.pump(const Duration(milliseconds: 250));
         expect(find.byType(shadcn.TooltipContainer), findsOneWidget);
-        expect(find.text(entry.value), findsOneWidget);
+        expect(
+          find.widgetWithText(shadcn.TooltipContainer, entry.value),
+          findsOneWidget,
+        );
         await mouse.moveTo(headerBlank);
         await tester.pumpAndSettle();
       }
       await tester.tap(proxy);
       await tester.pumpAndSettle();
+      await checkDashboardHover();
+      expect(tester.getRect(dashboard), dashboardBounds);
       expect(
         Get.find<SessionController>().activeSession?.kind,
         SessionKind.dynamicProxy,
       );
+      final menu = findAppIconButton('会话列表');
+      final menuBounds = tester.getRect(menu);
+      expect(
+        menuBounds.left - dashboardBounds.right,
+        inInclusiveRange(
+          AppTheme.dashboardTabGap,
+          AppTheme.dashboardTabGap + 4,
+        ),
+      );
+      // 旧布局中这里是 TabPane 留给圆角的空白，贴边后也应能激活首页。
+      await tester.tapAt(dashboardBounds.centerLeft + const Offset(2, 0));
+      await tester.pumpAndSettle();
+      expect(Get.find<SessionController>().activeSessionId.value, isNull);
+      expect(tester.getRect(menu), menuBounds);
       await tester.tap(sidebarToggle);
       await tester.pumpAndSettle();
-      for (final button in [...leftButtons, settingsButton]) {
+      for (final button in [...leftButtons, dashboard, menu, settingsButton]) {
         expect(button.hitTestable(), findsOneWidget);
       }
+      final pane = find.byType(shadcn.TabPane<String>);
+      final radius = AppTheme.sessionPaneRadius(tester.element(pane));
+      final detached = tester.getRect(dashboard);
+      expect(
+        detached.left - radius.bottomLeft.x,
+        greaterThanOrEqualTo(leftBounds.last.right),
+      );
+      expect(detached.right, lessThanOrEqualTo(tester.getRect(menu).left));
+      expect(tester.widget<shadcn.TabPane<String>>(pane).borderRadius, radius);
       expect(leftButtons.map(tester.getRect), orderedEquals(leftBounds));
       expect(tester.getRect(settingsButton), settingsBounds);
       await tester.tap(sidebarToggle);
       await tester.pumpAndSettle();
+      expect(tester.getRect(dashboard), dashboardBounds);
+      expect(tester.getRect(menu), menuBounds);
       await tester.tap(agentButton);
       await tester.pumpAndSettle();
       expect(tester.getRect(agentButton), agentBounds);
@@ -213,9 +275,13 @@ void main() {
         expect(opacity(), lessThan(1));
         expect(tester.state(fill), same(fillState));
         final toolbarRight = tester.getRect(deploy).right;
+        final dashboard = tester.getRect(
+          find.byKey(const ValueKey('open-dashboard')),
+        );
+        expect(dashboard.left, greaterThanOrEqualTo(toolbarRight - 0.5));
         expect(
           tester.getRect(sessionList).left,
-          greaterThanOrEqualTo(toolbarRight - 0.5),
+          greaterThanOrEqualTo(dashboard.right),
         );
         expect(
           tester.getRect(find.byType(shadcn.KeyedTabItem<String>)).left,
@@ -282,20 +348,24 @@ void main() {
           expect(contentContainer.theme?.borderWidth, isNull);
           expect(contentContainer.theme?.borderStyle, isNull);
           expect(tester.widget<shadcn.TabPane<String>>(pane).border, isNull);
-          expect(
-            contentContainer.theme?.borderRadius,
-            AppTheme.sessionPaneRadius(tester.element(pane)),
-          );
           final radius = contentContainer.theme!.borderRadius! as BorderRadius;
-          expect(radius.topLeft, radius.topRight);
-          expect(radius.bottomLeft, radius.topLeft);
-          expect(radius.bottomRight, radius.topLeft);
+          final normalRadius = AppTheme.sessionPaneRadius(tester.element(pane));
           expect(
-            radius.topLeft,
+            radius,
+            hasSession
+                ? normalRadius
+                : normalRadius.copyWith(topLeft: Radius.zero),
+          );
+          expect(
+            radius.topRight,
             Radius.circular(
               isMac ? AppTheme.macSessionPaneRadius : theme.radiusLg,
             ),
           );
+          final dashboard = tester.getRect(
+            find.byKey(const ValueKey('open-dashboard')),
+          );
+          expect(dashboard.bottomLeft, tester.getTopLeft(contentCard));
           expect(
             find.ancestor(of: pane, matching: find.byType(OverflowBox)),
             findsNothing,

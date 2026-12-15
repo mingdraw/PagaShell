@@ -36,6 +36,7 @@ enum AppIcons {
   container(Mdi.docker),
   copy(Mdi.content_copy),
   cpu(Bi.cpu),
+  dashboard(Mdi.view_dashboard_outline),
   database(Mdi.database_outline),
   download(Mdi.download),
   dragVertical(Mdi.drag_vertical),

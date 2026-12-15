@@ -802,8 +802,8 @@ ss -lntp
     final width = tester
         .getSize(find.byKey(const ValueKey('agent-panel')))
         .width;
-    await tester.drag(
-      find.byKey(const ValueKey('agent-resize-handle')),
+    await tester.dragFrom(
+      tester.getRect(find.byType(Workspace)).centerRight,
       const Offset(-60, 0),
     );
     await tester.pumpAndSettle();
@@ -1585,6 +1585,101 @@ ss -lntp
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('三栏的 Resizable 隐藏手柄和高亮，分别保存宽度且只挤占中间区域', (tester) async {
+    await pump(tester, size: const Size(1400, 840));
+    final settings = Get.find<SettingsController>();
+    final ai = Get.find<AiSettingsController>();
+    final left = find.byKey(const ValueKey('sidebar-viewport'));
+    final center = find.byType(Workspace);
+    final right = find.byKey(const ValueKey('agent-sidebar-viewport'));
+    shadcn.ResizablePanel split(String key) =>
+        tester.widget<shadcn.ResizablePanel>(find.byKey(ValueKey(key)));
+    final toggle = find.byKey(const ValueKey('agent-toggle'));
+    final sidebarToggle = find.byKey(const ValueKey('sidebar-toggle'));
+    double width(Finder pane) => tester.getSize(pane).width;
+    void checkLayout() {
+      expect(tester.getRect(left).right, tester.getRect(center).left);
+      expect(tester.getRect(center).right, tester.getRect(right).left);
+      expect(
+        width(center),
+        greaterThanOrEqualTo(AppTheme.agentMinWorkspaceWidth),
+      );
+    }
+
+    expect(split('agent-resizable').draggerThickness, 0);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    for (final panel in [
+      split('sidebar-resizable'),
+      split('agent-resizable'),
+    ]) {
+      expect(panel.dividerBuilder, isNull);
+      expect(panel.draggerBuilder, isNull);
+      expect(panel.draggerThickness, AppTheme.sidebarResizeWidth);
+    }
+    checkLayout();
+    final initialRight = width(right);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(
+      location: tester.getCenter(find.byKey(const ValueKey('open-dashboard'))),
+    );
+    addTearDown(mouse.removePointer);
+    await tester.pumpAndSettle();
+    Future<void> resize(Offset edge, double delta) async {
+      final origin = edge + const Offset(4, 95);
+      await mouse.moveTo(origin);
+      await tester.pumpAndSettle();
+      expect(find.byType(shadcn.HorizontalResizableDragger), findsNothing);
+      await mouse.down(origin);
+      await mouse.moveBy(Offset(delta, 0));
+      await tester.pump();
+      expect(find.byType(shadcn.HorizontalResizableDragger), findsNothing);
+      checkLayout();
+      await mouse.up();
+      await mouse.moveTo(const Offset(12, 800));
+      await tester.pumpAndSettle();
+      checkLayout();
+    }
+
+    await resize(tester.getRect(center).centerLeft, 300);
+    expect(width(left), AppTheme.sidebarMaxWidth);
+    expect(width(right), initialRight);
+    expect(settings.sidebarState.value.width, width(left));
+    await resize(tester.getRect(center).centerRight, -300);
+    expect(width(center), AppTheme.agentMinWorkspaceWidth);
+    expect(width(left), AppTheme.sidebarMaxWidth);
+    expect(width(right), ai.state.value.panelWidth + AppTheme.agentResizeWidth);
+    final savedRight = width(right);
+    await resize(tester.getRect(center).centerLeft, -350);
+    expect(width(left), AppTheme.sidebarMinWidth);
+    expect(width(right), savedRight);
+    await resize(tester.getRect(center).centerRight, 300);
+    expect(width(right), AppTheme.agentMinWidth + AppTheme.agentResizeWidth);
+    expect(width(left), AppTheme.sidebarMinWidth);
+
+    await tester.tap(sidebarToggle);
+    await tester.pumpAndSettle();
+    expect(split('sidebar-resizable').draggerThickness, 0);
+    expect(width(left), 0);
+    expect(
+      split('agent-resizable').draggerThickness,
+      AppTheme.sidebarResizeWidth,
+    );
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(split('agent-resizable').draggerThickness, 0);
+    expect(width(center), 1400);
+    await tester.tap(sidebarToggle);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    checkLayout();
+    expect(width(left), AppTheme.sidebarMinWidth);
+    expect(width(right), AppTheme.agentMinWidth + AppTheme.agentResizeWidth);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('Agent 收起后主区域恢复全部宽度，窗口切换保留终端及聊天草稿', (tester) async {
     await pump(tester);

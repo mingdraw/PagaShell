@@ -53,6 +53,18 @@ extension SessionPresentation on Session {
 }
 
 extension SessionPhaseColor on SessionPhase {
+  String labelFor(SessionKind kind) => switch (this) {
+    SessionPhase.ready => '已连接'.tr,
+    SessionPhase.failed => '失败'.tr,
+    SessionPhase.closed => (kind.usesGatewayEndpoint ? '未启用' : '已断开').tr,
+    SessionPhase.stopping => '正在停止'.tr,
+    SessionPhase.hostKeyPending => '等待确认主机指纹'.tr,
+    SessionPhase.authenticating => '正在认证'.tr,
+    SessionPhase.credentialsPending => '等待输入密码'.tr,
+    SessionPhase.reconnecting => '正在重新连接'.tr,
+    SessionPhase.connecting => '正在连接'.tr,
+  };
+
   Color get statusColor => switch (this) {
     SessionPhase.failed => StatusColors.failed,
     SessionPhase.ready => StatusColors.ready,
@@ -61,7 +73,7 @@ extension SessionPhaseColor on SessionPhase {
   };
 }
 
-typedef WorkspaceCenterStatus = ({Color? dot, String tooltip});
+typedef WorkspaceCenterStatus = ({Color? dot, String tooltip, String detail});
 
 /// 顶栏与页签使用同一组状态和提示；空闲时顶栏不画圆点，页签仍显示灰色图标。
 enum WorkspaceCenter {
@@ -151,7 +163,13 @@ enum WorkspaceCenter {
       _ when s.failed > 0 => '端口转发：连接异常'.tr,
       _ => '端口转发：未运行'.tr,
     };
-    return (dot: color, tooltip: label);
+    final detail = switch (s.running) {
+      _ when s.failed > 0 || s.withErrors > 0 => '连接异常'.tr,
+      _ when s.busy > 0 => '连接中'.tr,
+      > 0 => '@count 条映射'.trParams({'count': '${s.mappings}'}),
+      _ => '未运行'.tr,
+    };
+    return (dot: color, tooltip: label, detail: detail);
   }
 
   static WorkspaceCenterStatus _proxyStatus(
@@ -159,7 +177,11 @@ enum WorkspaceCenter {
     bool header,
   ) {
     if (c.needsRestoreCleanup) {
-      return (dot: StatusColors.failed, tooltip: '动态代理：待恢复'.tr);
+      return (
+        dot: StatusColors.failed,
+        tooltip: '动态代理：待恢复'.tr,
+        detail: '待恢复'.tr,
+      );
     }
     // 接管操作只改变顶栏圆点，页签持续表示代理本身的状态。
     final busy = header && (c.systemProxyBusy || c.tunBusy);
@@ -168,11 +190,20 @@ enum WorkspaceCenter {
         return (
           dot: busy ? StatusColors.connecting : null,
           tooltip: '动态代理：未运行'.tr,
+          detail: '未运行'.tr,
         );
       case GlobalProxyPhase.starting:
-        return (dot: StatusColors.connecting, tooltip: '动态代理：正在启动'.tr);
+        return (
+          dot: StatusColors.connecting,
+          tooltip: '动态代理：正在启动'.tr,
+          detail: '正在启动'.tr,
+        );
       case GlobalProxyPhase.stopping:
-        return (dot: StatusColors.connecting, tooltip: '动态代理：正在停止'.tr);
+        return (
+          dot: StatusColors.connecting,
+          tooltip: '动态代理：正在停止'.tr,
+          detail: '正在停止'.tr,
+        );
       case GlobalProxyPhase.running:
         final counts = c.gatewayCounts;
         final tags = [
@@ -185,6 +216,7 @@ enum WorkspaceCenter {
               ? StatusColors.connecting
               : StatusColors.ready,
           tooltip: '动态代理：运行中 · @tags'.trParams({'tags': tags.join(' · ')}),
+          detail: counts.failed > 0 ? '连接异常'.tr : tags.first,
         );
     }
   }
@@ -194,6 +226,7 @@ enum WorkspaceCenter {
     if (c.isDeploying.value) {
       return (
         dot: StatusColors.connecting,
+        detail: total == 0 ? '正在启动'.tr : '${c.completedRunTargetCount}/$total',
         tooltip: total == 0
             ? '免密部署：部署中'.tr
             : '免密部署：部署中 · @done/@total'.trParams({
@@ -202,11 +235,12 @@ enum WorkspaceCenter {
               }),
       );
     }
-    if (total == 0) return (dot: null, tooltip: '免密部署'.tr);
+    if (total == 0) return (dot: null, tooltip: '免密部署'.tr, detail: '');
     final failed = c.failedRunTargetCount;
     if (failed > 0) {
       return (
         dot: StatusColors.failed,
+        detail: '失败 @count'.trParams({'count': '$failed'}),
         tooltip: '免密部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'}),
       );
     }
@@ -214,6 +248,7 @@ enum WorkspaceCenter {
     if (c.cancelledRunTargetCount > 0) {
       return (
         dot: StatusColors.closed,
+        detail: '已取消'.tr,
         tooltip: '免密部署：已取消 · @ok/@total 成功'.trParams({
           'ok': '$ok',
           'total': '$total',
@@ -222,6 +257,7 @@ enum WorkspaceCenter {
     }
     return (
       dot: ok > 0 ? StatusColors.ready : StatusColors.closed,
+      detail: '已完成'.tr,
       tooltip: '免密部署：已完成 · @ok 成功'.trParams({'ok': '$ok'}),
     );
   }

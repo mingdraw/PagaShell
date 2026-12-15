@@ -14,6 +14,7 @@ class WelcomeBackdrop extends StatelessWidget {
     child: RepaintBoundary(
       child: CustomPaint(
         painter: _BackdropPainter(
+          AppTheme.background(context),
           AppTheme.welcomeBackdropGlow(context),
           AppTheme.welcomeBackdropSecondaryGlow(context),
           AppTheme.welcomeBackdropDot(context),
@@ -24,7 +25,8 @@ class WelcomeBackdrop extends StatelessWidget {
 }
 
 class _BackdropPainter extends CustomPainter {
-  const _BackdropPainter(this.mint, this.blue, this.dot);
+  const _BackdropPainter(this.background, this.mint, this.blue, this.dot);
+  final Color background;
   final Color mint;
   final Color blue;
   final Color dot;
@@ -61,10 +63,23 @@ class _BackdropPainter extends CustomPainter {
         ..strokeWidth = 1.5
         ..shader = fade(dot, origin),
     );
+
+    // 页顶从激活标签的底色过渡到欢迎页的光晕，避免交界处出现色带。
+    final top = Rect.fromLTWH(0, 0, size.width, AppTheme.sessionTabBarHeight);
+    canvas.drawRect(
+      top,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [background, background.withValues(alpha: 0)],
+        ).createShader(top),
+    );
   }
 
   @override
   bool shouldRepaint(_BackdropPainter oldDelegate) =>
+      oldDelegate.background != background ||
       oldDelegate.mint != mint ||
       oldDelegate.blue != blue ||
       oldDelegate.dot != dot;

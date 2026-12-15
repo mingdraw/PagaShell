@@ -78,7 +78,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
   final _tabItems = <String, shadcn.TabPaneData<String>>{};
   bool _revealScheduled = false;
   bool _ignoreSortFocus = false;
-  double? _paneWidth;
+  double _paneWidth = 0;
   EdgeInsets? _headerInsets;
   bool? _sidebarVisible;
 
@@ -288,22 +288,46 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     final allSessionsById = widget.sessionsById;
     final activeId = widget.activeId;
     final paneRadius = AppTheme.sessionPaneRadius(context);
+    // 侧栏收起时，工具栏会伸入工作区。两段相接的圆角随避让宽度一起展开。
+    final leftCurve = Radius.circular(
+      math.min(headerInsets.left, paneRadius.bottomLeft.x),
+    );
+    final dashboardLeft = headerInsets.left + leftCurve.x;
+    final dashboardEnd =
+        dashboardLeft + AppTheme.dashboardTabWidth + AppTheme.dashboardTabGap;
+    // 优先给固定入口和会话标签留空间，窄窗口下拖窗区至少保留一个按钮的宽度。
+    final tabSpace =
+        _paneWidth -
+        headerInsets.right -
+        dashboardEnd -
+        AppTheme.windowToolbarButtonSize;
+    final dragWidth = tabs.isEmpty
+        ? AppTheme.windowDragWidth
+        : (tabSpace - 2 * AppTheme.sessionTabMinWidth).clamp(
+            AppTheme.windowToolbarButtonSize,
+            AppTheme.windowDragWidth,
+          );
     final controller = Get.find<SessionController>();
     final activeIndex = tabs.indexWhere((tab) => tab.id == activeId);
     return ColoredBox(
       color: AppTheme.sidebar(context),
       child: WindowDragRegion(
         height: AppTheme.windowHeaderHeight,
-        child: Padding(
-          padding: const EdgeInsets.only(top: AppTheme.sessionPaneTopMargin),
+        child: _PaneWithDashboardTab(
+          left: dashboardLeft,
+          selected: activeId == null,
+          radius: paneRadius.copyWith(bottomLeft: leftCurve),
           child: shadcn.TabPane<String>(
             barHeight: AppTheme.sessionTabBarHeight,
-            borderRadius: paneRadius,
+            borderRadius: activeId == null
+                ? paneRadius.copyWith(topLeft: leftCurve)
+                : paneRadius,
             items: [
               for (final tab in tabs)
                 _tabItems.putIfAbsent(tab.id, () => shadcn.TabPaneData(tab.id)),
             ],
-            focused: activeIndex < 0 ? 0 : activeIndex,
+            // 首页固定在列表之外，-1 让所有可滚动标签都保持未选中。
+            focused: activeIndex,
             onFocused: (index) {
               if (_ignoreSortFocus) return;
               if (index >= 0 && index < tabs.length) {
@@ -322,9 +346,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             },
             backgroundColor: AppTheme.background(context),
             leading: [
-              SizedBox(
-                width: math.max(0, headerInsets.left - paneRadius.bottomLeft.x),
-              ),
+              // TabPane 在 leading 前已保留左下圆角的宽度。
+              SizedBox(width: dashboardEnd - paneRadius.bottomLeft.x),
               if (tabs.isNotEmpty)
                 WindowDragBlocker(
                   child: AppMenuButton<String>(
@@ -355,9 +378,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                     headerInsets.right - paneRadius.bottomRight.x,
                   ),
                 ),
-                child: const SizedBox(
-                  width: AppTheme.windowDragWidth,
-                  child: WindowDragArea(),
+                child: SizedBox(
+                  width: dragWidth,
+                  child: const WindowDragArea(),
                 ),
               ),
             ],
@@ -559,6 +582,148 @@ class _SessionTabPaneState extends State<SessionTabPane> {
   }
 }
 
+/// 将固定图标放在 TabPane 的圆角内边距之外，贴边部分也能点击。
+class _PaneWithDashboardTab extends StatelessWidget {
+  const _PaneWithDashboardTab({
+    required this.left,
+    required this.selected,
+    required this.radius,
+    required this.child,
+  });
+
+  final double left;
+  final bool selected;
+  final BorderRadius radius;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: AppTheme.sessionPaneTopMargin),
+          child: child,
+        ),
+        Positioned(
+          top: AppTheme.sessionPaneTopMargin,
+          left: left,
+          child: WindowDragBlocker(
+            child: Semantics(
+              label: '仪表盘'.tr,
+              button: true,
+              selected: selected,
+              child: shadcn.Clickable(
+                key: const ValueKey('open-dashboard'),
+                disableHoverEffect: true,
+                disableTransition: true,
+                mouseCursor: const WidgetStatePropertyAll(
+                  SystemMouseCursors.click,
+                ),
+                onPressed: Get.find<SessionController>().openDashboard,
+                child: CustomPaint(
+                  key: const ValueKey('dashboard-tab-surface'),
+                  painter: selected
+                      ? _DashboardTabPainter(
+                          background: AppTheme.background(context),
+                          // 贴边时与 TabPane 内容框的默认描边同色。
+                          border: radius.bottomLeft == Radius.zero
+                              ? colors.muted
+                              : colors.border,
+                          radius: radius,
+                        )
+                      : null,
+                  child: SizedBox(
+                    width: AppTheme.dashboardTabWidth,
+                    height: AppTheme.sessionTabBarHeight,
+                    child: Center(
+                      child: AppIcon(
+                        AppIcons.dashboard,
+                        size: 16,
+                        color: selected
+                            ? AppTheme.welcomeAccent(context)
+                            : colors.mutedForeground,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 贴边时左侧描边与内容框共线，右侧沿用 TabPane 的外弧。
+class _DashboardTabPainter extends CustomPainter {
+  const _DashboardTabPainter({
+    required this.background,
+    required this.border,
+    required this.radius,
+  });
+
+  final Color background;
+  final Color border;
+  final BorderRadius radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const stroke = 1.0;
+    final width = size.width;
+    final bottom = size.height;
+    final path = Path();
+    final docked = radius.bottomLeft == Radius.zero;
+    final left = docked ? stroke / 2 : 0.0;
+    if (docked) {
+      path.moveTo(left, bottom + stroke);
+    } else {
+      path
+        ..moveTo(-radius.bottomLeft.x, bottom + stroke)
+        ..quadraticBezierTo(0, bottom, 0, bottom - radius.bottomLeft.y);
+    }
+    path
+      ..lineTo(left, radius.topLeft.y)
+      ..quadraticBezierTo(left, 0, radius.topLeft.x, 0)
+      ..lineTo(width - radius.topRight.x, 0)
+      ..quadraticBezierTo(width, 0, width, radius.topRight.y)
+      ..lineTo(width, bottom - radius.bottomRight.y)
+      ..quadraticBezierTo(
+        width,
+        bottom,
+        width + radius.bottomRight.x,
+        bottom + stroke,
+      );
+    // 与 TabPane 的滚动区裁剪范围一致，弧线末端不能越过内容框顶边。
+    canvas.save();
+    canvas.clipRect(
+      Rect.fromLTRB(
+        -radius.bottomLeft.x,
+        -stroke,
+        width + radius.bottomRight.x,
+        bottom + stroke,
+      ),
+    );
+    canvas.drawPath(path, Paint()..color = background);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = border
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_DashboardTabPainter oldDelegate) =>
+      background != oldDelegate.background ||
+      border != oldDelegate.border ||
+      radius != oldDelegate.radius;
+}
+
 class _SessionTab extends StatefulWidget {
   const _SessionTab({
     required this.session,
@@ -638,7 +803,7 @@ class _SessionTabState extends State<_SessionTab> {
             : null);
     final title =
         '${session.title} · ${session.address} · '
-        '${'@kind（@phase）'.trParams({'kind': session.kindLabel, 'phase': _phaseLabel(session.kind, _groupPhase)})}';
+        '${'@kind（@phase）'.trParams({'kind': session.kindLabel, 'phase': _groupPhase.labelFor(session.kind)})}';
     final networkLine =
         session.phase == SessionPhase.ready && networkStats != null
         ? rdpNetworkTooltip(networkStats)
@@ -650,7 +815,7 @@ class _SessionTabState extends State<_SessionTab> {
       title,
       ?networkLine,
       for (final pane in widget.tabSessions)
-        '${pane.title} · ${pane.address} · ${_phaseLabel(pane.kind, pane.phase)}',
+        '${pane.title} · ${pane.address} · ${pane.phase.labelFor(pane.kind)}',
     ].join('\n');
   }
 
@@ -727,18 +892,6 @@ class _SessionTabState extends State<_SessionTab> {
             ?.phase ??
         SessionPhase.closed;
   }
-
-  String _phaseLabel(SessionKind kind, SessionPhase phase) => switch (phase) {
-    SessionPhase.ready => '已连接'.tr,
-    SessionPhase.failed => '失败'.tr,
-    SessionPhase.closed => (kind.usesGatewayEndpoint ? '未启用' : '已断开').tr,
-    SessionPhase.stopping => '正在停止'.tr,
-    SessionPhase.hostKeyPending => '等待确认主机指纹'.tr,
-    SessionPhase.authenticating => '正在认证'.tr,
-    SessionPhase.credentialsPending => '等待输入密码'.tr,
-    SessionPhase.reconnecting => '正在重新连接'.tr,
-    _ => '正在连接'.tr,
-  };
 
   bool _insideTab(Offset position) =>
       (Offset.zero & context.size!).contains(position);

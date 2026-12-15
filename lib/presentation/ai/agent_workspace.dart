@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
-import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
@@ -16,6 +15,7 @@ import '../shell/agent_sidebar_scope.dart';
 import '../shell/widgets/settings_menu_button.dart';
 import '../shell/widgets/window_controls.dart';
 import '../shell/widgets/workspace_header_actions.dart';
+import '../shell/widgets/workspace_side_split.dart';
 import '../theme/app_theme.dart';
 import 'agent_panel.dart';
 
@@ -54,85 +54,10 @@ class AgentWorkspace extends StatefulWidget {
   State<AgentWorkspace> createState() => _AgentWorkspaceState();
 }
 
-class _AgentWorkspaceState extends State<AgentWorkspace>
-    with SingleTickerProviderStateMixin {
-  final _panelKey = GlobalKey();
+class _AgentWorkspaceState extends State<AgentWorkspace> {
   final _agentPanel = GlobalKey<AgentPanelState>();
-  final _workspaceKey = GlobalKey();
-  late final AnimationController _panelExpansion;
-  Worker? _aiWorker;
-  double? _dragWidth;
   bool _panelMounted = false;
-  bool _panelInitialized = false;
-  bool _panelTarget = false;
-  bool _fullscreen = false;
-  bool _disableAnimations = false;
-  bool _syncingPanel = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _panelExpansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addStatusListener(_onPanelStatus);
-    if (Get.isRegistered<AiSettingsController>()) {
-      _aiWorker = ever(
-        Get.find<AiSettingsController>().state,
-        (_) => _syncPanelAnimation(),
-      );
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
-    _disableAnimations = MediaQuery.disableAnimationsOf(context);
-    _syncPanelAnimation(fromLifecycle: true);
-  }
-
-  @override
-  void dispose() {
-    _aiWorker?.dispose();
-    _panelExpansion.dispose();
-    super.dispose();
-  }
-
-  void _onPanelStatus(AnimationStatus _) {
-    if (!_syncingPanel && mounted) setState(() {});
-  }
-
-  void _syncPanelAnimation({bool fromLifecycle = false}) {
-    final visible =
-        Get.isRegistered<AiSettingsController>() &&
-        Get.find<AiSettingsController>().state.value.panelVisible &&
-        !_fullscreen;
-    if (visible) _panelMounted = true;
-    final duration = _fullscreen || _disableAnimations
-        ? Duration.zero
-        : AppTheme.sidebarTransitionDuration;
-    _panelExpansion.duration = duration;
-    final wasAnimating = _panelExpansion.isAnimating;
-    _syncingPanel = fromLifecycle;
-    try {
-      if (!_panelInitialized || duration == Duration.zero) {
-        _panelInitialized = true;
-        _panelTarget = visible;
-        _panelExpansion.value = visible ? 1 : 0;
-      } else if (_panelTarget != visible) {
-        _panelTarget = visible;
-        _panelExpansion.animateTo(visible ? 1 : 0);
-      }
-    } finally {
-      _syncingPanel = false;
-    }
-    if (!fromLifecycle &&
-        mounted &&
-        wasAnimating != _panelExpansion.isAnimating) {
-      setState(() {});
-    }
-  }
+  bool _overHeader = false;
 
   void _quoteTerminalSelection(String text) {
     unawaited(_openAgentWithQuote(text));
@@ -152,235 +77,170 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
     if (mounted) _agentPanel.currentState?.quoteTerminalSelection(text);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
-    final generalSettings = Get.find<SettingsController>();
-    if (!Get.isRegistered<AiSettingsController>()) {
-      return Obx(() {
-        final width = generalSettings.sidebarWidth.value;
-        return LayoutBuilder(
-          builder: (context, constraints) => _buildLayout(
-            context,
-            constraints.maxWidth,
-            fullscreen: fullscreen,
-            toolbarWidth: width,
-          ),
-        );
-      });
+  Future<void> _saveSidebarWidth(double width) async {
+    try {
+      await Get.find<SettingsController>().setSidebarWidth(width);
+    } on Object {
+      if (mounted) AppNotice.error('保存失败，请重试'.tr);
     }
-    final settings = Get.find<AiSettingsController>();
-    final theme = shadcn.Theme.of(context);
-    final isMac = theme.platform == TargetPlatform.macOS;
-    return Obx(() {
-      final state = settings.state.value;
-      final sidebarVisible = generalSettings.sidebarVisible.value;
-      final currentSidebarWidth = generalSettings.sidebarWidth.value;
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final visible = state.panelVisible && !fullscreen;
-          if (visible) _panelMounted = true;
-          final sidebarWidth = sidebarVisible ? currentSidebarWidth : 0.0;
-          final compact =
-              constraints.maxWidth - sidebarWidth <
-              AppTheme.agentMinWidth +
-                  AppTheme.agentMinWorkspaceWidth +
-                  AppTheme.agentResizeWidth;
-          final maxWidth = math.max(
-            0.0,
-            math.min(
-              AppTheme.agentMaxWidth,
-              constraints.maxWidth -
-                  (compact ? 0 : sidebarWidth) -
-                  AppTheme.agentMinWorkspaceWidth -
-                  AppTheme.agentResizeWidth,
-            ),
-          );
-          final width = (_dragWidth ?? state.panelWidth).clamp(
-            math.min(AppTheme.agentMinWidth, maxWidth),
-            maxWidth,
-          );
-          final panel = AnimatedBuilder(
-            animation: _panelExpansion,
-            builder: (context, child) {
-              final value = Curves.easeInOutCubic.transform(
-                _panelExpansion.value,
-              );
-              return IgnorePointer(
-                ignoring: !visible,
-                child: ExcludeSemantics(
-                  excluding: !visible,
-                  child: ExcludeFocus(
-                    excluding: !visible,
-                    child: ClipRect(
-                      key: const ValueKey('agent-sidebar-viewport'),
-                      child: Offstage(
-                        offstage: value == 0,
-                        child: TickerMode(
-                          enabled: value > 0,
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            widthFactor: value,
-                            child: child,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
-            child: SizedBox(
-              key: _panelKey,
-              width: width + AppTheme.agentResizeWidth,
-              height: constraints.maxHeight,
+  }
+
+  Future<void> _saveAgentWidth(double width) async {
+    try {
+      await Get.find<AiSettingsController>().setPanel(
+        width: width - AppTheme.agentResizeWidth,
+      );
+    } on Object {
+      if (!mounted) return;
+      setState(() {});
+      AppNotice.error('AI 设置保存失败，请重试');
+    }
+  }
+
+  Widget _buildAgentPanel(BuildContext context, bool isMac) {
+    return ColoredBox(
+      color: AppTheme.sidebar(context),
+      child: Padding(
+        padding: const EdgeInsets.only(left: AppTheme.agentResizeWidth),
+        child: Column(
+          children: [
+            SizedBox(
+              height: AppTheme.windowHeaderHeight,
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  MouseRegion(
-                    cursor: SystemMouseCursors.resizeColumn,
-                    child: GestureDetector(
-                      key: const ValueKey('agent-resize-handle'),
-                      behavior: HitTestBehavior.opaque,
-                      onHorizontalDragUpdate: (details) => setState(
-                        () => _dragWidth = (width - details.delta.dx).clamp(
-                          math.min(AppTheme.agentMinWidth, maxWidth),
-                          maxWidth,
-                        ),
-                      ),
-                      onHorizontalDragEnd: (_) {
-                        final saved = _dragWidth;
-                        _dragWidth = null;
-                        unawaited(
-                          settings.setPanel(width: saved).catchError((
-                            Object _,
-                          ) {
-                            AppNotice.error('AI 设置保存失败，请重试');
-                          }),
-                        );
-                      },
-                      onHorizontalDragCancel: () =>
-                          setState(() => _dragWidth = null),
-                      child: SizedBox(
-                        width: AppTheme.agentResizeWidth,
-                        child: ColoredBox(color: AppTheme.sidebar(context)),
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: ColoredBox(
-                      color: AppTheme.sidebar(context),
-                      child: Column(
-                        children: [
-                          SizedBox(
-                            height: AppTheme.windowHeaderHeight,
-                            child: Row(
-                              children: [
-                                const Expanded(child: WindowDragArea()),
-                                if (!isMac)
-                                  SizedBox(
-                                    width:
-                                        AppTheme.captionButtonWidth(context) *
-                                        3,
-                                  ),
-                              ],
-                            ),
-                          ),
-                          Expanded(
-                            child: _panelMounted
-                                ? AgentPanel(key: _agentPanel)
-                                : const SizedBox.shrink(),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
+                  const Expanded(child: WindowDragArea()),
+                  if (!isMac)
+                    SizedBox(width: AppTheme.captionButtonWidth(context) * 3),
                 ],
               ),
             ),
-          );
-          return AgentSidebarScope(
-            sidebarHiddenForSpace: visible && compact,
-            showSidebar: () async {
-              await settings.setPanel(visible: false);
-              await generalSettings.setSidebarVisible(true);
-            },
-            onQuoteTerminalSelection: _quoteTerminalSelection,
-            child: _buildLayout(
-              context,
-              constraints.maxWidth,
-              fullscreen: fullscreen,
-              toolbarWidth: currentSidebarWidth,
-              panel: panel,
-              agentButton: AgentToggleButton(expanded: visible),
+            Expanded(
+              child: _panelMounted
+                  ? AgentPanel(key: _agentPanel)
+                  : const SizedBox.shrink(),
             ),
-          );
-        },
-      );
-    });
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          Obx(() => _buildLayout(context, constraints.maxWidth, fullscreen)),
+    );
   }
 
   Widget _buildLayout(
     BuildContext context,
-    double windowWidth, {
-    required bool fullscreen,
-    required double toolbarWidth,
-    Widget? panel,
-    Widget? agentButton,
-  }) {
+    double windowWidth,
+    bool fullscreen,
+  ) {
+    final settings = Get.find<SettingsController>();
+    final ai = Get.isRegistered<AiSettingsController>()
+        ? Get.find<AiSettingsController>()
+        : null;
+    final agent = ai?.state.value;
+    final agentVisible = !fullscreen && (agent?.panelVisible ?? false);
+    if (agentVisible) _panelMounted = true;
+    final sidebarVisible = !fullscreen && settings.sidebarVisible.value;
+    final sidebarWidth = settings.sidebarWidth.value.clamp(
+      AppTheme.sidebarMinWidth,
+      AppTheme.sidebarMaxWidth,
+    );
+    const minPanel = AppTheme.agentMinWidth + AppTheme.agentResizeWidth;
+    const maxPanel = AppTheme.agentMaxWidth + AppTheme.agentResizeWidth;
+    final available = windowWidth - AppTheme.agentMinWorkspaceWidth;
+    final compact = available - (sidebarVisible ? sidebarWidth : 0) < minPanel;
+    final hideSidebar = agentVisible && compact;
+    final showSidebar = sidebarVisible && !hideSidebar;
+    // 关闭动画结束前仍需按展开时的可用宽度排版，避免左栏恢复时挤压输入框。
+    final panelMax =
+        (available - (sidebarVisible && !compact ? sidebarWidth : 0)).clamp(
+          AppTheme.agentResizeWidth,
+          maxPanel,
+        );
+    final panelMin = math.min(minPanel, panelMax);
+    final panelWidth = ((agent?.panelWidth ?? 0) + AppTheme.agentResizeWidth)
+        .clamp(panelMin, panelMax);
+    final sidebarMax = agentVisible && showSidebar
+        ? (available - panelWidth).clamp(sidebarWidth, AppTheme.sidebarMaxWidth)
+        : AppTheme.sidebarMaxWidth;
+
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
     const buttonSize = AppTheme.windowToolbarButtonSize;
     final left = isMac ? AppTheme.macWindowControlsWidth : 0.0;
     final toolbarRight = isMac
         ? AppTheme.macWindowToolbarRightInset
         : AppTheme.captionButtonWidth(context) * 3;
-    // 收起侧栏时保留展开宽度下的按钮，动画期间仅调整页签避让。
     final actions = WorkspaceHeaderActions(
-      availableWidth: toolbarWidth - left - buttonSize,
+      availableWidth: sidebarWidth - left - buttonSize,
     );
     final leadingWidth = left + buttonSize + actions.width;
-    final trailingCount = agentButton == null ? 1 : 2;
-    final trailingWidth = toolbarRight + buttonSize * trailingCount;
-    final workspace = TerminalResizeSuspension(
-      suspended: _panelExpansion.isAnimating,
-      child: KeyedSubtree(key: _workspaceKey, child: widget.child),
-    );
-    return Stack(
+    final trailingWidth = toolbarRight + buttonSize * (ai == null ? 1 : 2);
+    final panel = ai == null ? null : _buildAgentPanel(context, isMac);
+
+    final layout = Stack(
       fit: StackFit.expand,
       children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Offstage(offstage: fullscreen, child: widget.sidebar),
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, afterSidebar) => Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, center) {
-                          // 以侧栏本帧的可见宽度为准，标题按钮仍固定在窗口两端。
-                          final sidebarWidth =
-                              windowWidth - afterSidebar.maxWidth;
-                          final panelWidth =
-                              afterSidebar.maxWidth - center.maxWidth;
-                          return WorkspaceHeaderInsets(
-                            insets: EdgeInsets.only(
-                              left: math.max(0, leadingWidth - sidebarWidth),
-                              right: math.max(0, trailingWidth - panelWidth),
-                            ),
-                            child: workspace,
-                          );
-                        },
-                      ),
+        WorkspaceSideSplit(
+          leading: true,
+          overHeader: _overHeader,
+          fullscreen: fullscreen,
+          visible: showSidebar,
+          width: sidebarWidth,
+          minWidth: AppTheme.sidebarMinWidth,
+          maxWidth: sidebarMax,
+          onResize: (width) => settings.sidebarWidth.value = width,
+          onResizeEnd: (width) => unawaited(_saveSidebarWidth(width)),
+          side: widget.sidebar,
+          child: LayoutBuilder(
+            builder: (context, afterSidebar) {
+              final center = LayoutBuilder(
+                builder: (context, constraints) {
+                  // 按本帧实际占用宽度避让固定在窗口两端的标题按钮。
+                  final leading = windowWidth - afterSidebar.maxWidth;
+                  final trailing = afterSidebar.maxWidth - constraints.maxWidth;
+                  return WorkspaceHeaderInsets(
+                    insets: EdgeInsets.only(
+                      left: math.max(0, leadingWidth - leading),
+                      right: math.max(0, trailingWidth - trailing),
                     ),
-                    ?panel,
-                  ],
-                ),
-              ),
-            ),
-          ],
+                    child: widget.child,
+                  );
+                },
+              );
+              if (panel == null) return center;
+              return WorkspaceSideSplit(
+                leading: false,
+                overHeader: _overHeader,
+                fullscreen: fullscreen,
+                visible: agentVisible,
+                width: panelWidth,
+                minWidth: panelMin,
+                maxWidth: panelMax,
+                onResizeEnd: (width) => unawaited(_saveAgentWidth(width)),
+                side: panel,
+                child: center,
+              );
+            },
+          ),
+        ),
+        // Resizable 的拖动区默认贯穿全高，标题栏需要把点击留给贴边页签和拖窗区。
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          height: AppTheme.windowHeaderHeight,
+          child: MouseRegion(
+            opaque: false,
+            hitTestBehavior: HitTestBehavior.translucent,
+            onEnter: (_) => setState(() => _overHeader = true),
+            onExit: (_) => setState(() => _overHeader = false),
+          ),
         ),
         if (!fullscreen) ...[
           Positioned(
@@ -402,8 +262,10 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (agentButton case final button?)
-                  WindowHeaderButton(child: button),
+                if (ai != null)
+                  WindowHeaderButton(
+                    child: AgentToggleButton(expanded: agentVisible),
+                  ),
                 const WindowHeaderButton(child: SettingsMenuButton()),
               ],
             ),
@@ -417,6 +279,16 @@ class _AgentWorkspaceState extends State<AgentWorkspace>
             ),
         ],
       ],
+    );
+    if (ai == null) return layout;
+    return AgentSidebarScope(
+      sidebarHiddenForSpace: hideSidebar,
+      showSidebar: () async {
+        await ai.setPanel(visible: false);
+        await settings.setSidebarVisible(true);
+      },
+      onQuoteTerminalSelection: _quoteTerminalSelection,
+      child: layout,
     );
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -15,13 +16,22 @@ import '../../hosts/host_edit_dialog.dart';
 import '../../settings/settings_page.dart';
 import '../../settings/shortcut_bindings.dart';
 import '../../theme/app_theme.dart';
+import '../command_palette.dart';
 import 'welcome_artwork.dart';
-import 'welcome_connections.dart';
 import 'welcome_quick_connect.dart';
 
-/// 空工作区的连接入口。启动页浏览服务不改变侧栏的搜索或选择。
+/// 常驻工作区的欢迎页布局。快速连接和下方列表使用独立的搜索状态。
 class WelcomeView extends StatelessWidget {
-  const WelcomeView({super.key});
+  const WelcomeView({
+    required this.contentBuilder,
+    required this.quickConnectFocus,
+    required this.listCapacity,
+    super.key,
+  });
+
+  final Widget Function(bool compact) contentBuilder;
+  final FocusNode quickConnectFocus;
+  final int listCapacity;
 
   @override
   Widget build(BuildContext context) {
@@ -38,12 +48,26 @@ class WelcomeView extends StatelessWidget {
                 : compact
                 ? 18.0
                 : 32.0;
-            return Center(
+            // 为最长的列表预留空间，切换面板或筛选时保持搜索框和导航位置。
+            final rows = listCapacity.clamp(2, AppTheme.welcomeVisibleRows);
+            final rowHeight = compact
+                ? AppTheme.welcomeCompactRowHeight
+                : AppTheme.welcomeRowHeight;
+            final targetHeight = (compact ? 266 : 334) + rows * rowHeight;
+            final top = math.max(
+              compact ? 9.0 : 22.0,
+              (size.maxHeight - targetHeight) / 2,
+            );
+            return Align(
+              alignment: Alignment.topCenter,
               child: SingleChildScrollView(
+                key: const PageStorageKey('welcome-scroll'),
                 primary: false,
-                padding: EdgeInsets.symmetric(
-                  horizontal: inset,
-                  vertical: compact ? 9 : 22,
+                padding: EdgeInsets.fromLTRB(
+                  inset,
+                  top,
+                  inset,
+                  compact ? 9 : 22,
                 ),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(
@@ -55,18 +79,11 @@ class WelcomeView extends StatelessWidget {
                     children: [
                       _WelcomeHeader(compact: compact),
                       SizedBox(height: compact ? 8 : 16),
-                      WelcomeQuickConnect(
-                        shortcut: ShortcutBindingBuilder(
-                          builder: (bindings) => Semantics(
-                            label: '命令面板'.tr,
-                            child: _Keycap(bindings.label(AppShortcut.palette)),
-                          ),
-                        ),
-                      ),
+                      WelcomeQuickConnect(focusNode: quickConnectFocus),
                       SizedBox(height: compact ? 4 : 8),
                       const _WelcomeActions(),
-                      if (Get.isRegistered<HostController>())
-                        WelcomeConnections(compact: compact),
+                      SizedBox(height: compact ? 6 : 20),
+                      contentBuilder(compact),
                       SizedBox(height: compact ? 10 : 22),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -268,6 +285,15 @@ class _WelcomeActions extends StatelessWidget {
               onTap: () => unawaited(sessions!.openLocalTerminal()),
             ),
           (
+            key: 'command-palette',
+            icon: AppIcons.keyboard,
+            color: AppTheme.welcomeCommandAccent(context),
+            title: '命令面板'.tr,
+            description: '搜索服务、切换会话或执行操作'.tr,
+            shortcut: bindings.label(AppShortcut.palette),
+            onTap: () => unawaited(showCommandPalette(context)),
+          ),
+          (
             key: 'settings',
             icon: AppIcons.settings,
             color: AppTheme.welcomeSettingsAccent(context),
@@ -279,73 +305,109 @@ class _WelcomeActions extends StatelessWidget {
         ];
         return LayoutBuilder(
           builder: (context, size) {
-            final cellWidth = size.maxWidth / actions.length;
             final textScale = MediaQuery.textScalerOf(context).scale(13) / 13;
-            final useSymbols =
-                shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-            final stacked = cellWidth < 110 || cellWidth < textScale * 104;
-            final showKeys =
-                stacked || cellWidth >= textScale * (useSymbols ? 180 : 224);
-            final tiles = [
-              for (final action in actions)
-                shadcn.Tooltip(
-                  tooltip: (_) =>
-                      shadcn.TooltipContainer(child: Text(action.description)),
-                  child: AppSurfaceAction(
-                    key: ValueKey('welcome-action-${action.key}'),
-                    onTap: action.onTap,
-                    borderRadius: BorderRadius.circular(8),
-                    hoverColor: action.color.withValues(alpha: 0.09),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 10,
-                      ),
-                      child: Row(
-                        mainAxisAlignment: stacked
-                            ? MainAxisAlignment.start
-                            : MainAxisAlignment.center,
-                        children: [
-                          AppIcon(action.icon, size: 16, color: action.color),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            fit: stacked ? FlexFit.tight : FlexFit.loose,
-                            child: Text(
-                              action.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
+            final shortKeys =
+                shadcn.Theme.of(context).platform == TargetPlatform.macOS &&
+                actions.every((action) => action.shortcut.length <= 3);
+            double widthPerAction(int count) =>
+                (size.maxWidth - (count - 1)) / count / textScale;
+
+            // 四个操作排不下时分成两行，避免截断名称或挤占下方列表。
+            const minWidth = 118.0;
+            final twoRows = actions.length == 4 && widthPerAction(4) < minWidth;
+            final cellWidth = widthPerAction(twoRows ? 2 : actions.length);
+            final stacked = cellWidth < minWidth;
+            final iconAbove = !stacked && cellWidth < 152;
+            // 较长的组合键移到操作名下方。紧凑布局只在悬停时提示键位。
+            final inlineKeys = stacked || cellWidth >= (shortKeys ? 194 : 272);
+            final keysBelow = !inlineKeys && !twoRows && cellWidth >= 194;
+            final showKeys = inlineKeys || keysBelow;
+            final padding = iconAbove
+                ? const EdgeInsets.all(2)
+                : EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: twoRows || keysBelow ? 4 : 10,
+                  );
+            final tiles = actions
+                .map<Widget>((action) {
+                  final label = Flex(
+                    direction: iconAbove ? Axis.vertical : Axis.horizontal,
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: iconAbove ? 3 : 8,
+                    children: [
+                      AppIcon(action.icon, size: 16, color: action.color),
+                      Flexible(
+                        child: Text(
+                          action.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: iconAbove ? 12 : 13,
+                            fontWeight: FontWeight.w500,
                           ),
-                          if (showKeys && action.shortcut.isNotEmpty) ...[
-                            const SizedBox(width: 10),
-                            _Keycap(
-                              action.shortcut,
-                              maxWidth: useSymbols ? 84 : 114,
-                            ),
-                          ],
-                        ],
+                        ),
+                      ),
+                    ],
+                  );
+                  return shadcn.Tooltip(
+                    tooltip: (_) => shadcn.TooltipContainer(
+                      child: Text(
+                        showKeys || action.shortcut.isEmpty
+                            ? action.description
+                            : '${action.description}  ·  ${action.shortcut}',
                       ),
                     ),
-                  ),
-                ),
-            ];
+                    child: AppSurfaceAction(
+                      key: ValueKey('welcome-action-${action.key}'),
+                      onTap: action.onTap,
+                      borderRadius: BorderRadius.circular(8),
+                      hoverColor: action.color.withValues(alpha: 0.09),
+                      child: Padding(
+                        padding: padding,
+                        child: Flex(
+                          direction: keysBelow
+                              ? Axis.vertical
+                              : Axis.horizontal,
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: stacked
+                              ? MainAxisAlignment.start
+                              : MainAxisAlignment.center,
+                          spacing: keysBelow ? 4 : 10,
+                          children: [
+                            Flexible(
+                              fit: stacked ? FlexFit.tight : FlexFit.loose,
+                              child: label,
+                            ),
+                            if (showKeys && action.shortcut.isNotEmpty)
+                              _Keycap(
+                                action.shortcut,
+                                maxWidth: shortKeys ? 84 : 114,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                })
+                .toList(growable: false);
             if (stacked) return Column(children: tiles);
-            return Row(
+            Widget row(List<Widget> items) => Row(
               children: [
-                for (var i = 0; i < tiles.length; i++) ...[
+                for (var i = 0; i < items.length; i++) ...[
                   if (i > 0)
                     Container(
                       height: 15,
                       width: 1,
                       color: AppTheme.welcomeBorder(context),
                     ),
-                  Expanded(child: tiles[i]),
+                  Expanded(child: items[i]),
                 ],
               ],
+            );
+            if (!twoRows) return row(tiles);
+            return Column(
+              spacing: AppTheme.dashboardOptionGap,
+              children: [row(tiles.sublist(0, 2)), row(tiles.sublist(2))],
             );
           },
         );
@@ -355,13 +417,12 @@ class _WelcomeActions extends StatelessWidget {
 }
 
 class _Keycap extends StatelessWidget {
-  const _Keycap(this.label, {this.maxWidth = 152});
+  const _Keycap(this.label, {required this.maxWidth});
   final String label;
   final double maxWidth;
 
   @override
   Widget build(BuildContext context) {
-    if (label.isEmpty) return const SizedBox.shrink();
     final theme = shadcn.Theme.of(context);
     final colors = theme.colorScheme;
     return Container(

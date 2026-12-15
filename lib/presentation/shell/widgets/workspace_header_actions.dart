@@ -102,7 +102,7 @@ class WorkspaceHeaderActions extends StatelessWidget {
   );
 
   Widget _centerButton(WorkspaceCenter center) {
-    final (:dot, :tooltip) = center.status(header: true);
+    final (:dot, :tooltip, detail: _) = center.status(header: true);
     return AppIconButton(
       key: ValueKey('global-${center.id}-header-button'),
       semanticLabel: tooltip,

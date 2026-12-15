@@ -690,6 +690,10 @@ void main() {
     expect(engine.sessions.every((session) => session.closes == 1), isTrue);
     expect(find.byType(shadcn.KeyedTabItem<String>), findsNothing);
     expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('open-dashboard')).hitTestable(),
+      findsOneWidget,
+    );
     expect(find.text('连接你的下一台服务器'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -717,9 +721,13 @@ void main() {
     await tester.pumpAndSettle();
     await _capture(tester, key, 'narrow-tab-pane');
     expect(tester.takeException(), isNull);
+    final dashboard = find.byKey(const ValueKey('open-dashboard'));
+    final pinned = tester.getRect(dashboard);
+    final originalTabs = controller.tabs.map((tab) => tab.id).toList();
     await tester.tap(findAppIconButton('会话列表'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('仪表盘'), findsNothing);
     await tester.tap(find.text('production-server-with-long-name-7 · 终端'));
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, 'overflow-7');
@@ -741,6 +749,13 @@ void main() {
     }
 
     expectTabVisible('production-server-with-long-name-7');
+    expect(tester.getRect(dashboard), pinned);
+    await tester.tap(dashboard);
+    await tester.pumpAndSettle();
+    expect(controller.activeSessionId.value, isNull);
+    expect(controller.tabs.map((tab) => tab.id), orderedEquals(originalTabs));
+    expect(find.text('连接你的下一台服务器'), findsOneWidget);
+    expect(tester.getRect(dashboard), pinned);
 
     // 从右端再切回左侧不可见项，确认两个方向都能自动定位。
     await tester.tap(findAppIconButton('会话列表'));

@@ -5,9 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import '../../../application/hosts/host_controller.dart';
 import '../../../application/session/session.dart';
-import '../../../application/session/session_controller.dart';
 import '../../../application/settings/settings_controller.dart';
 import '../../../domain/entities/host.dart';
 import '../../../domain/entities/host_label_catalog.dart';
@@ -20,119 +18,65 @@ import '../../hosts/host_tag_pill.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
 
-/// 合并本次会话和持久化的历史记录，只展示仍然存在的服务。
-class WelcomeConnections extends StatefulWidget {
-  const WelcomeConnections({required this.compact, super.key});
-  final bool compact;
+/// 最近连接和标签列表共用同一套行、悬停操作和右键菜单。
+class WelcomeConnections extends StatelessWidget {
+  const WelcomeConnections({
+    required this.hosts,
+    required this.rowHeight,
+    required this.listKey,
+    this.connected = const {},
+    this.recent = false,
+    super.key,
+  });
 
-  @override
-  State<WelcomeConnections> createState() => _WelcomeConnectionsState();
-}
-
-class _WelcomeConnectionsState extends State<WelcomeConnections> {
-  ServiceType? _protocol;
+  final List<Host> hosts;
+  final double rowHeight;
+  final Key listKey;
+  final Set<String> connected;
+  final bool recent;
 
   @override
   Widget build(BuildContext context) {
-    final hosts = Get.find<HostController>();
-    final sessions = Get.isRegistered<SessionController>()
-        ? Get.find<SessionController>()
-        : null;
     final settings = Get.isRegistered<SettingsController>()
         ? Get.find<SettingsController>()
         : null;
-    final scale = MediaQuery.textScalerOf(context);
-    final rowHeight = math.max(
-      widget.compact
-          ? AppTheme.welcomeCompactRowHeight
-          : AppTheme.welcomeRowHeight,
-      (scale.scale(14) * 1.3 + scale.scale(12) * 1.35 + 12).ceilToDouble(),
-    );
-    return Obx(() {
-      if (hosts.hosts.isEmpty) return const SizedBox.shrink();
-      final ids = <String>{
-        ...?sessions?.recentHostIds,
-        ...?settings?.sidebarRecentHostIds,
-      };
-      final recent = [for (final id in ids) ?hosts.byId(id)];
-      if (recent.isEmpty) return const SizedBox.shrink();
-      final types = {for (final host in recent) host.serviceType};
-      final protocol = types.contains(_protocol) ? _protocol : null;
-      final filtered = protocol == null
-          ? recent
-          : recent.where((host) => host.serviceType == protocol).toList();
+    Widget list() {
       final catalog =
           settings?.hostLabelCatalog.value ?? const HostLabelCatalog.empty();
-      return Padding(
-        key: const ValueKey('welcome-recent-hosts'),
-        padding: EdgeInsets.only(top: widget.compact ? 6 : 20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _RecentHeader(
-              recent: recent.length,
-              types: types,
-              protocol: protocol,
-              onProtocol: (value) => setState(() => _protocol = value),
-            ),
-            SizedBox(height: widget.compact ? 6 : 10),
-            // 按历史条数预留高度，筛选时工具栏保持原位。
-            SizedBox(
-              height:
-                  math.min(recent.length, AppTheme.welcomeVisibleRows) *
-                      rowHeight +
-                  2,
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: Container(
-                  height:
-                      math.min(filtered.length, AppTheme.welcomeVisibleRows) *
-                          rowHeight +
-                      2,
-                  decoration: BoxDecoration(
-                    color: AppTheme.welcomePanel(context),
-                    borderRadius: BorderRadius.circular(
-                      AppTheme.welcomePanelRadius,
-                    ),
-                    border: Border.all(color: AppTheme.welcomeBorder(context)),
-                    boxShadow: AppTheme.welcomePanelShadow(context),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: ListView.builder(
-                    key: ValueKey(protocol),
-                    primary: false,
-                    padding: EdgeInsets.zero,
-                    itemCount: filtered.length,
-                    itemExtent: rowHeight,
-                    itemBuilder: (context, index) {
-                      final host = filtered[index];
-                      return _HostRow(
-                        key: ValueKey(host.id),
-                        host: host,
-                        catalog: catalog,
-                        divider: index != 0,
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
+      return ListView.builder(
+        key: listKey,
+        primary: false,
+        padding: EdgeInsets.zero,
+        itemCount: hosts.length,
+        itemExtent: rowHeight,
+        itemBuilder: (context, index) {
+          final host = hosts[index];
+          return _HostRow(
+            key: ValueKey(host.id),
+            host: host,
+            catalog: catalog,
+            divider: index != 0,
+            connected: connected.contains(host.id),
+            recent: recent,
+          );
+        },
       );
-    });
+    }
+
+    return settings == null ? list() : Obx(list);
   }
 }
 
-class _RecentHeader extends StatelessWidget {
-  const _RecentHeader({
-    required this.recent,
+class WelcomeProtocolFilter extends StatelessWidget {
+  const WelcomeProtocolFilter({
+    required this.compact,
     required this.types,
     required this.protocol,
     required this.onProtocol,
+    super.key,
   });
 
-  final int recent;
+  final bool compact;
   final Set<ServiceType> types;
   final ServiceType? protocol;
   final ValueChanged<ServiceType?> onProtocol;
@@ -142,122 +86,75 @@ class _RecentHeader extends StatelessWidget {
     final colors = shadcn.Theme.of(context).colorScheme;
     final accent = AppTheme.welcomeAccent(context);
 
-    return LayoutBuilder(
-      builder: (context, size) {
-        final options = <(ServiceType?, String)>[
-          (null, '全部协议'.tr),
-          for (final type in ServiceType.values)
-            if (types.contains(type)) (type, type.label),
-        ];
-        return Row(
-          children: [
-            Expanded(
-              child: Row(
-                key: const ValueKey('welcome-recent-heading'),
-                children: [
-                  const SizedBox(width: 4),
-                  AppIcon(AppIcons.history, size: 15, color: accent),
-                  const SizedBox(width: 7),
-                  Flexible(
-                    child: Text(
-                      size.maxWidth < 300 ? '最近'.tr : '最近连接'.tr,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: colors.foreground,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(6),
-                      color: accent.withValues(alpha: 0.12),
-                    ),
-                    child: Text(
-                      '$recent',
-                      style: TextStyle(
-                        fontSize: 11,
-                        height: 1.4,
-                        color: accent,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+    final options = <(ServiceType?, String)>[
+      (null, '全部协议'.tr),
+      for (final type in ServiceType.values)
+        if (types.contains(type)) (type, type.label),
+    ];
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: AppTheme.dashboardOptionGap,
+      children: [
+        if (compact)
+          AppMenuButton<ServiceType?>(
+            key: const ValueKey('welcome-filter-menu'),
+            semanticLabel: '筛选协议'.tr,
+            tooltip: '筛选协议'.tr,
+            items: options,
+            selectedValue: protocol,
+            onSelected: onProtocol,
+            icon: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppIcon(
+                  AppIcons.filter,
+                  size: 14,
+                  color: protocol == null ? colors.mutedForeground : accent,
+                ),
+                if (protocol != null) ...[
+                  const SizedBox(width: 5),
+                  Text(
+                    protocol!.label,
+                    style: TextStyle(fontSize: 12, color: accent),
                   ),
                 ],
-              ),
+              ],
             ),
-            if (types.length > 1)
-              if (size.maxWidth < 620 ||
-                  MediaQuery.textScalerOf(context).scale(12) > 13)
-                AppMenuButton<ServiceType?>(
-                  key: const ValueKey('welcome-filter-menu'),
-                  semanticLabel: '筛选协议'.tr,
-                  tooltip: '筛选协议'.tr,
-                  items: options,
-                  selectedValue: protocol,
-                  onSelected: onProtocol,
-                  icon: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      AppIcon(
-                        AppIcons.filter,
-                        size: 14,
-                        color: protocol == null
-                            ? colors.mutedForeground
-                            : accent,
-                      ),
-                      if (protocol != null) ...[
-                        const SizedBox(width: 5),
-                        Text(
-                          protocol!.label,
-                          style: TextStyle(fontSize: 12, color: accent),
-                        ),
-                      ],
-                    ],
+          )
+        else
+          for (final (type, label) in options)
+            Semantics(
+              selected: type == protocol,
+              button: true,
+              child: AppSurfaceAction(
+                key: ValueKey('welcome-filter-${type?.name ?? 'all'}'),
+                selected: type == protocol,
+                selectedColor: colors.foreground.withValues(alpha: 0.08),
+                hoverColor: colors.foreground.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(7),
+                onTap: () => onProtocol(type),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
                   ),
-                )
-              else
-                for (final (type, label) in options)
-                  Semantics(
-                    selected: type == protocol,
-                    button: true,
-                    child: AppSurfaceAction(
-                      key: ValueKey('welcome-filter-${type?.name ?? 'all'}'),
-                      selected: type == protocol,
-                      selectedColor: colors.foreground.withValues(alpha: 0.08),
-                      hoverColor: colors.foreground.withValues(alpha: 0.04),
-                      borderRadius: BorderRadius.circular(7),
-                      onTap: () => onProtocol(type),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        child: Text(
-                          label,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: type == protocol
-                                ? colors.foreground
-                                : colors.mutedForeground,
-                            fontWeight: type == protocol
-                                ? FontWeight.w600
-                                : FontWeight.w500,
-                          ),
-                        ),
-                      ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 4 / 3,
+                      color: type == protocol
+                          ? colors.foreground
+                          : colors.mutedForeground,
+                      fontWeight: type == protocol
+                          ? FontWeight.w600
+                          : FontWeight.w500,
                     ),
                   ),
-          ],
-        );
-      },
+                ),
+              ),
+            ),
+      ],
     );
   }
 }
@@ -267,12 +164,16 @@ class _HostRow extends StatefulWidget {
     required this.host,
     required this.catalog,
     required this.divider,
+    required this.connected,
+    required this.recent,
     super.key,
   });
 
   final Host host;
   final HostLabelCatalog catalog;
   final bool divider;
+  final bool connected;
+  final bool recent;
 
   @override
   State<_HostRow> createState() => _HostRowState();
@@ -320,7 +221,11 @@ class _HostRowState extends State<_HostRow> {
         child: shadcn.ContextMenu(
           items: appMenuItems(_actions, _run, icons: {'connect': icon}),
           child: shadcn.Clickable(
-            key: ValueKey('welcome-host-${host.id}'),
+            key: ValueKey(
+              widget.recent
+                  ? 'welcome-host-${host.id}'
+                  : 'dashboard-host-${host.id}',
+            ),
             onPressed: () => _run('connect'),
             mouseCursor: const WidgetStatePropertyAll(SystemMouseCursors.click),
             decoration: WidgetStateProperty.resolveWith(
@@ -372,19 +277,29 @@ class _HostRowState extends State<_HostRow> {
           child: Row(
             children: [
               if (!tiny) ...[
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    color: accent.withValues(alpha: active ? 0.18 : 0.1),
-                  ),
-                  child: Center(child: AppIcon(icon, color: accent, size: 17)),
+                Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        color: accent.withValues(alpha: active ? 0.18 : 0.1),
+                      ),
+                      child: Center(
+                        child: AppIcon(icon, color: accent, size: 17),
+                      ),
+                    ),
+                    if (widget.connected)
+                      Positioned(right: -1, bottom: -1, child: _connectedDot()),
+                  ],
                 ),
                 const SizedBox(width: 12),
               ],
               Expanded(child: _HostDetails(host: host)),
               const SizedBox(width: 8),
+              if (widget.connected && tiny) _connectedDot(),
               if (showTags && host.tags.isNotEmpty)
                 _HostTags(
                   host: host,
@@ -410,7 +325,9 @@ class _HostRowState extends State<_HostRow> {
                     ? AppTheme.welcomeRowActionSize
                     : 2 * AppTheme.welcomeRowActionSize +
                           AppTheme.welcomeRowActionGap,
-                child: active ? _rowActions(tiny: tiny) : null,
+                child: active || !widget.recent
+                    ? _rowActions(tiny: tiny)
+                    : null,
               ),
               if (!tiny) ...[
                 const SizedBox(width: 6),
@@ -427,6 +344,22 @@ class _HostRowState extends State<_HostRow> {
     );
   }
 
+  Widget _connectedDot() => shadcn.Tooltip(
+    tooltip: (_) => shadcn.TooltipContainer(child: Text('已连接'.tr)),
+    child: Semantics(
+      label: '已连接'.tr,
+      child: Container(
+        width: 11,
+        height: 11,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: AppTheme.welcomeAccent(context),
+          border: Border.all(color: AppTheme.welcomePanel(context), width: 2),
+        ),
+      ),
+    ),
+  );
+
   Widget _rowActions({required bool tiny}) {
     final host = widget.host;
     return Row(
@@ -437,7 +370,11 @@ class _HostRowState extends State<_HostRow> {
           SizedBox.square(
             dimension: AppTheme.welcomeRowActionSize,
             child: AppIconButton(
-              key: ValueKey('welcome-host-sftp-${host.id}'),
+              key: ValueKey(
+                widget.recent
+                    ? 'welcome-host-sftp-${host.id}'
+                    : 'dashboard-sftp-${host.id}',
+              ),
               semanticLabel: '文件传输'.tr,
               tooltip: '文件传输'.tr,
               density: shadcn.ButtonDensity.compact,

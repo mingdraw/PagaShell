@@ -466,7 +466,13 @@ void main() {
       Host(id: 'shell', name: 'Remote shell', hostname: 'remote.example.test'),
     ]);
     await tester.pumpAndSettle();
-    expect(find.text('Ctrl + Shift + P'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('welcome-action-command-palette')),
+        matching: find.text('Ctrl + Shift + P'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Ctrl + Shift + K'), findsNothing);
     tester.view.physicalSize = const Size(860, 540);
     tester.platformDispatcher.textScaleFactorTestValue = 1.35;
@@ -476,6 +482,7 @@ void main() {
       'welcome-command-bar',
       'welcome-action-new-service',
       'welcome-action-local-terminal',
+      'welcome-action-command-palette',
       'welcome-action-settings',
       'welcome-filter-menu',
       'welcome-host-shell',
@@ -695,6 +702,25 @@ void main() {
         findsOneWidget,
       );
       await _capture(tester, key, '$prefix-welcome-compact');
+      final palette = find.byKey(
+        const ValueKey('welcome-action-command-palette'),
+      );
+      expect(palette.hitTestable(), findsOneWidget);
+      expect(find.text('⌘K'), findsNothing);
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer(location: tester.getCenter(palette));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(
+        find.descendant(
+          of: find.byType(shadcn.TooltipContainer),
+          matching: find.textContaining('⌘K'),
+        ),
+        findsOneWidget,
+      );
+      await pointer.removePointer();
+      await tester.pumpAndSettle();
     });
 
     for (final size in [const Size(800, 600), const Size(1280, 800)]) {

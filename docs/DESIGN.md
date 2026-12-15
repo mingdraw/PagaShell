@@ -186,7 +186,7 @@
 
 ### 4.1 核心运行时对象
 
-- **`SessionController` 与 `_SessionRuntime`**：全局会话控制器，通过 `SessionKind`（`terminal`、`localTerminal`、`containerTerminal`、`containerLogs`、`fileTransfer`、`portForward`、`dynamicProxy`、`remoteDesktop`、`settings`）统一管理全部工作区标签。`Session` 为不可变快照供 UI 订阅；凭据、网关、流订阅与清理任务集中于内部 `_SessionRuntime`。
+- **`SessionController` 与 `_SessionRuntime`** 通过 `SessionKind` 统一管理工作区标签。`Session` 为不可变快照供 UI 订阅。凭据、网关、流订阅与清理任务集中于内部 `_SessionRuntime`。
 - **`SessionTab` / `SessionLayout`**：描述多标签页与二叉嵌套分屏树，追踪焦点窗格与同标签广播输入目标。
 - **`SessionPhase` 状态机**：`connecting → hostKeyPending / credentialsPending / authenticating → ready → reconnecting → stopping → failed / closed`。
 - **`TransferController`**：全局 SFTP 传输队列控制器，负责单会话 3 文件并发调度、3 秒滑动窗口速率统计、取消与校验续传（队列保留在运行内存，支持按任务重试）。
@@ -265,6 +265,7 @@
 
 - **顶栏与跨平台窗口控制**：macOS 左侧为红黄绿交通灯留出 `AppTheme.windowHeaderHeight = 36` 齐平空间，紧邻侧栏开关与三大全局入口（本机终端、端口转发中心、动态代理中心状态按钮）；Windows / Linux 右上角渲染自定义最小化/最大化/关闭按钮；标题栏空白处支持拖拽窗口与双击最大化。
 - **会话工作区与单例标签**：所有会话（SSH、本机终端、SFTP、RDP/VNC、容器终端/日志、动态代理中心、端口转发中心、单例设置标签）统一在中央 `TabPane` 中通过稳定 Key 保留状态。窗口变化只重排前台标签；后台标签切回时才采用新尺寸。无活动标签时显示欢迎页（快速连接、新建服务与常用快捷键卡片）。
+- **仪表盘与欢迎页** 共用常驻首页。固定图标标签独立于会话列表和排序，选中时左边缘与工作区边框连成直线，右侧保留普通标签的弧线。侧栏收起时，图标标签随工具栏位置向右避让。`SessionController.openDashboard()` 取消当前会话选择，`Workspace` 在无活动标签时显示 `DashboardPage`。首页保留快速连接和最近连接，按标签和服务图标色标分别展示服务，汇总会话、SFTP 任务与工具状态。会话按窗格计数，排除工具标签与全局中心。切到其他标签时释放页面订阅，保留列表的搜索、筛选和滚动位置。
 - **窄窗口响应式保护**：展开右侧 AI 助手时若窗口总宽度不足以同时容纳三栏，壳层临时收起左侧服务栏以保证主工作区与 AI 对话并排可用，且不覆盖用户的侧栏持久化偏好；关闭 Agent 或拉宽窗口后自动恢复。
 - **设置工作区**：设置以单例标签形式嵌入中央工作区（含 10 个分页），宽屏使用左侧导航栏，窄屏自动切换为顶部横向滚动导航，切换其他会话标签时保留当前设置分页与未保存草稿。
 

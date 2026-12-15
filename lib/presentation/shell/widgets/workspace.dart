@@ -13,6 +13,7 @@ import '../../../domain/repositories/local_file_repository.dart';
 import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
+import '../../dashboard/dashboard_page.dart';
 import '../../forward/port_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../identities/public_key_deploy_center_panel.dart';
@@ -34,7 +35,6 @@ import '../agent_sidebar_scope.dart';
 import '../connect_flow.dart';
 import '../session_close_confirmation.dart';
 import 'session_tab_pane.dart';
-import 'welcome_view.dart';
 
 /// 主工作区：会话标签与内容。
 ///
@@ -182,8 +182,6 @@ class _WorkspaceState extends State<Workspace> {
         final tabs = controller.tabs;
         final activeId = controller.activeTabId;
 
-        var index = tabs.indexWhere((tab) => tab.id == activeId);
-        if (index < 0) index = 0;
         final sessionsById = {
           for (final session in sessions) session.id: session,
         };
@@ -206,15 +204,14 @@ class _WorkspaceState extends State<Workspace> {
             onLocateService: widget.onLocateService,
             child: KeyedSubtree(
               key: _contentKey,
-              child: sessions.isEmpty
-                  ? const WelcomeView()
-                  : Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        for (var i = 0; i < tabs.length; i++)
-                          _tabView(tabs[i], sessionsById, i == index),
-                      ],
-                    ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  DashboardPage(active: activeId == null),
+                  for (final tab in tabs)
+                    _tabView(tab, sessionsById, tab.id == activeId),
+                ],
+              ),
             ),
           ),
         );

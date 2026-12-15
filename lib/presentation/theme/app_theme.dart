@@ -108,6 +108,8 @@ abstract final class AppTheme {
   static const double sessionTabBarHeight =
       windowHeaderHeight - sessionPaneTopMargin;
   static const double sessionTabMinWidth = 150;
+  static const double dashboardTabWidth = 48;
+  static const double dashboardTabGap = 6;
   static const Duration sessionTabScrollDuration = Duration(milliseconds: 180);
   static const double macSessionPaneRadius = 16;
 
@@ -220,7 +222,7 @@ abstract final class AppTheme {
     );
   }
 
-  static const double welcomeMaxWidth = 740;
+  static const double welcomeMaxWidth = 820;
   static const double welcomePanelRadius = 14;
   static const double welcomeBrandIconSize = 62;
   static const double welcomeRowHeight = 58;
@@ -230,6 +232,16 @@ abstract final class AppTheme {
   static const double welcomeRowActionGap = 8;
   static const double welcomeSuggestionHeight = 50;
   static const double welcomeSuggestionGap = 6;
+
+  static Color dashboardPending(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFFFFC56F)
+      : const Color(0xFF995206);
+
+  static const double dashboardOptionGap = 4;
+  static const double dashboardLabelWidth = 188;
+  static const double dashboardLabelBreakpoint = 600;
+  static const double dashboardLabelHeaderHeight = 48;
 
   static Color welcomeAccent(BuildContext context) =>
       shadcn.Theme.of(context).brightness == Brightness.dark
@@ -298,6 +310,11 @@ abstract final class AppTheme {
       ? const Color(0xFF89B8FF)
       : const Color(0xFF2563BA);
 
+  static Color welcomeCommandAccent(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFFFFC580)
+      : const Color(0xFF99550B);
+
   static Color welcomeSettingsAccent(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
       ? const Color(0xFFBCB0F8)
@@ -320,7 +337,7 @@ abstract final class AppTheme {
 
   static const double sidebarMinWidth = 200;
   static const double sidebarMaxWidth = 420;
-  static const double sidebarResizeWidth = 5;
+  static const double sidebarResizeWidth = 10;
   static const double sidebarFooterHeight = 40;
   static const double settingsNavWidth = 176;
   static const double settingsCompactBreakpoint = 640;

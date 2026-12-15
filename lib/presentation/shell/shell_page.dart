@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
-import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
@@ -74,7 +73,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   late final StreamSubscription<Session> _desktopConnections;
   late final AppLifecycleListener _lifecycle;
   final _monitoringVisible = ValueNotifier(true);
-  final _sidebarAnimating = ValueNotifier(false);
   bool _windowMinimized = false;
   bool _hiddenInTray = false;
   bool _hidingToTray = false;
@@ -807,7 +805,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     FocusManager.instance.removeEarlyKeyEventHandler(_handleShortcut);
     _lifecycle.dispose();
     _monitoringVisible.dispose();
-    _sidebarAnimating.dispose();
     _sessionChanges.dispose();
     unawaited(_desktopConnections.cancel());
     _window.removeListener(this);
@@ -1003,20 +1000,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         closeTab: (id) => _exitFullscreen(closeSessionId: id),
         child: shadcn.Scaffold(
           child: AgentWorkspace(
-            sidebar: _AnimatedSidebar(
-              sidebarKey: _sidebar,
-              animating: _sidebarAnimating,
-            ),
+            sidebar: _SidebarPanel(sidebarKey: _sidebar),
             child: WorkspaceVisibility(
               notifier: _monitoringVisible,
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _sidebarAnimating,
-                builder: (_, animating, child) => TerminalResizeSuspension(
-                  suspended: animating,
-                  child: child!,
-                ),
-                child: Workspace(onLocateService: _locateService),
-              ),
+              child: Workspace(onLocateService: _locateService),
             ),
           ),
         ),
@@ -1025,211 +1012,30 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 }
 
-/// 保持树的挂载和原宽度，只动画可见区域，避免文本在收起过程中反复换行。
-class _AnimatedSidebar extends StatefulWidget {
-  const _AnimatedSidebar({required this.sidebarKey, required this.animating});
-  final GlobalKey<SidebarStateView> sidebarKey;
-  final ValueNotifier<bool> animating;
-
-  @override
-  State<_AnimatedSidebar> createState() => _AnimatedSidebarState();
-}
-
-class _AnimatedSidebarState extends State<_AnimatedSidebar>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _expansion;
-  Worker? _sidebarWorker;
-  bool _initialized = false;
-  bool _target = true;
-  bool _hiddenForSpace = false;
-  bool _disableAnimations = false;
-  bool _scheduledPublish = false;
-  bool _syncingLifecycle = false;
-
-  SettingsController get _settings => Get.find<SettingsController>();
-
-  @override
-  void initState() {
-    super.initState();
-    _expansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addStatusListener(_onStatusChanged);
-    _sidebarWorker = ever(_settings.sidebarVisible, (_) => _syncAnimation());
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _hiddenForSpace =
-        AgentSidebarScope.maybeOf(context)?.sidebarHiddenForSpace ?? false;
-    _disableAnimations = MediaQuery.disableAnimationsOf(context);
-    _syncAnimation(fromLifecycle: true);
-  }
-
-  @override
-  void dispose() {
-    _sidebarWorker?.dispose();
-    _expansion.dispose();
-    super.dispose();
-  }
-
-  void _onStatusChanged(AnimationStatus _) {
-    _publishAnimating(fromLifecycle: _syncingLifecycle);
-  }
-
-  void _syncAnimation({bool fromLifecycle = false}) {
-    final visible = _settings.sidebarVisible.value && !_hiddenForSpace;
-    final duration = _disableAnimations
-        ? Duration.zero
-        : AppTheme.sidebarTransitionDuration;
-    _expansion.duration = duration;
-    _syncingLifecycle = fromLifecycle;
-    try {
-      if (!_initialized || duration == Duration.zero) {
-        _initialized = true;
-        _target = visible;
-        _expansion.value = visible ? 1 : 0;
-      } else if (_target != visible) {
-        _target = visible;
-        _expansion.animateTo(visible ? 1 : 0);
-      }
-    } finally {
-      _syncingLifecycle = false;
-    }
-    _publishAnimating(fromLifecycle: fromLifecycle);
-  }
-
-  void _publishAnimating({bool fromLifecycle = false}) {
-    final animating = _expansion.isAnimating;
-    if (widget.animating.value == animating) return;
-    if (fromLifecycle) {
-      if (_scheduledPublish) return;
-      _scheduledPublish = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scheduledPublish = false;
-        if (mounted) widget.animating.value = _expansion.isAnimating;
-      });
-    } else {
-      widget.animating.value = animating;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _expansion,
-    builder: (context, child) {
-      final value = Curves.easeInOutCubic.transform(_expansion.value);
-      final visible = _target;
-      return IgnorePointer(
-        ignoring: !visible,
-        child: ExcludeSemantics(
-          excluding: !visible,
-          child: ExcludeFocus(
-            excluding: !visible,
-            child: ClipRect(
-              key: const ValueKey('sidebar-viewport'),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                widthFactor: value,
-                child: child,
-              ),
-            ),
-          ),
-        ),
-      );
-    },
-    child: _SidebarPanel(sidebarKey: widget.sidebarKey),
-  );
-}
-
-class _SidebarPanel extends StatefulWidget {
+class _SidebarPanel extends StatelessWidget {
   const _SidebarPanel({required this.sidebarKey});
   final GlobalKey<SidebarStateView> sidebarKey;
 
   @override
-  State<_SidebarPanel> createState() => _SidebarPanelState();
-}
-
-class _SidebarPanelState extends State<_SidebarPanel> {
-  double? _dragWidth;
-
-  @override
   Widget build(BuildContext context) {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    final settings = Get.find<SettingsController>();
-    return Obx(() {
-      final width = (_dragWidth ?? settings.sidebarWidth.value).clamp(
-        AppTheme.sidebarMinWidth,
-        AppTheme.sidebarMaxWidth,
-      );
-      return SizedBox(
-        width: width,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ColoredBox(
-              color: AppTheme.sidebar(context),
-              child: Column(
-                children: [
-                  SizedBox(
-                    height: AppTheme.windowHeaderHeight,
-                    child: Row(
-                      children: [
-                        if (isMac)
-                          const SizedBox(
-                            width: AppTheme.macWindowControlsWidth,
-                          ),
-                        const Expanded(child: WindowDragArea()),
-                      ],
-                    ),
-                  ),
-                  Expanded(child: Sidebar(key: widget.sidebarKey)),
-                ],
-              ),
+    return ColoredBox(
+      color: AppTheme.sidebar(context),
+      child: Column(
+        children: [
+          SizedBox(
+            height: AppTheme.windowHeaderHeight,
+            child: Row(
+              children: [
+                if (isMac)
+                  const SizedBox(width: AppTheme.macWindowControlsWidth),
+                const Expanded(child: WindowDragArea()),
+              ],
             ),
-            Positioned(
-              top: AppTheme.windowHeaderHeight,
-              right: 0,
-              bottom: 0,
-              width: AppTheme.sidebarResizeWidth,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.resizeColumn,
-                child: GestureDetector(
-                  key: const ValueKey('sidebar-resize-handle'),
-                  behavior: HitTestBehavior.opaque,
-                  onHorizontalDragUpdate: (details) {
-                    final next = (width + details.delta.dx).clamp(
-                      AppTheme.sidebarMinWidth,
-                      AppTheme.sidebarMaxWidth,
-                    );
-                    setState(() => _dragWidth = next);
-                    settings.sidebarWidth.value = next;
-                  },
-                  onHorizontalDragEnd: (_) {
-                    final saved = _dragWidth;
-                    setState(() => _dragWidth = null);
-                    if (saved != null) {
-                      unawaited(
-                        settings.setSidebarWidth(saved).catchError((Object _) {
-                          if (context.mounted) {
-                            AppNotice.error('保存失败，请重试'.tr);
-                          }
-                        }),
-                      );
-                    }
-                  },
-                  onHorizontalDragCancel: () => setState(() {
-                    _dragWidth = null;
-                    settings.sidebarWidth.value =
-                        settings.sidebarState.value.width;
-                  }),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    });
+          ),
+          Expanded(child: Sidebar(key: sidebarKey)),
+        ],
+      ),
+    );
   }
 }

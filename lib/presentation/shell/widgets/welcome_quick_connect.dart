@@ -20,9 +20,9 @@ import '../connect_flow.dart';
 import '../connection_search.dart';
 
 class WelcomeQuickConnect extends StatefulWidget {
-  const WelcomeQuickConnect({required this.shortcut, super.key});
+  const WelcomeQuickConnect({required this.focusNode, super.key});
 
-  final Widget shortcut;
+  final FocusNode focusNode;
 
   @override
   State<WelcomeQuickConnect> createState() => _WelcomeQuickConnectState();
@@ -38,7 +38,7 @@ class _Suggestions {
 
 class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   final _input = TextEditingController();
-  final _focus = FocusNode();
+  FocusNode get _focus => widget.focusNode;
   final _popover = shadcn.OverlayController();
   final _scroll = ScrollController(keepScrollOffset: false);
   final _search = HostSearchIndex(HostSearchEntry.new);
@@ -55,9 +55,18 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   }
 
   @override
+  void didUpdateWidget(WelcomeQuickConnect oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != _focus) {
+      oldWidget.focusNode.removeListener(_focusChanged);
+      _focus.addListener(_focusChanged);
+    }
+  }
+
+  @override
   void dispose() {
     _popover.dispose();
-    _focus.dispose();
+    _focus.removeListener(_focusChanged);
     _input.dispose();
     _scroll.dispose();
     _selected.dispose();
@@ -266,9 +275,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                       ),
                       Obx(() {
                         if (_query.value.isEmpty) {
-                          return narrow
-                              ? const SizedBox.shrink()
-                              : widget.shortcut;
+                          return const SizedBox.shrink();
                         }
                         return AppIconButton.text(
                           key: const ValueKey('welcome-search-clear'),

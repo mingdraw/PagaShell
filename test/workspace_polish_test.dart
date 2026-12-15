@@ -752,8 +752,8 @@ void main() {
     expect(tester.getSize(viewport).width, AppTheme.sidebarWidth);
     expect(tester.getRect(sidebarToggle).left, AppTheme.macWindowControlsWidth);
 
-    await tester.drag(
-      find.byKey(const ValueKey('sidebar-resize-handle')),
+    await tester.dragFrom(
+      tester.getRect(viewport).centerRight,
       const Offset(48, 0),
     );
     await tester.pumpAndSettle();
@@ -1330,7 +1330,7 @@ void main() {
     expect(Get.find<SettingsController>().sidebarRecentHostIds, isEmpty);
   });
 
-  testWidgets('欢迎页快速连接就地展开，保留新建服务与设置快捷操作', (tester) async {
+  testWidgets('欢迎页快速连接就地展开，命令面板快捷键跟随独立的操作入口', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1342,6 +1342,18 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('welcome-actions')), findsOneWidget);
+    final palette = find.byKey(
+      const ValueKey('welcome-action-command-palette'),
+    );
+    final shortcut = find.text('⌘K');
+    expect(find.descendant(of: palette, matching: shortcut), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('welcome-command-bar')),
+        matching: shortcut,
+      ),
+      findsNothing,
+    );
 
     FocusNode actionFocus(String key) => tester
         .widget<FocusableActionDetector>(
@@ -1374,6 +1386,14 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
+
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsOneWidget);
+    expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('command-palette-input')), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('welcome-action-new-service')));
     await tester.pumpAndSettle();
