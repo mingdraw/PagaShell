@@ -240,9 +240,12 @@ class _Session extends FakeSftpSession
   @override
   void write(String data) => written.add(data);
 
+  Completer<void>? statusGate;
+
   @override
   Future<ServerStatusSample> readServerStatus() async {
     samples++;
+    if (statusGate case final gate?) await gate.future;
     return statusSample(
       systemRelease: 'Ubuntu 24.04 LTS',
       uptime: 1000 + samples * 3,
@@ -387,6 +390,13 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
 
 Finder _button(String name) => find.byKey(ValueKey('terminal-$name'));
 Finder _pane(String id) => find.byKey(ValueKey('terminal-pane-$id'));
+
+AppIcons _refreshIcon(WidgetTester tester, Finder button) => tester
+    .widget<AppIcon>(
+      find.descendant(of: button, matching: find.byType(AppIcon)),
+    )
+    .icon;
+
 Future<void> _dockerMenu(WidgetTester tester, DockerResource resource) async {
   await tester.tap(find.byKey(ValueKey('docker-more-${resource.identity}')));
   await tester.pump();
@@ -1050,6 +1060,9 @@ void main() {
         isNull,
       );
       expect(tester.widget<shadcn.Checkbox>(allUnused).onChanged, isNull);
+      final refresh = find.byKey(const ValueKey('docker-manager-refresh'));
+      expect(tester.widget<AppIconButton>(refresh).onPressed, isNull);
+      expect(_refreshIcon(tester, refresh), AppIcons.refreshCw);
       final reads = background.dockerReads.length;
       await tester.pump(const Duration(seconds: 15));
       expect(background.dockerReads, hasLength(reads));
@@ -1382,6 +1395,27 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('服务状态自动刷新时显示沙漏，完成后恢复原图标', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-status'));
+    await tester.pumpAndSettle();
+    final refresh = find.byKey(const ValueKey('server-status-refresh'));
+    expect(_refreshIcon(tester, refresh), AppIcons.statusRefresh);
+    final gate = engine.sessions.last.statusGate = Completer<void>();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(_refreshIcon(tester, refresh), AppIcons.hourglass);
+    expect(tester.widget<AppIconButton>(refresh).onPressed, isNull);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(_refreshIcon(tester, refresh), AppIcons.statusRefresh);
+    expect(tester.widget<AppIconButton>(refresh).onPressed, isNotNull);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('Docker 列表卡住十秒后显示超时，结束加载并可刷新重连', (tester) async {
     final (controller, engine, _) = await _mount(tester);
     await controller.open(_host, _credentials);
@@ -1393,11 +1427,13 @@ void main() {
     final refresh = find.byKey(const ValueKey('docker-manager-refresh'));
     await tester.tap(refresh);
     await tester.pump();
+    expect(_refreshIcon(tester, refresh), AppIcons.hourglass);
     expect(tester.widget<AppIconButton>(refresh).onPressed, isNull);
     await tester.pump(dockerQueryTimeout);
     await tester.pumpAndSettle();
     final error = find.byKey(const ValueKey('docker-manager-error'));
     expect(tester.widget<Text>(error).data, contains('Docker 查询超时，请重试'.tr));
+    expect(_refreshIcon(tester, refresh), AppIcons.refreshCw);
     expect(tester.widget<AppIconButton>(refresh).onPressed, isNotNull);
     expect(find.text('web-api'), findsOneWidget);
     expect(source.closes, 1);
@@ -1430,11 +1466,14 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('正在获取 Docker 详情…'.tr), findsOneWidget);
+    final refresh = find.byKey(const ValueKey('docker-details-refresh'));
+    expect(_refreshIcon(tester, refresh), AppIcons.hourglass);
     await tester.pump(dockerQueryTimeout);
     await tester.pumpAndSettle();
     expect(find.text('Docker 查询超时，请重试'.tr), findsOneWidget);
     expect(source.closes, 1);
-    await tester.tap(find.byKey(const ValueKey('docker-details-refresh')));
+    expect(_refreshIcon(tester, refresh), AppIcons.refreshCw);
+    await tester.tap(refresh);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('docker-details-error')), findsNothing);
     expect(find.byKey(const ValueKey('docker-detail-id')), findsOneWidget);
@@ -1696,18 +1735,13 @@ void main() {
 
     final lateHistory = Completer<TerminalHistorySnapshot>();
     engine.sessions.first.historyGate = lateHistory;
-    await tester.tap(find.byKey(const ValueKey('terminal-history-refresh')));
+    final refresh = find.byKey(const ValueKey('terminal-history-refresh'));
+    await tester.tap(refresh);
     await tester.pump();
     // 非破坏性刷新：刷新过程中保留当前列表，同时刷新按钮禁用。
     expect(find.text('git status --short'), findsOneWidget);
-    expect(
-      tester
-          .widget<AppIconButton>(
-            find.byKey(const ValueKey('terminal-history-refresh')),
-          )
-          .onPressed,
-      isNull,
-    );
+    expect(_refreshIcon(tester, refresh), AppIcons.hourglass);
+    expect(tester.widget<AppIconButton>(refresh).onPressed, isNull);
     await tester.tap(_terminal(controller, second));
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, second);

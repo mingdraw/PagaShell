@@ -225,20 +225,22 @@ abstract class OperationsPanelState<
                   ),
                 ?action,
                 if (controller != null)
-                  Obx(
-                    () => AppIconButton(
+                  Obx(() {
+                    final loading = controller.loading.value;
+                    return AppIconButton(
                       key: ValueKey('$id-refresh'),
                       semanticLabel: refreshLabel,
                       tooltip: refreshLabel,
-                      icon: AppIcon(refreshIcon, size: 15),
-                      onPressed:
-                          controller.loading.value ||
-                              controller.busy ||
-                              !widget.active
+                      icon: AppIcon.refresh(
+                        loading: loading,
+                        idleIcon: refreshIcon,
+                        size: 15,
+                      ),
+                      onPressed: loading || controller.busy || !widget.active
                           ? null
                           : () => unawaited(controller.refreshPanel()),
-                    ),
-                  ),
+                    );
+                  }),
               ],
             ),
           ),

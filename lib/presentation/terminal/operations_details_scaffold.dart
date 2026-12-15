@@ -66,6 +66,7 @@ class OperationsDetailsScaffold extends StatelessWidget {
             shadcn.GhostButton(
               key: refreshKey,
               size: shadcn.ButtonSize.small,
+              leading: AppIcon.refresh(loading: onRefresh == null, size: 15),
               onPressed: onRefresh,
               child: Text((hasError ? '重试' : '刷新').tr),
             ),

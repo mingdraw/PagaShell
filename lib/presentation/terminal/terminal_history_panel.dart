@@ -679,10 +679,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
             key: const ValueKey('terminal-history-refresh'),
             semanticLabel: '刷新命令历史'.tr,
             tooltip: '刷新命令历史'.tr,
-            icon: AppIcon(
-              _loading ? AppIcons.hourglass : AppIcons.refreshCw,
-              size: 15,
-            ),
+            icon: AppIcon.refresh(loading: _loading, size: 15),
             onPressed: widget.active && hasSource && !_loading
                 ? _refresh
                 : null,

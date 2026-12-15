@@ -21,6 +21,15 @@ class AppIcon extends StatelessWidget {
     super.key,
   });
 
+  const AppIcon.refresh({
+    required bool loading,
+    AppIcons idleIcon = AppIcons.refreshCw,
+    this.size,
+    this.color,
+    this.semanticLabel,
+    super.key,
+  }) : icon = loading ? AppIcons.hourglass : idleIcon;
+
   final AppIcons icon;
   final double? size;
   final Color? color;
