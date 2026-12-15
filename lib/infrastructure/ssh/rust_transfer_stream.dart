@@ -20,6 +20,7 @@ Stream<SftpTransferProgress> rustTransferStream(
       (progress) {
         if (finished) return;
         confirmed =
+            !progress.verifying &&
             progress.completed &&
             (progress.total == BigInt.zero ||
                 progress.transferred == progress.total);
@@ -27,6 +28,7 @@ Stream<SftpTransferProgress> rustTransferStream(
           SftpTransferProgress(
             transferred: progress.transferred.toInt(),
             total: progress.total.toInt(),
+            verifying: progress.verifying,
           ),
         );
       },

@@ -14,7 +14,7 @@ import 'transfer_limiter.dart';
 enum TransferKind { upload, download }
 
 /// 移动和编辑检查传输两端。本地文件跨会话共享，远程路径按会话隔离。
-/// 上传、下载和重试只检查同一会话、同一方向的目标。
+/// 上传、下载和重试只检查相同接收端、同一方向的目标。
 enum TransferPath {
   local(true),
   remote(false),
@@ -25,7 +25,7 @@ enum TransferPath {
   final bool _local;
   final TransferKind? _kind;
 
-  String? _scope(String id) => this == local ? null : id;
+  String? _scope(String id) => _local ? null : id;
   String _path(TransferTask task) => _local ? task.localPath : task.remotePath;
   p.Context _style(TransferTask task) => switch (this) {
     local => p.context,
@@ -118,6 +118,9 @@ enum TransferStatus {
 
 typedef TransferSourceAccess = Future<Future<void> Function()> Function();
 
+// 本地下载目录由所有标签共享。不同 SSH 会话的同名远程文件互不影响。
+typedef _FileTarget = ({String? remoteSession, String path});
+
 class _TransferRequest {
   _TransferRequest(this.task, this.engine, this.acquireSource, this.directory);
   final TransferTask task;
@@ -170,6 +173,9 @@ class TransferTask {
   RxBool? _retrying, _verifyingResume;
   RxBool get retrying => _retrying ??= false.obs;
   RxBool get verifyingResume => _verifyingResume ??= false.obs;
+  Rxn<SftpTransferProgress>? _verification;
+  Rxn<SftpTransferProgress> get verification =>
+      _verification ??= Rxn<SftpTransferProgress>();
 
   bool get connectionInterrupted =>
       error.value == SshEngineException.connectionClosedMessage;
@@ -187,6 +193,20 @@ class TransferTask {
           (_drive.hasMatch(localPath) || localPath.startsWith(r'\\'))
       ? p.windows
       : p.posix;
+
+  late final _FileTarget? _target = isDirectory ? null : _fileTarget();
+
+  _FileTarget _fileTarget() {
+    final upload = kind == TransferKind.upload;
+    final paths = _paths;
+    final path = paths.normalize(
+      paths.absolute(upload ? remotePath : localPath),
+    );
+    return (
+      remoteSession: upload ? sessionId : null,
+      path: paths == p.windows ? path.toLowerCase() : path,
+    );
+  }
 
   /// 完成比例（0~1）；大小未知时为 null（UI 显示不定进度条）。
   double? get fraction => total.value <= 0
@@ -257,6 +277,21 @@ class _TransferList extends RxList<TransferTask> {
     value = QueueList<TransferTask>();
   }
 
+  void prepend(TransferTask task, TransferTask? previous) {
+    // 删除和插入一起通知，列表、统计和路径索引只刷新一次。
+    if (previous != null) {
+      final rows = value;
+      if (identical(rows.first, previous)) {
+        rows[0] = task;
+        refresh();
+        return;
+      }
+      // 同一批文件再次提交时，最先要替换的记录通常在队尾。
+      rows.removeAt(rows.lastIndexOf(previous));
+    }
+    insert(0, task);
+  }
+
   @override
   void insert(int index, TransferTask element) {
     final rows = value;
@@ -286,6 +321,8 @@ class TransferController extends GetxController {
       } else {
         _paths.clear();
         _groups.clear();
+        _files.clear();
+        _directories.clear();
         rows.reversed.forEach(_record);
       }
     });
@@ -310,11 +347,16 @@ class TransferController extends GetxController {
   Timer? _rateTimer;
 
   /// 全部传输任务，新任务在前。
-  final RxList<TransferTask> tasks = _TransferList();
+  final _tasks = _TransferList();
+  RxList<TransferTask> get tasks => _tasks;
   late final StreamSubscription<List<TransferTask>> _tasksChanged;
   TransferTask? _inserting;
   final _paths = <TransferPath, _PathIndex>{};
   final _groups = <String, _TransferGroup>{};
+  final _files = <_FileTarget, TransferTask>{};
+  final _directories = <TransferTask>[];
+  // 清空已取消的记录也不能提前放行同一文件的下一次写入。
+  final _closingFiles = <_FileTarget, Future<void>>{};
 
   final Map<String, Future<void>? Function()> _stops = {};
   final Map<String, Future<void> Function()> _sourceReleases = {};
@@ -344,8 +386,14 @@ class TransferController extends GetxController {
       ? tasks.where((t) => t.sessionId == sessionId).toList()
       : [];
 
-  void _record(TransferTask task) =>
-      (_groups[task.sessionId] ??= _TransferGroup()).add(task);
+  void _record(TransferTask task) {
+    (_groups[task.sessionId] ??= _TransferGroup()).add(task);
+    if (task._target case final target?) {
+      _files[target] = task;
+    } else {
+      _directories.add(task);
+    }
+  }
 
   /// 订阅队列增删，状态变化时只重算本会话尚未结束的任务。
   TransferSummary summaryOf(String sessionId) =>
@@ -381,15 +429,23 @@ class TransferController extends GetxController {
 
   void _onProgress(TransferTask task, SftpTransferProgress progress) {
     if (progress.currentPath case final path?) task.currentPath.value = path;
+    // Rust 已对校验事件节流，不能让它们覆盖待提交的传输进度或参与测速。
+    if (progress.verifying) {
+      task.verification.value = progress;
+      task.verifyingResume.value = true;
+      return;
+    }
+    final verified = task.verifyingResume.value;
+    if (verified) {
+      task.verifyingResume.value = false;
+      task._verification?.value = null;
+    }
     if (_progressTimers.containsKey(task.id)) {
       _pendingProgress[task.id] = progress;
       return;
     }
     _applyProgress(task, progress);
-    if (task.verifyingResume.value) {
-      task.verifyingResume.value = false;
-      _startRate(task);
-    }
+    if (verified && !task.isDirectory) _startRate(task);
     _progressTimers[task.id] = Timer(
       progressInterval,
       () => _onProgressTick(task),
@@ -421,6 +477,7 @@ class TransferController extends GetxController {
 
   void _finishRate(TransferTask task) {
     task._verifyingResume?.value = false;
+    task._verification?.value = null;
     task._bytesPerSecond?.value = 0;
     _rateSamples.remove(task);
     if (_rateSamples.isEmpty) {
@@ -511,14 +568,66 @@ class TransferController extends GetxController {
             )
           : null,
     );
-    _inserting = task;
-    tasks.insert(0, task);
+    final target = task._target;
+    final previous = _files[target];
+    if (previous != null) {
+      _retryAttempts.remove(previous.id);
+      _acquiring[previous.id]?.cancelled = true;
+      previous._retrying?.value = false;
+      _requests.remove(previous.id);
+      if (previous.status.value.active) {
+        unawaited(_cancel(previous));
+      }
+      if (!previous.status.value.finished) {
+        // 通知原面板结束失败任务的状态订阅，断线重连也不能再恢复旧请求。
+        previous.status.value = TransferStatus.cancelled;
+      }
+      _cleanup.remove(previous.id);
+      // 原任务已结束，下一次汇总会从 pending 中摘除它。
+      final group = _groups[previous.sessionId]!;
+      if (--group.count == 0) _groups.remove(previous.sessionId);
+      _paths.clear();
+    }
+    final closing = _closingFiles[target];
+    if (closing != null) task.status.value = TransferStatus.queued;
     _requests[task.id] = request;
     if (releaseSource != null) {
       _sourceReleases[task.id] = releaseSource;
     }
-    _launch(request, resume: false);
+    // 列表通知可能同步取消或再次替换，先让新任务可被安全撤销。
+    _stops[task.id] = () => closing;
+    _inserting = task;
+    _tasks.prepend(task, previous);
+    if (!_stops.containsKey(task.id)) return task;
+    if (closing == null) {
+      _launch(request, resume: false);
+    } else {
+      unawaited(_launchAfterClose(request, closing));
+    }
     return task;
+  }
+
+  // 等待旧流关闭时不占并发名额。再次顶替或取消时，后继仍须等待原写入结束。
+  Future<void> _launchAfterClose(
+    _TransferRequest request,
+    Future<void> closing,
+  ) async {
+    final task = request.task;
+    Future<void> stop() => closing;
+    _stops[task.id] = stop;
+    try {
+      await closing;
+    } on Object catch (error) {
+      if (_stops[task.id] != stop) return;
+      _stops.remove(task.id);
+      task.error.value = _errorMessage(error);
+      task.status.value = TransferStatus.failed;
+      await _releaseSource(task.id);
+      return;
+    }
+    if (_stops[task.id] != stop) return;
+    _stops.remove(task.id);
+    _launch(request, resume: false);
   }
 
   /// 源文件的临时访问权限覆盖整个流，包括取消时引擎的收尾过程。
@@ -535,6 +644,17 @@ class TransferController extends GetxController {
     return _cleanup[id] = release == null
         ? cancelled!
         : cancelled?.whenComplete(release) ?? Future<void>.sync(release);
+  }
+
+  void _trackClose(TransferTask task, Future<void>? cleanup) {
+    final target = task._target;
+    if (target == null || cleanup == null) return;
+    _closingFiles[target] = cleanup;
+    cleanup.whenComplete(() {
+      if (identical(_closingFiles[target], cleanup)) {
+        _closingFiles.remove(target);
+      }
+    }).ignore();
   }
 
   void _launch(_TransferRequest request, {required bool resume}) {
@@ -645,7 +765,7 @@ class TransferController extends GetxController {
         task.status.value = TransferStatus.failed;
       }
       _finishRate(task);
-      unawaited(_stopTransfer(task.id));
+      _trackClose(task, _stopTransfer(task.id));
     }
 
     void onDone() {
@@ -737,7 +857,7 @@ class TransferController extends GetxController {
         task.error.value = SshEngineException.connectionClosedMessage;
         task.status.value = TransferStatus.failed;
         _finishRate(task);
-        unawaited(_stopTransfer(task.id));
+        _trackClose(task, _stopTransfer(task.id));
       }
       if (_cleanup[task.id] case final cleanup?) pending.add(cleanup);
       if (initialAccess != null) pending.add(initialAccess.future);
@@ -769,6 +889,7 @@ class TransferController extends GetxController {
     required String sessionId,
     bool isDirectory = false,
     String? exceptId,
+    bool replaceFile = false,
   }) {
     final scope = side._scope(sessionId);
     bool conflicts(TransferTask task) {
@@ -785,6 +906,10 @@ class TransferController extends GetxController {
           (isDirectory && paths.isWithin(path, active));
     }
 
+    // 单文件可顶替相同目标，只需防止与整个目录的传输相互覆盖。
+    if (replaceFile && !isDirectory && side._kind != null) {
+      return _directories.any(conflicts);
+    }
     if (_needsScan(path)) return tasks.any(conflicts);
     final index = _paths.putIfAbsent(side, _PathIndex.new);
     // 单个目录只检查源和目标各一次，直接检查可省去建整棵索引。
@@ -910,7 +1035,11 @@ class TransferController extends GetxController {
     final access =
         _acquiring[taskId]?.done.future ??
         _pendingInitialAccess[taskId]?.future;
-    return access == null ? cleanup : cleanup?.then((_) => access) ?? access;
+    final closed = access == null
+        ? cleanup
+        : cleanup?.then((_) => access) ?? access;
+    _trackClose(task, closed);
+    return closed;
   }
 
   /// 关闭文件传输标签时，只取消该连接的在途任务。
@@ -968,6 +1097,9 @@ class TransferController extends GetxController {
     unawaited(_tasksChanged.cancel());
     _paths.clear();
     _groups.clear();
+    _files.clear();
+    _directories.clear();
+    _closingFiles.clear();
     _requests.clear();
     _disconnectedSessions.clear();
     for (final limiter in _limiters.values) {

@@ -23,13 +23,34 @@ rust.TransferProgress progress(
   int bytes,
   int total, {
   bool completed = false,
+  bool verifying = false,
 }) => rust.TransferProgress(
   transferred: BigInt.from(bytes),
   total: BigInt.from(total),
+  verifying: verifying,
   completed: completed,
 );
 
 void main() {
+  test('校验断点与传输使用独立进度，校验结束不等于写入完成', () async {
+    final result = rustTransferStream(
+      Stream.value(progress(20, 20, verifying: true, completed: true)),
+      cancel: () async {},
+    );
+    await expectLater(
+      result,
+      emitsInOrder([
+        isA<SftpTransferProgress>().having(
+          (p) => p.verifying,
+          'verifying',
+          true,
+        ),
+        emitsError(isA<SshEngineException>()),
+        emitsDone,
+      ]),
+    );
+  });
+
   for (final bytes in [14, 20]) {
     test('仅进度流关闭不会把 $bytes/20 的未确认上传标记成功', () async {
       final engine = _RustProgressSession(Stream.value(progress(bytes, 20)));

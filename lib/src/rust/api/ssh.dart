@@ -10,8 +10,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'page.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `verify_resume_prefix`, `with_metadata_sftp`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `DownloadSftp`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferTimeout`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferSftp`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
@@ -501,10 +501,11 @@ class SshHandshake {
           fingerprint == other.fingerprint;
 }
 
-/// 传输进度事件（跨 FFI）。total 为 0 表示大小未知。
+/// 传输进度事件。校验阶段单独上报已核对字节和断点，不计入传输量。
 class TransferProgress {
   final BigInt transferred;
   final BigInt total;
+  final bool verifying;
 
   /// 仅在文件完整写入且远端关闭确认成功后置为 true。
   final bool completed;
@@ -512,12 +513,16 @@ class TransferProgress {
   const TransferProgress({
     required this.transferred,
     required this.total,
+    required this.verifying,
     required this.completed,
   });
 
   @override
   int get hashCode =>
-      transferred.hashCode ^ total.hashCode ^ completed.hashCode;
+      transferred.hashCode ^
+      total.hashCode ^
+      verifying.hashCode ^
+      completed.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -526,5 +531,6 @@ class TransferProgress {
           runtimeType == other.runtimeType &&
           transferred == other.transferred &&
           total == other.total &&
+          verifying == other.verifying &&
           completed == other.completed;
 }

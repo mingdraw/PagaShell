@@ -176,10 +176,11 @@ async fn save_small_text(
     file.shutdown().await.context("写入文本失败")
 }
 
-/// 传输进度事件（跨 FFI）。total 为 0 表示大小未知。
+/// 传输进度事件。校验阶段单独上报已核对字节和断点，不计入传输量。
 pub struct TransferProgress {
     pub transferred: u64,
     pub total: u64,
+    pub verifying: bool,
     /// 仅在文件完整写入且远端关闭确认成功后置为 true。
     pub completed: bool,
 }
@@ -190,6 +191,8 @@ const TRANSFER_FILE_BUFFER: usize = 1024 * 1024;
 // 保持有界的写入流水线；较高 RTT 下允许最多约 2 MiB 的数据等待确认。
 const TRANSFER_MAX_CONCURRENT_WRITES: usize = 16;
 const TRANSFER_MAX_CONCURRENT_READS: usize = 16;
+// A verification window is short lived, limited to 64 requests and 8 MiB per file.
+const VERIFY_MAX_CONCURRENT_READS: usize = 64;
 // A conservative fallback for servers which do not advertise a read limit.
 const SFTP_DEFAULT_READ_LEN: u32 = 32 * 1024;
 const PROGRESS_EMIT_EVERY: u64 = 512 * 1024;
@@ -2559,7 +2562,7 @@ pub async fn sftp_download(
 ) {
     let cancel = register_transfer(transfer_id).await;
     let result = async {
-        let sftp = transfer_io(&cancel, new_sftp_session(session_id, DownloadSftp::new)).await?;
+        let sftp = TransferSftp::connect(session_id, &cancel).await?;
         transfer_download(
             &sftp,
             &cancel,
@@ -2576,18 +2579,28 @@ pub async fn sftp_download(
     finish_transfer(session_id, transfer_id, progress, result).await;
 }
 
-struct DownloadSftp {
+struct TransferSftp {
     session: RawSftpSession,
     read_len: u32,
+    packet_len: u64,
+    write_len: u64,
+    ssh_session: Option<u32>,
 }
 
-impl DownloadSftp {
+impl TransferSftp {
+    async fn connect(id: u32, cancel: &CancellationToken) -> Result<Self> {
+        let mut sftp = transfer_io(cancel, new_sftp_session(id, Self::new)).await?;
+        sftp.ssh_session = Some(id);
+        Ok(sftp)
+    }
+
     async fn new(
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<Self> {
         let config = sftp_client_config();
         let mut packet_len = u64::from(config.max_packet_len);
         let mut read_len = u64::from(SFTP_DEFAULT_READ_LEN);
+        let mut write_len = TRANSFER_CHUNK as u64;
         let mut session = RawSftpSession::new_with_config(stream, config);
         let version = session.init().await.context("SFTP 子系统初始化失败")?;
         if version
@@ -2599,12 +2612,19 @@ impl DownloadSftp {
                 SftpLimits::from(session.limits().await.context("无法读取 SFTP 子系统限制")?);
             packet_len = packet_len.min(limits.packet_len.unwrap_or(packet_len));
             read_len = limits.read_len.unwrap_or(read_len);
+            write_len = limits.write_len.unwrap_or(write_len).min(write_len);
             session.set_limits(limits);
         }
         // A DATA packet has a type, request id and a length field before its bytes.
-        anyhow::ensure!(packet_len > 9, "SFTP 子系统数据包限制过小");
+        anyhow::ensure!(packet_len > 9 && read_len > 0, "SFTP 子系统数据包限制过小");
         let read_len = read_len.min(packet_len - 9).min(TRANSFER_CHUNK as u64) as u32;
-        Ok(Self { session, read_len })
+        Ok(Self {
+            session,
+            read_len,
+            packet_len,
+            write_len,
+            ssh_session: None,
+        })
     }
 
     async fn read(
@@ -2636,6 +2656,7 @@ impl DownloadSftp {
         handle: &'a str,
         start: u64,
         end: u64,
+        window: usize,
     ) -> impl futures_util::Stream<Item = Result<Vec<u8>>> + 'a {
         stream::iter((start..end).step_by(self.read_len as usize))
             .map(move |offset| async move {
@@ -2652,12 +2673,12 @@ impl DownloadSftp {
                 }
                 Ok(data)
             })
-            .buffered(TRANSFER_MAX_CONCURRENT_READS)
+            .buffered(window)
     }
 }
 
 async fn transfer_download(
-    sftp: &DownloadSftp,
+    sftp: &TransferSftp,
     cancel: &CancellationToken,
     remote_path: &str,
     local_path: &str,
@@ -2670,7 +2691,7 @@ async fn transfer_download(
 }
 
 async fn download_inner(
-    sftp: &DownloadSftp,
+    sftp: &TransferSftp,
     cancel: &CancellationToken,
     remote_path: &str,
     local_path: &str,
@@ -2721,17 +2742,9 @@ async fn download_inner(
         if meta.size.is_some_and(|size| offset > size) {
             return Err(resume_mismatch());
         }
-        let mut local_bytes = vec![0; sftp.read_len as usize];
-        let reads = sftp.read_range(cancel, &remote, 0, offset);
-        tokio::pin!(reads);
-        while let Some(bytes) = reads.next().await {
-            let bytes = bytes.context("读取续传源文件失败")?;
-            let target = &mut local_bytes[..bytes.len()];
-            transfer_io(cancel, local.read_exact(target))
-                .await
-                .context("读取续传目标文件失败")?;
-            anyhow::ensure!(bytes == target, resume_mismatch());
-        }
+        ResumeCheck::new(sftp, cancel, &remote, remote_path, &meta, progress)
+            .verify(&mut local, offset)
+            .await?;
         let after = local.metadata().await.context("读取本地文件信息失败")?;
         let source = transfer_io(cancel, sftp.session.stat(remote_path))
             .await
@@ -2743,6 +2756,7 @@ async fn download_inner(
         progress(TransferProgress {
             transferred: offset,
             total,
+            verifying: false,
             completed: false,
         });
         offset
@@ -2754,9 +2768,13 @@ async fn download_inner(
     // keep a fixed request window and yield contiguous ranges in file order.
     let remote = remote.as_str();
     let reads = match meta.size {
-        Some(end) => {
-            futures_util::future::Either::Left(sftp.read_range(cancel, remote, transferred, end))
-        }
+        Some(end) => futures_util::future::Either::Left(sftp.read_range(
+            cancel,
+            remote,
+            transferred,
+            end,
+            TRANSFER_MAX_CONCURRENT_READS,
+        )),
         None => futures_util::future::Either::Right(stream::try_unfold(
             transferred,
             |offset| async move {
@@ -2789,6 +2807,7 @@ async fn download_inner(
                 progress(TransferProgress {
                     transferred,
                     total,
+                    verifying: false,
                     completed: false,
                 });
             }
@@ -2814,6 +2833,7 @@ async fn download_inner(
     progress(TransferProgress {
         transferred,
         total,
+        verifying: false,
         completed: true,
     });
     Ok(())
@@ -2832,7 +2852,7 @@ pub async fn sftp_upload(
 ) {
     let cancel = register_transfer(transfer_id).await;
     let result = async {
-        let sftp = transfer_io(&cancel, open_sftp(session_id)).await?;
+        let sftp = TransferSftp::connect(session_id, &cancel).await?;
         transfer_upload(
             &sftp,
             &cancel,
@@ -2850,7 +2870,7 @@ pub async fn sftp_upload(
 }
 
 async fn transfer_upload(
-    sftp: &SftpSession,
+    sftp: &TransferSftp,
     cancel: &CancellationToken,
     local_path: &str,
     remote_path: &str,
@@ -2859,12 +2879,12 @@ async fn transfer_upload(
 ) -> Result<()> {
     let result = upload_inner(sftp, cancel, local_path, remote_path, resume, progress).await;
     // 包括断线重连触发的取消：只释放资源，不删除已写入的目标文件。
-    transfer_cleanup(sftp.close()).await;
+    let _ = sftp.session.close_session();
     result
 }
 
 async fn upload_inner(
-    sftp: &SftpSession,
+    sftp: &TransferSftp,
     cancel: &CancellationToken,
     local_path: &str,
     remote_path: &str,
@@ -2876,46 +2896,50 @@ async fn upload_inner(
         .context("打开本地文件失败")?;
     let source_before = local.metadata().await.context("读取本地文件信息失败")?;
     let total = source_before.len();
-    let mut remote = if resume {
-        match transfer_io(
-            cancel,
-            sftp.open_with_flags(remote_path, OpenFlags::READ | OpenFlags::WRITE),
-        )
-        .await
-        {
+    let open = |flags| {
+        sftp.session
+            .open(remote_path, flags, FileAttributes::empty())
+    };
+    let remote = if resume {
+        match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
             Ok(file) => file,
             Err(error) if is_missing_remote_file(&error) => transfer_io(
                 cancel,
-                sftp.open_with_flags(
-                    remote_path,
-                    OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                ),
+                open(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE),
             )
             .await
             .context("创建远程文件失败")?,
             Err(error) => return Err(error).context("打开远程文件失败"),
         }
     } else {
-        transfer_io(cancel, sftp.create(remote_path))
-            .await
-            .context("创建远程文件失败")?
-    };
+        transfer_io(
+            cancel,
+            open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
+        )
+        .await
+        .context("创建远程文件失败")?
+    }
+    .handle;
 
     let mut transferred = if resume {
-        let target_before = transfer_io(cancel, sftp.metadata(remote_path))
+        let target_before = transfer_io(cancel, sftp.session.stat(remote_path))
             .await
-            .context("读取远程文件信息失败")?;
+            .context("读取远程文件信息失败")?
+            .attrs;
         let offset = target_before
             .size
             .ok_or_else(|| anyhow!("无法确认续传文件大小，请重新发起传输"))?;
         if offset > total {
             return Err(resume_mismatch());
         }
-        verify_resume_prefix(cancel, &mut local, &mut remote, offset).await?;
+        ResumeCheck::new(sftp, cancel, &remote, remote_path, &target_before, progress)
+            .verify(&mut local, offset)
+            .await?;
         let source_after = local.metadata().await.context("读取本地文件信息失败")?;
-        let target_after = transfer_io(cancel, sftp.metadata(remote_path))
+        let target_after = transfer_io(cancel, sftp.session.stat(remote_path))
             .await
-            .context("读取远程文件信息失败")?;
+            .context("读取远程文件信息失败")?
+            .attrs;
         if local_changed(&source_before, &source_after)
             || remote_changed(&target_before, &target_after)
         {
@@ -2924,6 +2948,7 @@ async fn upload_inner(
         progress(TransferProgress {
             transferred: offset,
             total,
+            verifying: false,
             completed: false,
         });
         offset
@@ -2931,9 +2956,15 @@ async fn upload_inner(
         0
     };
 
+    // Raw WRITE includes the packet length, type, request id, handle, offset and data length.
+    let chunk = sftp
+        .write_len
+        .min(sftp.packet_len.saturating_sub(25 + remote.len() as u64)) as usize;
+    anyhow::ensure!(chunk > 0, "SFTP 子系统数据包限制过小");
     let mut local = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
+    let mut pending = VecDeque::with_capacity(TRANSFER_MAX_CONCURRENT_WRITES);
     let written = async {
-        let mut buf = vec![0u8; TRANSFER_CHUNK];
+        let mut buf = vec![0u8; chunk];
         let mut last_emit = transferred;
         let mut last_emit_at = tokio::time::Instant::now();
         loop {
@@ -2944,9 +2975,22 @@ async fn upload_inner(
             if n == 0 {
                 break;
             }
-            transfer_io(cancel, remote.write_all(&buf[..n]))
-                .await
-                .context("写入远程文件失败")?;
+            if pending.len() == TRANSFER_MAX_CONCURRENT_WRITES {
+                wait_for_write(cancel, &mut pending).await?;
+            }
+            anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
+            // Poll once to dispatch in file order, retaining the confirmation for flush.
+            let mut write = Box::pin(sftp.session.write(
+                remote.as_str(),
+                transferred,
+                buf[..n].to_vec(),
+            ));
+            match futures_util::poll!(&mut write) {
+                std::task::Poll::Ready(result) => {
+                    result.context("写入远程文件失败")?;
+                }
+                std::task::Poll::Pending => pending.push_back(write),
+            }
             transferred += n as u64;
             if transferred - last_emit >= PROGRESS_EMIT_EVERY
                 || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
@@ -2956,21 +3000,29 @@ async fn upload_inner(
                 progress(TransferProgress {
                     transferred,
                     total,
+                    verifying: false,
                     completed: false,
                 });
             }
         }
-        transfer_io(cancel, remote.flush())
-            .await
-            .context("写入远程文件失败")
+        while !pending.is_empty() {
+            wait_for_write(cancel, &mut pending).await?;
+        }
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     if let Err(error) = written {
-        // shutdown 等待在途写入确认。直接丢弃句柄会让重连或重试读到仍在增长的文件。
-        transfer_cleanup(remote.shutdown()).await;
+        // Do not let a retry race outstanding writes, including a cancelled ACK wait.
+        transfer_cleanup(async {
+            for ack in pending {
+                let _ = ack.await;
+            }
+            let _ = sftp.session.close(remote.as_str()).await;
+        })
+        .await;
         return Err(error);
     }
-    transfer_io(cancel, remote.shutdown())
+    transfer_io(cancel, sftp.session.close(remote.as_str()))
         .await
         .context("关闭远程文件失败")?;
     let source_after = local
@@ -2984,8 +3036,21 @@ async fn upload_inner(
     progress(TransferProgress {
         transferred,
         total,
+        verifying: false,
         completed: true,
     });
+    Ok(())
+}
+
+async fn wait_for_write<T>(
+    cancel: &CancellationToken,
+    pending: &mut VecDeque<Pin<Box<impl Future<Output = Result<T, SftpError>>>>>,
+) -> Result<()> {
+    let ack = pending.front_mut().expect("pending SFTP write");
+    // Keep the future in the queue on interruption, remove it before propagating its result.
+    let result = transfer_io(cancel, async { Ok::<_, anyhow::Error>(ack.await) }).await?;
+    pending.pop_front();
+    result.context("写入远程文件失败")?;
     Ok(())
 }
 
@@ -3031,36 +3096,9 @@ fn is_missing_remote_file(error: &anyhow::Error) -> bool {
     )
 }
 
-async fn verify_resume_prefix(
-    cancel: &CancellationToken,
-    source: &mut (impl tokio::io::AsyncRead + Unpin),
-    target: &mut (impl tokio::io::AsyncRead + Unpin),
-    offset: u64,
-) -> Result<()> {
-    let mut source_buf = vec![0u8; TRANSFER_CHUNK];
-    let mut target_buf = vec![0u8; TRANSFER_CHUNK];
-    let mut checked = 0;
-    while checked < offset {
-        let len = (offset - checked).min(TRANSFER_CHUNK as u64) as usize;
-        tokio::try_join!(
-            async {
-                transfer_io(cancel, source.read_exact(&mut source_buf[..len]))
-                    .await
-                    .context("读取续传源文件失败")
-            },
-            async {
-                transfer_io(cancel, target.read_exact(&mut target_buf[..len]))
-                    .await
-                    .context("读取续传目标文件失败")
-            },
-        )?;
-        if source_buf[..len] != target_buf[..len] {
-            return Err(resume_mismatch());
-        }
-        checked += len as u64;
-    }
-    Ok(())
-}
+#[path = "sftp_resume.rs"]
+mod sftp_resume;
+use sftp_resume::ResumeCheck;
 
 async fn register_transfer(transfer_id: u32) -> CancellationToken {
     let flag = CancellationToken::new();
@@ -5624,7 +5662,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert!(!output.contains("old disk data"));
     }
 
-    async fn process_test_connection(
+    pub(super) async fn process_test_connection(
         handler: impl server::Handler<Error = russh::Error> + Send + 'static,
     ) -> (u32, JoinHandle<()>) {
         let config = Arc::new(server::Config {

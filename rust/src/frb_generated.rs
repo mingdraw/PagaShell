@@ -6212,10 +6212,12 @@ impl SseDecode for crate::api::ssh::TransferProgress {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_transferred = <u64>::sse_decode(deserializer);
         let mut var_total = <u64>::sse_decode(deserializer);
+        let mut var_verifying = <bool>::sse_decode(deserializer);
         let mut var_completed = <bool>::sse_decode(deserializer);
         return crate::api::ssh::TransferProgress {
             transferred: var_transferred,
             total: var_total,
+            verifying: var_verifying,
             completed: var_completed,
         };
     }
@@ -7618,6 +7620,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ssh::TransferProgress {
         [
             self.transferred.into_into_dart().into_dart(),
             self.total.into_into_dart().into_dart(),
+            self.verifying.into_into_dart().into_dart(),
             self.completed.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -8606,6 +8609,7 @@ impl SseEncode for crate::api::ssh::TransferProgress {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <u64>::sse_encode(self.transferred, serializer);
         <u64>::sse_encode(self.total, serializer);
+        <bool>::sse_encode(self.verifying, serializer);
         <bool>::sse_encode(self.completed, serializer);
     }
 }

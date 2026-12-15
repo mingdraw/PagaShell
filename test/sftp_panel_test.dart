@@ -769,6 +769,14 @@ void main() {
       'stopAccessingSecurityScopedResource',
       'startAccessingSecurityScopedResource',
     ]);
+    engine.attempts.last.add(
+      const SftpTransferProgress(transferred: 10, total: 25, verifying: true),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('正在校验断点 40% · 10 B / 25 B'), findsOneWidget);
+    expect(tester.widget<shadcn.LinearProgressIndicator>(bar).value, 0.25);
+    expect(tester.widget<Text>(sizeLabel).data, '100 B');
     engine.fs['/home/test']!.add(_file('retry.txt', 100));
     await tester.runAsync(() async {
       engine.attempts.last.add(
@@ -1895,6 +1903,102 @@ void main() {
     expect(settings.recentLocalDirectories, ['/local']);
   });
 
+  testWidgets('重复上传同一接收文件，跳过保留原任务，覆盖只显示最新进度', (tester) async {
+    final files = InMemoryLocalFileRepository();
+    final engine = _RetryUploadSession(localFiles: files);
+    addTearDown(engine.disposeUploads);
+    await pumpPanel(tester, files: files, sshEngine: engine);
+    final controller = Get.find<TransferController>();
+    void send(String folder) =>
+        browserPane(tester, FileBrowserSide.local).onTransfer([
+          FileBrowserEntry(
+            name: 'a.txt',
+            path: '/$folder/a.txt',
+            isDir: false,
+            size: 100,
+          ),
+        ]);
+    send('old');
+    await tester.pump();
+    final old = controller.tasks.single;
+    final closed = Completer<void>();
+    engine.attempts.single.onCancel = () => closed.future;
+    engine.attempts.single.add(
+      const SftpTransferProgress(transferred: 20, total: 100),
+    );
+    engine.fs['/home/test']!.add(_file('a.txt', 20));
+    await tester.pump();
+    for (final decision in ['跳过', '取消', '覆盖']) {
+      send('new');
+      await tester.pumpAndSettle();
+      expect(find.text('覆盖「a.txt」？'), findsOneWidget);
+      expect(controller.tasks, [old]);
+      expect(old.status.value, TransferStatus.running);
+      await tester.tap(find.text(decision));
+      await tester.pumpAndSettle();
+    }
+    final latest = controller.tasks.single;
+    expect(old.status.value, TransferStatus.cancelled);
+    expect(engine.attempts.first.hasListener, isFalse);
+    expect(latest.status.value, TransferStatus.queued);
+    expect(engine.attempts, hasLength(1));
+    closed.complete();
+    await pumpUntil(
+      tester,
+      () => latest.status.value == TransferStatus.running,
+    );
+    expect(engine.uploads, [
+      ('/old/a.txt', '/home/test/a.txt'),
+      ('/new/a.txt', '/home/test/a.txt'),
+    ]);
+    expect(latest.transferred.value, 0);
+    await tester.tap(findAppIconButton('展开传输进度'));
+    engine.attempts.last.add(
+      const SftpTransferProgress(transferred: 7, total: 50),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(
+      find.byKey(ValueKey('sftp-transfer-progress-${old.id}')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(ValueKey('sftp-transfer-progress-${latest.id}')),
+      findsOneWidget,
+    );
+    expect(latest.transferred.value, 7);
+    expect(controller.summaryOf('s1').count, 1);
+    await tester.runAsync(() => controller.cancelSession('s1'));
+  });
+
+  testWidgets('批量重复提交同一组目标，检查路径时只采用最新来源', (tester) async {
+    final files = InMemoryLocalFileRepository();
+    final engine = _RetryUploadSession(localFiles: files);
+    addTearDown(engine.disposeUploads);
+    await pumpPanel(tester, files: files, sshEngine: engine);
+    final controller = Get.find<TransferController>();
+    final source = browserPane(tester, FileBrowserSide.local);
+    for (final folder in ['first', 'last']) {
+      source.onTransfer([
+        for (var i = 0; i < 64; i++)
+          FileBrowserEntry(
+            name: '$i.txt',
+            path: '/$folder/$i.txt',
+            isDir: false,
+            size: 10,
+          ),
+      ]);
+    }
+    await tester.pump();
+    expect(controller.tasks, hasLength(64));
+    expect(
+      controller.tasks.every((task) => task.localPath.startsWith('/last/')),
+      isTrue,
+    );
+    expect(engine.attempts, hasLength(3));
+    await tester.runAsync(() => controller.cancelSession('s1'));
+  });
+
   testWidgets('面板批量取消会解绑已结束项，失败项仍可重试并刷新目标目录', (tester) async {
     final files = InMemoryLocalFileRepository();
     final engine = _RetryUploadSession(localFiles: files);
@@ -1911,8 +2015,6 @@ void main() {
           size: 10,
         ),
     ];
-    source.onTransfer(items);
-    await tester.pump();
     source.onTransfer(items);
     await tester.pump();
     expect(controller.tasks, hasLength(64));

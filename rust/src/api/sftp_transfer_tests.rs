@@ -12,6 +12,8 @@ use std::sync::Mutex as StdMutex;
 #[derive(Default)]
 struct Options {
     delay: Duration,
+    openssh_limits: bool,
+    hash_path: Option<String>,
     limited: bool,
     fail_write: bool,
     fail_close: bool,
@@ -27,6 +29,7 @@ struct Options {
 #[derive(Default)]
 struct FileState {
     bytes: StdMutex<Vec<u8>>,
+    read_bytes: AtomicUsize,
     reads: AtomicUsize,
     writes: AtomicUsize,
     max_read: AtomicUsize,
@@ -62,7 +65,7 @@ impl russh_sftp::server::Handler for FileServer {
 
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        if self.options.limited {
+        if self.options.limited || self.options.openssh_limits {
             version
                 .extensions
                 .insert("limits@openssh.com".into(), "1".into());
@@ -79,12 +82,14 @@ impl russh_sftp::server::Handler for FileServer {
         if request != "limits@openssh.com" {
             return Err(StatusCode::OpUnsupported);
         }
+        let limits = if self.options.openssh_limits {
+            [262144_u64, 261120, 261120, 64]
+        } else {
+            [32768_u64, 8192, 4096, 16]
+        };
         Ok(ExtendedReply {
             id,
-            data: [32768_u64, 8192, 4096, 16]
-                .into_iter()
-                .flat_map(u64::to_be_bytes)
-                .collect(),
+            data: limits.into_iter().flat_map(u64::to_be_bytes).collect(),
         }
         .into())
     }
@@ -143,13 +148,18 @@ impl russh_sftp::server::Handler for FileServer {
         if self.options.limited && len > 8192 {
             return Err(StatusCode::BadMessage);
         }
-        tokio::time::sleep(self.options.delay).await;
+        if !self.options.delay.is_zero() {
+            tokio::time::sleep(self.options.delay).await;
+        }
         let bytes = self.state.bytes.lock().unwrap();
         let offset = offset as usize;
         if offset >= bytes.len() {
             return Err(StatusCode::Eof);
         }
         let end = (offset + len as usize).min(bytes.len());
+        self.state
+            .read_bytes
+            .fetch_add(end - offset, Ordering::Relaxed);
         Ok(Data {
             id,
             data: bytes[offset..end].to_vec(),
@@ -217,6 +227,23 @@ impl russh_sftp::server::Handler for FileServer {
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
         self.stat(id, handle).await
+    }
+
+    async fn readlink(
+        &mut self,
+        id: u32,
+        path: String,
+    ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        assert_eq!(path, "/proc/12345/fd/3");
+        let file = self
+            .options
+            .hash_path
+            .clone()
+            .ok_or(StatusCode::NoSuchFile)?;
+        Ok(russh_sftp::protocol::Name {
+            id,
+            files: vec![russh_sftp::protocol::File::dummy(file)],
+        })
     }
 
     async fn fsetstat(
@@ -294,7 +321,7 @@ async fn transfer_file(
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
     if mode.upload {
-        let session = SftpSession::new_with_config(stream, sftp_client_config()).await?;
+        let session = TransferSftp::new(stream).await?;
         transfer_upload(
             &session,
             cancel,
@@ -305,7 +332,7 @@ async fn transfer_file(
         )
         .await
     } else {
-        let session = DownloadSftp::new(stream).await?;
+        let session = TransferSftp::new(stream).await?;
         transfer_download(
             &session,
             cancel,
@@ -320,6 +347,362 @@ async fn transfer_file(
 
 fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
+}
+
+const HASH_PATH: &str = "/data/一 ' $USER file.bin";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_helper_hashes_only_the_requested_prefix_on_linux() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("一 ' $USER file.bin");
+    let bytes = payload(1024 * 1024 + 111);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut helper = Command::new("sh")
+        .args(["-c", &server_status_command(include_str!("sftp_resume.sh"))])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let offset = bytes.len() - 37;
+    let block = 256 * 1024;
+    writeln!(
+        helper.stdin.take().unwrap(),
+        "{}\n{offset} {block}",
+        path.display()
+    )
+    .unwrap();
+    let output = helper.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("PAGA_HASH_1"));
+    let fields: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[1], bytes.len().to_string());
+    for chunk in bytes[..offset].chunks(block) {
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("{:x}  -", Sha256::digest(chunk))
+        );
+    }
+    assert_eq!(lines.next(), Some("PAGA_OK"));
+    assert_eq!(lines.next(), None);
+}
+
+// The SSH exec side simulates the Linux helper protocol. SFTP and exec use distinct
+// channels on the same authenticated loopback connection, as in the application.
+struct HashServer {
+    channels: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+    files: Option<FileServer>,
+    size: usize,
+    prefix: usize,
+    hashes: String,
+    received_path: bool,
+    deny_exec: bool,
+}
+
+impl russh::server::Handler for HashServer {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        _: &str,
+        _: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        let channel = self.channels.remove(&id).unwrap();
+        session.channel_success(id)?;
+        tokio::spawn(russh_sftp::server::run(
+            channel.into_stream(),
+            self.files.take().unwrap(),
+        ));
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: russh::ChannelId,
+        command: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(
+            command,
+            server_status_command(include_str!("sftp_resume.sh")).as_bytes()
+        );
+        if self.deny_exec {
+            session.channel_failure(id)?;
+            return Ok(());
+        }
+        session.channel_success(id)?;
+        session.data(id, b"PAGA_HASH_1\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        id: russh::ChannelId,
+        data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.channels.contains_key(&id) {
+            return Ok(());
+        }
+        if !self.received_path {
+            assert_eq!(data, format!("{HASH_PATH}\n").as_bytes());
+            self.received_path = true;
+            session.data(id, format!("12345 {} 0\n", self.size).into_bytes())?;
+        } else {
+            assert_eq!(
+                data,
+                format!("{} {}\n", self.prefix, sftp_resume::HASH_BLOCK).as_bytes()
+            );
+            session.data(id, self.hashes.as_bytes()[..17].to_vec())?;
+            session.data(id, self.hashes.as_bytes()[17..].to_vec())?;
+            session.exit_status_request(id, 0)?;
+            session.eof(id)?;
+            session.close(id)?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
+    use sha2::{Digest, Sha256};
+    let offset = sftp_resume::HASH_BLOCK as usize + 113;
+    let bytes = payload(offset + 71);
+    let digest = |prefix: &[u8]| {
+        prefix
+            .chunks(sftp_resume::HASH_BLOCK as usize)
+            .map(|block| format!("{:x}  -\n", Sha256::digest(block)))
+            .collect::<String>()
+    };
+    let hashes = digest(&bytes[..offset]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hash.bin");
+    for (upload, mode) in [
+        (true, "ok"),
+        (false, "ok"),
+        (true, "corrupt"),
+        (false, "wrong-root"),
+        (true, "truncated"),
+        (false, "denied"),
+        (false, "changed"),
+    ] {
+        let mut remote = if upload {
+            bytes[..offset].to_vec()
+        } else {
+            bytes.clone()
+        };
+        if matches!(mode, "corrupt" | "wrong-root") {
+            remote[offset / 2] ^= 1;
+        }
+        let local = if upload { &bytes[..] } else { &bytes[..offset] };
+        tokio::fs::write(&path, local).await.unwrap();
+        let output = match mode {
+            "corrupt" => format!("{}PAGA_OK\n", digest(&remote)),
+            "changed" => format!("{hashes}PAGA_CHANGED\n"),
+            "truncated" => hashes.clone(),
+            _ => format!("{hashes}PAGA_OK\n"),
+        };
+        let state = Arc::new(FileState {
+            bytes: StdMutex::new(remote.clone()),
+            exists: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let options = Options {
+            hash_path: Some(
+                if mode == "wrong-root" {
+                    "/other/file"
+                } else {
+                    HASH_PATH
+                }
+                .to_string(),
+            ),
+            openssh_limits: true,
+            ..Default::default()
+        };
+        let (id, server) = tests::process_test_connection(HashServer {
+            channels: HashMap::new(),
+            files: Some(FileServer {
+                state: state.clone(),
+                options,
+            }),
+            size: remote.len(),
+            prefix: offset,
+            hashes: output,
+            received_path: false,
+            deny_exec: mode == "denied",
+        })
+        .await;
+        let cancel = CancellationToken::new();
+        let session = TransferSftp::connect(id, &cancel).await.unwrap();
+        let events = StdMutex::new(Vec::new());
+        let progress = |event| events.lock().unwrap().push(event);
+        let result = if upload {
+            transfer_upload(
+                &session,
+                &cancel,
+                path.to_str().unwrap(),
+                HASH_PATH,
+                true,
+                &progress,
+            )
+            .await
+        } else {
+            transfer_download(
+                &session,
+                &cancel,
+                HASH_PATH,
+                path.to_str().unwrap(),
+                true,
+                &progress,
+            )
+            .await
+        };
+        ssh_disconnect(id).await.unwrap();
+        server.await.unwrap();
+        let reads = state.read_bytes.load(Ordering::Relaxed);
+        match mode {
+            "ok" | "truncated" | "denied" => {
+                result.unwrap();
+                let verified_by_reading = if mode == "ok" { 0 } else { offset };
+                assert_eq!(reads, verified_by_reading + if upload { 0 } else { 71 });
+                assert_eq!(*state.bytes.lock().unwrap(), bytes);
+                assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+                assert!(events.lock().unwrap().last().unwrap().completed);
+            }
+            _ => {
+                let error = result.unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    if mode == "changed" {
+                        "续传期间文件已变化，请重新发起传输".to_string()
+                    } else {
+                        resume_mismatch().to_string()
+                    }
+                );
+                assert_eq!(reads > 0, mode == "wrong-root");
+                assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+                assert_eq!(tokio::fs::read(&path).await.unwrap(), local);
+                assert_eq!(*state.bytes.lock().unwrap(), remote);
+            }
+        }
+    }
+}
+
+// Delay packets in transit, not the server handler: independent READs can overlap.
+fn delayed_requests(stream: tokio::io::DuplexStream, delay: Duration) -> tokio::io::DuplexStream {
+    let (client, proxy) = tokio::io::duplex(4 * 1024 * 1024);
+    let (mut requests, mut responses) = tokio::io::split(proxy);
+    let (mut incoming, mut outgoing) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel(128);
+    tokio::spawn(async move {
+        while let Ok(size) = requests.read_u32().await {
+            let mut data = vec![0u8; size as usize + 4];
+            data[..4].copy_from_slice(&size.to_be_bytes());
+            if requests.read_exact(&mut data[4..]).await.is_err()
+                || tx
+                    .send((tokio::time::Instant::now() + delay, data))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((deadline, data)) = rx.recv().await {
+            tokio::time::sleep_until(deadline).await;
+            if outgoing.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut incoming, &mut responses).await;
+    });
+    client
+}
+
+#[tokio::test]
+#[ignore = "manual SFTP resume latency benchmark"]
+async fn measure_resume_verification() {
+    let offset = 16 * 1024 * 1024;
+    let bytes = payload(offset + 123);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("benchmark.bin");
+    for upload in [true, false] {
+        for _ in 0..3 {
+            let (session, state) = transfer_fixture(
+                Options {
+                    openssh_limits: true,
+                    ..Default::default()
+                },
+                if upload {
+                    bytes[..offset].to_vec()
+                } else {
+                    bytes.clone()
+                },
+            )
+            .await;
+            tokio::fs::write(&path, if upload { &bytes } else { &bytes[..offset] })
+                .await
+                .unwrap();
+            let session = delayed_requests(session, Duration::from_millis(20));
+            let started = std::time::Instant::now();
+            let verified = std::sync::OnceLock::new();
+            transfer_file(
+                session,
+                &CancellationToken::new(),
+                path.to_str().unwrap(),
+                "file",
+                TransferMode {
+                    upload,
+                    resume: true,
+                },
+                &|event| {
+                    if !event.verifying && event.transferred == offset as u64 {
+                        verified.get_or_init(|| started.elapsed());
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            eprintln!(
+                "16 MiB resume upload={upload}: {:?}, reads={}, bytes={}",
+                verified.get().unwrap(),
+                state.reads.load(Ordering::Relaxed),
+                state.read_bytes.load(Ordering::Relaxed)
+            );
+            assert_eq!(*state.bytes.lock().unwrap(), bytes);
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+    }
 }
 
 #[tokio::test]
@@ -392,9 +775,15 @@ async fn read_window_accepts_out_of_order_replies_and_retries_short_reads() {
         .await;
     });
     let joined = async {
-        let session = DownloadSftp::new(client).await.unwrap();
+        let session = TransferSftp::new(client).await.unwrap();
         let cancel = CancellationToken::new();
-        let mut reads = session.read_range(&cancel, "file", 0, bytes.len() as u64);
+        let mut reads = session.read_range(
+            &cancel,
+            "file",
+            0,
+            bytes.len() as u64,
+            TRANSFER_MAX_CONCURRENT_READS,
+        );
         let mut output = Vec::new();
         while let Some(chunk) = reads.next().await {
             output.extend(chunk.unwrap());
@@ -848,9 +1237,12 @@ async fn single_file_transfer_completes_and_reports_final_progress() {
 async fn resumed_transfers_verify_prefix_and_write_only_the_remainder() {
     let bytes = payload(TRANSFER_CHUNK * 2 + 17);
     let offset = TRANSFER_CHUNK + 19;
-    for upload in [true, false] {
+    for (upload, limited) in [(true, false), (false, false), (true, true), (false, true)] {
         let (session, state) = transfer_fixture(
-            Options::default(),
+            Options {
+                limited,
+                ..Options::default()
+            },
             if upload {
                 bytes[..offset].to_vec()
             } else {
@@ -879,9 +1271,16 @@ async fn resumed_transfers_verify_prefix_and_write_only_the_remainder() {
         .unwrap();
         assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
         assert_eq!(*state.bytes.lock().unwrap(), bytes);
+        if limited {
+            assert_eq!(state.max_read.load(Ordering::Relaxed), 8192);
+            assert_eq!(
+                state.max_write.load(Ordering::Relaxed),
+                if upload { 4096 } else { 0 }
+            );
+        }
         if upload {
             let offsets = state.write_offsets.lock().unwrap();
-            assert!(!offsets.is_empty());
+            assert_eq!(offsets.first().copied(), Some(offset as u64));
             assert!(offsets.iter().all(|&position| position >= offset as u64));
         }
         let events = events.lock().unwrap();
@@ -889,6 +1288,55 @@ async fn resumed_transfers_verify_prefix_and_write_only_the_remainder() {
             .iter()
             .any(|event| event.transferred == offset as u64));
         assert!(events.last().unwrap().completed);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_resume_progress_leaves_both_files_untouched() {
+    let offset = 512 * 1024;
+    let bytes = payload(offset + 23);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cancel.bin");
+    for upload in [true, false] {
+        let (local, remote) = if upload {
+            (&bytes[..], &bytes[..offset])
+        } else {
+            (&bytes[..offset], &bytes[..])
+        };
+        let (session, state) = transfer_fixture(
+            Options {
+                limited: true,
+                delay: Duration::from_millis(6),
+                ..Options::default()
+            },
+            remote.to_vec(),
+        )
+        .await;
+        tokio::fs::write(&path, local).await.unwrap();
+        let cancel = CancellationToken::new();
+        let error = transfer_file(
+            session,
+            &cancel,
+            path.to_str().unwrap(),
+            "file",
+            TransferMode {
+                upload,
+                resume: true,
+            },
+            &|event| {
+                assert!(event.verifying && !event.completed);
+                assert_eq!(event.total, offset as u64);
+                assert!(event.transferred > 0 && event.transferred < event.total);
+                cancel.cancel();
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(cancel.is_cancelled());
+        assert_eq!(error.root_cause().to_string(), "传输已取消");
+        assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(*state.bytes.lock().unwrap(), remote);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), local);
     }
 }
 
@@ -1044,7 +1492,13 @@ async fn interrupted_transfers_resume_using_the_actual_preserved_bytes() {
         .await
         .unwrap();
         assert_eq!(
-            progress.lock().unwrap().first().unwrap().transferred,
+            progress
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|event| !event.verifying)
+                .unwrap()
+                .transferred,
             checkpoint as u64,
         );
         assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);

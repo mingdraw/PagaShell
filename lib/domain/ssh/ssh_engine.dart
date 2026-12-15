@@ -196,8 +196,11 @@ class SftpTransferProgress {
     required this.transferred,
     required this.total,
     this.currentPath,
+    this.verifying = false,
   });
 
+  /// 校验事件的 transferred / total 为已核对字节 / 断点，不能累加到传输进度。
+  final bool verifying;
   final int transferred;
 
   /// 总字节数；0 表示大小未知。

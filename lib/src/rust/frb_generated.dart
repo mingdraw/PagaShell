@@ -6067,12 +6067,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TransferProgress dco_decode_transfer_progress(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return TransferProgress(
       transferred: dco_decode_u_64(arr[0]),
       total: dco_decode_u_64(arr[1]),
-      completed: dco_decode_bool(arr[2]),
+      verifying: dco_decode_bool(arr[2]),
+      completed: dco_decode_bool(arr[3]),
     );
   }
 
@@ -7409,10 +7410,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_transferred = sse_decode_u_64(deserializer);
     var var_total = sse_decode_u_64(deserializer);
+    var var_verifying = sse_decode_bool(deserializer);
     var var_completed = sse_decode_bool(deserializer);
     return TransferProgress(
       transferred: var_transferred,
       total: var_total,
+      verifying: var_verifying,
       completed: var_completed,
     );
   }
@@ -8648,6 +8651,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self.transferred, serializer);
     sse_encode_u_64(self.total, serializer);
+    sse_encode_bool(self.verifying, serializer);
     sse_encode_bool(self.completed, serializer);
   }
 

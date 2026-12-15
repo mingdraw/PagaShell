@@ -113,7 +113,7 @@ class _SftpPanelState extends State<SftpPanel> {
   final _pendingRefresh = <TransferKind, (int, String?)>{};
   late Worker _whenLoaded;
   int? _refreshFrame;
-  final _preparingTargets = <(bool, String)>{};
+  final _preparingTargets = <(bool, String), Object>{};
   final _filePane = shadcn.AbsoluteResizablePaneController(0);
   final _localPane = shadcn.FlexibleResizablePaneController(1);
   final _remotePane = shadcn.FlexibleResizablePaneController(1);
@@ -652,6 +652,7 @@ class _SftpPanelState extends State<SftpPanel> {
     final controller = batch.controller;
     if (controller.isClosed) return false;
     (bool, String)? targetKey;
+    final preparation = Object();
     try {
       final remotePath = upload
           ? SftpController.join(directory, data.name)
@@ -660,19 +661,21 @@ class _SftpPanelState extends State<SftpPanel> {
           ? data.path
           : local.files.pathOf(directory, data.name);
       final target = upload ? remotePath : localPath;
-      bool isRunning() => controller.pathBusy(
+      bool directoryConflict() => controller.pathBusy(
         upload ? TransferPath.uploadTarget : TransferPath.downloadTarget,
         target,
         sessionId: sessionId,
         isDirectory: data.isDir,
+        replaceFile: true,
       );
-      if (isRunning()) return true;
-      final key = (upload, target);
-      if (!_preparingTargets.add(key)) return true;
+      if (directoryConflict()) return true;
+      final ignoreCase = !upload && Platform.isWindows;
+      final key = (upload, ignoreCase ? target.toLowerCase() : target);
+      if (data.isDir && _preparingTargets.containsKey(key)) return true;
+      _preparingTargets[key] = preparation;
       targetKey = key;
 
       final source = upload ? engine : local.files;
-      final ignoreCase = !upload && Platform.isWindows;
       Future<bool?> listTarget() async {
         final entries = upload
             ? await engine.listDir(directory)
@@ -702,6 +705,7 @@ class _SftpPanelState extends State<SftpPanel> {
         isDir = await checkTarget();
       }
       if (!_current(browser, local)) return false;
+      if (_preparingTargets[key] != preparation) return true;
       if (isDir != null && isDir != data.isDir) {
         AppNotice.error((isDir ? '目标位置存在同名目录' : '目标文件与目录类型不一致').tr);
         return true;
@@ -739,7 +743,9 @@ class _SftpPanelState extends State<SftpPanel> {
           browser.reconnecting.value) {
         return false;
       }
-      if (isRunning()) return true;
+      if (_preparingTargets[key] != preparation || directoryConflict()) {
+        return true;
+      }
       Future<bool> authorize(String path) async =>
           _current(browser, local) &&
           await _requestLocalDirectoryAccess(
@@ -795,7 +801,9 @@ class _SftpPanelState extends State<SftpPanel> {
       }
       return false;
     } finally {
-      if (targetKey != null) _preparingTargets.remove(targetKey);
+      if (targetKey != null && _preparingTargets[targetKey] == preparation) {
+        _preparingTargets.remove(targetKey);
+      }
     }
   }
 
@@ -1591,7 +1599,13 @@ class _TransferRow extends StatelessWidget {
         final total = task.total.value;
         String? runningDetail() {
           if (status != TransferStatus.running) return null;
-          if (task.verifyingResume.value) return '正在校验断点'.tr;
+          if (task.verifyingResume.value) {
+            final check = task.verification.value;
+            final label = '正在校验断点'.tr;
+            if (check == null || check.total <= 0) return label;
+            final percent = check.transferred * 100 ~/ check.total;
+            return '$label $percent% · ${formatFileSize(check.transferred)} / ${formatFileSize(check.total)}';
+          }
           final transferred = task.transferred.value;
           final speed = task.bytesPerSecond.value;
           final fraction = task.fraction;

@@ -428,6 +428,14 @@ void main() {
       containsAll(['/local/downloads/a.txt', '/local/downloads/b.txt']),
     );
     engine.attempts[2].add(
+      const SftpTransferProgress(transferred: 4, total: 8, verifying: true),
+    );
+    await _until(() => task.verifyingResume.value);
+    expect(task.verification.value?.transferred, 4);
+    expect(task.verification.value?.total, 8);
+    expect(task.currentPath.value, '/local/downloads/a.txt');
+    expect(task.transferred.value, 0);
+    engine.attempts[2].add(
       const SftpTransferProgress(transferred: 10, total: 10),
     );
     engine.attempts[3].add(
@@ -435,6 +443,8 @@ void main() {
     );
     await Future.wait([engine.attempts[2].close(), engine.attempts[3].close()]);
     await _until(() => task.status.value == TransferStatus.done);
+    expect(task.verification.value, isNull);
+    expect(task.verifyingResume.value, isFalse);
     expect(task.total.value, 30);
     expect(task.transferred.value, 30);
   });

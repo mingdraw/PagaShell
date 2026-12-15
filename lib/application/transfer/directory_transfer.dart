@@ -417,6 +417,17 @@ Stream<SftpTransferProgress> _transferDirectory({
         while (await current.moveNext()) {
           cancellation.check();
           final event = current.current;
+          if (event.verifying) {
+            output.add(
+              SftpTransferProgress(
+                transferred: event.transferred,
+                total: event.total,
+                currentPath: source,
+                verifying: true,
+              ),
+            );
+            continue;
+          }
           last = event;
           if (event.total != fileSize) {
             total += event.total - fileSize;
