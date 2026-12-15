@@ -209,8 +209,8 @@ void main() {
     await tester.tap(menu);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('公钥部署'), findsOneWidget);
-    await tester.tap(find.text('公钥部署'));
+    expect(find.text('免密部署'), findsOneWidget);
+    await tester.tap(find.text('免密部署'));
     await tester.pumpAndSettle();
     expect(sessions.activeSession?.kind, SessionKind.publicKeyDeploy);
     await sessions.closeAll();

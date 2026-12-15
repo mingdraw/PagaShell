@@ -55,10 +55,10 @@ class _DeployRun {
   }
 }
 
-/// 统一 SSH 公钥部署与远端公钥管理编排控制器。
+/// 统一 SSH 免密部署与远端公钥管理编排控制器。
 ///
 /// 支持两种公钥来源：
-/// 1. 本地私钥凭证（Mode 1）：将本地凭证公钥部署到目标服务，并可选验证免密登录及切换目标服务绑定；
+/// 1. 本地私钥凭证（Mode 1）：将本地凭证的公钥写入目标服务，并可选验证免密登录及切换目标服务绑定；
 /// 2. 远端 SSH 服务（Mode 2）：从源服务读取或生成 `~/.ssh/*.pub` 公钥后部署到目标服务
 ///    （源服务私钥始终留在源服务器，不离开远端）。
 ///
@@ -80,13 +80,13 @@ class PublicKeyDeployController extends GetxController {
   final KnownHostRepository? _knownHosts;
   final SessionController? _sessions;
 
-  /// 由侧栏、凭证管理等入口跳转至「公钥部署」时携带的预设定位信息。
+  /// 由侧栏、凭证管理等入口跳转至「免密部署」时携带的预设定位信息。
   final Rxn<PublicKeyDeployPreset> activePreset = Rxn<PublicKeyDeployPreset>();
 
   /// 预设递增值，确保重复点击同一凭证或源服务也能触发界面重新同步定位。
   final presetVersion = 0.obs;
 
-  /// 全局公钥部署任务运行态，供页签面板与顶栏状态按钮共享，跨页签切换/关闭重开不丢失。
+  /// 全局免密部署任务运行态，供页签面板与顶栏状态按钮共享，跨页签切换/关闭重开不丢失。
   final isDeploying = false.obs;
   final activeRunMode = Rxn<PublicKeySourceMode>();
   final activeRunPublicKey = RxnString();
@@ -138,7 +138,7 @@ class PublicKeyDeployController extends GetxController {
     return true;
   }
 
-  /// 打开或切换到全局唯一的「公钥部署」页签，并按需设置预设凭证或源服务。
+  /// 打开或切换到全局唯一的「免密部署」页签，并按需设置预设凭证或源服务。
   String? openDeployCenter({
     Identity? initialIdentity,
     Host? initialSourceHost,
@@ -179,7 +179,7 @@ class PublicKeyDeployController extends GetxController {
     activeRunRemoteKeyFileName.value = null;
   }
 
-  /// 取消当前正在进行的公钥部署任务（若无任务则为无操作）。
+  /// 取消当前正在进行的免密部署任务（若无任务则为无操作）。
   void cancelActiveDeploy() {
     _activeCancelState?.cancel();
   }
@@ -301,7 +301,7 @@ class PublicKeyDeployController extends GetxController {
     Future<void>? cancelled,
   }) async {
     if (isDeploying.value) {
-      throw const SshEngineException('已有正在进行的公钥部署任务，请等待完成或先取消');
+      throw const SshEngineException('已有正在进行的免密部署任务，请等待完成或先取消');
     }
     final normalizedPublicKey = _normalizePublicKey(publicKeyOpenSsh);
     if (targets.isEmpty) return const [];
@@ -394,7 +394,7 @@ class PublicKeyDeployController extends GetxController {
           final failedResult = TargetDeployResult(
             host: target,
             phase: TargetDeployPhase.failed,
-            errorMessage: '远程桌面服务不支持 SSH 公钥部署',
+            errorMessage: '远程桌面服务不支持 SSH 免密部署',
             effectiveUsername: initialUsername,
           );
           emit(failedResult);
@@ -518,7 +518,7 @@ class PublicKeyDeployController extends GetxController {
         );
         _checkCancelled(cancelState);
         if (session is! PublicKeyDeploySession) {
-          throw const SshEngineException('当前引擎不支持公钥部署操作');
+          throw const SshEngineException('当前引擎不支持免密部署操作');
         }
         emit(
           TargetDeployResult(
@@ -682,7 +682,7 @@ class PublicKeyDeployController extends GetxController {
       return TargetDeployResult(
         host: target,
         phase: TargetDeployPhase.failed,
-        errorMessage: _describeError(error, fallback: '公钥部署失败'),
+        errorMessage: _describeError(error, fallback: '免密部署失败'),
         effectiveUsername: effectiveUsername,
       );
     }
@@ -723,7 +723,7 @@ class PublicKeyDeployController extends GetxController {
       );
       _checkCancelled(cancelState);
       if (session is! PublicKeyDeploySession) {
-        throw const SshEngineException('当前引擎不支持公钥部署操作');
+        throw const SshEngineException('当前引擎不支持免密部署操作');
       }
       return await action(session as PublicKeyDeploySession, resolved);
     } finally {
@@ -899,7 +899,7 @@ class PublicKeyDeployController extends GetxController {
 
   void _ensureSshHost(Host host) {
     if (!host.isSsh) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 公钥部署');
+      throw const SshEngineException('远程桌面服务不支持 SSH 免密部署');
     }
   }
 

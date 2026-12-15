@@ -1,6 +1,6 @@
 # PagaShell
 
-PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、多机分屏同步输入、一体化运维工具箱、SSH 密钥与公钥部署、双栏 SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理、本地与远程端口转发，以及 AI 运维助手 / 本地 MCP 服务**——所有配置与凭据均保存在本机，无需注册账号。
+PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、多机分屏同步输入、一体化运维工具箱、SSH 密钥与免密部署、双栏 SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理、本地与远程端口转发，以及 AI 运维助手 / 本地 MCP 服务**——所有配置与凭据均保存在本机，无需注册账号。
 
 [下载最新版](https://github.com/mingdraw/PagaShell/releases/latest) · [使用指南](docs/user-guide.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/mingdraw/PagaShell/issues)
 
@@ -54,14 +54,14 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
   <img src="docs/images/dynamic-proxy-center.png" alt="PagaShell 全局动态代理中心（浅色主题）" width="49%" />
 </p>
 
-### 4. SSH 密钥生成、批量公钥部署与本机 SSH Agent
+### 4. SSH 密钥生成、批量免密部署与本机 SSH Agent
 
 - **灵活认证与本机 SSH Agent**：每个 SSH 服务可直接配置密码、私钥或 **SSH Agent**，也可绑定可复用「凭证」；支持 macOS/Linux `SSH_AUTH_SOCK`（含 1Password 等管理器）与 Windows OpenSSH Agent / Pageant，并可在表单或「设置 → 安全 → SSH Agent」挑选签名公钥。
 - **离线密钥生成**：在应用内离线生成 **Ed25519、ECDSA P-256 / P-384、RSA 3072 / 4096** 密钥对（可选口令与注释），直接存入凭据库，或单行复制 / 导出 `.pub` 公钥文件。
-- **双向批量公钥部署中心**：支持「**本地私钥凭证**」与「**远端 SSH 服务（服务间互信）**」两种来源，勾选多台目标主机后并发批量写入 `authorized_keys`（含跳转链支持）；可选在部署后立即**验证免密登录**并安全切换目标服务认证方式，远端源私钥始终留在源服务器。
+- **免密部署** 可从本地私钥凭证或远端 SSH 服务获取公钥，批量写入多台目标主机的 `authorized_keys`，支持多级跳板。部署本地凭证后可立即**验证免密登录**并切换目标服务的认证方式。使用远端 SSH 服务建立互信时，私钥始终留在源服务器。
 
 <p align="center">
-  <img src="docs/images/public-key-deploy.png" alt="PagaShell 公钥批量部署与免密验证" width="100%" />
+  <img src="docs/images/public-key-deploy.png" alt="PagaShell 免密部署与登录验证" width="100%" />
 </p>
 
 ### 5. 双栏 SFTP 文件传输

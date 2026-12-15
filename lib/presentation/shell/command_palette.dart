@@ -227,9 +227,9 @@ class _CommandPaletteState extends State<_CommandPalette> {
           _ActionPaletteEntry(
             id: 'open-public-key-deploy',
             icon: AppIcons.shieldKey,
-            title: '公钥部署'.tr,
+            title: '免密部署'.tr,
             keywords:
-                'public key ssh deploy trust authorized_keys 公钥 部署 免密 互信 密钥',
+                'passwordless ssh deploy trust authorized_keys 免密部署 互信 密钥',
             onRun: (_) =>
                 Get.find<PublicKeyDeployController>().openDeployCenter(),
           ),

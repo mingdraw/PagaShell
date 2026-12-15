@@ -26,7 +26,7 @@ import '../ssh/private_key_fields.dart';
 import '../theme/app_theme.dart';
 import 'public_key_deploy_center_panel.dart';
 
-/// 统一 SSH 公钥部署入口：工作区会话控制器已就绪时直接打开全局唯一的「公钥部署」页签，
+/// 统一 SSH 免密部署入口：工作区会话控制器已就绪时直接打开全局唯一的「免密部署」页签，
 /// 独立组件环境（无工作区时）降级为内嵌同一面板的弹窗。
 Future<void> showPublicKeyDeployDialog(
   BuildContext context, {
@@ -47,7 +47,7 @@ Future<void> showPublicKeyDeployDialog(
   return AppNavigation.dialog<void>(
     AppDialog(
       key: const ValueKey('public-key-deploy-dialog'),
-      title: Text('部署 SSH 公钥'.tr),
+      title: Text('免密部署'.tr),
       maxWidth: 960,
       content: SizedBox(
         width: 900,
@@ -69,7 +69,7 @@ Future<void> showPublicKeyDeployDialog(
   );
 }
 
-/// 关闭当前及上层弹窗后，直接打开「公钥部署」页签（无工作区时回退为弹窗）。
+/// 关闭当前及上层弹窗后，直接打开「免密部署」页签（无工作区时回退为弹窗）。
 Future<void> openPublicKeyDeployFromDialog(
   BuildContext context, {
   Identity? initialIdentity,
@@ -86,7 +86,7 @@ Future<void> openPublicKeyDeployFromDialog(
   );
 }
 
-/// 公钥部署期间首次连接/指纹变更核验弹窗。
+/// 免密部署期间首次连接/指纹变更核验弹窗。
 Future<bool> showDeployHostKeyConfirmDialog(HostKeyReview review) async {
   final accepted = await AppNavigation.dialog<bool>(
     AppDialog(
@@ -471,7 +471,7 @@ class _DeployCredentialDialogState extends State<_DeployCredentialDialog> {
                 ),
               const SizedBox(height: 12),
               Text(
-                '仅用于本次公钥部署操作，不会保存到本地存储。'.tr,
+                '仅用于本次免密部署操作，不会保存到本地存储。'.tr,
                 style: TextStyle(fontSize: 12, color: colors.mutedForeground),
               ),
             ],

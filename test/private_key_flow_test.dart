@@ -520,7 +520,7 @@ void main() {
     await tester.tap(find.text('私钥'));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('generate-private-key')), findsNothing);
-    expect(find.text('公钥部署'), findsNothing);
+    expect(find.text('免密部署'), findsNothing);
     await enterKey(tester);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();

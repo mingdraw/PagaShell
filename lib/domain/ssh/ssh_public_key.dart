@@ -104,7 +104,7 @@ class SshPublicKeyInfo {
       ')';
 }
 
-/// 公钥部署到目标服务器 `authorized_keys` 的结果状态。
+/// 将公钥写入目标服务器 `authorized_keys` 的结果状态。
 enum PublicKeyDeployStatus { deployed, alreadyPresent }
 
 /// 远端主机 `~/.ssh/*.pub` 中的公钥条目（不含私钥内容）。
@@ -171,7 +171,7 @@ abstract interface class SshKeyGenerator {
   });
 }
 
-/// 已建立 SSH 会话的公钥部署与远端公钥管理可选能力。
+/// 已建立 SSH 会话的免密部署与远端公钥管理可选能力。
 abstract interface class PublicKeyDeploySession {
   Future<PublicKeyDeployStatus> deployPublicKey(String publicKey);
 

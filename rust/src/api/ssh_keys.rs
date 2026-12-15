@@ -623,7 +623,7 @@ fn parse_deploy_output(output: &KeyOpsExecOutput) -> Result<String> {
             }
         }
     }
-    Err(anyhow!("远端公钥部署返回了无法识别的结果"))
+    Err(anyhow!("远端免密部署返回了无法识别的结果"))
 }
 
 fn parse_list_output(output: &KeyOpsExecOutput) -> Result<Vec<RustRemotePublicKeyEntry>> {

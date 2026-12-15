@@ -629,7 +629,7 @@ class _SessionTabState extends State<_SessionTab> {
     final session = widget.session;
     final center = session.center;
     if (center != null && center.available) return center.status().tooltip;
-    if (center == WorkspaceCenter.deploy) return '公钥部署'.tr;
+    if (center == WorkspaceCenter.deploy) return '免密部署'.tr;
     final desktopSession = session.desktopSession;
     final networkStats =
         overrideNetworkStats ??

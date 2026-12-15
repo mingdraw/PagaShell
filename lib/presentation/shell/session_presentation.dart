@@ -28,7 +28,7 @@ extension SessionPresentation on Session {
     SessionKind.fileTransfer => '文件传输'.tr,
     SessionKind.portForward => '端口转发'.tr,
     SessionKind.dynamicProxy => '动态代理'.tr,
-    SessionKind.publicKeyDeploy => '公钥部署'.tr,
+    SessionKind.publicKeyDeploy => '免密部署'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
     SessionKind.settings => '设置'.tr,
     SessionKind.recordings => '会话回放'.tr,
@@ -67,7 +67,7 @@ typedef WorkspaceCenterStatus = ({Color? dot, String tooltip});
 enum WorkspaceCenter {
   forward('forward', AppIcons.arrowLeftRight, '端口转发'),
   proxy('proxy', AppIcons.proxy, '动态代理'),
-  deploy('public-key-deploy', AppIcons.shieldKey, '公钥部署');
+  deploy('public-key-deploy', AppIcons.shieldKey, '免密部署');
 
   const WorkspaceCenter(this.id, this.icon, this.title);
   final String id;
@@ -195,26 +195,26 @@ enum WorkspaceCenter {
       return (
         dot: StatusColors.connecting,
         tooltip: total == 0
-            ? '公钥部署：部署中'.tr
-            : '公钥部署：部署中 · @done/@total'.trParams({
+            ? '免密部署：部署中'.tr
+            : '免密部署：部署中 · @done/@total'.trParams({
                 'done': '${c.completedRunTargetCount}',
                 'total': '$total',
               }),
       );
     }
-    if (total == 0) return (dot: null, tooltip: '公钥部署'.tr);
+    if (total == 0) return (dot: null, tooltip: '免密部署'.tr);
     final failed = c.failedRunTargetCount;
     if (failed > 0) {
       return (
         dot: StatusColors.failed,
-        tooltip: '公钥部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'}),
+        tooltip: '免密部署：部分失败 · @failed 失败'.trParams({'failed': '$failed'}),
       );
     }
     final ok = c.succeededRunTargetCount;
     if (c.cancelledRunTargetCount > 0) {
       return (
         dot: StatusColors.closed,
-        tooltip: '公钥部署：已取消 · @ok/@total 成功'.trParams({
+        tooltip: '免密部署：已取消 · @ok/@total 成功'.trParams({
           'ok': '$ok',
           'total': '$total',
         }),
@@ -222,7 +222,7 @@ enum WorkspaceCenter {
     }
     return (
       dot: ok > 0 ? StatusColors.ready : StatusColors.closed,
-      tooltip: '公钥部署：已完成 · @ok 成功'.trParams({'ok': '$ok'}),
+      tooltip: '免密部署：已完成 · @ok 成功'.trParams({'ok': '$ok'}),
     );
   }
 }

@@ -1087,7 +1087,7 @@ class SessionController extends GetxController {
       throw ArgumentError('请通过端口转发页签手动启动');
     }
     if (kind == SessionKind.publicKeyDeploy) {
-      throw ArgumentError('请通过公钥部署入口打开标签');
+      throw ArgumentError('请通过免密部署入口打开标签');
     }
     if ((kind == SessionKind.containerTerminal ||
             kind == SessionKind.containerLogs) &&
@@ -1210,8 +1210,8 @@ class SessionController extends GetxController {
     return globalPortForwardSessionId;
   }
 
-  /// 打开或切换到全应用唯一的「公钥部署」标签页。
-  /// 关闭该标签仅关闭视图，不会中止后台正在进行的公钥部署任务。
+  /// 打开或切换到全应用唯一的「免密部署」标签页。
+  /// 关闭该标签仅关闭视图，不会中止后台正在进行的免密部署任务。
   String openGlobalPublicKeyDeploy() {
     final existing = _find(globalPublicKeyDeploySessionId);
     if (existing != null) {
@@ -1224,7 +1224,7 @@ class SessionController extends GetxController {
         id: globalPublicKeyDeploySessionId,
         host: Host(
           id: globalPublicKeyDeploySessionId,
-          name: '公钥部署',
+          name: '免密部署',
           hostname: '',
           username: '',
         ),

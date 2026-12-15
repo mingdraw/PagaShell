@@ -184,8 +184,8 @@ class _IdentityManagerDialogState extends State<_IdentityManagerDialog> {
                                         key: ValueKey(
                                           'identity-manager-deploy-${identity.id}',
                                         ),
-                                        semanticLabel: '部署公钥'.tr,
-                                        tooltip: '部署公钥'.tr,
+                                        semanticLabel: '免密部署'.tr,
+                                        tooltip: '免密部署'.tr,
                                         icon: const AppIcon(
                                           AppIcons.upload,
                                           size: 16,

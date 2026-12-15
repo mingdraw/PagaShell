@@ -758,7 +758,7 @@ void main() {
       find.byKey(const ValueKey('deploy-credential-dialog')),
       findsOneWidget,
     );
-    expect(find.text('仅用于本次公钥部署操作，不会保存到本地存储。'), findsOneWidget);
+    expect(find.text('仅用于本次免密部署操作，不会保存到本地存储。'), findsOneWidget);
     await tester.enterText(
       find.byKey(const ValueKey('deploy-cred-password')),
       'one-shot-secret',
@@ -850,26 +850,26 @@ void main() {
       findsOneWidget,
     );
 
-    // 2. 侧边栏 SSH 私钥凭证右键菜单显示“部署公钥”，密码凭证不显示，且动态切换预设。
+    // 2. 侧边栏 SSH 私钥凭证右键菜单显示“免密部署”，密码凭证不显示，且动态切换预设。
+    final deployAction = find.widgetWithText(shadcn.MenuButton, '免密部署');
     await tester.tap(find.text('ssh-pwd-id'), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
-    expect(find.text('部署公钥'), findsNothing);
+    expect(deployAction, findsNothing);
     await tester.tapAt(const Offset(5, 5));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('ssh-key-second'), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
-    expect(find.text('部署公钥'), findsOneWidget);
-    await tester.tap(find.text('部署公钥'));
+    expect(deployAction, findsOneWidget);
+    await tester.tap(deployAction);
     await tester.pumpAndSettle();
     expect(deployTabCount(), 1);
     expect(find.text('SHA256:SecondKeyFingerprint'), findsOneWidget);
 
-    // 3. 侧边栏 SSH 服务右键菜单显示“公钥部署”并切至 Mode 2 预设，RDP 服务不显示该入口。
-    final serviceDeployAction = find.widgetWithText(shadcn.MenuButton, '公钥部署');
+    // 3. 侧边栏 SSH 服务右键菜单显示“免密部署”并切至 Mode 2 预设，RDP 服务不显示该入口。
     await tester.tap(find.text('windows-node'), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
-    expect(serviceDeployAction, findsNothing);
+    expect(deployAction, findsNothing);
     await tester.tapAt(const Offset(5, 5));
     await tester.pumpAndSettle();
 
@@ -881,8 +881,8 @@ void main() {
       buttons: kSecondaryButton,
     );
     await tester.pumpAndSettle();
-    expect(serviceDeployAction, findsOneWidget);
-    await tester.tap(serviceDeployAction);
+    expect(deployAction, findsOneWidget);
+    await tester.tap(deployAction);
     await tester.pumpAndSettle();
     expect(deployTabCount(), 1);
     expect(
@@ -890,7 +890,7 @@ void main() {
       findsOneWidget,
     );
 
-    // 4. 凭证管理弹窗点击“部署公钥”先关闭管理弹窗再定位到唯一页签与该凭证。
+    // 4. 凭证管理弹窗点击“免密部署”先关闭管理弹窗再定位到唯一页签与该凭证。
     unawaited(showIdentityManagerDialog(tester.element(find.text('凭证'))));
     await tester.pumpAndSettle();
     expect(find.text('凭证管理'), findsOneWidget);
@@ -910,21 +910,24 @@ void main() {
     expect(deployTabCount(), 1);
     expect(find.text('SHA256:LocalKeyFingerprint'), findsOneWidget);
 
-    // 5. 命令面板快捷打开“公钥部署”
+    // 5. 命令面板快捷打开“免密部署”
     openSettingsPage();
     await tester.pumpAndSettle();
     expect(sessions.activeSession?.kind, SessionKind.settings);
 
     unawaited(showCommandPalette(tester.element(find.byType(PagaShellApp))));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const ValueKey('command-palette-input')),
-      '公钥部署',
-    );
-    await tester.pumpAndSettle();
+    final paletteInput = find.byKey(const ValueKey('command-palette-input'));
     final paletteAction = find.byKey(
       const ValueKey('palette-action-open-public-key-deploy'),
     );
+    for (final query in ['公钥', 'public key']) {
+      await tester.enterText(paletteInput, query);
+      await tester.pumpAndSettle();
+      expect(paletteAction, findsNothing);
+    }
+    await tester.enterText(paletteInput, '免密部署');
+    await tester.pumpAndSettle();
     expect(paletteAction, findsOneWidget);
     await tester.tap(paletteAction);
     await tester.pumpAndSettle();
@@ -993,7 +996,7 @@ void main() {
       StatusColors.ready,
     );
 
-    // 切回公钥部署：结果仍完整展示
+    // 切回免密部署：结果仍完整展示
     await tester.tap(
       find.byKey(const ValueKey('global-public-key-deploy-header-button')),
     );
@@ -1116,7 +1119,7 @@ void main() {
     unawaited(Get.updateLocale(AppTranslations.englishLocale));
     await tester.pumpAndSettle();
 
-    expect(find.text('Public Key Deployment'), findsNWidgets(2));
+    expect(find.text('Passwordless SSH Setup'), findsNWidgets(2));
     expect(find.text('Ready'), findsOneWidget);
     expect(find.text('Local private-key credential'), findsOneWidget);
     expect(
@@ -1500,7 +1503,7 @@ void main() {
     expect(find.byKey(const ValueKey('deploy-cancel')), findsOneWidget);
     expect(find.text('SHA256:LocalKeyFingerprint'), findsOneWidget);
     expect(find.text('SHA256:SecondKeyFingerprint'), findsNothing);
-    expect(find.text('已有正在进行的公钥部署任务，请等待完成或先取消'), findsOneWidget);
+    expect(find.text('已有正在进行的免密部署任务，请等待完成或先取消'), findsOneWidget);
 
     // 等待部署完成，检查顶栏与面板状态均为完成态。
     gate.complete();
@@ -1542,8 +1545,8 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('右键菜单部署公钥入口展示 shieldKey 图标', (tester) async {
-    final menuItems = appMenuItems([('deploy-public-key', '公钥部署')], (_) {});
+  testWidgets('右键菜单免密部署入口展示 shieldKey 图标', (tester) async {
+    final menuItems = appMenuItems([('deploy-public-key', '免密部署')], (_) {});
     expect(menuItems, hasLength(1));
     expect(menuItems.single.hasLeading, isTrue);
 

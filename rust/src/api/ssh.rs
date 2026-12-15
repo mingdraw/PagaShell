@@ -1566,7 +1566,7 @@ pub(crate) struct KeyOpsExecOutput {
     pub exit_code: u32,
 }
 
-/// 在既有 SSH 会话上执行受限的非交互命令（用于公钥部署与远端公钥管理）。
+/// 在既有 SSH 会话上执行受限的非交互命令（用于免密部署与远端公钥管理）。
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) async fn key_ops_exec(
     session_id: u32,

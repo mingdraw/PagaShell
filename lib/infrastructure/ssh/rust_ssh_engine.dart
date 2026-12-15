@@ -2211,7 +2211,7 @@ class _RustEngineSession
         return switch (status) {
           'deployed' => PublicKeyDeployStatus.deployed,
           'already_present' => PublicKeyDeployStatus.alreadyPresent,
-          _ => throw const SshEngineException('远端公钥部署返回了无法识别的结果'),
+          _ => throw const SshEngineException('远端免密部署返回了无法识别的结果'),
         };
       });
 

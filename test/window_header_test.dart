@@ -131,7 +131,7 @@ void main() {
         settingsButton: '设置',
         forward: '端口转发：未运行',
         proxy: '动态代理：未运行',
-        deploy: '公钥部署',
+        deploy: '免密部署',
       }.entries) {
         final iconButton = find.descendant(
           of: entry.key,

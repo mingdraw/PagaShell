@@ -35,7 +35,7 @@ import 'identity_edit_dialog.dart';
 import 'public_key_deploy_dialog.dart';
 import 'ssh_key_generate_dialog.dart';
 
-/// 全局唯一「公钥部署」工作区面板。
+/// 全局唯一「免密部署」工作区面板。
 ///
 /// 与「端口转发」「动态代理」共享一致的桌面视觉语言：顶部固定标题栏与主操作区、
 /// 紧凑模式切换工具条、自适应左右双栏布局（宽屏左侧来源与策略、右侧目标服务与实时状态融合列表；
@@ -123,7 +123,7 @@ class _PublicKeyDeployCenterPanelState
       }
       if (_notifyDroppedPresetOnInit) {
         _notifyDroppedPresetOnInit = false;
-        AppNotice.error('已有正在进行的公钥部署任务，请等待完成或先取消'.tr);
+        AppNotice.error('已有正在进行的免密部署任务，请等待完成或先取消'.tr);
       }
       _loadInitialSource();
     });
@@ -260,7 +260,7 @@ class _PublicKeyDeployCenterPanelState
     final preset = _deployController.consumeActivePreset();
     if (preset == null) return;
     if (_deployController.isDeploying.value) {
-      AppNotice.error('已有正在进行的公钥部署任务，请等待完成或先取消'.tr);
+      AppNotice.error('已有正在进行的免密部署任务，请等待完成或先取消'.tr);
       return;
     }
     if (preset.mode == PublicKeySourceMode.remoteHost &&
@@ -677,7 +677,7 @@ class _PublicKeyDeployCenterPanelState
     } on SecretStoreException catch (e) {
       if (mounted) setState(() => _deployError = e.message);
     } on Object {
-      if (mounted) setState(() => _deployError = '公钥部署失败');
+      if (mounted) setState(() => _deployError = '免密部署失败');
     }
   }
 

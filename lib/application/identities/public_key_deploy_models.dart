@@ -6,7 +6,7 @@ import '../../domain/ssh/ssh_public_key.dart';
 /// 公钥来源模式：本地保存的 SSH 私钥凭证，或远端 SSH 服务（服务间免密互信）。
 enum PublicKeySourceMode { localIdentity, remoteHost }
 
-/// 打开「公钥部署」页签时的预设定位参数（不可变）。
+/// 打开「免密部署」页签时的预设定位参数（不可变）。
 class PublicKeyDeployPreset {
   const PublicKeyDeployPreset({this.mode, this.identityId, this.sourceHostId});
 
@@ -25,7 +25,7 @@ class PublicKeyDeployPreset {
   int get hashCode => Object.hash(mode, identityId, sourceHostId);
 }
 
-/// 单个目标 SSH 服务在公钥部署流程中的阶段状态。
+/// 单个目标 SSH 服务在免密部署流程中的阶段状态。
 enum TargetDeployPhase {
   pending,
   connecting,
@@ -52,7 +52,7 @@ enum TargetDeployPhase {
       this == switchingIdentity;
 }
 
-/// 单个目标 SSH 服务的公钥部署结果快照（不可变）。
+/// 单个目标 SSH 服务的免密部署结果快照（不可变）。
 class TargetDeployResult {
   const TargetDeployResult({
     required this.host,

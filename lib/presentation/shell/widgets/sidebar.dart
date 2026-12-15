@@ -1382,7 +1382,7 @@ class _IdentityTileState extends State<_IdentityTile> {
     final actions = [
       if (identity.serviceType == ServiceType.ssh &&
           identity.authType == AuthType.privateKey)
-        ('deploy-public-key', '部署公钥'.tr),
+        ('deploy-public-key', '免密部署'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1691,7 +1691,7 @@ class _HostTileState extends State<_HostTile> {
       if (!widget.gateway) ('new-session', '新建会话'.tr),
       if (!widget.gateway && host.isSsh) ('open-transfer', '文件传输'.tr),
       if (!widget.gateway && host.isSsh) ('port-forward', '端口转发'.tr),
-      if (!widget.gateway && host.isSsh) ('deploy-public-key', '公钥部署'.tr),
+      if (!widget.gateway && host.isSsh) ('deploy-public-key', '免密部署'.tr),
       if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),

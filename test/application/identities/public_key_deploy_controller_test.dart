@@ -687,7 +687,7 @@ void main() {
           isA<SshEngineException>().having(
             (e) => e.message,
             'message',
-            '远程桌面服务不支持 SSH 公钥部署',
+            '远程桌面服务不支持 SSH 免密部署',
           ),
         ),
       );
@@ -708,7 +708,7 @@ void main() {
       expect(results[0].phase, TargetDeployPhase.failed);
       expect(results[0].errorMessage, '连接超时');
       expect(results[1].phase, TargetDeployPhase.failed);
-      expect(results[1].errorMessage, '远程桌面服务不支持 SSH 公钥部署');
+      expect(results[1].errorMessage, '远程桌面服务不支持 SSH 免密部署');
       expect(results[2].phase, TargetDeployPhase.deployed);
       expect(results[2].isSuccess, isTrue);
       expect(openedSessions.every((s) => s.closed), isTrue);
@@ -1097,7 +1097,7 @@ void main() {
       );
 
       expect(results.single.phase, TargetDeployPhase.failed);
-      expect(results.single.errorMessage, '当前引擎不支持公钥部署操作');
+      expect(results.single.errorMessage, '当前引擎不支持免密部署操作');
       expect(plainSession.closed, isTrue);
     });
 
@@ -1205,7 +1205,7 @@ void main() {
       expect(deploySession.kind.isInteractiveTerminal, isFalse);
       expect(deploySession.kind.usesGatewayEndpoint, isFalse);
       expect(deploySession.phase, SessionPhase.closed);
-      expect(deploySession.title, '公钥部署');
+      expect(deploySession.title, '免密部署');
       expect(deploySession.address, isEmpty);
       expect(
         const Session(
@@ -1242,7 +1242,7 @@ void main() {
         throwsArgumentError,
       );
 
-      // 切回终端后再打开公钥部署中心应复用单例并重新激活。
+      // 切回终端后再打开免密部署中心应复用单例并重新激活。
       sessions.activate(terminalSession.id);
       expect(sessions.openGlobalPublicKeyDeploy(), deployTabId);
       expect(sessions.activeSessionId.value, deployTabId);
@@ -1268,7 +1268,7 @@ void main() {
       sessions.sessions.add(
         const Session(
           id: 'synthetic-live-deploy',
-          host: Host(id: 'synthetic', name: '公钥部署', hostname: ''),
+          host: Host(id: 'synthetic', name: '免密部署', hostname: ''),
           kind: SessionKind.publicKeyDeploy,
           phase: SessionPhase.ready,
         ),
@@ -1282,10 +1282,10 @@ void main() {
       expect(activeSubmenu.children.single.id, 'session.focus:ssn-term-1');
       sessions.sessions.removeWhere((s) => s.id == 'synthetic-live-deploy');
 
-      // 关闭公钥部署中心无需确认，且不会影响其他正在运行的终端会话。
+      // 关闭免密部署中心无需确认，且不会影响其他正在运行的终端会话。
       await sessions.requestTabClose([
         deployTabId,
-      ], confirm: (_) async => fail('公钥部署中心标签无需关闭确认'));
+      ], confirm: (_) async => fail('免密部署中心标签无需关闭确认'));
       expect(sessions.sessions.map((s) => s.id), [terminalSession.id]);
       expect(sessions.activeSessionId.value, terminalSession.id);
 
@@ -1436,7 +1436,7 @@ void main() {
           isA<SshEngineException>().having(
             (e) => e.message,
             'message',
-            '已有正在进行的公钥部署任务，请等待完成或先取消',
+            '已有正在进行的免密部署任务，请等待完成或先取消',
           ),
         ),
       );
@@ -1607,7 +1607,7 @@ void main() {
       expect(controller.hasActiveRunResults, isFalse);
     });
 
-    test('InMemoryBinding 将 SessionController 与主机删除清理正确装配到公钥部署控制器', () async {
+    test('InMemoryBinding 将 SessionController 与主机删除清理正确装配到免密部署控制器', () async {
       Get.reset();
       addTearDown(Get.reset);
       InMemoryBinding().dependencies();
