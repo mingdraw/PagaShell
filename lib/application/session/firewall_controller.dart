@@ -23,6 +23,7 @@ class FirewallController extends OperationsController
   final Duration mutateTimeout;
 
   final snapshot = Rxn<FirewallSnapshot>();
+  final _filter = PanelFilter<FirewallRule>();
   final actionFilter = FirewallActionFilter.all.obs;
   final protocolFilter = FirewallProtocolFilter.all.obs;
   @override
@@ -56,14 +57,19 @@ class FirewallController extends OperationsController
       FirewallProtocolFilter.tcp => FirewallProtocol.tcp,
       FirewallProtocolFilter.udp => FirewallProtocol.udp,
     };
-    return rules
-        .where(
-          (rule) =>
-              (action == null || rule.action == action) &&
-              rule.matchesProtocolFilter(protocol) &&
-              rule.matchesQuery(term),
-        )
-        .toList(growable: false);
+    return _filter.select(
+      rules,
+      term,
+      action == null && protocol == null && term.isEmpty
+          ? null
+          : (rule) =>
+                (action == null || rule.action == action) &&
+                rule.matchesProtocolFilter(protocol) &&
+                rule.matchesQuery(term),
+      options: (action, protocol),
+      // 关联进程的端口使用精确匹配，输入完整端口号时可能出现新结果。
+      incremental: false,
+    );
   }
 
   @override

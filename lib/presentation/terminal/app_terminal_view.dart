@@ -323,7 +323,7 @@ class AppTerminalViewState extends State<AppTerminalView> {
     _revealMatch();
   }
 
-  KeyEventResult _paneShortcut(KeyEvent event) {
+  KeyEventResult _paneShortcut(KeyEvent event, {bool inTerminal = false}) {
     if (event is KeyDownEvent) {
       _handledKeys.remove(event.physicalKey);
     } else if (_handledKeys.contains(event.physicalKey)) {
@@ -331,21 +331,20 @@ class AppTerminalViewState extends State<AppTerminalView> {
       return KeyEventResult.handled;
     }
     if (!widget.active) return KeyEventResult.ignored;
-    final bindings = shortcutBindingsOf(context);
-    final command =
-        const [
-          AppShortcut.paneZoom,
-          AppShortcut.previousPane,
-          AppShortcut.nextPane,
-          AppShortcut.terminalSearch,
-          AppShortcut.terminalHistory,
-        ].firstWhereOrNull(
-          (command) => bindings.accepts(command, event, repeats: true),
-        );
+    final command = shortcutBindingsOf(context)
+        .match(event, ShortcutScope.terminal, repeats: true);
     if (command == null) return KeyEventResult.ignored;
+    if (command.scope != ShortcutScope.terminal ||
+        (!inTerminal &&
+            !command.isTool &&
+            command != AppShortcut.paneZoom &&
+            command != AppShortcut.previousPane &&
+            command != AppShortcut.nextPane &&
+            command != AppShortcut.terminalSearch)) {
+      return KeyEventResult.ignored;
+    }
     // A shortcut stays local even when there is only one pane to act on.
     if (event is KeyDownEvent) {
-      _handledKeys.add(event.physicalKey);
       switch (command) {
         case AppShortcut.paneZoom:
           Actions.maybeInvoke(context, const TerminalPaneZoomIntent());
@@ -359,11 +358,31 @@ class AppTerminalViewState extends State<AppTerminalView> {
           );
         case AppShortcut.terminalSearch:
           _showFind();
-        case AppShortcut.terminalHistory:
-          Actions.maybeInvoke(context, const TerminalHistoryToggleIntent());
+        case AppShortcut.terminalCopy:
+          _copySelection();
+        case AppShortcut.terminalPaste:
+          unawaited(_pasteFromClipboard(widget.terminal));
+        case AppShortcut.terminalSelectAll:
+          _paneKey.currentState?.selectAll();
+        case AppShortcut.fontIncrease:
+        case AppShortcut.fontDecrease:
+        case AppShortcut.fontReset:
+          if (!Get.isRegistered<SettingsController>()) {
+            return KeyEventResult.ignored;
+          }
+          _adjustFontSize(switch (command) {
+            AppShortcut.fontIncrease => 1.0,
+            AppShortcut.fontDecrease => -1.0,
+            _ => 0.0,
+          });
         default:
-          break;
+          if (!command.isTool ||
+              Actions.maybeInvoke(context, TerminalToolIntent(command)) !=
+                  true) {
+            return KeyEventResult.ignored;
+          }
       }
+      _handledKeys.add(event.physicalKey);
     }
     return KeyEventResult.handled;
   }
@@ -371,48 +390,8 @@ class AppTerminalViewState extends State<AppTerminalView> {
   bool _isEnter(LogicalKeyboardKey key) =>
       key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter;
 
-  KeyEventResult _terminalKey(FocusNode node, KeyEvent event) {
-    final command = _paneShortcut(event);
-    if (command != KeyEventResult.ignored) return command;
-    if (!widget.active || !node.hasFocus || event is KeyUpEvent) {
-      return KeyEventResult.ignored;
-    }
-    final bindings = shortcutBindingsOf(context);
-    if (Get.isRegistered<SettingsController>()) {
-      for (final (command, delta) in const [
-        (AppShortcut.fontIncrease, 1.0),
-        (AppShortcut.fontDecrease, -1.0),
-        (AppShortcut.fontReset, 0.0),
-      ]) {
-        if (!bindings.accepts(command, event, repeats: true)) continue;
-        if (event is KeyDownEvent) {
-          _handledKeys.add(event.physicalKey);
-          _adjustFontSize(delta);
-        }
-        return KeyEventResult.handled;
-      }
-    }
-    final clipboard = const [
-      AppShortcut.terminalCopy,
-      AppShortcut.terminalPaste,
-      AppShortcut.terminalSelectAll,
-    ].firstWhereOrNull((command) => bindings.accepts(command, event));
-    if (clipboard != null) {
-      _handledKeys.add(event.physicalKey);
-      switch (clipboard) {
-        case AppShortcut.terminalCopy:
-          _copySelection();
-        case AppShortcut.terminalPaste:
-          unawaited(_pasteFromClipboard(widget.terminal));
-        case AppShortcut.terminalSelectAll:
-          _paneKey.currentState?.selectAll();
-        default:
-          break;
-      }
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
+  KeyEventResult _terminalKey(FocusNode node, KeyEvent event) =>
+      _paneShortcut(event, inTerminal: node.hasFocus);
 
   void _adjustFontSize(double delta) {
     final settings = Get.find<SettingsController>();

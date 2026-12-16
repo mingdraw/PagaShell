@@ -4,25 +4,64 @@ import 'package:get/get.dart';
 
 import '../../domain/ssh/ssh_engine.dart';
 
-/// 同一次采样的计数、列表和操作反馈共享筛选结果，只保留最近一组条件。
-class PanelRows<T> extends RxList<T> {
-  (List<T>, Object)? _key;
+/// 同一次采样的计数、列表和操作反馈共享结果，只保留最近一组条件。
+class PanelFilter<T> {
+  List<T>? _source;
+  Object? _options;
+  String _term = '';
   List<T> _result = const [];
 
-  List<T> filtered(Object options, Iterable<T> Function(List<T>) select) {
-    final rows = value; // 命中时也让每个 Obx 独立订阅。
-    final key = (rows, options);
-    if (key != _key) {
-      _result = List.unmodifiable(select(rows));
-      _key = key;
+  List<T> select(
+    List<T> rows,
+    String term,
+    bool Function(T)? matches, {
+    Object? options,
+    Comparator<T>? compare,
+    bool incremental = true,
+  }) {
+    final same = identical(rows, _source) && options == _options;
+    if (same && term == _term) return _result;
+    // 子串搜索追加字符只会缩小结果，已有的排序也仍然有效。
+    final refine = same && incremental && term.startsWith(_term);
+    final candidates = refine ? _result : rows;
+    final found = matches == null ? candidates : candidates.where(matches);
+    if (compare != null && !refine) {
+      _result = List.unmodifiable(found.toList()..sort(compare));
+    } else {
+      _result = List.unmodifiable(found);
     }
+    _source = rows;
+    _options = options;
+    _term = term;
     return _result;
   }
+
+  void clear() {
+    _source = null;
+    _result = const [];
+  }
+}
+
+class PanelRows<T> extends RxList<T> {
+  final _filter = PanelFilter<T>();
+
+  List<T> filtered(
+    String term,
+    bool Function(T)? matches, {
+    Object? options,
+    Comparator<T>? compare,
+  }) => _filter.select(
+    value, // 命中时也让每个 Obx 独立订阅。
+    term,
+    matches,
+    options: options,
+    compare: compare,
+  );
 
   @override
   void refresh() {
     // 下标替换、添加等就地操作不会改变列表引用。
-    _key = null;
+    _filter.clear();
     super.refresh();
   }
 }

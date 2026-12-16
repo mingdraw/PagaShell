@@ -38,6 +38,226 @@ Future<void> _press(
 void main() {
   tearDown(Get.reset);
 
+  for (final platform in [
+    TargetPlatform.macOS,
+    TargetPlatform.windows,
+    TargetPlatform.linux,
+  ]) {
+    test('$platform 全部默认键、别名与 SSH 工具互不冲突', () {
+      final bindings = AppShortcutBindings(platform);
+      final tools = AppShortcut.values.where((c) => c.isTool);
+      expect(tools, hasLength(13));
+      for (final command in AppShortcut.values) {
+        if (!command.availableOn(platform)) continue;
+        expect(bindings.issueFor(command, null), isNull, reason: command.name);
+        for (final chord in bindings.effective(command)) {
+          expect(
+            bindings.issueFor(command, chord),
+            isNull,
+            reason: command.name,
+          );
+          if (!command.isTool) continue;
+          expect(
+            chord.has(ShortcutChord.alt) && chord.has(ShortcutChord.control),
+            isFalse,
+          );
+          expect(
+            chord.has(ShortcutChord.meta),
+            platform == TargetPlatform.macOS,
+          );
+          if (platform != TargetPlatform.macOS) {
+            expect(
+              chord.modifiers,
+              ShortcutChord.control | ShortcutChord.shift,
+            );
+          }
+        }
+      }
+      expect(tools.where((c) => bindings.effective(c).isEmpty), [
+        AppShortcut.inputSync,
+      ]);
+      expect(
+        bindings
+            .issueFor(
+              AppShortcut.docker,
+              bindings.defaults(AppShortcut.recording).single,
+            )
+            ?.conflict,
+        AppShortcut.recording,
+      );
+      if (platform == TargetPlatform.macOS) {
+        expect(
+          bindings
+              .issueFor(
+                AppShortcut.recording,
+                ShortcutChord(
+                  LogicalKeyboardKey.keyM.keyId,
+                  ShortcutChord.meta,
+                ),
+              )
+              ?.kind,
+          ShortcutIssueKind.reserved,
+        );
+      }
+      final reserved = platform == TargetPlatform.macOS
+          ? ShortcutChord(
+              LogicalKeyboardKey.digit4.keyId,
+              ShortcutChord.meta | ShortcutChord.shift,
+            )
+          : platform == TargetPlatform.linux
+          ? ShortcutChord(
+              LogicalKeyboardKey.keyU.keyId,
+              ShortcutChord.control | ShortcutChord.shift,
+            )
+          : ShortcutChord(LogicalKeyboardKey.f4.keyId, ShortcutChord.alt);
+      expect(
+        bindings.issueFor(AppShortcut.docker, reserved)?.kind,
+        ShortcutIssueKind.reserved,
+      );
+      expect(
+        bindings
+            .issueFor(
+              AppShortcut.processes,
+              ShortcutChord(
+                LogicalKeyboardKey.keyD.keyId,
+                ShortcutChord.control,
+              ),
+            )
+            ?.kind,
+        ShortcutIssueKind.reserved,
+      );
+    });
+    test('$platform 升级保留原快捷键，显式恢复默认仍检查冲突', () {
+      final old = AppShortcutBindings(platform)
+          .defaults(AppShortcut.docker)
+          .single;
+      final loaded = AppShortcutBindings(platform, {
+        AppShortcut.palette.id: old,
+      }).validOverrides();
+      final bindings = AppShortcutBindings(platform, loaded);
+      expect(bindings.effective(AppShortcut.palette).single, same(old));
+      expect(bindings.effective(AppShortcut.docker), isEmpty);
+      expect(
+        bindings.issueFor(AppShortcut.docker, null)?.conflict,
+        AppShortcut.palette,
+      );
+      expect(
+        bindings.issueFor(AppShortcut.firewall, old)?.conflict,
+        AppShortcut.palette,
+      );
+      expect(
+        ShortcutChord.fromJson(loaded[AppShortcut.docker.id]!.toJson())
+            ?.isUnbound,
+        isTrue,
+      );
+      expect(ShortcutChord.fromJson({'key': 0, 'modifiers': 0}), isNull);
+      expect(bindings.validOverrides(), loaded);
+    });
+  }
+
+  test('macOS 命令历史改用 ⇧⌘R 时保留已有的自定义快捷键', () {
+    const platform = TargetPlatform.macOS;
+    final occupied = ShortcutChord(
+      LogicalKeyboardKey.keyR.keyId,
+      ShortcutChord.meta | ShortcutChord.shift,
+    );
+    final loaded = AppShortcutBindings(platform, {
+      AppShortcut.terminalSearch.id: occupied,
+    }).validOverrides();
+    final bindings = AppShortcutBindings(platform, loaded);
+    expect(
+      bindings.effective(AppShortcut.terminalSearch).single,
+      same(occupied),
+    );
+    expect(bindings.effective(AppShortcut.terminalHistory), isEmpty);
+    expect(
+      bindings.issueFor(AppShortcut.terminalHistory, null)?.conflict,
+      AppShortcut.terminalSearch,
+    );
+
+    final custom = AppShortcutBindings(platform, {
+      AppShortcut.terminalHistory.id: ShortcutChord(
+        LogicalKeyboardKey.keyR.keyId,
+        ShortcutChord.meta,
+      ),
+    }).validOverrides();
+    expect(
+      AppShortcutBindings(platform, custom).label(AppShortcut.terminalHistory),
+      '⌘R',
+    );
+  });
+
+  testWidgets('SSH 工具可搜索、清除、重新绑定及恢复，弹窗不会触发工具', (tester) async {
+    tester.view.physicalSize = const Size(1080, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repo = InMemorySettingsRepository();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(settingsRepository: repo),
+        platform: TargetPlatform.windows,
+      ),
+    );
+    await tester.pumpAndSettle();
+    openSettingsPage(tab: SettingsTab.shortcuts);
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('shortcut-reference-search'));
+    await tester.enterText(search, 'SSH 工具');
+    await tester.pumpAndSettle();
+    for (final command in AppShortcut.values.where((c) => c.isTool)) {
+      expect(
+        find.byKey(ValueKey('shortcut-edit-${command.id}')),
+        findsOneWidget,
+      );
+    }
+    await tester.enterText(search, '定时任务');
+    await tester.pumpAndSettle();
+    final edit = find.byKey(const ValueKey('shortcut-edit-terminal-crontab'));
+    final save = find.byKey(const ValueKey('shortcut-save'));
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altRight);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyQ, character: '@');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altRight);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('此组合键已由系统或其他内置操作保留。'), findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.keyP, [
+      LogicalKeyboardKey.controlLeft,
+      LogicalKeyboardKey.shiftLeft,
+    ]);
+    expect(find.text('此组合键已分配给「进程管理」。'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('shortcut-unbind')));
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(repo.shortcutOverrides['terminal-crontab']?.isUnbound, isTrue);
+    expect(
+      find.descendant(of: edit, matching: find.text('未绑定')),
+      findsOneWidget,
+    );
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await _press(tester, LogicalKeyboardKey.f8);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: edit, matching: find.text('F8')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('shortcut-reset-terminal-crontab')),
+    );
+    await tester.pumpAndSettle();
+    expect(repo.shortcutOverrides, isEmpty);
+    expect(
+      find.descendant(of: edit, matching: find.text('Ctrl + Shift + Y')),
+      findsOneWidget,
+    );
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
   testWidgets(
     '快捷键独立设置、录制冲突、立即生效及恢复',
     (tester) async {

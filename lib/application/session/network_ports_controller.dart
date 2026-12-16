@@ -170,12 +170,14 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
       NetworkPortsFilter.tcp => NetworkPortProtocol.tcp,
       NetworkPortsFilter.udp => NetworkPortProtocol.udp,
     };
-    return ports.filtered((term, selected), (rows) {
-      if (selected == null && term.isEmpty) return rows;
-      return rows.where(
-        (p) => (selected == null || p.protocol == selected) && p.matches(term),
-      );
-    });
+    return ports.filtered(
+      term,
+      selected == null && term.isEmpty
+          ? null
+          : (p) =>
+                (selected == null || p.protocol == selected) && p.matches(term),
+      options: selected,
+    );
   }
 
   /// 仅在点击结束时读取进程身份；不在端口轮询中遍历进程。

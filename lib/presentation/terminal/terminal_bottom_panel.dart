@@ -38,7 +38,6 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
   final _bottomPane = shadcn.AbsoluteResizablePaneController(0);
   late final AnimationController _expansion;
   bool _panelMounted = false;
-  bool _syncingLifecycle = false;
   double _target = 0;
   double _panelHeight = AppTheme.terminalQuickCommandsDefaultHeight;
   double? _preferredHeight;
@@ -63,41 +62,27 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
 
   void _animateHeight() {
     _bottomPane.size = _panelHeight * _fraction;
-    if (!_syncingLifecycle) setState(() {});
   }
 
-  void _onAnimationStatus(AnimationStatus _) {
-    if (!_syncingLifecycle && mounted) setState(() {});
-  }
-
-  void _syncAnimation({bool fromLifecycle = false}) {
+  void _syncAnimation() {
     if (_visible) _panelMounted = true;
     final target = _visible ? 1.0 : 0.0;
-    _syncingLifecycle = fromLifecycle;
-    try {
-      if (!_canExpand || MediaQuery.disableAnimationsOf(context)) {
-        _target = target;
-        _expansion.value = target;
-        _bottomPane.size = _panelHeight * _fraction;
-      } else if (_target != target) {
-        _target = target;
-        _expansion.animateTo(target);
-      }
-    } finally {
-      _syncingLifecycle = false;
+    if (!_canExpand || MediaQuery.disableAnimationsOf(context)) {
+      _target = target;
+      _expansion.value = target;
+    } else if (_target != target) {
+      _target = target;
+      _expansion.animateTo(target);
     }
   }
 
   @override
   void initState() {
     super.initState();
-    _expansion =
-        AnimationController(
-            vsync: this,
-            duration: AppTheme.sidebarTransitionDuration,
-          )
-          ..addListener(_animateHeight)
-          ..addStatusListener(_onAnimationStatus);
+    _expansion = AnimationController(
+      vsync: this,
+      duration: AppTheme.sidebarTransitionDuration,
+    )..addListener(_animateHeight);
     _preferredHeight = widget.preferredHeight;
     _syncHeight();
   }
@@ -105,7 +90,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncAnimation(fromLifecycle: true);
+    _syncAnimation();
   }
 
   @override
@@ -118,7 +103,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
         oldWidget.preferredHeight != widget.preferredHeight) {
       _syncHeight();
     }
-    _syncAnimation(fromLifecycle: true);
+    _syncAnimation();
   }
 
   @override
@@ -130,7 +115,15 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
   }
 
   @override
-  Widget build(BuildContext context) => shadcn.ResizablePanel.vertical(
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _expansion,
+    child: _panelMounted
+        ? widget.panelBuilder(context, _visible)
+        : const SizedBox.shrink(),
+    builder: (_, panel) => _resizable(panel!),
+  );
+
+  Widget _resizable(Widget panel) => shadcn.ResizablePanel.vertical(
     key: const ValueKey('terminal-bottom-panel-resizable'),
     dividerBuilder: (_) => SizedBox(
       height: _fraction,
@@ -194,9 +187,7 @@ class _TerminalBottomPanelState extends State<TerminalBottomPanel>
                           alignment: Alignment.topCenter,
                           minHeight: height,
                           maxHeight: height,
-                          child: _panelMounted
-                              ? widget.panelBuilder(context, _visible)
-                              : const SizedBox.shrink(),
+                          child: panel,
                         );
                       },
                     ),

@@ -104,7 +104,12 @@ class _CrontabPanelState
               ),
         body: controller == null
             ? panelMessage('连接未就绪，暂无定时任务'.tr)
-            : Obx(() => _body(controller)),
+            : Column(
+                children: [
+                  panelSearch('crontab', '搜索定时任务'.tr, '搜索命令或 cron 表达式'.tr),
+                  Expanded(child: Obx(() => _body(controller))),
+                ],
+              ),
       ),
     );
   }
@@ -119,83 +124,74 @@ class _CrontabPanelState
     }
     final jobs = controller.visibleJobs;
     final writable = controller.canEdit && widget.active;
-    return Column(
-      children: [
-        panelSearch('crontab', '搜索定时任务'.tr, '搜索命令或 cron 表达式'.tr),
-        Expanded(
-          child: ListView.builder(
-            key: const ValueKey('crontab-list'),
-            controller: listScroll,
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
-            itemCount: 1 + (jobs.isEmpty ? 1 : jobs.length),
-            itemBuilder: (context, index) {
-              if (index == 0) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+    return ListView.builder(
+      key: const ValueKey('crontab-list'),
+      controller: listScroll,
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
+      itemCount: 1 + (jobs.isEmpty ? 1 : jobs.length),
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Row(
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '${table.login}@${widget.hostname}',
-                              key: const ValueKey('crontab-target'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: panelSecondary,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            '共 @count 项'.trParams({'count': '${jobs.length}'}),
-                            key: const ValueKey('crontab-count'),
-                            style: panelSecondary,
-                          ),
-                        ],
+                    Expanded(
+                      child: Text(
+                        '${table.login}@${widget.hostname}',
+                        key: const ValueKey('crontab-target'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: panelSecondary,
                       ),
                     ),
-                    if (table.unparsedLines > 0)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Text(
-                          '另有 @count 行无法识别，保存时将原样保留'.trParams({
-                            'count': '${table.unparsedLines}',
-                          }),
-                          style: panelSecondary,
-                        ),
-                      ),
-                    if (error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Text(
-                          AppTranslations.error(error),
-                          key: const ValueKey('crontab-error'),
-                          style: panelSecondary.copyWith(
-                            color: StatusColors.failed,
-                          ),
-                        ),
-                      ),
-                    Obx(
-                      () => panelFeedback(
-                        controller,
-                        messageKey: const ValueKey('crontab-feedback'),
-                      ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '共 @count 项'.trParams({'count': '${jobs.length}'}),
+                      key: const ValueKey('crontab-count'),
+                      style: panelSecondary,
                     ),
                   ],
-                );
-              }
-              if (jobs.isEmpty) {
-                return panelMessage(
-                  table.jobs.isEmpty ? '暂无定时任务，点击右上角「+」新增'.tr : '没有匹配的定时任务'.tr,
-                );
-              }
-              final job = jobs[index - 1];
-              return _row(controller, job, writable);
-            },
-          ),
-        ),
-      ],
+                ),
+              ),
+              if (table.unparsedLines > 0)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '另有 @count 行无法识别，保存时将原样保留'.trParams({
+                      'count': '${table.unparsedLines}',
+                    }),
+                    style: panelSecondary,
+                  ),
+                ),
+              if (error != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    AppTranslations.error(error),
+                    key: const ValueKey('crontab-error'),
+                    style: panelSecondary.copyWith(color: StatusColors.failed),
+                  ),
+                ),
+              Obx(
+                () => panelFeedback(
+                  controller,
+                  messageKey: const ValueKey('crontab-feedback'),
+                ),
+              ),
+            ],
+          );
+        }
+        if (jobs.isEmpty) {
+          return panelMessage(
+            table.jobs.isEmpty ? '暂无定时任务，点击右上角「+」新增'.tr : '没有匹配的定时任务'.tr,
+          );
+        }
+        final job = jobs[index - 1];
+        return _row(controller, job, writable);
+      },
     );
   }
 
@@ -241,7 +237,13 @@ class _CrontabPanelState
                     key: ValueKey('crontab-delete-${job.lineNumber}'),
                     semanticLabel: '删除定时任务'.tr,
                     tooltip: '删除定时任务'.tr,
-                    icon: const AppIcon(AppIcons.trash2, size: 14),
+                    icon: AppIcon(
+                      AppIcons.trash2,
+                      size: 14,
+                      color: writable
+                          ? StatusColors.failed
+                          : AppTheme.terminalMutedForeground,
+                    ),
                     onPressed: writable
                         ? () => _open(controller, job: job, deleting: true)
                         : null,

@@ -20,6 +20,7 @@ import '../navigation/app_notice.dart';
 import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 import 'terminal_history_save_dialog.dart';
+import 'terminal_tool_header.dart';
 
 enum TerminalHistorySort { recent, frequent }
 
@@ -66,6 +67,7 @@ class TerminalHistoryPanel extends StatefulWidget {
 
 class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   static final _cache = Expando<_HistoryCache>();
+  static final _pending = Expando<Future<TerminalHistorySnapshot>>();
   static final _whitespace = RegExp(r'\s+');
   static const _pageStep = 8;
 
@@ -84,6 +86,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   TerminalHistorySort _sort = TerminalHistorySort.recent;
   List<String> _tokens = const [];
   List<_IndexedHistoryEntry> _indexedEntries = const [];
+  List<_IndexedHistoryEntry>? _frequent;
   List<TerminalHistoryEntry> _filtered = const [];
   ({PhysicalKeyboardKey key, bool execute})? _pendingEnter;
   bool _savingDialog = false;
@@ -122,6 +125,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   }
 
   Future<void> _load({bool fromLifecycle = false}) async {
+    if (_loading) return;
     final source = widget.source;
     final requestId = ++_requestId;
     if (source == null) {
@@ -151,8 +155,10 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
       setState(start);
     }
     try {
-      final snapshot = await Future.sync(source.readTerminalHistory)
-          .timeout(const Duration(seconds: 5));
+      final snapshot = await (_pending[source] ??=
+          Future.sync(source.readTerminalHistory)
+              .timeout(const Duration(seconds: 5))
+              .whenComplete(() => _pending[source] = null));
       final now = DateTime.now();
       _cache[source] = _HistoryCache(snapshot, now);
       if (!mounted ||
@@ -186,6 +192,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   }
 
   void _rebuildIndex({required bool resetSelection}) {
+    _frequent = null;
     final entries = _snapshot?.entries ?? const <TerminalHistoryEntry>[];
     _indexedEntries = [
       for (var i = 0; i < entries.length; i++)
@@ -199,19 +206,22 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   }
 
   void _recomputeFiltered({required bool resetSelection}) {
-    final matched = <_IndexedHistoryEntry>[
-      for (final item in _indexedEntries)
-        if (_tokens.isEmpty || _tokens.every(item.lower.contains)) item,
-    ];
-    if (_sort == TerminalHistorySort.frequent) {
-      matched.sort((a, b) {
-        final countCompare = b.entry.count.compareTo(a.entry.count);
-        return countCompare != 0
-            ? countCompare
-            : a.recencyOrder.compareTo(b.recencyOrder);
-      });
+    if (_sort == TerminalHistorySort.frequent && _frequent == null) {
+      _frequent = [..._indexedEntries]
+        ..sort((a, b) {
+          final countCompare = b.entry.count.compareTo(a.entry.count);
+          return countCompare != 0
+              ? countCompare
+              : a.recencyOrder.compareTo(b.recencyOrder);
+        });
     }
-    _filtered = [for (final item in matched) item.entry];
+    final ordered = _sort == TerminalHistorySort.frequent
+        ? _frequent!
+        : _indexedEntries;
+    _filtered = [
+      for (final item in ordered)
+        if (_tokens.isEmpty || _tokens.every(item.lower.contains)) item.entry,
+    ];
     if (_filtered.isEmpty || resetSelection) {
       _selectedIndex.value = null;
     } else if (_selectedIndex.value case final current?) {
@@ -407,6 +417,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
     final keyboard = HardwareKeyboard.instance;
     final ctrlOnly =
         keyboard.isControlPressed &&
+        !keyboard.isShiftPressed &&
         !keyboard.isMetaPressed &&
         !keyboard.isAltPressed;
     switch (event.logicalKey) {
@@ -598,95 +609,76 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   Widget _header({
     required bool hasSource,
     required TerminalHistorySnapshot? snapshot,
-  }) => SizedBox(
-    height: 44,
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-      child: Row(
-        children: [
-          const AppIcon(
-            AppIcons.history,
-            size: 15,
-            color: AppTheme.serverStatusCpuColor,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (_, constraints) {
-                final shell = snapshot?.shell;
-                final updated = _updatedAt;
-                final showShell =
-                    shell != null &&
-                    shell.isNotEmpty &&
-                    constraints.maxWidth >= 120;
-                final showUpdated =
-                    updated != null && constraints.maxWidth >= 190;
-                return Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        '命令历史'.tr,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    if (showShell) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        key: const ValueKey('terminal-history-shell'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppTheme.terminalControlBackground,
-                          border: Border.all(color: AppTheme.terminalBorder),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          shell == 'powershell' ? 'pwsh' : shell,
-                          style: shadcn.Theme.of(context).typography.mono
-                              .copyWith(
-                                fontSize: 10,
-                                color: AppTheme.terminalMutedForeground,
-                              ),
-                        ),
-                      ),
-                    ],
-                    if (showUpdated) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        _formatTime(updated),
-                        key: const ValueKey('terminal-history-updated'),
-                        maxLines: 1,
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: AppTheme.terminalMutedForeground,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ],
-                  ],
-                );
-              },
+  }) => TerminalToolHeader(
+    id: 'terminal-history',
+    icon: AppIcons.history,
+    onClose: widget.onTogglePanel,
+    closeLabel: '折叠命令历史'.tr,
+    heading: LayoutBuilder(
+      builder: (_, constraints) {
+        final shell = snapshot?.shell;
+        final updated = _updatedAt;
+        final showShell =
+            shell != null && shell.isNotEmpty && constraints.maxWidth >= 120;
+        final showUpdated = updated != null && constraints.maxWidth >= 190;
+        return Row(
+          children: [
+            Flexible(
+              child: Text(
+                '命令历史'.tr,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
-          ),
-          AppIconButton(
-            key: const ValueKey('terminal-history-refresh'),
-            semanticLabel: '刷新命令历史'.tr,
-            tooltip: '刷新命令历史'.tr,
-            icon: AppIcon.refresh(loading: _loading, size: 15),
-            onPressed: widget.active && hasSource && !_loading
-                ? _refresh
-                : null,
-          ),
-        ],
-      ),
+            if (showShell) ...[
+              const SizedBox(width: 6),
+              Container(
+                key: const ValueKey('terminal-history-shell'),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: AppTheme.terminalControlBackground,
+                  border: Border.all(color: AppTheme.terminalBorder),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  shell == 'powershell' ? 'pwsh' : shell,
+                  style: shadcn.Theme.of(context).typography.mono.copyWith(
+                    fontSize: 10,
+                    color: AppTheme.terminalMutedForeground,
+                  ),
+                ),
+              ),
+            ],
+            if (showUpdated) ...[
+              const SizedBox(width: 6),
+              Text(
+                _formatTime(updated),
+                key: const ValueKey('terminal-history-updated'),
+                maxLines: 1,
+                style: const TextStyle(
+                  fontSize: 10,
+                  color: AppTheme.terminalMutedForeground,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     ),
+    actions: [
+      AppIconButton(
+        key: const ValueKey('terminal-history-refresh'),
+        semanticLabel: '刷新命令历史'.tr,
+        tooltip: '刷新命令历史'.tr,
+        icon: AppIcon.refresh(loading: _loading, size: 15),
+        onPressed: widget.active && hasSource && !_loading ? _refresh : null,
+      ),
+    ],
   );
 
   Widget _filterBar(int totalCount) => Padding(

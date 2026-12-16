@@ -7,6 +7,10 @@ class ShortcutChord {
   static const shift = 4;
   static const meta = 8;
 
+  /// Explicitly disabled. An absent override restores the platform default.
+  static const unbound = ShortcutChord(0, 0);
+  bool get isUnbound => keyId == 0 && modifiers == 0 && physicalKey == null;
+
   final int keyId;
   final int modifiers;
 
@@ -18,14 +22,13 @@ class ShortcutChord {
   bool sameTrigger(ShortcutChord other) =>
       keyId == other.keyId && modifiers == other.modifiers;
 
-  Map<String, Object> toJson() => {
-    'key': keyId,
-    'modifiers': modifiers,
-    'physicalKey': ?physicalKey,
-  };
+  Map<String, Object> toJson() => isUnbound
+      ? {'unbound': true}
+      : {'key': keyId, 'modifiers': modifiers, 'physicalKey': ?physicalKey};
 
   static ShortcutChord? fromJson(Object? json) {
     if (json is! Map<String, dynamic>) return null;
+    if (json.length == 1 && json['unbound'] == true) return unbound;
     final Object? key = json['key'];
     final Object? modifiers = json['modifiers'];
     final Object? physicalKey = json['physicalKey'];

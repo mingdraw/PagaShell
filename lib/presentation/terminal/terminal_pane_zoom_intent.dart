@@ -1,5 +1,7 @@
 import 'package:flutter/widgets.dart';
 
+import '../../application/settings/app_shortcuts.dart';
+
 class TerminalPaneZoomIntent extends Intent {
   const TerminalPaneZoomIntent();
 }
@@ -10,6 +12,8 @@ class TerminalPaneCycleIntent extends Intent {
   final int direction;
 }
 
-class TerminalHistoryToggleIntent extends Intent {
-  const TerminalHistoryToggleIntent();
+class TerminalToolIntent extends Intent {
+  const TerminalToolIntent(this.command);
+
+  final AppShortcut command;
 }

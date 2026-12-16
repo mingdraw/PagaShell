@@ -37,6 +37,8 @@ import 'terminal_history_panel.dart';
 import 'terminal_pane_zoom_intent.dart';
 import 'terminal_recording.dart';
 import 'terminal_side_panel.dart';
+import 'terminal_tool_header.dart';
+import 'terminal_tool_strip.dart';
 
 typedef _InspectorSelection = ({
   String hostId,
@@ -61,7 +63,7 @@ class TerminalTabWorkspace extends StatefulWidget {
   final bool active;
   final Widget Function(Session session, bool selected, bool zoomed)
   paneBuilder;
-  final ValueChanged<String>? onFocusSession;
+  final void Function(String sessionId, {bool reveal})? onFocusSession;
 
   @override
   State<TerminalTabWorkspace> createState() => _TerminalTabWorkspaceState();
@@ -69,9 +71,10 @@ class TerminalTabWorkspace extends StatefulWidget {
 
 class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   final _splitKeys = <String, GlobalKey>{};
-  final _mountedPanels = <(String, TerminalSidePanelKind)>{};
+  final _mountedPanels = <(String, TerminalSidePanelKind), FocusNode>{};
   final _sidePanelKey = GlobalKey<TerminalSidePanelState>();
   final _historySearchFocus = FocusNode(debugLabel: 'Terminal history search');
+  final _quickSearchFocus = FocusNode(debugLabel: 'Quick commands search');
   bool _historyMounted = false;
   String? _zoomed;
   bool _quickCommandsExpanded = false;
@@ -80,6 +83,10 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   @override
   void dispose() {
     _historySearchFocus.dispose();
+    _quickSearchFocus.dispose();
+    for (final node in _mountedPanels.values) {
+      node.dispose();
+    }
     super.dispose();
   }
 
@@ -103,7 +110,11 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     visit(widget.tab.layout);
     _splitKeys.removeWhere((id, _) => !live.contains(id));
     final hostIds = {for (final session in widget.sessions) session.host.id};
-    _mountedPanels.removeWhere((entry) => !hostIds.contains(entry.$1));
+    _mountedPanels.removeWhere((entry, focus) {
+      if (hostIds.contains(entry.$1)) return false;
+      focus.dispose();
+      return true;
+    });
     if (_inspector case final details?) {
       final selected = widget.sessions.firstWhere(
         (session) => session.id == widget.tab.selectedSessionId,
@@ -424,9 +435,6 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       TerminalPaneCycleIntent: CallbackAction<TerminalPaneCycleIntent>(
         onInvoke: (intent) => _cyclePane(intent.direction),
       ),
-      TerminalHistoryToggleIntent: CallbackAction<TerminalHistoryToggleIntent>(
-        onInvoke: (_) => _toggleHistoryShortcut(),
-      ),
     },
     child: shadcn.Theme(
       data: AppTheme.terminalTheme(context),
@@ -447,10 +455,52 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     ),
   );
 
-  void _toggleQuickCommands(String selectedSessionId) {
+  void _toggleQuickCommands(String selectedSessionId, {bool keyboard = false}) {
     final next = !_quickCommandsExpanded;
     setState(() => _quickCommandsExpanded = next);
     if (!next) widget.onFocusSession?.call(selectedSessionId);
+    if (next && keyboard) _focusSearch(selectedSessionId);
+  }
+
+  void _focusSearch(String sessionId, [TerminalSidePanelKind? kind]) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !widget.active ||
+          widget.tab.selectedSessionId != sessionId) {
+        return;
+      }
+      final selected = widget.sessions.firstWhere((s) => s.id == sessionId);
+      if (kind == null
+          ? !_quickCommandsExpanded
+          : _sidePanelKey.currentState?.visiblePanel != kind) {
+        return;
+      }
+      final node = switch (kind) {
+        null => _quickSearchFocus,
+        TerminalSidePanelKind.history => _historySearchFocus,
+        _ => _mountedPanels[(selected.host.id, kind)],
+      };
+      if (node?.context != null && node!.canRequestFocus) {
+        node.requestFocus();
+      } else {
+        widget.onFocusSession?.call(sessionId);
+      }
+    });
+  }
+
+  void _togglePanel(
+    Session selected,
+    TerminalSidePanelKind kind, {
+    bool keyboard = false,
+  }) {
+    final side = _sidePanelKey.currentState;
+    if (side == null || !side.canExpand) return;
+    final opened = side.toggle(kind);
+    if (!opened || kind == TerminalSidePanelKind.status) {
+      widget.onFocusSession?.call(selected.id);
+    } else if (keyboard || kind == TerminalSidePanelKind.history) {
+      _focusSearch(selected.id, kind);
+    }
   }
 
   void _insertTerminalText(
@@ -470,7 +520,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     );
     switch (result) {
       case TerminalInsertResult.inserted:
-        widget.onFocusSession?.call(selected.id);
+        widget.onFocusSession?.call(selected.id, reveal: true);
       case TerminalInsertResult.unavailable:
         AppNotice.error(syncing ? '同步窗格不可用，请检查后重试' : '当前终端未就绪，无法填入指令');
       case TerminalInsertResult.requiresBracketedPaste:
@@ -483,67 +533,6 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         AppNotice.error('文本为空或包含终端控制字符，无法填入');
     }
   }
-
-  bool _toggleHistoryShortcut() {
-    if (!widget.active) return false;
-    final selected = widget.sessions.firstWhereOrNull(
-      (session) => session.id == widget.tab.selectedSessionId,
-    );
-    if (selected == null || selected.kind == SessionKind.containerTerminal) {
-      return false;
-    }
-    final sidePanel = _sidePanelKey.currentState;
-    if (sidePanel == null) return false;
-    final controller = Get.find<SessionController>();
-    final visible = sidePanel.visiblePanel == TerminalSidePanelKind.history;
-    if (!visible && controller.terminalHistorySource(selected.id) == null) {
-      return false;
-    }
-    return _toggleHistoryPanel(selected);
-  }
-
-  bool _toggleHistoryPanel(Session selected) {
-    final sidePanel = _sidePanelKey.currentState;
-    if (sidePanel == null) return false;
-    final opened = sidePanel.toggle(TerminalSidePanelKind.history);
-    if (opened) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && widget.active) {
-          _historySearchFocus.requestFocus();
-        }
-      });
-    } else {
-      widget.onFocusSession?.call(selected.id);
-    }
-    return true;
-  }
-
-  Widget _historyButton(
-    SessionController controller,
-    Session selected, {
-    required bool visible,
-    required bool canExpand,
-  }) => ShortcutBindingBuilder(
-    builder: (bindings) {
-      final keys = bindings.label(AppShortcut.terminalHistory);
-      final tooltip = keys.isEmpty
-          ? '命令历史'.tr
-          : '命令历史 (@keys)'.trParams({'keys': keys});
-      return _toolbarButton(
-        name: 'toolbar-history',
-        label: (visible ? '折叠命令历史' : '展开命令历史').tr,
-        tooltip: tooltip,
-        icon: AppIcons.history,
-        selected: visible,
-        onPressed:
-            canExpand &&
-                (visible ||
-                    controller.terminalHistorySource(selected.id) != null)
-            ? () => _toggleHistoryPanel(selected)
-            : null,
-      );
-    },
-  );
 
   Widget _terminalHistoryPanel(
     SessionController controller,
@@ -592,25 +581,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
           }
         },
         onFocusTerminal: () => widget.onFocusSession?.call(selected.id),
-        onTogglePanel: () => _toggleHistoryPanel(selected),
+        onTogglePanel: () =>
+            _togglePanel(selected, TerminalSidePanelKind.history),
       ),
-    );
-  }
-
-  Widget _quickCommandsButton({
-    required bool canExpand,
-    required String selectedSessionId,
-  }) {
-    final visible = _quickCommandsExpanded && canExpand;
-    return _toolbarButton(
-      name: 'toolbar-quick-commands',
-      label: (visible ? '收起常用指令' : '展开常用指令').tr,
-      tooltip: '常用指令'.tr,
-      selected: visible,
-      onPressed: canExpand
-          ? () => _toggleQuickCommands(selectedSessionId)
-          : null,
-      icon: AppIcons.quickCommands,
     );
   }
 
@@ -626,16 +599,18 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     onResizeEnd: (height) => _savePanelSize(height, bottom: true),
     expanded: _quickCommandsExpanded,
     terminal: _panes(sessions),
-    panelBuilder: (context, visible) => QuickCommandsPanel(
-      targetLabel: widget.sessions.length > 1 ? _displayTitle(selected) : null,
-      onSelectCommand: (command) =>
-          _insertTerminalText(controller, selected, command.command),
-      onClose: () {
-        if (_quickCommandsExpanded) {
-          setState(() => _quickCommandsExpanded = false);
-        }
-        widget.onFocusSession?.call(selected.id);
-      },
+    panelBuilder: (context, visible) => TerminalToolScope(
+      searchFocus: _quickSearchFocus,
+      onFocusTerminal: () => widget.onFocusSession?.call(selected.id),
+      onClose: () => _toggleQuickCommands(selected.id),
+      child: QuickCommandsPanel(
+        targetLabel: widget.sessions.length > 1
+            ? _displayTitle(selected)
+            : null,
+        onSelectCommand: (command) =>
+            _insertTerminalText(controller, selected, command.command),
+        onClose: () => _toggleQuickCommands(selected.id),
+      ),
     ),
   );
 
@@ -675,220 +650,266 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     };
     final selected = sessions[widget.tab.selectedSessionId]!;
     final controller = Get.find<SessionController>();
-    if (selected.kind == SessionKind.containerTerminal) {
-      return LayoutBuilder(
-        builder: (context, constraints) {
-          final contentHeight = math.max(
-            0.0,
-            constraints.maxHeight - AppTheme.terminalToolbarHeight,
-          );
-          final canExpandBottom = TerminalBottomPanel.canExpandForHeight(
-            contentHeight,
-          );
-          return Column(
-            children: [
-              _toolbar(selected, palette, [
-                ..._splitButtons(controller, selected),
-                ..._recordingButtons(controller, selected),
-                _toolbarDivider(palette),
-                _quickCommandsButton(
-                  canExpand: canExpandBottom,
-                  selectedSessionId: selected.id,
-                ),
-              ]),
-              Expanded(
-                child: _terminalWithBottomPanel(
-                  controller,
-                  selected,
-                  sessions,
-                  contentHeight,
-                  bottomHeight,
-                ),
-              ),
-            ],
-          );
-        },
-      );
-    }
-    final ssh = selected.kind == SessionKind.terminal && selected.host.isSsh;
-    final tabId = widget.tab.id;
-    final statusSource = ssh ? controller.serverStatusSource(tabId) : null;
-    final processSource = ssh ? controller.processManagerSource(tabId) : null;
-    final dockerSource = ssh ? controller.dockerManagerSource(tabId) : null;
-    final portsSource = ssh ? controller.networkPortsSource(tabId) : null;
-    final firewallSource = ssh ? controller.firewallSource(tabId) : null;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final contentHeight = math.max(
+        final height = math.max(
           0.0,
           constraints.maxHeight - AppTheme.terminalToolbarHeight,
         );
-        final canExpandBottom = TerminalBottomPanel.canExpandForHeight(
-          contentHeight,
+        final canExpandBottom = TerminalBottomPanel.canExpandForHeight(height);
+        final terminal = _terminalWithBottomPanel(
+          controller,
+          selected,
+          sessions,
+          height,
+          bottomHeight,
         );
-        return TerminalSidePanel(
-          key: _sidePanelKey,
-          availableWidth: constraints.maxWidth,
-          availableHeight: contentHeight,
-          preferredWidth: sideWidth,
-          details: _buildInspector(),
-          onPanelChanged: _closeInspector,
-          onResizeEnd: (width) => _savePanelSize(width, bottom: false),
-          panelBuilder: (context, panel, visible) =>
-              _sidePanelContents(controller, selected, panel, visible),
-          toolbarBuilder: (context, panel, canExpand, toggle) => _toolbar(
+        Widget toolbar(TerminalSidePanelKind? panel, bool canExpand) => Obx(
+          () => _toolbar(
             selected,
             palette,
-            [
-              ..._splitButtons(controller, selected),
-              ..._recordingButtons(controller, selected),
-              _toolbarDivider(palette),
-              if (ssh) ...[
-                _toolbarButton(
-                  name: 'open-sftp',
-                  label: '文件传输'.tr,
-                  onPressed: controller.canOpenFileTransfer(selected.id)
-                      ? () =>
-                            unawaited(controller.openFileTransfer(selected.id))
-                      : null,
-                  icon: AppIcons.folderOpen,
-                ),
-                const SizedBox(width: 4),
-              ],
-              _quickCommandsButton(
-                canExpand: canExpandBottom,
-                selectedSessionId: selected.id,
-              ),
-              const SizedBox(width: 4),
-              if (!selected.isTelnet)
-                _historyButton(
+            _tools(controller, selected, panel, canExpand, canExpandBottom),
+          ),
+        );
+        return Actions(
+          actions: {
+            TerminalToolIntent: CallbackAction<TerminalToolIntent>(
+              onInvoke: (intent) {
+                if (!widget.active ||
+                    controller.activeSessionId.value != selected.id) {
+                  return false;
+                }
+                final side = _sidePanelKey.currentState;
+                final tool = _tools(
                   controller,
                   selected,
-                  visible: panel == TerminalSidePanelKind.history,
-                  canExpand: canExpand,
+                  side?.visiblePanel,
+                  side?.canExpand ?? false,
+                  canExpandBottom,
+                  keyboard: true,
+                ).firstWhereOrNull((item) => item.command == intent.command);
+                if (tool == null) return false;
+                // A disabled button still owns its shortcut while connecting.
+                tool.onPressed?.call();
+                return true;
+              },
+            ),
+          },
+          child: selected.kind == SessionKind.containerTerminal
+              ? Column(
+                  children: [
+                    toolbar(null, false),
+                    Expanded(child: terminal),
+                  ],
+                )
+              : TerminalSidePanel(
+                  key: _sidePanelKey,
+                  availableWidth: constraints.maxWidth,
+                  availableHeight: height,
+                  preferredWidth: sideWidth,
+                  details: _buildInspector(),
+                  onPanelChanged: _closeInspector,
+                  onResizeEnd: (width) => _savePanelSize(width, bottom: false),
+                  panelBuilder: (_, panel, visible) =>
+                      _sidePanelContents(controller, selected, panel, visible),
+                  toolbarBuilder: (_, panel, canExpand, _) =>
+                      toolbar(panel, canExpand),
+                  terminal: terminal,
                 ),
-              if (ssh) ...[
-                _toolbarDivider(palette),
-                _toolbarButton(
-                  name: 'toolbar-docker',
-                  label:
-                      (panel == TerminalSidePanelKind.docker
-                              ? '折叠 Docker 管理'
-                              : '展开 Docker 管理')
-                          .tr,
-                  tooltip: 'Docker 管理'.tr,
-                  selected: panel == TerminalSidePanelKind.docker,
-                  onPressed:
-                      canExpand &&
-                          (dockerSource != null ||
-                              panel == TerminalSidePanelKind.docker)
-                      ? () => toggle(TerminalSidePanelKind.docker)
-                      : null,
-                  icon: AppIcons.container,
-                ),
-                const SizedBox(width: 4),
-                _toolbarButton(
-                  name: 'toolbar-processes',
-                  label:
-                      (panel == TerminalSidePanelKind.processes
-                              ? '折叠进程管理'
-                              : '展开进程管理')
-                          .tr,
-                  tooltip: '进程管理'.tr,
-                  selected: panel == TerminalSidePanelKind.processes,
-                  onPressed:
-                      canExpand &&
-                          (processSource != null ||
-                              panel == TerminalSidePanelKind.processes)
-                      ? () => toggle(TerminalSidePanelKind.processes)
-                      : null,
-                  icon: AppIcons.processes,
-                ),
-                const SizedBox(width: 4),
-                _toolbarButton(
-                  name: 'toolbar-network-ports',
-                  label:
-                      (panel == TerminalSidePanelKind.networkPorts
-                              ? '折叠网络端口'
-                              : '展开网络端口')
-                          .tr,
-                  tooltip: '网络端口'.tr,
-                  selected: panel == TerminalSidePanelKind.networkPorts,
-                  onPressed:
-                      canExpand &&
-                          (portsSource != null ||
-                              panel == TerminalSidePanelKind.networkPorts)
-                      ? () => toggle(TerminalSidePanelKind.networkPorts)
-                      : null,
-                  icon: AppIcons.networkPorts,
-                ),
-                const SizedBox(width: 4),
-                _toolbarButton(
-                  name: 'toolbar-firewall',
-                  label:
-                      (panel == TerminalSidePanelKind.firewall
-                              ? '折叠防火墙'
-                              : '展开防火墙')
-                          .tr,
-                  tooltip: '防火墙'.tr,
-                  selected: panel == TerminalSidePanelKind.firewall,
-                  onPressed:
-                      canExpand &&
-                          (firewallSource != null ||
-                              panel == TerminalSidePanelKind.firewall)
-                      ? () => toggle(TerminalSidePanelKind.firewall)
-                      : null,
-                  icon: AppIcons.firewall,
-                ),
-                const SizedBox(width: 4),
-                _toolbarButton(
-                  name: 'toolbar-crontab',
-                  label:
-                      (panel == TerminalSidePanelKind.crontab
-                              ? '折叠定时任务'
-                              : '展开定时任务')
-                          .tr,
-                  tooltip: '定时任务'.tr,
-                  selected: panel == TerminalSidePanelKind.crontab,
-                  onPressed:
-                      canExpand &&
-                          (_crontabSource(selected) != null ||
-                              panel == TerminalSidePanelKind.crontab)
-                      ? () => toggle(TerminalSidePanelKind.crontab)
-                      : null,
-                  icon: AppIcons.calendarClock,
-                ),
-                const SizedBox(width: 4),
-                _toolbarButton(
-                  name: 'toolbar-status',
-                  label:
-                      (panel == TerminalSidePanelKind.status
-                              ? '折叠服务状态'
-                              : '展开服务状态')
-                          .tr,
-                  tooltip: '服务状态'.tr,
-                  selected: panel == TerminalSidePanelKind.status,
-                  onPressed:
-                      canExpand &&
-                          (statusSource != null ||
-                              panel == TerminalSidePanelKind.status)
-                      ? () => toggle(TerminalSidePanelKind.status)
-                      : null,
-                  icon: AppIcons.statusOverview,
-                ),
-              ],
-            ],
-          ),
-          terminal: _terminalWithBottomPanel(
-            controller,
-            selected,
-            sessions,
-            contentHeight,
-            bottomHeight,
-          ),
         );
       },
     );
+  }
+
+  List<TerminalTool> _tools(
+    SessionController controller,
+    Session selected,
+    TerminalSidePanelKind? panel,
+    bool canExpand,
+    bool canExpandBottom, {
+    bool keyboard = false,
+  }) {
+    final tabId = widget.tab.id;
+    final ssh = selected.kind == SessionKind.terminal && selected.host.isSsh;
+    final synced = controller.isInputSyncEnabled(tabId);
+    final canSplit = controller.canSplitTerminal(selected.id);
+    final recording = controller.isRecording(selected.id);
+    final quick = _quickCommandsExpanded && canExpandBottom;
+    TerminalTool side(
+      TerminalSidePanelKind kind,
+      AppShortcut command,
+      String name,
+      AppIcons icon,
+      String expand,
+      String collapse,
+      Object? source, {
+      bool divider = false,
+    }) {
+      final visible = panel == kind;
+      return TerminalTool(
+        command,
+        'toolbar-$name',
+        icon,
+        canExpand && (visible || source != null)
+            ? () => _togglePanel(selected, kind, keyboard: keyboard)
+            : null,
+        label: (visible ? collapse : expand).tr,
+        tooltip: kind == TerminalSidePanelKind.history
+            ? '命令历史'.tr
+            : command.label.tr,
+        selected: visible,
+        divider: divider,
+      );
+    }
+
+    return [
+      TerminalTool(
+        AppShortcut.splitHorizontal,
+        'split-horizontal',
+        AppIcons.columns2,
+        canSplit
+            ? () => unawaited(
+                controller.splitTerminal(
+                  selected.id,
+                  SessionSplitAxis.horizontal,
+                ),
+              )
+            : null,
+      ),
+      TerminalTool(
+        AppShortcut.splitVertical,
+        'split-vertical',
+        AppIcons.rows2,
+        canSplit
+            ? () => unawaited(
+                controller.splitTerminal(
+                  selected.id,
+                  SessionSplitAxis.vertical,
+                ),
+              )
+            : null,
+      ),
+      if (widget.sessions.length > 1)
+        TerminalTool(
+          AppShortcut.inputSync,
+          'input-sync',
+          AppIcons.arrowLeftRight,
+          _zoomed == null && (synced || controller.canSyncInput(tabId))
+              ? () => controller.toggleInputSync(tabId)
+              : null,
+          label:
+              (_zoomed != null
+                      ? '还原分屏后可同步输入'
+                      : synced
+                      ? '同步输入中（点击关闭）'
+                      : '同步输入到此页签的所有窗格')
+                  .tr,
+          selected: synced,
+          accent: synced ? StatusColors.connecting : null,
+        ),
+      if (controller.canRecord(selected))
+        TerminalTool(
+          AppShortcut.recording,
+          'record',
+          recording ? AppIcons.square : AppIcons.record,
+          controller.changingRecording(selected.id)
+              ? null
+              : () => unawaited(toggleRecording(controller, selected)),
+          label: (recording ? '停止录制' : '录制当前窗格').tr,
+          selected: recording,
+          accent: recording ? StatusColors.failed : null,
+        ),
+      if (ssh)
+        TerminalTool(
+          AppShortcut.fileTransfer,
+          'open-sftp',
+          AppIcons.folderOpen,
+          controller.canOpenFileTransfer(selected.id)
+              ? () => unawaited(controller.openFileTransfer(selected.id))
+              : null,
+          label: '文件传输'.tr,
+          divider: true,
+        ),
+      TerminalTool(
+        AppShortcut.quickCommands,
+        'toolbar-quick-commands',
+        AppIcons.quickCommands,
+        canExpandBottom
+            ? () => _toggleQuickCommands(selected.id, keyboard: keyboard)
+            : null,
+        label: (quick ? '收起常用指令' : '展开常用指令').tr,
+        tooltip: '常用指令'.tr,
+        selected: quick,
+        divider: !ssh,
+      ),
+      if (selected.kind != SessionKind.containerTerminal && !selected.isTelnet)
+        side(
+          TerminalSidePanelKind.history,
+          AppShortcut.terminalHistory,
+          'history',
+          AppIcons.history,
+          '展开命令历史',
+          '折叠命令历史',
+          controller.terminalHistorySource(selected.id),
+        ),
+      if (ssh) ...[
+        side(
+          TerminalSidePanelKind.docker,
+          AppShortcut.docker,
+          'docker',
+          AppIcons.container,
+          '展开 Docker 管理',
+          '折叠 Docker 管理',
+          controller.dockerManagerSource(tabId),
+          divider: true,
+        ),
+        side(
+          TerminalSidePanelKind.processes,
+          AppShortcut.processes,
+          'processes',
+          AppIcons.processes,
+          '展开进程管理',
+          '折叠进程管理',
+          controller.processManagerSource(tabId),
+        ),
+        side(
+          TerminalSidePanelKind.networkPorts,
+          AppShortcut.networkPorts,
+          'network-ports',
+          AppIcons.networkPorts,
+          '展开网络端口',
+          '折叠网络端口',
+          controller.networkPortsSource(tabId),
+        ),
+        side(
+          TerminalSidePanelKind.firewall,
+          AppShortcut.firewall,
+          'firewall',
+          AppIcons.firewall,
+          '展开防火墙',
+          '折叠防火墙',
+          controller.firewallSource(tabId),
+        ),
+        side(
+          TerminalSidePanelKind.crontab,
+          AppShortcut.crontab,
+          'crontab',
+          AppIcons.calendarClock,
+          '展开定时任务',
+          '折叠定时任务',
+          _crontabSource(selected),
+        ),
+        side(
+          TerminalSidePanelKind.status,
+          AppShortcut.serverStatus,
+          'status',
+          AppIcons.statusOverview,
+          '展开服务状态',
+          '折叠服务状态',
+          controller.serverStatusSource(tabId),
+        ),
+      ],
+    ];
   }
 
   Widget _sidePanelContents(
@@ -964,9 +985,81 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     final tabId = widget.tab.id;
     final hostId = session.host.id;
     final active = widget.active && visible;
-    if (visible && panel != null) _mountedPanels.add((hostId, panel));
-    bool mounted(TerminalSidePanelKind kind) =>
-        _mountedPanels.contains((hostId, kind));
+    if (visible && panel != null) {
+      _mountedPanels.putIfAbsent((
+        hostId,
+        panel,
+      ), () => FocusNode(debugLabel: panel.name));
+    }
+    Widget buildPanel(TerminalSidePanelKind kind) {
+      final focus = _mountedPanels[(hostId, kind)];
+      if (focus == null) return const SizedBox.shrink();
+      final enabled = active && panel == kind;
+      void inspect(Object source, OperationsDetailsBuilder build) =>
+          _showDetails(hostId, kind, source, build);
+
+      final child = switch (kind) {
+        TerminalSidePanelKind.status => ServerStatusPanel(
+          source: controller.serverStatusSource(tabId, hostId: hostId),
+          sourceUnavailableMessage: session.phase == SessionPhase.ready
+              ? null
+              : (session.phase.isBusy ? '连接建立后将显示服务状态' : '连接未就绪，暂无服务状态').tr,
+          active: enabled,
+        ),
+        TerminalSidePanelKind.processes => ProcessManagerPanel(
+          selectedHost: selectedHost,
+          onShowDetails: inspect,
+          source: controller.processManagerSource(tabId, hostId: hostId),
+          active: enabled,
+        ),
+        TerminalSidePanelKind.docker => DockerManagerPanel(
+          selectedHost: selectedHost,
+          onShowDetails: inspect,
+          source: controller.dockerManagerSource(tabId, hostId: hostId),
+          // A retained inspector may build before this list on reactivation.
+          onOpenLogs: controller.canOpenDockerLogs(session.id)
+              ? (resource) async {
+                  await controller.openDockerLogs(session.id, resource);
+                }
+              : null,
+          onOpenTerminal: controller.canOpenDockerTerminal(session.id)
+              ? (resource) async {
+                  await controller.openDockerTerminal(session.id, resource);
+                }
+              : null,
+          active: enabled,
+        ),
+        TerminalSidePanelKind.networkPorts => NetworkPortsPanel(
+          selectedHost: selectedHost,
+          onShowDetails: inspect,
+          source: controller.networkPortsSource(tabId, hostId: hostId),
+          hostname: session.host.hostname,
+          active: enabled,
+        ),
+        TerminalSidePanelKind.firewall => FirewallPanel(
+          source: controller.firewallSource(tabId, hostId: hostId),
+          active: enabled,
+        ),
+        TerminalSidePanelKind.crontab => CrontabPanel(
+          key: ObjectKey(session.engineSession),
+          source: _crontabSource(session),
+          hostname: session.host.copyWith(username: '').address,
+          active: enabled,
+          isCurrent: () =>
+              controller.boundSession(session) != null &&
+              controller.activeSessionId.value == session.id,
+        ),
+        // History is per login session, outside this per-host stack.
+        TerminalSidePanelKind.history => const SizedBox.shrink(),
+      };
+      return TerminalToolScope(
+        searchFocus: focus,
+        onClose: () => _togglePanel(session, kind),
+        onFocusTerminal: () => widget.onFocusSession?.call(session.id),
+        child: ExcludeFocus(excluding: !enabled, child: child),
+      );
+    }
+
     return ExcludeFocus(
       key: ValueKey(hostId),
       excluding: !active,
@@ -996,115 +1089,8 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
               index: panel?.index,
               sizing: StackFit.expand,
               children: [
-                mounted(TerminalSidePanelKind.status)
-                    ? ServerStatusPanel(
-                        source: controller.serverStatusSource(
-                          tabId,
-                          hostId: hostId,
-                        ),
-                        sourceUnavailableMessage:
-                            session.phase == SessionPhase.ready
-                            ? null
-                            : (session.phase.isBusy
-                                      ? '连接建立后将显示服务状态'
-                                      : '连接未就绪，暂无服务状态')
-                                  .tr,
-                        active: active && panel == TerminalSidePanelKind.status,
-                      )
-                    : const SizedBox.shrink(),
-                mounted(TerminalSidePanelKind.processes)
-                    ? ProcessManagerPanel(
-                        selectedHost: selectedHost,
-                        onShowDetails: (source, build) => _showDetails(
-                          hostId,
-                          TerminalSidePanelKind.processes,
-                          source,
-                          build,
-                        ),
-                        source: controller.processManagerSource(
-                          tabId,
-                          hostId: hostId,
-                        ),
-                        active:
-                            active && panel == TerminalSidePanelKind.processes,
-                      )
-                    : const SizedBox.shrink(),
-                mounted(TerminalSidePanelKind.docker)
-                    ? DockerManagerPanel(
-                        selectedHost: selectedHost,
-                        onShowDetails: (source, build) => _showDetails(
-                          hostId,
-                          TerminalSidePanelKind.docker,
-                          source,
-                          build,
-                        ),
-                        source: controller.dockerManagerSource(
-                          tabId,
-                          hostId: hostId,
-                        ),
-                        // The retained details view can build before this list
-                        // updates when its main tab becomes active again.
-                        onOpenLogs: controller.canOpenDockerLogs(session.id)
-                            ? (resource) async {
-                                await controller.openDockerLogs(
-                                  session.id,
-                                  resource,
-                                );
-                              }
-                            : null,
-                        onOpenTerminal:
-                            controller.canOpenDockerTerminal(session.id)
-                            ? (resource) async {
-                                await controller.openDockerTerminal(
-                                  session.id,
-                                  resource,
-                                );
-                              }
-                            : null,
-                        active: active && panel == TerminalSidePanelKind.docker,
-                      )
-                    : const SizedBox.shrink(),
-                mounted(TerminalSidePanelKind.networkPorts)
-                    ? NetworkPortsPanel(
-                        selectedHost: selectedHost,
-                        onShowDetails: (source, build) => _showDetails(
-                          hostId,
-                          TerminalSidePanelKind.networkPorts,
-                          source,
-                          build,
-                        ),
-                        source: controller.networkPortsSource(
-                          tabId,
-                          hostId: hostId,
-                        ),
-                        hostname: session.host.hostname,
-                        active:
-                            active &&
-                            panel == TerminalSidePanelKind.networkPorts,
-                      )
-                    : const SizedBox.shrink(),
-                mounted(TerminalSidePanelKind.firewall)
-                    ? FirewallPanel(
-                        source: controller.firewallSource(
-                          tabId,
-                          hostId: hostId,
-                        ),
-                        active:
-                            active && panel == TerminalSidePanelKind.firewall,
-                      )
-                    : const SizedBox.shrink(),
-                mounted(TerminalSidePanelKind.crontab)
-                    ? CrontabPanel(
-                        key: ObjectKey(session.engineSession),
-                        source: _crontabSource(session),
-                        hostname: session.host.copyWith(username: '').address,
-                        active:
-                            active && panel == TerminalSidePanelKind.crontab,
-                        isCurrent: () =>
-                            controller.boundSession(session) != null &&
-                            controller.activeSessionId.value == session.id,
-                      )
-                    : const SizedBox.shrink(),
+                for (final kind in TerminalSidePanelKind.values)
+                  buildPanel(kind),
               ],
             ),
           ),
@@ -1116,7 +1102,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   Widget _toolbar(
     Session selected,
     TerminalColorSchemeId palette,
-    List<Widget> actions,
+    List<TerminalTool> actions,
   ) {
     final split = widget.sessions.length > 1;
     return Container(
@@ -1129,17 +1115,16 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final actionBar = SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            reverse: true,
-            child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+          final actionBar = TerminalToolStrip(
+            tools: actions,
+            border: palette.toolbarBorder,
           );
           if (!split && constraints.maxWidth < 260) {
             return Align(alignment: Alignment.centerRight, child: actionBar);
           }
           final contextWidth = split
-              ? math.min(200.0, constraints.maxWidth * .7)
-              : 0.0;
+              ? math.min(200.0, constraints.maxWidth * .55)
+              : math.min(110.0, constraints.maxWidth * .22);
           return Row(
             children: [
               Expanded(child: _toolbarContext(selected, split: split)),
@@ -1286,127 +1271,6 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
       ),
     );
   }
-
-  Widget _toolbarDivider(TerminalColorSchemeId palette) => Container(
-    width: 1,
-    height: 14,
-    margin: const EdgeInsets.symmetric(horizontal: 4),
-    color: palette.toolbarBorder,
-  );
-
-  List<Widget> _recordingButtons(
-    SessionController controller,
-    Session selected,
-  ) => [
-    if (controller.canRecord(selected)) ...[
-      const SizedBox(width: 4),
-      Obx(() {
-        final recording = controller.isRecording(selected.id);
-        return _toolbarButton(
-          name: 'record',
-          label: (recording ? '停止录制' : '录制当前窗格').tr,
-          icon: recording ? AppIcons.square : AppIcons.record,
-          selected: recording,
-          accent: recording ? StatusColors.failed : null,
-          onPressed: controller.changingRecording(selected.id)
-              ? null
-              : () => unawaited(toggleRecording(controller, selected)),
-        );
-      }),
-    ],
-  ];
-
-  List<Widget> _splitButtons(SessionController controller, Session selected) {
-    final canSplit = controller.canSplitTerminal(selected.id);
-    final canSync =
-        widget.sessions.length > 1 &&
-        _zoomed == null &&
-        controller.canSyncInput(widget.tab.id);
-    return [
-      _toolbarButton(
-        name: 'split-horizontal',
-        label: '左右分屏'.tr,
-        onPressed: canSplit
-            ? () => unawaited(
-                controller.splitTerminal(
-                  selected.id,
-                  SessionSplitAxis.horizontal,
-                ),
-              )
-            : null,
-        icon: AppIcons.columns2,
-      ),
-      const SizedBox(width: 4),
-      _toolbarButton(
-        name: 'split-vertical',
-        label: '上下分屏'.tr,
-        onPressed: canSplit
-            ? () => unawaited(
-                controller.splitTerminal(
-                  selected.id,
-                  SessionSplitAxis.vertical,
-                ),
-              )
-            : null,
-        icon: AppIcons.rows2,
-      ),
-      if (widget.sessions.length > 1) ...[
-        const SizedBox(width: 4),
-        Obx(() {
-          final synced = controller.isInputSyncEnabled(widget.tab.id);
-          return _toolbarButton(
-            name: 'input-sync',
-            label:
-                (_zoomed != null
-                        ? '还原分屏后可同步输入'
-                        : synced
-                        ? '同步输入中（点击关闭）'
-                        : '同步输入到此页签的所有窗格')
-                    .tr,
-            onPressed: _zoomed == null && (synced || canSync)
-                ? () => controller.toggleInputSync(widget.tab.id)
-                : null,
-            icon: AppIcons.arrowLeftRight,
-            selected: synced,
-            accent: synced ? StatusColors.connecting : null,
-          );
-        }),
-      ],
-    ];
-  }
-
-  Widget _toolbarButton({
-    required String name,
-    required String label,
-    required AppIcons icon,
-    required VoidCallback? onPressed,
-    String? tooltip,
-    bool selected = false,
-    Color? accent,
-  }) => Container(
-    width: AppTheme.terminalToolbarButtonSize,
-    height: AppTheme.terminalToolbarButtonSize,
-    decoration: selected
-        ? BoxDecoration(
-            color: AppTheme.terminalControlBackground,
-            border: Border.all(
-              color: accent ?? AppTheme.terminalSelectedBorder,
-            ),
-            borderRadius: BorderRadius.circular(6),
-          )
-        : null,
-    child: AppIconButton(
-      key: ValueKey('terminal-$name'),
-      semanticLabel: label,
-      tooltip: tooltip ?? label,
-      onPressed: onPressed,
-      icon: AppIcon(
-        icon,
-        size: 16,
-        color: accent ?? (selected ? AppTheme.terminalForeground : null),
-      ),
-    ),
-  );
 }
 
 class _ResizableTerminalSplit extends StatefulWidget {

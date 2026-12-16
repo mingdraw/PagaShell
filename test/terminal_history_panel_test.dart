@@ -726,9 +726,10 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       final platform = defaultTargetPlatform;
       final mac = platform == TargetPlatform.macOS;
-      final modifiers = mac
-          ? [LogicalKeyboardKey.metaLeft]
-          : [LogicalKeyboardKey.controlLeft, LogicalKeyboardKey.shiftLeft];
+      final modifiers = [
+        mac ? LogicalKeyboardKey.metaLeft : LogicalKeyboardKey.controlLeft,
+        LogicalKeyboardKey.shiftLeft,
+      ];
       final engine = _HistorySshEngine();
 
       await tester.pumpWidget(
@@ -747,12 +748,17 @@ void main() {
       tester.widget<TerminalView>(terminal).focusNode!.requestFocus();
       await tester.pumpAndSettle();
 
-      // 按 ⌘R / Ctrl+Shift+R 展开命令历史并聚焦搜索框。
+      final panel = find.byKey(const ValueKey('terminal-history-panel'));
+      if (mac) {
+        await _press(tester, LogicalKeyboardKey.keyR, [
+          LogicalKeyboardKey.metaLeft,
+        ]);
+        expect(panel, findsNothing);
+      }
+
+      // 按 ⇧⌘R / Ctrl+Shift+R 展开命令历史并聚焦搜索框。
       await _press(tester, LogicalKeyboardKey.keyR, modifiers);
-      expect(
-        find.byKey(const ValueKey('terminal-history-panel')),
-        findsOneWidget,
-      );
+      expect(panel, findsOneWidget);
       final search = find.descendant(
         of: find.byKey(const ValueKey('terminal-history-search')),
         matching: find.byType(EditableText),
@@ -764,10 +770,7 @@ void main() {
 
       // 再次按快捷键收起面板并把焦点交回终端。
       await _press(tester, LogicalKeyboardKey.keyR, modifiers);
-      expect(
-        find.byKey(const ValueKey('terminal-history-panel')),
-        findsNothing,
-      );
+      expect(panel, findsNothing);
       expect(
         tester.widget<TerminalView>(terminal).focusNode!.hasPrimaryFocus,
         isTrue,
@@ -777,7 +780,12 @@ void main() {
       openSettingsPage(tab: SettingsTab.shortcuts);
       await tester.pumpAndSettle();
       expect(
-        find.byKey(ValueKey('shortcut-edit-${AppShortcut.terminalHistory.id}')),
+        find.descendant(
+          of: find.byKey(
+            ValueKey('shortcut-edit-${AppShortcut.terminalHistory.id}'),
+          ),
+          matching: find.text(mac ? '⇧⌘R' : 'Ctrl + Shift + R'),
+        ),
         findsOneWidget,
       );
       await closeSettingsTab(tester);
@@ -787,6 +795,7 @@ void main() {
     variant: const TargetPlatformVariant({
       TargetPlatform.macOS,
       TargetPlatform.windows,
+      TargetPlatform.linux,
     }),
   );
 }

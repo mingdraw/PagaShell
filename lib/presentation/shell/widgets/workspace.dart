@@ -77,8 +77,8 @@ class _WorkspaceState extends State<Workspace> {
         ({SessionTab tab, List<Session> sessions, bool active, Widget view})
       >{};
 
-  void _focusTerminal(String sessionId) =>
-      _terminalHostKeys[sessionId]?.currentState?.focusAndReveal();
+  void _focusTerminal(String sessionId, {bool reveal = false}) =>
+      _terminalHostKeys[sessionId]?.currentState?.focusTerminal(reveal: reveal);
 
   Widget _viewFor(
     Session session, {
@@ -460,9 +460,9 @@ class _TerminalHostState extends State<_TerminalHost> {
   final _focusNode = FocusNode();
   final _terminalViewKey = GlobalKey<AppTerminalViewState>();
 
-  void focusAndReveal() {
+  void focusTerminal({required bool reveal}) {
     if (!mounted || !widget.active) return;
-    _terminalViewKey.currentState?.scrollToBottom();
+    if (reveal) _terminalViewKey.currentState?.scrollToBottom();
     _focusNode.requestFocus();
   }
 

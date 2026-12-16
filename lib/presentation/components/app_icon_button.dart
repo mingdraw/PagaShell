@@ -10,6 +10,7 @@ class AppIconButton extends StatelessWidget {
     this.semanticLabel = '',
     this.onPressed,
     this.tooltip,
+    this.shortcutLabel = '',
     this.density = shadcn.ButtonDensity.icon,
     super.key,
   }) : _variant = _AppIconButtonVariant.ghost;
@@ -19,6 +20,7 @@ class AppIconButton extends StatelessWidget {
     this.semanticLabel = '',
     this.onPressed,
     this.tooltip,
+    this.shortcutLabel = '',
     this.density = shadcn.ButtonDensity.icon,
     super.key,
   }) : _variant = _AppIconButtonVariant.iconGhost;
@@ -28,6 +30,7 @@ class AppIconButton extends StatelessWidget {
     this.semanticLabel = '',
     this.onPressed,
     this.tooltip,
+    this.shortcutLabel = '',
     this.density = shadcn.ButtonDensity.icon,
     super.key,
   }) : _variant = _AppIconButtonVariant.text;
@@ -36,6 +39,7 @@ class AppIconButton extends StatelessWidget {
   final String semanticLabel;
   final VoidCallback? onPressed;
   final String? tooltip;
+  final String shortcutLabel;
   final shadcn.ButtonDensity density;
   final _AppIconButtonVariant _variant;
 
@@ -69,7 +73,24 @@ class AppIconButton extends StatelessWidget {
     return tooltip == null
         ? button
         : shadcn.Tooltip(
-            tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip!)),
+            tooltip: (_) => shadcn.TooltipContainer(
+              child: shortcutLabel.isEmpty
+                  ? Text(tooltip!)
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 10,
+                      children: [
+                        Flexible(child: Text(tooltip!)),
+                        Text(
+                          shortcutLabel,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
             child: button,
           );
   }

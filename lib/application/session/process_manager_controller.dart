@@ -32,22 +32,24 @@ class ProcessManagerController extends PollingController<ProcessSnapshot>
     final term = query.value.trim().toLowerCase();
     final order = sort.value;
     return processes.filtered(
-      (term, order),
-      (rows) =>
-          rows.where((usage) {
-            final p = usage.process;
-            return term.isEmpty ||
-                p.name.toLowerCase().contains(term) ||
-                p.user.toLowerCase().contains(term) ||
-                '${p.pid}'.contains(term);
-          }).toList()..sort((a, b) {
-            final compared = order == ProcessSort.cpu
-                ? b.cpuPercent.compareTo(a.cpuPercent)
-                : b.process.memoryBytes.compareTo(a.process.memoryBytes);
-            return compared != 0
-                ? compared
-                : a.process.pid.compareTo(b.process.pid);
-          }),
+      term,
+      term.isEmpty
+          ? null
+          : (usage) {
+              final p = usage.process;
+              return p.name.toLowerCase().contains(term) ||
+                  p.user.toLowerCase().contains(term) ||
+                  '${p.pid}'.contains(term);
+            },
+      options: order,
+      compare: (a, b) {
+        final compared = order == ProcessSort.cpu
+            ? b.cpuPercent.compareTo(a.cpuPercent)
+            : b.process.memoryBytes.compareTo(a.process.memoryBytes);
+        return compared != 0
+            ? compared
+            : a.process.pid.compareTo(b.process.pid);
+      },
     );
   }
 

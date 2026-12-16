@@ -19,6 +19,11 @@ String _commandLabel(AppShortcut command) => command.tabIndex == null
     ? command.label.tr
     : command.label.trParams({'number': '${command.tabIndex! + 1}'});
 
+String _bindingLabel(AppShortcutBindings bindings, AppShortcut command) {
+  final label = bindings.label(command);
+  return label.isEmpty ? '未绑定'.tr : label;
+}
+
 String _issueMessage(ShortcutIssue issue) => switch (issue.kind) {
   ShortcutIssueKind.unsupported => '请使用修饰键加一个按键，或使用 F1–F12。'.tr,
   ShortcutIssueKind.reserved => '此组合键已由系统或其他内置操作保留。'.tr,
@@ -105,7 +110,7 @@ class _ShortcutSettingsSectionState extends State<ShortcutSettingsSection> {
                 [
                   _commandLabel(command),
                   command.group.label.tr,
-                  bindings.label(command),
+                  _bindingLabel(bindings, command),
                   bindings.label(command, symbols: false),
                   command.id,
                 ].join(' '),
@@ -177,7 +182,7 @@ class _ShortcutSettingsSectionState extends State<ShortcutSettingsSection> {
     required bool editable,
   }) {
     final label = _commandLabel(command);
-    final keys = bindings.label(command);
+    final keys = _bindingLabel(bindings, command);
     final changed = bindings.overrides.containsKey(command.id);
     final changeLabel = '修改「@command」的快捷键'.trParams({'command': label});
     final resetLabel = '恢复「@command」的默认快捷键'.trParams({'command': label});
@@ -287,7 +292,9 @@ class _ShortcutEditorState extends State<_ShortcutEditor> {
       final chord = bindings.capture(widget.command, event);
       setState(() {
         _chord = chord;
-        _issue = bindings.issueFor(widget.command, chord);
+        _issue = bindings.isAltGrText(event)
+            ? const ShortcutIssue(ShortcutIssueKind.reserved)
+            : bindings.issueFor(widget.command, chord);
         _saveFailed = false;
       });
     }
@@ -342,7 +349,9 @@ class _ShortcutEditorState extends State<_ShortcutEditor> {
           children: [
             Text(_commandLabel(widget.command)),
             Text(
-              '当前：@keys'.trParams({'keys': bindings.label(widget.command)}),
+              '当前：@keys'.trParams({
+                'keys': _bindingLabel(bindings, widget.command),
+              }),
               style: TextStyle(color: colors.mutedForeground, fontSize: 12),
             ),
             Focus(
@@ -368,7 +377,11 @@ class _ShortcutEditorState extends State<_ShortcutEditor> {
                     child: Padding(
                       padding: const EdgeInsets.all(14),
                       child: Text(
-                        chord == null ? '按下新的组合键…'.tr : bindings.format(chord),
+                        chord == null
+                            ? '按下新的组合键…'.tr
+                            : chord.isUnbound
+                            ? '未绑定'.tr
+                            : bindings.format(chord),
                         textAlign: TextAlign.center,
                       ),
                     ),
@@ -385,6 +398,18 @@ class _ShortcutEditorState extends State<_ShortcutEditor> {
                 child: Text(error, style: TextStyle(color: colors.destructive)),
               ),
         actions: [
+          if (widget.command.isTool &&
+              bindings.effective(widget.command).isNotEmpty)
+            shadcn.GhostButton(
+              key: const ValueKey('shortcut-unbind'),
+              enabled: !_saving && chord?.isUnbound != true,
+              onPressed: () => setState(() {
+                _chord = ShortcutChord.unbound;
+                _issue = null;
+                _saveFailed = false;
+              }),
+              child: Text('清除绑定'.tr),
+            ),
           shadcn.OutlineButton(
             enabled: !_saving,
             onPressed: () => AppNavigation.closeDialog<void>(),

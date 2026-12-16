@@ -11,6 +11,7 @@ import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'panel_refresh_pause_button.dart';
 import 'terminal_search_field.dart';
+import 'terminal_tool_header.dart';
 
 abstract class OperationsPanel<S extends Object> extends StatefulWidget {
   const OperationsPanel({
@@ -46,7 +47,12 @@ abstract class OperationsListPanelState<
     _searchChanged();
   }
 
-  void _searchChanged() => panelController?.query.value = _search.text;
+  void _searchChanged() {
+    final controller = panelController;
+    if (controller == null || controller.query.value == _search.text) return;
+    controller.query.value = _search.text;
+    if (listScroll.hasClients) listScroll.jumpTo(0);
+  }
 
   @override
   void dispose() {
@@ -207,43 +213,37 @@ abstract class OperationsPanelState<
     final controller = panelController;
     return Column(
       children: [
-        SizedBox(
+        TerminalToolHeader(
           key: ValueKey('$id-heading'),
-          height: 44,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-            child: Row(
-              children: [
-                AppIcon(icon, size: 15, color: AppTheme.serverStatusCpuColor),
-                const SizedBox(width: 8),
-                Expanded(child: _heading(id, title, controller)),
-                if (controller is AutoRefreshController)
-                  PanelRefreshPauseButton(
-                    key: ValueKey('$id-pause'),
-                    paused: controller.autoRefreshPaused,
-                    onChanged: controller.setAutoRefreshPaused,
+          id: id,
+          icon: icon,
+          heading: _heading(id, title, controller),
+          actions: [
+            if (controller is AutoRefreshController)
+              PanelRefreshPauseButton(
+                key: ValueKey('$id-pause'),
+                paused: controller.autoRefreshPaused,
+                onChanged: controller.setAutoRefreshPaused,
+              ),
+            ?action,
+            if (controller != null)
+              Obx(() {
+                final loading = controller.loading.value;
+                return AppIconButton(
+                  key: ValueKey('$id-refresh'),
+                  semanticLabel: refreshLabel,
+                  tooltip: refreshLabel,
+                  icon: AppIcon.refresh(
+                    loading: loading,
+                    idleIcon: refreshIcon,
+                    size: 15,
                   ),
-                ?action,
-                if (controller != null)
-                  Obx(() {
-                    final loading = controller.loading.value;
-                    return AppIconButton(
-                      key: ValueKey('$id-refresh'),
-                      semanticLabel: refreshLabel,
-                      tooltip: refreshLabel,
-                      icon: AppIcon.refresh(
-                        loading: loading,
-                        idleIcon: refreshIcon,
-                        size: 15,
-                      ),
-                      onPressed: loading || controller.busy || !widget.active
-                          ? null
-                          : () => unawaited(controller.refreshPanel()),
-                    );
-                  }),
-              ],
-            ),
-          ),
+                  onPressed: loading || controller.busy || !widget.active
+                      ? null
+                      : () => unawaited(controller.refreshPanel()),
+                );
+              }),
+          ],
         ),
         Expanded(child: body),
       ],
@@ -271,16 +271,22 @@ abstract class OperationsPanelState<
         return Row(
           children: [
             Flexible(child: title),
-            const SizedBox(width: 8),
-            Text(
-              constraints.maxWidth >= 200 ? label : time,
-              semanticsLabel: label,
-              key: ValueKey('$id-updated'),
-              maxLines: 1,
-              style: const TextStyle(
-                fontSize: 10,
-                color: AppTheme.terminalMutedForeground,
-                fontFeatures: [FontFeature.tabularFigures()],
+            SizedBox(width: constraints.maxWidth < 130 ? 4 : 8),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: constraints.maxWidth * .55),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  constraints.maxWidth >= 200 ? label : time,
+                  semanticsLabel: label,
+                  key: ValueKey('$id-updated'),
+                  maxLines: 1,
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: AppTheme.terminalMutedForeground,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
               ),
             ),
           ],

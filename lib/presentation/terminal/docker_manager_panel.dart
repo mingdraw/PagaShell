@@ -65,7 +65,11 @@ class _DockerManagerPanelState
     super.initState();
     for (final entry in _search.entries) {
       entry.value.addListener(() {
-        panelController?.states[entry.key]?.query.value = entry.value.text;
+        final state = panelController?.states[entry.key];
+        if (state == null || state.query.value == entry.value.text) return;
+        state.query.value = entry.value.text;
+        final scroll = _scroll[entry.key]!;
+        if (scroll.hasClients) scroll.jumpTo(0);
       });
     }
   }

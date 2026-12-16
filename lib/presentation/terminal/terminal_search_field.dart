@@ -6,6 +6,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_text_form_field.dart';
+import 'terminal_tool_header.dart';
 
 /// 终端右侧运维面板共用的搜索框，支持 Esc 清空与右侧一键清除按钮。
 class TerminalSearchField extends StatefulWidget {
@@ -29,11 +30,13 @@ class TerminalSearchField extends StatefulWidget {
 }
 
 class _TerminalSearchFieldState extends State<TerminalSearchField> {
-  final _focus = FocusNode();
+  final _fallbackFocus = FocusNode();
+  FocusNode get _focus =>
+      TerminalToolScope.maybeOf(context)?.searchFocus ?? _fallbackFocus;
 
   @override
   void dispose() {
-    _focus.dispose();
+    _fallbackFocus.dispose();
     super.dispose();
   }
 
@@ -45,6 +48,8 @@ class _TerminalSearchFieldState extends State<TerminalSearchField> {
   void _handleEscape() {
     if (widget.controller.text.isNotEmpty) {
       _clear();
+    } else if (TerminalToolScope.maybeOf(context) case final scope?) {
+      scope.onFocusTerminal();
     } else {
       _focus.unfocus();
     }

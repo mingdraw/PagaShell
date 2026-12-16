@@ -14,7 +14,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 
 - **嵌套分屏与拖拽编排**：支持任意方向的左右 / 上下嵌套分屏；直接从左侧服务栏将任意 SSH 服务拖到终端窗格四边即可按方向分屏，或将单个窗格移出到新标签、一键最大化专注查看。
 - **多机同步输入（动画演示）**：开启工具栏「同步输入到此页签的所有窗格」后，当前键入与单行粘贴会实时广播到同页签全部就绪终端（窗格边框高亮提示），多行粘贴前先展示全部目标窗格二次确认，兼顾高效批量操作与安全边界。
-- **命令历史与悬浮查找**：支持 `⌘R` / `Ctrl+Shift+R` 打开「命令历史」侧板，多词搜索 Bash / Zsh / Fish / Ash / PowerShell 历史并按「最近 / 常用」排序，支持 `Enter` 填入或 `Shift+Enter` 执行及收藏；按 `⌘F` / `Ctrl+Shift+F` 呼出紧凑悬浮查找栏，不挤压终端布局，支持区分大小写与正则匹配。
+- **命令历史与悬浮查找**：支持 `⇧⌘R` / `Ctrl+Shift+R` 打开「命令历史」侧板，多词搜索 Bash / Zsh / Fish / Ash / PowerShell 历史并按「最近 / 常用」排序，支持 `Enter` 填入或 `Shift+Enter` 执行及收藏；按 `⌘F` / `Ctrl+Shift+F` 呼出紧凑悬浮查找栏，不挤压终端布局，支持区分大小写与正则匹配。
 - **底部常用指令与外观预览**：内置系统、文件与日志、进程、网络、Docker、Kubernetes、数据库、Nginx、包管理与 Git 等十大分类速查卡片（支持在「设置 → 常用指令」自定义）；基于 Rust `alacritty_terminal` 内核，内置 Cascadia Mono、JetBrains Mono 与 Nerd Font 符号（亦可选本机等宽字体），支持在「设置 → 终端」实时预览配色与字号。
 - **原生本机终端**：顶栏与快捷键直达本机 Shell（macOS/Linux PTY、Windows ConPTY），同样支持多标签、分屏、同步输入与退出后快速重启。
 - **[Telnet](docs/user-guide.md#telnet)** 在「新建服务」中选择 Telnet，连接后在终端内交互登录。Telnet 使用明文传输，仅在可信网络中使用。

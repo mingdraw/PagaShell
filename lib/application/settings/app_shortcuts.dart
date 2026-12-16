@@ -7,6 +7,7 @@ enum ShortcutGroup {
   window('窗口与导航'),
   tabs('标签与分屏'),
   terminal('终端操作'),
+  sshTools('SSH 工具'),
   files('文件传输'),
   desktop('远程桌面');
 
@@ -64,12 +65,19 @@ enum AppShortcut {
     ShortcutGroup.terminal,
     ShortcutScope.terminal,
   ),
-  terminalHistory(
-    'terminal-history',
-    '切换命令历史',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
+  splitHorizontal.tool('terminal-split-horizontal', '左右分屏'),
+  splitVertical.tool('terminal-split-vertical', '上下分屏'),
+  inputSync.tool('terminal-input-sync', '切换同步输入'),
+  recording.tool('terminal-recording', '开始或停止录制'),
+  fileTransfer.tool('terminal-file-transfer', '打开 SFTP 文件传输'),
+  quickCommands.tool('terminal-quick-commands', '常用指令'),
+  terminalHistory.tool('terminal-history', '切换命令历史'),
+  docker.tool('terminal-docker', 'Docker 管理'),
+  processes.tool('terminal-processes', '进程管理'),
+  networkPorts.tool('terminal-network-ports', '网络端口'),
+  firewall.tool('terminal-firewall', '防火墙'),
+  crontab.tool('terminal-crontab', '定时任务'),
+  serverStatus.tool('terminal-server-status', '服务状态'),
   terminalCopy(
     'terminal-copy',
     '复制终端选区',
@@ -126,6 +134,13 @@ enum AppShortcut {
     : label = '切换到第 @number 个标签',
       group = ShortcutGroup.tabs,
       scope = ShortcutScope.workspace;
+
+  const AppShortcut.tool(this.id, this.label)
+    : group = ShortcutGroup.sshTools,
+      scope = ShortcutScope.terminal,
+      tabIndex = null;
+
+  bool get isTool => group == ShortcutGroup.sshTools;
 
   final String id;
   final String label;
@@ -190,6 +205,7 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       platform == TargetPlatform.windows || platform == TargetPlatform.linux;
   final primary = mac ? _meta : _ctrl;
   final action = primary | (mac ? 0 : _shift);
+  final tool = primary | _shift;
   return switch (command) {
     AppShortcut.palette => [_fromKey(LogicalKeyboardKey.keyK, action)],
     AppShortcut.newService => [_fromKey(LogicalKeyboardKey.keyN, action)],
@@ -214,7 +230,28 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       _fromKey(LogicalKeyboardKey.bracketRight, primary | _alt),
     ],
     AppShortcut.terminalSearch => [_fromKey(LogicalKeyboardKey.keyF, action)],
-    AppShortcut.terminalHistory => [_fromKey(LogicalKeyboardKey.keyR, action)],
+    AppShortcut.terminalHistory => [_fromKey(LogicalKeyboardKey.keyR, tool)],
+    AppShortcut.splitHorizontal => [
+      mac
+          ? _fromKey(LogicalKeyboardKey.keyL, _meta | _alt)
+          : _fromKey(LogicalKeyboardKey.keyH, tool),
+    ],
+    AppShortcut.splitVertical => [
+      mac
+          ? _fromKey(LogicalKeyboardKey.keyT, _meta | _alt)
+          : _fromKey(LogicalKeyboardKey.keyJ, tool),
+    ],
+    // Broadcasting input is intentionally opt-in.
+    AppShortcut.inputSync => const [],
+    AppShortcut.recording => [_fromKey(LogicalKeyboardKey.keyM, tool)],
+    AppShortcut.fileTransfer => [_fromKey(LogicalKeyboardKey.keyO, tool)],
+    AppShortcut.quickCommands => [_fromKey(LogicalKeyboardKey.keyI, tool)],
+    AppShortcut.docker => [_fromKey(LogicalKeyboardKey.keyD, tool)],
+    AppShortcut.processes => [_fromKey(LogicalKeyboardKey.keyP, tool)],
+    AppShortcut.networkPorts => [_fromKey(LogicalKeyboardKey.keyL, tool)],
+    AppShortcut.firewall => [_fromKey(LogicalKeyboardKey.keyB, tool)],
+    AppShortcut.crontab => [_fromKey(LogicalKeyboardKey.keyY, tool)],
+    AppShortcut.serverStatus => [_fromKey(LogicalKeyboardKey.keyS, tool)],
     AppShortcut.terminalCopy => [
       _fromKey(LogicalKeyboardKey.keyC, action),
       if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _ctrl),
@@ -290,6 +327,17 @@ class AppShortcutBindings {
           ),
       },
   };
+  static final _commandsById = {
+    for (final command in AppShortcut.values) command.id: command,
+  };
+  static final _defaultIndex = {
+    for (final platform in TargetPlatform.values)
+      platform: {
+        for (final entry in _platformDefaults[platform]!.entries)
+          for (final chord in entry.value)
+            (entry.key.scope, chord.keyId, chord.modifiers): entry.key,
+      },
+  };
 
   final TargetPlatform platform;
   final Map<String, ShortcutChord> overrides;
@@ -300,7 +348,46 @@ class AppShortcutBindings {
   List<ShortcutChord> effective(AppShortcut command) {
     if (!command.availableOn(platform)) return const [];
     final custom = overrides[command.id];
-    return custom == null ? defaults(command) : [custom];
+    if (custom == null) return defaults(command);
+    return custom.isUnbound ? const [] : [custom];
+  }
+
+  /// Logical-key dispatch for the shell and terminal. Desktop full screen
+  /// keeps its separate Windows physical-key handling in [accepts].
+  AppShortcut? match(
+    KeyEvent event,
+    ShortcutScope scope, {
+    bool includeWorkspace = false,
+    bool repeats = false,
+  }) {
+    if (event.synthesized ||
+        (event is! KeyDownEvent && !(repeats && event is KeyRepeatEvent))) {
+      return null;
+    }
+    if (isAltGrText(event)) return null;
+    final key = event.logicalKey.keyId;
+    final modifiers = keyboardShortcutModifiers(HardwareKeyboard.instance);
+    if (modifiers == 0 && (overrides.isEmpty || !_functionKey(key))) {
+      return null;
+    }
+    for (final entry in overrides.entries) {
+      if (entry.value.keyId != key || entry.value.modifiers != modifiers) {
+        continue;
+      }
+      final command = _commandsById[entry.key];
+      if (command != null &&
+          command.availableOn(platform) &&
+          (command.scope == scope ||
+              (includeWorkspace && command.scope == ShortcutScope.workspace))) {
+        return command;
+      }
+    }
+    final index = _defaultIndex[platform]!;
+    final command = index[(scope, key, modifiers)];
+    if (command != null && !overrides.containsKey(command.id)) return command;
+    if (!includeWorkspace) return null;
+    final global = index[(ShortcutScope.workspace, key, modifiers)];
+    return global != null && !overrides.containsKey(global.id) ? global : null;
   }
 
   ShortcutChord capture(AppShortcut command, KeyEvent event) => _fromKey(
@@ -317,10 +404,7 @@ class AppShortcutBindings {
         (event is! KeyDownEvent && !(repeats && event is KeyRepeatEvent))) {
       return false;
     }
-    if (platform == TargetPlatform.windows &&
-        _isWindowsAltGrPrintable(event, HardwareKeyboard.instance)) {
-      return false;
-    }
+    if (isAltGrText(event)) return false;
     final pressed = capture(command, event);
     return effective(command).any((chord) {
       if (chord.modifiers != pressed.modifiers) return false;
@@ -330,15 +414,13 @@ class AppShortcutBindings {
     });
   }
 
-  static bool _isWindowsAltGrPrintable(
-    KeyEvent event,
-    HardwareKeyboard keyboard,
-  ) {
+  bool isAltGrText(KeyEvent event) {
+    if (platform != TargetPlatform.windows) return false;
     final character = event.character;
     if (character == null || character.isEmpty) return false;
     final codeUnit = character.codeUnitAt(0);
     if (codeUnit < 0x20 || codeUnit == 0x7f) return false;
-    final pressed = keyboard.logicalKeysPressed;
+    final pressed = HardwareKeyboard.instance.logicalKeysPressed;
     final altGrCombo =
         pressed.contains(LogicalKeyboardKey.controlLeft) &&
         pressed.contains(LogicalKeyboardKey.altRight) &&
@@ -413,6 +495,7 @@ class AppShortcutBindings {
   }
 
   ShortcutIssue? issueFor(AppShortcut command, ShortcutChord? custom) {
+    if (custom?.isUnbound == true && command.isTool) return null;
     if (!command.availableOn(platform) ||
         (custom != null && !_supported(command, custom))) {
       return const ShortcutIssue(ShortcutIssueKind.unsupported);
@@ -447,9 +530,23 @@ class AppShortcutBindings {
         return chord != null && bindings.issueFor(command, chord) != null;
       }).firstOrNull;
       if (invalid == null) return Map.unmodifiable(valid);
-      valid.remove(invalid.id);
+      final conflict = bindings.issueFor(invalid, valid[invalid.id])?.conflict;
+      // Keep existing bindings when a tool gains a new default. History's
+      // default changed only on macOS.
+      if (conflict != null &&
+          conflict.isTool &&
+          (conflict != AppShortcut.terminalHistory ||
+              platform == TargetPlatform.macOS) &&
+          !valid.containsKey(conflict.id)) {
+        valid[conflict.id] = ShortcutChord.unbound;
+      } else {
+        valid.remove(invalid.id);
+      }
     }
   }
+
+  static bool _functionKey(int id) =>
+      id >= LogicalKeyboardKey.f1.keyId && id <= LogicalKeyboardKey.f12.keyId;
 
   bool _supported(AppShortcut command, ShortcutChord chord) {
     final key = LogicalKeyboardKey.findKeyByKeyId(chord.keyId);
@@ -464,15 +561,12 @@ class AppShortcutBindings {
         ].contains(key)) {
       return false;
     }
-    final functionKey =
-        key.keyId >= LogicalKeyboardKey.f1.keyId &&
-        key.keyId <= LogicalKeyboardKey.f12.keyId;
     final shiftInsert =
         (platform == TargetPlatform.windows ||
             platform == TargetPlatform.linux) &&
         key == LogicalKeyboardKey.insert &&
         chord.modifiers == _shift;
-    if (!functionKey &&
+    if (!_functionKey(key.keyId) &&
         !shiftInsert &&
         (chord.modifiers & (_ctrl | _alt | _meta)) == 0) {
       return false;
@@ -496,6 +590,22 @@ class AppShortcutBindings {
     final enter =
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter;
+    if (command.isTool &&
+        command != AppShortcut.terminalHistory &&
+        mods == _ctrl &&
+        key.keyId >= LogicalKeyboardKey.keyA.keyId &&
+        key.keyId <= LogicalKeyboardKey.keyZ.keyId) {
+      return true;
+    }
+    if ((mac &&
+            mods == (_meta | _shift) &&
+            key.keyId >= LogicalKeyboardKey.digit3.keyId &&
+            key.keyId <= LogicalKeyboardKey.digit6.keyId) ||
+        (platform == TargetPlatform.linux &&
+            mods == (_ctrl | _shift) &&
+            key == LogicalKeyboardKey.keyU)) {
+      return true;
+    }
     if ((key == LogicalKeyboardKey.tab &&
             (mac ? chord.has(_meta) : chord.has(_alt))) ||
         (key == LogicalKeyboardKey.delete &&
@@ -514,9 +624,10 @@ class AppShortcutBindings {
         ((const [
               LogicalKeyboardKey.keyQ,
               LogicalKeyboardKey.keyH,
-              LogicalKeyboardKey.keyM,
               LogicalKeyboardKey.space,
             ].contains(key)) ||
+            // Keep ⌘M for Minimize, but allow ⇧⌘M for recording.
+            (key == LogicalKeyboardKey.keyM && mods != (_meta | _shift)) ||
             (mods == (_meta | _ctrl) && key == LogicalKeyboardKey.keyF) ||
             ((mods == _meta || mods == (_meta | _shift)) &&
                 const [

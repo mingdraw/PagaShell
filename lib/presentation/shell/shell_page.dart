@@ -35,6 +35,7 @@ import '../rdp/rdp_fullscreen_scope.dart';
 import '../settings/app_update_section.dart';
 import '../settings/settings_page.dart';
 import '../settings/shortcut_bindings.dart';
+import '../terminal/terminal_pane_zoom_intent.dart';
 import '../theme/app_theme.dart';
 import 'agent_sidebar_scope.dart';
 import 'command_palette.dart';
@@ -972,15 +973,22 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (!_canRunWorkspaceCommand || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
-    final bindings = shortcutBindingsOf(context);
-    for (final command in AppShortcut.values) {
-      if (command.scope != ShortcutScope.workspace &&
-          !(command == AppShortcut.closeSettings &&
-              _sessions.activeSessionId.value ==
-                  SessionController.settingsSessionId)) {
-        continue;
+    final inSettings =
+        _sessions.activeSessionId.value == SessionController.settingsSessionId;
+    final command = shortcutBindingsOf(context).match(
+      event,
+      inSettings ? ShortcutScope.settings : ShortcutScope.terminal,
+      includeWorkspace: true,
+    );
+    if (command == null) return KeyEventResult.ignored;
+    if (command.isTool) {
+      // Only a focused terminal or its own tool panel supplies this action.
+      final target = FocusManager.instance.primaryFocus?.context;
+      if (target == null ||
+          Actions.maybeInvoke(target, TerminalToolIntent(command)) != true) {
+        return KeyEventResult.ignored;
       }
-      if (!bindings.accepts(command, event)) continue;
+    } else {
       switch (command) {
         case AppShortcut.nextTab:
           _cycleTab(1);
@@ -991,7 +999,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         case AppShortcut.sidebarSearch:
           unawaited(_focusSidebarSearch());
         case AppShortcut.localTerminal:
-          if (!_sessions.canOpenLocalTerminal()) continue;
+          if (!_sessions.canOpenLocalTerminal()) return KeyEventResult.ignored;
           unawaited(_sessions.openLocalTerminal());
         case AppShortcut.palette:
           _openQuickConnect();
@@ -1002,12 +1010,11 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         case AppShortcut(:final tabIndex?):
           _selectTabAt(tabIndex);
         default:
-          continue;
+          return KeyEventResult.ignored;
       }
-      _shortcutKeys.add(event.physicalKey);
-      return KeyEventResult.handled;
     }
-    return KeyEventResult.ignored;
+    _shortcutKeys.add(event.physicalKey);
+    return KeyEventResult.handled;
   }
 
   @override

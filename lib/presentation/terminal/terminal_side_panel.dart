@@ -63,23 +63,23 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   final _detailsKey = GlobalKey();
   late final AnimationController _expansion;
   late final AnimationController _detailsExpansion;
+  late final _transitions = Listenable.merge([_expansion, _detailsExpansion]);
   TerminalSidePanelKind _selected = TerminalSidePanelKind.status;
   bool _expanded = false;
   bool _panelMounted = false;
-  bool _syncingLifecycle = false;
   Widget? _retainedDetails;
   double _panelWidth = AppTheme.serverStatusDefaultWidth;
   double? _preferredWidth;
 
-  bool get _canExpand =>
+  bool get canExpand =>
       widget.availableWidth >= 520 && widget.availableHeight >= 160;
-  bool get _visible => _expanded && _canExpand;
+  bool get _visible => _expanded && canExpand;
   TerminalSidePanelKind? get visiblePanel => _visible ? _selected : null;
   bool get isHistoryVisible =>
       _visible && _selected == TerminalSidePanelKind.history;
 
   bool toggle(TerminalSidePanelKind kind) {
-    if (!_canExpand) return false;
+    if (!canExpand) return false;
     _toggle(kind);
     return _visible && _selected == kind;
   }
@@ -127,26 +127,19 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
 
   void _animateWidth() {
     _sidePane.size = _panelWidth * _fraction;
-    setState(() {});
   }
 
   void _animateDetails() {
-    setState(() {
-      if (widget.details == null && _detailsExpansion.value == 0) {
-        _retainedDetails = null;
-      }
-      if (_docked) _syncWidth();
-    });
+    if (widget.details == null && _detailsExpansion.value == 0) {
+      _retainedDetails = null;
+    }
+    if (_docked) _syncWidth();
   }
 
-  void _onAnimationStatus(AnimationStatus _) {
-    if (!_syncingLifecycle && mounted) setState(() {});
-  }
-
-  void _syncAnimations({bool fromLifecycle = false}) {
+  void _syncAnimations() {
     if (_visible) _panelMounted = true;
     if (widget.details case final details?) _retainedDetails = details;
-    final animate = _canExpand && !MediaQuery.disableAnimationsOf(context);
+    final animate = canExpand && !MediaQuery.disableAnimationsOf(context);
     void sync(AnimationController controller, bool visible) {
       if (!animate) {
         final target = visible ? 1.0 : 0.0;
@@ -162,13 +155,8 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
       }
     }
 
-    _syncingLifecycle = fromLifecycle;
-    try {
-      sync(_expansion, _visible);
-      sync(_detailsExpansion, _visible && widget.details != null);
-    } finally {
-      _syncingLifecycle = false;
-    }
+    sync(_expansion, _visible);
+    sync(_detailsExpansion, _visible && widget.details != null);
     if (widget.details == null && _detailsExpansion.value == 0) {
       _retainedDetails = null;
     }
@@ -187,20 +175,14 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void initState() {
     super.initState();
-    _expansion =
-        AnimationController(
-            vsync: this,
-            duration: AppTheme.sidebarTransitionDuration,
-          )
-          ..addListener(_animateWidth)
-          ..addStatusListener(_onAnimationStatus);
-    _detailsExpansion =
-        AnimationController(
-            vsync: this,
-            duration: AppTheme.sidebarTransitionDuration,
-          )
-          ..addListener(_animateDetails)
-          ..addStatusListener(_onAnimationStatus);
+    _expansion = AnimationController(
+      vsync: this,
+      duration: AppTheme.sidebarTransitionDuration,
+    )..addListener(_animateWidth);
+    _detailsExpansion = AnimationController(
+      vsync: this,
+      duration: AppTheme.sidebarTransitionDuration,
+    )..addListener(_animateDetails);
     _preferredWidth = widget.preferredWidth;
     _syncWidth();
   }
@@ -208,7 +190,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncAnimations(fromLifecycle: true);
+    _syncAnimations();
   }
 
   @override
@@ -222,7 +204,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
         oldWidget.preferredWidth != widget.preferredWidth) {
       _syncWidth();
     }
-    _syncAnimations(fromLifecycle: true);
+    _syncAnimations();
   }
 
   @override
@@ -240,17 +222,24 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
       widget.toolbarBuilder(
         context,
         _visible ? _selected : null,
-        _canExpand,
+        canExpand,
         _toggle,
       ),
       Expanded(
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(child: _resizable()),
-            if (_docked && _retainedDetails != null)
-              SizedBox(width: _reservedWidth, child: _detailsViewport()),
-          ],
+        // 动画只改变容器尺寸，工具栏和已挂载的列表不必逐帧重建。
+        child: AnimatedBuilder(
+          animation: _transitions,
+          child: _panelMounted
+              ? widget.panelBuilder(context, _selected, _visible)
+              : const SizedBox.shrink(),
+          builder: (_, panel) => Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: _resizable(panel!)),
+              if (_docked && _retainedDetails != null)
+                SizedBox(width: _reservedWidth, child: _detailsViewport()),
+            ],
+          ),
         ),
       ),
     ],
@@ -309,16 +298,13 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
     );
   }
 
-  Widget _panelContents(BuildContext context) {
+  Widget _panelContents(Widget panel) {
     final stacked = !_docked && _retainedDetails != null;
     final height = stacked ? _detailsHeight * _detailsFraction : 0.0;
     return Stack(
       fit: StackFit.expand,
       children: [
-        Positioned.fill(
-          bottom: _overlaysList ? 0 : height,
-          child: widget.panelBuilder(context, _selected, _visible),
-        ),
+        Positioned.fill(bottom: _overlaysList ? 0 : height, child: panel),
         if (stacked)
           Positioned(
             left: 0,
@@ -331,7 +317,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
     );
   }
 
-  Widget _resizable() => shadcn.ResizablePanel.horizontal(
+  Widget _resizable(Widget panel) => shadcn.ResizablePanel.horizontal(
     key: const ValueKey('terminal-side-panel-resizable'),
     dividerBuilder: (_) => SizedBox(
       width: _fraction,
@@ -390,9 +376,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
                           alignment: Alignment.centerLeft,
                           minWidth: width,
                           maxWidth: width,
-                          child: _panelMounted
-                              ? _panelContents(context)
-                              : const SizedBox.shrink(),
+                          child: _panelContents(panel),
                         );
                       },
                     ),

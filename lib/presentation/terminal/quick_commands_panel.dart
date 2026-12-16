@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -12,6 +13,7 @@ import '../components/app_icon_button.dart';
 import '../settings/settings_page.dart';
 import '../theme/app_theme.dart';
 import 'terminal_search_field.dart';
+import 'terminal_tool_header.dart';
 
 const _commandMonoStyle = TextStyle(
   fontFamily: 'Cascadia Mono',
@@ -42,6 +44,10 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   final _commandsScroll = ScrollController();
   String? _selectedCategoryId;
   String _query = '';
+  List<QuickCommandCategory> _groups = const [];
+  List<QuickCommandCategory> _categories = QuickCommandCatalog.categories;
+  (String, Locale?)? _lastSearch;
+  List<QuickCommandMatch> _matches = const [];
 
   @override
   void initState() {
@@ -59,7 +65,9 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
 
   void _onSearchChanged() {
     final query = _search.text.trim().toLowerCase();
-    if (_query != query) setState(() => _query = query);
+    if (_query == query) return;
+    setState(() => _query = query);
+    if (_commandsScroll.hasClients) _commandsScroll.jumpTo(0);
   }
 
   void _selectCategory(List<QuickCommandCategory> categories, int index) {
@@ -101,17 +109,26 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   }
 
   Widget _buildContent(List<QuickCommandCategory> customGroups) {
-    final categories = QuickCommandCatalog.combined(customGroups);
+    if (!listEquals(_groups, customGroups)) {
+      _groups = List.of(customGroups);
+      _categories = QuickCommandCatalog.combined(_groups);
+      _lastSearch = null;
+    }
+    final categories = _categories;
     final selectedIndex = math.max(
       0,
       categories.indexWhere((item) => item.id == _selectedCategoryId),
     );
     final selectedCategory = categories[selectedIndex];
-    final searchMatches = QuickCommandCatalog.search(
-      _query,
-      translate: (key) => key.tr,
-      sourceCategories: categories,
-    );
+    final search = (_query, Get.locale);
+    if (_lastSearch != search) {
+      _matches = QuickCommandCatalog.search(
+        _query,
+        translate: (key) => key.tr,
+        sourceCategories: categories,
+      );
+      _lastSearch = search;
+    }
 
     return ColoredBox(
       key: const ValueKey('quick-commands-panel'),
@@ -137,7 +154,7 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
                     Expanded(
                       child: _commandsArea(
                         selectedCategory: selectedCategory,
-                        searchMatches: searchMatches,
+                        searchMatches: _matches,
                       ),
                     ),
                   ],
@@ -153,74 +170,65 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   Widget _header(double width) {
     final targetLabel = widget.targetLabel;
     final showTarget = targetLabel != null && width >= 440;
-    return Container(
+    return TerminalToolHeader(
       key: const ValueKey('quick-commands-header'),
-      height: 40,
-      padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
-      decoration: const BoxDecoration(
-        color: AppTheme.terminalBackground,
-        border: Border(bottom: BorderSide(color: AppTheme.terminalBorder)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+      id: 'quick-commands',
+      icon: AppIcons.quickCommands,
+      divider: true,
+      onClose: widget.onClose,
+      closeLabel: '收起常用指令'.tr,
+      heading: Row(
         children: [
-          const AppIcon(
-            AppIcons.quickCommands,
-            size: 14,
-            color: AppTheme.serverStatusCpuColor,
-          ),
-          const SizedBox(width: 7),
-          Expanded(
-            child: Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    '常用指令'.tr,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: AppTheme.terminalForeground,
-                    ),
-                  ),
-                ),
-                if (showTarget || width >= 520) ...[
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      showTarget ? '· $targetLabel' : '点击填入聚焦终端，悬停查看说明'.tr,
-                      key: showTarget
-                          ? const ValueKey('quick-commands-target')
-                          : null,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: AppTheme.terminalMutedForeground,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
+          Flexible(
+            child: Text(
+              '常用指令'.tr,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.terminalForeground,
+              ),
             ),
           ),
-          if (width >= 300) ...[
+          if (showTarget || width >= 520) ...[
             const SizedBox(width: 8),
-            SizedBox(
-              width: math.min(200, width * 0.34),
-              child: TerminalSearchField(
-                fieldKey: const ValueKey('quick-commands-search'),
-                clearKey: const ValueKey('quick-commands-search-clear'),
-                controller: _search,
-                semanticLabel: '搜索常用指令'.tr,
-                hintText: '搜索指令或用途'.tr,
+            Flexible(
+              child: Text(
+                showTarget ? '· $targetLabel' : '点击填入聚焦终端，悬停查看说明'.tr,
+                key: showTarget
+                    ? const ValueKey('quick-commands-target')
+                    : null,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AppTheme.terminalMutedForeground,
+                ),
               ),
             ),
           ],
-          if (Get.isRegistered<SettingsController>()) ...[
-            const SizedBox(width: 4),
-            AppIconButton(
+        ],
+      ),
+      actions: [
+        if (width >= 300) ...[
+          const SizedBox(width: 8),
+          SizedBox(
+            width: math.min(200, width * 0.34),
+            child: TerminalSearchField(
+              fieldKey: const ValueKey('quick-commands-search'),
+              clearKey: const ValueKey('quick-commands-search-clear'),
+              controller: _search,
+              semanticLabel: '搜索常用指令'.tr,
+              hintText: '搜索指令或用途'.tr,
+            ),
+          ),
+        ],
+        if (Get.isRegistered<SettingsController>()) ...[
+          const SizedBox(width: 8),
+          SizedBox.square(
+            dimension: AppTheme.terminalToolbarButtonSize,
+            child: AppIconButton(
               key: const ValueKey('quick-commands-manage'),
               semanticLabel: '管理常用指令'.tr,
               tooltip: '管理常用指令'.tr,
@@ -228,18 +236,9 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
               onPressed: () => openSettingsPage(tab: SettingsTab.quickCommands),
               icon: const AppIcon(AppIcons.settings, size: 14),
             ),
-          ],
-          const SizedBox(width: 2),
-          AppIconButton(
-            key: const ValueKey('quick-commands-close'),
-            semanticLabel: '收起常用指令'.tr,
-            tooltip: '收起常用指令'.tr,
-            density: shadcn.ButtonDensity.compact,
-            onPressed: widget.onClose,
-            icon: const AppIcon(AppIcons.x, size: 14),
           ),
         ],
-      ),
+      ],
     );
   }
 

@@ -31,9 +31,7 @@ class DockerResourceState {
     final term = query.value.trim().toLowerCase();
     return resources.filtered(
       term,
-      (rows) => term.isEmpty
-          ? rows
-          : rows.where((resource) => resource.matchesTerm(term)),
+      term.isEmpty ? null : (resource) => resource.matchesTerm(term),
     );
   }
 }

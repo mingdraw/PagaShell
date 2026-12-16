@@ -11,21 +11,26 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
+import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/session/session_layout.dart';
+import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/ssh/crontab.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
+import 'package:pagashell/domain/ssh/firewall.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/network_ports.dart';
 import 'package:pagashell/domain/ssh/process_manager.dart';
 import 'package:pagashell/domain/ssh/server_status.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/terminal/terminal_history.dart';
+import 'package:pagashell/domain/terminal/terminal_recording.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
@@ -38,6 +43,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/docker_fixture.dart';
 import 'support/fake_sftp_session.dart';
+import 'support/fake_terminal_tools.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/network_ports_fixture.dart';
@@ -58,6 +64,7 @@ class _DockerLogs implements DockerLogSession {
 class _Session extends FakeSftpSession
     implements
         CrontabSource,
+        FirewallSource,
         ServerStatusSource,
         ProcessManagerSource,
         NetworkPortsSource,
@@ -71,6 +78,26 @@ class _Session extends FakeSftpSession
   List<String> history = const [];
   Completer<TerminalHistorySnapshot>? historyGate;
   int historyReads = 0;
+
+  @override
+  Future<FirewallSnapshot> readFirewall() async => const FirewallSnapshot(
+    backend: FirewallBackend.ufw,
+    state: FirewallServiceState.active,
+  );
+
+  @override
+  Future<void> addFirewallRules(
+    FirewallBackend backend,
+    List<FirewallRuleInput> rules,
+  ) => throw UnimplementedError();
+  @override
+  Future<void> deleteFirewallRule(FirewallRule rule) =>
+      throw UnimplementedError();
+  @override
+  Future<void> runFirewallServiceAction(
+    FirewallBackend backend,
+    FirewallServiceAction action,
+  ) => throw UnimplementedError();
 
   String crontab = '';
   int cronReads = 0;
@@ -297,7 +324,31 @@ class _Session extends FakeSftpSession
   }
 }
 
+class _RecordingLibrary extends RecordingLibrary {
+  _RecordingLibrary(FakeTerminalTools tools)
+    : super(tools, tools, () async => '/recordings');
+
+  @override
+  Future<String> newPath() async => '/recordings/test.cast';
+}
+
+class _RecordableSession extends _Session implements TerminalRecorder {
+  int starts = 0;
+  int stops = 0;
+
+  @override
+  Future<void> startRecording(String path, int columns, int rows) async {
+    starts++;
+  }
+
+  @override
+  Future<void> stopRecording() async {
+    stops++;
+  }
+}
+
 class _Engine implements SshEngine {
+  _Session? nextSession;
   final sessions = <_Session>[];
   final logins = <(Host, SshCredentials)>[];
   Completer<void>? nextConnection;
@@ -319,7 +370,8 @@ class _Engine implements SshEngine {
     final gate = nextConnection;
     nextConnection = null;
     if (gate != null) await gate.future;
-    final session = _Session();
+    final session = nextSession ?? _Session();
+    nextSession = null;
     session.imageActionHandler = (action, image) async {
       imageActions.add((action, image));
       if (actionFailure case final failure?) throw failure;
@@ -422,6 +474,37 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
 }
 
 Finder _button(String name) => find.byKey(ValueKey('terminal-$name'));
+
+Future<void> _toolKey(
+  WidgetTester tester,
+  AppShortcut command,
+  TargetPlatform platform, {
+  bool repeat = false,
+}) async {
+  final bindings = Get.find<SettingsController>().shortcutBindings(platform);
+  final chord = bindings.effective(command).single;
+  final modifiers = [
+    if (chord.has(ShortcutChord.meta)) LogicalKeyboardKey.metaLeft,
+    if (chord.has(ShortcutChord.control)) LogicalKeyboardKey.controlLeft,
+    if (chord.has(ShortcutChord.alt)) LogicalKeyboardKey.altLeft,
+    if (chord.has(ShortcutChord.shift)) LogicalKeyboardKey.shiftLeft,
+  ];
+  for (final mod in modifiers) {
+    await tester.sendKeyDownEvent(mod);
+  }
+  final key = LogicalKeyboardKey(chord.keyId);
+  await tester.sendKeyDownEvent(key);
+  if (repeat) {
+    await tester.pump();
+    await tester.sendKeyRepeatEvent(key);
+  }
+  await tester.sendKeyUpEvent(key);
+  for (final mod in modifiers.reversed) {
+    await tester.sendKeyUpEvent(mod);
+  }
+  await tester.pumpAndSettle();
+}
+
 Finder _pane(String id) => find.byKey(ValueKey('terminal-pane-$id'));
 
 AppIcons _refreshIcon(WidgetTester tester, Finder button) => tester
@@ -513,6 +596,251 @@ void main() {
     Get.fallbackLocale = null;
     Get.clearTranslations();
   });
+
+  for (final platform in [
+    TargetPlatform.macOS,
+    TargetPlatform.windows,
+    TargetPlatform.linux,
+  ]) {
+    testWidgets('SSH 工具快捷键在当前窗格切换、聚焦、关闭，不向远端发送按键 $platform', (tester) async {
+      final (controller, engine, captureKey) = await _mount(
+        tester,
+        platform: platform,
+      );
+      final id = await controller.open(_host, _credentials);
+      await tester.pumpAndSettle();
+      final session = engine.sessions.single;
+      final terminal = tester
+          .widget<TerminalView>(_terminal(controller, id))
+          .focusNode!;
+      terminal.requestFocus();
+      await tester.pumpAndSettle();
+      final history = session.historyGate =
+          Completer<TerminalHistorySnapshot>();
+      final cron = session.cronGate = Completer<CrontabSnapshot>();
+      Finder field(String key) => find.descendant(
+        of: find.byKey(ValueKey(key)),
+        matching: find.byType(EditableText),
+      );
+      for (final (command, key) in [
+        (AppShortcut.terminalHistory, 'terminal-history-search'),
+        (AppShortcut.processes, 'process-manager-search'),
+        (AppShortcut.terminalHistory, 'terminal-history-search'),
+        (AppShortcut.docker, 'docker-search-container'),
+        (AppShortcut.networkPorts, 'network-ports-search'),
+        (AppShortcut.firewall, 'firewall-search'),
+        (AppShortcut.crontab, 'crontab-search'),
+      ]) {
+        await _toolKey(tester, command, platform, repeat: true);
+        expect(field(key), findsOneWidget, reason: command.name);
+        expect(
+          tester.widget<EditableText>(field(key)).focusNode.hasPrimaryFocus,
+          isTrue,
+          reason: command.name,
+        );
+      }
+      expect(session.historyReads, 1);
+      history.complete(
+        const TerminalHistorySnapshot(shell: 'bash', entries: []),
+      );
+      expect(session.cronReads, 1);
+      await tester.enterText(field('crontab-search'), 'backup');
+      session.crontab = '@daily /opt/backup\n0 * * * * echo test\n';
+      cron.complete(session.table);
+      await tester.pumpAndSettle();
+      expect(find.text('/opt/backup'), findsOneWidget);
+      expect(find.text('echo test'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('echo test'), findsOneWidget);
+      expect(
+        tester
+            .widget<EditableText>(field('crontab-search'))
+            .focusNode
+            .hasPrimaryFocus,
+        isTrue,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(terminal.hasPrimaryFocus, isTrue);
+      await tester.tap(find.byKey(const ValueKey('crontab-close')));
+      await tester.pumpAndSettle();
+      expect(field('crontab-search'), findsNothing);
+      expect(terminal.hasPrimaryFocus, isTrue);
+      await _toolKey(tester, AppShortcut.serverStatus, platform);
+      expect(find.byKey(const ValueKey('server-status-close')), findsOneWidget);
+      await _toolKey(tester, AppShortcut.quickCommands, platform);
+      expect(
+        tester
+            .widget<EditableText>(field('quick-commands-search'))
+            .focusNode
+            .hasPrimaryFocus,
+        isTrue,
+      );
+      if (platform == TargetPlatform.macOS) {
+        await _capture(tester, captureKey, 'ssh-tools-status-quick');
+      }
+      await _toolKey(tester, AppShortcut.quickCommands, platform);
+      expect(field('quick-commands-search'), findsNothing);
+      await _toolKey(tester, AppShortcut.serverStatus, platform);
+      expect(find.byKey(const ValueKey('server-status-close')), findsNothing);
+      expect(terminal.hasPrimaryFocus, isTrue);
+      expect(session.written, isEmpty);
+      // 五个运维面板共用一条独立采集连接，不计入交互窗格。
+      expect(engine.sessions.where((s) => s.shellStarts == 0), hasLength(1));
+      await _toolKey(
+        tester,
+        AppShortcut.splitHorizontal,
+        platform,
+        repeat: true,
+      );
+      expect(controller.tabs.single.sessionIds, hasLength(2));
+      await _toolKey(tester, AppShortcut.splitVertical, platform);
+      expect(controller.tabs.single.sessionIds, hasLength(3));
+      await Get.find<SettingsController>().updateShortcut(
+        AppShortcut.inputSync,
+        ShortcutChord(LogicalKeyboardKey.f8.keyId, 0),
+      );
+      final tabId = controller.tabs.single.id;
+      expect(controller.isInputSyncEnabled(tabId), isFalse);
+      await _toolKey(tester, AppShortcut.inputSync, platform, repeat: true);
+      expect(controller.isInputSyncEnabled(tabId), isTrue);
+      await _toolKey(tester, AppShortcut.inputSync, platform);
+      expect(controller.isInputSyncEnabled(tabId), isFalse);
+      await _toolKey(tester, AppShortcut.fileTransfer, platform);
+      expect(controller.activeSession!.kind, SessionKind.fileTransfer);
+      expect(engine.sessions.every((s) => s.written.isEmpty), isTrue);
+      await tester.runAsync(controller.closeAll);
+      await tester.pumpAndSettle();
+    }, variant: TargetPlatformVariant.only(platform));
+
+    testWidgets('SSH 工具录制默认快捷键确认后开始，再按一次停止，不发送远端输入 $platform', (tester) async {
+      final (controller, engine, _) = await _mount(tester, platform: platform);
+      Get.put<RecordingLibrary>(_RecordingLibrary(FakeTerminalTools()));
+      final source = _RecordableSession();
+      engine.nextSession = source;
+      final id = await controller.open(_host, _credentials);
+      await tester.pumpAndSettle();
+      await tester.tap(_terminal(controller, id));
+      await tester.pumpAndSettle();
+      final shortcut = platform == TargetPlatform.macOS
+          ? '⇧⌘M'
+          : 'Ctrl + Shift + M';
+      AppIconButton button() => tester.widget<AppIconButton>(_button('record'));
+      expect(button().shortcutLabel, shortcut);
+      expect(button().tooltip, '录制当前窗格'.tr);
+
+      await _toolKey(tester, AppShortcut.recording, platform, repeat: true);
+      expect(source.starts, 0);
+      await tester.tap(find.text('开始录制'.tr));
+      await tester.pumpAndSettle();
+      expect(controller.isRecording(id), isTrue);
+      expect(source.starts, 1);
+      expect(button().tooltip, '停止录制'.tr);
+      expect(button().shortcutLabel, shortcut);
+
+      await _toolKey(tester, AppShortcut.recording, platform, repeat: true);
+      expect(controller.isRecording(id), isFalse);
+      expect(source.stops, 1);
+      expect(find.text('开始录制'.tr), findsNothing);
+      expect(find.text('录制已保存'.tr), findsOneWidget);
+      expect(button().tooltip, '录制当前窗格'.tr);
+      expect(source.written, isEmpty);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      await tester.runAsync(controller.closeAll);
+      await tester.pumpAndSettle();
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+
+  testWidgets('SSH 工具录制快捷键保留确认步骤，取消后没有录制或远端输入', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    Get.put<RecordingLibrary>(_RecordingLibrary(FakeTerminalTools()));
+    final source = _RecordableSession();
+    engine.nextSession = source;
+    final id = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final button = _button('record');
+    await Get.find<SettingsController>().updateShortcut(
+      AppShortcut.recording,
+      ShortcutChord(LogicalKeyboardKey.f8.keyId, 0),
+    );
+    await tester.tap(_terminal(controller, id));
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppIconButton>(button).shortcutLabel, 'F8');
+    await _toolKey(
+      tester,
+      AppShortcut.recording,
+      TargetPlatform.windows,
+      repeat: true,
+    );
+    expect(find.text('开始录制'.tr), findsOneWidget);
+    expect(source.starts, 0);
+    await tester.tap(find.text('取消'.tr));
+    await tester.pumpAndSettle();
+    expect(find.text('开始录制'.tr), findsNothing);
+    expect(source.starts, 0);
+    expect(source.written, isEmpty);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('SSH 工具改键即时更新提示，避开侧栏及弹窗，窄窗口可从更多工具打开', (tester) async {
+    final (controller, engine, captureKey) = await _mount(tester);
+    final id = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final settings = Get.find<SettingsController>();
+    final button = _button('toolbar-crontab');
+    expect(
+      tester.widget<AppIconButton>(button).shortcutLabel,
+      'Ctrl + Shift + Y',
+    );
+    await settings.updateShortcut(
+      AppShortcut.crontab,
+      ShortcutChord(LogicalKeyboardKey.f8.keyId, 0),
+    );
+    settings.sidebarVisible.value = true;
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppIconButton>(button).shortcutLabel, 'F8');
+    await tester.enterText(find.byKey(const ValueKey('sidebar-search')), 'ssh');
+    await tester.sendKeyEvent(LogicalKeyboardKey.f8);
+    await tester.pumpAndSettle();
+    expect(engine.sessions.single.cronReads, 0);
+    settings.sidebarVisible.value = false;
+    await tester.pumpAndSettle();
+    await tester.tap(_terminal(controller, id));
+    await _toolKey(
+      tester,
+      AppShortcut.crontab,
+      TargetPlatform.windows,
+      repeat: true,
+    );
+    expect(engine.sessions.single.cronReads, 1);
+    await tester.tap(find.byKey(const ValueKey('crontab-create')));
+    await tester.pumpAndSettle();
+    await _toolKey(tester, AppShortcut.processes, TargetPlatform.windows);
+    expect(find.byKey(const ValueKey('cron-command')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('cron-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('crontab-close')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('crontab-close')));
+    await tester.pumpAndSettle();
+    await settings.updateShortcut(AppShortcut.crontab, ShortcutChord.unbound);
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppIconButton>(button).shortcutLabel, isEmpty);
+    await _toolKey(tester, AppShortcut.splitHorizontal, TargetPlatform.windows);
+    tester.view.physicalSize = const Size(535, 720);
+    await tester.pumpAndSettle();
+    await tester.tap(_button('toolbar-more'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await _capture(tester, captureKey, 'ssh-tools-more');
+    await tester.tap(find.widgetWithText(shadcn.MenuButton, '定时任务'.tr));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('crontab-close')), findsOneWidget);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('调整窗口大小只改变前台标签，切回时原终端跟随新尺寸', (tester) async {
     final (controller, _, _) = await _mount(tester);

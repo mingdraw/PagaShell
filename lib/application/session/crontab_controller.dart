@@ -17,6 +17,7 @@ class CrontabController extends OperationsController
   final String endpoint;
   final CrontabSource source;
   final snapshot = Rxn<CrontabSnapshot>();
+  final _filter = PanelFilter<CronJob>();
   final error = RxnString();
   @override
   final loading = false.obs;
@@ -44,14 +45,17 @@ class CrontabController extends OperationsController
   List<CronJob> get visibleJobs {
     final jobs = snapshot.value?.jobs ?? const [];
     final term = query.value.trim().toLowerCase();
-    if (term.isEmpty) return jobs;
-    return jobs
-        .where(
-          (job) =>
-              job.expression.toLowerCase().contains(term) ||
-              job.command.toLowerCase().contains(term),
-        )
-        .toList(growable: false);
+    if (term.isEmpty) {
+      _filter.clear();
+      return jobs;
+    }
+    return _filter.select(
+      jobs,
+      term,
+      (job) =>
+          job.expression.toLowerCase().contains(term) ||
+          job.command.toLowerCase().contains(term),
+    );
   }
 
   DateTime get serverNow => snapshot.value!.serverTime.add(
