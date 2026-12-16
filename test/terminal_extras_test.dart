@@ -20,6 +20,7 @@ import 'package:pagashell/infrastructure/storage/application_directories.dart';
 import 'package:pagashell/presentation/settings/settings_page_layout.dart';
 import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 import 'package:pagashell/presentation/terminal/terminal_recording.dart';
+import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:path/path.dart' as p;
 
 import 'support/fake_terminal_tools.dart';
@@ -131,7 +132,7 @@ void main() {
     expect(reset.entries, isEmpty);
   });
 
-  testWidgets('顶栏按钮跟随侧栏宽度，回放按钮和下拉菜单复用同一页签', (tester) async {
+  testWidgets('顶栏左右分流固定排布且不随侧栏宽度溢出，回放与免密部署一键直达并复用同一页签', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -156,24 +157,54 @@ void main() {
     await tester.pumpAndSettle();
     final sessions = Get.find<SessionController>();
     final settings = Get.find<SettingsController>();
-    final playback = find.byKey(const ValueKey('open-playback'));
-    final menu = find.byKey(const ValueKey('workspace-header-overflow'));
+    final toggle = find.byKey(const ValueKey('sidebar-toggle'));
+    final forward = find.byKey(const ValueKey('global-forward-header-button'));
+    final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
     final deploy = find.byKey(
       const ValueKey('global-public-key-deploy-header-button'),
     );
+    final agent = find.byKey(const ValueKey('agent-toggle'));
+    final local = find.byKey(const ValueKey('open-local-terminal'));
+    final playback = find.byKey(const ValueKey('open-playback'));
+    final appSettings = find.byKey(const ValueKey('app-settings-button'));
+    final menu = find.byKey(const ValueKey('workspace-header-overflow'));
+
+    void checkHeaderFixed() {
+      expect(menu, findsNothing);
+      final leftRects = [
+        toggle,
+        forward,
+        proxy,
+        deploy,
+      ].map(tester.getRect).toList();
+      final rightRects = [
+        agent,
+        local,
+        playback,
+        appSettings,
+      ].map(tester.getRect).toList();
+      for (final rect in [...leftRects, ...rightRects]) {
+        expect(rect.top, 4);
+        expect(rect.size, const Size.square(28));
+      }
+      expect(leftRects.first.left, AppTheme.macWindowControlsWidth);
+      for (var i = 1; i < leftRects.length; i++) {
+        expect(leftRects[i].left, leftRects[i - 1].right);
+      }
+      expect(leftRects.last.right, lessThanOrEqualTo(AppTheme.sidebarMinWidth));
+      for (var i = 1; i < rightRects.length; i++) {
+        expect(rightRects[i].left, rightRects[i - 1].right);
+      }
+      expect(rightRects.last.right, 1280 - AppTheme.macWindowToolbarRightInset);
+    }
+
     settings.sidebarWidth.value = 248;
     await tester.pumpAndSettle();
-    expect(menu, findsNothing);
-    expect(tester.getRect(playback).left, tester.getRect(deploy).right);
-    expect(tester.getRect(playback).right, lessThanOrEqualTo(248));
+    checkHeaderFixed();
     settings.sidebarWidth.value = 220;
     await tester.pumpAndSettle();
-    expect(playback, findsNothing);
-    expect(tester.getRect(menu).right, lessThanOrEqualTo(220));
-    await tester.tap(menu);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('会话回放'));
+    checkHeaderFixed();
+    await tester.tap(playback);
     await tester.pumpAndSettle();
     expect(sessions.activeSession?.kind, SessionKind.recordings);
     expect(Get.isDialogOpen, isFalse);
@@ -204,13 +235,8 @@ void main() {
     expect(library.entries.single.path, '/local.cast');
     settings.sidebarWidth.value = 200;
     await tester.pumpAndSettle();
-    expect(tester.getRect(menu).right, lessThanOrEqualTo(200));
-    expect(deploy, findsNothing);
-    await tester.tap(menu);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('免密部署'), findsOneWidget);
-    await tester.tap(find.text('免密部署'));
+    checkHeaderFixed();
+    await tester.tap(deploy);
     await tester.pumpAndSettle();
     expect(sessions.activeSession?.kind, SessionKind.publicKeyDeploy);
     await sessions.closeAll();

@@ -7,97 +7,28 @@ import '../../../application/session/recording_library.dart';
 import '../../../application/session/session_controller.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
-import '../../components/app_menu.dart';
 import '../../theme/app_theme.dart';
 import '../session_presentation.dart';
 import 'window_controls.dart';
 
-typedef _Action = ({
-  String id,
-  AppIcons icon,
-  String title,
-  VoidCallback open,
-  WorkspaceCenter? center,
-});
-
-/// 同一份排布同时决定按钮数量和标签栏的避让宽度。
+/// 顶栏左侧固定操作槽位：有运行状态的全局中心（端口转发、动态代理、免密部署），宽度恒定。
 class WorkspaceHeaderActions extends StatelessWidget {
-  WorkspaceHeaderActions({required double availableWidth, super.key}) {
-    final sessions = Get.isRegistered<SessionController>()
-        ? Get.find<SessionController>()
-        : null;
-    final actions = <_Action>[
-      if (sessions != null && sessions.canOpenLocalTerminal())
-        (
-          id: 'open-local-terminal',
-          icon: AppIcons.terminal,
-          title: '打开本地终端',
-          open: () => unawaited(sessions.openLocalTerminal()),
-          center: null,
-        ),
-      for (final center in WorkspaceCenter.values)
-        if (center.available)
-          (
-            id: 'global-${center.id}-header-button',
-            icon: center.icon,
-            title: center.title,
-            open: center.open,
-            center: center,
-          ),
-      if (sessions != null && Get.isRegistered<RecordingLibrary>())
-        (
-          id: 'open-playback',
-          icon: AppIcons.playback,
-          title: '会话回放',
-          open: sessions.openRecordings,
-          center: null,
-        ),
-    ];
-    final slots = availableWidth ~/ AppTheme.windowToolbarButtonSize;
-    final count = slots >= actions.length
-        ? actions.length
-        : (slots - 1).clamp(0, actions.length);
-    _buttons = actions.sublist(0, count);
-    _overflow = actions.sublist(count);
-  }
+  WorkspaceHeaderActions({super.key})
+    : _centers = [
+        for (final center in WorkspaceCenter.values)
+          if (center.available) center,
+      ];
 
-  late final List<_Action> _buttons;
-  late final List<_Action> _overflow;
+  final List<WorkspaceCenter> _centers;
 
-  double get width =>
-      AppTheme.windowToolbarButtonSize *
-      (_buttons.length + (_overflow.isEmpty ? 0 : 1));
+  double get width => AppTheme.windowToolbarButtonSize * _centers.length;
 
   @override
   Widget build(BuildContext context) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
-      for (final action in _buttons)
-        WindowHeaderButton(
-          child: action.center != null
-              ? Obx(() => _centerButton(action.center!))
-              : AppIconButton(
-                  key: ValueKey(action.id),
-                  semanticLabel: action.title.tr,
-                  tooltip: action.title.tr,
-                  icon: AppIcon(action.icon, size: 16),
-                  onPressed: action.open,
-                ),
-        ),
-      if (_overflow.isNotEmpty)
-        WindowHeaderButton(
-          child: AppMenuButton<String>(
-            key: const ValueKey('workspace-header-overflow'),
-            tooltip: '更多工具'.tr,
-            semanticLabel: '更多工具'.tr,
-            items: [
-              for (final action in _overflow) (action.id, action.title.tr),
-            ],
-            icons: {for (final action in _overflow) action.id: action.icon},
-            icon: const AppIcon(AppIcons.chevronDown, size: 16),
-            onSelected: (id) => _overflow.firstWhere((a) => a.id == id).open(),
-          ),
-        ),
+      for (final center in _centers)
+        WindowHeaderButton(child: Obx(() => _centerButton(center))),
     ],
   );
 
@@ -133,6 +64,53 @@ class WorkspaceHeaderActions extends StatelessWidget {
       onPressed: center.open,
     );
   }
+}
+
+/// 顶栏右侧无状态工具槽位（本地终端、会话回放），位于 AI Agent 与设置按钮之间。
+class WorkspaceHeaderTrailingActions extends StatelessWidget {
+  WorkspaceHeaderTrailingActions({super.key}) {
+    final sessions = Get.isRegistered<SessionController>()
+        ? Get.find<SessionController>()
+        : null;
+    _sessions = sessions;
+    _showLocalTerminal = sessions != null && sessions.canOpenLocalTerminal();
+    _showPlayback = sessions != null && Get.isRegistered<RecordingLibrary>();
+  }
+
+  late final SessionController? _sessions;
+  late final bool _showLocalTerminal;
+  late final bool _showPlayback;
+
+  double get width =>
+      AppTheme.windowToolbarButtonSize *
+      ((_showLocalTerminal ? 1 : 0) + (_showPlayback ? 1 : 0));
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (_showLocalTerminal)
+        WindowHeaderButton(
+          child: AppIconButton(
+            key: const ValueKey('open-local-terminal'),
+            semanticLabel: '打开本地终端'.tr,
+            tooltip: '打开本地终端'.tr,
+            icon: const AppIcon(AppIcons.terminal, size: 16),
+            onPressed: () => unawaited(_sessions!.openLocalTerminal()),
+          ),
+        ),
+      if (_showPlayback)
+        WindowHeaderButton(
+          child: AppIconButton(
+            key: const ValueKey('open-playback'),
+            semanticLabel: '会话回放'.tr,
+            tooltip: '会话回放'.tr,
+            icon: const AppIcon(AppIcons.playback, size: 16),
+            onPressed: _sessions!.openRecordings,
+          ),
+        ),
+    ],
+  );
 }
 
 /// 窗口顶部按钮与主工作区重叠的宽度，随两侧栏实际占用的空间变化。

@@ -4,8 +4,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:pagashell/presentation/shell/widgets/window_controls.dart';
@@ -14,6 +16,7 @@ import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_app_window.dart';
+import 'support/fake_terminal_tools.dart';
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
 
@@ -350,7 +353,13 @@ void main() {
           );
           expect(contentContainer.theme?.borderWidth, isNull);
           expect(contentContainer.theme?.borderStyle, isNull);
-          expect(tester.widget<shadcn.TabPane<String>>(pane).border, isNull);
+          expect(
+            tester.widget<shadcn.TabPane<String>>(pane).border,
+            BorderSide(
+              color: theme.colorScheme.muted,
+              width: 1 * theme.scaling,
+            ),
+          );
           final radius = contentContainer.theme!.borderRadius! as BorderRadius;
           final normalRadius = AppTheme.sessionPaneRadius(tester.element(pane));
           expect(
@@ -836,4 +845,174 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     expect(window.maximizeButtonBounds, isNull);
   });
+
+  for (final platform in [
+    TargetPlatform.macOS,
+    TargetPlatform.windows,
+    TargetPlatform.linux,
+  ]) {
+    testWidgets('$platform 左右分流排布在宽窄侧栏和折叠展开下均保持一键直达且稳定', (tester) async {
+      final calls = <String>[];
+      final appWindow = FakeAppWindow();
+      const nativeChannel = MethodChannel('pagashell/window');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        nativeChannel,
+        (call) async {
+          calls.add(call.method);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          nativeChannel,
+          null,
+        ),
+      );
+
+      final tools = FakeTerminalTools();
+      final recordings = RecordingLibrary(
+        tools,
+        tools,
+        () async => '/recordings',
+      );
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        PagaShellApp(
+          binding: InMemoryBinding(
+            appWindow: appWindow,
+            localTerminalEngine: tools,
+            recordingsLibrary: recordings,
+          ),
+          platform: platform,
+        ),
+      );
+      await tester.pumpAndSettle();
+      appWindow.calls.remove('isMaximized');
+      addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
+
+      final settings = Get.find<SettingsController>();
+      final sessions = Get.find<SessionController>();
+      final toggle = find.byKey(const ValueKey('sidebar-toggle'));
+      final forward = find.byKey(
+        const ValueKey('global-forward-header-button'),
+      );
+      final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
+      final deploy = find.byKey(
+        const ValueKey('global-public-key-deploy-header-button'),
+      );
+      final agent = find.byKey(const ValueKey('agent-toggle'));
+      final local = find.byKey(const ValueKey('open-local-terminal'));
+      final playback = find.byKey(const ValueKey('open-playback'));
+      final appSettings = find.byKey(const ValueKey('app-settings-button'));
+      final dashboard = find.byKey(const ValueKey('open-dashboard'));
+
+      final leftButtons = [toggle, forward, proxy, deploy];
+      final rightButtons = [agent, local, playback, appSettings];
+      final expectedLeft = leftButtons.map(tester.getRect).toList();
+      final expectedRight = rightButtons.map(tester.getRect).toList();
+
+      for (final rect in [...expectedLeft, ...expectedRight]) {
+        expect(rect.top, 4);
+        expect(rect.size, const Size.square(28));
+      }
+      expect(
+        expectedLeft.first.left,
+        platform == TargetPlatform.macOS ? AppTheme.macWindowControlsWidth : 0,
+      );
+      for (var i = 1; i < expectedLeft.length; i++) {
+        expect(expectedLeft[i].left, expectedLeft[i - 1].right);
+      }
+      expect(
+        expectedLeft.last.right,
+        lessThanOrEqualTo(AppTheme.sidebarMinWidth),
+      );
+      for (var i = 1; i < expectedRight.length; i++) {
+        expect(expectedRight[i].left, expectedRight[i - 1].right);
+      }
+      expect(expectedRight.last.right, switch (platform) {
+        TargetPlatform.macOS => 1280 - AppTheme.macWindowToolbarRightInset,
+        TargetPlatform.windows => 1280 - AppTheme.windowButtonWidth * 3,
+        _ => 1280 - 44 * 3,
+      });
+
+      for (final button in [local, playback]) {
+        await tester.drag(button, const Offset(40, 0));
+      }
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
+      expect(appWindow.calls, isEmpty);
+
+      // 1. 宽侧栏 (264) -> 最窄侧栏 (200)：左右所有按钮坐标完全不变、无溢出、无多余向下箭头。
+      expect(
+        find.byKey(const ValueKey('workspace-header-overflow')),
+        findsNothing,
+      );
+      expect(findAppIcon(AppIcons.chevronDown), findsNothing);
+      settings.sidebarWidth.value = AppTheme.sidebarMinWidth;
+      await tester.pumpAndSettle();
+      expect(leftButtons.map(tester.getRect), orderedEquals(expectedLeft));
+      expect(rightButtons.map(tester.getRect), orderedEquals(expectedRight));
+      expect(
+        find.byKey(const ValueKey('workspace-header-overflow')),
+        findsNothing,
+      );
+      expect(findAppIcon(AppIcons.chevronDown), findsNothing);
+
+      // 打开会话后仅会话列表有 1 个向下箭头，且标签右边缘避让 [AI + 本地终端 + 回放 + 设置]。
+      sessions.sessions.add(
+        Session(
+          id: 'split-check',
+          host: const Host(id: 's', name: 'SplitCheck', hostname: 'split.test'),
+          phase: SessionPhase.failed,
+          error: 'fixture',
+        ),
+      );
+      sessions.activate('split-check');
+      await tester.pumpAndSettle();
+      expect(findAppIcon(AppIcons.chevronDown), findsOneWidget);
+
+      // 2. 分别在宽 (264)/窄 (200) 记忆宽度下折叠侧栏：左右按钮与仪表盘位置均一致。
+      settings.sidebarWidth.value = AppTheme.sidebarWidth;
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      final collapsedLeft = leftButtons.map(tester.getRect).toList();
+      final collapsedRight = rightButtons.map(tester.getRect).toList();
+      final collapsedDashboard = tester.getRect(dashboard);
+      expect(collapsedLeft, orderedEquals(expectedLeft));
+      expect(collapsedRight, orderedEquals(expectedRight));
+
+      final tab = find.byType(shadcn.KeyedTabItem<String>);
+      expect(
+        tester.getRect(tab).left,
+        greaterThanOrEqualTo(collapsedLeft.last.right),
+      );
+      expect(
+        tester.getRect(tab).right,
+        lessThanOrEqualTo(collapsedRight.first.left),
+      );
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      settings.sidebarWidth.value = AppTheme.sidebarMinWidth;
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(leftButtons.map(tester.getRect), orderedEquals(collapsedLeft));
+      expect(rightButtons.map(tester.getRect), orderedEquals(collapsedRight));
+      expect(tester.getRect(dashboard), collapsedDashboard);
+
+      // 折叠态下开关 Agent 面板后，右侧 [AI, 本地终端, 回放, 设置] 仍固定且可点击。
+      await tester.tap(agent);
+      await tester.pumpAndSettle();
+      expect(rightButtons.map(tester.getRect), orderedEquals(expectedRight));
+      for (final button in rightButtons) {
+        expect(button.hitTestable(), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 }

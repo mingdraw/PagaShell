@@ -108,6 +108,10 @@ abstract final class AppTheme {
   static const double sessionTabBarHeight =
       windowHeaderHeight - sessionPaneTopMargin;
   static const double sessionTabMinWidth = 150;
+  static const double sessionTabCompactMinWidth = 96;
+  static const double sessionTabMaxWidth = 200;
+  static const double sessionTabOverflowMaxWidth = 140;
+  static const double sessionTabRdpMinMaxWidth = 156;
   static const double dashboardTabWidth = 48;
   static const double dashboardTabGap = 6;
   static const Duration sessionTabScrollDuration = Duration(milliseconds: 180);

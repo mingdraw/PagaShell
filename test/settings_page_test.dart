@@ -11,6 +11,7 @@ import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
+import 'package:pagashell/presentation/shell/widgets/settings_menu_button.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fixture_terminal.dart';
@@ -95,6 +96,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(Get.isDialogOpen, isFalse);
     expect(sessions.activeSessionId.value, SessionController.settingsSessionId);
+    expect(
+      find.ancestor(
+        of: gear,
+        matching: find.descendant(
+          of: find.byType(SettingsMenuButton),
+          matching: find.byType(DecoratedBox),
+        ),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.ancestor(
+        of: gear,
+        matching: find.descendant(
+          of: find.byType(SettingsMenuButton),
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is Semantics && widget.properties.selected == true,
+          ),
+        ),
+      ),
+      findsNothing,
+    );
     final settingsState = tester.state(find.byType(SettingsPage));
     await tapSettingsNav(tester, SettingsTab.proxy);
     await tester.tap(find.text('手动设置'));

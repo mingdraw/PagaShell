@@ -2888,5 +2888,7 @@
   "暂无待处理的传输任务": "No pending transfers",
   "传输中 @count": "@count running",
   "未运行": "Stopped",
-  "已完成": "Completed"
+  "已完成": "Completed",
+  "向左滚动标签": "Scroll tabs left",
+  "向右滚动标签": "Scroll tabs right"
 }

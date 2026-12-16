@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -73,11 +74,22 @@ class SessionTabPane extends StatefulWidget {
 }
 
 class _SessionTabPaneState extends State<SessionTabPane> {
+  static const _scrollButtonSize = 24.0;
+  static const _scrollControlsDockedRight = 4.0;
+  static const _scrollControlsToolbarGap = 6.0;
+  static const _scrollControlsListGap = 2.0;
+
   final _tabKeys = <String, GlobalKey>{};
   // TabPane 按对象身份识别拖动项，切换标签和刷新连接状态时保持包装对象稳定。
   final _tabItems = <String, shadcn.TabPaneData<String>>{};
   bool _revealScheduled = false;
+  bool _revealImmediate = false;
   bool _ignoreSortFocus = false;
+  bool _canScrollLeft = false;
+  bool _canScrollRight = false;
+  bool _hasTabOverflow = false;
+  bool _scrollSyncScheduled = false;
+  Object? _ignoredChildScroll;
   double _paneWidth = 0;
   EdgeInsets? _headerInsets;
   bool? _sidebarVisible;
@@ -96,6 +108,11 @@ class _SessionTabPaneState extends State<SessionTabPane> {
       _tabKeys.removeWhere((id, _) => !widget.tabsById.containsKey(id));
       _tabItems.removeWhere((id, _) => !widget.tabsById.containsKey(id));
     }
+    if (widget.tabs.isEmpty) {
+      _hasTabOverflow = false;
+      _canScrollLeft = false;
+      _canScrollRight = false;
+    }
     if (oldWidget.activeId != widget.activeId ||
         oldWidget.fullscreen != widget.fullscreen ||
         (tabsChanged &&
@@ -104,23 +121,150 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               widget.tabsById.keys.toList(),
             ))) {
       _scheduleReveal();
+    } else if (tabsChanged) {
+      _scheduleScrollSync();
     }
   }
 
-  void _scheduleReveal() {
+  void _scheduleReveal({bool immediate = false}) {
+    _revealImmediate = _revealImmediate || immediate;
     if (_revealScheduled) return;
     _revealScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _revealScheduled = false;
-      if (mounted) _revealActiveTab();
+      final snap = _revealImmediate;
+      _revealImmediate = false;
+      if (mounted) _revealActiveTab(immediate: snap);
     });
   }
 
-  void _revealActiveTab() {
+  void _scheduleScrollSync() {
+    if (_scrollSyncScheduled) return;
+    _scrollSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollSyncScheduled = false;
+      if (mounted) _syncScrollState();
+    });
+  }
+
+  ScrollPosition? _tabScrollPosition() {
+    for (final tab in widget.tabs) {
+      final context = _tabKeys[tab.id]?.currentContext;
+      if (context == null || !context.mounted) continue;
+      final position = Scrollable.maybeOf(
+        context,
+        axis: Axis.horizontal,
+      )?.position;
+      if (position != null) return position;
+    }
+    return null;
+  }
+
+  bool _consumeTabListNotification(
+    Notification notification,
+    ScrollMetrics metrics,
+  ) {
+    if (identical(notification, _ignoredChildScroll)) {
+      _ignoredChildScroll = null;
+      return false;
+    }
+    return metrics.axis == Axis.horizontal;
+  }
+
+  void _syncScrollState([ScrollMetrics? metrics]) {
+    final source = metrics ?? _tabScrollPosition();
+    final bool overflow;
+    final bool left;
+    final bool right;
+    if (source == null || !source.hasContentDimensions) {
+      overflow = false;
+      left = false;
+      right = false;
+    } else {
+      overflow = source.maxScrollExtent - source.minScrollExtent > 0.5;
+      left = overflow && source.pixels > source.minScrollExtent + 0.5;
+      right = overflow && source.pixels < source.maxScrollExtent - 0.5;
+    }
+    if (_hasTabOverflow == overflow &&
+        _canScrollLeft == left &&
+        _canScrollRight == right) {
+      return;
+    }
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      _scheduleScrollSync();
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _hasTabOverflow = overflow;
+        _canScrollLeft = left;
+        _canScrollRight = right;
+      });
+    }
+  }
+
+  void _scrollTabsBy(int direction) {
+    final position = _tabScrollPosition();
+    if (position == null || !position.hasContentDimensions) return;
+    final step = math.max(
+      AppTheme.sessionTabMinWidth,
+      position.viewportDimension * 0.65,
+    );
+    final target = (position.pixels + direction * step).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((target - position.pixels).abs() <= 0.5) return;
+    unawaited(
+      position.animateTo(
+        target,
+        duration: AppTheme.sessionTabScrollDuration,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
+  Widget _buildScrollControls() => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      WindowDragBlocker(
+        child: SizedBox.square(
+          dimension: _scrollButtonSize,
+          child: AppIconButton(
+            key: const ValueKey('session-tab-scroll-left'),
+            semanticLabel: '向左滚动标签'.tr,
+            tooltip: '向左滚动标签'.tr,
+            density: shadcn.ButtonDensity.compact,
+            icon: const AppIcon(AppIcons.chevronLeft, size: 14),
+            onPressed: _canScrollLeft ? () => _scrollTabsBy(-1) : null,
+          ),
+        ),
+      ),
+      WindowDragBlocker(
+        child: SizedBox.square(
+          dimension: _scrollButtonSize,
+          child: AppIconButton(
+            key: const ValueKey('session-tab-scroll-right'),
+            semanticLabel: '向右滚动标签'.tr,
+            tooltip: '向右滚动标签'.tr,
+            density: shadcn.ButtonDensity.compact,
+            icon: const AppIcon(AppIcons.chevronRight, size: 14),
+            onPressed: _canScrollRight ? () => _scrollTabsBy(1) : null,
+          ),
+        ),
+      ),
+    ],
+  );
+
+  void _revealActiveTab({bool immediate = false}) {
     final activeIndex = widget.tabs.indexWhere(
       (tab) => tab.id == widget.activeId,
     );
-    if (activeIndex < 0) return;
+    if (activeIndex < 0) {
+      _syncScrollState();
+      return;
+    }
 
     BuildContext? tabContext;
     var nearestIndex = -1;
@@ -134,7 +278,10 @@ class _SessionTabPaneState extends State<SessionTabPane> {
         nearestIndex = index;
       }
     }
-    if (tabContext == null) return;
+    if (tabContext == null) {
+      _syncScrollState();
+      return;
+    }
     final tab = tabContext.findRenderObject();
     final position = Scrollable.maybeOf(
       tabContext,
@@ -144,46 +291,62 @@ class _SessionTabPaneState extends State<SessionTabPane> {
         !tab.hasSize ||
         position == null ||
         !position.hasContentDimensions) {
+      _syncScrollState(position);
       return;
     }
     final viewport = RenderAbstractViewport.maybeOf(tab);
-    if (viewport == null) return;
+    if (viewport == null) {
+      _syncScrollState(position);
+      return;
+    }
 
+    final theme = shadcn.Theme.of(context);
+    final innerPadding = theme.density.baseContentPadding * 0.5 * theme.scaling;
     final start = viewport.getOffsetToReveal(tab, 0).offset;
     if (nearestIndex != activeIndex) {
       // TabPane 懒加载远处的标签，先根据已布局标签靠近，再精确定位。
-      final theme = shadcn.Theme.of(context);
-      final extent = tab.size.width + theme.density.baseGap * theme.scaling;
+      final extent =
+          tab.size.width +
+          innerPadding * 2 +
+          theme.density.baseGap * theme.scaling;
       final target = (start + (activeIndex - nearestIndex) * extent).clamp(
         position.minScrollExtent,
         position.maxScrollExtent,
       );
       if ((target - position.pixels).abs() > 0.5) {
         position.jumpTo(target);
-        _scheduleReveal();
+        _scheduleReveal(immediate: immediate);
       }
+      _syncScrollState(position);
       return;
     }
 
-    // 包含官方标签两侧伸出的圆角，已经完整可见时保持当前滚动位置。
+    // 包含内部左右内边距与官方标签两侧伸出的圆角，已经完整可见时保持当前滚动位置。
     final radius = AppTheme.sessionPaneRadius(context);
-    final leading = start - radius.bottomLeft.x;
+    final leading = start - innerPadding - radius.bottomLeft.x;
     final trailing =
-        viewport.getOffsetToReveal(tab, 1).offset + radius.bottomRight.x;
+        viewport.getOffsetToReveal(tab, 1).offset +
+        innerPadding +
+        radius.bottomRight.x;
     final target =
         (trailing <= leading
                 ? position.pixels.clamp(trailing, leading)
                 : leading)
             .clamp(position.minScrollExtent, position.maxScrollExtent);
     if ((target - position.pixels).abs() > 0.5) {
-      unawaited(
-        position.animateTo(
-          target,
-          duration: AppTheme.sessionTabScrollDuration,
-          curve: Curves.easeOutCubic,
-        ),
-      );
+      if (immediate) {
+        position.jumpTo(target);
+      } else {
+        unawaited(
+          position.animateTo(
+            target,
+            duration: AppTheme.sessionTabScrollDuration,
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
     }
+    _syncScrollState(position);
   }
 
   @override
@@ -192,39 +355,29 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     if (headerInsets != null) return _layoutPane(headerInsets: headerInsets);
     final settings = Get.find<SettingsController>();
     return Obx(
-      () => _layoutPane(
-        sidebarVisible: settings.sidebarVisible.value,
-        toolbarWidth: settings.sidebarWidth.value,
-      ),
+      () => _layoutPane(sidebarVisible: settings.sidebarVisible.value),
     );
   }
 
-  Widget _layoutPane({
-    EdgeInsets? headerInsets,
-    bool sidebarVisible = false,
-    double toolbarWidth = 0,
-  }) => LayoutBuilder(
-    builder: (context, constraints) {
-      if (_paneWidth != constraints.maxWidth ||
-          _headerInsets != headerInsets ||
-          _sidebarVisible != sidebarVisible) {
-        _paneWidth = constraints.maxWidth;
-        _headerInsets = headerInsets;
-        _sidebarVisible = sidebarVisible;
-        _scheduleReveal();
-      }
-      if (widget.fullscreen) return widget.child;
-      return headerInsets == null
-          ? _buildStandalonePane(context, sidebarVisible, toolbarWidth)
-          : _buildPane(context, headerInsets);
-    },
-  );
+  Widget _layoutPane({EdgeInsets? headerInsets, bool sidebarVisible = false}) =>
+      LayoutBuilder(
+        builder: (context, constraints) {
+          if (_paneWidth != constraints.maxWidth ||
+              _headerInsets != headerInsets ||
+              _sidebarVisible != sidebarVisible) {
+            _paneWidth = constraints.maxWidth;
+            _headerInsets = headerInsets;
+            _sidebarVisible = sidebarVisible;
+            _scheduleReveal(immediate: true);
+          }
+          if (widget.fullscreen) return widget.child;
+          return headerInsets == null
+              ? _buildStandalonePane(context, sidebarVisible)
+              : _buildPane(context, headerInsets);
+        },
+      );
 
-  Widget _buildStandalonePane(
-    BuildContext context,
-    bool sidebarVisible,
-    double toolbarWidth,
-  ) {
+  Widget _buildStandalonePane(BuildContext context, bool sidebarVisible) {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
     const buttonSize = AppTheme.windowToolbarButtonSize;
     final left = isMac && !sidebarVisible
@@ -233,10 +386,10 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     final toolbarRight = isMac
         ? AppTheme.macWindowToolbarRightInset
         : AppTheme.captionButtonWidth(context) * 3;
-    final actions = _trailingHeaderActions();
-    final leading = WorkspaceHeaderActions(
-      availableWidth: toolbarWidth - left - (sidebarVisible ? 0 : buttonSize),
-    );
+    final leading = WorkspaceHeaderActions();
+    final trailingActions = WorkspaceHeaderTrailingActions();
+    final hasAi = Get.isRegistered<AiSettingsController>();
+    final trailingFixedCount = hasAi ? 2 : 1;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -244,7 +397,10 @@ class _SessionTabPaneState extends State<SessionTabPane> {
           context,
           EdgeInsets.only(
             left: left + leading.width + (sidebarVisible ? 0 : buttonSize),
-            right: toolbarRight + actions.length * buttonSize,
+            right:
+                toolbarRight +
+                trailingFixedCount * buttonSize +
+                trailingActions.width,
           ),
         ),
         Positioned(
@@ -264,7 +420,14 @@ class _SessionTabPaneState extends State<SessionTabPane> {
           top: 0,
           right: toolbarRight,
           height: AppTheme.windowHeaderHeight,
-          child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (hasAi) const WindowHeaderButton(child: AgentToggleButton()),
+              trailingActions,
+              const WindowHeaderButton(child: SettingsMenuButton()),
+            ],
+          ),
         ),
         if (!isMac)
           const Positioned(
@@ -276,12 +439,6 @@ class _SessionTabPaneState extends State<SessionTabPane> {
       ],
     );
   }
-
-  List<Widget> _trailingHeaderActions() => [
-    if (Get.isRegistered<AiSettingsController>())
-      const WindowHeaderButton(child: AgentToggleButton()),
-    const WindowHeaderButton(child: SettingsMenuButton()),
-  ];
 
   Widget _buildPane(BuildContext context, EdgeInsets headerInsets) {
     final tabs = widget.tabs;
@@ -295,18 +452,87 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     final dashboardLeft = headerInsets.left + leftCurve.x;
     final dashboardEnd =
         dashboardLeft + AppTheme.dashboardTabWidth + AppTheme.dashboardTabGap;
-    // 优先给固定入口和会话标签留空间，窄窗口下拖窗区至少保留一个按钮的宽度。
-    final tabSpace =
-        _paneWidth -
-        headerInsets.right -
-        dashboardEnd -
-        AppTheme.windowToolbarButtonSize;
+    final theme = shadcn.Theme.of(context);
+    final scaling = theme.scaling;
+    final densityGap = theme.density.baseGap * scaling;
+    final innerPadding = theme.density.baseContentPadding * 0.5 * scaling;
+    final menuWidth = math.max(
+      AppTheme.windowToolbarButtonSize,
+      (16 + theme.density.baseContentPadding) * scaling,
+    );
+    final leftLead = tabs.isEmpty
+        ? dashboardEnd
+        : dashboardEnd + menuWidth + densityGap * 0.25;
+    final rightInset = math.max(paneRadius.bottomRight.x, headerInsets.right);
+    final usableWidth = math.max(0.0, _paneWidth - leftLead - rightInset);
+    final listPadding = paneRadius.bottomLeft.x + paneRadius.bottomRight.x;
+    final separators = tabs.length > 1 ? (tabs.length - 1) * densityGap : 0.0;
+    final preferredOuterTab = AppTheme.sessionTabMinWidth + innerPadding * 2;
+    final preferredTotal =
+        tabs.length * preferredOuterTab + listPadding + separators;
+    // 优先给固定入口和自适应标签留空间，空间紧张时自动收缩右侧拖窗空白。
+    final minDragWidth = headerInsets.right == 0
+        ? 0.0
+        : AppTheme.windowToolbarButtonSize;
     final dragWidth = tabs.isEmpty
         ? AppTheme.windowDragWidth
-        : (tabSpace - 2 * AppTheme.sessionTabMinWidth).clamp(
-            AppTheme.windowToolbarButtonSize,
+        : (usableWidth - preferredTotal).clamp(
+            minDragWidth,
             AppTheme.windowDragWidth,
           );
+    final baseListViewport = math.max(0.0, usableWidth - dragWidth);
+    final compactOuterTab =
+        AppTheme.sessionTabCompactMinWidth + innerPadding * 2;
+    final compactTotal =
+        tabs.length * compactOuterTab + listPadding + separators;
+    final hasRdpNetworkBadge = tabs.any((tab) {
+      final s = allSessionsById[tab.selectedSessionId];
+      return s != null &&
+          s.kind == SessionKind.remoteDesktop &&
+          s.phase == SessionPhase.ready &&
+          s.desktopSession is RdpNetworkSession;
+    });
+    final overflowsBase = tabs.length > 1 && compactTotal > baseListViewport;
+    final showScrollControls =
+        tabs.length > 1 &&
+        (overflowsBase || (hasRdpNetworkBadge && _hasTabOverflow));
+    final scrollControlsRight =
+        headerInsets.right +
+        _scrollControlsDockedRight +
+        math.min(
+          _scrollControlsToolbarGap - _scrollControlsDockedRight,
+          headerInsets.right,
+        );
+
+    final double tabMinWidth;
+    final double tabMaxWidth;
+    if (tabs.isEmpty) {
+      tabMinWidth = AppTheme.sessionTabMinWidth;
+      tabMaxWidth = AppTheme.sessionTabMaxWidth;
+    } else if (!overflowsBase) {
+      final availablePerTab =
+          (baseListViewport - listPadding - separators) / tabs.length -
+          innerPadding * 2;
+      if (tabs.length == 1 &&
+          availablePerTab < AppTheme.sessionTabCompactMinWidth) {
+        final single = math.max(48.0, availablePerTab);
+        tabMinWidth = single;
+        tabMaxWidth = single;
+      } else {
+        tabMinWidth = availablePerTab.clamp(
+          AppTheme.sessionTabCompactMinWidth,
+          AppTheme.sessionTabMinWidth,
+        );
+        tabMaxWidth = availablePerTab.clamp(
+          tabMinWidth,
+          AppTheme.sessionTabMaxWidth,
+        );
+      }
+    } else {
+      tabMinWidth = AppTheme.sessionTabCompactMinWidth;
+      tabMaxWidth = AppTheme.sessionTabOverflowMaxWidth;
+    }
+
     final controller = Get.find<SessionController>();
     final activeIndex = tabs.indexWhere((tab) => tab.id == activeId);
     return ColoredBox(
@@ -317,266 +543,335 @@ class _SessionTabPaneState extends State<SessionTabPane> {
           left: dashboardLeft,
           selected: activeId == null,
           radius: paneRadius.copyWith(bottomLeft: leftCurve),
-          child: shadcn.TabPane<String>(
-            barHeight: AppTheme.sessionTabBarHeight,
-            borderRadius: activeId == null
-                ? paneRadius.copyWith(topLeft: leftCurve)
-                : paneRadius,
-            items: [
-              for (final tab in tabs)
-                _tabItems.putIfAbsent(tab.id, () => shadcn.TabPaneData(tab.id)),
-            ],
-            // 首页固定在列表之外，-1 让所有可滚动标签都保持未选中。
-            focused: activeIndex,
-            onFocused: (index) {
-              if (_ignoreSortFocus) return;
-              if (index >= 0 && index < tabs.length) {
-                controller.activateTab(tabs[index].id);
-                _scheduleReveal();
+          trailingOverlay: showScrollControls ? _buildScrollControls() : null,
+          trailingOverlayRight: scrollControlsRight,
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (notification) {
+              if (_consumeTabListNotification(
+                notification,
+                notification.metrics,
+              )) {
+                _syncScrollState(notification.metrics);
               }
+              return false;
             },
-            onSort: (items) {
-              // TabPane 排序后会回传旧位置索引；保留拖动开始时按 ID 激活的标签。
-              _ignoreSortFocus = true;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                _ignoreSortFocus = false;
-              });
-              controller.reorder(items.map((item) => item.data));
-              _scheduleReveal();
-            },
-            backgroundColor: activeId == null
-                ? AppTheme.dashboardHeader(context)
-                : AppTheme.background(context),
-            leading: [
-              // TabPane 在 leading 前已保留左下圆角的宽度。
-              SizedBox(width: dashboardEnd - paneRadius.bottomLeft.x),
-              if (tabs.isNotEmpty)
-                WindowDragBlocker(
-                  child: AppMenuButton<String>(
-                    icon: const AppIcon(AppIcons.chevronDown, size: 16),
-                    semanticLabel: '会话列表'.tr,
-                    selectedValue: activeId,
-                    items: [
-                      for (final tab in tabs)
-                        (
-                          tab.id,
-                          _sessionListLabel(
-                            allSessionsById[tab.selectedSessionId]!,
-                          ),
-                        ),
-                    ],
-                    onSelected: (value) {
-                      controller.activateTab(value);
-                      _scheduleReveal();
-                    },
-                  ),
-                ),
-            ],
-            trailing: [
-              Padding(
-                padding: EdgeInsets.only(
-                  right: math.max(
-                    0,
-                    headerInsets.right - paneRadius.bottomRight.x,
-                  ),
-                ),
-                child: SizedBox(
-                  width: dragWidth,
-                  child: const WindowDragArea(),
-                ),
-              ),
-            ],
-            itemBuilder: (context, item, index) {
-              final tab = widget.tabsById[item.data]!;
-              final session = allSessionsById[tab.selectedSessionId]!;
-              final tabSessions = [
-                for (final id in tab.sessionIds) ?allSessionsById[id],
-              ];
-              final canDuplicate =
-                  session.kind == SessionKind.terminal ||
-                  session.kind == SessionKind.remoteDesktop ||
-                  session.isLocalShell;
-              final canTransfer = controller.canOpenFileTransfer(session.id);
-              final canReconnect = controller.canReconnect(session.id);
-              final hasRightTabs = index < tabs.length - 1;
-              final isGlobalCenterTab =
-                  session.center != null || session.kind.isToolPage;
-              final isLogs = session.kind == SessionKind.containerLogs;
-              final isLocal = session.kind == SessionKind.localTerminal;
-              final hosts = isGlobalCenterTab
-                  ? null
-                  : savedHostControllerForSession(
-                      session,
-                      allowContainer: true,
-                    );
-              final sessionActions = <(String, String)>[
-                if (canDuplicate)
-                  (
-                    'new-session',
-                    (session.isLocalShell ? '打开本地终端' : '新建会话').tr,
-                  ),
-                if (canTransfer) ('open-transfer', '文件传输'.tr),
-                if (canReconnect)
-                  (
-                    'reconnect',
-                    (session.isLocalShell
-                            ? '重新启动'
-                            : isLogs
-                            ? '重新拉流'
-                            : '重新连接')
-                        .tr,
-                  ),
-                if (!isGlobalCenterTab && !isLogs && session.address.isNotEmpty)
-                  ('copy-address', '复制地址'.tr),
-              ];
-              final closeActions = <(String, String)>[
-                ('close-current', '关闭当前标签'.tr),
-                ('close-right', '关闭右侧标签'.tr),
-                ('close-others', '关闭其他标签'.tr),
-                ('close-all', '关闭全部标签'.tr),
-              ];
-              const tabMenuIcons = <String, AppIcons>{
-                'reconnect': AppIcons.rotateCw,
-                'copy-address': AppIcons.copy,
-                'locate-service': AppIcons.folderMarker,
-              };
-              void onTabAction(String action) {
-                switch (action) {
-                  case 'new-session':
-                    if (isLocal) {
-                      unawaited(controller.openLocalTerminal());
-                    } else {
-                      unawaited(duplicateSessionConnection(context, session));
-                    }
-                  case 'open-transfer':
-                    unawaited(controller.openFileTransfer(session.id));
-                  case 'reconnect':
-                    unawaited(
-                      !isLogs &&
-                              !isLocal &&
-                              session.phase == SessionPhase.failed
-                          ? retryFailedSession(context, session)
-                          : controller.reconnect(session.id),
-                    );
-                  case 'copy-address':
-                    unawaited(
-                      Clipboard.setData(ClipboardData(text: session.address)),
-                    );
-                    AppNotice.success('已复制'.tr);
-                  case 'edit':
-                    unawaited(showSessionHostEditDialog(context, session));
-                  case 'locate-service':
-                    widget.onLocateService?.call(
-                      session.host.id,
-                      session.kind.usesGatewayEndpoint,
-                    );
-                  case 'close-current':
-                    unawaited(requestSessionTabClose(controller, [tab.id]));
-                  case 'close-right':
-                    final currentTabs = controller.tabs;
-                    final currentIndex = currentTabs.indexWhere(
-                      (item) => item.id == tab.id,
-                    );
-                    if (currentIndex >= 0 &&
-                        currentIndex < currentTabs.length - 1) {
-                      unawaited(
-                        requestSessionTabClose(
-                          controller,
-                          currentTabs
-                              .sublist(currentIndex + 1)
-                              .map((other) => other.id),
-                        ),
-                      );
-                    }
-                  case 'close-others':
-                    unawaited(
-                      requestSessionTabClose(
-                        controller,
-                        controller.tabs
-                            .where((other) => other.id != tab.id)
-                            .map((other) => other.id),
-                        keepSessionId: tab.id,
-                      ),
-                    );
-                  case 'close-all':
-                    unawaited(
-                      requestSessionTabClose(
-                        controller,
-                        controller.tabs.map((tab) => tab.id),
-                      ),
-                    );
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                if (_consumeTabListNotification(
+                  notification,
+                  notification.metrics,
+                )) {
+                  _syncScrollState(notification.metrics);
                 }
-              }
-
-              final tabItem = shadcn.KeyedTabItem<String>(
-                key: tab.id,
-                child: _SessionTab(
-                  session: session,
-                  tab: tab,
-                  tabSessions: tabSessions,
-                  active: index == activeIndex,
+                return false;
+              },
+              child: shadcn.TabPane<String>(
+                barHeight: AppTheme.sessionTabBarHeight,
+                border: BorderSide(
+                  color: theme.colorScheme.muted,
+                  width: 1 * scaling,
                 ),
-              );
-              Widget menu({required bool saved}) {
-                final actions = [
-                  ...sessionActions,
-                  if (saved &&
-                      !isLogs &&
-                      session.kind != SessionKind.containerTerminal)
-                    (
-                      'edit',
-                      (session.kind.usesGatewayEndpoint ? '编辑网关' : '编辑服务').tr,
+                borderRadius: activeId == null
+                    ? paneRadius.copyWith(topLeft: leftCurve)
+                    : paneRadius,
+                items: [
+                  for (final tab in tabs)
+                    _tabItems.putIfAbsent(
+                      tab.id,
+                      () => shadcn.TabPaneData(tab.id),
                     ),
-                  if (saved && widget.onLocateService != null)
-                    ('locate-service', '在侧栏中定位'.tr),
-                ];
-                return shadcn.ContextMenu(
-                  items: [
-                    if (actions.isNotEmpty) ...[
-                      ...appMenuItems<String>(
-                        actions,
-                        onTabAction,
-                        icons: tabMenuIcons,
-                      ),
-                      const shadcn.MenuDivider(),
-                    ],
-                    ...appMenuItems<String>(
-                      closeActions,
-                      onTabAction,
-                      disabledValues: {
-                        if (!hasRightTabs) 'close-right',
-                        if (tabs.length < 2) 'close-others',
-                      },
-                    ),
-                  ],
-                  child: tabItem,
-                );
-              }
-
-              return shadcn.TabChildWidget(
-                indexed: true,
-                child: WindowDragBlocker(
-                  child: Builder(
-                    builder: (context) => KeyedSubtree(
-                      // 拖动副本在滚动列表之外，不能复用定位标签所用的 GlobalKey。
-                      key:
-                          Scrollable.maybeOf(context, axis: Axis.horizontal) ==
-                              null
-                          ? null
-                          : _tabKeys.putIfAbsent(tab.id, GlobalKey.new),
-                      child: hosts == null
-                          ? menu(saved: false)
-                          : Obx(
-                              () => menu(
-                                saved: hosts.byId(session.host.id) != null,
+                ],
+                // 首页固定在列表之外，-1 让所有可滚动标签都保持未选中。
+                focused: activeIndex,
+                onFocused: (index) {
+                  if (_ignoreSortFocus) return;
+                  if (index >= 0 && index < tabs.length) {
+                    controller.activateTab(tabs[index].id);
+                    _scheduleReveal();
+                  }
+                },
+                onSort: (items) {
+                  // TabPane 排序后会回传旧位置索引；保留拖动开始时按 ID 激活的标签。
+                  _ignoreSortFocus = true;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    _ignoreSortFocus = false;
+                  });
+                  controller.reorder(items.map((item) => item.data));
+                  _scheduleReveal();
+                },
+                backgroundColor: activeId == null
+                    ? AppTheme.dashboardHeader(context)
+                    : AppTheme.background(context),
+                leading: [
+                  // TabPane 在 leading 前已保留左下圆角的宽度。
+                  SizedBox(width: dashboardEnd - paneRadius.bottomLeft.x),
+                  if (tabs.isNotEmpty)
+                    WindowDragBlocker(
+                      child: AppMenuButton<String>(
+                        icon: const AppIcon(AppIcons.chevronDown, size: 16),
+                        semanticLabel: '会话列表'.tr,
+                        selectedValue: activeId,
+                        items: [
+                          for (final tab in tabs)
+                            (
+                              tab.id,
+                              _sessionListLabel(
+                                allSessionsById[tab.selectedSessionId]!,
                               ),
                             ),
+                        ],
+                        onSelected: (value) {
+                          controller.activateTab(value);
+                          _scheduleReveal();
+                        },
+                      ),
                     ),
+                ],
+                trailing: [
+                  if (showScrollControls)
+                    SizedBox(
+                      width: math.max(
+                        0.0,
+                        scrollControlsRight +
+                            _scrollButtonSize * 2 +
+                            _scrollControlsListGap -
+                            paneRadius.bottomRight.x,
+                      ),
+                      child: const WindowDragArea(),
+                    )
+                  else
+                    Padding(
+                      padding: EdgeInsets.only(
+                        right: math.max(
+                          0,
+                          headerInsets.right - paneRadius.bottomRight.x,
+                        ),
+                      ),
+                      child: SizedBox(
+                        width: dragWidth,
+                        child: const WindowDragArea(),
+                      ),
+                    ),
+                ],
+                itemBuilder: (context, item, index) {
+                  final tab = widget.tabsById[item.data]!;
+                  final session = allSessionsById[tab.selectedSessionId]!;
+                  final tabSessions = [
+                    for (final id in tab.sessionIds) ?allSessionsById[id],
+                  ];
+                  final canDuplicate =
+                      session.kind == SessionKind.terminal ||
+                      session.kind == SessionKind.remoteDesktop ||
+                      session.isLocalShell;
+                  final canTransfer = controller.canOpenFileTransfer(
+                    session.id,
+                  );
+                  final canReconnect = controller.canReconnect(session.id);
+                  final hasRightTabs = index < tabs.length - 1;
+                  final isGlobalCenterTab =
+                      session.center != null || session.kind.isToolPage;
+                  final isLogs = session.kind == SessionKind.containerLogs;
+                  final isLocal = session.kind == SessionKind.localTerminal;
+                  final hosts = isGlobalCenterTab
+                      ? null
+                      : savedHostControllerForSession(
+                          session,
+                          allowContainer: true,
+                        );
+                  final sessionActions = <(String, String)>[
+                    if (canDuplicate)
+                      (
+                        'new-session',
+                        (session.isLocalShell ? '打开本地终端' : '新建会话').tr,
+                      ),
+                    if (canTransfer) ('open-transfer', '文件传输'.tr),
+                    if (canReconnect)
+                      (
+                        'reconnect',
+                        (session.isLocalShell
+                                ? '重新启动'
+                                : isLogs
+                                ? '重新拉流'
+                                : '重新连接')
+                            .tr,
+                      ),
+                    if (!isGlobalCenterTab &&
+                        !isLogs &&
+                        session.address.isNotEmpty)
+                      ('copy-address', '复制地址'.tr),
+                  ];
+                  final closeActions = <(String, String)>[
+                    ('close-current', '关闭当前标签'.tr),
+                    ('close-right', '关闭右侧标签'.tr),
+                    ('close-others', '关闭其他标签'.tr),
+                    ('close-all', '关闭全部标签'.tr),
+                  ];
+                  const tabMenuIcons = <String, AppIcons>{
+                    'reconnect': AppIcons.rotateCw,
+                    'copy-address': AppIcons.copy,
+                    'locate-service': AppIcons.folderMarker,
+                  };
+                  void onTabAction(String action) {
+                    switch (action) {
+                      case 'new-session':
+                        if (isLocal) {
+                          unawaited(controller.openLocalTerminal());
+                        } else {
+                          unawaited(
+                            duplicateSessionConnection(context, session),
+                          );
+                        }
+                      case 'open-transfer':
+                        unawaited(controller.openFileTransfer(session.id));
+                      case 'reconnect':
+                        unawaited(
+                          !isLogs &&
+                                  !isLocal &&
+                                  session.phase == SessionPhase.failed
+                              ? retryFailedSession(context, session)
+                              : controller.reconnect(session.id),
+                        );
+                      case 'copy-address':
+                        unawaited(
+                          Clipboard.setData(
+                            ClipboardData(text: session.address),
+                          ),
+                        );
+                        AppNotice.success('已复制'.tr);
+                      case 'edit':
+                        unawaited(showSessionHostEditDialog(context, session));
+                      case 'locate-service':
+                        widget.onLocateService?.call(
+                          session.host.id,
+                          session.kind.usesGatewayEndpoint,
+                        );
+                      case 'close-current':
+                        unawaited(requestSessionTabClose(controller, [tab.id]));
+                      case 'close-right':
+                        final currentTabs = controller.tabs;
+                        final currentIndex = currentTabs.indexWhere(
+                          (item) => item.id == tab.id,
+                        );
+                        if (currentIndex >= 0 &&
+                            currentIndex < currentTabs.length - 1) {
+                          unawaited(
+                            requestSessionTabClose(
+                              controller,
+                              currentTabs
+                                  .sublist(currentIndex + 1)
+                                  .map((other) => other.id),
+                            ),
+                          );
+                        }
+                      case 'close-others':
+                        unawaited(
+                          requestSessionTabClose(
+                            controller,
+                            controller.tabs
+                                .where((other) => other.id != tab.id)
+                                .map((other) => other.id),
+                            keepSessionId: tab.id,
+                          ),
+                        );
+                      case 'close-all':
+                        unawaited(
+                          requestSessionTabClose(
+                            controller,
+                            controller.tabs.map((tab) => tab.id),
+                          ),
+                        );
+                    }
+                  }
+
+                  final tabItem = shadcn.KeyedTabItem<String>(
+                    key: tab.id,
+                    child: _SessionTab(
+                      session: session,
+                      tab: tab,
+                      tabSessions: tabSessions,
+                      active: index == activeIndex,
+                      minWidth: tabMinWidth,
+                      maxWidth: tabMaxWidth,
+                    ),
+                  );
+                  Widget menu({required bool saved}) {
+                    final actions = [
+                      ...sessionActions,
+                      if (saved &&
+                          !isLogs &&
+                          session.kind != SessionKind.containerTerminal)
+                        (
+                          'edit',
+                          (session.kind.usesGatewayEndpoint ? '编辑网关' : '编辑服务')
+                              .tr,
+                        ),
+                      if (saved && widget.onLocateService != null)
+                        ('locate-service', '在侧栏中定位'.tr),
+                    ];
+                    return shadcn.ContextMenu(
+                      items: [
+                        if (actions.isNotEmpty) ...[
+                          ...appMenuItems<String>(
+                            actions,
+                            onTabAction,
+                            icons: tabMenuIcons,
+                          ),
+                          const shadcn.MenuDivider(),
+                        ],
+                        ...appMenuItems<String>(
+                          closeActions,
+                          onTabAction,
+                          disabledValues: {
+                            if (!hasRightTabs) 'close-right',
+                            if (tabs.length < 2) 'close-others',
+                          },
+                        ),
+                      ],
+                      child: tabItem,
+                    );
+                  }
+
+                  return shadcn.TabChildWidget(
+                    indexed: true,
+                    child: WindowDragBlocker(
+                      child: Builder(
+                        builder: (context) => KeyedSubtree(
+                          // 拖动副本在滚动列表之外，不能复用定位标签所用的 GlobalKey。
+                          key:
+                              Scrollable.maybeOf(
+                                    context,
+                                    axis: Axis.horizontal,
+                                  ) ==
+                                  null
+                              ? null
+                              : _tabKeys.putIfAbsent(tab.id, GlobalKey.new),
+                          child: hosts == null
+                              ? menu(saved: false)
+                              : Obx(
+                                  () => menu(
+                                    saved: hosts.byId(session.host.id) != null,
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+                child: NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (notification) {
+                    _ignoredChildScroll = notification;
+                    return false;
+                  },
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      _ignoredChildScroll = notification;
+                      return false;
+                    },
+                    child: widget.child,
                   ),
                 ),
-              );
-            },
-            child: widget.child,
+              ),
+            ),
           ),
         ),
       ),
@@ -591,16 +886,21 @@ class _PaneWithDashboardTab extends StatelessWidget {
     required this.selected,
     required this.radius,
     required this.child,
+    this.trailingOverlay,
+    this.trailingOverlayRight = 0,
   });
 
   final double left;
   final bool selected;
   final BorderRadius radius;
   final Widget child;
+  final Widget? trailingOverlay;
+  final double trailingOverlayRight;
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
+    final theme = shadcn.Theme.of(context);
+    final colors = theme.colorScheme;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -608,6 +908,13 @@ class _PaneWithDashboardTab extends StatelessWidget {
           padding: const EdgeInsets.only(top: AppTheme.sessionPaneTopMargin),
           child: child,
         ),
+        if (trailingOverlay != null)
+          Positioned(
+            top: AppTheme.sessionPaneTopMargin,
+            right: trailingOverlayRight,
+            height: AppTheme.sessionTabBarHeight,
+            child: Center(child: trailingOverlay!),
+          ),
         Positioned(
           top: AppTheme.sessionPaneTopMargin,
           left: left,
@@ -629,10 +936,8 @@ class _PaneWithDashboardTab extends StatelessWidget {
                   painter: selected
                       ? _DashboardTabPainter(
                           background: AppTheme.dashboardHeader(context),
-                          // 贴边时与 TabPane 内容框的默认描边同色。
-                          border: radius.bottomLeft == Radius.zero
-                              ? colors.muted
-                              : colors.border,
+                          border: colors.muted,
+                          borderWidth: 1 * theme.scaling,
                           radius: radius,
                         )
                       : null,
@@ -664,16 +969,18 @@ class _DashboardTabPainter extends CustomPainter {
   const _DashboardTabPainter({
     required this.background,
     required this.border,
+    required this.borderWidth,
     required this.radius,
   });
 
   final Color background;
   final Color border;
+  final double borderWidth;
   final BorderRadius radius;
 
   @override
   void paint(Canvas canvas, Size size) {
-    const stroke = 1.0;
+    final stroke = borderWidth;
     final width = size.width;
     final bottom = size.height;
     final path = Path();
@@ -730,6 +1037,7 @@ class _DashboardTabPainter extends CustomPainter {
   bool shouldRepaint(_DashboardTabPainter oldDelegate) =>
       background != oldDelegate.background ||
       border != oldDelegate.border ||
+      borderWidth != oldDelegate.borderWidth ||
       radius != oldDelegate.radius;
 }
 
@@ -739,12 +1047,16 @@ class _SessionTab extends StatefulWidget {
     required this.tab,
     required this.tabSessions,
     required this.active,
+    required this.minWidth,
+    required this.maxWidth,
   });
 
   final Session session;
   final SessionTab tab;
   final List<Session> tabSessions;
   final bool active;
+  final double minWidth;
+  final double maxWidth;
 
   @override
   State<_SessionTab> createState() => _SessionTabState();
@@ -931,7 +1243,8 @@ class _SessionTabState extends State<_SessionTab> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
+    final theme = shadcn.Theme.of(context);
+    final colors = theme.colorScheme;
     final session = widget.session;
     final tab = widget.tab;
     final center = session.center;
@@ -970,87 +1283,86 @@ class _SessionTabState extends State<_SessionTab> {
         onPointerCancel: (event) {
           if (event.pointer == _middlePointer) _middlePointer = null;
         },
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(
-            minWidth: AppTheme.sessionTabMinWidth,
-          ),
-          child: shadcn.Label(
-            leading: center != null && center.available
-                ? Obx(
-                    () => AppIcon(
-                      center.icon,
+        child: () {
+          final desktopSession = session.desktopSession;
+          final networkSession =
+              session.kind == SessionKind.remoteDesktop &&
+                  session.phase == SessionPhase.ready &&
+                  desktopSession is RdpNetworkSession
+              ? desktopSession
+              : null;
+          final effectiveMaxWidth = networkSession != null
+              ? math.max(widget.maxWidth, AppTheme.sessionTabRdpMinMaxWidth)
+              : widget.maxWidth;
+          final effectiveMinWidth = math.min(
+            widget.minWidth,
+            effectiveMaxWidth,
+          );
+          final displayTitle = _displayTitle(session);
+          final label = Text(
+            tab.sessionIds.length > 1
+                ? '$displayTitle · ${tab.sessionIds.length}'
+                : displayTitle,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: widget.active ? colors.foreground : colors.mutedForeground,
+            ),
+          );
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: effectiveMinWidth,
+              maxWidth: effectiveMaxWidth,
+            ),
+            child: shadcn.Label(
+              leading: center != null && center.available
+                  ? Obx(
+                      () => AppIcon(
+                        center.icon,
+                        size: 14,
+                        color: center.status().dot ?? StatusColors.closed,
+                      ),
+                    )
+                  : AppIcon(
+                      session.sessionIcon,
                       size: 14,
-                      color: center.status().dot ?? StatusColors.closed,
+                      color: session.kind.isToolPage
+                          ? (widget.active
+                                ? colors.foreground
+                                : colors.mutedForeground)
+                          : _groupPhase.statusColor,
                     ),
-                  )
-                : AppIcon(
-                    session.sessionIcon,
-                    size: 14,
-                    color: session.kind.isToolPage
-                        ? (widget.active
-                              ? colors.foreground
-                              : colors.mutedForeground)
-                        : _groupPhase.statusColor,
+              trailing: Opacity(
+                opacity: widget.active || _hovered ? 1.0 : 0.0,
+                child: AppIconButton(
+                  key: ValueKey('session-tab-close-${tab.id}'),
+                  semanticLabel: '关闭标签'.tr,
+                  density: shadcn.ButtonDensity.compact,
+                  onPressed: () => requestSessionTabClose(
+                    Get.find<SessionController>(),
+                    [tab.id],
                   ),
-            trailing: Opacity(
-              opacity: widget.active || _hovered ? 1.0 : 0.0,
-              child: AppIconButton(
-                key: ValueKey('session-tab-close-${tab.id}'),
-                semanticLabel: '关闭标签'.tr,
-                density: shadcn.ButtonDensity.compact,
-                onPressed: () => requestSessionTabClose(
-                  Get.find<SessionController>(),
-                  [tab.id],
+                  icon: const AppIcon(AppIcons.x, size: 12),
                 ),
-                icon: const AppIcon(AppIcons.x, size: 12),
+              ),
+              child: MouseRegion(
+                onEnter: (_) => _showTooltipLater(),
+                onExit: (_) => _hideTooltip(),
+                child: CompositedTransformTarget(
+                  link: _layerLink,
+                  child: networkSession == null
+                      ? label
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(child: label),
+                            RdpTabNetworkIndicator(session: networkSession),
+                          ],
+                        ),
+                ),
               ),
             ),
-            child: MouseRegion(
-              onEnter: (_) => _showTooltipLater(),
-              onExit: (_) => _hideTooltip(),
-              child: CompositedTransformTarget(
-                link: _layerLink,
-                child: () {
-                  final desktopSession = session.desktopSession;
-                  final networkSession =
-                      session.kind == SessionKind.remoteDesktop &&
-                          session.phase == SessionPhase.ready &&
-                          desktopSession is RdpNetworkSession
-                      ? desktopSession
-                      : null;
-                  final displayTitle = _displayTitle(session);
-                  final label = Text(
-                    tab.sessionIds.length > 1
-                        ? '$displayTitle · ${tab.sessionIds.length}'
-                        : displayTitle,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: widget.active
-                          ? colors.foreground
-                          : colors.mutedForeground,
-                    ),
-                  );
-                  if (networkSession == null) {
-                    return ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 140),
-                      child: label,
-                    );
-                  }
-                  return ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 196),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(child: label),
-                        RdpTabNetworkIndicator(session: networkSession),
-                      ],
-                    ),
-                  );
-                }(),
-              ),
-            ),
-          ),
-        ),
+          );
+        }(),
       ),
     );
   }

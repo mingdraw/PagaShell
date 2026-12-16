@@ -176,11 +176,13 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final toolbarRight = isMac
         ? AppTheme.macWindowToolbarRightInset
         : AppTheme.captionButtonWidth(context) * 3;
-    final actions = WorkspaceHeaderActions(
-      availableWidth: sidebarWidth - left - buttonSize,
-    );
-    final leadingWidth = left + buttonSize + actions.width;
-    final trailingWidth = toolbarRight + buttonSize * (ai == null ? 1 : 2);
+    final leadingActions = WorkspaceHeaderActions();
+    final trailingActions = WorkspaceHeaderTrailingActions();
+    final leadingWidth = left + buttonSize + leadingActions.width;
+    final trailingWidth =
+        toolbarRight +
+        buttonSize * (ai == null ? 1 : 2) +
+        trailingActions.width;
     final panel = ai == null ? null : _buildAgentPanel(context, isMac);
 
     final layout = Stack(
@@ -251,7 +253,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 const WindowHeaderButton(child: SidebarToggleButton()),
-                actions,
+                leadingActions,
               ],
             ),
           ),
@@ -266,6 +268,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
                   WindowHeaderButton(
                     child: AgentToggleButton(expanded: agentVisible),
                   ),
+                trailingActions,
                 const WindowHeaderButton(child: SettingsMenuButton()),
               ],
             ),

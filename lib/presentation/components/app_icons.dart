@@ -22,6 +22,7 @@ enum AppIcons {
   brush(Mdi.broom),
   check(Mdi.check),
   chevronDown(Mdi.chevron_down),
+  chevronLeft(Mdi.chevron_left),
   chevronRight(Mdi.chevron_right),
   chevronUp(Mdi.chevron_up),
   circleAlert(Mdi.alert_circle_outline),

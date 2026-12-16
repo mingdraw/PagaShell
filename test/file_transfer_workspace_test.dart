@@ -22,6 +22,8 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
 import 'package:pagashell/presentation/sftp/sftp_panel.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
+import 'package:pagashell/presentation/shell/widgets/window_controls.dart';
+import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
@@ -120,6 +122,7 @@ void main() {
   Future<(_Engine, GlobalKey)> pumpApp(
     WidgetTester tester, {
     FakeTerminalTools? tools,
+    TargetPlatform platform = TargetPlatform.macOS,
   }) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
@@ -140,7 +143,7 @@ void main() {
                 ? null
                 : RecordingLibrary(tools, tools, () async => '/recordings'),
           ),
-          platform: TargetPlatform.macOS,
+          platform: platform,
         ),
       ),
     );
@@ -870,6 +873,215 @@ void main() {
     );
     expect(bounds.left, greaterThanOrEqualTo(viewport.left));
     expect(bounds.right, lessThanOrEqualTo(viewport.right));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('三栏同时展开且打开 3 个标签时自适应收窄，末标签与关闭按钮完整可见不滚动', (tester) async {
+    await pumpApp(tester);
+    tester.view.physicalSize = const Size(1200, 800);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+
+    final controller = Get.find<SessionController>();
+    controller.sessions.addAll([
+      for (var i = 0; i < 3; i++)
+        Session(
+          id: 'narrow3-$i',
+          host: Host(id: 'h-n-$i', name: '本地终端-$i', hostname: 'local.test'),
+          phase: SessionPhase.failed,
+          error: '连接失败',
+        ),
+    ]);
+    controller.activate('narrow3-2');
+    await tester.pumpAndSettle();
+
+    final tabList = find.descendant(
+      of: find.byType(shadcn.TabPane<String>),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is ListView && widget.scrollDirection == Axis.horizontal,
+      ),
+    );
+    final tabScroll = tester.state<ScrollableState>(
+      find.descendant(of: tabList, matching: find.byType(Scrollable)),
+    );
+    expect(tabScroll.position.maxScrollExtent, 0);
+    expect(find.byKey(const ValueKey('session-tab-scroll-left')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('session-tab-scroll-right')),
+      findsNothing,
+    );
+
+    final viewport = tester.getRect(tabList);
+    for (var i = 0; i < 3; i++) {
+      final bounds = tester.getRect(sessionTab('narrow3-$i'));
+      expect(bounds.left, greaterThanOrEqualTo(viewport.left));
+      expect(bounds.right, lessThanOrEqualTo(viewport.right));
+    }
+    final closeLast = find.byKey(const ValueKey('session-tab-close-narrow3-2'));
+    expect(closeLast.hitTestable(), findsOneWidget);
+    expect(tester.getRect(closeLast).right, lessThanOrEqualTo(viewport.right));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('大量标签溢出时展示左右滚动按钮，末标签完整露出来到末尾并支持关闭回落隐藏', (tester) async {
+    await pumpApp(tester);
+    tester.view.physicalSize = const Size(1000, 700);
+    final controller = Get.find<SessionController>();
+    controller.sessions.addAll([
+      for (var i = 0; i < 12; i++)
+        Session(
+          id: 'many-$i',
+          host: Host(id: 'h-m-$i', name: 'server-$i', hostname: 'example.test'),
+          phase: SessionPhase.failed,
+          error: '连接失败',
+        ),
+    ]);
+    controller.activate('many-11');
+    await tester.pumpAndSettle();
+
+    final scrollLeft = find.byKey(const ValueKey('session-tab-scroll-left'));
+    final scrollRight = find.byKey(const ValueKey('session-tab-scroll-right'));
+    expect(scrollLeft, findsOneWidget);
+    expect(scrollRight, findsOneWidget);
+
+    final tabList = find.descendant(
+      of: find.byType(shadcn.TabPane<String>),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is ListView && widget.scrollDirection == Axis.horizontal,
+      ),
+    );
+    final tabScroll = tester.state<ScrollableState>(
+      find.descendant(of: tabList, matching: find.byType(Scrollable)),
+    );
+    final maxExtent = tabScroll.position.maxScrollExtent;
+    expect(maxExtent, greaterThan(0));
+    expect(tabScroll.position.pixels, closeTo(maxExtent, 0.5));
+
+    final viewport = tester.getRect(tabList);
+    final agentToggle = find.byKey(const ValueKey('agent-toggle'));
+    expect(
+      tester.getRect(agentToggle).left - tester.getRect(scrollRight).right,
+      closeTo(6, 0.5),
+    );
+    expect(
+      viewport.right,
+      lessThanOrEqualTo(tester.getRect(scrollLeft).left + 0.5),
+    );
+    final lastTabBounds = tester.getRect(sessionTab('many-11'));
+    expect(lastTabBounds.left, greaterThanOrEqualTo(viewport.left));
+    expect(lastTabBounds.right, lessThanOrEqualTo(viewport.right));
+    final closeLast = find.byKey(const ValueKey('session-tab-close-many-11'));
+    expect(closeLast.hitTestable(), findsOneWidget);
+    expect(tester.getRect(closeLast).right, lessThanOrEqualTo(viewport.right));
+
+    await tester.tap(scrollLeft);
+    await tester.pumpAndSettle();
+    final afterLeft = tabScroll.position.pixels;
+    expect(afterLeft, lessThan(maxExtent));
+
+    await tester.tap(scrollRight);
+    await tester.pumpAndSettle();
+    expect(tabScroll.position.pixels, closeTo(maxExtent, 0.5));
+
+    // 展开右侧 Agent 栏时，滚动按钮紧贴工作区右边缘，且仍可滚动与点击。
+    tester.view.physicalSize = const Size(1280, 800);
+    await tester.tap(agentToggle);
+    await tester.pumpAndSettle();
+    expect(scrollLeft.hitTestable(), findsOneWidget);
+    expect(scrollRight.hitTestable(), findsOneWidget);
+    expect(
+      tester.getRect(find.byType(Workspace)).right -
+          tester.getRect(scrollRight).right,
+      closeTo(4, 0.5),
+    );
+    expect(
+      tester.getRect(tabList).right,
+      lessThanOrEqualTo(tester.getRect(scrollLeft).left + 0.5),
+    );
+    final expandedMax = tabScroll.position.maxScrollExtent;
+    await tester.tap(scrollLeft);
+    await tester.pumpAndSettle();
+    expect(tabScroll.position.pixels, lessThan(expandedMax));
+    await tester.tap(scrollRight);
+    await tester.pumpAndSettle();
+    expect(tabScroll.position.pixels, closeTo(expandedMax, 0.5));
+
+    await tester.tap(agentToggle);
+    await tester.pumpAndSettle();
+    for (var i = 11; i >= 3; i--) {
+      await controller.close('many-$i');
+    }
+    await tester.pumpAndSettle();
+    expect(scrollLeft, findsNothing);
+    expect(scrollRight, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Windows 下溢出滚动按钮在 Agent 折叠和展开态均贴紧边界并避让窗口按钮', (tester) async {
+    await pumpApp(
+      tester,
+      tools: FakeTerminalTools(),
+      platform: TargetPlatform.windows,
+    );
+    final controller = Get.find<SessionController>();
+    controller.sessions.addAll([
+      for (var i = 0; i < 12; i++)
+        Session(
+          id: 'win-$i',
+          host: Host(id: 'h-w-$i', name: 'win-node-$i', hostname: 'win.test'),
+          phase: SessionPhase.failed,
+          error: '连接失败',
+        ),
+    ]);
+    controller.activate('win-11');
+    await tester.pumpAndSettle();
+
+    final scrollLeft = find.byKey(const ValueKey('session-tab-scroll-left'));
+    final scrollRight = find.byKey(const ValueKey('session-tab-scroll-right'));
+    final agentToggle = find.byKey(const ValueKey('agent-toggle'));
+    final windowButtons = find.byType(WindowButtons);
+    final tabList = find.descendant(
+      of: find.byType(shadcn.TabPane<String>),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is ListView && widget.scrollDirection == Axis.horizontal,
+      ),
+    );
+
+    // 折叠态：紧靠 [AI, 本地终端, 会话回放, 设置] 左侧，且远离右侧窗口按钮。
+    expect(scrollLeft.hitTestable(), findsOneWidget);
+    expect(scrollRight.hitTestable(), findsOneWidget);
+    expect(
+      tester.getRect(agentToggle).left - tester.getRect(scrollRight).right,
+      closeTo(6, 0.5),
+    );
+    expect(
+      tester.getRect(agentToggle).right,
+      lessThan(tester.getRect(windowButtons).left),
+    );
+    expect(
+      tester.getRect(tabList).right,
+      lessThanOrEqualTo(tester.getRect(scrollLeft).left + 0.5),
+    );
+
+    // 展开态：紧贴主工作区右边缘，不与标签列表重叠。
+    await tester.tap(agentToggle);
+    await tester.pumpAndSettle();
+    expect(scrollLeft.hitTestable(), findsOneWidget);
+    expect(scrollRight.hitTestable(), findsOneWidget);
+    expect(
+      tester.getRect(find.byType(Workspace)).right -
+          tester.getRect(scrollRight).right,
+      closeTo(4, 0.5),
+    );
+    expect(
+      tester.getRect(tabList).right,
+      lessThanOrEqualTo(tester.getRect(scrollLeft).left + 0.5),
+    );
     expect(tester.takeException(), isNull);
   });
 }
