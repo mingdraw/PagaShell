@@ -43,6 +43,7 @@ import 'session_close_confirmation.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/window_controls.dart';
 import 'widgets/workspace.dart';
+import 'window_close_confirmation.dart';
 import 'workspace_visibility.dart';
 
 enum _ExitCleanup { agent, mcp, forward, tray }
@@ -76,6 +77,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   bool _windowMinimized = false;
   bool _hiddenInTray = false;
   bool _hidingToTray = false;
+  bool _promptingForTray = false;
   AppLifecycleState? _lifecycleState;
   final _exitCleanups = <_ExitCleanup, Future<void>>{};
   bool _allowExit = false;
@@ -325,18 +327,49 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   @override
   void onWindowCloseRequested(AppWindowCloseRequest request) {
     request.cancel();
-    if (_destroying) return;
-    if (_shouldMinimizeToTrayOnClose()) {
+    if (_destroying || _promptingForTray || _hidingToTray) return;
+    if (_trayDisposing || !Get.isRegistered<SettingsController>()) {
+      unawaited(_exitApplication());
+      return;
+    }
+    final settings = Get.find<SettingsController>();
+    if (settings.minimizeToTrayOnClose.value) {
       unawaited(_hideToTray());
+      return;
+    }
+    final services = _tray?.runningServices;
+    if (services != null && services.isNotEmpty) {
+      unawaited(_promptForTrayOnClose(settings, services));
     } else {
       unawaited(_exitApplication());
     }
   }
 
-  bool _shouldMinimizeToTrayOnClose() =>
-      !_trayDisposing &&
-      Get.isRegistered<SettingsController>() &&
-      Get.find<SettingsController>().minimizeToTrayOnClose.value;
+  Future<void> _promptForTrayOnClose(
+    SettingsController settings,
+    Set<BackgroundService> services,
+  ) async {
+    _promptingForTray = true;
+    try {
+      if (_hiddenInTray || _windowMinimized) await _revealForExitPrompt();
+      if (!mounted || _destroying) return;
+      final action = await confirmBackgroundServicesOnClose(services);
+      if (!mounted || _destroying || action == null) return;
+      if (action == WindowCloseAction.quit) {
+        await _exitApplication();
+        return;
+      }
+      try {
+        await settings.setMinimizeToTrayOnClose(true);
+      } on Object {
+        if (mounted && !_destroying) AppNotice.error('保存失败，请重试');
+        return;
+      }
+      if (mounted && settings.minimizeToTrayOnClose.value) await _hideToTray();
+    } finally {
+      _promptingForTray = false;
+    }
+  }
 
   Future<void> _hideToTray() async {
     if (_destroying || _trayDisposing || _hiddenInTray || _hidingToTray) return;

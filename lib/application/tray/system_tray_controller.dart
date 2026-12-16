@@ -19,6 +19,8 @@ import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 
+enum BackgroundService { dynamicProxy, portForward, mcp }
+
 /// 桌面系统托盘状态与右键菜单控制器。
 ///
 /// 汇总端口转发、动态代理、本地 MCP 服务与活动会话状态，驱动托盘提示和上下文菜单，
@@ -180,6 +182,27 @@ class SystemTrayController extends GetxController {
     return task;
   }
 
+  /// 关闭窗口提示和托盘绿点共用实时状态，打开工具页或正在连接不算运行中。
+  Set<BackgroundService> get runningServices =>
+      _runningServices(_globalForward?.summary);
+
+  Set<BackgroundService> _runningServices(PortForwardSummary? forwards) {
+    final services = <BackgroundService>{
+      if (_globalProxy?.isRunning == true) BackgroundService.dynamicProxy,
+      if ((forwards?.running ?? 0) > 0) BackgroundService.portForward,
+      if (_mcp?.running.value == true) BackgroundService.mcp,
+    };
+    for (final session in _sessions.sessions) {
+      if (session.phase != SessionPhase.ready) continue;
+      if (session.kind == SessionKind.dynamicProxy) {
+        services.add(BackgroundService.dynamicProxy);
+      } else if (session.kind == SessionKind.portForward) {
+        services.add(BackgroundService.portForward);
+      }
+    }
+    return services;
+  }
+
   /// 根据当前语言、后台服务及会话状态构建不可变托盘快照。
   SystemTrayState buildTrayState() {
     final allSessions = _sessions.sessions;
@@ -277,11 +300,7 @@ class SystemTrayController extends GetxController {
     return SystemTrayState(
       tooltip: tooltip,
       items: List.unmodifiable(items),
-      hasActiveServices:
-          mcpRunning ||
-          globalProxyRunning ||
-          globalForwardRunning ||
-          activeProxies.any((s) => s.phase == SessionPhase.ready),
+      hasActiveServices: _runningServices(forwards).isNotEmpty,
     );
   }
 

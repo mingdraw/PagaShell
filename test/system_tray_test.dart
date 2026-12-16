@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -6,7 +8,10 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/forward/global_port_forward_controller.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
@@ -27,6 +32,16 @@ import 'support/in_memory_settings_repository.dart';
 import 'support/shadcn_test_app.dart';
 
 class _StubEngine extends Fake implements SshEngine {}
+
+class _PendingTraySettings extends InMemorySettingsRepository {
+  final saving = Completer<void>();
+
+  @override
+  Future<void> saveMinimizeToTrayOnClose(bool enabled) async {
+    await saving.future;
+    await super.saveMinimizeToTrayOnClose(enabled);
+  }
+}
 
 class _FailingExitAgent extends AgentController {
   _FailingExitAgent()
@@ -159,6 +174,197 @@ void main() {
     expect(menuItem.checked, isTrue);
   });
 
+  const closePrompt = ValueKey('window-close-confirmation');
+  const enableTray = ValueKey('window-close-enable-tray');
+  const quitNow = ValueKey('window-close-quit');
+
+  Future<void> settleMcpExit(WidgetTester tester) async {
+    // 内存 MCP 监听流的取消和关闭需要让真实事件队列完成。
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('仅 MCP 运行时只提示一次，取消不影响服务，确认保存后才隐藏，后续关闭直接最小化', (tester) async {
+    final repo = _PendingTraySettings();
+    await pumpShell(tester, settingsRepository: repo);
+    final mcp = Get.find<McpServerController>();
+    await mcp.setEnabled(true);
+    for (var i = 0; i < 3; i++) {
+      expect(appWindow.requestClose(), isFalse);
+    }
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt, skipOffstage: false), findsOneWidget);
+    expect(find.text('直接退出会停止正在运行的本地 MCP 服务。'), findsOneWidget);
+    expect(find.text('直接退出'), findsOneWidget);
+    expect(find.text('开启并最小化'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(repo.minimizeToTrayOnClose, isFalse);
+    expect(appWindow.visible, isTrue);
+    expect(mcp.running.value, isTrue);
+
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(enableTray));
+    await tester.pumpAndSettle();
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(appWindow.visible, isTrue);
+    expect(repo.minimizeToTrayOnClose, isFalse);
+    repo.saving.complete();
+    await tester.pumpAndSettle();
+    expect(repo.minimizeToTrayOnClose, isTrue);
+    expect(Get.find<SettingsController>().minimizeToTrayOnClose.value, isTrue);
+    expect(
+      systemTray.latestState!.items
+          .firstWhere(
+            (item) =>
+                item.id == SystemTrayController.actionToggleMinimizeToTray,
+          )
+          .checked,
+      isTrue,
+    );
+    expect(appWindow.visible, isFalse);
+    expect(systemTray.backgroundModes.last, isTrue);
+    expect(mcp.running.value, isTrue);
+
+    systemTray.emitIconActivated();
+    await tester.pumpAndSettle();
+    expect(appWindow.visible, isTrue);
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(appWindow.visible, isFalse);
+    expect(appWindow.calls.where((call) => call == 'hide'), hasLength(2));
+    expect(mcp.running.value, isTrue);
+    expect(systemTray.disposed, isFalse);
+  });
+
+  testWidgets('后台转发和代理无须打开标签，直接退出会清理所有运行服务且不改变托盘设置', (tester) async {
+    final repo = InMemorySettingsRepository();
+    await pumpShell(tester, settingsRepository: repo);
+    const host = Host(id: 'forward', name: 'SSH', hostname: 'ssh.test');
+    await Get.find<HostController>().save(host);
+    await tester.pumpAndSettle();
+    final forward = Get.find<GlobalPortForwardController>();
+    await forward.addService(host.id);
+    forward.serviceRuntimes[host.id] = const PortForwardServiceRuntime(
+      hostId: 'forward',
+      phase: PortForwardServicePhase.ready,
+    );
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.text('直接退出会停止正在运行的端口转发。'), findsOneWidget);
+    await tester.tapAt(const Offset(32, 200));
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(forward.runningServiceCount, 1);
+
+    final proxy = Get.find<GlobalDynamicProxyController>();
+    proxy.phase.value = GlobalProxyPhase.running;
+    final mcp = Get.find<McpServerController>();
+    await mcp.setEnabled(true);
+    expect(Get.find<SessionController>().sessions, isEmpty);
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.text('直接退出会停止正在运行的动态代理、端口转发、本地 MCP 服务。'), findsOneWidget);
+    expect(proxy.isRunning, isTrue);
+    expect(forward.runningServiceCount, 1);
+    expect(mcp.running.value, isTrue);
+    await tester.tap(find.byKey(quitNow));
+    await settleMcpExit(tester);
+    expect(proxy.isRunning, isFalse);
+    expect(forward.runningServiceCount, 0);
+    expect(mcp.running.value, isFalse);
+    expect(systemTray.disposed, isTrue);
+    expect(nativeWindowCalls, ['destroy']);
+    expect(appWindow.calls, isNot(contains('hide')));
+    expect(repo.minimizeToTrayOnClose, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('会话代理运行时开启托盘保存失败会保留窗口和代理，可重试关闭', (tester) async {
+    final repo = _PendingTraySettings();
+    await pumpShell(tester, settingsRepository: repo);
+    final sessions = Get.find<SessionController>();
+    for (final id in ['proxy-1', 'proxy-2']) {
+      sessions.sessions.add(
+        Session(
+          id: id,
+          host: Host(id: id, name: id, hostname: 'proxy.test'),
+          kind: SessionKind.dynamicProxy,
+          phase: SessionPhase.ready,
+        ),
+      );
+    }
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.text('直接退出会停止正在运行的动态代理。'), findsOneWidget);
+    await tester.tap(find.byKey(enableTray));
+    await tester.pump();
+    repo.saving.completeError(StateError('failed'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存失败，请重试'), findsOneWidget);
+    expect(appWindow.visible, isTrue);
+    expect(repo.minimizeToTrayOnClose, isFalse);
+    expect(Get.find<SettingsController>().minimizeToTrayOnClose.value, isFalse);
+    expect(sessions.sessions, hasLength(2));
+    expect(systemTray.disposed, isFalse);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('全局代理单独运行时最小化的窗口先恢复，直接退出仍保留退出清理失败提示', (tester) async {
+    await pumpShell(tester, failingAgent: true);
+    final proxy = Get.find<GlobalDynamicProxyController>();
+    proxy.phase.value = GlobalProxyPhase.running;
+    appWindow.emitMinimized(true);
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(appWindow.calls, contains('show'));
+    expect(find.text('直接退出会停止正在运行的动态代理。'), findsOneWidget);
+    await tester.tap(find.byKey(quitNow));
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(find.text('Agent 数据尚未保存'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(proxy.isRunning, isTrue);
+    expect(appWindow.calls, isNot(contains('destroy')));
+    expect(systemTray.disposed, isFalse);
+  });
+
+  testWidgets('仅打开工具页、代理尚未就绪时关闭不提示', (tester) async {
+    await pumpShell(tester);
+    final sessions = Get.find<SessionController>();
+    sessions.openGlobalPortForward();
+    sessions.openGlobalDynamicProxy();
+    Get.find<GlobalDynamicProxyController>().phase.value =
+        GlobalProxyPhase.starting;
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(appWindow.calls, contains('destroy'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  testWidgets('未开启关闭最小化时，托盘菜单明确退出不再询问是否开启托盘', (tester) async {
+    await pumpShell(tester);
+    final mcp = Get.find<McpServerController>();
+    await mcp.setEnabled(true);
+    systemTray.emitMenuItemSelected(SystemTrayController.actionQuit);
+    await settleMcpExit(tester);
+    expect(find.byKey(closePrompt), findsNothing);
+    expect(mcp.running.value, isFalse);
+    expect(appWindow.calls, contains('destroy'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('开启关闭最小化到托盘后，关闭窗口隐藏到托盘且保留会话与 MCP，可通过托盘恢复或真正退出', (tester) async {
     final repo = InMemorySettingsRepository(minimizeToTrayOnClose: true);
     await pumpShell(tester, settingsRepository: repo);
@@ -209,16 +415,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(appWindow.visible, isFalse);
 
-    // 退出流程包含内存 MCP StreamController 关闭与托盘队列同步，需离开 FakeAsync 时钟。
-    await tester.runAsync(() async {
-      systemTray.emitMenuItemSelected(SystemTrayController.actionQuit);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    });
-    await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pumpAndSettle();
+    systemTray.emitMenuItemSelected(SystemTrayController.actionQuit);
+    await settleMcpExit(tester);
 
     expect(mcp.running.value, isFalse);
     expect(sessions.sessions, isEmpty);

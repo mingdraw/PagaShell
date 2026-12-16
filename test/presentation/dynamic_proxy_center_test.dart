@@ -765,8 +765,19 @@ void main() {
     expect(env.systemProxy.active, isTrue);
     expect(env.tun.active, isTrue);
 
-    // 正常退出应用时自动恢复虚拟网卡与系统代理并停止全局动态代理。
+    // 关闭主窗口先确认，不能在用户选择前中断代理或恢复系统设置。
     env.appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('window-close-confirmation')),
+      findsOneWidget,
+    );
+    expect(env.globalProxy.isRunning, isTrue);
+    expect(env.tun.active, isTrue);
+    expect(env.systemProxy.active, isTrue);
+
+    // 直接退出仍应恢复虚拟网卡与系统代理并停止全局动态代理。
+    await tester.tap(find.byKey(const ValueKey('window-close-quit')));
     await tester.pumpAndSettle();
     expect(env.globalProxy.isRunning, isFalse);
     expect(env.tun.active, isFalse);
