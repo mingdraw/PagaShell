@@ -5,6 +5,7 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/navigation/app_routes.dart';
+import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
@@ -29,12 +30,18 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('应用壳渲染欢迎页，空服务侧边栏保留提示及组操作入口', (tester) async {
+  testWidgets('应用壳渲染仪表盘，空服务侧边栏保留提示及组操作入口', (tester) async {
     await pumpApp(tester);
     expect(find.text('PagaShell'), findsNothing);
     expect(find.text('本地工作区'), findsOneWidget);
     expect(find.text('还没有服务'), findsOneWidget);
-    expect(find.widgetWithText(shadcn.OutlineButton, '新建服务'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(Sidebar),
+        matching: find.widgetWithText(shadcn.OutlineButton, '新建服务'),
+      ),
+      findsNothing,
+    );
     expect(findAppIconButton('服务组操作'), findsOneWidget);
     expect(Get.currentRoute, AppRoutes.workspace);
   });

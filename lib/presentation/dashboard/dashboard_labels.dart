@@ -128,7 +128,7 @@ class _LabelBrowser extends StatelessWidget {
       1.0,
       MediaQuery.textScalerOf(context).scale(13) / 13,
     );
-    final slots = selected.count.clamp(3, AppTheme.welcomeVisibleRows - 1);
+    final slots = selected.count.clamp(3, AppTheme.dashboardVisibleRows - 1);
     return LayoutBuilder(
       builder: (context, size) {
         final split =
@@ -182,7 +182,7 @@ class _LabelBrowser extends StatelessWidget {
             rowHeight * slots + header,
             math.min(
               listHeight,
-              rowHeight * (AppTheme.welcomeVisibleRows - 1) + header,
+              rowHeight * (AppTheme.dashboardVisibleRows - 1) + header,
             ),
           ),
           child: Row(
@@ -192,10 +192,11 @@ class _LabelBrowser extends StatelessWidget {
                 Container(
                   width: AppTheme.dashboardLabelWidth * scale,
                   decoration: BoxDecoration(
-                    color: shadcn.Theme.of(context).colorScheme.foreground
-                        .withValues(alpha: 0.02),
+                    color: AppTheme.dashboardSurfaceMuted(context),
                     border: Border(
-                      right: BorderSide(color: AppTheme.welcomeBorder(context)),
+                      right: BorderSide(
+                        color: AppTheme.dashboardSubtleBorder(context),
+                      ),
                     ),
                   ),
                   child: _LabelList(directory, selected, onSelect),
@@ -247,10 +248,10 @@ class _LabelBrowser extends StatelessWidget {
     );
     return Container(
       height: AppTheme.dashboardLabelHeaderHeight * scale,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
         border: Border(
-          bottom: BorderSide(color: AppTheme.welcomeBorder(context)),
+          bottom: BorderSide(color: AppTheme.dashboardRowDivider(context)),
         ),
       ),
       child: Row(
@@ -392,7 +393,7 @@ class _LabelList extends StatelessWidget {
 
   Widget _item(BuildContext context, _LabelGroup group) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final accent = AppTheme.welcomeAccent(context);
+    final accent = AppTheme.dashboardAccent(context);
     final active = selected.id == group.id;
     return Semantics(
       button: true,
@@ -402,9 +403,9 @@ class _LabelList extends StatelessWidget {
         child: AppSurfaceAction(
           key: ValueKey('dashboard-${group.id}'),
           selected: active,
-          selectedColor: accent.withValues(alpha: 0.1),
-          hoverColor: colors.foreground.withValues(alpha: 0.05),
-          borderRadius: BorderRadius.circular(7),
+          selectedColor: AppTheme.dashboardTint(context, selected: true),
+          hoverColor: AppTheme.dashboardTint(context),
+          borderRadius: BorderRadius.circular(6),
           onTap: () => onSelect(group.id),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 9),
@@ -428,7 +429,9 @@ class _LabelList extends StatelessWidget {
                 Text(
                   '${group.count}',
                   style: TextStyle(
-                    color: active ? accent : colors.mutedForeground,
+                    color: active
+                        ? accent
+                        : AppTheme.dashboardSecondary(context),
                     fontSize: 11.5,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),

@@ -344,7 +344,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
               controller.reorder(items.map((item) => item.data));
               _scheduleReveal();
             },
-            backgroundColor: AppTheme.background(context),
+            backgroundColor: activeId == null
+                ? AppTheme.dashboardHeader(context)
+                : AppTheme.background(context),
             leading: [
               // TabPane 在 leading 前已保留左下圆角的宽度。
               SizedBox(width: dashboardEnd - paneRadius.bottomLeft.x),
@@ -626,7 +628,7 @@ class _PaneWithDashboardTab extends StatelessWidget {
                   key: const ValueKey('dashboard-tab-surface'),
                   painter: selected
                       ? _DashboardTabPainter(
-                          background: AppTheme.background(context),
+                          background: AppTheme.dashboardHeader(context),
                           // 贴边时与 TabPane 内容框的默认描边同色。
                           border: radius.bottomLeft == Radius.zero
                               ? colors.muted
@@ -642,7 +644,7 @@ class _PaneWithDashboardTab extends StatelessWidget {
                         AppIcons.dashboard,
                         size: 16,
                         color: selected
-                            ? AppTheme.welcomeAccent(context)
+                            ? colors.foreground
                             : colors.mutedForeground,
                       ),
                     ),
@@ -696,6 +698,13 @@ class _DashboardTabPainter extends CustomPainter {
         width + radius.bottomRight.x,
         bottom + stroke,
       );
+    final fill = Paint()..color = background;
+    // 125% 等非整数缩放下，顶边可能落在物理像素中间。只让填色向页内
+    // 多覆盖一行，避免两个抗锯齿边缘叠加时透出底下的分隔线。
+    canvas.drawRect(
+      Rect.fromLTRB(stroke, bottom, width, bottom + stroke + 1),
+      fill,
+    );
     // 与 TabPane 的滚动区裁剪范围一致，弧线末端不能越过内容框顶边。
     canvas.save();
     canvas.clipRect(
@@ -706,7 +715,7 @@ class _DashboardTabPainter extends CustomPainter {
         bottom + stroke,
       ),
     );
-    canvas.drawPath(path, Paint()..color = background);
+    canvas.drawPath(path, fill);
     canvas.drawPath(
       path,
       Paint()

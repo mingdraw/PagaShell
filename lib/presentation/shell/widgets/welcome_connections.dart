@@ -13,6 +13,7 @@ import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_list_row.dart';
 import '../../components/app_menu.dart';
+import '../../dashboard/dashboard_icon_well.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../hosts/host_tag_pill.dart';
 import '../../theme/app_theme.dart';
@@ -83,45 +84,52 @@ class WelcomeProtocolFilter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final accent = AppTheme.welcomeAccent(context);
-
+    final theme = shadcn.Theme.of(context);
+    final colors = theme.colorScheme;
+    final accent = AppTheme.dashboardAccent(context);
     final options = <(ServiceType?, String)>[
       (null, '全部协议'.tr),
       for (final type in ServiceType.values)
         if (types.contains(type)) (type, type.label),
     ];
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      spacing: AppTheme.dashboardOptionGap,
-      children: [
-        if (compact)
-          AppMenuButton<ServiceType?>(
-            key: const ValueKey('welcome-filter-menu'),
-            semanticLabel: '筛选协议'.tr,
-            tooltip: '筛选协议'.tr,
-            items: options,
-            selectedValue: protocol,
-            onSelected: onProtocol,
-            icon: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                AppIcon(
-                  AppIcons.filter,
-                  size: 14,
-                  color: protocol == null ? colors.mutedForeground : accent,
-                ),
-                if (protocol != null) ...[
-                  const SizedBox(width: 5),
-                  Text(
-                    protocol!.label,
-                    style: TextStyle(fontSize: 12, color: accent),
-                  ),
-                ],
-              ],
+    if (compact) {
+      return AppMenuButton<ServiceType?>(
+        key: const ValueKey('welcome-filter-menu'),
+        semanticLabel: '筛选协议'.tr,
+        tooltip: '筛选协议'.tr,
+        items: options,
+        selectedValue: protocol,
+        onSelected: onProtocol,
+        icon: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AppIcon(
+              AppIcons.filter,
+              size: 14,
+              color: protocol == null ? colors.mutedForeground : accent,
             ),
-          )
-        else
+            if (protocol != null) ...[
+              const SizedBox(width: 5),
+              Text(
+                protocol!.label,
+                style: TextStyle(fontSize: 12, color: accent),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.all(2.5),
+      decoration: BoxDecoration(
+        color: AppTheme.dashboardTrack(context),
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: AppTheme.dashboardSubtleBorder(context)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: AppTheme.dashboardOptionGap,
+        children: [
           for (final (type, label) in options)
             Semantics(
               selected: type == protocol,
@@ -129,23 +137,23 @@ class WelcomeProtocolFilter extends StatelessWidget {
               child: AppSurfaceAction(
                 key: ValueKey('welcome-filter-${type?.name ?? 'all'}'),
                 selected: type == protocol,
-                selectedColor: colors.foreground.withValues(alpha: 0.08),
-                hoverColor: colors.foreground.withValues(alpha: 0.04),
-                borderRadius: BorderRadius.circular(7),
+                selectedColor: AppTheme.dashboardSurface(context),
+                hoverColor: AppTheme.dashboardTint(context),
+                borderRadius: BorderRadius.circular(5),
                 onTap: () => onProtocol(type),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
+                    horizontal: 8,
+                    vertical: 4,
                   ),
                   child: Text(
                     label,
                     style: TextStyle(
-                      fontSize: 12,
+                      fontSize: 11.5,
                       height: 4 / 3,
                       color: type == protocol
-                          ? colors.foreground
-                          : colors.mutedForeground,
+                          ? accent
+                          : AppTheme.dashboardSecondary(context),
                       fontWeight: type == protocol
                           ? FontWeight.w600
                           : FontWeight.w500,
@@ -154,7 +162,8 @@ class WelcomeProtocolFilter extends StatelessWidget {
                 ),
               ),
             ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -208,9 +217,10 @@ class _HostRowState extends State<_HostRow> {
   @override
   Widget build(BuildContext context) {
     final host = widget.host;
-    final accent = AppTheme.welcomeHostAccent(context, host);
     final icon = AppIcons.forServiceType(host.serviceType);
     final active = _hovered || _focused || _menuOpen;
+    final hover = AppTheme.dashboardTint(context);
+    final pressed = AppTheme.dashboardTint(context, selected: true);
 
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -230,13 +240,11 @@ class _HostRowState extends State<_HostRow> {
             mouseCursor: const WidgetStatePropertyAll(SystemMouseCursors.click),
             decoration: WidgetStateProperty.resolveWith(
               (states) => BoxDecoration(
-                color: accent.withValues(
-                  alpha: states.contains(WidgetState.pressed)
-                      ? 0.13
-                      : active
-                      ? 0.075
-                      : 0,
-                ),
+                color: states.contains(WidgetState.pressed)
+                    ? pressed
+                    : active
+                    ? hover
+                    : shadcn.Colors.transparent,
               ),
             ),
             child: LayoutBuilder(
@@ -251,92 +259,65 @@ class _HostRowState extends State<_HostRow> {
 
   Widget _buildContents(BuildContext context, double width, bool active) {
     final theme = shadcn.Theme.of(context);
-    final colors = theme.colorScheme;
     final host = widget.host;
-    final accent = AppTheme.welcomeHostAccent(context, host);
     final icon = AppIcons.forServiceType(host.serviceType);
-    final narrow = width < 400;
     final tiny = width < 310;
-    final showTags = width >= 460;
-    final inset = narrow ? 10.0 : 16.0;
+    final inset = width < 400 ? 12.0 : 16.0;
+    final protocol = Text(
+      host.serviceType.label,
+      textAlign: TextAlign.end,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.typography.mono.copyWith(
+        color: AppTheme.dashboardSecondary(context),
+        fontSize: 11,
+        letterSpacing: 0.35,
+        fontWeight: FontWeight.w500,
+      ),
+    );
     return Stack(
       fit: StackFit.expand,
       children: [
         if (widget.divider)
           Positioned(
-            left: inset,
+            left: inset + 44,
             right: inset,
             top: 0,
             height: 1,
-            child: ColoredBox(
-              color: AppTheme.welcomeBorder(context).withValues(alpha: 0.72),
-            ),
+            child: ColoredBox(color: AppTheme.dashboardRowDivider(context)),
           ),
         Padding(
           padding: EdgeInsets.symmetric(horizontal: inset),
           child: Row(
             children: [
-              if (!tiny) ...[
-                Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(10),
-                        color: accent.withValues(alpha: active ? 0.18 : 0.1),
-                      ),
-                      child: Center(
-                        child: AppIcon(icon, color: accent, size: 17),
-                      ),
-                    ),
-                    if (widget.connected)
-                      Positioned(right: -1, bottom: -1, child: _connectedDot()),
-                  ],
-                ),
-                const SizedBox(width: 12),
-              ],
-              Expanded(child: _HostDetails(host: host)),
+              DashboardIconWell.service(
+                context,
+                icon: icon,
+                host: host,
+                active: active,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _HostDetails(host: host, connected: widget.connected),
+              ),
               const SizedBox(width: 8),
-              if (widget.connected && tiny) _connectedDot(),
-              if (showTags && host.tags.isNotEmpty)
+              if (width >= 460 && host.tags.isNotEmpty)
                 _HostTags(
                   host: host,
                   catalog: widget.catalog,
                   wide: width >= 620,
                 ),
+              if (!widget.recent) ...[protocol, const SizedBox(width: 10)],
+              // 最近连接的操作与协议共用一列，悬停时不挤动服务名和标签。
               SizedBox(
-                width: narrow ? 42 : 62,
-                child: Text(
-                  host.serviceType.label,
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.typography.mono.copyWith(
-                    color: colors.mutedForeground,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: tiny
-                    ? AppTheme.welcomeRowActionSize
-                    : 2 * AppTheme.welcomeRowActionSize +
-                          AppTheme.welcomeRowActionGap,
+                width: tiny && !widget.recent
+                    ? AppTheme.dashboardRowActionSize
+                    : 2 * AppTheme.dashboardRowActionSize +
+                          AppTheme.dashboardRowActionGap,
                 child: active || !widget.recent
                     ? _rowActions(tiny: tiny)
-                    : null,
+                    : protocol,
               ),
-              if (!tiny) ...[
-                const SizedBox(width: 6),
-                AppIcon(
-                  AppIcons.arrowRight,
-                  size: 15,
-                  color: active ? accent : colors.mutedForeground,
-                ),
-              ],
             ],
           ),
         ),
@@ -344,31 +325,15 @@ class _HostRowState extends State<_HostRow> {
     );
   }
 
-  Widget _connectedDot() => shadcn.Tooltip(
-    tooltip: (_) => shadcn.TooltipContainer(child: Text('已连接'.tr)),
-    child: Semantics(
-      label: '已连接'.tr,
-      child: Container(
-        width: 11,
-        height: 11,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: AppTheme.welcomeAccent(context),
-          border: Border.all(color: AppTheme.welcomePanel(context), width: 2),
-        ),
-      ),
-    ),
-  );
-
   Widget _rowActions({required bool tiny}) {
     final host = widget.host;
     return Row(
       mainAxisAlignment: MainAxisAlignment.end,
-      spacing: AppTheme.welcomeRowActionGap,
+      spacing: AppTheme.dashboardRowActionGap,
       children: [
         if (host.isSsh && !tiny)
           SizedBox.square(
-            dimension: AppTheme.welcomeRowActionSize,
+            dimension: AppTheme.dashboardRowActionSize,
             child: AppIconButton(
               key: ValueKey(
                 widget.recent
@@ -378,12 +343,16 @@ class _HostRowState extends State<_HostRow> {
               semanticLabel: '文件传输'.tr,
               tooltip: '文件传输'.tr,
               density: shadcn.ButtonDensity.compact,
-              icon: const AppIcon(AppIcons.folderOpen, size: 15),
+              icon: AppIcon(
+                AppIcons.folderOpen,
+                size: 15,
+                color: AppTheme.dashboardAccent(context),
+              ),
               onPressed: () => _run('open-transfer'),
             ),
           ),
         SizedBox.square(
-          dimension: AppTheme.welcomeRowActionSize,
+          dimension: AppTheme.dashboardRowActionSize,
           child: AppMenuButton<String>(
             key: ValueKey('welcome-host-menu-${host.id}'),
             semanticLabel: '更多操作'.tr,
@@ -403,8 +372,9 @@ class _HostRowState extends State<_HostRow> {
 }
 
 class _HostDetails extends StatelessWidget {
-  const _HostDetails({required this.host});
+  const _HostDetails({required this.host, required this.connected});
   final Host host;
+  final bool connected;
 
   @override
   Widget build(BuildContext context) {
@@ -426,12 +396,39 @@ class _HostDetails extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: colors.foreground,
-                    fontSize: 13.5,
+                    fontSize: 13,
                     height: 1.3,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
+              if (connected) ...[
+                const SizedBox(width: 4),
+                shadcn.Tooltip(
+                  tooltip: (_) =>
+                      shadcn.TooltipContainer(child: Text('已连接'.tr)),
+                  child: Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: StatusColors.ready.withValues(alpha: 0.2),
+                    ),
+                    alignment: Alignment.center,
+                    child: Semantics(
+                      label: '已连接'.tr,
+                      child: Container(
+                        width: 6,
+                        height: 6,
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: StatusColors.ready,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
               if (host.gatewayId != null) ...[
                 const SizedBox(width: 5),
                 AppIcon(
@@ -442,7 +439,7 @@ class _HostDetails extends StatelessWidget {
               ],
             ],
           ),
-          const SizedBox(height: 3),
+          const SizedBox(height: 2),
           Text(
             host.address,
             maxLines: 1,
@@ -450,7 +447,7 @@ class _HostDetails extends StatelessWidget {
             style: theme.typography.mono.copyWith(
               fontSize: 11.5,
               height: 1.35,
-              color: colors.mutedForeground,
+              color: AppTheme.dashboardSecondary(context),
             ),
           ),
         ],

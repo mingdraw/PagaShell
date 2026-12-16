@@ -153,7 +153,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.getRect(dashboard), dashboardBounds);
         expect(find.byType(shadcn.TooltipContainer), findsNothing);
-        expect(find.text('仪表盘'), findsNothing);
+        expect(
+          find.descendant(of: dashboard, matching: find.byType(Text)),
+          findsNothing,
+        );
         await mouse.moveTo(headerBlank);
         await tester.pumpAndSettle();
       }

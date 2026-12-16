@@ -14,8 +14,11 @@ import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_indexed_selection.dart';
 import '../../components/app_list_row.dart';
+import '../../dashboard/dashboard_icon_well.dart';
 import '../../hosts/host_edit_dialog.dart';
+import '../../settings/shortcut_bindings.dart';
 import '../../theme/app_theme.dart';
+import '../command_palette.dart';
 import '../connect_flow.dart';
 import '../connection_search.dart';
 
@@ -98,7 +101,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           widthConstraint: shadcn.PopoverConstraint.flexible,
           anchorAlignment: Alignment.bottomCenter,
           alignment: Alignment.topCenter,
-          offset: const Offset(0, AppTheme.welcomeSuggestionGap),
+          offset: const Offset(0, AppTheme.dashboardSuggestionGap),
           modal: false,
           dismissBackdropFocus: false,
           consumeOutsideTaps: false,
@@ -175,8 +178,8 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   }
 
   double _rowHeight(BuildContext context) => math.max(
-    AppTheme.welcomeSuggestionHeight,
-    (MediaQuery.textScalerOf(context).scale(25) * 1.4 + 12).ceilToDouble(),
+    AppTheme.dashboardSuggestionHeight,
+    (MediaQuery.textScalerOf(context).scale(25) * 1.4 + 10).ceilToDouble(),
   );
 
   void _move(int step) {
@@ -214,9 +217,9 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final accent = AppTheme.welcomeAccent(context);
-    final active = _hovered || _focus.hasFocus;
+    final accent = AppTheme.dashboardAccent(context);
+    final secondary = AppTheme.dashboardSecondary(context);
+    final border = AppTheme.dashboardBorder(context);
     return shadcn.OverlayAnchor(
       anchor: this,
       child: TapRegion(
@@ -228,18 +231,21 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           child: DecoratedBox(
             key: const ValueKey('welcome-command-bar'),
             decoration: BoxDecoration(
-              color: AppTheme.welcomePanel(context),
+              color: AppTheme.dashboardCommandSurface(context),
               border: Border.all(
-                color: active
-                    ? accent.withValues(alpha: 0.75)
-                    : Color.lerp(
-                        AppTheme.welcomeBorder(context),
-                        accent,
-                        0.18,
-                      )!,
+                color: _focus.hasFocus
+                    ? accent
+                    : _hovered
+                    ? Color.lerp(border, accent, 0.4)!
+                    : border,
               ),
-              borderRadius: BorderRadius.circular(AppTheme.welcomePanelRadius),
-              boxShadow: AppTheme.welcomePanelShadow(context),
+              borderRadius: BorderRadius.circular(
+                AppTheme.dashboardPanelRadius,
+              ),
+              boxShadow: AppTheme.dashboardCommandShadow(
+                context,
+                focused: _focus.hasFocus,
+              ),
             ),
             child: LayoutBuilder(
               builder: (context, size) {
@@ -249,9 +255,12 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                     if (mounted) _anchorWidth.value = size.maxWidth;
                   });
                 }
-                final narrow = size.maxWidth < 430;
-                return Padding(
-                  padding: EdgeInsets.fromLTRB(narrow ? 12 : 17, 7, 7, 7),
+                final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
+                final narrow = size.maxWidth < 560 * scale;
+                final compactBar = size.maxWidth < 480;
+                return Container(
+                  constraints: BoxConstraints(minHeight: compactBar ? 42 : 44),
+                  padding: const EdgeInsets.fromLTRB(14, 5, 5, 5),
                   child: Row(
                     children: [
                       Expanded(
@@ -263,11 +272,9 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                               AppIcon(
                                 AppIcons.search,
                                 size: 18,
-                                color: _focus.hasFocus
-                                    ? accent
-                                    : colors.mutedForeground,
+                                color: _focus.hasFocus ? accent : secondary,
                               ),
-                              const SizedBox(width: 11),
+                              const SizedBox(width: 10),
                               Expanded(child: _buildField(context, narrow)),
                             ],
                           ),
@@ -289,12 +296,14 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                           },
                         );
                       }),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 6),
+                      _paletteButton(context, narrow),
+                      const SizedBox(width: 8),
                       ConstrainedBox(
                         constraints: BoxConstraints(
-                          maxWidth: size.maxWidth * 0.54,
+                          maxWidth: size.maxWidth * 0.45,
                         ),
-                        child: _connectButton(context, narrow),
+                        child: _connectButton(context),
                       ),
                     ],
                   ),
@@ -303,6 +312,44 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _connectButton(BuildContext context) {
+    final bg = AppTheme.dashboardAccent(context);
+    final fg = AppTheme.dashboardPrimaryFg(context);
+    return shadcn.ButtonStyleOverride(
+      decoration: (_, states, _) => BoxDecoration(
+        color: Color.lerp(
+          bg,
+          fg,
+          states.contains(WidgetState.pressed)
+              ? 0.14
+              : states.contains(WidgetState.hovered)
+              ? 0.08
+              : 0,
+        ),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      padding: (_, _, _) =>
+          const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      textStyle: (_, _, style) => style.copyWith(
+        color: fg,
+        fontSize: 12.5,
+        fontWeight: FontWeight.w600,
+      ),
+      child: shadcn.PrimaryButton(
+        key: const ValueKey('welcome-search-connect'),
+        size: shadcn.ButtonSize.small,
+        onPressed: () {
+          if (_popover.hasOpenOverlay) {
+            _confirm();
+          } else {
+            _open();
+          }
+        },
+        child: Text('快速连接'.tr, maxLines: 1, overflow: TextOverflow.ellipsis),
       ),
     );
   }
@@ -328,17 +375,17 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           autocorrect: false,
           enableSuggestions: false,
           decoration: const BoxDecoration(),
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          style: const TextStyle(fontSize: 14),
-          cursorColor: AppTheme.welcomeAccent(context),
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          style: const TextStyle(fontSize: 13.5),
+          cursorColor: AppTheme.dashboardAccent(context),
           hintText: hint,
           placeholder: Text(
             hint,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: 14,
-              color: theme.colorScheme.mutedForeground,
+              fontSize: 13.5,
+              color: AppTheme.dashboardSecondary(context),
             ),
           ),
         ),
@@ -346,64 +393,97 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
     );
   }
 
-  Widget _connectButton(BuildContext context, bool narrow) {
-    final accent = AppTheme.welcomeAccent(context);
-    final foreground = AppTheme.welcomeOnAccent(context);
-    return shadcn.ButtonStyleOverride(
-      decoration: (_, states, _) => BoxDecoration(
-        color: Color.lerp(
-          accent,
-          foreground,
-          states.contains(WidgetState.pressed)
-              ? 0.16
-              : states.contains(WidgetState.hovered)
-              ? 0.08
-              : 0,
-        ),
-        borderRadius: BorderRadius.circular(9),
-      ),
-      padding: (_, _, _) =>
-          EdgeInsets.symmetric(horizontal: narrow ? 10 : 16, vertical: 10),
-      textStyle: (_, _, style) => style.copyWith(
-        color: foreground,
-        fontSize: 13,
-        fontWeight: FontWeight.w600,
-      ),
-      child: shadcn.PrimaryButton(
-        key: const ValueKey('welcome-search-connect'),
-        onPressed: () {
-          if (!_popover.hasOpenOverlay) {
-            _open();
-          } else {
-            _confirm();
-          }
-        },
-        trailing: narrow
-            ? null
-            : AppIcon(AppIcons.arrowRight, size: 15, color: foreground),
-        child: Text('快速连接'.tr, maxLines: 1, overflow: TextOverflow.ellipsis),
-      ),
+  Widget _paletteButton(BuildContext context, bool narrow) {
+    final theme = shadcn.Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    return ShortcutBindingBuilder(
+      builder: (bindings) {
+        final shortcut = bindings.label(AppShortcut.palette);
+        final label = '命令面板'.tr;
+        return shadcn.Tooltip(
+          tooltip: (_) => shadcn.TooltipContainer(
+            child: Text(shortcut.isEmpty ? label : '$label  ·  $shortcut'),
+          ),
+          child: Semantics(
+            button: true,
+            label: label,
+            child: AppSurfaceAction(
+              key: const ValueKey('welcome-action-command-palette'),
+              borderRadius: BorderRadius.circular(6),
+              hoverColor: colors.foreground.withValues(
+                alpha: dark ? 0.08 : 0.06,
+              ),
+              onTap: () {
+                _focus.unfocus();
+                unawaited(showCommandPalette(context));
+              },
+              child: narrow || shortcut.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: AppIcon(
+                        AppIcons.keyboard,
+                        size: 16,
+                        color: colors.mutedForeground,
+                      ),
+                    )
+                  : Container(
+                      constraints: const BoxConstraints(maxWidth: 160),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.dashboardSurfaceMuted(context),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: AppTheme.dashboardBorder(context),
+                        ),
+                        boxShadow: dark
+                            ? null
+                            : const [
+                                BoxShadow(
+                                  color: Color(0x0D000000),
+                                  offset: Offset(0, 1),
+                                ),
+                              ],
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          shortcut,
+                          maxLines: 1,
+                          style: theme.typography.mono.copyWith(
+                            fontSize: 11,
+                            height: 1.2,
+                            fontWeight: FontWeight.w500,
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+        );
+      },
     );
   }
 
   Widget _buildResults(BuildContext context, _Suggestions results) {
     final theme = shadcn.Theme.of(context);
     final colors = theme.colorScheme;
-    final accent = AppTheme.welcomeAccent(context);
     final height = _rowHeight(context);
-    final rows = ((MediaQuery.sizeOf(context).height * 0.4 - 42) / height)
+    final rows = ((MediaQuery.sizeOf(context).height * 0.5 - 46) / height)
         .floor()
-        .clamp(1, AppTheme.welcomeVisibleRows);
+        .clamp(1, AppTheme.dashboardSuggestionVisibleRows);
     return Container(
       key: const ValueKey('welcome-search-popover'),
       width: _anchorWidth.value,
       decoration: BoxDecoration(
-        color: AppTheme.welcomePanel(context),
-        border: Border.all(
-          color: Color.lerp(AppTheme.welcomeBorder(context), accent, 0.2)!,
-        ),
-        borderRadius: BorderRadius.circular(AppTheme.welcomePanelRadius),
-        boxShadow: AppTheme.welcomePopoverShadow(context),
+        color: AppTheme.dashboardSurface(context),
+        border: Border.all(color: AppTheme.dashboardBorder(context)),
+        borderRadius: BorderRadius.circular(AppTheme.dashboardPanelRadius),
+        boxShadow: AppTheme.dashboardPopoverShadow(context),
       ),
       padding: const EdgeInsets.all(6),
       child: results.length == 0
@@ -422,7 +502,8 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                   child: shadcn.Theme(
                     data: theme.copyWith(
                       colorScheme: () => colors.copyWith(
-                        accent: () => accent.withValues(alpha: 0.11),
+                        accent: () =>
+                            AppTheme.dashboardTint(context, selected: true),
                       ),
                     ),
                     child: ListView.builder(
@@ -483,10 +564,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   Widget _resultRow(BuildContext context, _Suggestions results, int index) {
     final theme = shadcn.Theme.of(context);
     final host = results.entries.elementAtOrNull(index)?.host;
-    final accent = host == null
-        ? AppTheme.welcomeAccent(context)
-        : AppTheme.welcomeHostAccent(context, host);
-    final muted = theme.colorScheme.mutedForeground;
+    final muted = AppTheme.dashboardSecondary(context);
     return MouseRegion(
       onHover: (_) => _selected.value = index,
       child: AppIndexedSelection(
@@ -500,15 +578,21 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                 : 'welcome-search-host-${host.id}',
           ),
           selected: selected,
-          borderRadius: BorderRadius.circular(8),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-          leading: AppIcon(
-            host == null
-                ? AppIcons.terminal
-                : AppIcons.forServiceType(host.serviceType),
-            size: 17,
-            color: accent,
-          ),
+          borderRadius: BorderRadius.circular(6),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+          leading: host == null
+              ? DashboardIconWell(
+                  icon: AppIcons.terminal,
+                  color: AppTheme.dashboardAccent(context),
+                  tinted: true,
+                  size: 28,
+                )
+              : DashboardIconWell.service(
+                  context,
+                  icon: AppIcons.forServiceType(host.serviceType),
+                  host: host,
+                  size: 28,
+                ),
           title: Text(
             host?.name ?? results.temporary!.title,
             maxLines: 1,
@@ -531,23 +615,12 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                     color: muted,
                   ),
                 ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (host != null)
-                Text(
+          trailing: host == null
+              ? null
+              : Text(
                   host.serviceType.label,
                   style: TextStyle(fontSize: 11, color: muted),
                 ),
-              const SizedBox(width: 12),
-              SizedBox(
-                width: 16,
-                child: selected
-                    ? AppIcon(AppIcons.arrowRight, color: accent, size: 15)
-                    : null,
-              ),
-            ],
-          ),
           onTap: () {
             _selected.value = index;
             _confirm();

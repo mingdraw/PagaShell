@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -93,10 +94,32 @@ void main() {
         await tester.pumpAndSettle();
 
         final isMac = platform == TargetPlatform.macOS;
-        expect(find.text(isMac ? '⌘K' : 'Ctrl + Shift + K'), findsOneWidget);
-        expect(find.text(isMac ? '⌘N' : 'Ctrl + Shift + N'), findsOneWidget);
-        expect(find.text(isMac ? '⌘,' : 'Ctrl + ,'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('welcome-command-bar')),
+            matching: find.text(isMac ? '⌘K' : 'Ctrl + Shift + K'),
+          ),
+          findsOneWidget,
+        );
+        final newShortcut = isMac ? '⌘N' : 'Ctrl + Shift + N';
+        expect(find.text(newShortcut), findsNothing);
+        expect(find.text(isMac ? '⌘,' : 'Ctrl + ,'), findsNothing);
         expect(find.text(isMac ? '⌘W' : 'Ctrl + W'), findsNothing);
+        if (focus == '工作区') {
+          final button = find.byKey(
+            const ValueKey('welcome-action-new-service'),
+          );
+          final mouse = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await mouse.addPointer(location: tester.getCenter(button));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 800));
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(find.textContaining(newShortcut), findsOneWidget);
+          await mouse.removePointer();
+          await tester.pumpAndSettle();
+        }
 
         final sessions = Get.find<SessionController>();
         final output = <String>[];

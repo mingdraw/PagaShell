@@ -12,9 +12,11 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
+import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/host_label_catalog.dart';
@@ -23,7 +25,6 @@ import 'package:pagashell/domain/entities/identity.dart';
 import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/terminal/local_terminal.dart';
-import 'package:pagashell/presentation/components/app_brand_icon.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
@@ -34,6 +35,7 @@ import 'package:pagashell/presentation/shell/shell_page.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import 'support/fake_terminal_tools.dart';
 import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_binding.dart';
@@ -426,7 +428,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('启动页在最小窗口及放大字体下保留服务和快捷操作，显示自定义按键', (tester) async {
+  testWidgets('仪表盘在最小窗口及放大字体下保留服务和快捷操作，显示自定义按键', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 800);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -483,7 +485,6 @@ void main() {
       'welcome-action-new-service',
       'welcome-action-local-terminal',
       'welcome-action-command-palette',
-      'welcome-action-settings',
       'welcome-filter-menu',
       'welcome-host-shell',
     ]) {
@@ -507,10 +508,89 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  for (final (platform, ratio) in const [
+    (TargetPlatform.macOS, 2.0),
+    (TargetPlatform.windows, 1.25),
+    (TargetPlatform.linux, 1.0),
+  ]) {
+    testWidgets('$platform 仪表盘背景与固定标签在侧栏收放后无接缝，仅选中时着色', (tester) async {
+      tester.view.devicePixelRatio = ratio;
+      tester.view.physicalSize = const Size(1000, 640) * ratio;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: key,
+          child: PagaShellApp(platform: platform, binding: InMemoryBinding()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final settings = Get.find<SettingsController>();
+      final sessions = Get.find<SessionController>();
+      final tab = find.byKey(const ValueKey('dashboard-tab-surface'));
+      final pane = find.byType(shadcn.TabPane<String>);
+      for (final mode in [AppThemeMode.light, AppThemeMode.dark]) {
+        settings.themeMode.value = mode;
+        sessions.openSettings();
+        await tester.pumpAndSettle();
+        expect(tester.widget<CustomPaint>(tab).painter, isNull);
+        expect(
+          tester.widget<shadcn.TabPane<String>>(pane).backgroundColor,
+          AppTheme.background(tester.element(pane)),
+        );
+        sessions.openDashboard();
+        for (final visible in [true, false]) {
+          await settings.setSidebarVisible(visible);
+          await tester.pumpAndSettle();
+          final rect = tester.getRect(tab);
+          final expected = AppTheme.dashboardHeader(tester.element(tab));
+          expect(
+            tester.widget<shadcn.TabPane<String>>(pane).backgroundColor,
+            expected,
+          );
+          // 跨过图标下方、TabPane 顶边和仪表盘起始行逐像素取样。
+          final boundary = tester.renderObject<RenderRepaintBoundary>(
+            find.byKey(key),
+          );
+          final pixels = await tester.runAsync(() async {
+            final image = await boundary.toImage(pixelRatio: ratio);
+            try {
+              final bytes = (await image.toByteData(
+                format: ui.ImageByteFormat.rawRgba,
+              ))!;
+              return <int>{
+                for (
+                  var y = ((rect.bottom - 4) * ratio).ceil();
+                  y < (rect.bottom + 6) * ratio;
+                  y++
+                )
+                  for (final x in [
+                    rect.left + 8,
+                    rect.center.dx,
+                    rect.right - 8,
+                  ])
+                    bytes.getUint32(
+                          (y * image.width + (x * ratio).floor()) * 4,
+                        ) >>>
+                        8,
+              };
+            } finally {
+              image.dispose();
+            }
+          });
+          expect(pixels, {
+            expected.toARGB32() & 0xffffff,
+          }, reason: '$mode sidebar=$visible');
+        }
+      }
+    });
+  }
+
   for (final locale in AppTranslations.supportedLocales) {
-    testWidgets('$locale 启动页在深浅主题和紧凑窗口显示六条等高连接', (tester) async {
+    testWidgets('$locale 仪表盘在深浅主题和紧凑窗口显示六条等高连接', (tester) async {
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(960, 756);
+      tester.view.physicalSize = const Size(1200, 756);
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
       Get.locale = locale;
@@ -576,6 +656,7 @@ void main() {
           ],
         ),
       );
+      final tools = FakeTerminalTools();
       final key = GlobalKey();
       await tester.pumpWidget(
         RepaintBoundary(
@@ -584,7 +665,12 @@ void main() {
             platform: TargetPlatform.macOS,
             binding: InMemoryBinding(
               settingsRepository: repo,
-              localTerminalEngine: _LayoutTerminalEngine(),
+              localTerminalEngine: tools,
+              recordingsLibrary: RecordingLibrary(
+                tools,
+                tools,
+                () async => '/recordings',
+              ),
             ),
           ),
         ),
@@ -593,17 +679,7 @@ void main() {
       final prefix = locale.toLanguageTag();
       final hosts = Get.find<HostController>();
       final settings = Get.find<SettingsController>();
-      if (_captureDir.isNotEmpty) {
-        final logo = tester.widget<Image>(
-          find.descendant(
-            of: find.byType(AppBrandIcon),
-            matching: find.byType(Image),
-          ),
-        );
-        await tester.runAsync(
-          () => precacheImage(logo.image, key.currentContext!),
-        );
-      }
+      await _capture(tester, key, '$prefix-dashboard-empty');
       Get.find<IdentityController>().identities.assignAll([
         for (var i = 0; i < 7; i++)
           Identity(
@@ -628,6 +704,21 @@ void main() {
       ]);
       await tester.pumpAndSettle();
       Finder row(Host h) => find.byKey(ValueKey('welcome-host-${h.id}'));
+      final bar = find.byKey(const ValueKey('welcome-command-bar'));
+      final palette = find.byKey(
+        const ValueKey('welcome-action-command-palette'),
+      );
+      final connect = find.byKey(const ValueKey('welcome-search-connect'));
+      expect(find.descendant(of: bar, matching: palette), findsOneWidget);
+      expect(
+        find.descendant(of: palette, matching: find.text('⌘K')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopRight(palette).dx,
+        lessThan(tester.getTopLeft(connect).dx),
+      );
+      expect(tester.getSize(bar).height, inInclusiveRange(42, 46));
       for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
         settings.themeMode.value = mode;
         await tester.pumpAndSettle();
@@ -685,8 +776,123 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      tester.view.physicalSize = const Size(800, 600);
+      final sessions = Get.find<SessionController>();
+      // 常用窗口打开侧栏后，最近连接显示满八行，标题与工具栏仍保持对齐。
+      sessions.recentHostIds.assignAll([
+        for (final host in preview) host.id,
+        'web-1',
+        'web-2',
+      ]);
       await settings.setSidebarVisible(true);
+      await tester.pumpAndSettle();
+      final lastRow = find.byKey(const ValueKey('welcome-host-web-2'));
+      expect(lastRow.hitTestable(), findsOneWidget);
+      expect(
+        tester.getBottomLeft(lastRow).dy,
+        lessThan(tester.view.physicalSize.height),
+      );
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('dashboard-main'))).dy,
+        tester.getTopLeft(find.byKey(const ValueKey('dashboard-tools'))).dy,
+      );
+      await _capture(tester, key, '$prefix-dashboard-desktop', pixelRatio: 2);
+      if (_captureDir.isNotEmpty) {
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: Offset.zero);
+        await mouse.moveTo(
+          tester.getTopLeft(row(preview[2])) + const Offset(28, 24),
+        );
+        await tester.pumpAndSettle();
+        await _capture(
+          tester,
+          key,
+          '$prefix-dashboard-desktop-hover',
+          pixelRatio: 2,
+        );
+        await mouse.removePointer();
+
+        // 与普通标签并排，保留完整的协议筛选栏，便于检查页头接缝。
+        final originalSize = tester.view.physicalSize;
+        tester.view.physicalSize = const Size(1320, 800);
+        sessions.openSettings();
+        sessions.openDashboard();
+        for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
+          settings.themeMode.value = mode;
+          await tester.pumpAndSettle();
+          await _capture(
+            tester,
+            key,
+            '$prefix-dashboard-background-${mode.name}',
+            pixelRatio: 2,
+          );
+        }
+        tester.view.physicalSize = originalSize;
+      }
+      sessions.recentHostIds.clear();
+      await settings.setSidebarVisible(false);
+      sessions.sessions.assignAll([
+        Session(id: 'shell', host: preview.first, phase: SessionPhase.ready),
+        Session(
+          id: 'sftp',
+          host: preview[1],
+          kind: SessionKind.fileTransfer,
+          phase: SessionPhase.ready,
+        ),
+        Session(
+          id: 'failed',
+          host: preview[3],
+          kind: SessionKind.remoteDesktop,
+          phase: SessionPhase.failed,
+        ),
+      ]);
+      TransferTask task(String id) => TransferTask(
+        id: id,
+        sessionId: 'sftp',
+        kind: TransferKind.download,
+        fileName: 'fixture',
+        remotePath: '/remote/fixture',
+        localPath: '/local/fixture',
+      );
+      Get.find<TransferController>().tasks.assignAll([
+        task('active')
+          ..status.value = TransferStatus.running
+          ..transferred.value = 45
+          ..total.value = 100
+          ..bytesPerSecond.value = 12.4 * 1024 * 1024,
+        task('waiting')..status.value = TransferStatus.queued,
+      ]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('dashboard-tab-sessions')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('dashboard-state-ready')).hitTestable(),
+        findsOneWidget,
+      );
+      await _capture(tester, key, '$prefix-dashboard-sessions');
+      await tester.tap(find.byKey(const ValueKey('dashboard-tab-labels')));
+      await tester.pumpAndSettle();
+      await _capture(tester, key, '$prefix-dashboard-labels');
+      await tester.tap(find.byKey(const ValueKey('dashboard-tab-recent')));
+      await tester.pumpAndSettle();
+      await _capture(tester, key, '$prefix-dashboard-active');
+      await settings.setSidebarVisible(true);
+      tester.view.physicalSize = const Size(1280, 800);
+      await tester.pumpAndSettle();
+      expect(row(preview.last).hitTestable(), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('dashboard-playback')).hitTestable(),
+        findsOneWidget,
+      );
+      await _capture(tester, key, '$prefix-dashboard-sidebar');
+      if (_captureDir.isNotEmpty) {
+        settings.themeMode.value = AppThemeMode.dark;
+        await tester.pumpAndSettle();
+        await _capture(tester, key, '$prefix-dashboard-sidebar-dark');
+        settings.themeMode.value = AppThemeMode.light;
+      }
+      tester.view.physicalSize = const Size(800, 600);
+      await tester.pumpAndSettle();
+      await _capture(tester, key, '$prefix-dashboard-compact');
       hosts.hosts[0] = preview.first.copyWith(
         name:
             'a-very-long-service-name-for-the-edge-network-with-multiple-tags',
@@ -698,14 +904,15 @@ void main() {
       expect(row(preview.first).hitTestable(), findsOneWidget);
       expect(row(preview.last).hitTestable(), findsOneWidget);
       expect(
-        find.text('数据保存在本机 · AI 按需连接外部 API'.tr).hitTestable(),
+        find.byKey(const ValueKey('dashboard-status-rail')),
         findsOneWidget,
       );
       await _capture(tester, key, '$prefix-welcome-compact');
-      final palette = find.byKey(
-        const ValueKey('welcome-action-command-palette'),
-      );
       expect(palette.hitTestable(), findsOneWidget);
+      expect(
+        find.descendant(of: palette, matching: findAppIcon(AppIcons.keyboard)),
+        findsOneWidget,
+      );
       expect(find.text('⌘K'), findsNothing);
       final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await pointer.addPointer(location: tester.getCenter(palette));
@@ -724,7 +931,7 @@ void main() {
     });
 
     for (final size in [const Size(800, 600), const Size(1280, 800)]) {
-      testWidgets('$locale $size 欢迎页、快速连接与表单无溢出，操作可见', (tester) async {
+      testWidgets('$locale $size 仪表盘、快速连接与表单无溢出，操作可见', (tester) async {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = size;
         addTearDown(tester.view.resetDevicePixelRatio);

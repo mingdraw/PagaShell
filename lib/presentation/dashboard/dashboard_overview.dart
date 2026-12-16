@@ -1,26 +1,20 @@
 part of 'dashboard_page.dart';
 
 enum _SessionGroup {
-  ready('已连接'),
-  busy('处理中'),
-  failed('失败'),
-  closed('已断开');
+  ready('已连接', StatusColors.ready),
+  busy('处理中', StatusColors.connecting),
+  failed('失败', StatusColors.failed),
+  closed('已断开', StatusColors.closed);
 
-  const _SessionGroup(this.label);
+  const _SessionGroup(this.label, this.color);
   final String label;
+  final Color color;
 
   static _SessionGroup of(Session s) => switch (s.phase) {
     SessionPhase.ready => ready,
     SessionPhase.closed => closed,
     SessionPhase.failed => failed,
     _ => busy,
-  };
-
-  Color foreground(BuildContext context) => switch (this) {
-    ready => AppTheme.welcomeAccent(context),
-    busy => AppTheme.dashboardPending(context),
-    failed => AppTheme.menuDanger(context),
-    closed => shadcn.Theme.of(context).colorScheme.mutedForeground,
   };
 }
 
@@ -41,107 +35,78 @@ class _SessionOverview extends StatelessWidget {
     for (final session in sessions) {
       counts.update(_SessionGroup.of(session), (n) => n + 1, ifAbsent: () => 1);
     }
-    return _SummaryBar(
-      children: [
-        for (final group in _SessionGroup.values)
-          _Metric(
-            key: ValueKey('dashboard-state-${group.name}'),
-            label: group.label.tr,
-            color: group.foreground(context),
-            count: counts[group] ?? 0,
-            selected: selected == group,
-            onTap: () => onSelect(group),
-          ),
-      ],
-    );
-  }
-}
-
-class _SummaryBar extends StatelessWidget {
-  const _SummaryBar({required this.children});
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    constraints: const BoxConstraints(minHeight: 62),
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-    decoration: BoxDecoration(
-      border: Border(
-        bottom: BorderSide(color: AppTheme.welcomeBorder(context)),
-      ),
-    ),
-    child: LayoutBuilder(
-      builder: (context, size) {
-        final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
-        final columns = size.maxWidth < 480 * scale ? 2 : 4;
-        const gap = AppTheme.dashboardOptionGap;
-        final itemWidth =
-            math.max(0.0, size.maxWidth - gap * (columns - 1)) / columns;
-        return Wrap(
-          spacing: gap,
-          runSpacing: gap,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          runAlignment: WrapAlignment.center,
-          children: [
-            for (final child in children)
-              SizedBox(width: itemWidth, child: child),
-          ],
-        );
-      },
-    ),
-  );
-}
-
-class _Metric extends StatelessWidget {
-  const _Metric({
-    required this.label,
-    required this.color,
-    required this.count,
-    required this.selected,
-    required this.onTap,
-    super.key,
-  });
-
-  final String label;
-  final Color color;
-  final int count;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    selected: selected,
-    button: true,
-    onTapHint: selected ? '清除筛选'.tr : null,
-    child: AppSurfaceAction(
-      onTap: onTap,
-      selected: selected,
-      hoverColor: color.withValues(alpha: 0.07),
-      selectedColor: color.withValues(alpha: 0.14),
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            _Dot(color),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '$count',
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-            ),
-          ],
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: AppTheme.dashboardRowDivider(context)),
         ),
       ),
-    ),
-  );
+      child: Wrap(
+        spacing: AppTheme.dashboardOptionGap,
+        runSpacing: AppTheme.dashboardOptionGap,
+        children: [
+          for (final group in _SessionGroup.values)
+            _filter(context, group, counts[group] ?? 0),
+        ],
+      ),
+    );
+  }
+
+  Widget _filter(BuildContext context, _SessionGroup group, int count) {
+    final active = selected == group;
+    final accent = AppTheme.dashboardAccent(context);
+    final foreground = active ? accent : AppTheme.dashboardSecondary(context);
+    final radius = BorderRadius.circular(6);
+    return Semantics(
+      key: ValueKey('dashboard-state-${group.name}'),
+      selected: active,
+      button: true,
+      onTapHint: active ? '清除筛选'.tr : null,
+      child: AppSurfaceAction(
+        onTap: () => onSelect(group),
+        selected: active,
+        selectedColor: AppTheme.dashboardTint(context, selected: true),
+        hoverColor: AppTheme.dashboardTint(context),
+        borderRadius: radius,
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(
+              color: active
+                  ? accent.withValues(alpha: 0.22)
+                  : shadcn.Colors.transparent,
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 6,
+            children: [
+              _Dot(group.color),
+              Text(
+                group.label.tr,
+                style: TextStyle(
+                  color: foreground,
+                  fontSize: 12,
+                  height: 4 / 3,
+                  fontWeight: active ? FontWeight.w500 : FontWeight.w400,
+                ),
+              ),
+              Text(
+                '$count',
+                style: TextStyle(
+                  color: foreground,
+                  fontSize: 12,
+                  height: 4 / 3,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

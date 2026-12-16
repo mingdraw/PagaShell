@@ -19,12 +19,12 @@ import 'package:pagashell/domain/entities/settings_tab.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/presentation/components/app_brand_icon.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
 import 'package:pagashell/presentation/dashboard/dashboard_page.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/shell/widgets/welcome_connections.dart';
-import 'package:pagashell/presentation/shell/widgets/welcome_view.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -33,7 +33,7 @@ import '../support/fake_sftp_session.dart';
 import '../support/fake_terminal_tools.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_settings_repository.dart';
-import '../support/shadcn_test_app.dart' show AppIcons, findAppIcon;
+import '../support/shadcn_test_app.dart' show AppIcon, AppIcons, findAppIcon;
 
 class _Engine implements SshEngine {
   final opened = <FakeSftpSession>[];
@@ -139,7 +139,7 @@ void main() {
   testWidgets('左上角仅有一个常驻仪表盘图标，首页与命令面板都不创建会话标签', (tester) async {
     final engine = _Engine();
     final sessions = await _mount(tester, engine: engine);
-    expect(find.byType(WelcomeView), findsOneWidget);
+    expect(find.byType(DashboardPage), findsOneWidget);
     final state = tester.state(find.byType(DashboardPage));
     final button = _key('open-dashboard');
     expect(button, findsOneWidget);
@@ -151,7 +151,17 @@ void main() {
     expect(bounds.bottom, AppTheme.windowHeaderHeight);
     expect(bounds.width, AppTheme.dashboardTabWidth);
     expect(bounds.width, lessThan(AppTheme.sessionTabMinWidth));
-    expect(find.text('仪表盘'), findsNothing);
+    expect(
+      find.descendant(of: button, matching: find.byType(Text)),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(DashboardPage),
+        matching: find.text('仪表盘'),
+      ),
+      findsOneWidget,
+    );
     expect(find.byType(shadcn.KeyedTabItem<String>), findsNothing);
     expect(sessions.activeSessionId.value, isNull);
     expect(sessions.recentHostIds, isEmpty);
@@ -161,7 +171,7 @@ void main() {
     expect(find.byType(HostEditDialog), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await _tap(tester, 'welcome-action-settings');
+    await _tap(tester, 'dashboard-quick-commands');
     expect(sessions.activeSession?.kind, SessionKind.settings);
     expect(tester.widget<CustomPaint>(tabSurface).painter, isNull);
     expect(tester.getRect(button), bounds);
@@ -194,8 +204,216 @@ void main() {
     await tester.pumpAndSettle();
     expect(sessions.tabs, isEmpty);
     expect(button.hitTestable(), findsOneWidget);
-    expect(find.byType(WelcomeView), findsOneWidget);
+    expect(find.byType(DashboardPage), findsOneWidget);
     expect(engine.opened, isEmpty);
+  });
+
+  testWidgets('工作区按 900 切换双栏与单栏，页头顶对齐，宽屏居中并限制为 1200', (tester) async {
+    final sessions = await _mount(tester);
+    final page = find.byType(DashboardPage);
+    final outside = tester.view.physicalSize.width - tester.getSize(page).width;
+    final bar = _key('welcome-command-bar');
+    final main = _key('dashboard-main');
+    final rail = _key('dashboard-status-rail');
+    for (final width in [899.0, 900.0, 1600.0]) {
+      tester.view.physicalSize = Size(width + outside, 900);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(page).width, width);
+      final header = tester.getRect(_key('welcome-action-new-service'));
+      final topPadding = AppTheme.dashboardTopPadding(width);
+      final horizontalPadding = AppTheme.dashboardHorizontalPadding(width);
+      expect(
+        header.top - tester.getTopLeft(page).dy,
+        greaterThanOrEqualTo(topPadding),
+      );
+      final bounds = tester.getRect(bar);
+      expect(bounds.center.dx, tester.getCenter(page).dx);
+      expect(
+        bounds.width,
+        width > AppTheme.dashboardMaxWidth
+            ? AppTheme.dashboardMaxWidth
+            : width - 2 * horizontalPadding,
+      );
+      final left = tester.getRect(main);
+      final right = tester.getRect(rail);
+      expect(left.left, bounds.left);
+      expect(right.right, bounds.right);
+      if (width < 900) {
+        expect(right.left, left.left);
+        expect(right.top, greaterThan(left.bottom));
+      } else {
+        expect(right.width, AppTheme.dashboardRailWidth);
+        expect(right.top, left.top);
+        expect(right.left, greaterThan(left.right));
+      }
+      expect(tester.takeException(), isNull);
+    }
+    expect(_key('dashboard-tab-transfers'), findsNothing);
+    expect(_key('dashboard-tab-tools'), findsNothing);
+    for (final section in ['sessions', 'labels', 'recent']) {
+      await _tap(tester, 'dashboard-tab-$section');
+      expect(_key('dashboard-forward').hitTestable(), findsOneWidget);
+      expect(
+        find
+            .descendant(
+              of: _key('dashboard-transfers'),
+              matching: find.text('暂无待处理的传输任务'),
+            )
+            .hitTestable(),
+        findsOneWidget,
+      );
+      expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '0');
+      expect(sessions.activeSessionId.value, isNull);
+    }
+  });
+
+  testWidgets('空工作区可新建或导入，已有服务无历史时可聚焦快速连接', (tester) async {
+    final sessions = await _mount(tester);
+    expect(
+      tester.widget<AppSurfaceAction>(_key('dashboard-tab-recent')).selected,
+      isTrue,
+    );
+    expect(_key('welcome-recent-hosts'), findsNothing);
+    expect(find.text('尚未添加服务'), findsOneWidget);
+    expect(find.text('从客户端导入'), findsOneWidget);
+    await _tap(tester, 'dashboard-empty-action');
+    expect(find.byType(HostEditDialog), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await _tap(tester, 'dashboard-import-services');
+    expect(sessions.activeSession?.kind, SessionKind.settings);
+    expect(sessions.settingsTab.value, SettingsTab.dataMigration);
+    await _tap(tester, 'open-dashboard');
+    await Get.find<HostController>().save(_ssh);
+    await tester.pumpAndSettle();
+    expect(_key('dashboard-import-services'), findsNothing);
+    expect(_key('welcome-recent-hosts'), findsNothing);
+    expect(find.text('暂无最近连接'), findsOneWidget);
+    await _tap(tester, 'dashboard-empty-action');
+    expect(
+      tester
+          .widget<shadcn.TextField>(_key('welcome-search-input'))
+          .focusNode!
+          .hasFocus,
+      isTrue,
+    );
+    expect(_key('welcome-search-host-db'), findsOneWidget);
+    expect(sessions.activeSessionId.value, isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('页头和主操作在宽窄窗口保持紧凑，深浅色聚焦反馈清晰', (tester) async {
+    await _mount(tester);
+    final page = find.byType(DashboardPage);
+    final logo = find.descendant(of: page, matching: find.byType(AppBrandIcon));
+    final heading = find.descendant(of: page, matching: find.text('仪表盘'));
+    final bar = _key('welcome-command-bar');
+    final context = tester.element(page);
+    final settings = Get.find<SettingsController>();
+    double contrast(Color a, Color b) {
+      final first = a.computeLuminance() + 0.05;
+      final second = b.computeLuminance() + 0.05;
+      return first > second ? first / second : second / first;
+    }
+
+    for (final mode in [AppThemeMode.light, AppThemeMode.dark]) {
+      settings.themeMode.value = mode;
+      for (final width in [1280.0, 800.0]) {
+        tester.view.physicalSize = Size(width, 600);
+        await tester.pumpAndSettle();
+        expect(logo, findsOneWidget);
+        expect(tester.getSize(logo).width, lessThanOrEqualTo(48));
+        expect(
+          tester.getTopRight(logo).dx,
+          lessThan(tester.getTopLeft(heading).dx),
+        );
+        expect(
+          tester.getTopLeft(bar).dy - tester.getTopLeft(page).dy,
+          lessThan(85),
+        );
+        expect(
+          _key('welcome-action-local-terminal').hitTestable(),
+          findsOneWidget,
+        );
+      }
+      final accent = AppTheme.dashboardAccent(context);
+      expect(
+        contrast(accent, AppTheme.dashboardPrimaryFg(context)),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        contrast(accent, AppTheme.dashboardSurfaceMuted(context)),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        contrast(
+          AppTheme.dashboardSecondary(context),
+          AppTheme.dashboardIconWell(context),
+        ),
+        greaterThanOrEqualTo(4.5),
+      );
+      await _tap(tester, 'welcome-search-input');
+      final decoration =
+          tester.widget<DecoratedBox>(bar).decoration as BoxDecoration;
+      expect((decoration.border! as Border).top.color, accent);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('最近连接和联想使用 16px 中性图标，指定的服务色标原样保留', (tester) async {
+    final sessions = await _mount(tester);
+    const marker = Color(0xFF2563EB);
+    Get.find<HostController>().hosts.assignAll([
+      _ssh,
+      _rdp.copyWith(colorValue: 0xFF2563EB),
+    ]);
+    sessions.recentHostIds.assignAll([_ssh.id, _rdp.id]);
+    await tester.pumpAndSettle();
+    for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
+      Get.find<SettingsController>().themeMode.value = mode;
+      await tester.pumpAndSettle();
+      final ctx = tester.element(find.byType(DashboardPage));
+      final theme = shadcn.Theme.of(ctx);
+      final bar =
+          tester.widget<DecoratedBox>(_key('welcome-command-bar')).decoration
+              as BoxDecoration;
+      expect(bar.color, AppTheme.dashboardCommandSurface(ctx));
+      if (mode == AppThemeMode.dark) {
+        expect(bar.color, isNot(theme.colorScheme.background));
+        expect(bar.boxShadow, isEmpty);
+      } else {
+        expect(bar.boxShadow, isNotEmpty);
+      }
+      await _tap(tester, 'welcome-search-input');
+      for (final prefix in ['welcome-host', 'welcome-search-host']) {
+        for (final host in [_ssh, _rdp]) {
+          final row = _key('$prefix-${host.id}');
+          final icon = tester.widget<AppIcon>(
+            find.descendant(
+              of: row,
+              matching: findAppIcon(AppIcons.forServiceType(host.serviceType)),
+            ),
+          );
+          expect(icon.size, 16);
+          expect(
+            icon.color,
+            host.isSsh ? AppTheme.dashboardSecondary(ctx) : marker,
+          );
+          expect(
+            find.descendant(
+              of: row,
+              matching: findAppIcon(AppIcons.arrowRight),
+            ),
+            findsNothing,
+          );
+        }
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('首页不占标签快捷键序号，关闭后台标签不抢焦点', (tester) async {
@@ -234,7 +452,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(sessions.activeSessionId.value, isNull);
     expect(sessions.tabs.single.id, SessionController.recordingsSessionId);
-    expect(find.byType(WelcomeView), findsOneWidget);
+    expect(find.byType(DashboardPage), findsOneWidget);
   });
 
   testWidgets('首页分区和最近连接协议选项的选中与悬停区域互相留白', (tester) async {
@@ -268,7 +486,7 @@ void main() {
     }
   });
 
-  testWidgets('会话状态选中和悬停区域保持间隔，窄窗口换行时行间距相同', (tester) async {
+  testWidgets('会话状态单行紧凑排列，窄窗口自然换行，选中与悬停区域保持间隔', (tester) async {
     final sessions = await _mount(tester);
     sessions.sessions.add(
       const Session(id: 'ready', host: _ssh, phase: SessionPhase.ready),
@@ -289,6 +507,12 @@ void main() {
     addTearDown(mouse.removePointer);
     for (final width in [1280.0, 800.0]) {
       tester.view.physicalSize = Size(width, 800);
+      if (width == 800) {
+        Get.find<SettingsController>().sidebarWidth.value =
+            SidebarState.maxWidth;
+        tester.platformDispatcher.textScaleFactorTestValue = 1.35;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      }
       await tester.pumpAndSettle();
       await mouse.moveTo(tester.getCenter(_key('dashboard-state-busy')));
       await tester.pumpAndSettle();
@@ -299,15 +523,15 @@ void main() {
       final closed = bounds('closed');
       const gap = AppTheme.dashboardOptionGap;
       expect(busy.left - ready.right, closeTo(gap, 0.01));
-      expect(closed.left - failed.right, closeTo(gap, 0.01));
-      expect(busy.width, ready.width);
       if (width == 1280) {
+        expect(ready.height, lessThan(32));
         expect(failed.left - busy.right, closeTo(gap, 0.01));
+        expect(closed.left - failed.right, closeTo(gap, 0.01));
         expect(closed.top, ready.top);
       } else {
-        expect(failed.left, ready.left);
-        expect(failed.top - ready.bottom, closeTo(gap, 0.01));
-        expect(closed.top - busy.bottom, closeTo(gap, 0.01));
+        final nextRow = failed.top > ready.top ? failed : closed;
+        expect(nextRow.left, ready.left);
+        expect(nextRow.top - ready.bottom, closeTo(gap, 0.01));
       }
       expect(_key('dashboard-session-ready'), findsOneWidget);
     }
@@ -328,13 +552,7 @@ void main() {
       final bar = _key('welcome-command-bar');
       final bounds = tester.getRect(bar);
       final buttons = [
-        for (final section in [
-          'recent',
-          'labels',
-          'transfers',
-          'tools',
-          'sessions',
-        ])
+        for (final section in ['recent', 'labels', 'sessions'])
           _key('dashboard-tab-$section'),
       ];
       final centers = buttons.map(tester.getCenter).toList();
@@ -671,8 +889,8 @@ void main() {
     expect(_key('dashboard-host-desktop'), findsOneWidget);
     expect(_key('dashboard-host-db'), findsNothing);
     expect(_key('dashboard-host-plain'), findsNothing);
-    await _tap(tester, 'dashboard-tab-transfers');
-    expect(_key('dashboard-empty-action'), findsNothing);
+    await _tap(tester, 'dashboard-tab-recent');
+    expect(find.text('暂无待处理的传输任务'), findsOneWidget);
     await _tap(tester, 'dashboard-tab-labels');
     expect(
       tester
@@ -729,6 +947,16 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(indicator, findsOneWidget);
+    expect(tester.getSize(indicator), const Size.square(6));
+    final name = find.descendant(
+      of: _key('dashboard-host-db'),
+      matching: find.text(_ssh.name),
+    );
+    expect(tester.getTopLeft(indicator).dx - tester.getTopRight(name).dx, 6);
+    expect(
+      tester.getCenter(indicator).dy,
+      closeTo(tester.getCenter(name).dy, 0.5),
+    );
     sessions.sessions.removeLast();
     await tester.pumpAndSettle();
     expect(indicator, findsNothing);
@@ -747,7 +975,7 @@ void main() {
     ]);
     await _tap(tester, 'dashboard-tab-labels');
     final first = _key('dashboard-host-item-10');
-    final scrolled = _key('dashboard-host-item-18');
+    final scrolled = _key('dashboard-host-item-20');
     expect(first.hitTestable(), findsOneWidget);
     await tester.drag(first, const Offset(0, -420));
     await tester.pumpAndSettle();
@@ -757,12 +985,69 @@ void main() {
     await tester.pumpAndSettle();
     await _tap(tester, 'open-dashboard');
     expect(tester.getTopLeft(scrolled), previous);
+    for (final width in [1100.0, 1280.0]) {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      expect(scrolled.hitTestable(), findsOneWidget);
+      expect(tester.getTopLeft(scrolled).dy, previous.dy);
+    }
     await tester.enterText(_key('dashboard-search'), 'Server 10');
     await tester.pumpAndSettle();
+    expect(first.hitTestable(), findsOneWidget);
+    final field = _key('dashboard-search');
+    final editable = find.descendant(
+      of: field,
+      matching: find.byType(EditableText),
+    );
+    for (final width in [1100.0, 1280.0]) {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
+      expect(first.hitTestable(), findsOneWidget);
+    }
+    await _tap(tester, 'dashboard-tab-sessions');
+    expect(tester.widget<shadcn.TextField>(field).controller!.text, isEmpty);
+    await tester.enterText(field, 'SFTP');
+    await tester.pumpAndSettle();
+    await _tap(tester, 'dashboard-tab-labels');
+    expect(
+      tester.widget<shadcn.TextField>(field).controller!.text,
+      'Server 10',
+    );
     expect(first.hitTestable(), findsOneWidget);
     await tester.enterText(_key('dashboard-search'), '');
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(scrolled), previous);
+    await _tap(tester, 'dashboard-tab-sessions');
+    expect(tester.widget<shadcn.TextField>(field).controller!.text, 'SFTP');
+  });
+
+  testWidgets('快速连接回车复用会话，Shift+Enter 为同一服务另开会话', (tester) async {
+    final engine = _Engine();
+    final sessions = await _mount(tester, engine: engine);
+    final hosts = Get.find<HostController>();
+    await hosts.save(_ssh);
+    await hosts.savePassword(_ssh.id, 'fixture');
+    final original = await sessions.open(
+      _ssh,
+      const SshCredentials.password('fixture'),
+    );
+    for (final forceNew in [false, true]) {
+      sessions.openDashboard();
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('welcome-search-input'), _ssh.name);
+      await tester.pumpAndSettle();
+      if (forceNew) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      if (forceNew) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(sessions.activeSession?.host.id, _ssh.id);
+      expect(
+        sessions.activeSessionId.value,
+        forceNew ? isNot(original) : equals(original),
+      );
+      expect(engine.opened, hasLength(forceNew ? 2 : 1));
+    }
   });
 
   testWidgets('会话可按显示的协议和状态搜索，本地终端不匹配 SSH 或默认端口', (tester) async {
@@ -815,7 +1100,9 @@ void main() {
     );
     sessions.openDashboard();
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-transfers');
+    expect(_key('dashboard-sessions'), findsOneWidget);
+    final card = _key('dashboard-transfers');
+    expect(card, findsOneWidget);
     expect(find.text('暂无待处理的传输任务'), findsOneWidget);
     expect(_key('dashboard-empty-action'), findsNothing);
     expect(find.text('查看 SSH 服务'), findsNothing);
@@ -843,7 +1130,15 @@ void main() {
     ]);
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '3');
+    expect(
+      find.descendant(of: card, matching: find.text('2.0 KB/s')),
+      findsOneWidget,
+    );
     expect(find.textContaining('传输中 1  ·  排队 1  ·  失败 1'), findsOneWidget);
+    expect(
+      find.descendant(of: card, matching: find.text('45%')),
+      findsOneWidget,
+    );
     expect(find.textContaining('private-'), findsNothing);
     expect(find.textContaining('/local/'), findsNothing);
     expect(find.textContaining('/server/'), findsNothing);
@@ -856,10 +1151,27 @@ void main() {
           .value,
       0.45,
     );
-    running.transferred.value = 77;
+    running.total.value = 1000;
+    running.transferred.value = 999;
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: card, matching: find.text('99%')),
+      findsOneWidget,
+    );
+    running.transferred.value = 770;
+    running.bytesPerSecond.value = 4096;
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: card, matching: find.text('4.0 KB/s')),
+      findsOneWidget,
+    );
     queued.status.value = TransferStatus.cancelled;
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '2');
+    expect(
+      find.descendant(of: card, matching: find.text('77%')),
+      findsOneWidget,
+    );
     expect(
       tester
           .widget<shadcn.LinearProgressIndicator>(
@@ -868,13 +1180,99 @@ void main() {
           .value,
       0.77,
     );
-    await _tap(tester, 'dashboard-session-$files');
+    final transfer = find.descendant(
+      of: card,
+      matching: _key('dashboard-session-$files'),
+    );
+    expect(transfer.hitTestable(), findsOneWidget);
+    await tester.tap(transfer);
+    await tester.pumpAndSettle();
     expect(sessions.activeSessionId.value, files);
     running.status.value = TransferStatus.done;
     failed.status.value = TransferStatus.cancelled;
     await _tap(tester, 'open-dashboard');
     expect(find.text('暂无待处理的传输任务'), findsOneWidget);
     expect(_key('dashboard-empty-action'), findsNothing);
+  });
+
+  testWidgets('常驻传输卡按会话分列，不受主栏筛选影响，任务结束后只移除对应行', (tester) async {
+    final sessions = await _mount(tester);
+    sessions.sessions.assignAll([
+      for (final id in ['a', 'b'])
+        Session(
+          id: id,
+          kind: SessionKind.fileTransfer,
+          host: _ssh,
+          phase: SessionPhase.ready,
+        ),
+    ]);
+    TransferTask task(String id, String sessionId) => TransferTask(
+      id: id,
+      sessionId: sessionId,
+      kind: TransferKind.upload,
+      fileName: 'private',
+      remotePath: '/remote/private',
+      localPath: '/local/private',
+    );
+    final queued = task('queue', 'a')..status.value = TransferStatus.queued;
+    final failed = task('error', 'b')..status.value = TransferStatus.failed;
+    final running = task('current', 'b')
+      ..status.value = TransferStatus.running
+      ..bytesPerSecond.value = 1024;
+    Get.find<TransferController>().tasks.assignAll([queued, failed, running]);
+    await tester.pumpAndSettle();
+    await _tap(tester, 'dashboard-state-failed');
+    expect(find.text('没有匹配的结果'), findsOneWidget);
+    final card = _key('dashboard-transfers');
+    Finder row(String id) =>
+        find.descendant(of: card, matching: _key('dashboard-session-$id'));
+    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '3');
+    expect(
+      find.descendant(of: row('a'), matching: find.text('排队 1')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row('b'), matching: find.text('1.0 KB/s')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: card, matching: find.textContaining('private')),
+      findsNothing,
+    );
+    // 未知大小时只展示速率，得到总大小后再显示可计算的进度。
+    expect(
+      find.descendant(of: card, matching: find.textContaining('%')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: card,
+        matching: find.byType(shadcn.LinearProgressIndicator),
+      ),
+      findsNothing,
+    );
+    await _tap(tester, 'dashboard-tab-recent');
+    running.total.value = 100;
+    running.transferred.value = 30;
+    queued.status.value = TransferStatus.done;
+    await tester.pumpAndSettle();
+    expect(row('a'), findsNothing);
+    expect(row('b').hitTestable(), findsOneWidget);
+    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '2');
+    expect(
+      tester
+          .widget<shadcn.LinearProgressIndicator>(
+            find.descendant(
+              of: row('b'),
+              matching: find.byType(shadcn.LinearProgressIndicator),
+            ),
+          )
+          .value,
+      0.3,
+    );
+    await _tap(tester, 'dashboard-tab-sessions');
+    expect(find.text('没有匹配的结果'), findsOneWidget);
+    expect(row('b').hitTestable(), findsOneWidget);
   });
 
   testWidgets('工具显示全局状态，打开已有中心或设置分类时不自动启停服务', (tester) async {
@@ -939,9 +1337,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(_key('dashboard-host-db').hitTestable(), findsOneWidget);
         expect(_key('dashboard-host-desktop'), findsNothing);
-        await tester.ensureVisible(_key('dashboard-tab-tools'));
-        await tester.pumpAndSettle();
-        await _tap(tester, 'dashboard-tab-tools');
         await tester.ensureVisible(_key('dashboard-playback'));
         await tester.pumpAndSettle();
         expect(_key('dashboard-playback').hitTestable(), findsOneWidget);

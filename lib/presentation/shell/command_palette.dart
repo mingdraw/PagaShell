@@ -380,7 +380,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
   List<_PaletteGroup> _groups(BuildContext context, _PaletteEntries entries) {
     final textScaler = MediaQuery.textScalerOf(context);
     final labelHeight = textScaler.scale(11) * 1.4 + 6;
-    final titleHeight = textScaler.scale(13) * 1.4;
+    // 中英混排时两种字体的基线不同，组合后的行盒可能比单一字体更高。
+    final titleHeight = (textScaler.scale(13) * 1.5).ceilToDouble();
     final detailHeight = textScaler.scale(11) * 1.4 + 4;
     // 徽标与标题并排，行高也要计入徽标的内边距和描边。
     final recentBadgeHeight =
@@ -699,7 +700,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
               ],
             ],
           ),
-          color: host.colorValue == null ? null : Color(host.colorValue!),
+          color: AppTheme.hostIconColor(context, host),
           subtitle: host.address,
           trailing: entry.actions,
         );

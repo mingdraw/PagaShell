@@ -156,7 +156,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('欢迎页点击最近连接后直接打开会话', (tester) async {
+  testWidgets('仪表盘点击最近连接后直接打开会话', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -846,7 +846,7 @@ void main() {
     expect(sessions.tabs.map((t) => t.id), [s2]);
   });
 
-  testWidgets('欢迎页最近连接显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
+  testWidgets('仪表盘最近连接显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -963,7 +963,7 @@ void main() {
     expect(sessions.sessions.single.kind, SessionKind.fileTransfer);
   });
 
-  testWidgets('欢迎页只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
+  testWidgets('仪表盘只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1043,7 +1043,10 @@ void main() {
       find.byKey(const ValueKey('welcome-command-bar')),
     );
     expect(tester.getRect(popover).width, closeTo(bar.width, 1));
-    expect(tester.getRect(popover).top, closeTo(bar.bottom + 6, 1));
+    expect(
+      tester.getRect(popover).top,
+      closeTo(bar.bottom + AppTheme.dashboardSuggestionGap, 1),
+    );
     expect(
       tester.getTopLeft(result('new')).dy,
       lessThan(tester.getTopLeft(result('old')).dy),
@@ -1065,7 +1068,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('welcome-search-clear')));
     await tester.pumpAndSettle();
     expect(result('new').hitTestable(), findsOneWidget);
-    await tester.tapAt(const Offset(720, 85));
+    await tester.tap(find.text('仪表盘'));
     await tester.pumpAndSettle();
     expect(popover, findsNothing);
     expect(row('old'), findsNothing);
@@ -1078,7 +1081,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('欢迎页无历史时隐藏列表，有历史时可在窄窗筛选并通过更多操作编辑', (tester) async {
+  testWidgets('仪表盘无历史时隐藏列表，有历史时可在窄窗筛选并通过更多操作编辑', (tester) async {
     tester.view.physicalSize = const Size(800, 600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1132,8 +1135,11 @@ void main() {
     await tester.tap(edit);
     await tester.pumpAndSettle();
     expect(find.byType(HostEditDialog), findsOneWidget);
+    // 菜单原位置下方是端口转发。避免关闭弹窗后持续跟踪悬停提示层。
+    await mouse.moveTo(Offset.zero);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
+    expect(find.byType(HostEditDialog), findsNothing);
     expect(Get.find<SessionController>().sessions, isEmpty);
     await hosts.remove('b');
     await tester.pumpAndSettle();
@@ -1142,7 +1148,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('欢迎页用方向键选择相邻服务，回车只连接该行', (tester) async {
+  testWidgets('仪表盘用方向键选择相邻服务，回车只连接该行', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1196,7 +1202,7 @@ void main() {
     expect(sessions.single.kind, SessionKind.terminal);
   });
 
-  testWidgets('欢迎页搜索跟随窗口缩放，命令面板快捷键保持独立', (tester) async {
+  testWidgets('仪表盘搜索跟随窗口缩放，命令面板快捷键保持独立', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1227,7 +1233,10 @@ void main() {
     );
     expect(
       tester.getTopLeft(popover).dy,
-      closeTo(tester.getBottomLeft(bar).dy + 6, 1),
+      closeTo(
+        tester.getBottomLeft(bar).dy + AppTheme.dashboardSuggestionGap,
+        1,
+      ),
     );
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
@@ -1239,7 +1248,7 @@ void main() {
   });
 
   for (final method in ['键盘', '点选', '快速连接按钮', '文件传输']) {
-    testWidgets('欢迎页用$method连接搜索结果，不打开命令面板', (tester) async {
+    testWidgets('仪表盘用$method连接搜索结果，不打开命令面板', (tester) async {
       await tester.pumpWidget(
         PagaShellApp(
           binding: InMemoryBinding(sshEngine: _FakeEngine()),
@@ -1291,7 +1300,7 @@ void main() {
     });
   }
 
-  testWidgets('欢迎页支持临时 SSH，输入法组词不触发连接，地址不会保存到历史', (tester) async {
+  testWidgets('仪表盘支持临时 SSH，输入法组词不触发连接，地址不会保存到历史', (tester) async {
     await tester.pumpWidget(
       PagaShellApp(
         binding: InMemoryBinding(sshEngine: _FakeEngine()),
@@ -1330,7 +1339,7 @@ void main() {
     expect(Get.find<SettingsController>().sidebarRecentHostIds, isEmpty);
   });
 
-  testWidgets('欢迎页快速连接就地展开，命令面板快捷键跟随独立的操作入口', (tester) async {
+  testWidgets('仪表盘搜索框按 Tab 进入命令面板键帽和快速连接按钮，点击键帽关闭联想', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1341,7 +1350,6 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('welcome-actions')), findsOneWidget);
     final palette = find.byKey(
       const ValueKey('welcome-action-command-palette'),
     );
@@ -1350,9 +1358,9 @@ void main() {
     expect(
       find.descendant(
         of: find.byKey(const ValueKey('welcome-command-bar')),
-        matching: shortcut,
+        matching: palette,
       ),
-      findsNothing,
+      findsOneWidget,
     );
 
     FocusNode actionFocus(String key) => tester
@@ -1372,9 +1380,13 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
+    expect(
+      actionFocus('welcome-action-command-palette').hasPrimaryFocus,
+      isTrue,
+    );
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
-    expect(actionFocus('welcome-action-new-service').hasPrimaryFocus, isTrue);
+    expect(actionFocus('welcome-search-connect').hasPrimaryFocus, isTrue);
 
     await tester.tap(find.byKey(const ValueKey('welcome-search-connect')));
     await tester.pumpAndSettle();
@@ -1387,6 +1399,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('welcome-search-popover')), findsNothing);
 
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('welcome-search-popover')),
+      findsOneWidget,
+    );
     await tester.tap(shortcut);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('command-palette-input')), findsOneWidget);
@@ -1401,8 +1419,6 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const ValueKey('welcome-action-settings')));
-    await tester.pumpAndSettle();
-    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(find.byKey(const ValueKey('welcome-action-settings')), findsNothing);
   });
 }

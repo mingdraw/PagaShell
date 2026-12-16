@@ -222,118 +222,134 @@ abstract final class AppTheme {
     );
   }
 
-  static const double welcomeMaxWidth = 820;
-  static const double welcomePanelRadius = 14;
-  static const double welcomeBrandIconSize = 62;
-  static const double welcomeRowHeight = 58;
-  static const double welcomeCompactRowHeight = 48;
-  static const int welcomeVisibleRows = 6;
-  static const double welcomeRowActionSize = 28;
-  static const double welcomeRowActionGap = 8;
-  static const double welcomeSuggestionHeight = 50;
-  static const double welcomeSuggestionGap = 6;
-
-  static Color dashboardPending(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFFFFC56F)
-      : const Color(0xFF995206);
-
+  static const double dashboardMaxWidth = 1200;
+  static const double dashboardTwoPaneBreakpoint = 900;
+  static const double dashboardRailWidth = 304;
+  static const double dashboardPanelRadius = 12;
+  static const double dashboardSectionHeight = 44;
+  static const double dashboardRowHeight = 54;
+  static const double dashboardCompactRowHeight = 46;
+  static const int dashboardVisibleRows = 8;
+  static const double dashboardRowActionSize = 26;
+  static const double dashboardRowActionGap = 8;
+  static const double dashboardSuggestionHeight = 48;
+  static const double dashboardSuggestionGap = 6;
+  static const int dashboardSuggestionVisibleRows = 6;
   static const double dashboardOptionGap = 4;
   static const double dashboardLabelWidth = 188;
-  static const double dashboardLabelBreakpoint = 600;
-  static const double dashboardLabelHeaderHeight = 48;
+  static const double dashboardLabelBreakpoint = 560;
+  static const double dashboardLabelHeaderHeight = 40;
 
-  static Color welcomeAccent(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFF71E6BC)
-      : const Color(0xFF04785B);
+  static double dashboardHorizontalPadding(double width) => width < 480
+      ? 14.0
+      : width < 900
+      ? 20.0
+      : 28.0;
 
-  static Color welcomeOnAccent(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFF052D23)
-      : const Color(0xFFFFFFFF);
+  static double dashboardTopPadding(double width) => width < 480 ? 12.0 : 20.0;
 
-  static Color welcomeBackdropGlow(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x1834D399)
-      : const Color(0x1310B981);
+  static bool _isDark(BuildContext context) =>
+      shadcn.Theme.of(context).brightness == Brightness.dark;
 
-  static Color welcomeBackdropSecondaryGlow(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x0E60A5FA)
-      : const Color(0x0B3B82F6);
+  // 仪表盘的操作色来自应用图标的连接线，服务色标和运行状态独立保留。
+  static Color dashboardAccent(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF72D6BD) : const Color(0xFF087466);
 
-  static Color welcomeBackdropDot(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0x10FFFFFF)
-      : const Color(0x0E0A0A0A);
+  static Color dashboardTint(BuildContext context, {bool selected = false}) =>
+      dashboardAccent(context).withValues(
+        alpha: _isDark(context)
+            ? (selected ? 0.14 : 0.075)
+            : (selected ? 0.10 : 0.05),
+      );
 
-  static Color welcomePanel(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFF151719)
-      : const Color(0xFFFFFFFF);
+  static Color dashboardCanvas(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF0E1013) : const Color(0xFFF7F9FB);
 
-  static Color welcomeBorder(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFF2B3031)
-      : const Color(0xFFDEE5E4);
+  // 页头与选中的固定标签相接，交界处使用完全相同的不透明底色。
+  static Color dashboardHeader(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF152C2B) : const Color(0xFFE1F2ED);
 
-  static List<BoxShadow> welcomePanelShadow(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const [
-          BoxShadow(
-            color: Color(0x30000000),
-            blurRadius: 22,
-            offset: Offset(0, 8),
-          ),
-        ]
+  static Color dashboardSurface(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF16191E) : const Color(0xFFFFFFFF);
+
+  static Color dashboardCommandSurface(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF191D22) : const Color(0xFFFFFFFF);
+
+  static Color dashboardSurfaceMuted(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF1B1F25) : const Color(0xFFF9FAFC);
+
+  static Color dashboardIconWell(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF252B33) : const Color(0xFFF0F3F7);
+
+  static Color dashboardTrack(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF111419) : const Color(0xFFEBEFF3);
+
+  static Color dashboardBorder(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF2C323B) : const Color(0xFFDFE5EB);
+
+  static Color dashboardSubtleBorder(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF292F37) : const Color(0xFFE9EDF2);
+
+  static Color dashboardRowDivider(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF242930) : const Color(0xFFEEF1F4);
+
+  static Color dashboardSecondary(BuildContext context) =>
+      _isDark(context) ? const Color(0xFFABB6C4) : const Color(0xFF5E6A79);
+
+  static Color dashboardPrimaryFg(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF092F29) : const Color(0xFFFFFFFF);
+
+  static Color dashboardToolBlue(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF90B6F2) : const Color(0xFF396CA8);
+
+  static Color dashboardToolIndigo(BuildContext context) =>
+      _isDark(context) ? const Color(0xFFB1A5ED) : const Color(0xFF6555AB);
+
+  static List<BoxShadow> dashboardCardShadow(BuildContext context) =>
+      _isDark(context)
+      ? const []
       : const [
           BoxShadow(
-            color: Color(0x0C163D31),
-            blurRadius: 20,
-            offset: Offset(0, 6),
+            color: Color(0x071A324E),
+            blurRadius: 7,
+            offset: Offset(0, 2),
+          ),
+          BoxShadow(
+            color: Color(0x051A324E),
+            blurRadius: 1,
+            offset: Offset(0, 1),
           ),
         ];
 
-  static List<BoxShadow> welcomePopoverShadow(BuildContext context) => [
+  static List<BoxShadow> dashboardCommandShadow(
+    BuildContext context, {
+    required bool focused,
+  }) => [
+    if (focused)
+      BoxShadow(
+        color: dashboardTint(context, selected: true),
+        spreadRadius: 2.5,
+      ),
+    ...dashboardCardShadow(context),
+  ];
+
+  static Color dashboardPending(BuildContext context) =>
+      _isDark(context) ? const Color(0xFFFFC56F) : const Color(0xFF995206);
+
+  static List<BoxShadow> dashboardPopoverShadow(BuildContext context) => [
     BoxShadow(
-      color: shadcn.Theme.of(context).brightness == Brightness.dark
-          ? const Color(0x70000000)
-          : const Color(0x2110332A),
-      blurRadius: 26,
-      offset: const Offset(0, 10),
+      color: _isDark(context)
+          ? const Color(0x73000000)
+          : const Color(0x1A000000),
+      blurRadius: 16,
+      offset: const Offset(0, 6),
     ),
   ];
 
-  static Color welcomeLocalTerminalAccent(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFF89B8FF)
-      : const Color(0xFF2563BA);
-
-  static Color welcomeCommandAccent(BuildContext context) =>
-      shadcn.Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFFFFC580)
-      : const Color(0xFF99550B);
-
-  static Color welcomeSettingsAccent(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFFBCB0F8)
-      : const Color(0xFF7156BB);
-
-  static Color welcomeHostAccent(BuildContext context, Host host) {
-    if (host.colorValue != null) {
-      return hostTagStyle(context, host.colorValue).foreground;
-    }
-    return switch (host.serviceType) {
-      ServiceType.ssh => welcomeAccent(context),
-      ServiceType.rdp => welcomeLocalTerminalAccent(context),
-      ServiceType.vnc => welcomeSettingsAccent(context),
-      ServiceType.telnet =>
-        shadcn.Theme.of(context).brightness == Brightness.dark
-            ? const Color(0xFFF3BE7C)
-            : const Color(0xFF985210),
-    };
-  }
+  static Color hostIconColor(BuildContext context, Host host) =>
+      host.colorValue == null
+      ? shadcn.Theme.of(context).colorScheme.primary
+      : Color(normalizeOpaqueArgb(host.colorValue!));
 
   static const double sidebarMinWidth = 200;
   static const double sidebarMaxWidth = 420;

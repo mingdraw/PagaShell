@@ -694,7 +694,7 @@ void main() {
       find.byKey(const ValueKey('open-dashboard')).hitTestable(),
       findsOneWidget,
     );
-    expect(find.text('连接你的下一台服务器'), findsOneWidget);
+    expect(find.byKey(const ValueKey('welcome-command-bar')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -754,7 +754,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, isNull);
     expect(controller.tabs.map((tab) => tab.id), orderedEquals(originalTabs));
-    expect(find.text('连接你的下一台服务器'), findsOneWidget);
+    expect(find.byKey(const ValueKey('welcome-command-bar')), findsOneWidget);
     expect(tester.getRect(dashboard), pinned);
 
     // 从右端再切回左侧不可见项，确认两个方向都能自动定位。

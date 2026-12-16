@@ -1703,7 +1703,7 @@ class _HostTileState extends State<_HostTile> {
           ? AppIcons.network
           : AppIcons.forServiceType(host.serviceType),
       size: AppTheme.sidebarIconSize,
-      color: host.colorValue != null ? Color(host.colorValue!) : colors.primary,
+      color: AppTheme.hostIconColor(context, host),
     );
     final search = widget.search;
     final titleText = _sidebarMatchText(

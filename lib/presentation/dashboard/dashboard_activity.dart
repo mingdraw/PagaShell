@@ -12,7 +12,7 @@ class _SectionHeader extends StatelessWidget {
   });
 
   final _Section section;
-  final Map<_Section, int?> counts;
+  final Map<_Section, int> counts;
   final TextEditingController search;
   final ValueChanged<_Section> onSelect;
   final Set<ServiceType> recentTypes;
@@ -22,77 +22,76 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, size) {
-      final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
-      final width = size.maxWidth / math.max(1, scale);
-      final english = Get.locale?.languageCode == 'en';
-      final compact = width < (english ? 760 : 670);
-      final tiny = width < 380;
-      final showSearch = switch (section) {
-        _Section.labels => counts[section] != 0,
-        _Section.sessions || _Section.transfers => true,
-        _ => false,
-      };
-      final actions = Row(
-        mainAxisSize: MainAxisSize.min,
-        spacing: AppTheme.dashboardOptionGap,
-        children: [
-          for (final entry in counts.entries)
-            _sectionButton(
-              context,
-              entry.key,
-              entry.value,
-              iconOnly: compact,
-              hideCount: width < 440,
-              shortLabel: english,
-            ),
-          if (compact)
-            Padding(
-              padding: const EdgeInsets.only(left: 6),
-              child: Text(
-                section.label.tr,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-        ],
+      final scale = math.max(
+        1.0,
+        MediaQuery.textScalerOf(context).scale(13) / 13,
       );
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            spacing: 8,
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 32 * math.max(1, scale),
-                  child: FittedBox(
-                    alignment: Alignment.centerLeft,
-                    fit: BoxFit.scaleDown,
-                    child: actions,
+      final width = size.maxWidth / scale;
+      final english = Get.locale?.languageCode == 'en';
+      final showSearch =
+          section == _Section.sessions ||
+          (section == _Section.labels && counts[section] != 0);
+      final separateSearch = width < 320;
+      final filterWidth = (english ? 600 : 540) + (recentTypes.length - 2) * 54;
+      final headerHeight = AppTheme.dashboardSectionHeight * scale;
+      return Container(
+        decoration: _panelHeaderDecoration(context),
+        padding: EdgeInsets.fromLTRB(
+          12,
+          0,
+          12,
+          showSearch && separateSearch ? 8 : 0,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: headerHeight,
+              child: Row(
+                spacing: 8,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: FittedBox(
+                      alignment: Alignment.centerLeft,
+                      fit: BoxFit.scaleDown,
+                      child: SizedBox(
+                        height: headerHeight,
+                        child: Row(
+                          spacing: AppTheme.dashboardOptionGap,
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final tab in _Section.values)
+                              _sectionButton(context, tab, width, english),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  if (section == _Section.recent && recentTypes.length > 1)
+                    Center(
+                      child: WelcomeProtocolFilter(
+                        compact: width < filterWidth,
+                        types: recentTypes,
+                        protocol: recentProtocol,
+                        onProtocol: onRecentFilter,
+                      ),
+                    )
+                  else if (showSearch && !separateSearch)
+                    Center(
+                      child: SizedBox(
+                        width: (size.maxWidth * 0.30).clamp(138, 200),
+                        child: _SearchField(section: section, search: search),
+                      ),
+                    ),
+                ],
               ),
-              if (section == _Section.recent && recentTypes.length > 1)
-                WelcomeProtocolFilter(
-                  compact: compact || (english && recentTypes.length > 3),
-                  types: recentTypes,
-                  protocol: recentProtocol,
-                  onProtocol: onRecentFilter,
-                )
-              else if (showSearch && !tiny)
-                SizedBox(
-                  width: (size.maxWidth * 0.27).clamp(120, 202),
-                  child: _SearchField(section: section, search: search),
-                ),
-            ],
-          ),
-          if (showSearch && tiny) ...[
-            const SizedBox(height: 6),
-            _SearchField(section: section, search: search),
+            ),
+            if (showSearch && separateSearch)
+              _SearchField(section: section, search: search),
           ],
-        ],
+        ),
       );
     },
   );
@@ -100,80 +99,84 @@ class _SectionHeader extends StatelessWidget {
   Widget _sectionButton(
     BuildContext context,
     _Section tab,
-    int? count, {
-    required bool iconOnly,
-    required bool hideCount,
-    required bool shortLabel,
-  }) {
-    final colors = shadcn.Theme.of(context).colorScheme;
+    double width,
+    bool english,
+  ) {
     final active = section == tab;
-    final accent = AppTheme.welcomeAccent(context);
-    final label = tab.label.tr;
+    final iconOnly = width < 400;
+    final color = active
+        ? AppTheme.dashboardAccent(context)
+        : AppTheme.dashboardSecondary(context);
+    final label = tab == _Section.recent && english ? '最近'.tr : tab.label.tr;
+    final count = counts[tab]!;
     final key = switch (tab) {
       _Section.sessions => 'dashboard-session-count',
       _Section.labels => 'dashboard-label-count',
-      _ => 'dashboard-count-${tab.name}',
+      _Section.recent => 'dashboard-count-recent',
     };
     final child = Semantics(
       selected: active,
       button: true,
-      label: iconOnly ? label : null,
+      label: iconOnly ? '$label $count' : null,
       child: AppSurfaceAction(
         key: ValueKey('dashboard-tab-${tab.name}'),
         onTap: () => onSelect(tab),
         selected: active,
-        selectedColor: accent.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(8),
-        hoverColor: colors.foreground.withValues(alpha: 0.05),
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: iconOnly ? 6 : 8,
-            vertical: 6,
-          ),
-          child: Row(
-            key: tab == _Section.recent
-                ? const ValueKey('welcome-recent-heading')
-                : null,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AppIcon(
-                tab.icon,
-                size: 16,
-                color: active ? accent : colors.mutedForeground,
+        selectedColor: shadcn.Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+        hoverColor: AppTheme.dashboardTint(context),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                key: tab == _Section.recent
+                    ? const ValueKey('welcome-recent-heading')
+                    : null,
+                mainAxisSize: MainAxisSize.min,
+                spacing: 6,
+                children: [
+                  if (iconOnly || width >= 530)
+                    AppIcon(tab.icon, size: 15, color: color),
+                  if (!iconOnly) ...[
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        height: 1.3,
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                        color: color,
+                      ),
+                    ),
+                    _Count(count, highlight: active, textKey: ValueKey(key)),
+                  ],
+                ],
               ),
-              if (!iconOnly) ...[
-                const SizedBox(width: 6),
-                Text(
-                  tab == _Section.recent && shortLabel ? '最近'.tr : label,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    color: active ? accent : colors.mutedForeground,
+            ),
+            if (active)
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 0,
+                height: 2,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: color,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(2),
+                    ),
                   ),
                 ),
-              ],
-              if (count != null && !hideCount) ...[
-                const SizedBox(width: 5),
-                Text(
-                  '$count',
-                  key: ValueKey(key),
-                  style: TextStyle(
-                    color: active ? accent : colors.mutedForeground,
-                    fontSize: 11,
-                    height: 1.4,
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ],
-          ),
+              ),
+          ],
         ),
       ),
     );
     return iconOnly
         ? shadcn.Tooltip(
-            tooltip: (_) => shadcn.TooltipContainer(child: Text(label)),
+            tooltip: (_) =>
+                shadcn.TooltipContainer(child: Text('$label $count')),
             child: child,
           )
         : child;
@@ -192,7 +195,12 @@ class _SearchField extends StatelessWidget {
     builder: (context, value, _) => shadcn.TextField(
       key: const ValueKey('dashboard-search'),
       controller: search,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppTheme.dashboardSurface(context),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: AppTheme.dashboardBorder(context)),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       style: const TextStyle(fontSize: 12),
       placeholder: Text(
         (section == _Section.labels ? '搜索服务' : '搜索会话').tr,
@@ -225,11 +233,70 @@ class _SearchField extends StatelessWidget {
   );
 }
 
+class _RecentConnections extends StatelessWidget {
+  const _RecentConnections({
+    required this.hosts,
+    required this.hasServices,
+    required this.protocol,
+    required this.connected,
+    required this.rowHeight,
+    required this.onQuickConnect,
+  });
+
+  final List<Host> hosts;
+  final bool hasServices;
+  final ServiceType? protocol;
+  final Set<String> connected;
+  final double rowHeight;
+  final VoidCallback onQuickConnect;
+
+  @override
+  Widget build(BuildContext context) {
+    if (hosts.isEmpty) {
+      return ConstrainedBox(
+        constraints: BoxConstraints(minHeight: rowHeight * 3.5),
+        child: hasServices
+            ? _EmptyActivity(
+                AppIcons.history,
+                '暂无最近连接'.tr,
+                action: ('快速连接'.tr, onQuickConnect),
+              )
+            : _EmptyActivity(
+                AppIcons.server,
+                '尚未添加服务'.tr,
+                subtitle: '新建连接、从客户端导入，或在上方输入 user@host 临时连接'.tr,
+                action: (
+                  '新建服务'.tr,
+                  () => unawaited(showHostEditDialog(context)),
+                ),
+                secondary: shadcn.OutlineButton(
+                  key: const ValueKey('dashboard-import-services'),
+                  size: shadcn.ButtonSize.small,
+                  onPressed: () => Get.find<SessionController>().openSettings(
+                    tab: SettingsTab.dataMigration,
+                  ),
+                  child: Text('从客户端导入'.tr),
+                ),
+              ),
+      );
+    }
+    return SizedBox(
+      key: const ValueKey('welcome-recent-hosts'),
+      height: math.min(AppTheme.dashboardVisibleRows, hosts.length) * rowHeight,
+      child: WelcomeConnections(
+        recent: true,
+        listKey: PageStorageKey((_Section.recent, protocol)),
+        hosts: hosts,
+        connected: connected,
+        rowHeight: rowHeight,
+      ),
+    );
+  }
+}
+
 class _Activity extends StatelessWidget {
   const _Activity({
-    required this.section,
     required this.sessions,
-    required this.pending,
     required this.rowHeight,
     required this.group,
     required this.search,
@@ -237,9 +304,7 @@ class _Activity extends StatelessWidget {
     required this.onQuickConnect,
   });
 
-  final _Section section;
   final List<Session> sessions;
-  final Map<Session, TransferSummary> pending;
   final double rowHeight;
   final _SessionGroup? group;
   final TextEditingController search;
@@ -251,96 +316,120 @@ class _Activity extends StatelessWidget {
     valueListenable: search,
     builder: (context, value, _) {
       final terms = HostSearchIndex.tokens(value.text);
-      final key = PageStorageKey((section, group, terms.isEmpty));
-      final isTransfer = section == _Section.transfers;
-      double heightFor(int count) =>
-          rowHeight *
-          (count == 0 ? 3 : math.min(count, AppTheme.welcomeVisibleRows - 1));
-      Widget empty() {
-        if (terms.isNotEmpty || group != null) {
-          return _EmptyActivity(
-            AppIcons.search,
-            '没有匹配的结果'.tr,
-            action: ('清除筛选'.tr, onClear),
-          );
-        }
-        if (isTransfer) {
-          return _EmptyActivity(AppIcons.folderOpen, '暂无待处理的传输任务'.tr);
-        }
-        return _EmptyActivity(
-          AppIcons.terminal,
-          '暂无打开的会话'.tr,
-          action: ('快速连接'.tr, onQuickConnect),
-        );
-      }
-
       final rows = [
-        for (final s in isTransfer ? pending.keys : sessions)
+        for (final s in sessions)
           if ((group == null || group == _SessionGroup.of(s)) &&
               s.matches(terms))
             s,
       ];
-      return SizedBox(
-        height: heightFor(rows.length),
-        child: rows.isEmpty
-            ? empty()
-            : ListView.builder(
-                key: key,
-                primary: false,
-                padding: EdgeInsets.zero,
-                itemCount: rows.length,
-                itemBuilder: (_, i) => _SessionRow(
-                  session: rows[i],
-                  summary: isTransfer ? pending[rows[i]] : null,
-                  rowHeight: rowHeight,
-                  divider: i != 0,
+      if (rows.isEmpty) {
+        return ConstrainedBox(
+          constraints: BoxConstraints(minHeight: rowHeight * 3),
+          child: terms.isNotEmpty || group != null
+              ? _EmptyActivity(
+                  AppIcons.search,
+                  '没有匹配的结果'.tr,
+                  action: ('清除筛选'.tr, onClear),
+                )
+              : _EmptyActivity(
+                  AppIcons.terminal,
+                  '暂无打开的会话'.tr,
+                  action: ('快速连接'.tr, onQuickConnect),
                 ),
-              ),
+        );
+      }
+      return SizedBox(
+        height:
+            rowHeight * math.min(rows.length, AppTheme.dashboardVisibleRows),
+        child: ListView.builder(
+          key: PageStorageKey((_Section.sessions, group, terms.isEmpty)),
+          primary: false,
+          padding: EdgeInsets.zero,
+          itemCount: rows.length,
+          itemExtent: rowHeight,
+          itemBuilder: (_, i) => _SessionRow(session: rows[i], divider: i != 0),
+        ),
       );
     },
   );
 }
 
 class _EmptyActivity extends StatelessWidget {
-  const _EmptyActivity(this.icon, this.message, {this.action});
+  const _EmptyActivity(
+    this.icon,
+    this.message, {
+    required this.action,
+    this.subtitle,
+    this.secondary,
+  });
 
   final AppIcons icon;
   final String message;
-  final (String, VoidCallback)? action;
+  final String? subtitle;
+  final (String, VoidCallback) action;
+  final Widget? secondary;
 
   @override
-  Widget build(BuildContext context) => Center(
-    child: SingleChildScrollView(
-      primary: false,
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          AppIcon(
-            icon,
-            size: 26,
-            color: shadcn.Theme.of(context).colorScheme.mutedForeground,
-          ),
-          const SizedBox(height: 9),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-          ),
-          if (action case (final label, final onTap)) ...[
+  Widget build(BuildContext context) {
+    return Center(
+      child: SingleChildScrollView(
+        primary: false,
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DashboardIconWell(
+              icon: icon,
+              color: AppTheme.dashboardAccent(context),
+              tinted: true,
+              size: 40,
+              iconSize: 18,
+              radius: 10,
+            ),
             const SizedBox(height: 12),
-            shadcn.OutlineButton(
-              key: const ValueKey('dashboard-empty-action'),
-              onPressed: onTap,
-              size: shadcn.ButtonSize.small,
-              trailing: const AppIcon(AppIcons.arrowRight, size: 14),
-              child: Text(label),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            if (subtitle != null) ...[
+              const SizedBox(height: 5),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: Text(
+                  subtitle!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    color: AppTheme.dashboardSecondary(context),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                shadcn.OutlineButton(
+                  key: const ValueKey('dashboard-empty-action'),
+                  onPressed: action.$2,
+                  size: shadcn.ButtonSize.small,
+                  child: Text(action.$1),
+                ),
+                ?secondary,
+              ],
             ),
           ],
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 extension on Session {
@@ -377,182 +466,155 @@ extension on Session {
 }
 
 class _SessionRow extends StatelessWidget {
-  const _SessionRow({
-    required this.session,
-    required this.summary,
-    required this.rowHeight,
-    required this.divider,
-  });
+  const _SessionRow({required this.session, required this.divider});
 
   final Session session;
-  final TransferSummary? summary;
-  final double rowHeight;
   final bool divider;
 
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();
-    final transfer = summary;
     final theme = shadcn.Theme.of(context);
     final panes =
         controller.tabForSession(session.id)?.sessionIds.toList() ?? [];
-    final accent = AppTheme.welcomeAccent(context);
-    final details = transfer == null
-        ? [
-            session.activityType,
-            if (!session.isLocalShell) session.endpoint,
-            if (panes.length > 1)
-              '窗格 @index/@total'.trParams({
-                'index': '${panes.indexOf(session.id) + 1}',
-                'total': '${panes.length}',
-              }),
-          ]
-        : [
-            if (transfer.running.isNotEmpty)
-              '传输中 @count'.trParams({'count': '${transfer.running.length}'}),
-            if (transfer.queued > 0)
-              '排队 @count'.trParams({'count': '${transfer.queued}'}),
-            if (transfer.failed.isNotEmpty)
-              '失败 @count'.trParams({'count': '${transfer.failed.length}'}),
-          ];
-    final color = _SessionGroup.of(session).foreground(context);
+    final details = [
+      session.activityType,
+      if (!session.isLocalShell) session.endpoint,
+      if (panes.length > 1)
+        '窗格 @index/@total'.trParams({
+          'index': '${panes.indexOf(session.id) + 1}',
+          'total': '${panes.length}',
+        }),
+    ];
+    final group = _SessionGroup.of(session);
+    final statusColor = switch (group) {
+      _SessionGroup.failed => AppTheme.menuDanger(context),
+      _SessionGroup.busy => AppTheme.dashboardPending(context),
+      _ => AppTheme.dashboardSecondary(context),
+    };
     return AppSurfaceAction(
       key: ValueKey('dashboard-session-${session.id}'),
-      hoverColor: accent.withValues(alpha: 0.075),
+      hoverColor: AppTheme.dashboardTint(context),
       onTap: () => controller.activate(session.id),
-      child: Container(
-        constraints: BoxConstraints(minHeight: rowHeight),
-        margin: const EdgeInsets.symmetric(horizontal: 14),
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        decoration: divider
-            ? BoxDecoration(
-                border: Border(
-                  top: BorderSide(
-                    color: AppTheme.welcomeBorder(context)
-                        .withValues(alpha: 0.72),
+      child: LayoutBuilder(
+        builder: (context, size) {
+          final inset = size.maxWidth < 400 ? 12.0 : 16.0;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              if (divider)
+                Positioned(
+                  left: inset + 44,
+                  right: inset,
+                  top: 0,
+                  height: 1,
+                  child: ColoredBox(
+                    color: AppTheme.dashboardRowDivider(context),
                   ),
                 ),
-              )
-            : null,
-        child: LayoutBuilder(
-          builder: (context, size) {
-            final narrow =
-                size.maxWidth <
-                300 * MediaQuery.textScalerOf(context).scale(12) / 12;
-            return Row(
-              children: [
-                if (size.maxWidth >= 245) ...[
-                  _TileIcon(
-                    session.sessionIcon,
-                    session.isLocalShell ||
-                            session.kind == SessionKind.fileTransfer
-                        ? AppTheme.welcomeLocalTerminalAccent(context)
-                        : AppTheme.welcomeHostAccent(context, session.host),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        session.isLocalShell ? '本地终端'.tr : session.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        details.join('  ·  '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.typography.mono.copyWith(
-                          fontSize: 11.5,
-                          color: theme.colorScheme.mutedForeground,
-                        ),
-                      ),
-                      if (narrow && transfer == null)
-                        Text(
-                          session.activityStatus,
-                          style: TextStyle(color: color, fontSize: 12),
-                        ),
-                    ],
-                  ),
-                ),
-                if (!narrow && transfer == null) ...[
-                  _Dot(color),
-                  const SizedBox(width: 6),
-                  ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: size.maxWidth * 0.38),
-                    child: Text(
-                      session.activityStatus,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: color, fontSize: 12),
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: inset),
+                child: Row(
+                  children: [
+                    DashboardIconWell.service(
+                      context,
+                      icon: session.sessionIcon,
+                      host: session.host,
                     ),
-                  ),
-                ],
-                if (transfer != null && transfer.running.isNotEmpty)
-                  Obx(() {
-                    final fraction = transfer.fraction;
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          formatTransferRate(transfer.bytesPerSecond),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: accent,
-                            fontWeight: FontWeight.w600,
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 2,
+                        children: [
+                          Text(
+                            session.isLocalShell ? '本地终端'.tr : session.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              height: 1.3,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                        ),
-                        if (fraction != null) ...[
-                          const SizedBox(height: 5),
-                          SizedBox(
-                            width: 80,
-                            child: shadcn.LinearProgressIndicator(
-                              value: fraction,
+                          Text(
+                            details.join('  ·  '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.typography.mono.copyWith(
+                              fontSize: 11.5,
+                              height: 1.35,
+                              color: AppTheme.dashboardSecondary(context),
                             ),
                           ),
                         ],
-                      ],
-                    );
-                  }),
-                const SizedBox(width: 14),
-                AppIcon(
-                  AppIcons.chevronRight,
-                  size: 16,
-                  color: theme.colorScheme.mutedForeground,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: size.maxWidth * 0.4,
+                      ),
+                      child: group == _SessionGroup.failed
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2.5,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(99),
+                                color: statusColor.withValues(alpha: 0.1),
+                                border: Border.all(
+                                  color: statusColor.withValues(alpha: 0.22),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 5,
+                                children: [
+                                  _Dot(group.color),
+                                  Flexible(
+                                    child: Text(
+                                      session.activityStatus,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: statusColor,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              spacing: 6,
+                              children: [
+                                _Dot(group.color),
+                                Flexible(
+                                  child: Text(
+                                    session.activityStatus,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: statusColor,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                    ),
+                  ],
                 ),
-              ],
-            );
-          },
-        ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
-}
-
-class _TileIcon extends StatelessWidget {
-  const _TileIcon(this.icon, this.color);
-
-  final AppIcons icon;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    width: 34,
-    height: 34,
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(10),
-      color: color.withValues(alpha: 0.1),
-    ),
-    alignment: Alignment.center,
-    child: AppIcon(icon, size: 18, color: color),
-  );
 }
