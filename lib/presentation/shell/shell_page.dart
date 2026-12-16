@@ -329,6 +329,12 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   void onWindowCloseRequested(AppWindowCloseRequest request) {
     request.cancel();
     if (_destroying || _promptingForTray || _hidingToTray) return;
+    final id = _fullscreenId;
+    if (id != null &&
+        shadcn.Theme.of(context).platform == TargetPlatform.macOS) {
+      unawaited(_exitFullscreen(closeSessionId: id));
+      return;
+    }
     if (_trayDisposing || !Get.isRegistered<SettingsController>()) {
       unawaited(_exitApplication());
       return;

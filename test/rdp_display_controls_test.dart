@@ -771,6 +771,50 @@ void main() {
       await tester.pumpAndSettle();
     });
 
+    testWidgets('macOS 全屏 ${serviceType.label} 点击窗口关闭只关闭当前远程', (tester) async {
+      final native = FakeAppWindow();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        appWindow: native,
+      );
+      await Get.find<SettingsController>().setMinimizeToTrayOnClose(true);
+      final other = sessions.openSettings();
+      final desktop = await _desktop(
+        tester,
+        sessions,
+        fixedResolution: false,
+        serviceType: serviceType,
+      );
+      await tester.tap(find.byKey(_enterKey));
+      await tester.pumpAndSettle();
+
+      native.emitFullscreenEvents = false;
+      expect(native.requestClose(), isFalse);
+      expect(native.requestClose(), isFalse);
+      await tester.pump();
+      expect(native.fullscreenRequests, [true, false]);
+      expect(desktop.closes, 0);
+
+      native.emitFullScreen(false);
+      await tester.pumpAndSettle();
+      expect(desktop.closes, 1);
+      expect(sessions.sessions.single.id, other);
+      expect(sessions.activeSessionId.value, other);
+      expect(
+        native.calls,
+        isNot(anyOf(contains('close'), contains('destroy'), contains('hide'))),
+      );
+
+      // 远程全屏结束后，普通窗口关闭仍按设置隐藏到托盘。
+      expect(native.requestClose(), isFalse);
+      await tester.pumpAndSettle();
+      expect(native.visible, isFalse);
+      expect(sessions.sessions.single.id, other);
+      await sessions.closeAll();
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('${serviceType.label} 全屏关闭等待窗口退出，只关闭当前标签', (tester) async {
       final native = FakeAppWindow();
       final sessions = await _shell(

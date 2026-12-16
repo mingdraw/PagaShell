@@ -65,7 +65,7 @@ Future<void> _waitForWindow(
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('原生桌面窗口全屏、悬浮退出与快捷键保持同一 RDP 会话', (tester) async {
+  testWidgets('原生桌面窗口切换全屏保持 RDP 会话，macOS 全屏关闭仅断开远程', (tester) async {
     final window = WindowManager.instance.getCurrent()!;
     final originalFullscreen = window.isFullScreen;
     final originalSize = window.size.toSize();
@@ -117,13 +117,13 @@ void main() {
       final state = tester.state(find.byType(RdpDesktopPanel));
       await tester.tap(find.byKey(const ValueKey('rdp-enter-fullscreen')));
       await _waitForWindow(tester, window, true);
-      expect(find.byType(shadcn.TabPane<Session>), findsNothing);
+      expect(find.byType(shadcn.TabPane<String>), findsNothing);
       expect(tester.getTopLeft(find.byType(Workspace)), Offset.zero);
       expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
       await _capture(tester, 'fullscreen');
       await tester.tap(find.byKey(const ValueKey('rdp-exit-fullscreen')));
       await _waitForWindow(tester, window, false);
-      expect(find.byType(shadcn.TabPane<Session>), findsOneWidget);
+      expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
 
       await tester.tapAt(
         tester.getCenter(find.byKey(const ValueKey('rdp-desktop-image'))),
@@ -139,6 +139,19 @@ void main() {
       expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
       expect(desktop.keys.where((k) => k.$1 == 0x1c), isEmpty);
       expect(desktop.closes, 0);
+      if (Platform.isMacOS) {
+        await tester.tap(find.byKey(const ValueKey('rdp-enter-fullscreen')));
+        await _waitForWindow(tester, window, true);
+        window.close();
+        for (var attempt = 0; attempt < 100 && desktop.closes == 0; attempt++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pumpAndSettle();
+        expect(window.isVisible, isTrue);
+        expect(window.isFullScreen, isFalse);
+        expect(desktop.closes, 1);
+        expect(sessions.sessions, isEmpty);
+      }
       expect(tester.takeException(), isNull);
     } finally {
       await sessions?.closeAll();
