@@ -195,7 +195,7 @@ class _HostRowState extends State<_HostRow> {
 
   List<(String, String)> get _actions => [
     ('connect', '连接'.tr),
-    ('new-session', '新建会话'.tr),
+    if (!widget.host.isDesktop) ('new-session', '新建会话'.tr),
     if (widget.host.isSsh) ('open-transfer', '文件传输'.tr),
     ('edit', '编辑'.tr),
   ];

@@ -162,7 +162,8 @@ void main() {
     expect(await hosts.passwordOf(copy.id), 'test-password');
     await tester.tap(find.text(host.name), buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
-    expect(find.text('新建会话'), findsOneWidget);
+    expect(find.text('标签与色标'), findsOneWidget);
+    expect(find.text('新建会话'), findsNothing);
     expect(find.text('文件传输'), findsNothing);
     expect(find.text('端口转发'), findsNothing);
     expect(tester.takeException(), isNull);

@@ -257,7 +257,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('侧边栏凭证与网关悬停展示对应快捷操作', (tester) async {
+  testWidgets('侧边栏按类型展示悬停操作，SSH 服务通过右键菜单打开端口转发', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -339,19 +339,21 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
 
-    // SSH 服务悬停展示快捷端口转发按钮，点击打开端口转发中心并高亮该服务。
-    await mouse.moveTo(tester.getCenter(find.text('web-1')));
+    final serviceRow = find.byKey(const ValueKey('sidebar-host-row-h1'));
+    await mouse.moveTo(tester.getCenter(serviceRow));
     await tester.pumpAndSettle();
-    final svcForward = find.byKey(const ValueKey('host-quick-forward-h1'));
-    expect(svcForward, findsOneWidget);
-    await tester.tap(svcForward);
+    expect(find.byKey(const ValueKey('host-quick-forward-h1')), findsNothing);
+    expect(find.byKey(const ValueKey('host-quick-sftp-h1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-quick-edit-h1')), findsOneWidget);
+    await tester.tap(serviceRow, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(shadcn.MenuButton, '端口转发'));
     await tester.pumpAndSettle();
 
     final sessions = Get.find<SessionController>();
     expect(sessions.sessions.map((s) => s.kind).toList(), [
       SessionKind.portForward,
     ]);
-    final serviceRow = find.byKey(const ValueKey('sidebar-host-row-h1'));
     expect(tester.widget<AppListRow>(serviceRow).selected, isTrue);
     sessions.openSettings();
     await tester.pumpAndSettle();
@@ -963,6 +965,42 @@ void main() {
     expect(sessions.sessions.single.kind, SessionKind.fileTransfer);
   });
 
+  testWidgets('仪表盘 RDP 和 VNC 更多菜单保留连接和编辑，隐藏新建会话', (tester) async {
+    await tester.pumpWidget(
+      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+    );
+    await tester.pumpAndSettle();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    for (final type in [ServiceType.rdp, ServiceType.vnc]) {
+      await Get.find<HostController>().save(
+        Host(
+          id: type.name,
+          name: type.label,
+          hostname: '${type.name}.example.test',
+          port: type.defaultPort,
+          serviceType: type,
+        ),
+      );
+      Get.find<SessionController>().recentHostIds.assignAll([type.name]);
+      await tester.pumpAndSettle();
+      final row = find.byKey(ValueKey('welcome-host-${type.name}'));
+      await mouse.moveTo(tester.getCenter(row));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('welcome-host-menu-${type.name}')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.widgetWithText(shadcn.MenuButton, '连接'), findsOneWidget);
+      expect(find.widgetWithText(shadcn.MenuButton, '编辑'), findsOneWidget);
+      expect(find.widgetWithText(shadcn.MenuButton, '新建会话'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await mouse.moveTo(Offset.zero);
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(shadcn.MenuButton, '连接'), findsNothing);
+    }
+  });
+
   testWidgets('仪表盘只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
@@ -1129,6 +1167,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('welcome-host-menu-b')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.widgetWithText(shadcn.MenuButton, '新建会话'), findsOneWidget);
     final edit = find.widgetWithText(shadcn.MenuButton, '编辑');
     await mouse.moveTo(tester.getCenter(edit));
     await tester.pump(const Duration(milliseconds: 300));

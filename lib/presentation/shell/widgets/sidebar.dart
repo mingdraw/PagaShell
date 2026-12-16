@@ -1459,7 +1459,7 @@ class _IdentityTileState extends State<_IdentityTile> {
 /// 服务项交互：
 /// - 单击：聚焦该服务已有的会话标签（若有），不新建；
 /// - 双击：打开该服务的标签——已有则聚焦，没有则发起连接（默认一机一标签）；
-/// - 右键菜单：新建会话（同一服务多开）、文件传输、编辑、标签与色标、复制、导出配置、删除。
+/// - 右键菜单：新建会话（仅 SSH、Telnet）、文件传输、编辑、标签与色标、复制、导出配置、删除。
 class _HostTile extends StatefulWidget {
   const _HostTile({
     required this.host,
@@ -1688,7 +1688,7 @@ class _HostTileState extends State<_HostTile> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final host = widget.host;
     final actions = [
-      if (!widget.gateway) ('new-session', '新建会话'.tr),
+      if (!widget.gateway && !host.isDesktop) ('new-session', '新建会话'.tr),
       if (!widget.gateway && host.isSsh) ('open-transfer', '文件传输'.tr),
       if (!widget.gateway && host.isSsh) ('port-forward', '端口转发'.tr),
       if (!widget.gateway && host.isSsh) ('deploy-public-key', '免密部署'.tr),
@@ -1882,7 +1882,7 @@ class _HostTileState extends State<_HostTile> {
           ? Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (!widget.gateway && host.isSsh) ...[
+                if (!widget.gateway && host.isSsh)
                   _SidebarQuickActionButton(
                     key: ValueKey('host-quick-sftp-${host.id}'),
                     icon: AppIcons.folderOpen,
@@ -1895,20 +1895,6 @@ class _HostTileState extends State<_HostTile> {
                       ),
                     ),
                   ),
-                  _SidebarQuickActionButton(
-                    key: ValueKey('host-quick-forward-${host.id}'),
-                    icon: AppIcons.arrowLeftRight,
-                    label: '端口转发'.tr,
-                    onPressed: () {
-                      if (Get.isRegistered<GlobalPortForwardController>()) {
-                        unawaited(
-                          Get.find<GlobalPortForwardController>()
-                              .openForwardCenter(hostId: host.id),
-                        );
-                      }
-                    },
-                  ),
-                ],
                 _SidebarQuickActionButton(
                   key: ValueKey('host-quick-edit-${host.id}'),
                   icon: AppIcons.pencil,

@@ -176,7 +176,8 @@ void main() {
     expect(await hosts.passwordOf(copy.id), 'secret');
     await tester.tap(find.text('Windows'), buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
-    expect(find.text('新建会话'), findsOneWidget);
+    expect(find.text('标签与色标'), findsOneWidget);
+    expect(find.text('新建会话'), findsNothing);
     expect(find.text('文件传输'), findsNothing);
     expect(find.text('端口转发'), findsNothing);
     expect(tester.takeException(), isNull);

@@ -708,12 +708,13 @@ void main() {
     await tester.tap(addButton);
     await tester.pumpAndSettle();
 
-    // 从侧栏悬停点击 svc-b 的快捷端口转发按钮，自动加入并定位展开 svc-b。
-    await mouse.moveTo(
-      tester.getCenter(find.byKey(const ValueKey('sidebar-host-row-svc-b'))),
+    // 从侧栏右键菜单加入并定位 svc-b。
+    await tester.tap(
+      find.byKey(const ValueKey('sidebar-host-row-svc-b')),
+      buttons: kSecondaryMouseButton,
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('host-quick-forward-svc-b')));
+    await tester.tap(find.widgetWithText(shadcn.MenuButton, '端口转发'));
     await tester.pumpAndSettle();
     expect(globalForward.orderedServices.map((h) => h.id), ['svc-a', 'svc-b']);
 

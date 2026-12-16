@@ -190,8 +190,8 @@ void main() {
     final sftp = find.byKey(const ValueKey('host-quick-sftp-h-aliyun'));
     expect(sftp.hitTestable(), findsOneWidget);
     expect(
-      find.byKey(const ValueKey('host-quick-forward-h-aliyun')).hitTestable(),
-      findsOneWidget,
+      find.byKey(const ValueKey('host-quick-forward-h-aliyun')),
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('host-quick-edit-h-aliyun')).hitTestable(),
