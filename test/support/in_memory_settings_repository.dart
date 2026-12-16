@@ -44,6 +44,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   List<QuickCommandCategory> customQuickCommandGroups;
   GlobalDynamicProxyConfig? globalDynamicProxyConfig;
   GlobalPortForwardConfig? globalPortForwardConfig;
+  List<String> x11ServiceIds = const [];
   HostLabelCatalog hostLabelCatalog;
 
   @override
@@ -177,6 +178,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   Future<void> saveGlobalPortForwardConfig(
     GlobalPortForwardConfig config,
   ) async => globalPortForwardConfig = config;
+
+  @override
+  Future<List<String>> readX11ServiceIds() async => x11ServiceIds;
+
+  @override
+  Future<void> saveX11ServiceIds(List<String> ids) async =>
+      x11ServiceIds = List.unmodifiable(ids);
 
   @override
   Future<HostLabelCatalog> readHostLabelCatalog() async => hostLabelCatalog;

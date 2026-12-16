@@ -20,6 +20,7 @@ import '../../domain/ssh/network_ports.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/x11_forwarding.dart';
 import '../../domain/terminal/local_terminal.dart';
 import '../../domain/terminal/terminal_history.dart';
 import '../../domain/terminal/terminal_recording.dart';
@@ -131,6 +132,7 @@ class SessionController extends GetxController {
   static _HostKey? _hostKey(Session? session) => switch (session?.kind) {
     null ||
     SessionKind.recordings ||
+    SessionKind.x11Forward ||
     SessionKind.settings ||
     SessionKind.localTerminal ||
     SessionKind.publicKeyDeploy => null,
@@ -901,6 +903,50 @@ class SessionController extends GetxController {
 
   Future<String?> openLocalTerminal() => _openLocalTerminal();
 
+  /// Only the X11 center opens an authorized terminal. A normal session, split,
+  /// SFTP channel, container or jump host never inherits this permission.
+  Future<String> openX11Terminal(
+    Host host,
+    SshCredentials credentials, {
+    SshGateway? gateway,
+  }) {
+    if (!host.isSsh) throw ArgumentError('X11 requires an SSH service');
+    for (final session in sessions.where((s) => s.host.id == host.id)) {
+      if (session.x11Active) {
+        activate(session.id);
+        return Future.value(session.id);
+      }
+    }
+    for (final old
+        in sessions
+            .where((s) => s.host.id == host.id && s.x11Status != null)
+            .toList()) {
+      _update(old.id, (s) => s.copyWith(clearX11: true));
+    }
+    return _openSession(host, credentials, gateway: gateway, x11: true);
+  }
+
+  Future<void> stopX11(String id) async {
+    final target = _find(id);
+    if (target == null || target.x11Status == null) return;
+    final runtime = _runtimes[id];
+    if (runtime?.x11Stop case final pending?) return pending;
+    final source = target.engineSession;
+    if (source is X11TerminalSource) {
+      final stopping = (source as X11TerminalSource).stopX11();
+      runtime?.x11Stop = stopping;
+      try {
+        await stopping;
+      } finally {
+        runtime?.x11Stop = null;
+      }
+    }
+    // Late callbacks from this shell must not affect a replacement connection.
+    if (identical(_find(id)?.engineSession, source)) {
+      _update(id, (s) => s.copyWith(clearX11: true));
+    }
+  }
+
   Future<String?> openTerminalService(Host host, {bool temporary = false}) {
     if (!host.serviceType.usesTerminalLogin || !host.hasValidServiceAuth) {
       throw const SshEngineException('终端连接参数无效');
@@ -1072,6 +1118,7 @@ class SessionController extends GetxController {
     DockerTerminalTarget? dockerTarget,
     bool temporary = false,
     bool requireTrustedHostKey = false,
+    bool x11 = false,
     Future<String?>? fileTransferDirectory,
   }) async {
     if (host.serviceType.usesTerminalLogin) {
@@ -1110,6 +1157,7 @@ class SessionController extends GetxController {
       host: host,
       kind: kind,
       loginUsername: credentials.username ?? host.username,
+      x11Status: x11 ? X11Status.requesting : null,
       dockerTarget: dockerTarget,
       fileTransferDirectory: fileTransferDirectory,
     );
@@ -1150,6 +1198,7 @@ class SessionController extends GetxController {
 
   static const globalDynamicProxySessionId = 'global:dynamic-proxy';
   static const globalPortForwardSessionId = 'global:port-forward';
+  static const globalX11SessionId = 'global:x11-forward';
   static const globalPublicKeyDeploySessionId = 'global:public-key-deploy';
   static const settingsSessionId = 'global:settings';
   static const recordingsSessionId = 'global:recordings';
@@ -1159,6 +1208,9 @@ class SessionController extends GetxController {
 
   String openRecordings() =>
       _openTool(recordingsSessionId, SessionKind.recordings, '会话回放');
+
+  String openX11Center() =>
+      _openTool(globalX11SessionId, SessionKind.x11Forward, 'X11 转发');
 
   /// 打开或切换到应用唯一的设置标签。普通入口保留当前分类。
   String openSettings({SettingsTab? tab}) {
@@ -1758,6 +1810,18 @@ class SessionController extends GetxController {
         loginUsername: updatedHost == null
             ? s.loginUsername
             : credentials.username ?? host.username,
+        x11Status:
+            s.x11Status != null &&
+                _runtimes[id]?.x11Stop == null &&
+                host.isSsh &&
+                (updatedHost == null ||
+                    s.loginUsername ==
+                        (credentials.username ?? host.username)) &&
+                s.host.hostname == host.hostname &&
+                s.host.port == host.port &&
+                s.host.gatewayId == host.gatewayId
+            ? X11Status.requesting
+            : null,
         dockerTarget: s.dockerTarget,
         fileTransferDirectory: s.fileTransferDirectory,
       ),
@@ -1902,6 +1966,7 @@ class SessionController extends GetxController {
         kind: s.kind,
         phase: SessionPhase.reconnecting,
         loginUsername: s.loginUsername,
+        x11Status: s.x11Status,
         dockerTarget: s.dockerTarget,
         fileTransferDirectory: s.fileTransferDirectory,
       ),
@@ -2227,25 +2292,52 @@ class SessionController extends GetxController {
             terminal: display,
           ),
         );
-        final frames = dockerTarget == null
-            ? source.startTerminalShell(
-                cols: display.viewWidth,
-                rows: display.viewHeight,
-              )
-            : (engineSession as DockerTerminalSource).startDockerTerminalShell(
+        final requestX11 =
+            session.kind == SessionKind.terminal &&
+            host.isSsh &&
+            session.x11Status == X11Status.requesting;
+        final Stream<TerminalFrame> frames;
+        if (dockerTarget != null) {
+          frames = (engineSession as DockerTerminalSource)
+              .startDockerTerminalShell(
                 target: dockerTarget,
                 cols: display.viewWidth,
                 rows: display.viewHeight,
               );
+        } else if (requestX11 && engineSession is X11TerminalSource) {
+          frames = (engineSession as X11TerminalSource).startX11Terminal(
+            cols: display.viewWidth,
+            rows: display.viewHeight,
+            onStatus: (status) {
+              final current = _find(id);
+              if (!_disposed &&
+                  current?.phase == SessionPhase.ready &&
+                  current?.x11Status != null &&
+                  identical(current?.terminal, display)) {
+                _update(id, (s) => s.copyWith(x11Status: status));
+              }
+            },
+          );
+        } else {
+          if (requestX11) {
+            _update(id, (s) => s.copyWith(x11Status: X11Status.unavailable));
+          }
+          frames = source.startTerminalShell(
+            cols: display.viewWidth,
+            rows: display.viewHeight,
+          );
+        }
         _listenTerminalFrames(
           id,
           display,
           source,
           frames,
-          onError: dockerTarget == null
-              ? null
-              : (error) =>
-                    _onTerminalFailed(id, display, error, '无法打开容器终端，请重试'),
+          onError: dockerTarget != null
+              ? (error) => _onTerminalFailed(id, display, error, '无法打开容器终端，请重试')
+              : requestX11
+              ? (error) =>
+                    _onTerminalFailed(id, display, error, '连接失败，请检查连接配置和网络后重试')
+              : null,
         );
       }
 
@@ -2266,8 +2358,14 @@ class SessionController extends GetxController {
     } on Object catch (e) {
       final message = _displayFailure(e, '连接失败，请检查连接配置和网络后重试');
       if (_find(id) case final session?
-          when session.dockerTarget != null && session.terminal != null) {
-        _onTerminalFailed(id, session.terminal!, e, '无法打开容器终端，请重试');
+          when (session.dockerTarget != null || session.x11Status != null) &&
+              session.terminal != null) {
+        _onTerminalFailed(
+          id,
+          session.terminal!,
+          e,
+          session.dockerTarget != null ? '无法打开容器终端，请重试' : '连接失败，请检查连接配置和网络后重试',
+        );
       } else {
         _update(
           id,

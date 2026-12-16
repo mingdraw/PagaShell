@@ -10,20 +10,22 @@ import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/x11_forwarding.dart';
 import '../../domain/tray/system_tray.dart';
 import '../ai/ai_settings_controller.dart';
 import '../forward/global_port_forward_controller.dart';
+import '../forward/x11_forwarding_controller.dart';
 import '../mcp/mcp_server_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 
-enum BackgroundService { dynamicProxy, portForward, mcp }
+enum BackgroundService { dynamicProxy, portForward, x11, mcp }
 
 /// 桌面系统托盘状态与右键菜单控制器。
 ///
-/// 汇总端口转发、动态代理、本地 MCP 服务与活动会话状态，驱动托盘提示和上下文菜单，
+/// 汇总端口转发、X11 转发、动态代理、本地 MCP 服务与活动会话状态，驱动托盘提示和上下文菜单，
 /// 并将菜单交互分派到对应业务控制器或主窗口壳层回调。
 class SystemTrayController extends GetxController {
   SystemTrayController({
@@ -33,6 +35,7 @@ class SystemTrayController extends GetxController {
     this._mcp,
     this._globalProxy,
     this._globalForward,
+    this._x11,
     Future<bool> Function(String text)? copyText,
   }) : _copyText = copyText ?? _defaultCopyText;
 
@@ -41,6 +44,10 @@ class SystemTrayController extends GetxController {
   static const actionStopAllForwards = 'forward.stopAll';
   static const actionGlobalForwardOpenCenter = 'forward.global.openCenter';
   static const globalForwardServicePrefix = 'forward.global.service:';
+  static const actionOpenX11Center = 'x11.openCenter';
+  static const actionStopAllX11 = 'x11.stopAll';
+  static const x11StartPrefix = 'x11.start:';
+  static const x11StopPrefix = 'x11.stop:';
   static const actionStopAllProxies = 'proxy.stopAll';
   static const actionGlobalProxyToggle = 'proxy.global.toggle';
   static const actionGlobalProxyOpenCenter = 'proxy.global.openCenter';
@@ -66,6 +73,7 @@ class SystemTrayController extends GetxController {
   final McpServerController? _mcp;
   final GlobalDynamicProxyController? _globalProxy;
   final GlobalPortForwardController? _globalForward;
+  final X11ForwardingController? _x11;
   final Future<bool> Function(String text) _copyText;
 
   final windowHiddenInTray = false.obs;
@@ -74,6 +82,7 @@ class SystemTrayController extends GetxController {
   Future<void> Function()? onHideWindow;
   Future<void> Function()? onOpenQuickConnect;
   Future<void> Function({bool ai})? onOpenSettings;
+  Future<void> Function({String? startHostId})? onOpenX11;
   Future<void> Function(String sessionId)? onFocusSession;
   Future<void> Function()? onQuitRequested;
   void Function(String message)? onNoticeSuccess;
@@ -122,6 +131,7 @@ class SystemTrayController extends GetxController {
       ],
     ];
     _workers.add(everAll(observables, (_) => refreshMenu()));
+    if (_x11 case final x11?) _workers.add(x11.watchServices(refreshMenu));
     unawaited(_start());
   }
 
@@ -198,6 +208,8 @@ class SystemTrayController extends GetxController {
         services.add(BackgroundService.dynamicProxy);
       } else if (session.kind == SessionKind.portForward) {
         services.add(BackgroundService.portForward);
+      } else if (session.isX11Forwarding) {
+        services.add(BackgroundService.x11);
       }
     }
     return services;
@@ -237,10 +249,12 @@ class SystemTrayController extends GetxController {
     final globalForward = _globalForward;
     final forwards = globalForward?.summary;
     final globalForwardRunning = forwards != null && forwards.running > 0;
+    final x11Count = allSessions.where((s) => s.isX11Forwarding).length;
 
     final tooltipParts = <String>[
       if (globalForwardRunning)
         '端口转发 · @count 服务'.trParams({'count': '${forwards.running}'}),
+      if (x11Count > 0) 'X11 转发 · @count 服务'.trParams({'count': '$x11Count'}),
       if (proxyCounts != null)
         proxyCounts.connected > 0
             ? '动态代理 · @count 网关'.trParams({'count': '${proxyCounts.connected}'})
@@ -270,6 +284,7 @@ class SystemTrayController extends GetxController {
         _buildGlobalForwardMenuItem(globalForward, forwards)
       else
         SystemTrayMenuItem.info('端口转发：未运行'.tr),
+      if (_x11 case final x11?) _buildX11MenuItem(x11, x11Count),
       if (useGlobalProxy)
         _buildGlobalProxyMenuItem(globalProxy, proxyCounts)
       else
@@ -357,6 +372,71 @@ class SystemTrayController extends GetxController {
           label: '打开端口转发…'.tr,
         ),
       ],
+    );
+  }
+
+  SystemTrayMenuItem _buildX11MenuItem(X11ForwardingController x11, int count) {
+    final services = x11.orderedServices;
+    final terminals = x11.terminals;
+    final busy =
+        x11.hasPending ||
+        terminals.values.any((s) => s.x11Active && !s.isX11Forwarding);
+    final interrupted = terminals.values.any(
+      (s) => s.isX11Forwarding && s.x11Status == X11Status.interrupted,
+    );
+    final header = switch (count) {
+      > 0 when !interrupted => 'X11 转发（运行中 · @count 服务）'.trParams({
+        'count': '$count',
+      }),
+      0 when busy => 'X11 转发（连接中）'.tr,
+      _ when terminals.isNotEmpty => 'X11 转发（连接异常）'.tr,
+      _ => 'X11 转发（未运行）'.tr,
+    };
+    final overflow = services.length - _maxListedServiceSessions;
+    return SystemTrayMenuItem.submenu(
+      label: header,
+      children: [
+        for (final host in services.take(_maxListedServiceSessions))
+          _x11ServiceItem(host, terminals[host.id], x11.isPreparing(host.id)),
+        if (overflow > 0)
+          SystemTrayMenuItem.info(
+            '还有 @count 项…'.trParams({'count': '$overflow'}),
+          ),
+        if (services.isNotEmpty) const SystemTrayMenuItem.separator(),
+        if (count > 0 || busy)
+          SystemTrayMenuItem.action(
+            id: actionStopAllX11,
+            label: '停止全部 X11 转发'.tr,
+          ),
+        SystemTrayMenuItem.action(
+          id: actionOpenX11Center,
+          label: '打开 X11 转发…'.tr,
+        ),
+      ],
+    );
+  }
+
+  SystemTrayMenuItem _x11ServiceItem(
+    Host host,
+    Session? session,
+    bool preparing,
+  ) {
+    final suffix = switch (session?.x11Status) {
+      _ when preparing => '连接中'.tr,
+      _ when session?.phase == SessionPhase.failed => '失败'.tr,
+      X11Status.requesting => '连接中'.tr,
+      X11Status.interrupted => '本机连接中断'.tr,
+      null || X11Status.ready => null,
+      _ => '失败'.tr,
+    };
+    // 原生菜单展开时可能暂缓刷新。停止只针对原终端，过期的停止事件绝不能变成启动。
+    return SystemTrayMenuItem.checkbox(
+      id: session != null && session.x11Active
+          ? '$x11StopPrefix${session.id}'
+          : '$x11StartPrefix${host.id}',
+      label: suffix == null ? host.name : '${host.name} · $suffix',
+      checked: session?.isX11Forwarding == true,
+      enabled: !preparing,
     );
   }
 
@@ -662,6 +742,7 @@ class SystemTrayController extends GetxController {
 
   String _formatInteractiveSessionLabel(Session session) {
     final kind = switch (session.kind) {
+      SessionKind.terminal when session.isX11Forwarding => 'X11',
       SessionKind.fileTransfer => 'SFTP',
       SessionKind.remoteDesktop => session.host.isVnc ? 'VNC' : 'RDP',
       SessionKind.containerTerminal => 'Docker',
@@ -747,6 +828,19 @@ class SystemTrayController extends GetxController {
       }
       return;
     }
+    if (itemId.startsWith(x11StartPrefix)) {
+      final id = itemId.substring(x11StartPrefix.length);
+      if (id.isNotEmpty &&
+          _x11?.orderedServices.any((h) => h.id == id) == true) {
+        await _invokeAsync(() async => onOpenX11?.call(startHostId: id));
+      }
+      return;
+    }
+    if (itemId.startsWith(x11StopPrefix)) {
+      final id = itemId.substring(x11StopPrefix.length);
+      if (_sessions.sessionById(id)?.x11Active == true) await _stopX11(id);
+      return;
+    }
     if (itemId.startsWith(globalProxyGatewayPrefix)) {
       final gatewayId = itemId.substring(globalProxyGatewayPrefix.length);
       if (gatewayId.isNotEmpty) {
@@ -766,6 +860,10 @@ class SystemTrayController extends GetxController {
           await onShowWindow?.call();
           await _globalForward?.openForwardCenter();
         });
+      case actionOpenX11Center:
+        await _invokeAsync(() async => onOpenX11?.call());
+      case actionStopAllX11:
+        await _stopX11();
       case actionStopAllProxies:
         await _stopAllProxies();
       case actionGlobalProxyToggle:
@@ -822,6 +920,19 @@ class SystemTrayController extends GetxController {
     } on Object {
       await _invokeAsync(() async => onShowWindow?.call());
       onNoticeError?.call('端口转发操作失败，请重试');
+    }
+  }
+
+  Future<void> _stopX11([String? sessionId]) async {
+    try {
+      if (sessionId == null) {
+        await _x11?.stopAll();
+      } else {
+        await _sessions.stopX11(sessionId);
+      }
+    } on Object {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call('无法停止 X11 转发，请关闭对应终端');
     }
   }
 

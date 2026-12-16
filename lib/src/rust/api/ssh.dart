@@ -10,9 +10,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'page.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output_with_command`, `start_shell_output`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferSftp`, `TransferTimeout`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferSftp`, `TransferTimeout`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`, `server_channel_open_x11`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 Future<SftpTextFile> sftpReadText({
@@ -128,6 +128,24 @@ Stream<TerminalFrame> sshStartTerminal({
   required int rows,
   required int scrollback,
 }) => RustLib.instance.api.crateApiSshSshStartTerminal(
+  sessionId: sessionId,
+  cols: cols,
+  rows: rows,
+  scrollback: scrollback,
+);
+
+Future<SshX11Status> sshProbeX11() =>
+    RustLib.instance.api.crateApiSshSshProbeX11();
+
+Future<void> sshStopX11({required int sessionId}) =>
+    RustLib.instance.api.crateApiSshSshStopX11(sessionId: sessionId);
+
+Stream<SshX11Event> sshStartX11Terminal({
+  required int sessionId,
+  required int cols,
+  required int rows,
+  required int scrollback,
+}) => RustLib.instance.api.crateApiSshSshStartX11Terminal(
   sessionId: sessionId,
   cols: cols,
   rows: rows,
@@ -499,6 +517,39 @@ class SshHandshake {
           sessionId == other.sessionId &&
           keyType == other.keyType &&
           fingerprint == other.fingerprint;
+}
+
+/// Only explicitly started X11 sessions use this stream. Ordinary terminals
+/// retain their existing frame format and do no local X server discovery.
+class SshX11Event {
+  final SshX11Status? status;
+  final TerminalFrame? frame;
+
+  const SshX11Event({this.status, this.frame});
+
+  @override
+  int get hashCode => status.hashCode ^ frame.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SshX11Event &&
+          runtimeType == other.runtimeType &&
+          status == other.status &&
+          frame == other.frame;
+}
+
+enum SshX11Status {
+  ready,
+  noDisplay,
+  invalidDisplay,
+  noAuthority,
+  localUnavailable,
+  authRejected,
+  serverRejected,
+  timeout,
+  unavailable,
+  interrupted,
 }
 
 /// 传输进度事件。校验阶段单独上报已核对字节和断点，不计入传输量。

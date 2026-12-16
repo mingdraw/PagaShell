@@ -35,15 +35,17 @@ import 'workspace_header_actions.dart';
 String? _centerTitle(Session session) =>
     session.kind.isToolPage ? session.kindLabel : session.center?.title.tr;
 
-String _displayTitle(Session session) =>
-    session.kind == SessionKind.containerLogs
+String _displayTitle(Session session) => session.x11Active
+    ? 'X11 · ${session.title}'
+    : session.kind == SessionKind.containerLogs
     ? '日志 · @title'.trParams({'title': session.title})
     : session.isLocalShell
     ? '本地终端'.tr
     : _centerTitle(session) ?? session.title;
 
 String _sessionListLabel(Session session) =>
-    session.kind == SessionKind.containerLogs ||
+    session.x11Active ||
+        session.kind == SessionKind.containerLogs ||
         session.kind == SessionKind.localTerminal
     ? _displayTitle(session)
     : _centerTitle(session) ?? '${session.title} · ${session.kindLabel}';
@@ -1090,7 +1092,9 @@ class _SessionTabState extends State<_SessionTab> {
 
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
     if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
-    if (widget.session.kind.isToolPage) return widget.session.kindLabel;
+    if (widget.session.kind.isToolPage && widget.session.center == null) {
+      return widget.session.kindLabel;
+    }
     if (widget.session.isLocalShell) {
       final status = switch (_groupPhase) {
         SessionPhase.ready => '运行中',
@@ -1123,7 +1127,7 @@ class _SessionTabState extends State<_SessionTab> {
             ? desktopSession.latestNetworkStats
             : null);
     final title =
-        '${session.title} · ${session.address} · '
+        '${_displayTitle(session)} · ${session.address} · '
         '${'@kind（@phase）'.trParams({'kind': session.kindLabel, 'phase': _groupPhase.labelFor(session.kind)})}';
     final networkLine =
         session.phase == SessionPhase.ready && networkStats != null
@@ -1136,7 +1140,7 @@ class _SessionTabState extends State<_SessionTab> {
       title,
       ?networkLine,
       for (final pane in widget.tabSessions)
-        '${pane.title} · ${pane.address} · ${pane.phase.labelFor(pane.kind)}',
+        '${_displayTitle(pane)} · ${pane.address} · ${pane.phase.labelFor(pane.kind)}',
     ].join('\n');
   }
 

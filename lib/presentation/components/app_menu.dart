@@ -47,6 +47,7 @@ AppIcons? _menuIcon(Object? action) => switch (action) {
   'new-gateway' => AppIcons.network,
   'dynamic-proxy' => AppIcons.proxy,
   'port-forward' || 'new-forward' || 'start' => AppIcons.arrowLeftRight,
+  'x11-forward' => AppIcons.monitor,
   'stop' => AppIcons.square,
   'new-folder' || 'new-subfolder' => AppIcons.folderPlus,
   'new-identity' => AppIcons.fileKey,

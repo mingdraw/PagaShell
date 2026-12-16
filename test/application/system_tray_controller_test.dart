@@ -24,6 +24,7 @@ import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/ssh/x11_forwarding.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
@@ -388,6 +389,37 @@ void main() {
 
     await mcp.setEnabled(false);
     expect(await badgeVisible(), isFalse);
+  });
+
+  test('托盘绿点和关闭提醒只认已授权的 X11 终端，显示中断时保留授权', () async {
+    const host = Host(id: 'x11', name: 'GUI', hostname: 'gui.test');
+    sessions.openX11Center();
+    const shell = Session(id: 'ssh', host: host, phase: SessionPhase.ready);
+    sessions.sessions.add(shell);
+    Future<void> check(Session session, bool active) async {
+      sessions.sessions.last = session;
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        controller.runningServices.contains(BackgroundService.x11),
+        active,
+      );
+      expect(tray.latestState!.hasActiveServices, active);
+      expect(tray.latestState!.tooltip.contains('X11 转发'), active);
+    }
+
+    await check(shell, false);
+    for (final status in X11Status.values) {
+      await check(
+        shell.copyWith(x11Status: status),
+        status == X11Status.ready || status == X11Status.interrupted,
+      );
+    }
+    final granted = shell.copyWith(x11Status: X11Status.ready);
+    for (final phase in SessionPhase.values) {
+      await check(granted.copyWith(phase: phase), phase == SessionPhase.ready);
+    }
+    await check(granted, true);
+    await check(granted.copyWith(clearX11: true), false);
   });
 
   test('后台服务运行中时汇总 Tooltip 并生成动态代理、MCP 与会话子菜单', () async {

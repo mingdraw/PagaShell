@@ -9,6 +9,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
 import '../../application/forward/global_port_forward_controller.dart';
+import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
@@ -164,6 +165,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       tray.onHideWindow = _hideToTray;
       tray.onOpenQuickConnect = _openQuickConnectFromTray;
       tray.onOpenSettings = _openSettingsFromTray;
+      tray.onOpenX11 = _openX11FromTray;
       tray.onFocusSession = _focusSessionFromTray;
       tray.onQuitRequested = _exitApplication;
       tray.onNoticeSuccess = AppNotice.success;
@@ -443,6 +445,18 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (_fullscreenId != null) await _exitFullscreen();
     if (!mounted || _destroying) return;
     _openSettings(tab: ai ? SettingsTab.ai : null);
+  }
+
+  Future<void> _openX11FromTray({String? startHostId}) async {
+    await _showFromTray();
+    if (!mounted || _destroying) return;
+    if (_fullscreenId != null) await _exitFullscreen();
+    if (!mounted || _destroying) return;
+    if (startHostId == null) {
+      Get.find<X11ForwardingController>().openCenter();
+    } else {
+      await connectX11Terminal(context, startHostId, checkDisplayFirst: true);
+    }
   }
 
   Future<void> _openGlobalProxyCenter({String? gatewayId}) async {
@@ -829,6 +843,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       if (tray.onOpenSettings == _openSettingsFromTray) {
         tray.onOpenSettings = null;
       }
+      if (tray.onOpenX11 == _openX11FromTray) tray.onOpenX11 = null;
       if (tray.onFocusSession == _focusSessionFromTray) {
         tray.onFocusSession = null;
       }

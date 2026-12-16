@@ -248,6 +248,7 @@ void main() {
     final settings = Get.find<SettingsController>();
     final toggle = find.byKey(const ValueKey('sidebar-toggle'));
     final forward = find.byKey(const ValueKey('global-forward-header-button'));
+    final x11 = find.byKey(const ValueKey('global-x11-header-button'));
     final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
     final deploy = find.byKey(
       const ValueKey('global-public-key-deploy-header-button'),
@@ -263,6 +264,7 @@ void main() {
       final leftRects = [
         toggle,
         forward,
+        x11,
         proxy,
         deploy,
       ].map(tester.getRect).toList();
@@ -280,7 +282,12 @@ void main() {
       for (var i = 1; i < leftRects.length; i++) {
         expect(leftRects[i].left, leftRects[i - 1].right);
       }
-      expect(leftRects.last.right, lessThanOrEqualTo(AppTheme.sidebarMinWidth));
+      final dashboard = find.byKey(const ValueKey('open-dashboard'));
+      expect(
+        leftRects.last.right,
+        lessThanOrEqualTo(tester.getRect(dashboard).left),
+      );
+      expect(x11.hitTestable(), findsOneWidget);
       for (var i = 1; i < rightRects.length; i++) {
         expect(rightRects[i].left, rightRects[i - 1].right);
       }

@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::terminal::TerminalFrame;
 use crate::frb_generated::StreamSink;
+use crate::ssh_x11;
 #[cfg(test)]
 use crate::terminal::stream::FRAME_INTERVAL;
 use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
@@ -292,6 +293,7 @@ struct IncomingRemoteForward {
 type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
 
 struct SessionEntry {
+    x11: ssh_x11::Gate,
     recorder: Arc<crate::terminal::recording::Recorder>,
     // 认证需要独占访问；已认证连接的开通道和 disconnect 均只需共享访问。
     // 慢速 exec 通道不能挡住其他通道及退出时发送 disconnect。
@@ -330,6 +332,7 @@ pub struct SshHandshake {
 }
 
 struct PendingSession {
+    x11: ssh_x11::Gate,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
     gateway_id: Option<u32>,
     fingerprint: String,
@@ -342,6 +345,7 @@ static PENDING_SESSIONS: LazyLock<Mutex<HashMap<u32, PendingSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct PinningHandler {
+    x11: ssh_x11::Gate,
     key: Arc<Mutex<Option<PublicKey>>>,
     remote_forwards: RemoteForwardSink,
 }
@@ -363,6 +367,18 @@ impl client::Handler for PinningHandler {
                 Ok(true)
             }
         }
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.x11.incoming(channel, reply);
+        Ok(())
     }
 
     async fn server_channel_open_forwarded_tcpip(
@@ -508,10 +524,12 @@ async fn handshake(
     });
 
     let key = Arc::new(Mutex::new(None));
+    let x11 = ssh_x11::Gate::default();
     let remote_forwards: RemoteForwardSink = Arc::new(std::sync::RwLock::new(None));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let handle = tokio::time::timeout_at(deadline, async {
         let handler = PinningHandler {
+            x11: x11.clone(),
             key: key.clone(),
             remote_forwards: remote_forwards.clone(),
         };
@@ -566,6 +584,7 @@ async fn handshake(
     PENDING_SESSIONS.lock().await.insert(
         result.session_id,
         PendingSession {
+            x11,
             handle: Arc::new(RwLock::new(handle)),
             gateway_id,
             fingerprint,
@@ -905,6 +924,7 @@ async fn authenticate(
     SESSIONS.lock().await.insert(
         session_id,
         SessionEntry {
+            x11: entry.x11,
             recorder: Arc::default(),
             handle,
             gateway_id: entry.gateway_id,
@@ -951,6 +971,76 @@ pub async fn ssh_start_terminal(
     .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshX11Status {
+    Ready,
+    NoDisplay,
+    InvalidDisplay,
+    NoAuthority,
+    LocalUnavailable,
+    AuthRejected,
+    ServerRejected,
+    Timeout,
+    Unavailable,
+    Interrupted,
+}
+
+/// Only explicitly started X11 sessions use this stream. Ordinary terminals
+/// retain their existing frame format and do no local X server discovery.
+#[derive(Clone)]
+pub struct SshX11Event {
+    pub status: Option<SshX11Status>,
+    pub frame: Option<TerminalFrame>,
+}
+
+pub async fn ssh_probe_x11() -> SshX11Status {
+    ssh_x11::probe().await
+}
+
+pub async fn ssh_stop_x11(session_id: u32) {
+    if let Some(entry) = SESSIONS.lock().await.get(&session_id) {
+        entry.x11.stop();
+    }
+}
+
+pub async fn ssh_start_x11_terminal(
+    session_id: u32,
+    cols: u32,
+    rows: u32,
+    scrollback: u32,
+    output: StreamSink<SshX11Event>,
+) {
+    let frames = output.clone();
+    let statuses = output.clone();
+    let request = ssh_x11::Request::new(move |status| {
+        let _ = statuses.add(SshX11Event {
+            status: Some(status),
+            frame: None,
+        });
+    });
+    if let Err(error) = start_shell_program(
+        session_id,
+        cols,
+        rows,
+        ShellOutput {
+            core: Box::new(TerminalCore::new(cols, rows, scrollback)),
+            emit: Box::new(move |frame| {
+                frames
+                    .add(SshX11Event {
+                        frame: Some(frame),
+                        status: None,
+                    })
+                    .is_ok()
+            }),
+        },
+        ShellProgram::X11(request),
+    )
+    .await
+    {
+        let _ = output.add_error(error);
+    }
+}
+
 /// Start a fixed Docker exec command on a dedicated SSH PTY.
 pub async fn ssh_start_docker_terminal(
     session_id: u32,
@@ -990,18 +1080,20 @@ async fn start_docker_terminal_output(
         let command = super::docker::docker_terminal_command(session_id, container_id).await?;
         tokio::time::timeout(
             Duration::from_secs(8),
-            start_shell_output_with_command(
+            start_shell_program(
                 session_id,
                 cols,
                 rows,
                 output,
-                Some(command),
-                Some(Box::new(move |code, diagnostic| {
-                    errors(anyhow!(super::docker::docker_terminal_exec_error(
-                        code,
-                        &diagnostic
-                    )));
-                })),
+                ShellProgram::Docker(
+                    command,
+                    Box::new(move |code, diagnostic| {
+                        errors(anyhow!(super::docker::docker_terminal_exec_error(
+                            code,
+                            &diagnostic
+                        )));
+                    }),
+                ),
             ),
         )
         .await
@@ -1021,33 +1113,44 @@ async fn start_shell_output(
     rows: u32,
     output: ShellOutput,
 ) -> Result<()> {
-    start_shell_output_with_command(session_id, cols, rows, output, None, None).await
+    start_shell_program(session_id, cols, rows, output, ShellProgram::Login).await
 }
 
 type ShellExitReporter = Box<dyn FnOnce(u32, Vec<u8>) + Send>;
 
-async fn start_shell_output_with_command(
+enum ShellProgram {
+    Login,
+    X11(ssh_x11::Request),
+    Docker(String, ShellExitReporter),
+}
+
+async fn start_shell_program(
     session_id: u32,
     cols: u32,
     rows: u32,
     mut output: ShellOutput,
-    command: Option<String>,
-    report_exit: Option<ShellExitReporter>,
+    program: ShellProgram,
 ) -> Result<()> {
-    let (handle, (cols, rows)) = {
+    let (handle, x11, (cols, rows)) = {
         let sessions = SESSIONS.lock().await;
         let entry = sessions
             .get(&session_id)
             .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
         (
             entry.handle.clone(),
+            entry.x11.clone(),
             entry.pending_terminal_size.unwrap_or((cols, rows)),
         )
     };
 
-    let channel = {
+    let mut channel = {
         let guard = handle.read().await;
         guard.channel_open_session().await?
+    };
+    let (mut x11_lease, command, report_exit) = match program {
+        ShellProgram::Login => (None, None, None),
+        ShellProgram::X11(request) => (x11.request(&mut channel, request).await, None, None),
+        ShellProgram::Docker(command, report) => (None, Some(command), Some(report)),
     };
     channel
         .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
@@ -1116,6 +1219,7 @@ async fn start_shell_output_with_command(
                         if !data.is_empty() { pending_packet = Some((data, 0usize)); }
                     }
                     Some(ChannelMsg::Close) | None => {
+                        x11_lease.take();
                         channel_closed = true;
                         output.finish();
                     },
@@ -1683,6 +1787,7 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
     }
     let entry = SESSIONS.lock().await.remove(&session_id);
     if let Some(entry) = entry {
+        entry.x11.stop();
         super::agent_ops::close_session(session_id);
         super::docker::close_logs_for_session(session_id).await;
         *entry.remote_forwards.write().unwrap() = None;
@@ -3158,6 +3263,10 @@ async fn shell_tx(session_id: u32) -> Result<mpsc::Sender<ShellCmd>> {
 #[cfg(test)]
 #[path = "sftp_transfer_tests.rs"]
 mod transfer_tests;
+
+#[cfg(test)]
+#[path = "ssh_x11_tests.rs"]
+mod ssh_x11_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6489,7 +6598,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             let (frames_tx, mut frames) = mpsc::unbounded_channel();
             let (errors_tx, mut errors) = mpsc::unbounded_channel();
             allow_open.notify_one();
-            start_shell_output_with_command(
+            start_shell_program(
                 id,
                 80,
                 24,
@@ -6497,8 +6606,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     core: Box::new(TerminalCore::new(80, 24, 100)),
                     emit: Box::new(move |frame| frames_tx.send(frame).is_ok()),
                 },
-                Some("fixed-docker-terminal-command".into()),
-                Some(Box::new(move |code, diagnostic| {
+                ShellProgram::Docker("fixed-docker-terminal-command".into(), Box::new(move |code, diagnostic| {
                     errors_tx
                         .send(super::super::docker::docker_terminal_exec_error(
                             code,
@@ -6561,7 +6669,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             let (output_tx, mut output) = mpsc::unbounded_channel();
             let (errors_tx, mut errors) = mpsc::unbounded_channel();
             allow_open.notify_one();
-            start_shell_output_with_command(
+            start_shell_program(
                 id,
                 80,
                 24,
@@ -6569,10 +6677,12 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     core: Box::new(TerminalCore::new(80, 24, 100)),
                     emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
                 },
-                Some(command.clone()),
-                Some(Box::new(move |code, _diagnostic| {
-                    errors_tx.send(code).unwrap();
-                })),
+                ShellProgram::Docker(
+                    command.clone(),
+                    Box::new(move |code, _diagnostic| {
+                        errors_tx.send(code).unwrap();
+                    }),
+                ),
             )
             .await
             .unwrap();
@@ -7835,6 +7945,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let initial = test_key(1);
         let replacement = test_key(2);
         let mut handler = PinningHandler {
+            x11: Default::default(),
             key: Arc::new(Mutex::new(None)),
             remote_forwards: Default::default(),
         };

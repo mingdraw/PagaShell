@@ -137,7 +137,10 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
   }
 
   Future<void> _handleRemoveService(Host host) async {
-    if (!await confirmHostCardRemoval(host, gateway: false) || !mounted) return;
+    if (!await confirmHostCardRemoval(host, HostCardGroup.forward) ||
+        !mounted) {
+      return;
+    }
     await _runAction(() async {
       await _controller.removeService(host.id);
       if (!mounted) return;
@@ -837,46 +840,6 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
         );
   }
 
-  Widget _buildDragHandle(shadcn.ColorScheme colors) {
-    final handle = MouseRegion(
-      cursor: SystemMouseCursors.grab,
-      child: Padding(
-        padding: const EdgeInsets.only(right: 6),
-        child: AppIcon(
-          AppIcons.dragVertical,
-          size: 14,
-          color: colors.mutedForeground,
-        ),
-      ),
-    );
-    return Draggable<String>(
-      key: ValueKey('global-forward-svc-drag-${widget.host.id}'),
-      data: widget.host.id,
-      dragAnchorStrategy: (_, _, _) => ReorderableHostCard.dragAnchor,
-      onDragStarted: widget.onDragStarted,
-      onDragEnd: (_) => widget.onDragEnded(),
-      onDraggableCanceled: (_, _) => widget.onDragEnded(),
-      feedback: shadcn.SurfaceCard(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 6,
-          children: [
-            const AppIcon(AppIcons.dragVertical, size: 13),
-            Text(
-              widget.host.name,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
-      ),
-      child: shadcn.Tooltip(
-        tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽调整顺序'.tr)),
-        child: handle,
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -985,7 +948,14 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             child: Row(
               children: [
-                if (widget.canReorder) _buildDragHandle(colors),
+                if (widget.canReorder)
+                  hostCardDragHandle(
+                    group: HostCardGroup.forward,
+                    host: widget.host,
+                    colors: colors,
+                    onDragStarted: widget.onDragStarted,
+                    onDragEnded: widget.onDragEnded,
+                  ),
                 hostCardSummary(
                   colors: colors,
                   host: widget.host,

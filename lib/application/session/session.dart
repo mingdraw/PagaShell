@@ -7,6 +7,7 @@ import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../domain/ssh/x11_forwarding.dart';
 
 /// 会话生命周期状态机。
 ///
@@ -46,13 +47,15 @@ enum SessionKind {
   containerLogs,
   fileTransfer,
   portForward,
+  x11Forward,
   dynamicProxy,
   remoteDesktop,
   publicKeyDeploy,
   recordings,
   settings;
 
-  bool get isToolPage => this == settings || this == recordings;
+  bool get isToolPage =>
+      this == settings || this == recordings || this == x11Forward;
 
   bool get isInteractiveTerminal =>
       this == terminal || this == containerTerminal || this == localTerminal;
@@ -70,6 +73,7 @@ class Session {
     this.phase = SessionPhase.connecting,
     this.error,
     this.engineSession,
+    this.x11Status,
     this.proxySession,
     this.chainedUpstream,
     this.terminal,
@@ -125,6 +129,17 @@ class Session {
 
   /// ready 后持有的引擎会话句柄。
   final SshEngineSession? engineSession;
+
+  /// Null for ordinary sessions. This permission belongs to a single shell.
+  final X11Status? x11Status;
+  bool get x11Active => phase.isAlive && x11Status?.isActive == true;
+
+  /// SSH 已接受转发。即使本机显示暂时不可用，授权仍在，下一次打开窗口可以重试。
+  bool get isX11Forwarding =>
+      kind == SessionKind.terminal &&
+      phase == SessionPhase.ready &&
+      x11Status?.isForwarding == true;
+
   final DynamicProxySession? proxySession;
   final UpstreamProxyConfig? chainedUpstream;
   final RdpEngineSession? desktopSession;
@@ -142,6 +157,8 @@ class Session {
     String? error,
     bool clearError = false,
     SshEngineSession? engineSession,
+    X11Status? x11Status,
+    bool clearX11 = false,
     DynamicProxySession? proxySession,
     UpstreamProxyConfig? chainedUpstream,
     bool clearChainedUpstream = false,
@@ -161,6 +178,7 @@ class Session {
       phase: nextPhase,
       error: clearError ? null : (error ?? this.error),
       engineSession: engineSession ?? this.engineSession,
+      x11Status: clearX11 ? null : x11Status ?? this.x11Status,
       proxySession: proxySession ?? this.proxySession,
       chainedUpstream: clearChainedUpstream || nextPhase != SessionPhase.ready
           ? null
@@ -192,6 +210,7 @@ class Session {
       other.loginUsername == loginUsername &&
       other.kind == kind &&
       other.phase == phase &&
+      other.x11Status == x11Status &&
       other.error == error &&
       other.chainedUpstream == chainedUpstream &&
       other.dockerTarget == dockerTarget &&
@@ -207,6 +226,7 @@ class Session {
     loginUsername,
     kind,
     phase,
+    x11Status,
     error,
     chainedUpstream,
     hostKeyReview,

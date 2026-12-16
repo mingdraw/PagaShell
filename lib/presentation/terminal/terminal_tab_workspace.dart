@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
@@ -18,6 +19,7 @@ import '../../domain/ssh/crontab.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
+import '../forward/x11_status.dart';
 import '../navigation/app_notice.dart';
 import '../settings/shortcut_bindings.dart';
 import '../shell/connect_flow.dart';
@@ -1200,6 +1202,29 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                       )
                     : titleText,
               ),
+              if (selected.x11Status case final x11?
+                  when selected.phase == SessionPhase.ready &&
+                      width >= (split ? 216 : 110)) ...[
+                const SizedBox(width: 6),
+                AppIconButton(
+                  key: ValueKey('terminal-x11-${selected.id}'),
+                  semanticLabel: 'X11 · ${x11.label}',
+                  tooltip: 'X11 · ${x11.label}\n${x11.hint}',
+                  density: shadcn.ButtonDensity.compact,
+                  icon: Text(
+                    'X11',
+                    style: secondary.copyWith(
+                      color: x11.color,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: () {
+                    final center = Get.find<X11ForwardingController>();
+                    center.openCenter();
+                    center.focusService(selected.host.id);
+                  },
+                ),
+              ],
               if (split) ...[
                 if (width >= 180 && address.isNotEmpty) ...[
                   const SizedBox(width: 8),

@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/ssh/x11_forwarding.dart';
 import 'package:pagashell/domain/terminal/terminal_frame.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
 import 'package:pagashell/src/rust/api/ssh.dart';
@@ -19,10 +20,32 @@ class _SshApi extends RustLibApi {
   final gates = <Completer<void>>[];
   final dockerFrames = StreamController<native.TerminalFrame>();
   final dockerStarts = <(int, String, int, int)>[];
+  final x11Events = StreamController<SshX11Event>();
+  final x11Stops = <int>[];
 
   void dispose() {
     unawaited(dockerFrames.close());
+    unawaited(x11Events.close());
   }
+
+  @override
+  Future<SshX11Status> crateApiSshSshProbeX11() async =>
+      SshX11Status.noAuthority;
+
+  @override
+  Stream<SshX11Event> crateApiSshSshStartX11Terminal({
+    required int sessionId,
+    required int cols,
+    required int rows,
+    required int scrollback,
+  }) {
+    expect((sessionId, cols, rows, scrollback), (1, 80, 24, 10000));
+    return x11Events.stream;
+  }
+
+  @override
+  Future<void> crateApiSshSshStopX11({required int sessionId}) async =>
+      x11Stops.add(sessionId);
 
   @override
   Stream<native.TerminalFrame> crateApiSshSshStartDockerTerminal({
@@ -105,6 +128,60 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(api.writes, ['l', 's -la\r', 'x']);
     api.gates.last.complete();
+    await session.close();
+  });
+
+  test('X11 状态和终端帧分别分发，首帧前缓冲输入，停止转发后保留终端输入', () async {
+    const engine = RustSshEngine();
+    expect(await engine.probeX11(), X11Status.noAuthority);
+    final session = await engine.connect(
+      const Host(id: 'h', name: 'h', hostname: 'h.test'),
+      const SshCredentials.password('test-only'),
+      verifyHostKey: (_) async => true,
+    );
+    final statuses = <X11Status>[];
+    final frames = <TerminalFrame>[];
+    final x11 = session as X11TerminalSource;
+    final subscription = x11
+        .startX11Terminal(cols: 80, rows: 24, onStatus: statuses.add)
+        .listen(frames.add);
+    session.write('xc');
+    api.x11Events.add(const SshX11Event(status: SshX11Status.ready));
+    await Future<void>.delayed(Duration.zero);
+    expect(statuses, [X11Status.ready]);
+    expect(frames, isEmpty);
+    expect(api.writes, isEmpty);
+    session.write('lock\r');
+    api.x11Events.add(
+      SshX11Event(
+        frame: native.TerminalFrame(
+          frameId: 17,
+          columns: 80,
+          rows: 24,
+          alternate: false,
+          cursorX: 0,
+          cursorY: 0,
+          modes: 0,
+          cursorBlink: false,
+          trimFront: 0,
+          keepRows: 0,
+          appendRows: Uint32List(0),
+          lines: const [],
+          bell: false,
+        ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(frames.single.frameId, 17);
+    expect(api.writes, ['xclock\r']);
+    api.gates.single.complete();
+    await x11.stopX11();
+    expect(api.x11Stops, [1]);
+    session.write('pwd\r');
+    await Future<void>.delayed(Duration.zero);
+    expect(api.writes, ['xclock\r', 'pwd\r']);
+    api.gates.last.complete();
+    await subscription.cancel();
     await session.close();
   });
 

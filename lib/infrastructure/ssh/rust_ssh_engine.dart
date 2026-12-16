@@ -34,6 +34,7 @@ import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
+import '../../domain/ssh/x11_forwarding.dart';
 import '../../domain/terminal/terminal_frame.dart';
 import '../../domain/terminal/terminal_history.dart';
 import '../../domain/vnc/vnc_engine.dart';
@@ -47,6 +48,7 @@ import '../../src/rust/api/page.dart' as page;
 import '../../src/rust/api/proxy.dart' as proxy;
 import '../../src/rust/api/ssh.dart' as rust;
 import '../../src/rust/api/ssh_keys.dart' as ssh_keys;
+import '../../src/rust/api/terminal.dart' as native_terminal;
 import '../../src/rust/api/vnc.dart' as vnc;
 import '../terminal/rust_terminal_frame.dart';
 import '../terminal/rust_terminal_recording.dart';
@@ -70,6 +72,19 @@ page.PageGateway _pageSettings(SshGateway gateway) => page.PageGateway(
   serverFingerprint: gateway.host.pageServerFingerprint,
 );
 
+X11Status _x11Status(rust.SshX11Status status) => switch (status) {
+  rust.SshX11Status.ready => X11Status.ready,
+  rust.SshX11Status.noDisplay => X11Status.noDisplay,
+  rust.SshX11Status.invalidDisplay => X11Status.invalidDisplay,
+  rust.SshX11Status.noAuthority => X11Status.noAuthority,
+  rust.SshX11Status.localUnavailable => X11Status.localUnavailable,
+  rust.SshX11Status.authRejected => X11Status.authRejected,
+  rust.SshX11Status.serverRejected => X11Status.serverRejected,
+  rust.SshX11Status.timeout => X11Status.timeout,
+  rust.SshX11Status.unavailable => X11Status.unavailable,
+  rust.SshX11Status.interrupted => X11Status.interrupted,
+};
+
 /// Rust 引擎（russh）的 [SshEngine] 适配器。
 ///
 /// 桥接层职责：域模型 ↔ FFI 参数转换、字节流 → UTF-8 解码（容忍分片的
@@ -77,6 +92,7 @@ page.PageGateway _pageSettings(SshGateway gateway) => page.PageGateway(
 class RustSshEngine
     implements
         SshEngine,
+        X11DisplayProbe,
         PrivateKeyValidator,
         SshAgentKeyProvider,
         SshKeyGenerator,
@@ -85,6 +101,9 @@ class RustSshEngine
   const RustSshEngine({this.readAgentEndpoint});
 
   final Future<String?> Function()? readAgentEndpoint;
+
+  @override
+  Future<X11Status> probeX11() async => _x11Status(await rust.sshProbeX11());
 
   Future<String?> _agentEndpoint() async {
     try {
@@ -1544,6 +1563,7 @@ class _RustEngineSession
         PublicKeyDeploySession,
         TerminalDirectorySource,
         TerminalHistorySource,
+        X11TerminalSource,
         TerminalScreenSource {
   _RustEngineSession(this._sessionId);
 
@@ -1696,7 +1716,7 @@ class _RustEngineSession
   // 或分片粘贴可能乱序；合并也减少了逐键的跨语言调用与全局会话锁竞争。
   final _pendingInput = BytesBuilder(copy: false);
   bool _writingInput = false;
-  bool _awaitingDockerFrame = false;
+  bool _awaitingShellFrame = false;
 
   @override
   Stream<PortForwardEvent> startPortForwards(List<ForwardPort> ports) async* {
@@ -2036,6 +2056,34 @@ class _RustEngineSession
   }
 
   @override
+  Stream<TerminalFrame> startX11Terminal({
+    required int cols,
+    required int rows,
+    required void Function(X11Status status) onStatus,
+    int scrollback = 10000,
+  }) {
+    if (_closed) throw const SshEngineException('终端已关闭');
+    _awaitingShellFrame = true;
+    return _bufferedShellFrames(
+      rust
+          .sshStartX11Terminal(
+            sessionId: _sessionId,
+            cols: cols,
+            rows: rows,
+            scrollback: scrollback,
+          )
+          .where((event) {
+            if (event.status case final status?) onStatus(_x11Status(status));
+            return event.frame != null;
+          })
+          .map((event) => event.frame!),
+    );
+  }
+
+  @override
+  Future<void> stopX11() => rust.sshStopX11(sessionId: _sessionId);
+
+  @override
   Stream<TerminalFrame> startDockerTerminalShell({
     required DockerTerminalTarget target,
     required int cols,
@@ -2043,28 +2091,26 @@ class _RustEngineSession
     int scrollback = 10000,
   }) {
     if (_closed) throw const SshEngineException('终端已关闭');
-    // 容器预检可能等待数秒；PTY 就绪前保留输入，避免写入尚未建立的通道。
-    _awaitingDockerFrame = true;
-    return _dockerTerminalFrames(target, cols, rows, scrollback);
+    _awaitingShellFrame = true;
+    return _bufferedShellFrames(
+      rust.sshStartDockerTerminal(
+        sessionId: _sessionId,
+        containerId: target.id,
+        cols: cols,
+        rows: rows,
+        scrollback: scrollback,
+      ),
+    );
   }
 
-  Stream<TerminalFrame> _dockerTerminalFrames(
-    DockerTerminalTarget target,
-    int cols,
-    int rows,
-    int scrollback,
+  // X11 协商与容器预检可能等待数秒，PTY 就绪前保留输入。
+  Stream<TerminalFrame> _bufferedShellFrames(
+    Stream<native_terminal.TerminalFrame> frames,
   ) async* {
     try {
-      yield* rust
-          .sshStartDockerTerminal(
-            sessionId: _sessionId,
-            containerId: target.id,
-            cols: cols,
-            rows: rows,
-            scrollback: scrollback,
-          )
+      yield* frames
           .map((frame) {
-            _awaitingDockerFrame = false;
+            _awaitingShellFrame = false;
             if (!_writingInput && _pendingInput.isNotEmpty) {
               unawaited(_drainInput());
             }
@@ -2081,7 +2127,7 @@ class _RustEngineSession
     } on AnyhowException catch (e) {
       throw SshEngineException(e.message.split('\n').first, e);
     } finally {
-      _awaitingDockerFrame = false;
+      _awaitingShellFrame = false;
       _pendingInput.clear();
     }
   }
@@ -2096,13 +2142,13 @@ class _RustEngineSession
   void write(String data) {
     if (_closed || data.isEmpty) return;
     _pendingInput.add(utf8.encode(data));
-    if (!_writingInput && !_awaitingDockerFrame) unawaited(_drainInput());
+    if (!_writingInput && !_awaitingShellFrame) unawaited(_drainInput());
   }
 
   Future<void> _drainInput() async {
     _writingInput = true;
     try {
-      while (!_closed && !_awaitingDockerFrame && _pendingInput.isNotEmpty) {
+      while (!_closed && !_awaitingShellFrame && _pendingInput.isNotEmpty) {
         final bytes = _pendingInput.takeBytes();
         try {
           await rust.sshWrite(sessionId: _sessionId, data: bytes);

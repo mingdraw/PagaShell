@@ -26,5 +26,6 @@ mod proxy;
 mod rdp;
 mod rdp_connection;
 mod ssh_agent;
+mod ssh_x11;
 mod terminal;
 mod vnc;

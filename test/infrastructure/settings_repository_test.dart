@@ -38,6 +38,33 @@ class _SettingsReads extends QueryInterceptor {
 }
 
 void main() {
+  test('X11 只持久化有序服务 ID，快照隔离且损坏数据安全回退', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = DriftSettingsRepository(db);
+    expect(await repo.readX11ServiceIds(), isEmpty);
+    await repo.saveX11ServiceIds(['b', 'a']);
+    final row = await db.select(db.appSettings).getSingle();
+    expect(row.key, 'x11_service_ids');
+    expect(row.value, '["b","a"]');
+    await repo.runWithSnapshot((snapshot) async {
+      await repo.saveX11ServiceIds(['c']);
+      expect(await snapshot.readX11ServiceIds(), ['b', 'a']);
+      expect(await DriftSettingsRepository(db).readX11ServiceIds(), ['c']);
+    });
+    Future<void> replace(String value) => db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(key: row.key, value: value),
+        );
+    await replace('["a",null,"a","  ",42,"b"]');
+    expect(await repo.readX11ServiceIds(), ['a', 'b']);
+    await replace('{"enabled":true}');
+    expect(await repo.readX11ServiceIds(), isEmpty);
+    await replace('[');
+    expect(await repo.readX11ServiceIds(), isEmpty);
+  });
+
   test('启动设置的快照不把同表的对话正文读入内存', () async {
     final reads = _SettingsReads();
     final db = AppDatabase.forTesting(

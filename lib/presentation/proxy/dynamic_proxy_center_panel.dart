@@ -243,7 +243,9 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
   }
 
   Future<void> _handleRemoveGateway(Host host) async {
-    if (!await confirmHostCardRemoval(host, gateway: true) || !mounted) return;
+    if (!await confirmHostCardRemoval(host, HostCardGroup.proxy) || !mounted) {
+      return;
+    }
     await _runAction(() async {
       await _controller.removeGateway(host.id);
       if (mounted) setState(() => _expandedGateways.remove(host.id));
@@ -424,7 +426,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
             Expanded(
               child: HostCardList(
                 controller: _scroll,
-                gateway: true,
+                group: HostCardGroup.proxy,
                 onDrop: _handleAddGateway,
                 cards: cards,
               ),
@@ -1195,7 +1197,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     return ReorderableHostCard(
       cardKey: widget.cardKey,
       hostId: widget.host.id,
-      gateway: true,
+      group: HostCardGroup.proxy,
       dragging: widget.dragging,
       onReorder: widget.mode == ProxyMode.rule ? widget.onAcceptDrop : null,
       onSidebarDrop: widget.onAcceptSidebarDrop,

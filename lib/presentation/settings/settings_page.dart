@@ -1059,7 +1059,7 @@ class _GeneralSettings extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '开启后点击关闭按钮不会退出应用，而是隐藏窗口并在系统托盘保持后台运行（端口转发、动态代理与本地 MCP 服务不受影响）。'
+                        '开启后，关闭窗口会将应用隐藏到系统托盘，端口转发、X11 转发、动态代理和本地 MCP 服务将继续运行。'
                             .tr,
                         style: TextStyle(fontSize: 12, color: muted),
                       ),

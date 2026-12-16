@@ -93,6 +93,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<SshX11Event> dco_decode_StreamSink_ssh_x_11_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
   RustStreamSink<TerminalFrame> dco_decode_StreamSink_terminal_frame_Sse(
     dynamic raw,
   );
@@ -150,6 +155,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SftpTextFile dco_decode_box_autoadd_sftp_text_file(dynamic raw);
+
+  @protected
+  SshX11Status dco_decode_box_autoadd_ssh_x_11_status(dynamic raw);
 
   @protected
   TerminalFrame dco_decode_box_autoadd_terminal_frame(dynamic raw);
@@ -333,6 +341,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProxyTraffic? dco_decode_opt_box_autoadd_proxy_traffic(dynamic raw);
 
   @protected
+  SshX11Status? dco_decode_opt_box_autoadd_ssh_x_11_status(dynamic raw);
+
+  @protected
   TerminalFrame? dco_decode_opt_box_autoadd_terminal_frame(dynamic raw);
 
   @protected
@@ -391,6 +402,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshHandshake dco_decode_ssh_handshake(dynamic raw);
+
+  @protected
+  SshX11Event dco_decode_ssh_x_11_event(dynamic raw);
+
+  @protected
+  SshX11Status dco_decode_ssh_x_11_status(dynamic raw);
 
   @protected
   TerminalCluster dco_decode_terminal_cluster(dynamic raw);
@@ -479,6 +496,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<SshX11Event> sse_decode_StreamSink_ssh_x_11_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<TerminalFrame> sse_decode_StreamSink_terminal_frame_Sse(
     SseDeserializer deserializer,
   );
@@ -546,6 +568,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SftpTextFile sse_decode_box_autoadd_sftp_text_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SshX11Status sse_decode_box_autoadd_ssh_x_11_status(
     SseDeserializer deserializer,
   );
 
@@ -789,6 +816,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SshX11Status? sse_decode_opt_box_autoadd_ssh_x_11_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   TerminalFrame? sse_decode_opt_box_autoadd_terminal_frame(
     SseDeserializer deserializer,
   );
@@ -863,6 +895,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshHandshake sse_decode_ssh_handshake(SseDeserializer deserializer);
+
+  @protected
+  SshX11Event sse_decode_ssh_x_11_event(SseDeserializer deserializer);
+
+  @protected
+  SshX11Status sse_decode_ssh_x_11_status(SseDeserializer deserializer);
 
   @protected
   TerminalCluster sse_decode_terminal_cluster(SseDeserializer deserializer);
@@ -962,6 +1000,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_ssh_x_11_event_Sse(
+    RustStreamSink<SshX11Event> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_terminal_frame_Sse(
     RustStreamSink<TerminalFrame> self,
     SseSerializer serializer,
@@ -1045,6 +1089,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_sftp_text_file(
     SftpTextFile self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_ssh_x_11_status(
+    SshX11Status self,
     SseSerializer serializer,
   );
 
@@ -1346,6 +1396,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_ssh_x_11_status(
+    SshX11Status? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_terminal_frame(
     TerminalFrame? self,
     SseSerializer serializer,
@@ -1437,6 +1493,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ssh_handshake(SshHandshake self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ssh_x_11_event(SshX11Event self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_ssh_x_11_status(SshX11Status self, SseSerializer serializer);
 
   @protected
   void sse_encode_terminal_cluster(

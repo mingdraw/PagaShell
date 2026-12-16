@@ -55,6 +55,7 @@ import 'ai/ai_settings_controller.dart';
 import 'configuration/configuration_transfer.dart';
 import 'folders/folder_controller.dart';
 import 'forward/global_port_forward_controller.dart';
+import 'forward/x11_forwarding_controller.dart';
 import 'gateways/gateway_controller.dart';
 import 'hosts/host_controller.dart';
 import 'hosts/host_tree_controller.dart';
@@ -316,8 +317,21 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
-    hosts.checkRemoval = globalForward.checkServiceRemoval;
+    final x11 = Get.put<X11ForwardingController>(
+      X11ForwardingController(
+        engine: sshEngine,
+        settingsRepository: settingsRepository,
+        sessions: sessions,
+        hosts: hosts,
+      ),
+      permanent: true,
+    );
+    hosts.checkRemoval = (id) {
+      globalForward.checkServiceRemoval(id);
+      x11.checkServiceRemoval(id);
+    };
     hosts.addHostRemovingHandler(globalForward.handleServiceRemoving);
+    hosts.addHostRemovingHandler(x11.removeService);
     final folders = Get.put<FolderController>(
       FolderController(
         folderRepository: folderRepository,
@@ -392,6 +406,7 @@ class AppBinding extends Bindings {
         mcp: mcpServer,
         globalProxy: globalProxy,
         globalForward: globalForward,
+        x11: x11,
       ),
       permanent: true,
     );

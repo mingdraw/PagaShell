@@ -89,6 +89,11 @@ abstract interface class SettingsRepository {
 
   Future<void> saveGlobalPortForwardConfig(GlobalPortForwardConfig config);
 
+  /// Only the ordered service IDs are saved. Display access is per terminal.
+  Future<List<String>> readX11ServiceIds();
+
+  Future<void> saveX11ServiceIds(List<String> ids);
+
   Future<HostLabelCatalog> readHostLabelCatalog();
 
   Future<void> saveHostLabelCatalog(HostLabelCatalog catalog);

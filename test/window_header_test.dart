@@ -90,6 +90,7 @@ void main() {
       final forward = find.byKey(
         const ValueKey('global-forward-header-button'),
       );
+      final x11 = find.byKey(const ValueKey('global-x11-header-button'));
       final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
       final deploy = find.byKey(
         const ValueKey('global-public-key-deploy-header-button'),
@@ -108,7 +109,7 @@ void main() {
       );
       final agentBounds = tester.getRect(agentButton);
       final settingsBounds = tester.getRect(settingsButton);
-      final leftButtons = [sidebarToggle, forward, proxy, deploy];
+      final leftButtons = [sidebarToggle, forward, x11, proxy, deploy];
       final leftBounds = leftButtons.map(tester.getRect).toList();
       for (final bounds in [...leftBounds, agentBounds, settingsBounds]) {
         expect(bounds.top, 4);
@@ -123,6 +124,7 @@ void main() {
       }
       for (final button in [
         forward,
+        x11,
         proxy,
         deploy,
         dashboard,
@@ -168,6 +170,7 @@ void main() {
       for (final entry in {
         settingsButton: '设置',
         forward: '端口转发：未运行',
+        x11: 'X11 转发 · 未运行',
         proxy: '动态代理：未运行',
         deploy: '免密部署',
       }.entries) {
@@ -899,6 +902,7 @@ void main() {
       final forward = find.byKey(
         const ValueKey('global-forward-header-button'),
       );
+      final x11 = find.byKey(const ValueKey('global-x11-header-button'));
       final proxy = find.byKey(const ValueKey('global-proxy-header-button'));
       final deploy = find.byKey(
         const ValueKey('global-public-key-deploy-header-button'),
@@ -909,7 +913,7 @@ void main() {
       final appSettings = find.byKey(const ValueKey('app-settings-button'));
       final dashboard = find.byKey(const ValueKey('open-dashboard'));
 
-      final leftButtons = [toggle, forward, proxy, deploy];
+      final leftButtons = [toggle, forward, x11, proxy, deploy];
       final rightButtons = [agent, local, playback, appSettings];
       final expectedLeft = leftButtons.map(tester.getRect).toList();
       final expectedRight = rightButtons.map(tester.getRect).toList();
@@ -926,8 +930,8 @@ void main() {
         expect(expectedLeft[i].left, expectedLeft[i - 1].right);
       }
       expect(
-        expectedLeft.last.right,
-        lessThanOrEqualTo(AppTheme.sidebarMinWidth),
+        tester.getRect(dashboard).left,
+        greaterThanOrEqualTo(expectedLeft.last.right),
       );
       for (var i = 1; i < expectedRight.length; i++) {
         expect(expectedRight[i].left, expectedRight[i - 1].right);
@@ -954,6 +958,13 @@ void main() {
       settings.sidebarWidth.value = AppTheme.sidebarMinWidth;
       await tester.pumpAndSettle();
       expect(leftButtons.map(tester.getRect), orderedEquals(expectedLeft));
+      // macOS 的交通灯与五个按钮比最窄侧栏宽，仪表盘必须避让实际占用宽度。
+      expect(
+        tester.getRect(dashboard).left,
+        greaterThanOrEqualTo(expectedLeft.last.right),
+      );
+      expect(dashboard.hitTestable(), findsOneWidget);
+      expect(x11.hitTestable(), findsOneWidget);
       expect(rightButtons.map(tester.getRect), orderedEquals(expectedRight));
       expect(
         find.byKey(const ValueKey('workspace-header-overflow')),

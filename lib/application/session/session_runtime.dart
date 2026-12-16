@@ -19,6 +19,7 @@ class _SessionRuntime {
   Completer<bool>? hostKeyDecision;
   Completer<({String password, String? username})?>? passwordDecision;
   StreamSubscription<Object?>? outputSubscription;
+  Future<void>? x11Stop;
   Future<void>? shellCleanup;
   Future<void>? localOpening;
   LocalTerminalProcess? localTerminal;

@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/identities/identity_controller.dart';
@@ -282,6 +283,21 @@ _prepareHostConnection(
   }
   return (host: login.$1, credentials: login.$2, gateway: gateway);
 }
+
+Future<void> connectX11Terminal(
+  BuildContext context,
+  String id, {
+  bool checkDisplayFirst = false,
+}) => _runConnectionFlow(
+  context,
+  () => Get.find<X11ForwardingController>().start(
+    id,
+    (host) => context.mounted
+        ? _prepareHostConnection(context, host, Get.find<HostController>())
+        : Future.value(null),
+    checkDisplayFirst: checkDisplayFirst,
+  ),
+);
 
 /// 为全局端口转发中心准备单个 SSH 服务的登录凭据与可选跳板网关（优先从凭据库读取，缺失时弹窗）。
 Future<({Host host, SshCredentials credentials, SshGateway? gateway})?>

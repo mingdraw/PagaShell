@@ -4,10 +4,12 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
 import '../../application/forward/global_port_forward_controller.dart';
+import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/identities/public_key_deploy_controller.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
+import '../../domain/ssh/x11_forwarding.dart';
 import '../components/app_icon.dart';
 import '../components/app_text_badge.dart';
 import '../theme/app_theme.dart';
@@ -15,6 +17,7 @@ import '../theme/app_theme.dart';
 extension SessionPresentation on Session {
   WorkspaceCenter? get center => switch (id) {
     SessionController.globalPortForwardSessionId => WorkspaceCenter.forward,
+    SessionController.globalX11SessionId => WorkspaceCenter.x11,
     SessionController.globalDynamicProxySessionId => WorkspaceCenter.proxy,
     SessionController.globalPublicKeyDeploySessionId => WorkspaceCenter.deploy,
     _ => kind == SessionKind.publicKeyDeploy ? WorkspaceCenter.deploy : null,
@@ -27,6 +30,7 @@ extension SessionPresentation on Session {
     SessionKind.containerLogs => '容器日志'.tr,
     SessionKind.fileTransfer => '文件传输'.tr,
     SessionKind.portForward => '端口转发'.tr,
+    SessionKind.x11Forward => 'X11 转发'.tr,
     SessionKind.dynamicProxy => '动态代理'.tr,
     SessionKind.publicKeyDeploy => '免密部署'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
@@ -37,6 +41,7 @@ extension SessionPresentation on Session {
   AppIcons get sessionIcon => switch (kind) {
     SessionKind.fileTransfer => AppIcons.folderOpen,
     SessionKind.portForward => AppIcons.arrowLeftRight,
+    SessionKind.x11Forward => AppIcons.monitor,
     SessionKind.dynamicProxy => AppIcons.proxy,
     SessionKind.publicKeyDeploy => AppIcons.shieldKey,
     SessionKind.terminal =>
@@ -78,6 +83,7 @@ typedef WorkspaceCenterStatus = ({Color? dot, String tooltip, String detail});
 /// 顶栏与页签使用同一组状态和提示；空闲时顶栏不画圆点，页签仍显示灰色图标。
 enum WorkspaceCenter {
   forward('forward', AppIcons.arrowLeftRight, '端口转发'),
+  x11('x11', AppIcons.monitor, 'X11 转发'),
   proxy('proxy', AppIcons.proxy, '动态代理'),
   deploy('public-key-deploy', AppIcons.shieldKey, '免密部署');
 
@@ -123,6 +129,7 @@ enum WorkspaceCenter {
 
   bool get available => switch (this) {
     forward => Get.isRegistered<GlobalPortForwardController>(),
+    x11 => Get.isRegistered<X11ForwardingController>(),
     proxy => Get.isRegistered<GlobalDynamicProxyController>(),
     deploy => Get.isRegistered<PublicKeyDeployController>(),
   };
@@ -131,6 +138,8 @@ enum WorkspaceCenter {
     switch (this) {
       case forward:
         unawaited(Get.find<GlobalPortForwardController>().openForwardCenter());
+      case x11:
+        Get.find<X11ForwardingController>().openCenter();
       case proxy:
         unawaited(Get.find<GlobalDynamicProxyController>().openProxyCenter());
       case deploy:
@@ -140,6 +149,7 @@ enum WorkspaceCenter {
 
   WorkspaceCenterStatus status({bool header = false}) => switch (this) {
     forward => _forwardStatus(Get.find<GlobalPortForwardController>()),
+    x11 => _x11Status(Get.find<X11ForwardingController>()),
     proxy => _proxyStatus(Get.find<GlobalDynamicProxyController>(), header),
     deploy => _deployStatus(Get.find<PublicKeyDeployController>()),
   };
@@ -170,6 +180,34 @@ enum WorkspaceCenter {
       _ => '未运行'.tr,
     };
     return (dot: color, tooltip: label, detail: detail);
+  }
+
+  static WorkspaceCenterStatus _x11Status(X11ForwardingController controller) {
+    var running = 0;
+    var failed = 0;
+    var pending = controller.hasPending;
+    for (final s in controller.terminals.values) {
+      if (!s.x11Active || s.x11Status == X11Status.interrupted) {
+        failed++;
+      } else if (s.x11Status == X11Status.ready) {
+        running++;
+      } else {
+        pending = true;
+      }
+    }
+    final dot = switch (running) {
+      0 when failed > 0 => StatusColors.failed,
+      _ when pending || failed > 0 => StatusColors.connecting,
+      > 0 => StatusColors.ready,
+      _ => null,
+    };
+    final details = [
+      if (running > 0) '运行中 @count'.trParams({'count': '$running'}),
+      if (pending) '连接中'.tr,
+      if (failed > 0) '失败 @count'.trParams({'count': '$failed'}),
+    ];
+    final detail = details.isEmpty ? '未运行'.tr : details.join(' · ');
+    return (dot: dot, tooltip: '${'X11 转发'.tr} · $detail', detail: detail);
   }
 
   static WorkspaceCenterStatus _proxyStatus(

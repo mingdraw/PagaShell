@@ -109,14 +109,14 @@ class _ToolsCard extends StatelessWidget {
                     key: ValueKey('dashboard-${center.id}'),
                     title: switch (center) {
                       WorkspaceCenter.forward => '端口转发中心'.tr,
+                      WorkspaceCenter.x11 => 'X11 转发中心'.tr,
                       WorkspaceCenter.proxy => '动态代理中心'.tr,
                       WorkspaceCenter.deploy => '免密部署中心'.tr,
                     },
                     icon: center.icon,
                     iconColor: switch (center) {
-                      WorkspaceCenter.forward => AppTheme.dashboardToolBlue(
-                        context,
-                      ),
+                      WorkspaceCenter.forward || WorkspaceCenter.x11 =>
+                        AppTheme.dashboardToolBlue(context),
                       WorkspaceCenter.proxy => AppTheme.dashboardAccent(
                         context,
                       ),

@@ -10,6 +10,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../../application/folders/folder_controller.dart';
 import '../../../application/folders/tree_snapshot_controller.dart';
 import '../../../application/forward/global_port_forward_controller.dart';
+import '../../../application/forward/x11_forwarding_controller.dart';
 import '../../../application/gateways/gateway_controller.dart';
 import '../../../application/hosts/host_controller.dart';
 import '../../../application/hosts/host_tree_controller.dart';
@@ -1645,6 +1646,14 @@ class _HostTileState extends State<_HostTile> {
             ),
           );
         }
+      case 'x11-forward':
+        final x11 = Get.find<X11ForwardingController>();
+        x11.openCenter();
+        try {
+          await x11.addService(widget.host.id);
+        } on Object {
+          AppNotice.error('无法保存 X11 服务列表，请重试'.tr);
+        }
       case 'deploy-public-key':
         if (Get.isRegistered<PublicKeyDeployController>() &&
             Get.isRegistered<SessionController>()) {
@@ -1691,6 +1700,10 @@ class _HostTileState extends State<_HostTile> {
       if (!widget.gateway && !host.isDesktop) ('new-session', '新建会话'.tr),
       if (!widget.gateway && host.isSsh) ('open-transfer', '文件传输'.tr),
       if (!widget.gateway && host.isSsh) ('port-forward', '端口转发'.tr),
+      if (!widget.gateway &&
+          host.isSsh &&
+          Get.isRegistered<X11ForwardingController>())
+        ('x11-forward', 'X11 转发'.tr),
       if (!widget.gateway && host.isSsh) ('deploy-public-key', '免密部署'.tr),
       if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
       ('edit', '编辑'.tr),

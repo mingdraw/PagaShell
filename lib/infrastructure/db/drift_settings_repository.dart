@@ -54,6 +54,7 @@ class DriftSettingsRepository
   static const _customQuickCommandsKey = 'custom_quick_commands';
   static const _globalDynamicProxyKey = 'global_dynamic_proxy_config';
   static const _globalPortForwardKey = 'global_port_forward_config';
+  static const _x11ServiceIdsKey = 'x11_service_ids';
   static const _hostLabelCatalogKey = 'host_label_catalog';
   static const _windowPlacementKey = 'window_placement';
   static const _recordingDirectoryKey = 'recording_directory';
@@ -139,6 +140,7 @@ class DriftSettingsRepository
     _customQuickCommandsKey,
     _globalDynamicProxyKey,
     _globalPortForwardKey,
+    _x11ServiceIdsKey,
     _hostLabelCatalogKey,
     _windowPlacementKey,
   };
@@ -647,6 +649,35 @@ class DriftSettingsRepository
           ),
         );
   }
+
+  @override
+  Future<List<String>> readX11ServiceIds() async {
+    final saved = await _readSetting(_x11ServiceIdsKey);
+    if (saved == null) return const [];
+    try {
+      final Object? decoded = jsonDecode(saved);
+      if (decoded is List<Object?>) {
+        return decoded
+            .whereType<String>()
+            .where((id) => id.trim().isNotEmpty)
+            .toSet()
+            .toList();
+      }
+    } on FormatException {
+      // Ignore a damaged preference without affecting SSH connections.
+    }
+    return const [];
+  }
+
+  @override
+  Future<void> saveX11ServiceIds(List<String> ids) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _x11ServiceIdsKey,
+          value: jsonEncode(ids),
+        ),
+      );
 
   @override
   Future<HostLabelCatalog> readHostLabelCatalog() async {

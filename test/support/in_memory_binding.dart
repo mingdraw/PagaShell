@@ -6,6 +6,7 @@ import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
+import 'package:pagashell/application/forward/x11_forwarding_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/hosts/host_tree_controller.dart';
@@ -249,7 +250,20 @@ class InMemoryBinding extends Bindings {
         knownHosts: knownHosts,
       ),
     );
+    final x11 = Get.put(
+      X11ForwardingController(
+        engine: sshEngine,
+        settingsRepository: settingsRepository,
+        sessions: sessions,
+        hosts: hosts,
+      ),
+    );
+    hosts.checkRemoval = (id) {
+      globalForward.checkServiceRemoval(id);
+      x11.checkServiceRemoval(id);
+    };
     hosts.addHostRemovingHandler(globalForward.handleServiceRemoving);
+    hosts.addHostRemovingHandler(x11.removeService);
     final folders = Get.put(
       FolderController(
         folderRepository: folderRepository,
@@ -332,6 +346,7 @@ class InMemoryBinding extends Bindings {
         mcp: mcp,
         globalProxy: globalProxy,
         globalForward: globalForward,
+        x11: x11,
       ),
     );
   }

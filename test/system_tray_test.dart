@@ -19,6 +19,7 @@ import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/domain/ssh/x11_forwarding.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -271,6 +272,25 @@ void main() {
     appWindow.requestClose();
     await tester.pumpAndSettle();
     expect(find.text('直接退出会停止正在运行的动态代理、端口转发、本地 MCP 服务。'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    for (final id in ['gui-a', 'gui-b']) {
+      sessions.sessions.add(
+        Session(
+          id: id,
+          host: Host(id: id, name: id, hostname: '$id.test'),
+          phase: SessionPhase.ready,
+          x11Status: X11Status.ready,
+        ),
+      );
+    }
+    appWindow.requestClose();
+    await tester.pumpAndSettle();
+    expect(
+      find.text('直接退出会停止正在运行的动态代理、端口转发、X11 转发、本地 MCP 服务。'),
+      findsOneWidget,
+    );
     expect(proxy.isRunning, isTrue);
     expect(forward.runningServiceCount, 1);
     expect(mcp.running.value, isTrue);
@@ -278,6 +298,7 @@ void main() {
     await settleMcpExit(tester);
     expect(proxy.isRunning, isFalse);
     expect(forward.runningServiceCount, 0);
+    expect(sessions.sessions, isEmpty);
     expect(mcp.running.value, isFalse);
     expect(systemTray.disposed, isTrue);
     expect(nativeWindowCalls, ['destroy']);
@@ -341,11 +362,20 @@ void main() {
     expect(systemTray.disposed, isFalse);
   });
 
-  testWidgets('仅打开工具页、代理尚未就绪时关闭不提示', (tester) async {
+  testWidgets('仅打开工具页、代理和 X11 转发尚未就绪时关闭不提示', (tester) async {
     await pumpShell(tester);
     final sessions = Get.find<SessionController>();
     sessions.openGlobalPortForward();
     sessions.openGlobalDynamicProxy();
+    sessions.openX11Center();
+    sessions.sessions.add(
+      const Session(
+        id: 'gui',
+        host: Host(id: 'gui', name: 'GUI', hostname: 'gui.test'),
+        phase: SessionPhase.ready,
+        x11Status: X11Status.requesting,
+      ),
+    );
     Get.find<GlobalDynamicProxyController>().phase.value =
         GlobalProxyPhase.starting;
     appWindow.requestClose();

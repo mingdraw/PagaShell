@@ -14,16 +14,24 @@ import 'host_tree_drag.dart';
 typedef HostCardDrop = void Function(String id, {required bool after});
 typedef HostCardDropArea = Widget Function(Widget child);
 
-Future<bool> confirmHostCardRemoval(Host host, {required bool gateway}) async {
+enum HostCardGroup { forward, proxy, x11 }
+
+Future<bool> confirmHostCardRemoval(Host host, HostCardGroup group) async {
   final confirmed = await AppNavigation.dialog<bool>(
     AppDialog(
       title: Text(
-        (gateway ? '从动态代理移出网关「@name」？' : '从端口转发移出服务「@name」？').trParams({
-          'name': host.name,
-        }),
+        (switch (group) {
+          HostCardGroup.forward => '从端口转发移出服务「@name」？',
+          HostCardGroup.proxy => '从动态代理移出网关「@name」？',
+          HostCardGroup.x11 => '从 X11 转发移出服务「@name」？',
+        }).trParams({'name': host.name}),
       ),
       content: Text(
-        (gateway ? '将移除此网关的代理规则，侧栏中的网关会保留。' : '将移除此服务的端口映射，侧栏中的服务会保留。').tr,
+        (switch (group) {
+          HostCardGroup.forward => '将移除此服务的端口映射，侧栏中的服务会保留。',
+          HostCardGroup.proxy => '将移除此网关的代理规则，侧栏中的网关会保留。',
+          HostCardGroup.x11 => '侧栏中的服务和已打开的终端会保留。',
+        }).tr,
       ),
       actions: [
         shadcn.OutlineButton(
@@ -77,16 +85,17 @@ class HostCardList extends StatelessWidget {
     required this.controller,
     required this.onDrop,
     required this.cards,
-    this.gateway = false,
+    this.group = HostCardGroup.forward,
     this.canAcceptService,
     this.filteredEmpty = false,
     super.key,
-  }) : assert(gateway != (canAcceptService != null));
+  }) : assert((group == HostCardGroup.proxy) != (canAcceptService != null));
 
   final ScrollController controller;
   final ValueChanged<String> onDrop;
   final List<Widget> cards;
-  final bool gateway;
+  final HostCardGroup group;
+  bool get gateway => group == HostCardGroup.proxy;
   final bool Function(String)? canAcceptService;
   final bool filteredEmpty;
 
@@ -96,31 +105,34 @@ class HostCardList extends StatelessWidget {
     String? accept(DragTargetDetails<HostTreeItem> details) =>
         _sidebarId(details.data, gateway, canAcceptService);
     return DragTarget<HostTreeItem>(
-      key: ValueKey(
-        gateway
-            ? 'global-proxy-sidebar-drop-zone'
-            : 'global-forward-sidebar-drop-zone',
-      ),
+      key: ValueKey('global-${group.name}-sidebar-drop-zone'),
       onWillAcceptWithDetails: (details) => accept(details) != null,
       onAcceptWithDetails: (details) {
         if (accept(details) case final id?) onDrop(id);
       },
       builder: (context, candidates, _) {
         final dropping = candidates.isNotEmpty;
-        final dropLabel = gateway ? '松开以加入动态代理' : '松开以加入端口转发';
+        final dropLabel = switch (group) {
+          HostCardGroup.forward => '松开以加入端口转发',
+          HostCardGroup.proxy => '松开以加入动态代理',
+          HostCardGroup.x11 => '松开以加入 X11 转发',
+        };
         if (cards.isEmpty) {
           if (filteredEmpty) {
             return Center(
               child: Text(
-                '没有匹配的端口转发映射'.tr,
+                group == HostCardGroup.x11 ? '没有匹配的服务'.tr : '没有匹配的端口转发映射'.tr,
                 style: TextStyle(fontSize: 13, color: colors.mutedForeground),
               ),
             );
           }
           final hint = gateway ? '从左侧「网关」栏拖拽网关到此处' : '从左侧「服务」栏拖拽 SSH 服务到此处';
-          final detail = gateway
-              ? '也可点击上方「添加网关」选择已保存网关；代理规则统一保存在此页'
-              : '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在此页';
+          final detail = switch (group) {
+            HostCardGroup.proxy => '也可点击上方「添加网关」选择已保存网关；代理规则统一保存在此页',
+            HostCardGroup.forward =>
+              '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在此页',
+            HostCardGroup.x11 => '也可在侧栏右键选择「X11 转发」。添加服务后，点击「启动转发」打开专用终端。',
+          };
           return Center(
             child: Container(
               constraints: const BoxConstraints(maxWidth: 460),
@@ -140,7 +152,11 @@ class HostCardList extends StatelessWidget {
                 spacing: 8,
                 children: [
                   AppIcon(
-                    gateway ? AppIcons.network : AppIcons.arrowLeftRight,
+                    switch (group) {
+                      HostCardGroup.proxy => AppIcons.network,
+                      HostCardGroup.forward => AppIcons.arrowLeftRight,
+                      HostCardGroup.x11 => AppIcons.monitor,
+                    },
                     size: 24,
                     color: dropping ? colors.primary : colors.mutedForeground,
                   ),
@@ -211,6 +227,52 @@ class HostCardList extends StatelessWidget {
   }
 }
 
+Widget hostCardDragHandle({
+  required HostCardGroup group,
+  required shadcn.ColorScheme colors,
+  required Host host,
+  required VoidCallback onDragStarted,
+  required VoidCallback onDragEnded,
+}) {
+  final handle = MouseRegion(
+    cursor: SystemMouseCursors.grab,
+    child: Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: AppIcon(
+        AppIcons.dragVertical,
+        size: 14,
+        color: colors.mutedForeground,
+      ),
+    ),
+  );
+  return Draggable<String>(
+    key: ValueKey('global-${group.name}-svc-drag-${host.id}'),
+    data: host.id,
+    dragAnchorStrategy: (_, _, _) => ReorderableHostCard.dragAnchor,
+    onDragStarted: onDragStarted,
+    onDragEnd: (_) => onDragEnded(),
+    onDraggableCanceled: (_, _) => onDragEnded(),
+    feedback: shadcn.SurfaceCard(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 6,
+        children: [
+          const AppIcon(AppIcons.dragVertical, size: 13),
+          Text(
+            host.name,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    ),
+    child: shadcn.Tooltip(
+      tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽调整顺序'.tr)),
+      child: handle,
+    ),
+  );
+}
+
 Widget hostCardSummary({
   required shadcn.ColorScheme colors,
   required Host host,
@@ -219,7 +281,7 @@ Widget hostCardSummary({
   required Color statusColor,
   required List<Widget> counts,
   required int conflicts,
-  required VoidCallback onToggle,
+  required VoidCallback? onToggle,
   bool gateway = false,
 }) {
   Widget badge(String label, {Key? key, bool warning = false}) => Container(
@@ -303,7 +365,7 @@ class ReorderableHostCard extends StatefulWidget {
     required this.child,
     this.bodyBuilder,
     this.canAcceptService,
-    this.gateway = false,
+    this.group = HostCardGroup.forward,
     super.key,
   });
 
@@ -311,7 +373,8 @@ class ReorderableHostCard extends StatefulWidget {
   final GlobalKey cardKey;
   final String hostId;
   final bool dragging;
-  final bool gateway;
+  final HostCardGroup group;
+  bool get gateway => group == HostCardGroup.proxy;
   final bool Function(String)? canAcceptService;
   final HostCardDrop? onReorder;
   final HostCardDrop onSidebarDrop;
@@ -385,7 +448,7 @@ class _ReorderableHostCardState extends State<ReorderableHostCard> {
     final key = ValueKey(
       widget.gateway
           ? 'global-proxy-gw-${widget.hostId}'
-          : 'global-forward-svc-${widget.hostId}',
+          : 'global-${widget.group.name}-svc-${widget.hostId}',
     );
     final border = BoxDecoration(
       color: colors.card,

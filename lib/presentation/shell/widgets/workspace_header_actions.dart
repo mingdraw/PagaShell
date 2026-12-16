@@ -11,7 +11,7 @@ import '../../theme/app_theme.dart';
 import '../session_presentation.dart';
 import 'window_controls.dart';
 
-/// 顶栏左侧固定操作槽位：有运行状态的全局中心（端口转发、动态代理、免密部署），宽度恒定。
+/// 顶栏左侧固定操作槽位，宽度由已注册的全局中心数量决定。
 class WorkspaceHeaderActions extends StatelessWidget {
   WorkspaceHeaderActions({super.key})
     : _centers = [
