@@ -20,6 +20,7 @@ enum AppIcons {
   bot(Mdi.robot_outline),
   brain(Mdi.brain),
   brush(Mdi.broom),
+  calendarClock(Mdi.calendar_clock_outline),
   check(Mdi.check),
   chevronDown(Mdi.chevron_down),
   chevronLeft(Mdi.chevron_left),

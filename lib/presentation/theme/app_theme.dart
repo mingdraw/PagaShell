@@ -399,6 +399,7 @@ abstract final class AppTheme {
   static const double fileConflictDialogMaxWidth = 400;
   static const double folderDialogMaxWidth = 320;
   static const double processDetailsDialogMaxWidth = 560;
+  static const double crontabDialogMaxWidth = 520;
   static const double inputIconSize = 16;
   static const double inputFontSize = 13;
   static const double inputMinHeight = 34;

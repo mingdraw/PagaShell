@@ -18,6 +18,7 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
+import 'package:pagashell/domain/ssh/crontab.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/network_ports.dart';
@@ -56,6 +57,7 @@ class _DockerLogs implements DockerLogSession {
 
 class _Session extends FakeSftpSession
     implements
+        CrontabSource,
         ServerStatusSource,
         ProcessManagerSource,
         NetworkPortsSource,
@@ -69,6 +71,37 @@ class _Session extends FakeSftpSession
   List<String> history = const [];
   Completer<TerminalHistorySnapshot>? historyGate;
   int historyReads = 0;
+
+  String crontab = '';
+  int cronReads = 0;
+  int cronWrites = 0;
+  Completer<CrontabSnapshot>? cronGate;
+
+  CrontabSnapshot get table => CrontabSnapshot(
+    content: crontab,
+    login: 'rocky',
+    serverTime: DateTime.utc(2026, 12, 16, 11, 30),
+    zone: 'CST +0800',
+  );
+
+  @override
+  Future<CrontabSnapshot> readCrontab() async {
+    cronReads++;
+    return cronGate?.future ?? Future.value(table);
+  }
+
+  @override
+  Future<CrontabSnapshot> writeCrontab({
+    required String expected,
+    required String content,
+  }) async {
+    if (expected != crontab) {
+      throw const SshEngineException('远端定时任务已变更，请刷新后重新编辑');
+    }
+    cronWrites++;
+    crontab = content;
+    return table;
+  }
 
   @override
   Future<String?> readTerminalDirectory() async => await terminalDirectory;
@@ -425,8 +458,9 @@ Finder _terminal(SessionController controller, String id) =>
     );
 
 Future<(SessionController, _Engine, GlobalKey)> _mount(
-  WidgetTester tester,
-) async {
+  WidgetTester tester, {
+  TargetPlatform platform = TargetPlatform.windows,
+}) async {
   tester.view.physicalSize = const Size(1440, 900);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
@@ -438,7 +472,7 @@ Future<(SessionController, _Engine, GlobalKey)> _mount(
       key: captureKey,
       child: PagaShellApp(
         binding: InMemoryBinding(sshEngine: engine),
-        platform: TargetPlatform.windows,
+        platform: platform,
       ),
     ),
   );
@@ -459,6 +493,7 @@ void main() {
       'packages/shadcn_flutter/RadixIcons':
           'packages/shadcn_flutter/lib/icons/RadixIcons.otf',
       'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
+      'JetBrains Mono': 'assets/fonts/JetBrainsMono-Regular.ttf',
     }.entries) {
       await (FontLoader(
         entry.key,
@@ -507,6 +542,168 @@ void main() {
     );
     expect(firstView.renderTerminal.size, resized);
   });
+
+  testWidgets('定时任务只读取当前窗格，切换窗格后不能向旧目标写入', (tester) async {
+    final (controller, engine, _) = await _mount(tester);
+    final first = await controller.open(_host, _credentials);
+    await tester.pumpAndSettle();
+    final source = engine.sessions.single..crontab = '@daily echo original\n';
+    final gate = source.cronGate = Completer<CrontabSnapshot>();
+    await tester.tap(_button('toolbar-crontab'));
+    await tester.pumpAndSettle();
+    final refresh = find.byKey(const ValueKey('crontab-refresh'));
+    expect(_refreshIcon(tester, refresh), AppIcons.hourglass);
+    expect(source.cronReads, 1);
+    source.cronGate = null;
+    gate.complete(source.table);
+    await tester.pumpAndSettle();
+    expect(_refreshIcon(tester, refresh), AppIcons.refreshCw);
+    await tester.tap(_button('split-horizontal'));
+    await tester.pumpAndSettle();
+    expect(engine.sessions, hasLength(2));
+    final second = engine.sessions.last;
+    final secondId = controller.activeSessionId.value!;
+    expect(second.cronReads, 1);
+    expect(find.text('echo original'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('crontab-create')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('cron-command')),
+      'echo second',
+    );
+    controller.activate(first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('cron-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('cron-save-error')), findsOneWidget);
+    expect(second.cronWrites, 0);
+    expect(source.cronWrites, 0);
+    await tester.tap(find.byKey(const ValueKey('cron-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.text('echo original'), findsOneWidget);
+    await tester.tap(_button('toolbar-status'));
+    await tester.pumpAndSettle();
+    controller.activate(secondId);
+    await tester.pumpAndSettle();
+    expect(second.cronReads, 1);
+    expect(tester.takeException(), isNull);
+    await tester.tap(_button('toolbar-crontab'));
+    await tester.pumpAndSettle();
+    expect(second.cronReads, 2);
+    expect(find.text('echo original'), findsNothing);
+    await tester.runAsync(controller.closeAll);
+    await tester.pumpAndSettle();
+  });
+
+  for (final locale in [
+    const Locale('zh', 'CN'),
+    const Locale('zh', 'TW'),
+    const Locale('en', 'US'),
+  ]) {
+    testWidgets('定时任务筛选、可视化周计划、编辑校验、删除及并发冲突 $locale', (tester) async {
+      final (controller, engine, captureKey) = await _mount(
+        tester,
+        platform: TargetPlatform.macOS,
+      );
+      tester.view.physicalSize = const Size(1080, 720);
+      unawaited(Get.updateLocale(locale));
+      await tester.pumpAndSettle();
+      await controller.open(_host, _credentials);
+      await tester.pumpAndSettle();
+      const original =
+          '# maintenance\nSHELL=/bin/sh\n'
+          '0 3 * * * /opt/scripts/backup.sh\n'
+          '*/15 * * * * /usr/local/bin/health-check\n'
+          '30 8 * * 1-5 /opt/scripts/report.sh --daily\n'
+          '@reboot /opt/scripts/warmup.sh\n';
+      final source = engine.sessions.single..crontab = original;
+      source.output.add('rocky@example:~\$ ');
+      expect(source.cronReads, 0);
+      expect(
+        tester.widget<AppIconButton>(_button('toolbar-crontab')).tooltip,
+        '定时任务'.tr,
+      );
+      Finder key(String id) => find.byKey(ValueKey(id));
+      Future<void> tap(String id) async {
+        await tester.tap(key(id));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> enter(String id, String value) async {
+        await tester.enterText(key(id), value);
+        await tester.pumpAndSettle();
+      }
+
+      await tap('terminal-toolbar-crontab');
+      expect(source.cronReads, 1);
+      expect(engine.sessions, hasLength(1));
+      expect(find.text('/opt/scripts/backup.sh'), findsOneWidget);
+      await _capture(tester, captureKey, 'crontab-panel-$locale');
+      await enter('crontab-search', 'BACKUP');
+      expect(find.text('/usr/local/bin/health-check'), findsNothing);
+      await enter('crontab-search', '');
+      await tap('crontab-create');
+      await enter('cron-command', '/opt/scripts/sync.sh');
+      await tap('cron-frequency');
+      await tester.tap(find.text('每周'.tr).last);
+      await tester.pumpAndSettle();
+      await tap('cron-weekday-3');
+      await tap('cron-weekday-5');
+      expect(
+        tester.widget<AppTextFormField>(key('cron-expression')).controller.text,
+        '0 9 * * 1,3,5',
+      );
+      expect(find.text('2026-12-18 09:00'), findsOneWidget);
+      await _capture(tester, captureKey, 'crontab-weekly-$locale');
+      await tap('cron-save');
+      expect(source.crontab, '${original}0 9 * * 1,3,5 /opt/scripts/sync.sh\n');
+      await tap('crontab-edit-7');
+      await enter('cron-expression', '65 0 * * *');
+      await tap('cron-save');
+      expect(find.text('分钟范围为 0–59'.tr), findsOneWidget);
+      await enter('cron-command', 'echo test\n@daily echo extra');
+      await enter('cron-expression', '30 10 * * 1-5');
+      await tap('cron-save');
+      expect(source.cronWrites, 1);
+      await enter('cron-command', '/usr/bin/report --today');
+      await tap('cron-save');
+      expect(
+        source.crontab,
+        '${original}30 10 * * 1-5 /usr/bin/report --today\n',
+      );
+      await tap('crontab-delete-7');
+      await tap('cron-cancel');
+      expect(source.cronWrites, 2);
+      await tap('crontab-delete-7');
+      await tap('cron-confirm-delete');
+      expect(source.crontab, original);
+      await tap('crontab-edit-3');
+      await enter('cron-command', 'echo change');
+      source.crontab += '# another writer\n';
+      await tap('cron-save');
+      expect(find.byKey(const ValueKey('cron-save-error')), findsOneWidget);
+      expect(source.cronWrites, 3);
+      await tap('cron-cancel');
+      await tap('crontab-refresh');
+      expect(source.cronReads, 2);
+      tester.view.physicalSize = const Size(800, 600);
+      await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
+      await tester.pumpAndSettle();
+      await tap('crontab-create');
+      await enter('cron-command', '/opt/scripts/health-check');
+      await enter('cron-expression', '*/15 9-17 * * 1-5');
+      expect(key('cron-save').hitTestable(), findsOneWidget);
+      expect(find.textContaining('09:00–17:45'), findsOneWidget);
+      expect(find.text('2026-12-16 11:45'), findsOneWidget);
+      await _capture(tester, captureKey, 'crontab-custom-$locale');
+      await tap('cron-cancel');
+      expect(source.cronWrites, 3);
+      expect(source.written, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.runAsync(controller.closeAll);
+      await tester.pumpAndSettle();
+    });
+  }
 
   for (final locale in [const Locale('zh', 'CN'), const Locale('en', 'US')]) {
     testWidgets('网络端口工具栏、双栈卡片、端口进程检索和协议过滤，隐藏停止采集 ${locale.languageCode}', (
@@ -2641,6 +2838,8 @@ void main() {
       tester.getRect(_button('toolbar-docker')),
       tester.getRect(_button('toolbar-processes')),
       tester.getRect(_button('toolbar-network-ports')),
+      tester.getRect(_button('toolbar-firewall')),
+      tester.getRect(_button('toolbar-crontab')),
       tester.getRect(_button('toolbar-status')),
     ];
     expect(

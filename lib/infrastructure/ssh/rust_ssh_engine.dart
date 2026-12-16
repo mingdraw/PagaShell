@@ -24,6 +24,7 @@ import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/rdp/rdp_network_stats.dart';
 import '../../domain/rdp/rdp_preferences.dart';
 import '../../domain/ssh/agent_ops.dart';
+import '../../domain/ssh/crontab.dart';
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/firewall.dart';
 import '../../domain/ssh/host_key.dart';
@@ -37,6 +38,7 @@ import '../../domain/terminal/terminal_frame.dart';
 import '../../domain/terminal/terminal_history.dart';
 import '../../domain/vnc/vnc_engine.dart';
 import '../../src/rust/api/agent_ops.dart' as agent;
+import '../../src/rust/api/crontab.dart' as cron;
 import '../../src/rust/api/desktop.dart' as desktop;
 import '../../src/rust/api/docker.dart' as docker;
 import '../../src/rust/api/firewall.dart' as firewall;
@@ -1528,6 +1530,7 @@ class _RustEngineSession
         ServerProfileSource,
         SshExecSource,
         RemoteFileOpsSource,
+        CrontabSource,
         ProcessManagerSource,
         NetworkPortsSource,
         FirewallSource,
@@ -1751,6 +1754,35 @@ class _RustEngineSession
       await network_ports.sshReadNetworkPorts(sessionId: _sessionId),
     );
   });
+
+  @override
+  Future<CrontabSnapshot> readCrontab() => _guard(() async {
+    if (_closed) throw const SshEngineException('SSH 会话已关闭，请重新连接');
+    return _crontab(await cron.sshReadCrontab(sessionId: _sessionId));
+  });
+
+  @override
+  Future<CrontabSnapshot> writeCrontab({
+    required String expected,
+    required String content,
+  }) => _guard(() async {
+    if (_closed) throw const SshEngineException('SSH 会话已关闭，请重新连接');
+    return _crontab(
+      await cron.sshWriteCrontab(
+        sessionId: _sessionId,
+        expected: expected,
+        content: content,
+      ),
+    );
+  });
+
+  static CrontabSnapshot _crontab(cron.RemoteCrontab table) => CrontabSnapshot(
+    content: table.content,
+    login: table.login,
+    // Keep wall-clock values independent of the desktop time zone.
+    serverTime: DateTime.parse('${table.serverTime}Z'),
+    zone: table.zone,
+  );
 
   @override
   Future<FirewallSnapshot> readFirewall() => _guard(() async {

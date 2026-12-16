@@ -14,6 +14,7 @@ import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/terminal_appearance.dart';
+import '../../domain/ssh/crontab.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
@@ -22,6 +23,7 @@ import '../settings/shortcut_bindings.dart';
 import '../shell/connect_flow.dart';
 import '../shell/widgets/host_tree_drag.dart';
 import '../theme/app_theme.dart';
+import 'crontab_panel.dart';
 import 'docker_manager_panel.dart';
 import 'firewall_panel.dart';
 import 'network_ports_panel.dart';
@@ -650,6 +652,18 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     );
   }
 
+  // A crontab belongs to the authenticated user. Bind to this exact pane's
+  // connection even when a sibling on the same host is still connected.
+  CrontabSource? _crontabSource(Session session) {
+    if (session.kind != SessionKind.terminal ||
+        !session.host.isSsh ||
+        session.phase != SessionPhase.ready) {
+      return null;
+    }
+    final engine = session.engineSession;
+    return engine is CrontabSource ? engine as CrontabSource : null;
+  }
+
   Widget _buildWorkspace(
     BuildContext context,
     TerminalColorSchemeId palette,
@@ -825,6 +839,24 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                       ? () => toggle(TerminalSidePanelKind.firewall)
                       : null,
                   icon: AppIcons.firewall,
+                ),
+                const SizedBox(width: 4),
+                _toolbarButton(
+                  name: 'toolbar-crontab',
+                  label:
+                      (panel == TerminalSidePanelKind.crontab
+                              ? '折叠定时任务'
+                              : '展开定时任务')
+                          .tr,
+                  tooltip: '定时任务'.tr,
+                  selected: panel == TerminalSidePanelKind.crontab,
+                  onPressed:
+                      canExpand &&
+                          (_crontabSource(selected) != null ||
+                              panel == TerminalSidePanelKind.crontab)
+                      ? () => toggle(TerminalSidePanelKind.crontab)
+                      : null,
+                  icon: AppIcons.calendarClock,
                 ),
                 const SizedBox(width: 4),
                 _toolbarButton(
@@ -1059,6 +1091,18 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                         ),
                         active:
                             active && panel == TerminalSidePanelKind.firewall,
+                      )
+                    : const SizedBox.shrink(),
+                mounted(TerminalSidePanelKind.crontab)
+                    ? CrontabPanel(
+                        key: ObjectKey(session.engineSession),
+                        source: _crontabSource(session),
+                        hostname: session.host.copyWith(username: '').address,
+                        active:
+                            active && panel == TerminalSidePanelKind.crontab,
+                        isCurrent: () =>
+                            controller.boundSession(session) != null &&
+                            controller.activeSessionId.value == session.id,
                       )
                     : const SizedBox.shrink(),
               ],

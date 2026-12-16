@@ -12,6 +12,7 @@ enum TerminalSidePanelKind {
   docker,
   networkPorts,
   firewall,
+  crontab,
   history,
 }
 

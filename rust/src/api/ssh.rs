@@ -1483,17 +1483,20 @@ pub(crate) async fn read_only_exec(
         max_bytes,
         policy.connection,
         None,
+        None,
     )
     .await
 }
 
-async fn bounded_exec(
+#[flutter_rust_bridge::frb(ignore)]
+pub(super) async fn bounded_exec(
     session_id: u32,
     command: String,
     policy: &ReadOnlyExecPolicy,
     max_bytes: usize,
     open_error: &'static str,
     mut stderr: Option<&mut Vec<u8>>,
+    stdin: Option<&[u8]>,
 ) -> Result<(Vec<u8>, u32)> {
     let deadline = policy
         .overall_timeout
@@ -1528,6 +1531,19 @@ async fn bounded_exec(
             .exec(true, command)
             .await
             .map_err(|_| anyhow!(policy.connection))?;
+        // Only fixed commands that consume their input before replying opt in.
+        if let Some(input) = stdin {
+            if !input.is_empty() {
+                channel
+                    .data(input)
+                    .await
+                    .map_err(|_| anyhow!(policy.connection))?;
+            }
+            channel
+                .eof()
+                .await
+                .map_err(|_| anyhow!(policy.connection))?;
+        }
         let mut output = Vec::new();
         let mut received = 0usize;
         let mut exit_status = None;
@@ -1594,6 +1610,7 @@ pub(crate) async fn key_ops_exec(
         max_bytes,
         "无法打开远端执行通道，请检查连接",
         Some(&mut stderr),
+        None,
     )
     .await?;
     Ok(KeyOpsExecOutput {
@@ -6049,6 +6066,108 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             "query reset its deadline after opening: {elapsed:?}"
         );
         assert!(SESSIONS.lock().await.contains_key(&id));
+        ssh_disconnect(id).await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn crontab_uses_ssh_stdin_and_keeps_the_terminal_untouched() {
+        use crate::api::crontab::{ssh_read_crontab, ssh_write_crontab};
+        const BEFORE: &str = "# 旧任务\n";
+        const AFTER: &str = "# 旧任务\n@daily echo 'hello world'\n";
+
+        struct CronServer(Vec<u8>);
+        impl server::Handler for CronServer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _: russh::Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                id: russh::ChannelId,
+                command: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let cmd = std::str::from_utf8(command).unwrap();
+                assert!(!cmd.contains("旧任务") && !cmd.contains("hello world"));
+                assert!(cmd.contains("crontab -l"));
+                session.channel_success(id)?;
+                if cmd.ends_with(" read") {
+                    Self::reply(id, session, BEFORE)?;
+                } else {
+                    assert!(cmd.ends_with(&format!(" write {} {}", BEFORE.len(), AFTER.len())));
+                }
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                _: russh::ChannelId,
+                data: &[u8],
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                self.0.extend_from_slice(data);
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                id: russh::ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if !self.0.is_empty() {
+                    assert_eq!(self.0, [BEFORE, AFTER].concat().as_bytes());
+                    Self::reply(id, session, AFTER)?;
+                }
+                Ok(())
+            }
+        }
+        impl CronServer {
+            fn reply(
+                id: russh::ChannelId,
+                session: &mut server::Session,
+                content: &str,
+            ) -> Result<(), russh::Error> {
+                session.data(
+                    id,
+                    format!(
+                        "PAGASHELL_CRON\tuser\t2026-02-01T09:00:00\tUTC +0000\t{}\n{content}",
+                        content.len()
+                    )
+                    .into_bytes(),
+                )?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)?;
+                Ok(())
+            }
+        }
+        let (id, task) = process_test_connection(CronServer(Vec::new())).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+        let snapshot = ssh_read_crontab(id).await.unwrap();
+        assert_eq!(snapshot.content, BEFORE);
+        let saved = ssh_write_crontab(id, snapshot.content, AFTER.into())
+            .await
+            .unwrap();
+        assert_eq!(saved.content, AFTER);
+        assert!(rx.try_recv().is_err());
         ssh_disconnect(id).await.unwrap();
         task.abort();
     }

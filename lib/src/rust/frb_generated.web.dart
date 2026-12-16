@@ -9,6 +9,7 @@
 import 'api/agent_ops.dart';
 import 'api/app_password.dart';
 import 'api/cast.dart';
+import 'api/crontab.dart';
 import 'api/desktop.dart';
 import 'api/docker.dart';
 import 'api/firewall.dart';
@@ -354,6 +355,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProxyTraffic dco_decode_proxy_traffic(dynamic raw);
+
+  @protected
+  RemoteCrontab dco_decode_remote_crontab(dynamic raw);
 
   @protected
   RemoteTextFile dco_decode_remote_text_file(dynamic raw);
@@ -813,6 +817,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProxyTraffic sse_decode_proxy_traffic(SseDeserializer deserializer);
+
+  @protected
+  RemoteCrontab sse_decode_remote_crontab(SseDeserializer deserializer);
 
   @protected
   RemoteTextFile sse_decode_remote_text_file(SseDeserializer deserializer);
@@ -1373,6 +1380,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_proxy_traffic(ProxyTraffic self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_remote_crontab(RemoteCrontab self, SseSerializer serializer);
 
   @protected
   void sse_encode_remote_text_file(
