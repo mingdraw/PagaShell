@@ -8,6 +8,7 @@ import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:pagashell/terminal/src/ui/painter.dart';
 import 'package:path/path.dart' as p;
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../application/session/recording_library.dart';
 import '../../application/session/session.dart';
@@ -130,6 +131,21 @@ class _RecordingPageState extends State<RecordingPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _openFolder(RecordingEntry entry) async {
+    if (_busy) return;
+    try {
+      final folder = await widget.library.containingFolder(entry.path);
+      if (!mounted) return;
+      if (folder != null &&
+          await launchUrl(folder, mode: LaunchMode.externalApplication)) {
+        return;
+      }
+    } on Object {
+      // 系统文件管理器的错误可能包含本地路径，只展示通用提示。
+    }
+    if (mounted) AppNotice.error('无法打开文件所在目录，请检查目录是否存在及访问权限'.tr);
   }
 
   Future<void> _remove(RecordingEntry entry, {required bool deleteFile}) async {
@@ -341,14 +357,22 @@ class _RecordingPageState extends State<RecordingPage> {
             key: ValueKey('manage-${entry.path}'),
             tooltip: '更多操作'.tr,
             semanticLabel: '更多操作'.tr,
-            enabled: !_busy && !active,
+            enabled: !_busy,
             items: [
-              ('remove', '从列表移除'.tr),
-              if (!entry.external && !missing) ('delete', '删除文件'.tr),
+              ('open', '打开文件所在目录'.tr),
+              if (!active) ('remove', '从列表移除'.tr),
+              if (!active && !entry.external && !missing) ('delete', '删除文件'.tr),
             ],
             icons: const {'remove': AppIcons.listX},
-            onSelected: (action) =>
-                _remove(entry, deleteFile: action == 'delete'),
+            onSelected: (action) {
+              switch (action) {
+                case 'open':
+                  unawaited(_openFolder(entry));
+                case 'remove':
+                case 'delete':
+                  unawaited(_remove(entry, deleteFile: action == 'delete'));
+              }
+            },
           ),
         ],
       ),

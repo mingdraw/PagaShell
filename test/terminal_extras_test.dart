@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -64,6 +65,10 @@ class _Library extends RecordingLibrary {
 
   @override
   Future<bool> exists(String path) async => !path.endsWith('missing.cast');
+
+  final folders = <String, Uri>{};
+  @override
+  Future<Uri?> containingFolder(String path) async => folders[path];
 }
 
 void main() {
@@ -74,7 +79,7 @@ void main() {
     final dir = await Directory.systemTemp.createTemp('paga-recordings-');
     addTearDown(() => dir.delete(recursive: true));
     final defaultFolder = p.join(dir.path, 'PagaShell', 'Recordings');
-    final custom = p.join(dir.path, 'new');
+    final custom = p.join(dir.path, '回放 # 100%');
     RecordingLibrary create() => RecordingLibrary(
       DriftSettingsRepository(db),
       _Engine(),
@@ -110,6 +115,16 @@ void main() {
     expect(restored.directory.value, custom);
     expect(restored.entries.map((e) => e.path), [external.path, second, first]);
     expect(restored.entries.first.external, isTrue);
+    expect(await restored.containingFolder(external.path), dir.uri);
+    expect(await restored.containingFolder(second), Uri.directory(custom));
+    expect(
+      await restored.containingFolder(first),
+      Uri.directory(defaultFolder),
+    );
+    expect(
+      await restored.containingFolder(p.join(invalid.path, 'lost.cast')),
+      isNull,
+    );
     await expectLater(
       restored.remove(restored.entries.first, deleteFile: true),
       throwsStateError,
@@ -124,12 +139,86 @@ void main() {
       throwsA(isA<PathNotFoundException>()),
     );
     expect(restored.entries.single.path, first);
+    expect(
+      await restored.containingFolder(first),
+      Uri.directory(defaultFolder),
+    );
+    await Directory(defaultFolder).delete();
+    expect(await restored.containingFolder(first), isNull);
     await restored.remove(restored.entries.single);
     await restored.setDirectory(null);
     final reset = create();
     await reset.load();
     expect(reset.directory.value, defaultFolder);
     expect(reset.entries, isEmpty);
+  });
+
+  testWidgets('回放菜单打开各记录的实际目录，录制中禁止移除，打开失败保留原记录', (tester) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final engine = _Engine();
+    final library = _Library(DriftSettingsRepository(db), engine);
+    final local = p.join(Directory.systemTemp.path, 'active.cast');
+    final saved = p.join(Directory.systemTemp.path, 'saved.cast');
+    final external = p.join(Directory.systemTemp.path, 'external.cast');
+    library.folders[local] = Uri.directory(r'C:\用户\录制 # 100%', windows: true);
+    library.folders[saved] = Uri.directory(
+      '/Users/test/Recordings',
+      windows: false,
+    );
+    library.folders[external] = Uri.directory(
+      '/home/user/外部录制',
+      windows: false,
+    );
+    await library.started(saved);
+    library.stopped(saved);
+    await library.started(local);
+    (await library.open(external)).dispose();
+    final entries = library.entries.toList();
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      ShadcnTestApp(home: RecordingPage(library: library, active: true)),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> openFolder(String path, {required bool success}) async {
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return success;
+      });
+      await tester.tap(find.byKey(ValueKey('manage-$path')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('删除文件'), path == saved ? findsOneWidget : findsNothing);
+      expect(find.text('从列表移除'), path == local ? findsNothing : findsOneWidget);
+      if (path == saved) {
+        expect(
+          tester.getTopLeft(find.text('打开文件所在目录')).dy,
+          lessThan(tester.getTopLeft(find.text('从列表移除')).dy),
+        );
+      }
+      await tester.tap(find.text('打开文件所在目录'));
+      await tester.pumpAndSettle();
+      expect(calls.single.method, 'launch');
+      expect(
+        (calls.single.arguments as Map)['url'],
+        library.folders[path].toString(),
+      );
+      expect(library.entries, entries);
+      expect(library.isActive(local), isTrue);
+      expect(engine.players, hasLength(1));
+    }
+
+    await openFolder(saved, success: true);
+    await openFolder(local, success: true);
+    expect(find.text('无法打开文件所在目录，请检查目录是否存在及访问权限'), findsNothing);
+    await openFolder(external, success: false);
+    expect(find.text('无法打开文件所在目录，请检查目录是否存在及访问权限'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('顶栏左右分流固定排布且不随侧栏宽度溢出，回放与免密部署一键直达并复用同一页签', (tester) async {
@@ -229,6 +318,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('manage-/missing.cast')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('打开文件所在目录'), findsOneWidget);
     expect(find.text('删除文件'), findsNothing);
     await tester.tap(find.text('从列表移除'));
     await tester.pumpAndSettle();

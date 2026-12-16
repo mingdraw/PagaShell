@@ -60,6 +60,13 @@ class RecordingLibrary extends GetxController {
   Future<bool> exists(String path) async =>
       (await FileStat.stat(path)).type == FileSystemEntityType.file;
 
+  /// A moved recording may still have a useful parent directory.
+  Future<Uri?> containingFolder(String path) async {
+    final folder = File(path).absolute.parent;
+    final stat = await FileStat.stat(folder.path);
+    return stat.type == FileSystemEntityType.directory ? folder.uri : null;
+  }
+
   Future<TerminalPlayback> open(String path) async {
     path = p.normalize(path);
     if (isActive(path)) throw StateError('正在录制');

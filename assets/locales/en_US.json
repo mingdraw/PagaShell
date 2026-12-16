@@ -38,6 +38,8 @@
   "外部录制": "External",
   "回放": "Play",
   "正在录制": "Recording",
+  "打开文件所在目录": "Open containing folder",
+  "无法打开文件所在目录，请检查目录是否存在及访问权限": "Cannot open the containing folder. Check that it exists and you have permission to access it.",
   "从列表移除": "Remove from list",
   "会话已变化，请重新开始录制": "The session changed. Start a new recording.",
   "录制未完整保存，请检查磁盘空间和写入权限": "Recording incomplete. Check disk space and write permissions.",
