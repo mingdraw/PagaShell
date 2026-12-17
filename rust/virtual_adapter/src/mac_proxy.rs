@@ -1,38 +1,35 @@
-//! One elevation, two independent lifetimes. The GUI can stop the adapter
-//! before restoring the proxy, or turn either setting off while the other runs.
+//! The service serializes proxy leases independently of the adapter lifetime.
 use std::ffi::{CStr, CString};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 use tokio::io::{AsyncBufRead, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, Notify};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::{is_valid_token, read_bounded_line, spawn_signal_watcher};
+use crate::read_bounded_line;
 
 const IO_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProxyOptions {
+pub struct ProxyOptions {
     http_port: u16,
     https_port: u16,
     socks_port: u16,
     chain_existing: bool,
+    with_tun: bool,
 }
 
 impl ProxyOptions {
-    fn parse(line: &str) -> Result<Self> {
-        let options: Self = serde_json::from_str(line)?;
-        // CONNECT is required for TUN. Other protocols may be disabled or
-        // share a listener, as in the proxy engine's collect_ports.
-        ensure!(options.https_port != 0);
-        Ok(options)
+    pub fn validate(&self) -> Result<()> {
+        // CONNECT is required for TUN, but a standalone proxy can be SOCKS-only.
+        ensure!(self.http_port != 0 || self.https_port != 0 || self.socks_port != 0);
+        ensure!(!self.with_tun || self.https_port != 0);
+        Ok(())
     }
 }
 
@@ -164,12 +161,14 @@ async fn set_exceptions(entries: &[String]) -> Result<()> {
 
 struct ProxyLease;
 impl ProxyLease {
-    fn prepare(&self, options: ProxyOptions) -> Result<String> {
-        let Ok(lock) = crate::platform::lock_network() else {
-            return Ok("proxy_conflict".to_owned());
-        };
-        if recover_exceptions(&lock).is_err() {
-            return Ok("proxy_failed".to_owned());
+    fn prepare(&self, options: ProxyOptions, adapter_active: bool) -> Result<String> {
+        if !adapter_active {
+            let Ok(lock) = crate::platform::lock_network() else {
+                return Ok("proxy_conflict".to_owned());
+            };
+            if recover_exceptions(&lock).is_err() {
+                return Ok("proxy_failed".to_owned());
+            }
         }
         // SAFETY: Swift returns a fresh strdup allocation, never a borrowed
         // reference to the snapshot. Only this control task calls the bridge.
@@ -244,19 +243,13 @@ async fn read_command(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<String
 
 async fn serve<F: std::future::Future<Output = &'static str>>(
     stream: UnixStream,
-    token: &str,
-    start: oneshot::Sender<[String; 3]>,
-    prepare: impl FnOnce(ProxyOptions) -> Result<String>,
+    response: String,
     activate: impl FnOnce() -> F,
     mut restore: impl FnMut() -> bool,
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    timeout(IO_LIMIT, write.write_all(format!("{token}\n").as_bytes())).await??;
-    let options = ProxyOptions::parse(&timeout(IO_LIMIT, read_command(&mut reader)).await??)?;
-    let response = prepare(options)?;
-    let mut start = response.starts_with('{').then_some((start, activate));
-    let mut pending = None;
+    let mut pending = response.starts_with('{').then_some(activate);
     timeout(
         IO_LIMIT,
         write.write_all(format!("{response}\n").as_bytes()),
@@ -270,21 +263,8 @@ async fn serve<F: std::future::Future<Output = &'static str>>(
                 return Ok(());
             }
             timeout(IO_LIMIT, write.write_all(b"restore-failed\n")).await??;
-        } else if let Some(payload) = line.strip_prefix("tun ") {
-            // Only the existing authenticated adapter protocol is accepted.
-            let args: [String; 3] = serde_json::from_str(payload)?;
-            ensure!(
-                args[0].parse::<u16>()? != 0
-                    && is_valid_token(&args[1])
-                    && is_valid_token(&args[2])
-            );
-            let (tx, activate) = start
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("unexpected tun"))?;
-            ensure!(tx.send(args).is_ok());
-            pending = Some(activate);
         } else if line == "apply" {
-            // Sent only once, after the GUI has received ready on the TUN socket.
+            // A combined startup waits for the independent TUN socket's ready.
             let activate = pending
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("unexpected apply"))?;
@@ -296,42 +276,18 @@ async fn serve<F: std::future::Future<Output = &'static str>>(
     }
 }
 
-pub async fn run_combined(args: &[String]) -> Result<()> {
-    ensure!(
-        args.len() == 2
-            && is_valid_token(&args[1])
-            && crate::platform::is_installation_administrator()
-    );
-    // An owner-only temporary directory limits access to this one GUI session.
-    let path = Path::new(&args[0]);
-    ensure!(path.is_absolute());
-    let dir = std::fs::symlink_metadata(
-        path.parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid socket path"))?,
-    )?;
-    let socket = std::fs::symlink_metadata(path)?;
-    ensure!(dir.is_dir() && dir.mode() & 0o077 == 0);
-    ensure!(socket.file_type().is_socket() && socket.uid() == dir.uid());
-    let stream = timeout(IO_LIMIT, UnixStream::connect(path)).await??;
-    ensure!(stream.peer_cred()?.uid() == dir.uid());
-    let signal = CancellationToken::new();
-    spawn_signal_watcher(signal.clone());
-    let (tx, rx) = oneshot::channel();
-    let proxy = async {
-        let lease = ProxyLease;
-        tokio::select! {
-            _ = signal.cancelled() => Ok(()),
-            result = serve(stream, &args[1], tx, |options| lease.prepare(options), || lease.activate(), || lease.restore()) => result,
-        }
-    };
-    let adapter = async {
-        match rx.await {
-            Ok(args) => crate::run(&args).await,
-            Err(_) => Ok(()),
-        }
-    };
-    let (proxy, adapter) = tokio::join!(proxy, adapter);
-    proxy.and(adapter)
+pub async fn run_session(
+    stream: UnixStream,
+    options: ProxyOptions,
+    adapter_active: bool,
+    signal: CancellationToken,
+) -> Result<()> {
+    let lease = ProxyLease;
+    let response = lease.prepare(options, adapter_active)?;
+    tokio::select! {
+        _ = signal.cancelled() => Ok(()),
+        result = serve(stream, response, || lease.activate(), || lease.restore()) => result,
+    }
 }
 
 #[cfg(test)]
@@ -413,39 +369,41 @@ mod tests {
         assert!(proxy_exceptions(&plan).is_empty());
     }
 
-    const PORTS: &str =
-        r#"{"httpPort":18080,"httpsPort":18080,"socksPort":1080,"chainExisting":true}"#;
+    const PORTS: &str = r#"{"httpPort":18080,"httpsPort":18080,"socksPort":1080,"chainExisting":true,"withTun":true}"#;
 
     #[test]
     fn requires_connect_and_preserves_optional_listener_ports() {
-        assert!(ProxyOptions::parse(PORTS).is_ok());
-        assert!(ProxyOptions::parse(&PORTS.replacen("18080", "0", 1)).is_ok());
-        assert!(ProxyOptions::parse(&PORTS.replacen("18080", "18081", 1)).is_ok());
-        assert!(ProxyOptions::parse(&PORTS.replace("1080", "18080")).is_ok());
+        let valid = |line: &str| {
+            serde_json::from_str::<ProxyOptions>(line).is_ok_and(|p| p.validate().is_ok())
+        };
+        assert!(valid(PORTS));
+        assert!(valid(&PORTS.replacen("18080", "0", 1)));
+        assert!(valid(&PORTS.replacen("18080", "18081", 1)));
+        assert!(valid(&PORTS.replace("1080", "18080")));
+        let standalone = PORTS.replace("true", "false");
+        assert!(valid(&standalone.replace("18080", "0")));
+        assert!(valid(
+            &standalone.replace(r#""httpsPort":18080"#, r#""httpsPort":0"#)
+        ));
         for invalid in [
+            standalone.replace("18080", "0").replace("1080", "0"),
             PORTS.replace("18080", "0"),
             PORTS.replace(r#""httpsPort":18080"#, r#""httpsPort":0"#),
             PORTS.replace("1080", "65536"),
             PORTS.replace('}', r#","host":"other"}"#),
         ] {
-            assert!(ProxyOptions::parse(&invalid).is_err());
+            assert!(!valid(&invalid));
         }
     }
 
     #[tokio::test]
-    async fn one_session_accepts_one_adapter_and_retries_proxy_restore() {
+    async fn one_session_defers_apply_and_retries_proxy_restore() {
         let (helper, gui) = UnixStream::pair().unwrap();
-        let (tx, rx) = oneshot::channel();
         let mut attempts = 0;
         let applied = std::cell::Cell::new(false);
         let server = serve(
             helper,
-            "test",
-            tx,
-            |options| {
-                assert!(options.chain_existing);
-                Ok("{}".into())
-            },
+            "{}".into(),
             || async {
                 applied.set(true);
                 "applied"
@@ -458,16 +416,7 @@ mod tests {
         let client = async {
             let (read, mut write) = gui.into_split();
             let mut reader = BufReader::new(read);
-            assert_eq!(read_command(&mut reader).await.unwrap(), "test");
-            write
-                .write_all(format!("{PORTS}\n").as_bytes())
-                .await
-                .unwrap();
             assert_eq!(read_command(&mut reader).await.unwrap(), "{}");
-            let args = ["48123".to_owned(), "a".repeat(48), "b".repeat(48)];
-            let start = format!("tun {}\n", serde_json::to_string(&args).unwrap());
-            write.write_all(start.as_bytes()).await.unwrap();
-            assert_eq!(rx.await.unwrap(), args);
             assert!(!applied.get());
             write.write_all(b"apply\n").await.unwrap();
             assert_eq!(read_command(&mut reader).await.unwrap(), "applied");

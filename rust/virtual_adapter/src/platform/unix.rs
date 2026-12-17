@@ -188,7 +188,9 @@ pub fn ensure_installation_root(dir: &Path) -> Result<()> {
     verify_installation_root(parent)?;
     match fs::create_dir(dir) {
         Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            verify_installation_directory(dir)?;
+        }
         Err(err) => return Err(err.into()),
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;

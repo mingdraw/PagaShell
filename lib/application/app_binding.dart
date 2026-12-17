@@ -161,8 +161,16 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
-    final systemProxy = DesktopSystemProxy();
-    final proxyTun = DesktopProxyTun.forCurrentPlatform();
+    final proxyTun = DesktopProxyTun.forCurrentPlatform(
+      macPrompt: (uninstall) => uninstall
+          ? 'PagaShell 需要卸载网络助手。'.tr
+          : 'PagaShell 需要安装或更新网络助手，之后开启系统代理和虚拟网卡无需重复授权。'.tr,
+    );
+    // Custom builds without the optional helper retain the native proxy API.
+    final macHelper = proxyTun is MacNetworkHelper && proxyTun.bundled
+        ? proxyTun
+        : null;
+    final systemProxy = DesktopSystemProxy(macHelper: macHelper);
     final sessions = Get.put<SessionController>(
       SessionController(
         engine: sshEngine,
@@ -216,6 +224,16 @@ class AppBinding extends Bindings {
       permanent: true,
     );
     gateways.checkRemoval = globalProxy.checkGatewayRemoval;
+    macHelper?.onInstallationChanged = (state) {
+      sessions.networkHelperChanged(state);
+      globalProxy.tunInstallation.value = state;
+    };
+    macHelper?.onActionChanged = (action) {
+      sessions.networkHelperActionChanged(action);
+      globalProxy.tunInstallationAction.value = action;
+    };
+    macHelper?.inUse = () =>
+        sessions.networkHelperInUse || globalProxy.networkHelperInUse;
     gateways.onGatewayRemoving = globalProxy.handleGatewayRemoving;
     final gatewayFolderController = Get.put<GatewayFolderController>(
       GatewayFolderController(

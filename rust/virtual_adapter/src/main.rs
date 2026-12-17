@@ -5,6 +5,8 @@ mod elevation;
 mod install;
 #[cfg(target_os = "macos")]
 mod mac_proxy;
+#[cfg(target_os = "macos")]
+mod mac_service;
 mod packet;
 mod platform;
 mod tun_device;
@@ -59,13 +61,17 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            action @ ("install" | "uninstall") => match install::change_installation(action) {
-                Ok(()) => return ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::FAILURE;
+            action @ ("install" | "uninstall" | "install-proxy")
+                if action != "install-proxy" || cfg!(target_os = "macos") =>
+            {
+                match install::change_installation(action) {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            },
+            }
             "probe-installation" => match install::probe_installation() {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(err) => {
@@ -86,8 +92,8 @@ fn main() -> ExitCode {
     };
     let res = runtime.block_on(async {
         #[cfg(target_os = "macos")]
-        if args.get(1).map(String::as_str) == Some("mac-network") {
-            return mac_proxy::run_combined(&args[2..]).await;
+        if args.get(1).map(String::as_str) == Some("mac-service") {
+            return mac_service::run(&args[2..]).await;
         }
         run(&args[1..]).await
     });
@@ -155,7 +161,7 @@ impl ActiveResources {
     }
 }
 
-async fn send_line(writer: &mut tokio::net::tcp::OwnedWriteHalf, line: &str) {
+async fn send_line(writer: &mut (impl tokio::io::AsyncWrite + Unpin), line: &str) {
     let msg = format!("{line}\n");
     let _ = timeout(Duration::from_secs(2), async {
         let _ = writer.write_all(msg.as_bytes()).await;
@@ -198,7 +204,18 @@ async fn run(args: &[String]) -> Result<()> {
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await??;
-    let (read_half, mut write_half) = stream.into_split();
+    let signal = CancellationToken::new();
+    spawn_signal_watcher(signal.clone());
+    run_connection(stream, worker_token, app_token, signal).await
+}
+
+async fn run_connection(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    worker_token: &str,
+    app_token: &str,
+    signal_cancel: CancellationToken,
+) -> Result<()> {
+    let (read_half, mut write_half) = tokio::io::split(stream);
     send_line(&mut write_half, worker_token).await;
 
     let mut reader = BufReader::new(read_half);
@@ -221,14 +238,12 @@ async fn run(args: &[String]) -> Result<()> {
             bail!("invalid control request");
         }
     };
-    if plan.token != *app_token || plan.validate(cfg!(windows)).is_err() {
+    if plan.token != app_token || plan.validate(cfg!(windows)).is_err() {
         send_line(&mut write_half, "rejected").await;
         bail!("invalid control request");
     }
 
-    let signal_cancel = CancellationToken::new();
     let run_cancel = signal_cancel.child_token();
-    spawn_signal_watcher(signal_cancel.clone());
 
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCmd>(8);

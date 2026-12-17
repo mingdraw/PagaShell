@@ -13,12 +13,15 @@ import 'system_proxy_backend.dart';
 
 /// One owner for the entire app, including concurrent starts on different gateways.
 class DesktopSystemProxy implements SystemProxy {
-  DesktopSystemProxy({SystemProxyBackend? backend})
+  DesktopSystemProxy({SystemProxyBackend? backend, this._macHelper})
     : _backend =
           backend ??
-          (Platform.isLinux ? LinuxSystemProxy() : const NativeSystemProxy());
+          (Platform.isLinux && _macHelper == null
+              ? LinuxSystemProxy()
+              : const NativeSystemProxy());
 
   final SystemProxyBackend _backend;
+  final MacNetworkHelper? _macHelper;
   _DesktopProxyLease? _owner;
   int _sequence = 0;
 
@@ -66,18 +69,23 @@ class _DesktopProxyLease implements TunAwareSystemProxyLease {
     service._owner = this;
     // Keep ownership even on failure: restore must handle partial platform writes.
     final backend = service._backend;
-    if (backend is NativeSystemProxy && pendingTun is DesktopTunLease) {
-      final session = _networkSession = pendingTun.prepareNetworkSession();
-      if (session != null) {
-        final result = await session.prepare(backend._portArgs(config));
-        if (result.startsWith('proxy_')) {
-          throw NativeSystemProxy._mapError(PlatformException(code: result));
-        }
-        _chainedUpstream = NativeSystemProxy.parseUpstreamResult(
-          jsonDecode(result),
-        );
-        return;
+    final helper = service._macHelper;
+    if (backend is NativeSystemProxy && helper != null) {
+      final session = _networkSession = MacNetworkSession(helper.openProxy);
+      final withTun = pendingTun is DesktopTunLease;
+      if (withTun) pendingTun.deferProxyUntilReady(session);
+      final result = await session.prepare(
+        backend._portArgs(config),
+        withTun: withTun,
+      );
+      if (result.startsWith('proxy_')) {
+        throw NativeSystemProxy._mapError(PlatformException(code: result));
       }
+      _chainedUpstream = NativeSystemProxy.parseUpstreamResult(
+        jsonDecode(result),
+      );
+      if (!withTun) await session.applyProxy();
+      return;
     }
     _chainedUpstream = await backend.enable(id, config);
   }

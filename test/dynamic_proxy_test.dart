@@ -35,6 +35,8 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 
+class _SharedHelper extends _Tun implements SharedNetworkHelper {}
+
 class _Tun implements ProxyTun, ProxyTunLease {
   final ended = Completer<void>();
   final events = <String>[];
@@ -1369,6 +1371,45 @@ void main() {
     expect(tun.events.last, 'restore');
     expect(backend.events, ['enable', 'restore']);
     expect(engine.proxies.single.closed, isTrue);
+    await sessions.closeAll();
+  });
+
+  testWidgets('共享网络助手在首次系统代理授权后更新面板，安装和卸载入口同步切换', (tester) async {
+    final tun = _SharedHelper()
+      ..installation = ProxyTunInstallation.notInstalled;
+    final (_, _, sessions) = await pump(
+      tester,
+      systemProxy: DesktopSystemProxy(backend: _SystemBackend()),
+      proxyTun: tun,
+    );
+    sessions.openProxy(_gateway);
+    await tester.pumpAndSettle();
+    final install = find.byKey(const ValueKey('proxy-tun-install'));
+    final uninstall = find.byKey(const ValueKey('proxy-tun-uninstall'));
+    final system = find.byKey(const ValueKey('proxy-auto-system'));
+    final adapter = find.byKey(const ValueKey('proxy-tun'));
+    expect(find.text('网络助手未安装'), findsOneWidget);
+    expect(tester.widget<AppIconButton>(install).tooltip, '安装网络助手');
+    expect(tester.widget<shadcn.Checkbox>(system).onChanged, isNotNull);
+    expect(tester.widget<shadcn.Checkbox>(adapter).onChanged, isNull);
+    sessions.networkHelperActionChanged(TunInstallationAction.install);
+    await tester.pump();
+    expect(find.text('正在安装网络助手'), findsOneWidget);
+    expect(tester.widget<AppIconButton>(install).onPressed, isNull);
+    expect(tester.widget<shadcn.Checkbox>(system).onChanged, isNull);
+    sessions.networkHelperActionChanged(null);
+    tun.installation = ProxyTunInstallation.installed;
+    sessions.networkHelperChanged(tun.installation);
+    await tester.pumpAndSettle();
+    expect(find.text('网络助手已安装'), findsOneWidget);
+    expect(tester.widget<AppIconButton>(uninstall).tooltip, '卸载网络助手');
+    expect(tester.widget<shadcn.Checkbox>(adapter).onChanged, isNotNull);
+    expect(tun.installs, 0);
+    await tester.tap(uninstall);
+    await tester.pumpAndSettle();
+    expect(tun.uninstalls, 1);
+    expect(find.text('网络助手未安装'), findsOneWidget);
+    expect(tester.takeException(), isNull);
     await sessions.closeAll();
   });
 

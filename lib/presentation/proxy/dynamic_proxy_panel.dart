@@ -233,7 +233,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       http: _httpEnabled,
       installation: controller.tunInstallation,
       installationAction: controller.tunInstallationAction,
-      inUse: controller.virtualAdapterInUse,
+      inUse: controller.networkHelperInUse,
+      sharedHelper: controller.hasSharedNetworkHelper,
       onSystem: update((value) => _autoSystemProxy = value),
       onChain: update((value) => _chainSystemProxy = value),
       onTun: update((value) => _tunEnabled = value),
@@ -360,6 +361,13 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         if (!mounted) return;
         final error = switch (controller.tunInstallation) {
           ProxyTunInstallation.installed => null,
+          ProxyTunInstallation.updateRequired
+              when controller.hasSharedNetworkHelper =>
+            null,
+          ProxyTunInstallation.unavailable
+              when controller.hasSharedNetworkHelper =>
+            '当前构建缺少网络助手',
+          _ when controller.hasSharedNetworkHelper => '请先安装网络助手',
           ProxyTunInstallation.updateRequired => '请先更新虚拟网卡组件',
           ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
           _ => '请先安装虚拟网卡组件',

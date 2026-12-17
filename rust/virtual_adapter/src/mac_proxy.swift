@@ -1,6 +1,6 @@
 import Foundation
 
-// Each helper process owns one proxy lease. The Rust control task serializes
+// The helper owns at most one proxy lease. The Rust control task serializes
 // all access and never exposes snapshots, credentials or an authorization ref.
 private let settings = MacProxyPreferences()
 private let owner = "pagashell-tun-helper"
@@ -10,7 +10,7 @@ private var prepared: (ports: [String: Int], chain: Bool, upstream: [String: Any
 func proxyPrepare(_ http: UInt16, _ https: UInt16, _ socks: UInt16, _ chain: UInt8) -> UnsafeMutablePointer<CChar>? {
   autoreleasepool {
     do {
-      guard geteuid() == 0, https > 0 else {
+      guard geteuid() == 0, http > 0 || https > 0 || socks > 0 else {
         throw MacProxyPreferences.Failure.permission
       }
       let ports = ["HTTP": Int(http), "HTTPS": Int(https), "SOCKS": Int(socks)]

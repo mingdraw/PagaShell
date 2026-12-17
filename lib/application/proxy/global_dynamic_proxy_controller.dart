@@ -17,7 +17,6 @@ import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../gateways/gateway_controller.dart';
 import '../identities/identity_controller.dart';
-import '../session/session_controller.dart' show TunInstallationAction;
 
 enum GlobalProxyPhase { stopped, starting, running, stopping }
 
@@ -195,6 +194,11 @@ class GlobalDynamicProxyController extends GetxController {
   bool get virtualAdapterInUse =>
       tunPhase.value != GlobalTakeoverPhase.off || _tunLease != null;
   bool get hasTunSupport => _proxyTun != null;
+  bool get hasSharedNetworkHelper => _proxyTun is SharedNetworkHelper;
+  bool get networkHelperInUse =>
+      virtualAdapterInUse ||
+      (hasSharedNetworkHelper &&
+          systemProxyPhase.value != GlobalTakeoverPhase.off);
   bool get hasSystemProxySupport => _systemProxy != null;
 
   bool get needsRestoreCleanup => systemProxyNeedsRestore || tunNeedsRestore;
@@ -460,6 +464,9 @@ class GlobalDynamicProxyController extends GetxController {
     }
     if (virtualAdapterInUse) {
       throw const SystemProxyException('请先关闭虚拟网卡模式后再修改组件');
+    }
+    if (networkHelperInUse) {
+      throw const SystemProxyException('请先关闭系统代理和虚拟网卡后再修改网络助手');
     }
     tunInstallationAction.value = switch (install) {
       false => TunInstallationAction.uninstall,

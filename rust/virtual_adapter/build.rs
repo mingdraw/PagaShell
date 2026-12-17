@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-changed=src/mac_proxy.swift");
     println!("cargo:rerun-if-changed=src/mac_bypass.swift");
+    println!("cargo:rerun-if-changed=src/mac_client.swift");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap().replace("aarch64", "arm64");
     let target = target.replace("-apple-darwin", "-apple-macosx12.0");
@@ -38,6 +39,7 @@ fn main() {
             source,
             "src/mac_proxy.swift",
             "src/mac_bypass.swift",
+            "src/mac_client.swift",
             "-o",
         ])
         .arg(&object)

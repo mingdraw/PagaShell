@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show protected, visibleForTesting;
 import 'package:path/path.dart' as path;
 
 import '../../domain/entities/proxy_config.dart';
@@ -12,15 +12,18 @@ import '../../domain/proxy/system_proxy.dart';
 import 'desktop_tun_plan.dart';
 import 'mac_network_session.dart';
 
-/// The GUI stays unprivileged. Only the helper that owns the TUN
-/// adapter and DNS policies is elevated, after the HTTP CONNECT listener starts.
+/// The GUI stays unprivileged. On macOS launchd owns the installed helper.
 class DesktopProxyTun implements ProxyTun {
   const DesktopProxyTun();
 
-  static ProxyTun? forCurrentPlatform() =>
-      Platform.isWindows || Platform.isMacOS || Platform.isLinux
-      ? const DesktopProxyTun()
-      : null;
+  static DesktopProxyTun? forCurrentPlatform({
+    required String Function(bool uninstall) macPrompt,
+  }) {
+    if (Platform.isMacOS) return MacNetworkHelper(prompt: macPrompt);
+    return Platform.isWindows || Platform.isLinux
+        ? const DesktopProxyTun()
+        : null;
+  }
 
   static String get _helperName =>
       Platform.isWindows ? 'pagashell-tun-helper.exe' : 'pagashell-tun-helper';
@@ -71,11 +74,11 @@ class DesktopProxyTun implements ProxyTun {
 
   @override
   Future<void> install() =>
-      _changeInstallation('install', ProxyTunInstallation.installed);
+      changeInstallation('install', ProxyTunInstallation.installed);
 
   @override
   Future<void> uninstall() =>
-      _changeInstallation('uninstall', ProxyTunInstallation.notInstalled);
+      changeInstallation('uninstall', ProxyTunInstallation.notInstalled);
 
   static const int _windowsElevationCancelledExitCode = 1223;
   static const int _windowsElevationFailedExitCode = 1224;
@@ -92,7 +95,7 @@ class DesktopProxyTun implements ProxyTun {
     final windows = isWindows ?? Platform.isWindows;
     final macOS = isMacOS ?? Platform.isMacOS;
     final linux = isLinux ?? Platform.isLinux;
-    final isInstall = action == 'install';
+    final isInstall = action != 'uninstall';
     final authorizationIncomplete = switch (exitCode) {
       null => true,
       _windowsElevationCancelledExitCode ||
@@ -103,13 +106,18 @@ class DesktopProxyTun implements ProxyTun {
             stderr.toLowerCase().contains('user canceled'),
       _ => false,
     };
+    if (macOS) {
+      if (authorizationIncomplete) return '网络助手授权未完成，请重试';
+      return isInstall ? '网络助手安装失败，请检查系统权限后重试' : '网络助手卸载失败，请先停止系统代理和虚拟网卡';
+    }
     if (authorizationIncomplete) {
       return isInstall ? '虚拟网卡安装未完成，请确认管理员授权后重试' : '虚拟网卡卸载未完成，请确认管理员授权后重试';
     }
     return isInstall ? '虚拟网卡安装失败，请检查系统权限或安全软件后重试' : '虚拟网卡卸载失败，请检查是否有程序占用后重试';
   }
 
-  Future<void> _changeInstallation(
+  @protected
+  Future<void> changeInstallation(
     String action,
     ProxyTunInstallation expected,
   ) async {
@@ -172,64 +180,180 @@ class DesktopProxyTun implements ProxyTun {
       plan: plan,
       launch: (args) => _launch(helper, args),
       exactDns: Platform.isWindows,
-      shareMacAuthorization: Platform.isMacOS,
     );
   }
 
-  static Future<Process> _launch(String helper, List<String> args) async {
+  Future<Process> _launch(String helper, List<String> args) async {
     final Process process;
     if (Platform.isWindows) {
       process = await Process.start(helper, const ['request-elevation']);
       process.stdin.write(jsonEncode(args));
-    } else if (Platform.isMacOS) {
-      process = await Process.start('/usr/bin/osascript', [
-        '-e',
-        _appleScript,
-        helper,
-        ...args,
-      ]);
     } else {
       process = await Process.start('/usr/bin/pkexec', [helper, ...args]);
     }
     process.stdin.close().ignore();
     return process;
   }
+}
+
+/// Both the global and per-gateway proxy use this same installer. Only an
+/// explicit install/update/removal or the first proxy takeover can elevate.
+class MacNetworkHelper extends DesktopProxyTun implements SharedNetworkHelper {
+  MacNetworkHelper({required this.prompt});
+
+  final String Function(bool uninstall) prompt;
+  static const _socketPath =
+      '/Library/Application Support/PagaShell Virtual Adapter/network.sock';
+  bool _changing = false;
+  void Function(ProxyTunInstallation)? onInstallationChanged;
+  void Function(TunInstallationAction?)? onActionChanged;
+  bool Function()? inUse;
+
+  bool get bundled => File(_bundledHelper).existsSync();
+
+  @override
+  Future<Process> _launch(String helper, List<String> args) async {
+    if (helper != _bundledHelper ||
+        args.length != 1 ||
+        !const {
+          'install',
+          'install-proxy',
+          'uninstall',
+        }.contains(args.single)) {
+      throw const SystemProxyException('网络助手授权未完成，请重试');
+    }
+    final process = await Process.start('/usr/bin/osascript', [
+      '-e',
+      _appleScript,
+      helper,
+      args.single,
+      prompt(args.single == 'uninstall'),
+    ]);
+    process.stdin.close().ignore();
+    return process;
+  }
 
   static const _appleScript = '''
 on run argv
-    set commandText to quoted form of item 1 of argv
-    repeat with i from 2 to count of argv
-        set commandText to commandText & " " & quoted form of item i of argv
-    end repeat
-    do shell script commandText with administrator privileges
+    set commandText to quoted form of item 1 of argv & " " & quoted form of item 2 of argv
+    do shell script commandText with prompt (item 3 of argv) with administrator privileges
 end run
 ''';
+
+  @protected
+  Future<Socket> openSocket() async {
+    try {
+      return await Socket.connect(
+        InternetAddress(_socketPath, type: InternetAddressType.unix),
+        0,
+        timeout: const Duration(seconds: 5),
+      );
+    } on Object {
+      throw const SystemProxyException('无法连接网络助手，请检查系统后台项目权限或重新安装网络助手');
+    }
+  }
+
+  @override
+  Future<void> install() => _manualChange('install');
+
+  @override
+  Future<void> uninstall() => _manualChange('uninstall');
+
+  Future<void> _manualChange(String action) async {
+    if (inUse?.call() == true) {
+      throw const SystemProxyException('请先关闭系统代理和虚拟网卡后再修改网络助手');
+    }
+    await _changeOnce(action, await inspectInstallation());
+  }
+
+  Future<void> _changeOnce(String action, ProxyTunInstallation previous) async {
+    if (_changing) {
+      throw const SystemProxyException('网络助手正在变更，请稍后重试');
+    }
+    _changing = true;
+    final expected = action == 'uninstall'
+        ? ProxyTunInstallation.notInstalled
+        : ProxyTunInstallation.installed;
+    try {
+      onActionChanged?.call(switch (action) {
+        'uninstall' => TunInstallationAction.uninstall,
+        _ when previous == ProxyTunInstallation.updateRequired =>
+          TunInstallationAction.update,
+        _ => TunInstallationAction.install,
+      });
+      await changeInstallation(action, expected);
+      onInstallationChanged?.call(expected);
+    } finally {
+      _changing = false;
+      onActionChanged?.call(null);
+    }
+  }
+
+  Future<Socket> openProxy() async {
+    final state = await inspectInstallation();
+    switch (state) {
+      case ProxyTunInstallation.notInstalled:
+      case ProxyTunInstallation.updateRequired:
+        await _changeOnce('install-proxy', state);
+      case ProxyTunInstallation.unavailable:
+        throw const SystemProxyException('无法连接网络助手，请检查系统后台项目权限或重新安装网络助手');
+      case ProxyTunInstallation.installed:
+        break;
+    }
+    // Never silently retry an authorization after cancellation or a rejected
+    // connection. A disabled background service needs attention in Settings.
+    return openSocket();
+  }
+
+  @override
+  Future<ProxyTunLease> _prepareLease(DesktopTunPlan plan) async {
+    switch (await inspectInstallation()) {
+      case ProxyTunInstallation.installed:
+        break;
+      case ProxyTunInstallation.updateRequired:
+        // A saved TUN configuration can still reference the old, per-start
+        // helper. Migrate it once, before a combined start acquires its leases.
+        await _changeOnce('install', ProxyTunInstallation.updateRequired);
+      case ProxyTunInstallation.notInstalled:
+        throw const SystemProxyException('请先安装网络助手');
+      case ProxyTunInstallation.unavailable:
+        throw const SystemProxyException('当前构建缺少网络助手');
+    }
+    return DesktopTunLease.macOS(plan: plan, connect: openSocket);
+  }
 }
 
 /// One network lease, potentially served by more than one helper process.
 class DesktopTunLease implements ProxyTunLease {
   DesktopTunLease({
     required this._plan,
-    required this.launch,
+    required Future<Process> Function(List<String>) this._launch,
     this.exactDns = false,
-    this.shareMacAuthorization = false,
-  });
+  }) : _connect = null;
 
-  final bool shareMacAuthorization;
+  DesktopTunLease.macOS({
+    required this._plan,
+    required Future<Socket> Function() this._connect,
+  }) : _launch = null,
+       exactDns = false;
+
+  final Future<Socket> Function()? _connect;
   MacNetworkSession? _networkSession;
 
-  MacNetworkSession? prepareNetworkSession() {
-    if (!shareMacAuthorization) return null;
-    if (_requested || _stopping || _networkSession != null) {
+  void deferProxyUntilReady(MacNetworkSession session) {
+    if (_connect == null ||
+        _requested ||
+        _stopping ||
+        _networkSession != null) {
       throw const SystemProxyException('无法启动虚拟网卡');
     }
-    return _networkSession = MacNetworkSession(launch, _token());
+    _networkSession = session;
   }
 
   DesktopTunPlan _plan;
   final bool exactDns;
   Map<String, List<String>> _pinned = const {};
-  final Future<Process> Function(List<String>) launch;
+  final Future<Process> Function(List<String>)? _launch;
   final _id = _token();
   final _done = Completer<void>();
   _TunHelperAttempt? _attempt;
@@ -409,26 +533,35 @@ class DesktopTunLease implements ProxyTunLease {
   Future<void> _open(_TunHelperAttempt attempt) async {
     if (!_acceptsHandshake(attempt)) return;
     try {
+      final workerToken = _token();
+      final appToken = _token();
+      attempt.appToken = appToken;
+      if (_connect case final connect?) {
+        final socket = await connect();
+        if (!_acceptsHandshake(attempt)) {
+          socket.destroy();
+          return;
+        }
+        _connectWorker(attempt, socket, workerToken, appToken);
+        socket.writeln(
+          jsonEncode({
+            'tun': [workerToken, appToken],
+          }),
+        );
+        return;
+      }
       final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       if (!_acceptsHandshake(attempt)) {
         await listener.close();
         return;
       }
       attempt.server = listener;
-      final workerToken = _token();
-      final appToken = _token();
-      attempt.appToken = appToken;
       listener.listen(
-        (socket) => _connect(attempt, socket, workerToken, appToken),
+        (socket) => _connectWorker(attempt, socket, workerToken, appToken),
         onError: (Object _) => attempt.complete('failed'),
       );
       final args = ['${listener.port}', workerToken, appToken];
-      final session = _networkSession;
-      if (session != null && !attempt.recovery) {
-        await session.startAdapter(args);
-        return;
-      }
-      final process = await launch(args);
+      final process = await _launch!(args);
       process.stdout.drain<void>().ignore();
       process.stderr.drain<void>().ignore();
       if (!identical(_attempt, attempt)) {
@@ -444,12 +577,14 @@ class DesktopTunLease implements ProxyTunLease {
           }
         }),
       );
+    } on SystemProxyException {
+      attempt.complete('network-helper');
     } on Object {
       attempt.complete('failed');
     }
   }
 
-  void _connect(
+  void _connectWorker(
     _TunHelperAttempt attempt,
     Socket socket,
     String workerToken,
@@ -466,7 +601,10 @@ class DesktopTunLease implements ProxyTunLease {
       }
       attempt.socket = null;
       socket.destroy();
-      if (!attempt.authenticated) return;
+      if (!attempt.authenticated) {
+        if (_connect != null) attempt.complete('network-helper');
+        return;
+      }
       attempt.complete('failed');
       _completeReconfigure('reconfigure-failed:failed');
       _completeStop(_cleaned);
@@ -657,6 +795,7 @@ class DesktopTunLease implements ProxyTunLease {
     'proxy-bypass' => '无法为网关规则设置系统代理例外，请检查其他代理是否锁定了系统设置',
     'loop' => '虚拟网卡规则覆盖了网关或上游代理地址，请缩小范围',
     'permission' => '虚拟网卡需要管理员授权，授权后请重试',
+    'network-helper' => '无法连接网络助手，请检查系统后台项目权限或重新安装网络助手',
     'cancelled' => '连接已取消',
     'timeout' => '等待虚拟网卡就绪超时',
     _ => '无法启动虚拟网卡',

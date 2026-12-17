@@ -10,6 +10,8 @@ enum ProxyTunInstallation {
   installed,
 }
 
+enum TunInstallationAction { install, update, uninstall }
+
 /// 单个网关贡献给全局虚拟网卡的规则集合，携带网关名称以便精确定位校验错误。
 class TunGatewayRules {
   const TunGatewayRules({
@@ -95,6 +97,9 @@ abstract interface class ProxyTun {
   /// Verify the aggregated multi-gateway routing spec and find the local helper.
   Future<ProxyTunLease> prepareGlobal(TunRoutingSpec spec);
 }
+
+/// System proxy and adapter operations share a single installed component.
+abstract interface class SharedNetworkHelper implements ProxyTun {}
 
 abstract interface class ProxyTunLease {
   /// Resolve the addresses that will keep their original route for this lease.

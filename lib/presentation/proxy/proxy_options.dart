@@ -2,8 +2,6 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import '../../application/session/session_controller.dart'
-    show TunInstallationAction;
 import '../../domain/proxy/proxy_tun.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -41,6 +39,7 @@ Widget proxyOptions(
   bool systemBusy = false,
   bool tunBusy = false,
   bool hasTunSupport = true,
+  bool sharedHelper = false,
   String? upstream,
 }) {
   final changing = installationAction != null;
@@ -56,20 +55,28 @@ Widget proxyOptions(
       ? installationAction == TunInstallationAction.uninstall
       : installed;
   final (action, icon) = switch (installation) {
-    ProxyTunInstallation.installed => ('卸载虚拟网卡'.tr, AppIcons.trash2),
-    ProxyTunInstallation.updateRequired => ('更新虚拟网卡'.tr, AppIcons.rotateCw),
-    _ => ('安装虚拟网卡'.tr, AppIcons.download),
+    ProxyTunInstallation.installed => (
+      sharedHelper ? '卸载网络助手'.tr : '卸载虚拟网卡'.tr,
+      AppIcons.trash2,
+    ),
+    ProxyTunInstallation.updateRequired => (
+      sharedHelper ? '更新网络助手'.tr : '更新虚拟网卡'.tr,
+      AppIcons.rotateCw,
+    ),
+    _ => (sharedHelper ? '安装网络助手'.tr : '安装虚拟网卡'.tr, AppIcons.download),
   };
   final status = (switch (installationAction) {
-    TunInstallationAction.install => '正在安装虚拟网卡',
-    TunInstallationAction.update => '正在更新虚拟网卡',
-    TunInstallationAction.uninstall => '正在卸载虚拟网卡',
+    TunInstallationAction.install => sharedHelper ? '正在安装网络助手' : '正在安装虚拟网卡',
+    TunInstallationAction.update => sharedHelper ? '正在更新网络助手' : '正在更新虚拟网卡',
+    TunInstallationAction.uninstall => sharedHelper ? '正在卸载网络助手' : '正在卸载虚拟网卡',
     null => switch (installation) {
-      null => '正在检查虚拟网卡',
-      ProxyTunInstallation.unavailable => '当前构建缺少虚拟网卡组件',
-      ProxyTunInstallation.notInstalled => '虚拟网卡未安装',
-      ProxyTunInstallation.updateRequired => '虚拟网卡组件待更新',
-      ProxyTunInstallation.installed => '虚拟网卡已安装',
+      null => sharedHelper ? '正在检查网络助手' : '正在检查虚拟网卡',
+      ProxyTunInstallation.unavailable =>
+        sharedHelper ? '当前构建缺少网络助手' : '当前构建缺少虚拟网卡组件',
+      ProxyTunInstallation.notInstalled => sharedHelper ? '网络助手未安装' : '虚拟网卡未安装',
+      ProxyTunInstallation.updateRequired =>
+        sharedHelper ? '网络助手待更新' : '虚拟网卡组件待更新',
+      ProxyTunInstallation.installed => sharedHelper ? '网络助手已安装' : '虚拟网卡已安装',
     },
   }).tr;
   final label = global
@@ -90,7 +97,7 @@ Widget proxyOptions(
   final systemToggle = proxyCheckbox(
     system,
     Text('系统代理'.tr, style: label),
-    systemBusy ? null : onSystem,
+    systemBusy || (sharedHelper && changing) ? null : onSystem,
     key: ValueKey(global ? 'global-proxy-system-toggle' : 'proxy-auto-system'),
   );
   return Wrap(
@@ -110,7 +117,7 @@ Widget proxyOptions(
         proxyCheckbox(
           chain,
           Text('串联已有系统代理'.tr, style: label),
-          systemBusy ? null : onChain,
+          systemBusy || (sharedHelper && changing) ? null : onChain,
           key: ValueKey(
             global ? 'global-proxy-chain-toggle' : 'proxy-chain-system',
           ),

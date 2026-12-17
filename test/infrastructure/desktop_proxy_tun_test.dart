@@ -14,17 +14,226 @@ import 'package:pagashell/infrastructure/proxy/desktop_tun_plan.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 
 void main() {
-  test('macOS 同时启动只提权一次，保留串联上游和独立的停止、恢复重试', () async {
-    final launches = <List<String>>[];
-    final workerReady = Completer<_Worker>();
-    final exit = Completer<int>();
-    final tun = _lease((args) async {
-      launches.add(args);
-      expect(args.first, 'mac-network');
-      workerReady.complete(await _Worker.connectNetwork(args));
-      return _Bootstrap(exit.future);
-    }, shared: true);
-    final proxy = DesktopSystemProxy().createLease(
+  test('macOS 首次只启用系统代理时安装一次，重新开启和重建服务不再授权', () async {
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.notInstalled;
+    final changes = <ProxyTunInstallation>[];
+    helper.onInstallationChanged = changes.add;
+    final progress = <TunInstallationAction?>[];
+    helper.onActionChanged = progress.add;
+    const config = ProxyConfig(
+      httpEnabled: false,
+      httpsEnabled: false,
+      socks5Enabled: true,
+      socks5Port: 1080,
+    );
+    for (var i = 0; i < 3; i++) {
+      final proxy = DesktopSystemProxy(macHelper: helper).createLease(config);
+      final enabling = proxy.enable();
+      final worker = await helper.nextProxy();
+      expect(worker.request, {
+        'httpPort': 0,
+        'httpsPort': 0,
+        'socksPort': 1080,
+        'chainExisting': true,
+        'withTun': false,
+      });
+      worker.reply(
+        '{"socks5":{"host":"127.0.0.1","port":7897,"protocol":"socks5"}}',
+      );
+      expect(await worker.next(), 'apply');
+      worker.reply('applied');
+      await enabling;
+      expect(proxy.chainedUpstream?.socks5?.port, 7897);
+      final restoring = proxy.restore();
+      expect(await worker.next(), 'restore');
+      worker.reply('restored');
+      await restoring;
+      await worker.disconnect();
+    }
+    expect(changes, [ProxyTunInstallation.installed]);
+    expect(progress, [TunInstallationAction.install, null]);
+    expect(helper.actions, ['install-proxy']);
+    expect(helper.connections, 3);
+  }, skip: Platform.isWindows);
+
+  test('macOS 取消首次安装后不重复弹窗，主动重试成功，禁用后台服务不会自动重装', () async {
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.notInstalled
+      ..cancel = true;
+    final progress = <TunInstallationAction?>[];
+    helper.onActionChanged = progress.add;
+    final service = DesktopSystemProxy(macHelper: helper);
+    final denied = service.createLease(const ProxyConfig());
+    await expectLater(denied.enable(), throwsA(isA<SystemProxyException>()));
+    await denied.restore();
+    expect(helper.actions, ['install-proxy']);
+    expect(helper.connections, 0);
+    expect(progress, [TunInstallationAction.install, null]);
+    helper.cancel = false;
+    final retry = service.createLease(const ProxyConfig());
+    final enabling = retry.enable();
+    final worker = await helper.nextProxy();
+    worker.reply('{}');
+    expect(await worker.next(), 'apply');
+    worker.reply('applied');
+    await enabling;
+    final restoring = retry.restore();
+    expect(await worker.next(), 'restore');
+    worker.reply('restored');
+    await restoring;
+    await worker.disconnect();
+    helper.disabled = true;
+    final disabled = service.createLease(const ProxyConfig());
+    await expectLater(
+      disabled.enable(),
+      throwsA(
+        isA<SystemProxyException>().having(
+          (e) => e.message,
+          'message',
+          contains('后台项目权限'),
+        ),
+      ),
+    );
+    await disabled.restore();
+    expect(helper.actions, ['install-proxy', 'install-proxy']);
+    expect(progress, [
+      TunInstallationAction.install,
+      null,
+      TunInstallationAction.install,
+      null,
+    ]);
+    expect(helper.connections, 2);
+  }, skip: Platform.isWindows);
+
+  test('macOS 手动安装后独立启用网卡，热切换系统代理和恢复均不再提权', () async {
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.notInstalled;
+    await helper.install();
+    final tun = await helper.prepareGlobal(
+      const TunRoutingSpec(port: 18080, global: true),
+    );
+    final started = tun.enable(cancelled: Completer<void>().future);
+    final adapter = await helper.nextAdapter();
+    adapter.reply('ready');
+    await started;
+    helper.inUse = () => true;
+    await expectLater(helper.uninstall(), throwsA(isA<SystemProxyException>()));
+    expect(helper.actions, ['install']);
+    final service = DesktopSystemProxy(macHelper: helper);
+    for (final chain in [true, false]) {
+      final lease = service.createLease(ProxyConfig(chainSystemProxy: chain));
+      final enabling = lease.enable();
+      final worker = await helper.nextProxy();
+      expect(worker.request['chainExisting'], chain);
+      worker.reply('{}');
+      expect(await worker.next(), 'apply');
+      worker.reply('applied');
+      await enabling;
+      final stopping = lease.restore();
+      expect(await worker.next(), 'restore');
+      worker.reply('restored');
+      await stopping;
+      await worker.disconnect();
+    }
+    final stopped = tun.restore();
+    expect(await adapter.next(), 'stop');
+    adapter.reply('stopped');
+    await stopped;
+    await adapter.disconnect();
+    expect(helper.actions, ['install']);
+    expect(helper.connections, 3);
+    helper.inUse = () => false;
+    await helper.uninstall();
+    expect(helper.state, ProxyTunInstallation.notInstalled);
+    expect(helper.actions, ['install', 'uninstall']);
+  }, skip: Platform.isWindows);
+
+  test('macOS 已保存的网卡和系统代理联合配置只升级一次，随后走两个独立连接', () async {
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.updateRequired;
+    final tun = await helper.prepareGlobal(
+      const TunRoutingSpec(port: 18080, global: true, systemProxyEnabled: true),
+    );
+    expect(helper.actions, ['install']);
+    final proxy = DesktopSystemProxy(macHelper: helper)
+        .createLease(const ProxyConfig());
+    final preparing = proxy.enableBeforeTun(tun);
+    final worker = await helper.nextProxy();
+    worker.reply('{}');
+    await preparing;
+    final activating = tun.enable(cancelled: Completer<void>().future);
+    final adapter = await helper.nextAdapter();
+    adapter.reply('ready');
+    expect(await worker.next(), 'apply');
+    worker.reply('applied');
+    await activating;
+    final restoring = proxy.restore();
+    expect(await worker.next(), 'restore');
+    worker.reply('restored');
+    await restoring;
+    await worker.disconnect();
+    final stopping = tun.restore();
+    expect(await adapter.next(), 'stop');
+    adapter.reply('stopped');
+    await stopping;
+    await adapter.disconnect();
+    expect(helper.actions, ['install']);
+    expect(helper.connections, 2);
+  }, skip: Platform.isWindows);
+
+  test('macOS 网卡失去连接后使用同一助手恢复原会话，无需再次授权', () async {
+    final helper = await _MacHelper.start();
+    final tun = await helper.prepareGlobal(
+      const TunRoutingSpec(port: 18080, global: true),
+    );
+    final started = tun.enable(cancelled: Completer<void>().future);
+    final adapter = await helper.nextAdapter();
+    adapter.reply('ready');
+    await started;
+    await adapter.disconnect();
+    await tun.done;
+    final stopping = tun.restore();
+    final recovery = await helper.nextAdapter();
+    expect(recovery.request['restore'], isTrue);
+    expect(recovery.request['id'], adapter.request['id']);
+    expect(recovery.request['token'], isNot(adapter.request['token']));
+    recovery.reply('stopped');
+    await stopping;
+    await recovery.disconnect();
+    expect(helper.actions, isEmpty);
+    expect(helper.connections, 2);
+  }, skip: Platform.isWindows);
+
+  test('macOS 独立系统代理拒绝冲突，未写入时释放所有权且不请求第二次授权', () async {
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.updateRequired;
+    final service = DesktopSystemProxy(macHelper: helper);
+    for (var i = 0; i < 2; i++) {
+      final proxy = service.createLease(const ProxyConfig());
+      final failed = expectLater(
+        proxy.enable(),
+        throwsA(
+          isA<SystemProxyException>().having(
+            (e) => e.message,
+            'message',
+            contains('系统代理已被占用'),
+          ),
+        ),
+      );
+      final worker = await helper.nextProxy();
+      worker.reply('proxy_conflict');
+      await failed;
+      await proxy.restore();
+      await worker.disconnect();
+    }
+    expect(helper.actions, ['install-proxy']);
+  }, skip: Platform.isWindows);
+
+  test('macOS 已安装后同时启动无需提权，保留串联上游和独立的停止、恢复重试', () async {
+    final helper = await _MacHelper.start();
+    final tun = helper.adapter();
+    final proxy = DesktopSystemProxy(macHelper: helper).createLease(
       const ProxyConfig(
         httpPort: 18080,
         httpsPort: 18080,
@@ -34,13 +243,14 @@ void main() {
     );
     await tun.prepareControlHosts(['192.0.2.21', '127.0.0.1']);
     final enabling = proxy.enableBeforeTun(tun);
-    final worker = await workerReady.future;
+    final worker = await helper.nextProxy();
     addTearDown(worker.disconnect);
-    expect(jsonDecode(await worker.next()), {
+    expect(worker.request, {
       'httpPort': 18080,
       'httpsPort': 18080,
       'socksPort': 1080,
       'chainExisting': true,
+      'withTun': true,
     });
     worker.reply(
       '{"https":{"host":"127.0.0.1","port":7897,"protocol":"http"}}',
@@ -48,7 +258,7 @@ void main() {
     await enabling;
     expect(proxy.chainedUpstream?.https?.port, 7897);
     final activating = tun.enable(cancelled: Completer<void>().future);
-    final adapter = await worker.connectAdapter();
+    final adapter = await helper.nextAdapter();
     addTearDown(adapter.disconnect);
     expect(adapter.request['global'], isFalse);
     expect(adapter.request['standaloneRules'], isFalse);
@@ -77,24 +287,18 @@ void main() {
     expect(await worker.next(), 'restore');
     worker.reply('restored');
     await restoring;
-    exit.complete(0);
-    expect(launches, hasLength(1));
-  }, skip: !Platform.isMacOS);
+    expect(helper.installs, 0);
+    expect(helper.connections, 2);
+  }, skip: Platform.isWindows);
 
   test('macOS 网卡就绪后系统代理未生效，联合启动失败且可用原授权回滚', () async {
-    final workerReady = Completer<_Worker>();
-    final exit = Completer<int>();
-    var launches = 0;
-    final tun = _lease((args) async {
-      launches++;
-      workerReady.complete(await _Worker.connectNetwork(args));
-      return _Bootstrap(exit.future);
-    }, shared: true);
-    final proxy = DesktopSystemProxy().createLease(const ProxyConfig());
+    final helper = await _MacHelper.start();
+    final tun = helper.adapter();
+    final proxy = DesktopSystemProxy(macHelper: helper)
+        .createLease(const ProxyConfig());
     final preparing = proxy.enableBeforeTun(tun);
-    final worker = await workerReady.future;
+    final worker = await helper.nextProxy();
     addTearDown(worker.disconnect);
-    await worker.next();
     worker.reply('{}');
     await preparing;
     final failed = expectLater(
@@ -107,7 +311,7 @@ void main() {
         ),
       ),
     );
-    final adapter = await worker.connectAdapter();
+    final adapter = await helper.nextAdapter();
     addTearDown(adapter.disconnect);
     adapter.reply('ready');
     expect(await worker.next(), 'apply');
@@ -121,9 +325,8 @@ void main() {
     expect(await worker.next(), 'restore');
     worker.reply('restored');
     await restoring;
-    exit.complete(0);
-    expect(launches, 1);
-  }, skip: !Platform.isMacOS);
+    expect(helper.installs, 0);
+  }, skip: Platform.isWindows);
 
   test('macOS 助手意外退出后只读检查系统设置，仍指向本机时保留所有权并允许重试', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -142,22 +345,18 @@ void main() {
       return ++checks == 2;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    final workerReady = Completer<_Worker>();
-    final exit = Completer<int>();
-    final tun = _lease((args) async {
-      workerReady.complete(await _Worker.connectNetwork(args));
-      return _Bootstrap(exit.future);
-    }, shared: true);
-    final service = DesktopSystemProxy();
+    final helper = await _MacHelper.start();
+    final tun = helper.adapter();
+    final service = DesktopSystemProxy(macHelper: helper);
     const config = ProxyConfig(httpEnabled: false);
     final proxy = service.createLease(config);
     final enabling = proxy.enableBeforeTun(tun);
-    final worker = await workerReady.future;
-    expect(jsonDecode(await worker.next()), containsPair('httpPort', 0));
+    final worker = await helper.nextProxy();
+    expect(worker.request, containsPair('httpPort', 0));
     worker.reply('{}');
     await enabling;
     final activating = tun.enable(cancelled: Completer<void>().future);
-    final adapter = await worker.connectAdapter();
+    final adapter = await helper.nextAdapter();
     addTearDown(adapter.disconnect);
     adapter.reply('ready');
     expect(await worker.next(), 'apply');
@@ -168,7 +367,6 @@ void main() {
     adapter.reply('stopped');
     await stopping;
     await worker.disconnect();
-    exit.complete(1);
     await expectLater(proxy.restore(), throwsA(isA<SystemProxyException>()));
     expect(checks, 1);
     await expectLater(
@@ -178,16 +376,14 @@ void main() {
     await proxy.restore();
     await proxy.restore();
     expect(checks, 2);
-  }, skip: !Platform.isMacOS);
+  }, skip: Platform.isWindows);
 
   test('macOS 联合授权被取消后释放所有权，不再单独请求系统代理授权', () async {
-    var launches = 0;
-    final tun = _lease((args) async {
-      launches++;
-      expect(args.first, 'mac-network');
-      return _Bootstrap(Future.value(1));
-    }, shared: true);
-    final service = DesktopSystemProxy();
+    final helper = await _MacHelper.start()
+      ..state = ProxyTunInstallation.updateRequired
+      ..cancel = true;
+    final tun = helper.adapter();
+    final service = DesktopSystemProxy(macHelper: helper);
     final proxy = service.createLease(const ProxyConfig());
     await expectLater(
       proxy.enableBeforeTun(tun),
@@ -195,14 +391,15 @@ void main() {
         isA<SystemProxyException>().having(
           (error) => error.message,
           'message',
-          '没有修改系统代理的权限，请授权后重试',
+          '网络助手授权未完成，请重试',
         ),
       ),
     );
     await tun.restore();
     await proxy.restore();
-    expect(launches, 1);
-  }, skip: !Platform.isMacOS);
+    expect(helper.installs, 1);
+    expect(helper.connections, 0);
+  }, skip: Platform.isWindows);
 
   test('助手断开后按原会话恢复，恢复失败可以重试', () async {
     final workers = <_Worker>[];
@@ -528,7 +725,7 @@ void main() {
         stderr: 'execution error: User canceled. (-128)',
         isMacOS: true,
       ),
-      '虚拟网卡安装未完成，请确认管理员授权后重试',
+      '网络助手授权未完成，请重试',
     );
     expect(
       check(
@@ -537,7 +734,7 @@ void main() {
         stderr: 'virtual adapter probe failed',
         isMacOS: true,
       ),
-      '虚拟网卡安装失败，请检查系统权限或安全软件后重试',
+      '网络助手安装失败，请检查系统权限后重试',
     );
 
     // Linux: pkexec 126/127 indicates authorization dismissal or failure.
@@ -558,46 +755,88 @@ void main() {
 
 DesktopTunLease _lease(
   Future<Process> Function(List<String>) launch, {
-  bool shared = false,
   bool standalone = false,
 }) => DesktopTunLease(
-  shareMacAuthorization: shared,
-  plan: DesktopTunPlan.fromConfig(
-    ProxyConfig(
-      autoSystemProxy: !standalone,
-      tunEnabled: true,
-      mode: ProxyMode.rule,
-      rules: const [
-        ProxyRule(type: ProxyRuleType.domainSuffix, value: 'gateway.test'),
-      ],
-    ),
-    exactDns: false,
-  ),
+  plan: _plan(standalone: standalone),
   launch: launch,
 );
 
-class _Worker {
-  _Worker(this.socket, this.lines, this.request);
+DesktopTunPlan _plan({bool standalone = false}) => DesktopTunPlan.fromConfig(
+  ProxyConfig(
+    autoSystemProxy: !standalone,
+    tunEnabled: true,
+    mode: ProxyMode.rule,
+    rules: const [
+      ProxyRule(type: ProxyRuleType.domainSuffix, value: 'gateway.test'),
+    ],
+  ),
+  exactDns: false,
+);
 
-  final Socket socket;
-  final StreamIterator<String> lines;
-  final Map<String, Object?> request;
+/// Exercise Dart's real Unix socket framing without changing macOS settings.
+class _MacHelper extends MacNetworkHelper {
+  _MacHelper(this.server, this.address)
+    : sockets = StreamIterator(server),
+      super(prompt: (_) => '');
 
-  Future<_Worker> connectAdapter() async {
-    final start = await next();
-    expect(start, startsWith('tun '));
-    return connect(
-      (jsonDecode(start.substring(4)) as List<Object?>).cast<String>(),
+  final ServerSocket server;
+  final InternetAddress address;
+  final StreamIterator<Socket> sockets;
+  ProxyTunInstallation state = ProxyTunInstallation.installed;
+  bool cancel = false;
+  bool disabled = false;
+  final actions = <String>[];
+  int get installs => actions.where((action) => action != 'uninstall').length;
+  int connections = 0;
+
+  static Future<_MacHelper> start() async {
+    final folder = await Directory.systemTemp.createTemp('ps-net-');
+    final address = InternetAddress(
+      '${folder.path}/helper',
+      type: InternetAddressType.unix,
     );
+    final helper = _MacHelper(await ServerSocket.bind(address, 0), address);
+    addTearDown(() async {
+      await helper.sockets.cancel();
+      await helper.server.close();
+      await folder.delete(recursive: true);
+    });
+    return helper;
   }
 
-  static Future<_Worker> connectNetwork(List<String> args) async {
-    // Ownership passes to the worker, which destroys the socket in disconnect.
+  @override
+  Future<ProxyTunInstallation> inspectInstallation() async => state;
+
+  @override
+  Future<void> changeInstallation(
+    String action,
+    ProxyTunInstallation expected,
+  ) async {
+    actions.add(action);
+    if (cancel) throw const SystemProxyException('网络助手授权未完成，请重试');
+    state = expected;
+  }
+
+  @override
+  Future<Socket> openSocket() async {
+    connections++;
+    if (disabled) {
+      throw const SystemProxyException('无法连接网络助手，请检查系统后台项目权限或重新安装网络助手');
+    }
+    return Socket.connect(address, 0);
+  }
+
+  DesktopTunLease adapter() =>
+      DesktopTunLease.macOS(plan: _plan(), connect: openSocket);
+
+  Future<_Worker> nextProxy() => _receive(false);
+  Future<_Worker> nextAdapter() => _receive(true);
+
+  Future<_Worker> _receive(bool tun) async {
+    expect(await sockets.moveNext(), isTrue);
+    // The worker owns this socket until disconnect.
     // ignore: close_sinks
-    final socket = await Socket.connect(
-      InternetAddress(args[1], type: InternetAddressType.unix),
-      0,
-    );
+    final socket = sockets.current;
     socket.done.ignore();
     final lines = StreamIterator(
       socket
@@ -605,9 +844,27 @@ class _Worker {
           .transform(utf8.decoder)
           .transform(const LineSplitter()),
     );
-    socket.writeln(args[2]);
-    return _Worker(socket, lines, {});
+    expect(await lines.moveNext(), isTrue);
+    final first = jsonDecode(lines.current) as Map<String, Object?>;
+    if (!tun) {
+      return _Worker(socket, lines, first['proxy']! as Map<String, Object?>);
+    }
+    final tokens = (first['tun']! as List<Object?>).cast<String>();
+    expect(tokens, hasLength(2));
+    socket.writeln(tokens.first);
+    expect(await lines.moveNext(), isTrue);
+    final plan = jsonDecode(lines.current) as Map<String, Object?>;
+    expect(plan['token'], tokens.last);
+    return _Worker(socket, lines, plan);
   }
+}
+
+class _Worker {
+  _Worker(this.socket, this.lines, this.request);
+
+  final Socket socket;
+  final StreamIterator<String> lines;
+  final Map<String, Object?> request;
 
   static Future<_Worker> connect(List<String> args) async {
     // Ownership passes to the worker, which destroys the socket in disconnect.
@@ -644,11 +901,8 @@ class _Worker {
 }
 
 class _Bootstrap implements Process {
-  _Bootstrap([this.exit]);
-  final Future<int>? exit;
-
   @override
-  Future<int> get exitCode => exit ?? Future.value(0);
+  Future<int> get exitCode => Future.value(0);
 
   @override
   Stream<Uint8List> get stdout => const Stream.empty();

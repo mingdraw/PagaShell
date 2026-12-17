@@ -49,8 +49,6 @@ enum SessionCloseStep {
   connection,
 }
 
-enum TunInstallationAction { install, update, uninstall }
-
 typedef HostSessionActivity = ({
   bool active,
   int count,
@@ -641,6 +639,19 @@ class SessionController extends GetxController {
   TunInstallationAction? get tunInstallationAction =>
       _tunInstallationAction.value;
   bool get virtualAdapterInUse => _tunOwner.value != null;
+  bool get hasSharedNetworkHelper => _proxyTun is SharedNetworkHelper;
+  bool get networkHelperInUse =>
+      virtualAdapterInUse ||
+      (hasSharedNetworkHelper &&
+          _runtimes.values.any((runtime) => runtime.systemProxyLease != null));
+
+  void networkHelperChanged(ProxyTunInstallation state) {
+    if (!_disposed) _tunInstallation.value = state;
+  }
+
+  void networkHelperActionChanged(TunInstallationAction? action) {
+    if (!_disposed) _tunInstallationAction.value = action;
+  }
 
   Future<void> refreshTunInstallation() {
     if (_proxyTun == null || tunInstallationAction != null) {
@@ -661,6 +672,9 @@ class SessionController extends GetxController {
     if (backend == null || tunInstallationAction != null || _disposed) return;
     if (virtualAdapterInUse) {
       throw const SystemProxyException('请先停止正在使用虚拟网卡的代理');
+    }
+    if (networkHelperInUse) {
+      throw const SystemProxyException('请先关闭系统代理和虚拟网卡后再修改网络助手');
     }
     _tunInstallationAction.value = switch (install) {
       false => TunInstallationAction.uninstall,
@@ -1542,7 +1556,7 @@ class SessionController extends GetxController {
         chainedUpstream = lease.chainedUpstream;
         if (chainedUpstream != previewUpstream) {
           if (tun != null) {
-            throw const SystemProxyException('原系统代理在启动期间发生变化，请重试启动虚拟网卡');
+            throw const SystemProxyException('原系统代理在启动期间发生变化，请重试启动代理');
           }
           if (proxy case final DynamicProxyHotReload reloader) {
             await reloader.updateRouting(
