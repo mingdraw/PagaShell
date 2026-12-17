@@ -591,7 +591,7 @@ class McpToolExecutor implements McpServerDelegate {
   Future<List<Map<String, Object?>>> _hostSummaries({String? query}) async {
     final sshHosts =
         (await hosts.loadAll(query: query))
-            .where((host) => host.isSsh)
+            .where((host) => host.supportsSshChannels)
             .toList()
           ..sort((a, b) => a.name.compareTo(b.name));
 
@@ -661,7 +661,7 @@ class McpToolExecutor implements McpServerDelegate {
       saved = await hosts.findSaved(hostId);
     } else {
       final matches = (await hosts.loadAll(name: name))
-          .where((item) => item.isSsh)
+          .where((item) => item.supportsSshChannels)
           .toList();
       if (matches.length > 1) {
         final ids = matches.map((item) => item.id).join(', ');
@@ -693,14 +693,18 @@ class McpToolExecutor implements McpServerDelegate {
 
     final host = saved;
     final target = '${host.name} · ${host.address}';
-    if (!host.isSsh) {
+    if (!host.supportsSshChannels) {
       return (
-        result: const McpToolResult(
-          text: 'RDP and VNC desktop services are not supported by MCP SSH tools.',
+        result: McpToolResult(
+          text: host.moshEnabled
+              ? 'MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.'
+              : 'RDP and VNC desktop services are not supported by MCP SSH tools.',
           isError: true,
         ),
         target: target,
-        note: 'unsupported desktop protocol',
+        note: host.moshEnabled
+            ? 'Mosh enabled'
+            : 'unsupported desktop protocol',
         denied: true,
       );
     }

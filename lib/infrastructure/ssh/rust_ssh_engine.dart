@@ -35,6 +35,7 @@ import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
 import '../../domain/ssh/x11_forwarding.dart';
+import '../../domain/terminal/local_terminal.dart';
 import '../../domain/terminal/terminal_frame.dart';
 import '../../domain/terminal/terminal_history.dart';
 import '../../domain/vnc/vnc_engine.dart';
@@ -50,6 +51,7 @@ import '../../src/rust/api/ssh.dart' as rust;
 import '../../src/rust/api/ssh_keys.dart' as ssh_keys;
 import '../../src/rust/api/terminal.dart' as native_terminal;
 import '../../src/rust/api/vnc.dart' as vnc;
+import '../terminal/rust_local_terminal_engine.dart';
 import '../terminal/rust_terminal_frame.dart';
 import '../terminal/rust_terminal_recording.dart';
 import 'docker_parser.dart';
@@ -92,6 +94,7 @@ X11Status _x11Status(rust.SshX11Status status) => switch (status) {
 class RustSshEngine
     implements
         SshEngine,
+        MoshEngine,
         X11DisplayProbe,
         PrivateKeyValidator,
         SshAgentKeyProvider,
@@ -360,13 +363,54 @@ class RustSshEngine
     Future<void>? cancelled,
     SshGateway? gateway,
     List<String> directAddresses = const [],
+  }) async => _RustEngineSession(
+    await _connectNative(
+      host,
+      credentials,
+      verifyHostKey: verifyHostKey,
+      cancelled: cancelled,
+      gateway: gateway,
+      directAddresses: directAddresses,
+    ),
+  );
+
+  @override
+  Future<LocalTerminalProcess> connectMosh(
+    Host host,
+    SshCredentials credentials, {
+    required HostKeyVerifier verifyHostKey,
+    required Future<void> cancelled,
+    required int cols,
+    required int rows,
+  }) async => RustLocalTerminalEngine.attachMosh(
+    await _connectNative(
+      host,
+      credentials,
+      verifyHostKey: verifyHostKey,
+      cancelled: cancelled,
+      moshSize: (cols: cols, rows: rows),
+    ),
+  );
+
+  Future<int> _connectNative(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+    List<String> directAddresses = const [],
+    ({int cols, int rows})? moshSize,
   }) async {
-    if (!host.isSsh) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+    if (moshSize != null) {
+      if (!host.moshEnabled || !host.hasValidServiceAuth || gateway != null) {
+        throw const SshEngineException('Mosh 仅支持直连，请检查服务配置');
+      }
+    } else if (!host.supportsSshChannels) {
+      throw SshEngineException.unsupportedChannels(host);
     }
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (final hop in hops) {
-      if (!hop.host.isSsh) {
+      if (!hop.host.supportsSshChannels) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
     }
@@ -406,6 +450,12 @@ class RustSshEngine
         for (final address in addresses) {
           if (wasCancelled) throw const SshEngineException('连接已取消');
           try {
+            if (moshSize != null) {
+              return await rust.moshHandshake(
+                host: address,
+                port: endpoint.port,
+              );
+            }
             return await rust.sshHandshake(host: address, port: endpoint.port);
           } on AnyhowException catch (error) {
             lastError = error;
@@ -500,9 +550,18 @@ class RustSshEngine
         gatewayId: prevSshId,
         pageGateway: pendingPageGateway,
       );
+      if (moshSize != null) {
+        // The bootstrap must be disconnected in finally, including on success.
+        return await rust.moshOpen(
+          sessionId: sessionId,
+          udpPorts: host.moshUdpPorts,
+          cols: moshSize.cols,
+          rows: moshSize.rows,
+        );
+      }
       // Rust 目标会话接管网关链路的生命周期，关闭目标时沿上级递归关闭全部跳板。
       ownedIds.clear();
-      return _RustEngineSession(sessionId);
+      return sessionId;
     } on SshEngineException {
       rethrow;
     } on AnyhowException catch (e) {
@@ -560,7 +619,7 @@ class RustRdpEngine implements RdpEngine {
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (var i = 0; i < hops.length; i++) {
       final hop = hops[i];
-      if (!hop.host.isSsh) {
+      if (!hop.host.supportsSshChannels) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
       final expectedParentId = hop.host.gatewayId;
@@ -739,7 +798,7 @@ class RustVncEngine implements VncEngine {
     final hops = gateway?.chain ?? const <SshGateway>[];
     for (var i = 0; i < hops.length; i++) {
       final hop = hops[i];
-      if (!hop.host.isSsh) {
+      if (!hop.host.supportsSshChannels) {
         throw const SshEngineException('网关支持 SSH 或 Page 类型');
       }
       final expectedParentId = hop.host.gatewayId;

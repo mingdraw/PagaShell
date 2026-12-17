@@ -633,7 +633,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   // connection even when a sibling on the same host is still connected.
   CrontabSource? _crontabSource(Session session) {
     if (session.kind != SessionKind.terminal ||
-        !session.host.isSsh ||
+        !session.host.supportsSshChannels ||
         session.phase != SessionPhase.ready) {
       return null;
     }
@@ -732,7 +732,9 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     bool keyboard = false,
   }) {
     final tabId = widget.tab.id;
-    final ssh = selected.kind == SessionKind.terminal && selected.host.isSsh;
+    final ssh =
+        selected.kind == SessionKind.terminal &&
+        selected.host.supportsSshChannels;
     final synced = controller.isInputSyncEnabled(tabId);
     final canSplit = controller.canSplitTerminal(selected.id);
     final recording = controller.isRecording(selected.id);
@@ -844,7 +846,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         selected: quick,
         divider: !ssh,
       ),
-      if (selected.kind != SessionKind.containerTerminal && !selected.isTelnet)
+      if (selected.isLocalShell || ssh)
         side(
           TerminalSidePanelKind.history,
           AppShortcut.terminalHistory,
@@ -932,7 +934,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             ),
           )
         : const SizedBox.shrink();
-    if (selected.usesLocalEngine) {
+    if (selected.usesStandaloneTerminal) {
       return history;
     }
     return IndexedStack(

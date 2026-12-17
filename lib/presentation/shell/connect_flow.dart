@@ -110,8 +110,9 @@ Future<void> retryFailedSession(BuildContext context, Session session) =>
         await controller.retry(session.id);
         return;
       }
-      if (session.kind == SessionKind.fileTransfer && !host.isSsh) {
-        throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+      if (session.kind == SessionKind.fileTransfer &&
+          !host.supportsSshChannels) {
+        throw SshEngineException.unsupportedChannels(host);
       }
       if (host.serviceType.usesTerminalLogin) {
         await controller.retryTerminalService(session.id, host);
@@ -157,9 +158,12 @@ Future<void> _connectToHost(
   String? forwardSessionId,
   ({String sessionId, SessionSplitEdge edge})? splitTarget,
 }) async {
+  if (host.moshEnabled && kind != SessionKind.terminal) {
+    throw const SshEngineException(SshEngineException.moshChannelsMessage);
+  }
   if (host.isDesktop) {
     if (kind == SessionKind.fileTransfer || kind == SessionKind.portForward) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+      throw SshEngineException.unsupportedChannels(host);
     }
     kind = SessionKind.remoteDesktop;
   }
@@ -214,7 +218,11 @@ Future<void> _connectToHost(
     return;
   } else if (splitTarget == null &&
       !forceNew &&
-      sessionController.focusExisting(host.id, kind: kind)) {
+      sessionController.focusExisting(
+        host.id,
+        kind: kind,
+        moshEnabled: host.moshEnabled,
+      )) {
     return;
   }
   final login = await _prepareHostConnection(
@@ -229,7 +237,11 @@ Future<void> _connectToHost(
       return;
     }
   } else if (!forceNew &&
-      sessionController.focusExisting(host.id, kind: kind)) {
+      sessionController.focusExisting(
+        host.id,
+        kind: kind,
+        moshEnabled: login.host.moshEnabled,
+      )) {
     return;
   }
   if (!temporary) _recordRecentHost(host.id);

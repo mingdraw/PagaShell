@@ -21,6 +21,7 @@ mod desktop_udp;
 mod desktop_worker;
 mod docker_operations;
 mod frb_generated;
+mod mosh;
 mod page;
 mod proxy;
 mod rdp;

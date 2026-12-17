@@ -444,7 +444,10 @@ class ConnectionConfiguration {
   }
 
   Map<String, Object?> toJson() => {
-    'version': services.any((host) => host.serviceType.usesTerminalLogin)
+    // Readers predating the SSH option must not silently open a plain SSH shell.
+    'version': services.any((host) => host.moshEnabled)
+        ? 8
+        : services.any((host) => host.serviceType.usesTerminalLogin)
         ? 7
         : services.any((host) => host.sshAuth != null)
         ? 6
@@ -484,7 +487,8 @@ class ConnectionConfiguration {
           json['version'] != 4 &&
           json['version'] != 5 &&
           json['version'] != 6 &&
-          json['version'] != 7) {
+          json['version'] != 7 &&
+          json['version'] != 8) {
         throw const FormatException();
       }
       final partialValue = json['partial'];
@@ -634,7 +638,7 @@ class ConnectionConfiguration {
         }
       }
       for (final gateway in gateways) {
-        if (!gateway.isSsh ||
+        if (!gateway.supportsSshChannels ||
             gateway.sshAuth != null ||
             !gateway.hasValidServiceAuth ||
             !isValidGatewayPath(gateway, gatewaysById)) {
@@ -751,6 +755,8 @@ class ConnectionConfiguration {
     'name': value.name,
     'hostname': value.hostname,
     'port': value.port,
+    if (value.moshEnabled) 'moshEnabled': true,
+    if (value.moshUdpPorts != null) 'moshUdpPorts': value.moshUdpPorts,
     'username': value.username,
     'note': value.note,
     'tags': value.tags,
@@ -774,6 +780,10 @@ class ConnectionConfiguration {
     name: _text(json, 'name'),
     hostname: _text(json, 'hostname'),
     port: json['port'] as int,
+    moshEnabled: json.containsKey('moshEnabled')
+        ? json['moshEnabled'] as bool
+        : false,
+    moshUdpPorts: _ref(json, 'moshUdpPorts'),
     username: _text(json, 'username'),
     note: _text(json, 'note'),
     tags: List<String>.from(json['tags'] as List),

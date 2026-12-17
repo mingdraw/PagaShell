@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -34,6 +34,9 @@ use crate::ssh_x11;
 use crate::terminal::stream::FRAME_INTERVAL;
 use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
 use crate::terminal::TerminalCore;
+
+#[path = "ssh/mosh.rs"]
+mod mosh;
 
 /// SFTP 目录条目（跨 FFI 的普通数据结构）。
 pub struct SftpEntry {
@@ -293,6 +296,7 @@ struct IncomingRemoteForward {
 type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
 
 struct SessionEntry {
+    mosh: Option<(SocketAddr, CancellationToken)>,
     x11: ssh_x11::Gate,
     recorder: Arc<crate::terminal::recording::Recorder>,
     // 认证需要独占访问；已认证连接的开通道和 disconnect 均只需共享访问。
@@ -332,6 +336,7 @@ pub struct SshHandshake {
 }
 
 struct PendingSession {
+    mosh_peer: Option<SocketAddr>,
     x11: ssh_x11::Gate,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
     gateway_id: Option<u32>,
@@ -426,7 +431,23 @@ impl client::Handler for PinningHandler {
 
 /// 只进行 SSH 握手并返回服务器指纹。此阶段不接收或发送密码。
 pub async fn ssh_handshake(host: String, port: u16) -> Result<SshHandshake> {
-    handshake(host, port, None, None).await
+    handshake(host, port, None, None, false).await
+}
+
+/// Keep host trust tied to the original hostname and UDP tied to this exact
+/// IPv4 or IPv6 TCP peer, including its IPv6 scope.
+pub async fn mosh_handshake(host: String, port: u16) -> Result<SshHandshake> {
+    handshake(host, port, None, None, true).await
+}
+
+/// Only a terminal handle crosses the bridge, never the MOSH CONNECT record.
+pub async fn mosh_open(
+    session_id: u32,
+    udp_ports: Option<String>,
+    cols: u32,
+    rows: u32,
+) -> Result<u32> {
+    mosh::open(session_id, udp_ports.as_deref(), cols, rows).await
 }
 
 /// 通过已校验并认证的网关建立 direct-tcpip 通道，目标仍需独立校验指纹。
@@ -436,7 +457,7 @@ pub async fn ssh_handshake_via_gateway(
     port: u16,
     gateway_id: u32,
 ) -> Result<SshHandshake> {
-    let result = handshake(host, port, Some(gateway_id), None).await;
+    let result = handshake(host, port, Some(gateway_id), None, false).await;
     if result.is_err() {
         ssh_disconnect(gateway_id).await?;
     }
@@ -449,7 +470,7 @@ pub async fn ssh_handshake_via_page(
     port: u16,
     gateway: crate::api::page::PageGateway,
 ) -> Result<SshHandshake> {
-    handshake(host, port, None, Some(gateway)).await
+    handshake(host, port, None, Some(gateway), false).await
 }
 
 #[flutter_rust_bridge::frb(ignore)]
@@ -514,8 +535,10 @@ async fn handshake(
     port: u16,
     gateway_id: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
+    for_mosh: bool,
 ) -> Result<SshHandshake> {
     let using_page = page_gateway.is_some();
+    let mut mosh_peer = None;
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         nodelay: true,
@@ -555,6 +578,12 @@ async fn handshake(
             client::connect_stream(config, channel.into_stream(), handler)
                 .await
                 .map_err(anyhow::Error::from)
+        } else if for_mosh {
+            let (stream, peer) = mosh::connect(&host, port).await?;
+            mosh_peer = Some(peer);
+            client::connect_stream(config, stream, handler)
+                .await
+                .context("无法建立 Mosh 的 SSH 连接")
         } else {
             client::connect(config, (host.as_str(), port), handler)
                 .await
@@ -564,7 +593,7 @@ async fn handshake(
     .await
     .map_err(|_| anyhow!("连接超时: {host}:{port}"))?
     .map_err(|error| {
-        if using_page {
+        if using_page || for_mosh {
             error
         } else {
             error.context(format!("无法连接 {host}:{port}"))
@@ -584,6 +613,7 @@ async fn handshake(
     PENDING_SESSIONS.lock().await.insert(
         result.session_id,
         PendingSession {
+            mosh_peer,
             x11,
             handle: Arc::new(RwLock::new(handle)),
             gateway_id,
@@ -924,6 +954,7 @@ async fn authenticate(
     SESSIONS.lock().await.insert(
         session_id,
         SessionEntry {
+            mosh: entry.mosh_peer.map(|peer| (peer, CancellationToken::new())),
             x11: entry.x11,
             recorder: Arc::default(),
             handle,
@@ -1787,6 +1818,9 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
     }
     let entry = SESSIONS.lock().await.remove(&session_id);
     if let Some(entry) = entry {
+        if let Some((_, cancel)) = entry.mosh {
+            cancel.cancel();
+        }
         entry.x11.stop();
         super::agent_ops::close_session(session_id);
         super::docker::close_logs_for_session(session_id).await;
@@ -3269,7 +3303,7 @@ mod transfer_tests;
 mod ssh_x11_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use russh::client::Handler as _;
     use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
@@ -5791,20 +5825,48 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     pub(super) async fn process_test_connection(
         handler: impl server::Handler<Error = russh::Error> + Send + 'static,
     ) -> (u32, JoinHandle<()>) {
+        exec_test_connection(handler, None).await
+    }
+
+    pub(in crate::api) async fn mosh_test_connection(
+        ip: IpAddr,
+        output: Vec<u8>,
+        code: u32,
+        command: String,
+    ) -> (u32, JoinHandle<()>) {
+        exec_test_connection(
+            StatusServer {
+                output,
+                exit_code: code,
+                command,
+                hang: false,
+            },
+            Some(ip),
+        )
+        .await
+    }
+
+    async fn exec_test_connection(
+        handler: impl server::Handler<Error = russh::Error> + Send + 'static,
+        mosh_ip: Option<IpAddr>,
+    ) -> (u32, JoinHandle<()>) {
         let config = Arc::new(server::Config {
             keys: vec![test_key(42)],
             ..Default::default()
         });
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+        let ip = mosh_ip.unwrap_or_else(|| std::net::Ipv4Addr::LOCALHOST.into());
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let session = server::run_stream(config, socket, handler).await.unwrap();
             let _ = session.await;
         });
-        let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
+        let handshake = if mosh_ip.is_some() {
+            mosh_handshake(ip.to_string(), port).await.unwrap()
+        } else {
+            ssh_handshake("127.0.0.1".into(), port).await.unwrap()
+        };
         let id = ssh_authenticate(
             handshake.session_id,
             handshake.fingerprint,

@@ -13,13 +13,16 @@ import 'rust_terminal_recording.dart';
 class RustLocalTerminalEngine implements LocalTerminalEngine {
   const RustLocalTerminalEngine();
 
+  /// Takes ownership of an embedded Mosh terminal after SSH bootstrap.
+  static LocalTerminalProcess attachMosh(int id) => _RustMoshTerminal(id);
+
   @override
   Future<LocalTerminalProcess> openTelnet({
     required String host,
     required int port,
     required int cols,
     required int rows,
-  }) async => _RustLocalTerminal(
+  }) async => _RustTerminalProcess(
     await native.telnetOpen(host: host, port: port, cols: cols, rows: rows),
   );
 
@@ -32,10 +35,27 @@ class RustLocalTerminalEngine implements LocalTerminalEngine {
   );
 }
 
-class _RustLocalTerminal
+class _RustMoshTerminal extends _RustTerminalProcess
+    implements MoshReachability {
+  _RustMoshTerminal(super.id);
+
+  @override
+  Stream<bool> get interruptions => native.moshInterruptions(terminalId: _id);
+}
+
+class _RustLocalTerminal extends _RustTerminalProcess
+    implements TerminalHistorySource {
+  _RustLocalTerminal(super.id);
+
+  @override
+  Future<TerminalHistorySnapshot> readTerminalHistory() =>
+      readLocalTerminalHistory();
+}
+
+class _RustTerminalProcess
     with RustTerminalRecorder
-    implements LocalTerminalProcess, TerminalHistorySource {
-  _RustLocalTerminal(this._id);
+    implements LocalTerminalProcess {
+  _RustTerminalProcess(this._id);
 
   static const _chunkSize = 65536;
   final int _id;
@@ -48,10 +68,6 @@ class _RustLocalTerminal
   bool _resizing = false;
   (int, int)? _size;
   Future<void>? _closing;
-
-  @override
-  Future<TerminalHistorySnapshot> readTerminalHistory() =>
-      readLocalTerminalHistory();
 
   @override
   Stream<TerminalFrame> startTerminalShell({

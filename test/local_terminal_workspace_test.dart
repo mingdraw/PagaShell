@@ -1,19 +1,26 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
+import 'package:pagashell/application/forward/x11_forwarding_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/session/session_layout.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/terminal/local_terminal.dart';
 import 'package:pagashell/domain/terminal/terminal_history.dart';
 import 'package:pagashell/domain/terminal/terminal_recording.dart';
+import 'package:pagashell/infrastructure/db/app_database.dart';
+import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
+import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
 
@@ -96,9 +103,348 @@ class _LocalProcess
   }
 }
 
+class _MoshProcess extends _LocalProcess implements MoshReachability {
+  final network = StreamController<bool>();
+  @override
+  Stream<bool> get interruptions => network.stream;
+
+  @override
+  Future<void> close() async {
+    unawaited(network.close());
+    await super.close();
+  }
+}
+
+class _MoshEngine implements SshEngine, MoshEngine {
+  final connections = <(Host, SshCredentials)>[];
+  int sshAttempts = 0;
+  final processes = <_MoshProcess>[];
+  SshHostKey? presented;
+  bool waitForCancel = false;
+
+  @override
+  Future<LocalTerminalProcess> connectMosh(
+    Host host,
+    SshCredentials credentials, {
+    required HostKeyVerifier verifyHostKey,
+    required Future<void> cancelled,
+    required int cols,
+    required int rows,
+  }) async {
+    connections.add((host, credentials));
+    if (presented case final key?) {
+      if (!await verifyHostKey(key)) throw const SshEngineException('连接已取消');
+    }
+    if (waitForCancel) await cancelled;
+    final process = _MoshProcess();
+    processes.add(process);
+    return process;
+  }
+
+  @override
+  Future<SshEngineSession> connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+  }) {
+    sshAttempts++;
+    throw StateError('Mosh must never fall back to a plain SSH shell');
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(Get.reset);
+
+  const mosh = Host(
+    id: 'mobile',
+    name: 'Mobile',
+    hostname: 'mobile.test',
+    port: 2222,
+    moshUdpPorts: '60001:60009',
+    moshEnabled: true,
+  );
+  const login = SshCredentials.agent(username: 'operator');
+
+  test('Mosh 复用 SSH 信任，重新连接时拒绝变更的主机指纹', () async {
+    final database = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(database.close);
+    final known = DriftKnownHostRepository(database);
+    SshHostKey key(String fingerprint) => SshHostKey(
+      hostname: mosh.hostname,
+      port: mosh.port,
+      keyType: 'ssh-ed25519',
+      fingerprint: fingerprint,
+    );
+    final engine = _MoshEngine()..presented = key('trusted');
+    await known.trustIfAbsent(engine.presented!);
+    InMemoryBinding(sshEngine: engine, knownHosts: known).dependencies();
+    final sessions = Get.find<SessionController>();
+    final id = await sessions.open(mosh, login);
+    final first = sessions.activeSession!;
+    expect(first.phase, SessionPhase.ready);
+    expect(first.address, 'operator@mobile.test:2222');
+    expect(sessions.canRecord(first), isTrue);
+    expect(await sessions.startRecording(first, 'mobile.cast'), isTrue);
+    expect(sessions.canOpenFileTransfer(id), isFalse);
+    expect(sessions.focusExisting(mosh.id, moshEnabled: false), isFalse);
+    expect(sessions.focusExisting(mosh.id, moshEnabled: true), isTrue);
+    expect(sessions.canSplitToHost(id, mosh), isTrue);
+    expect(
+      sessions.canSplitToHost(id, mosh.copyWith(moshEnabled: false)),
+      isFalse,
+    );
+    expect(sessions.canSendCommandToSession(id), isFalse);
+    expect(sessions.terminalHistorySource(id), isNull);
+    expect(
+      sessions.insertTextToSession(id, 'pwd', allowLocal: true),
+      TerminalInsertResult.inserted,
+    );
+    expect(engine.processes.single.writes, ['pwd']);
+    engine.presented = key('changed');
+    final reconnecting = sessions.reconnect(id);
+    for (
+      var i = 0;
+      i < 100 && sessions.activeSession?.hostKeyReview == null;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(sessions.activeSession!.hostKeyReview?.hasChanged, isTrue);
+    sessions.confirmHostKey(id, trust: true);
+    await reconnecting;
+    expect(engine.processes.single.stops, 1);
+    expect(engine.processes.single.closes, 1);
+    expect(sessions.activeSession!.phase, SessionPhase.failed);
+    expect(sessions.activeSession!.hostKeyFailure!.hasChanged, isTrue);
+    engine.presented = key('trusted');
+    await sessions.retry(id);
+    expect(sessions.activeSession!.phase, SessionPhase.ready);
+    expect(await sessions.startRecording(first, 'old.cast'), isFalse);
+    final split = await sessions.splitTerminal(id, SessionSplitAxis.horizontal);
+    expect(split, isNotNull);
+    expect(sessions.canSyncInput(sessions.activeTabId!), isTrue);
+    expect(engine.connections, List.filled(4, (mosh, login)));
+    expect(engine.processes, hasLength(3));
+    await sessions.closeAll();
+    expect(engine.processes.map((p) => p.closes), [1, 1, 1]);
+  });
+
+  test('Mosh 不走网关或文件传输，关闭等待中的连接会释放迟到的终端', () async {
+    final engine = _MoshEngine()..waitForCancel = true;
+    InMemoryBinding(sshEngine: engine).dependencies();
+    final sessions = Get.find<SessionController>();
+    await expectLater(
+      sessions.open(mosh.copyWith(gatewayId: 'jump'), login),
+      throwsA(isA<SshEngineException>()),
+    );
+    for (final kind in [
+      SessionKind.fileTransfer,
+      SessionKind.portForward,
+      SessionKind.x11Forward,
+    ]) {
+      await expectLater(
+        sessions.open(mosh, login, kind: kind),
+        throwsA(
+          isA<SshEngineException>().having(
+            (error) => error.message,
+            'message',
+            SshEngineException.moshChannelsMessage,
+          ),
+        ),
+      );
+    }
+    expect(() => sessions.openX11Terminal(mosh, login), throwsArgumentError);
+    expect(engine.connections, isEmpty);
+    final opening = sessions.open(mosh, login);
+    await sessions.closeAll().timeout(const Duration(seconds: 2));
+    await opening;
+    expect(sessions.sessions, isEmpty);
+    expect(engine.processes.single.closes, 1);
+  });
+
+  test('失败的 SFTP 和 X11 标签不能绕过后来启用的 Mosh 设置重连', () async {
+    final engine = _MoshEngine();
+    InMemoryBinding(sshEngine: engine).dependencies();
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    final plain = mosh.copyWith(moshEnabled: false);
+    await hosts.save(plain);
+    final transfer = await sessions.open(
+      plain,
+      login,
+      kind: SessionKind.fileTransfer,
+    );
+    final x11 = await sessions.openX11Terminal(plain, login);
+    expect(engine.sshAttempts, 2);
+    await hosts.save(mosh);
+    await Future<void>.delayed(Duration.zero);
+    for (final id in [transfer, x11]) {
+      expect(sessions.canRetry(id), isTrue);
+      await sessions.retry(id);
+      expect(
+        sessions.sessionById(id)?.error,
+        SshEngineException.moshChannelsMessage,
+      );
+    }
+    expect(engine.sshAttempts, 2);
+    expect(engine.connections, isEmpty);
+    await sessions.closeAll();
+  });
+
+  testWidgets('SSH 和 Mosh 都能搜到已开启的服务，文件传输快捷键不会误开终端', (tester) async {
+    final engine = _MoshEngine();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(sshEngine: engine),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    await hosts.save(mosh);
+    await hosts.savePassword(mosh.id, 'fixture');
+    await tester.pumpAndSettle();
+    Future<void> shortcut(LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+    }
+
+    for (final palette in [false, true]) {
+      if (palette) await shortcut(LogicalKeyboardKey.keyK);
+      final input = find.byKey(
+        ValueKey(palette ? 'command-palette-input' : 'welcome-search-input'),
+      );
+      await tester.enterText(input, 'SSH Mosh');
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(
+          ValueKey(
+            palette ? 'palette-host-mobile' : 'welcome-search-host-mobile',
+          ),
+        ),
+        findsOneWidget,
+      );
+      await shortcut(LogicalKeyboardKey.enter);
+      expect(Get.find<SessionController>().sessions, isEmpty);
+      expect(engine.sshAttempts, 0);
+      expect(engine.connections, isEmpty);
+      expect(find.text(SshEngineException.moshChannelsMessage), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('保存并连接 IPv6 Mosh，校验端口、复用密码并提示 UDP 中断和恢复', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _MoshEngine();
+    await tester.pumpWidget(
+      PagaShellApp(
+        binding: InMemoryBinding(sshEngine: engine),
+        platform: TargetPlatform.macOS,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final context = tester.element(find.text('服务'));
+    unawaited(showHostEditDialog(context));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('host-password')),
+      'for-test',
+    );
+    expect(find.text('Mosh'), findsNothing);
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('host-mosh-enabled'));
+    final udp = find.byKey(const ValueKey('mosh-udp-ports'));
+    expect(udp, findsNothing);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('SSH 端口'), findsOneWidget);
+    expect(find.textContaining('Mosh 模式不支持端口转发'), findsOneWidget);
+    expect(find.textContaining('支持 IPv4 和 IPv6 直连'), findsOneWidget);
+    final address = find.byKey(const ValueKey('host-address'));
+    final save = find.byKey(const ValueKey('host-save-connect'));
+    await tester.ensureVisible(address);
+    await tester.enterText(address, '2001:db8:::1');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请输入主机地址或有效的 SSH 连接地址'), findsOneWidget);
+    expect(engine.connections, isEmpty);
+    await tester.enterText(address, 'dev@[2001:db8::1]:2222');
+    await tester.ensureVisible(udp);
+    await tester.enterText(udp, '60008:60001');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请输入 1–65535'), findsOneWidget);
+    expect(engine.connections, isEmpty);
+    await tester.enterText(udp, '60001:60008');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    final session = sessions.activeSession!;
+    final host = (await Get.find<HostController>().findSaved(session.host.id))!;
+    expect(host.serviceType, ServiceType.ssh);
+    expect(host.moshEnabled, isTrue);
+    expect(host.supportsSshChannels, isFalse);
+    expect(host.username, 'dev');
+    expect(host.hostname, '2001:db8::1');
+    expect(host.address, 'dev@[2001:db8::1]:2222');
+    expect(session.address, host.address);
+    expect(engine.connections.single.$1.hostname, host.hostname);
+    expect(host.port, 2222);
+    expect(host.moshUdpPorts, '60001:60008');
+    expect(engine.connections.single.$2.password, 'for-test');
+    expect(find.byKey(const ValueKey('terminal-toolbar-status')), findsNothing);
+    expect(find.byKey(const ValueKey('open-sftp')), findsNothing);
+    expect(
+      Get.find<GlobalPortForwardController>().canAddService(host.id),
+      isFalse,
+    );
+    expect(Get.find<X11ForwardingController>().canAddService(host.id), isFalse);
+    final hint = find.textContaining('正在自动恢复');
+    engine.processes.single.network.add(true);
+    await tester.pumpAndSettle();
+    expect(hint, findsOneWidget);
+    engine.processes.single.network.add(false);
+    await tester.pumpAndSettle();
+    expect(hint, findsNothing);
+    expect(sessions.activeSession!.terminal, same(session.terminal));
+    await tester.runAsync(sessions.closeAll);
+    await tester.pumpAndSettle();
+
+    unawaited(showHostEditDialog(tester.element(find.text('服务')), host: host));
+    await tester.pumpAndSettle();
+    expect(tester.widget<AppTextFormField>(udp).controller.text, '60001:60008');
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(udp, findsNothing);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final plain = (await hosts.findSaved(host.id))!;
+    expect(plain.supportsSshChannels, isTrue);
+    expect(plain.hostname, host.hostname);
+    expect(plain.moshUdpPorts, isNull);
+    expect(plain.port, host.port);
+    expect(await hosts.passwordOf(host.id), 'for-test');
+    expect(
+      Get.find<GlobalPortForwardController>().canAddService(host.id),
+      isTrue,
+    );
+    expect(Get.find<X11ForwardingController>().canAddService(host.id), isTrue);
+  });
 
   testWidgets('Telnet 保存为服务、重试时加载新地址并按服务 ID 聚焦', (tester) async {
     const type = ServiceType.telnet;

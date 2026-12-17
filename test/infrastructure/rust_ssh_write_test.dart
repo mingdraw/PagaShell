@@ -9,7 +9,9 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/ssh/x11_forwarding.dart';
+import 'package:pagashell/domain/terminal/local_terminal.dart';
 import 'package:pagashell/domain/terminal/terminal_frame.dart';
+import 'package:pagashell/domain/terminal/terminal_history.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
 import 'package:pagashell/src/rust/api/ssh.dart';
 import 'package:pagashell/src/rust/api/terminal.dart' as native;
@@ -22,6 +24,7 @@ class _SshApi extends RustLibApi {
   final dockerStarts = <(int, String, int, int)>[];
   final x11Events = StreamController<SshX11Event>();
   final x11Stops = <int>[];
+  final connectionEvents = <String>[];
 
   void dispose() {
     unawaited(dockerFrames.close());
@@ -67,12 +70,44 @@ class _SshApi extends RustLibApi {
       const SshHandshake(sessionId: 1, keyType: 'ed25519', fingerprint: 'fp');
 
   @override
+  Future<SshHandshake> crateApiSshMoshHandshake({
+    required String host,
+    required int port,
+  }) async {
+    connectionEvents.add('mosh $host:$port');
+    return const SshHandshake(
+      sessionId: 2,
+      keyType: 'ed25519',
+      fingerprint: 'fp',
+    );
+  }
+
+  @override
+  Future<int> crateApiSshMoshOpen({
+    required int sessionId,
+    String? udpPorts,
+    required int cols,
+    required int rows,
+  }) async {
+    connectionEvents.add('udp $sessionId $udpPorts ${cols}x$rows');
+    return 3;
+  }
+
+  @override
+  Future<void> crateApiLocalTerminalLocalTerminalClose({
+    required int terminalId,
+  }) async => connectionEvents.add('close $terminalId');
+
+  @override
   Future<int> crateApiSshSshAuthenticate({
     required int sessionId,
     required String expectedFingerprint,
     required String username,
     required String password,
-  }) async => sessionId;
+  }) async {
+    connectionEvents.add('auth $sessionId $username $expectedFingerprint');
+    return sessionId;
+  }
 
   @override
   Future<void> crateApiSshSshWrite({
@@ -86,7 +121,8 @@ class _SshApi extends RustLibApi {
   }
 
   @override
-  Future<void> crateApiSshSshDisconnect({required int sessionId}) async {}
+  Future<void> crateApiSshSshDisconnect({required int sessionId}) async =>
+      connectionEvents.add('disconnect $sessionId');
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
@@ -102,6 +138,72 @@ void main() {
   tearDown(() {
     api.dispose();
     RustLib.dispose();
+  });
+
+  Future<LocalTerminalProcess> connectMosh({required bool trusted}) =>
+      const RustSshEngine().connectMosh(
+        const Host(
+          id: 'mobile',
+          name: 'Mosh',
+          hostname: 'm.test',
+          port: 2222,
+          moshEnabled: true,
+          moshUdpPorts: '60001:60005',
+        ),
+        const SshCredentials.password('test-only', username: 'dev'),
+        verifyHostKey: (key) async {
+          api.connectionEvents.add('verify ${key.hostname}:${key.port}');
+          return trusted;
+        },
+        cancelled: Completer<void>().future,
+        cols: 90,
+        rows: 30,
+      );
+
+  test('已启用 Mosh 的服务不能通过普通 SSH 引擎启动通道', () async {
+    await expectLater(
+      const RustSshEngine().connect(
+        const Host(id: 'm', name: 'm', hostname: 'm.test', moshEnabled: true),
+        const SshCredentials.agent(username: 'dev'),
+        verifyHostKey: (_) async => true,
+      ),
+      throwsA(
+        isA<SshEngineException>().having(
+          (error) => error.message,
+          'message',
+          SshEngineException.moshChannelsMessage,
+        ),
+      ),
+    );
+    expect(api.connectionEvents, isEmpty);
+  });
+
+  test('Mosh 先验证 SSH 指纹再认证，UDP 建立后释放 SSH，关闭只释放独立终端', () async {
+    final terminal = await connectMosh(trusted: true);
+    expect(api.connectionEvents, [
+      'mosh m.test:2222',
+      'verify m.test:2222',
+      'auth 2 dev fp',
+      'udp 2 60001:60005 90x30',
+      'disconnect 2',
+    ]);
+    expect(terminal, isA<MoshReachability>());
+    expect(terminal, isNot(isA<TerminalHistorySource>()));
+    await terminal.close();
+    await terminal.close();
+    expect(api.connectionEvents.skip(5), ['close 3']);
+  });
+
+  test('拒绝 Mosh 主机指纹时立即释放握手，不发送凭据或启动 UDP', () async {
+    await expectLater(
+      connectMosh(trusted: false),
+      throwsA(isA<SshEngineException>()),
+    );
+    expect(api.connectionEvents, [
+      'mosh m.test:2222',
+      'verify m.test:2222',
+      'disconnect 2',
+    ]);
   });
 
   test('终端输入同时只有一次写入在途，期间输入按序合并', () async {

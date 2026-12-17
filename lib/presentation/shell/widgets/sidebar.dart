@@ -1621,6 +1621,7 @@ class _HostTileState extends State<_HostTile> {
     } else if (!widget.gateway) {
       Get.find<SessionController>().focusExisting(
         widget.host.id,
+        moshEnabled: widget.host.moshEnabled,
         kind: widget.host.isDesktop
             ? SessionKind.remoteDesktop
             : SessionKind.terminal,
@@ -1698,13 +1699,16 @@ class _HostTileState extends State<_HostTile> {
     final host = widget.host;
     final actions = [
       if (!widget.gateway && !host.isDesktop) ('new-session', '新建会话'.tr),
-      if (!widget.gateway && host.isSsh) ('open-transfer', '文件传输'.tr),
-      if (!widget.gateway && host.isSsh) ('port-forward', '端口转发'.tr),
+      if (!widget.gateway && host.supportsSshChannels)
+        ('open-transfer', '文件传输'.tr),
+      if (!widget.gateway && host.supportsSshChannels)
+        ('port-forward', '端口转发'.tr),
       if (!widget.gateway &&
-          host.isSsh &&
+          host.supportsSshChannels &&
           Get.isRegistered<X11ForwardingController>())
         ('x11-forward', 'X11 转发'.tr),
-      if (!widget.gateway && host.isSsh) ('deploy-public-key', '免密部署'.tr),
+      if (!widget.gateway && host.supportsSshChannels)
+        ('deploy-public-key', '免密部署'.tr),
       if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
@@ -1712,9 +1716,7 @@ class _HostTileState extends State<_HostTile> {
       ('delete', '删除'.tr),
     ];
     final baseIcon = AppIcon(
-      widget.gateway
-          ? AppIcons.network
-          : AppIcons.forServiceType(host.serviceType),
+      widget.gateway ? AppIcons.network : AppIcons.forHost(host),
       size: AppTheme.sidebarIconSize,
       color: AppTheme.hostIconColor(context, host),
     );
@@ -1895,7 +1897,7 @@ class _HostTileState extends State<_HostTile> {
           ? Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (!widget.gateway && host.isSsh)
+                if (!widget.gateway && host.supportsSshChannels)
                   _SidebarQuickActionButton(
                     key: ValueKey('host-quick-sftp-${host.id}'),
                     icon: AppIcons.folderOpen,
@@ -1987,7 +1989,7 @@ class _HostTileState extends State<_HostTile> {
                 });
               }
               if (!widget.gateway &&
-                  host.isSsh &&
+                  host.supportsSshChannels &&
                   Get.isRegistered<GlobalPortForwardController>()) {
                 final globalForward = Get.find<GlobalPortForwardController>();
                 return Obx(() {

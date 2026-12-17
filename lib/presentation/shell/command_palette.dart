@@ -669,7 +669,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
       case _HostPaletteEntry(:final host):
         return row(
           'palette-host-${host.id}',
-          AppIcons.forServiceType(host.serviceType),
+          AppIcons.forHost(host),
           Row(
             children: [
               Flexible(child: titleText(host.name)),
@@ -766,7 +766,7 @@ class _HostActions extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (host.isSsh)
+        if (host.supportsSshChannels)
           button(
             'sftp',
             '文件传输'.tr,

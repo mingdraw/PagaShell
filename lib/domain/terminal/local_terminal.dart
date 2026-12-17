@@ -11,9 +11,14 @@ abstract interface class LocalTerminalEngine {
   });
 }
 
-/// A user's local PTY offers no SSH, file transfer, credentials or Agent APIs.
+/// Standalone screen and input, without SSH channels or file transfer.
 abstract interface class LocalTerminalProcess implements TerminalScreenSource {
   void write(String data);
   void resizeTerminal(int cols, int rows);
   Future<void> close();
+}
+
+/// A temporary UDP interruption does not end the Mosh session.
+abstract interface class MoshReachability {
+  Stream<bool> get interruptions;
 }

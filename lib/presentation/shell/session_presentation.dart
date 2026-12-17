@@ -24,6 +24,7 @@ extension SessionPresentation on Session {
   };
 
   String get kindLabel => switch (kind) {
+    SessionKind.terminal when host.moshEnabled => 'Mosh',
     SessionKind.terminal => host.isSsh ? '终端'.tr : host.serviceType.label,
     SessionKind.localTerminal => '本地终端'.tr,
     SessionKind.containerTerminal => '容器终端'.tr,
@@ -44,6 +45,7 @@ extension SessionPresentation on Session {
     SessionKind.x11Forward => AppIcons.monitor,
     SessionKind.dynamicProxy => AppIcons.proxy,
     SessionKind.publicKeyDeploy => AppIcons.shieldKey,
+    SessionKind.terminal when host.moshEnabled => AppIcons.mosh,
     SessionKind.terminal =>
       host.isSsh
           ? AppIcons.terminal

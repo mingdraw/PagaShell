@@ -22,6 +22,13 @@ flutter_rust_bridge = "=2.13.0"
 futures-util = "0.3"
 russh = "0.62.4"
 russh-sftp = "2.3.0"
+# Generic codecs and authenticated encryption for the in-tree Mosh client.
+aes = { version = "0.9", features = ["zeroize"] }
+base64 = "0.22"
+getrandom = "0.4"
+miniz_oxide = "0.8.9"
+ocb3 = { version = "0.2", default-features = false, features = ["alloc"] }
+prost = "0.14"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1"
 # The crates.io connector pins pre-release crypto conflicting with russh.
@@ -86,7 +93,6 @@ ironrdp-egfx-native = { path = "vendor/ironrdp-egfx-native" }
 ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "85e88c2424d8c36407f81540cc1f3cf8d3436a7d" }
 
 [dev-dependencies]
-aes = "0.9"
 md5 = "0.8"
 num-bigint = "0.4"
 openh264 = "0.9.9"

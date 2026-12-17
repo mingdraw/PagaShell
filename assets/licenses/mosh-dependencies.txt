@@ -1,0 +1,62 @@
+aes 0.9.1
+https://github.com/RustCrypto/block-ciphers
+Copyright (c) 2018-2024 The RustCrypto Project Developers
+Copyright (c) 2018 Artyom Pavlov
+
+base64 0.22.1
+https://github.com/marshallpierce/rust-base64
+Copyright (c) 2015 Alice Maz
+
+getrandom 0.4.3
+https://github.com/rust-random/getrandom
+Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+dbl 0.5.0
+https://github.com/RustCrypto/utils
+Copyright (c) 2018-2025 The RustCrypto Project Developers
+
+ocb3 0.2.0
+https://github.com/RustCrypto/AEADs
+Copyright (c) 2023-2026 The RustCrypto Project Developers
+
+miniz_oxide 0.8.9
+https://github.com/Frommi/miniz_oxide
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+Copyright (c) 2017 Frommi
+Copyright (c) 2017-2024 oyvindln
+
+either 1.19.0
+https://github.com/rayon-rs/either
+Copyright (c) 2015
+
+itertools 0.15.0
+https://github.com/rust-itertools/itertools
+Copyright (c) 2015
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+
+prost 0.14.4 and prost-derive 0.14.6
+https://github.com/tokio-rs/prost
+Licensed under the Apache License, Version 2.0, included in Apache-2.0.txt.

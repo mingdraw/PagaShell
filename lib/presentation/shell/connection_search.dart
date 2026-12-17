@@ -15,7 +15,7 @@ class HostSearchEntry {
 
   final Host host;
   late final String _searchText =
-      '${host.searchText} ${host.port} ${host.note.toLowerCase()} ${host.serviceType.name}';
+      '${host.searchText} ${host.port} ${host.note.toLowerCase()} ${host.protocolSearchTerms}';
 }
 
 /// 启动页和命令面板共用匹配规则，各自保留输入过程中的增量索引。
@@ -116,7 +116,7 @@ class HostSearchIndex<T extends HostSearchEntry> {
 
 String connectionShortcutHint(Host? host, bool isMac) {
   if (host == null) return '回车连接'.tr;
-  if (!host.isSsh) return '回车连接 · ⇧↵ 新建会话'.tr;
+  if (!host.supportsSshChannels) return '回车连接 · ⇧↵ 新建会话'.tr;
   return isMac
       ? '回车连接 · ⌘↵ 文件传输 · ⇧↵ 新建会话'.tr
       : '回车连接 · Ctrl+↵ 文件传输 · ⇧↵ 新建会话'.tr;

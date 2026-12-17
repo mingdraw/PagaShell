@@ -158,7 +158,10 @@ class GlobalPortForwardController extends GetxController {
     final hostsById = _hosts.entriesById;
     return [
       for (final entry in config.value.services)
-        if (hostsById[entry.hostId] case final host? when host.isSsh)
+        // An imported configuration can change while a listener is running.
+        // Keep its stop action visible until it is actually stopped.
+        if (hostsById[entry.hostId] case final host?
+            when host.supportsSshChannels || isServiceAlive(host.id))
           (entry: entry, host: host),
     ];
   }
@@ -173,12 +176,13 @@ class GlobalPortForwardController extends GetxController {
     final added = {for (final entry in config.value.services) entry.hostId};
     return [
       for (final host in _hosts.hosts)
-        if (host.isSsh && !added.contains(host.id)) host,
+        if (host.supportsSshChannels && !added.contains(host.id)) host,
     ];
   }
 
   /// 判断指定服务 ID 是否为可加入端口转发中心的 SSH 服务。
-  bool canAddService(String hostId) => _hosts.byId(hostId)?.isSsh == true;
+  bool canAddService(String hostId) =>
+      _hosts.byId(hostId)?.supportsSshChannels == true;
 
   /// 读取单个 SSH 服务在端口转发中心中保存的映射列表。
   List<ForwardPort> portsOf(String hostId) => config.value.portsFor(hostId);
@@ -198,7 +202,9 @@ class GlobalPortForwardController extends GetxController {
     final hosts = _hosts.entriesById;
     for (final entry in config.value.services) {
       final runtime = serviceRuntimes[entry.hostId];
-      if (runtime != null && hosts[entry.hostId]?.isSsh == true) {
+      if (runtime != null &&
+          (runtime.isAlive ||
+              hosts[entry.hostId]?.supportsSshChannels == true)) {
         yield runtime;
       }
     }
@@ -337,8 +343,8 @@ class GlobalPortForwardController extends GetxController {
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
-    if (!host.isSsh) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+    if (!host.supportsSshChannels) {
+      throw SshEngineException.unsupportedChannels(host);
     }
     ForwardPort.validateAll(ports);
     final current = config.value;
@@ -393,6 +399,9 @@ class GlobalPortForwardController extends GetxController {
     final write = _configQueue.run(() async {
       if (isServiceAlive(hostId)) {
         throw StateError('请先停止端口转发再编辑配置');
+      }
+      if (_hosts.byId(hostId)?.moshEnabled == true) {
+        throw const SshEngineException(SshEngineException.moshChannelsMessage);
       }
       ForwardPort.validateAll(ports);
       final current = config.value;
@@ -495,8 +504,8 @@ class GlobalPortForwardController extends GetxController {
     if (host == null) {
       throw const SshEngineException('所选服务已不存在');
     }
-    if (!host.isSsh) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+    if (!host.supportsSshChannels) {
+      throw SshEngineException.unsupportedChannels(host);
     }
 
     final initial = config.value;
@@ -510,6 +519,12 @@ class GlobalPortForwardController extends GetxController {
       await _portWrites[hostId];
     }
     if (_disposed || target == null || isServiceAlive(hostId)) return;
+    // The SSH service may have switched to Mosh while prompting for credentials.
+    if (target.host.id != hostId ||
+        !target.host.supportsSshChannels ||
+        !canAddService(hostId)) {
+      throw const SshEngineException('服务配置已变更，请重新连接');
+    }
 
     // 等待凭据时，用户仍可编辑映射，其他服务也可能开始监听。
     if (resolvedTarget == null) {

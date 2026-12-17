@@ -390,11 +390,11 @@ class PublicKeyDeployController extends GetxController {
           continue;
         }
 
-        if (!target.isSsh) {
+        if (!target.supportsSshChannels) {
           final failedResult = TargetDeployResult(
             host: target,
             phase: TargetDeployPhase.failed,
-            errorMessage: '远程桌面服务不支持 SSH 免密部署',
+            errorMessage: _unsupportedHostMessage(target),
             effectiveUsername: initialUsername,
           );
           emit(failedResult);
@@ -897,9 +897,12 @@ class PublicKeyDeployController extends GetxController {
     };
   }
 
+  String _unsupportedHostMessage(Host host) =>
+      host.moshEnabled ? '请先关闭 Mosh，再进行 SSH 免密部署。' : '远程桌面服务不支持 SSH 免密部署';
+
   void _ensureSshHost(Host host) {
-    if (!host.isSsh) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 免密部署');
+    if (!host.supportsSshChannels) {
+      throw SshEngineException(_unsupportedHostMessage(host));
     }
   }
 

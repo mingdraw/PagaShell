@@ -73,6 +73,7 @@ class Session {
     this.phase = SessionPhase.connecting,
     this.error,
     this.engineSession,
+    this.moshInterrupted = false,
     this.x11Status,
     this.proxySession,
     this.chainedUpstream,
@@ -91,6 +92,11 @@ class Session {
   bool get isTelnet =>
       kind == SessionKind.terminal && host.serviceType == ServiceType.telnet;
   bool get usesLocalEngine => isLocalShell || isTelnet;
+  final bool moshInterrupted;
+
+  /// Mosh shares the local terminal frame API, but needs SSH authentication.
+  bool get usesStandaloneTerminal =>
+      usesLocalEngine || (kind == SessionKind.terminal && host.moshEnabled);
 
   /// 实际连接的目标用户名；与服务配置分开保留，不包含密码或密钥。
   final String? loginUsername;
@@ -103,7 +109,7 @@ class Session {
     }
     final username = loginUsername ?? host.username;
     final user = username.isEmpty ? '' : '$username@';
-    final showPort = host.serviceType != ServiceType.ssh || host.port != 22;
+    final showPort = !host.isSsh || host.port != 22;
     final address = showPort && host.hostname.contains(':')
         ? '[${host.hostname}]'
         : host.hostname;
@@ -157,6 +163,7 @@ class Session {
     String? error,
     bool clearError = false,
     SshEngineSession? engineSession,
+    bool? moshInterrupted,
     X11Status? x11Status,
     bool clearX11 = false,
     DynamicProxySession? proxySession,
@@ -178,6 +185,9 @@ class Session {
       phase: nextPhase,
       error: clearError ? null : (error ?? this.error),
       engineSession: engineSession ?? this.engineSession,
+      moshInterrupted:
+          nextPhase == SessionPhase.ready &&
+          (moshInterrupted ?? this.moshInterrupted),
       x11Status: clearX11 ? null : x11Status ?? this.x11Status,
       proxySession: proxySession ?? this.proxySession,
       chainedUpstream: clearChainedUpstream || nextPhase != SessionPhase.ready
@@ -210,6 +220,7 @@ class Session {
       other.loginUsername == loginUsername &&
       other.kind == kind &&
       other.phase == phase &&
+      other.moshInterrupted == moshInterrupted &&
       other.x11Status == x11Status &&
       other.error == error &&
       other.chainedUpstream == chainedUpstream &&
@@ -226,6 +237,7 @@ class Session {
     loginUsername,
     kind,
     phase,
+    moshInterrupted,
     x11Status,
     error,
     chainedUpstream,

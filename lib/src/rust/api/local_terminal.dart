@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `attach`, `default_shell`, `drain_before_resize`, `monitor_child`, `open_terminal`, `open`, `recorder`, `register`, `resize_pty`, `run_frames`, `run_terminal`, `size`, `spawn_unix_io`, `terminal`, `unix_io`
+// These functions are ignored because they are not marked as `pub`: `attach`, `default_shell`, `drain_before_resize`, `monitor_child`, `open_mosh`, `open_terminal`, `open`, `recorder`, `register`, `resize_pty`, `run_frames`, `run_terminal`, `size`, `spawn_unix_io`, `terminal`, `unix_io`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Backend`, `LocalTerminal`, `PtyProcess`, `Renderer`, `TerminalSize`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `from`
 
@@ -29,6 +29,12 @@ Future<int> telnetOpen({
   cols: cols,
   rows: rows,
 );
+
+/// Loss of reachability is temporary. Keep this out of the VT/recording stream.
+Stream<bool> moshInterruptions({required int terminalId}) => RustLib
+    .instance
+    .api
+    .crateApiLocalTerminalMoshInterruptions(terminalId: terminalId);
 
 Stream<TerminalFrame> localTerminalFrames({
   required int terminalId,

@@ -98,6 +98,9 @@ class SessionController extends GetxController {
   final bool Function()? _shouldCloseTerminalOnDisconnect;
   bool _disposed = false;
 
+  /// 已打开的 SSH 窗格持有连接时的配置，新建通道时还需核对当前服务。
+  bool Function(String hostId)? savedMoshEnabled;
+
   final RxList<Session> sessions = <Session>[].obs;
   final RxnString activeSessionId = RxnString();
   final _desktopConnected = StreamController<Session>.broadcast();
@@ -398,7 +401,7 @@ class SessionController extends GetxController {
     return true;
   }
 
-  /// 使用当前连接的运行时凭据和网关，为同一主机建立独立 SSH 连接。
+  /// 使用当前连接的运行时凭据和网关，为同一主机建立独立连接。
   Future<String?> splitTerminal(
     String id,
     SessionSplitAxis axis, {
@@ -434,6 +437,7 @@ class SessionController extends GetxController {
     return current?.kind == SessionKind.terminal &&
         current!.host.isSsh &&
         host.isSsh &&
+        current.host.moshEnabled == host.moshEnabled &&
         canSplitTerminal(id);
   }
 
@@ -543,12 +547,17 @@ class SessionController extends GetxController {
     unawaited(connection.close());
   }
 
+  bool _moshBlocksChannels(Host host, {required bool temporary}) =>
+      host.moshEnabled ||
+      (!temporary && savedMoshEnabled?.call(host.id) == true);
+
   bool canOpenFileTransfer(String id) {
     final source = _find(id);
     if (_disposed ||
         source == null ||
         source.kind != SessionKind.terminal ||
         !source.host.isSsh ||
+        _moshBlocksChannels(source.host, temporary: isTemporarySession(id)) ||
         source.dockerTarget != null) {
       return false;
     }
@@ -693,7 +702,7 @@ class SessionController extends GetxController {
       session.terminal?.onOutput != null;
 
   static bool _canUseLocalInput(Session session) =>
-      session.usesLocalEngine &&
+      session.usesStandaloneTerminal &&
       session.phase == SessionPhase.ready &&
       session.terminal?.onOutput != null;
 
@@ -727,7 +736,7 @@ class SessionController extends GetxController {
     final tab = tabById(tabId);
     if (tab == null || tab.layout is! SessionSplit) return null;
     final targets = <String, Terminal>{};
-    final local = _find(tab.selectedSessionId)?.usesLocalEngine == true;
+    final local = _find(tab.selectedSessionId)?.usesStandaloneTerminal == true;
     for (final id in tab.sessionIds) {
       final pane = _find(id);
       if (pane == null ||
@@ -910,7 +919,9 @@ class SessionController extends GetxController {
     SshCredentials credentials, {
     SshGateway? gateway,
   }) {
-    if (!host.isSsh) throw ArgumentError('X11 requires an SSH service');
+    if (!host.isSsh || _moshBlocksChannels(host, temporary: false)) {
+      throw ArgumentError('X11 requires a regular SSH service');
+    }
     for (final session in sessions.where((s) => s.host.id == host.id)) {
       if (session.x11Active) {
         activate(session.id);
@@ -995,12 +1006,34 @@ class SessionController extends GetxController {
     if (_disposed || runtime == null || engine == null || _find(id) == null) {
       return;
     }
-    final opening = _connectLocalTerminal(engine, id, runtime);
+    final session = _find(id)!;
+    await _startStandaloneTerminal(
+      id,
+      runtime,
+      session.isTelnet ? '无法连接 Telnet 服务，请检查地址和端口' : '无法启动本地终端',
+      (cols, rows) => session.isTelnet
+          ? engine.openTelnet(
+              host: session.host.hostname,
+              port: session.host.port,
+              cols: cols,
+              rows: rows,
+            )
+          : engine.open(cols: cols, rows: rows),
+    );
+  }
+
+  Future<void> _startStandaloneTerminal(
+    String id,
+    _SessionRuntime runtime,
+    String failure,
+    Future<LocalTerminalProcess> Function(int cols, int rows) open,
+  ) async {
+    final opening = _connectStandaloneTerminal(id, runtime, failure, open);
     runtime.localOpening = opening;
     try {
       await opening;
     } finally {
-      runtime.localOpening = null;
+      if (identical(runtime.localOpening, opening)) runtime.localOpening = null;
     }
   }
 
@@ -1011,30 +1044,25 @@ class SessionController extends GetxController {
     return TerminalTargetPlatform.unknown;
   }
 
-  Future<void> _connectLocalTerminal(
-    LocalTerminalEngine engine,
+  Future<void> _connectStandaloneTerminal(
     String id,
     _SessionRuntime runtime,
+    String failure,
+    Future<LocalTerminalProcess> Function(int cols, int rows) open,
   ) async {
     final display = Terminal(platform: _currentTerminalPlatform());
-    final session = _find(id)!;
-    final failure = session.isTelnet ? '无法连接 Telnet 服务，请检查地址和端口' : '无法启动本地终端';
     LocalTerminalProcess? process;
     var attached = false;
     try {
-      final opened = session.isTelnet
-          ? await engine.openTelnet(
-              host: session.host.hostname,
-              port: session.host.port,
-              cols: display.viewWidth,
-              rows: display.viewHeight,
-            )
-          : await engine.open(
-              cols: display.viewWidth,
-              rows: display.viewHeight,
-            );
+      final opened = await open(display.viewWidth, display.viewHeight);
       process = opened;
-      if (_disposed || _find(id)?.phase != SessionPhase.connecting) return;
+      final phase = _find(id)?.phase;
+      if (_disposed ||
+          runtime.connectionCancel?.isCompleted == true ||
+          (phase != SessionPhase.connecting &&
+              phase != SessionPhase.authenticating)) {
+        return;
+      }
       final frames = opened.startTerminalShell(
         cols: display.viewWidth,
         rows: display.viewHeight,
@@ -1047,6 +1075,18 @@ class SessionController extends GetxController {
         id,
         (s) => s.copyWith(phase: SessionPhase.ready, terminal: display),
       );
+      if (opened is MoshReachability) {
+        runtime.moshReachability = (opened as MoshReachability).interruptions
+            .listen(
+              (interrupted) {
+                if (!_disposed && identical(_find(id)?.terminal, display)) {
+                  _update(id, (s) => s.copyWith(moshInterrupted: interrupted));
+                }
+              },
+              // Terminal frames own the close/error path.
+              onError: (Object _) {},
+            );
+      }
       _listenTerminalFrames(
         id,
         display,
@@ -1063,7 +1103,13 @@ class SessionController extends GetxController {
       } else {
         _update(
           id,
-          (s) => s.copyWith(phase: SessionPhase.failed, error: failure),
+          (s) => s.copyWith(
+            phase: SessionPhase.failed,
+            error: _displayFailure(error, failure),
+            hostKeyFailure: error is HostKeyChangedException
+                ? error.review
+                : null,
+          ),
         );
       }
     } finally {
@@ -1124,6 +1170,19 @@ class SessionController extends GetxController {
     if (host.serviceType.usesTerminalLogin) {
       throw ArgumentError('请通过终端服务入口打开会话');
     }
+    if ((kind == SessionKind.fileTransfer ||
+            kind == SessionKind.portForward ||
+            kind == SessionKind.x11Forward ||
+            x11) &&
+        _moshBlocksChannels(host, temporary: temporary)) {
+      throw const SshEngineException(SshEngineException.moshChannelsMessage);
+    }
+    if (host.moshEnabled &&
+        (kind != SessionKind.terminal ||
+            gateway != null ||
+            !host.hasValidServiceAuth)) {
+      throw const SshEngineException('Mosh 仅支持直连终端，请检查服务配置');
+    }
     if (kind.isToolPage) {
       throw ArgumentError('请通过工作区工具入口打开标签');
     }
@@ -1143,7 +1202,7 @@ class SessionController extends GetxController {
     }
     if (host.isDesktop) {
       if (kind == SessionKind.fileTransfer) {
-        throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+        throw SshEngineException.unsupportedChannels(host);
       }
       kind = SessionKind.remoteDesktop;
     }
@@ -1758,8 +1817,8 @@ class SessionController extends GetxController {
         isTemporarySession(id)) {
       return;
     }
-    if (session.kind == SessionKind.fileTransfer && host.isDesktop) {
-      throw const SshEngineException('远程桌面服务不支持 SSH 文件传输或端口转发');
+    if (session.kind == SessionKind.fileTransfer && !host.supportsSshChannels) {
+      throw SshEngineException.unsupportedChannels(host);
     }
     if (session.host.serviceType.usesTerminalLogin ||
         host.isDesktop != (session.kind == SessionKind.remoteDesktop)) {
@@ -1813,7 +1872,7 @@ class SessionController extends GetxController {
         x11Status:
             s.x11Status != null &&
                 _runtimes[id]?.x11Stop == null &&
-                host.isSsh &&
+                host.supportsSshChannels &&
                 (updatedHost == null ||
                     s.loginUsername ==
                         (credentials.username ?? host.username)) &&
@@ -2183,9 +2242,46 @@ class SessionController extends GetxController {
     final runtime = _runtimes[id];
     runtime?.connectionCancel = cancellation;
     try {
+      // A disconnected SFTP or X11 tab can retry with its original host snapshot.
+      final current = _find(id);
+      if ((current?.kind == SessionKind.fileTransfer ||
+              current?.x11Status == X11Status.requesting) &&
+          _moshBlocksChannels(host, temporary: runtime?.temporary == true)) {
+        throw const SshEngineException(SshEngineException.moshChannelsMessage);
+      }
       if (host.gatewayId != null &&
           _runtimes[id]?.gateway?.host.id != host.gatewayId) {
         throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
+      }
+      if (host.moshEnabled) {
+        if (runtime == null ||
+            runtime.gateway != null ||
+            !host.hasValidServiceAuth ||
+            _find(id)?.kind != SessionKind.terminal) {
+          throw const SshEngineException('Mosh 仅支持直连终端，请检查服务配置');
+        }
+        final engine = _engine;
+        if (engine is! MoshEngine) {
+          throw const SshEngineException('当前引擎不支持 Mosh');
+        }
+        await _startStandaloneTerminal(
+          id,
+          runtime,
+          'Mosh 无法连接，请检查服务器 UDP 端口和防火墙',
+          (cols, rows) => (engine as MoshEngine).connectMosh(
+            host,
+            credentials,
+            verifyHostKey: (key) => _verifyHostKey(
+              id,
+              key,
+              connectionCancelled: () => cancellation.isCompleted,
+            ),
+            cancelled: cancellation.future,
+            cols: cols,
+            rows: rows,
+          ),
+        );
+        return null;
       }
       if (host.isDesktop) {
         final engine = host.isVnc ? _vncEngine : _rdpEngine;
@@ -2294,7 +2390,7 @@ class SessionController extends GetxController {
         );
         final requestX11 =
             session.kind == SessionKind.terminal &&
-            host.isSsh &&
+            host.supportsSshChannels &&
             session.x11Status == X11Status.requesting;
         final Stream<TerminalFrame> frames;
         if (dockerTarget != null) {
@@ -2700,9 +2796,12 @@ class SessionController extends GetxController {
   Session? findByHost(
     String hostId, {
     SessionKind kind = SessionKind.terminal,
+    bool? moshEnabled,
   }) {
     for (final s in sessions) {
-      if (s.host.id == hostId && s.kind == kind) {
+      if (s.host.id == hostId &&
+          s.kind == kind &&
+          (moshEnabled == null || s.host.moshEnabled == moshEnabled)) {
         return s;
       }
     }
@@ -2713,8 +2812,12 @@ class SessionController extends GetxController {
   ///
   /// 配合「默认每台主机一个标签」的策略：双击主机走此方法，
   /// 强制新开会话（右键「新建会话」）直接调用 [open]。
-  bool focusExisting(String hostId, {SessionKind kind = SessionKind.terminal}) {
-    final session = findByHost(hostId, kind: kind);
+  bool focusExisting(
+    String hostId, {
+    SessionKind kind = SessionKind.terminal,
+    bool? moshEnabled,
+  }) {
+    final session = findByHost(hostId, kind: kind, moshEnabled: moshEnabled);
     if (session == null) return false;
     activateTab(tabForSession(session.id)!.id);
     return true;
@@ -2972,7 +3075,7 @@ class SessionController extends GetxController {
       await shellCleanup;
       return;
     }
-    if (session.usesLocalEngine) {
+    if (session.usesStandaloneTerminal) {
       final runtime = _runtimes[session.id];
       await runtime?.localOpening;
       final process = runtime?.localTerminal;
@@ -3119,7 +3222,8 @@ class SessionController extends GetxController {
     if (_sameSnapshot(current, next)) return;
     final syncedTerminal = _inputSync.value?.targets[id];
     if (syncedTerminal != null &&
-        (!_canSendCommand(next) || !identical(syncedTerminal, next.terminal))) {
+        ((!_canSendCommand(next) && !_canUseLocalInput(next)) ||
+            !identical(syncedTerminal, next.terminal))) {
       _inputSync.value = null;
     }
     sessions[index] = next;

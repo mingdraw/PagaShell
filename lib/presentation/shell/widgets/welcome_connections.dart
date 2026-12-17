@@ -196,7 +196,7 @@ class _HostRowState extends State<_HostRow> {
   List<(String, String)> get _actions => [
     ('connect', '连接'.tr),
     if (!widget.host.isDesktop) ('new-session', '新建会话'.tr),
-    if (widget.host.isSsh) ('open-transfer', '文件传输'.tr),
+    if (widget.host.supportsSshChannels) ('open-transfer', '文件传输'.tr),
     ('edit', '编辑'.tr),
   ];
 
@@ -217,7 +217,7 @@ class _HostRowState extends State<_HostRow> {
   @override
   Widget build(BuildContext context) {
     final host = widget.host;
-    final icon = AppIcons.forServiceType(host.serviceType);
+    final icon = AppIcons.forHost(host);
     final active = _hovered || _focused || _menuOpen;
     final hover = AppTheme.dashboardTint(context);
     final pressed = AppTheme.dashboardTint(context, selected: true);
@@ -260,11 +260,11 @@ class _HostRowState extends State<_HostRow> {
   Widget _buildContents(BuildContext context, double width, bool active) {
     final theme = shadcn.Theme.of(context);
     final host = widget.host;
-    final icon = AppIcons.forServiceType(host.serviceType);
+    final icon = AppIcons.forHost(host);
     final tiny = width < 310;
     final inset = width < 400 ? 12.0 : 16.0;
     final protocol = Text(
-      host.serviceType.label,
+      host.connectionLabel,
       textAlign: TextAlign.end,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
@@ -331,7 +331,7 @@ class _HostRowState extends State<_HostRow> {
       mainAxisAlignment: MainAxisAlignment.end,
       spacing: AppTheme.dashboardRowActionGap,
       children: [
-        if (host.isSsh && !tiny)
+        if (host.supportsSshChannels && !tiny)
           SizedBox.square(
             dimension: AppTheme.dashboardRowActionSize,
             child: AppIconButton(
@@ -359,7 +359,7 @@ class _HostRowState extends State<_HostRow> {
             tooltip: '更多操作'.tr,
             density: shadcn.ButtonDensity.compact,
             items: _actions,
-            icons: {'connect': AppIcons.forServiceType(host.serviceType)},
+            icons: {'connect': AppIcons.forHost(host)},
             onSelected: _run,
             onMenuVisibilityChanged: (open) {
               if (mounted) setState(() => _menuOpen = open);

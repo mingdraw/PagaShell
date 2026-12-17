@@ -204,6 +204,7 @@ _setup({
     knownHosts: knownHosts,
   );
   hosts.checkRemoval = controller.checkServiceRemoval;
+  hosts.hasActiveForwarding = controller.isServiceAlive;
   hosts.addHostRemovingHandler(controller.handleServiceRemoving);
   controller.onResolveTarget = (host) async => (
     host: host,
@@ -250,6 +251,75 @@ void main() {
       ),
     );
     expect(env.controller.orderedServices, isEmpty);
+  });
+
+  test('切换 Mosh 前须先停止转发，隐藏的映射切回 SSH 后仍可使用', () async {
+    final env = await _setup(initialServices: const [_svcApp]);
+    final forward = env.controller;
+    addTearDown(forward.onClose);
+    final mobile = _svcApp.copyWith(moshEnabled: true);
+    final id = mobile.id;
+    const ports = [ForwardPort.local(localPort: 18081, targetPort: 8081)];
+    await forward.addService(id, ports: ports);
+    await forward.startService(id);
+    await Future<void>.delayed(Duration.zero);
+    await expectLater(env.hosts.save(mobile), throwsStateError);
+    expect(forward.runningServiceCount, 1);
+    expect((await env.hosts.findSaved(id))!.moshEnabled, isFalse);
+    await forward.stopService(id);
+
+    await env.hosts.save(mobile);
+    await Future<void>.delayed(Duration.zero);
+    expect(forward.canAddService(id), isFalse);
+    expect(forward.orderedServices, isEmpty);
+    expect(forward.availableServicesToAdd, isEmpty);
+    expect(forward.portsOf(id), ports);
+    final blocked = throwsA(
+      isA<SshEngineException>().having(
+        (error) => error.message,
+        'message',
+        SshEngineException.moshChannelsMessage,
+      ),
+    );
+    await expectLater(forward.addService(id), blocked);
+    await expectLater(forward.startService(id), blocked);
+    await expectLater(forward.updateServicePorts(id, const []), blocked);
+    expect(forward.portsOf(id), ports);
+
+    await env.hosts.save(_svcApp);
+    await Future<void>.delayed(Duration.zero);
+    expect(forward.orderedServices.single.id, id);
+    await forward.startService(id);
+    await Future<void>.delayed(Duration.zero);
+    expect(env.engine.sessions[id]!.startedPorts, ports);
+    await forward.stopService(id);
+  });
+
+  test('等待凭证期间切换至 Mosh，旧的转发请求不能启动 SSH', () async {
+    final env = await _setup(initialServices: const [_svcApp]);
+    final forward = env.controller;
+    addTearDown(forward.onClose);
+    await forward.addService(
+      _svcApp.id,
+      ports: const [ForwardPort.local(localPort: 18081, targetPort: 8081)],
+    );
+    await expectLater(
+      forward.startService(
+        _svcApp.id,
+        resolveTarget: (host) async {
+          await env.hosts.save(host.copyWith(moshEnabled: true));
+          await Future<void>.delayed(Duration.zero);
+          return (
+            host: host,
+            credentials: const SshCredentials.agent(),
+            gateway: null,
+          );
+        },
+      ),
+      throwsA(isA<SshEngineException>()),
+    );
+    expect(env.engine.sessions, isEmpty);
+    expect(forward.isServiceAlive(_svcApp.id), isFalse);
   });
 
   test('端口转发中心独立保存映射、assignAll 刷新不清空配置、移出服务不影响侧栏', () async {

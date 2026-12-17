@@ -800,6 +800,32 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     requiredDuringInsert: false,
     defaultValue: const Constant(22),
   );
+  static const VerificationMeta _moshEnabledMeta = const VerificationMeta(
+    'moshEnabled',
+  );
+  @override
+  late final GeneratedColumn<bool> moshEnabled = GeneratedColumn<bool>(
+    'mosh_enabled',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("mosh_enabled" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _moshUdpPortsMeta = const VerificationMeta(
+    'moshUdpPorts',
+  );
+  @override
+  late final GeneratedColumn<String> moshUdpPorts = GeneratedColumn<String>(
+    'mosh_udp_ports',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _usernameMeta = const VerificationMeta(
     'username',
   );
@@ -924,6 +950,8 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
     name,
     hostname,
     port,
+    moshEnabled,
+    moshUdpPorts,
     username,
     note,
     tags,
@@ -1026,6 +1054,24 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
       context.handle(
         _portMeta,
         port.isAcceptableOrUnknown(data['port']!, _portMeta),
+      );
+    }
+    if (data.containsKey('mosh_enabled')) {
+      context.handle(
+        _moshEnabledMeta,
+        moshEnabled.isAcceptableOrUnknown(
+          data['mosh_enabled']!,
+          _moshEnabledMeta,
+        ),
+      );
+    }
+    if (data.containsKey('mosh_udp_ports')) {
+      context.handle(
+        _moshUdpPortsMeta,
+        moshUdpPorts.isAcceptableOrUnknown(
+          data['mosh_udp_ports']!,
+          _moshUdpPortsMeta,
+        ),
       );
     }
     if (data.containsKey('username')) {
@@ -1147,6 +1193,14 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, HostRow> {
         DriftSqlType.int,
         data['${effectivePrefix}port'],
       )!,
+      moshEnabled: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}mosh_enabled'],
+      )!,
+      moshUdpPorts: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mosh_udp_ports'],
+      ),
       username: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}username'],
@@ -1208,6 +1262,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
   final String name;
   final String hostname;
   final int port;
+  final bool moshEnabled;
+  final String? moshUdpPorts;
   final String username;
   final String note;
   final String tags;
@@ -1230,6 +1286,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     required this.name,
     required this.hostname,
     required this.port,
+    required this.moshEnabled,
+    this.moshUdpPorts,
     required this.username,
     required this.note,
     required this.tags,
@@ -1257,6 +1315,10 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     map['name'] = Variable<String>(name);
     map['hostname'] = Variable<String>(hostname);
     map['port'] = Variable<int>(port);
+    map['mosh_enabled'] = Variable<bool>(moshEnabled);
+    if (!nullToAbsent || moshUdpPorts != null) {
+      map['mosh_udp_ports'] = Variable<String>(moshUdpPorts);
+    }
     map['username'] = Variable<String>(username);
     map['note'] = Variable<String>(note);
     map['tags'] = Variable<String>(tags);
@@ -1295,6 +1357,10 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       name: Value(name),
       hostname: Value(hostname),
       port: Value(port),
+      moshEnabled: Value(moshEnabled),
+      moshUdpPorts: moshUdpPorts == null && nullToAbsent
+          ? const Value.absent()
+          : Value(moshUdpPorts),
       username: Value(username),
       note: Value(note),
       tags: Value(tags),
@@ -1339,6 +1405,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       name: serializer.fromJson<String>(json['name']),
       hostname: serializer.fromJson<String>(json['hostname']),
       port: serializer.fromJson<int>(json['port']),
+      moshEnabled: serializer.fromJson<bool>(json['moshEnabled']),
+      moshUdpPorts: serializer.fromJson<String?>(json['moshUdpPorts']),
       username: serializer.fromJson<String>(json['username']),
       note: serializer.fromJson<String>(json['note']),
       tags: serializer.fromJson<String>(json['tags']),
@@ -1368,6 +1436,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       'name': serializer.toJson<String>(name),
       'hostname': serializer.toJson<String>(hostname),
       'port': serializer.toJson<int>(port),
+      'moshEnabled': serializer.toJson<bool>(moshEnabled),
+      'moshUdpPorts': serializer.toJson<String?>(moshUdpPorts),
       'username': serializer.toJson<String>(username),
       'note': serializer.toJson<String>(note),
       'tags': serializer.toJson<String>(tags),
@@ -1393,6 +1463,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     String? name,
     String? hostname,
     int? port,
+    bool? moshEnabled,
+    Value<String?> moshUdpPorts = const Value.absent(),
     String? username,
     String? note,
     String? tags,
@@ -1415,6 +1487,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     name: name ?? this.name,
     hostname: hostname ?? this.hostname,
     port: port ?? this.port,
+    moshEnabled: moshEnabled ?? this.moshEnabled,
+    moshUdpPorts: moshUdpPorts.present ? moshUdpPorts.value : this.moshUdpPorts,
     username: username ?? this.username,
     note: note ?? this.note,
     tags: tags ?? this.tags,
@@ -1449,6 +1523,12 @@ class HostRow extends DataClass implements Insertable<HostRow> {
       name: data.name.present ? data.name.value : this.name,
       hostname: data.hostname.present ? data.hostname.value : this.hostname,
       port: data.port.present ? data.port.value : this.port,
+      moshEnabled: data.moshEnabled.present
+          ? data.moshEnabled.value
+          : this.moshEnabled,
+      moshUdpPorts: data.moshUdpPorts.present
+          ? data.moshUdpPorts.value
+          : this.moshUdpPorts,
       username: data.username.present ? data.username.value : this.username,
       note: data.note.present ? data.note.value : this.note,
       tags: data.tags.present ? data.tags.value : this.tags,
@@ -1484,6 +1564,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           ..write('name: $name, ')
           ..write('hostname: $hostname, ')
           ..write('port: $port, ')
+          ..write('moshEnabled: $moshEnabled, ')
+          ..write('moshUdpPorts: $moshUdpPorts, ')
           ..write('username: $username, ')
           ..write('note: $note, ')
           ..write('tags: $tags, ')
@@ -1511,6 +1593,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
     name,
     hostname,
     port,
+    moshEnabled,
+    moshUdpPorts,
     username,
     note,
     tags,
@@ -1537,6 +1621,8 @@ class HostRow extends DataClass implements Insertable<HostRow> {
           other.name == this.name &&
           other.hostname == this.hostname &&
           other.port == this.port &&
+          other.moshEnabled == this.moshEnabled &&
+          other.moshUdpPorts == this.moshUdpPorts &&
           other.username == this.username &&
           other.note == this.note &&
           other.tags == this.tags &&
@@ -1561,6 +1647,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
   final Value<String> name;
   final Value<String> hostname;
   final Value<int> port;
+  final Value<bool> moshEnabled;
+  final Value<String?> moshUdpPorts;
   final Value<String> username;
   final Value<String> note;
   final Value<String> tags;
@@ -1584,6 +1672,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     this.name = const Value.absent(),
     this.hostname = const Value.absent(),
     this.port = const Value.absent(),
+    this.moshEnabled = const Value.absent(),
+    this.moshUdpPorts = const Value.absent(),
     this.username = const Value.absent(),
     this.note = const Value.absent(),
     this.tags = const Value.absent(),
@@ -1608,6 +1698,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     required String name,
     required String hostname,
     this.port = const Value.absent(),
+    this.moshEnabled = const Value.absent(),
+    this.moshUdpPorts = const Value.absent(),
     this.username = const Value.absent(),
     this.note = const Value.absent(),
     this.tags = const Value.absent(),
@@ -1634,6 +1726,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Expression<String>? name,
     Expression<String>? hostname,
     Expression<int>? port,
+    Expression<bool>? moshEnabled,
+    Expression<String>? moshUdpPorts,
     Expression<String>? username,
     Expression<String>? note,
     Expression<String>? tags,
@@ -1660,6 +1754,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       if (name != null) 'name': name,
       if (hostname != null) 'hostname': hostname,
       if (port != null) 'port': port,
+      if (moshEnabled != null) 'mosh_enabled': moshEnabled,
+      if (moshUdpPorts != null) 'mosh_udp_ports': moshUdpPorts,
       if (username != null) 'username': username,
       if (note != null) 'note': note,
       if (tags != null) 'tags': tags,
@@ -1687,6 +1783,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     Value<String>? name,
     Value<String>? hostname,
     Value<int>? port,
+    Value<bool>? moshEnabled,
+    Value<String?>? moshUdpPorts,
     Value<String>? username,
     Value<String>? note,
     Value<String>? tags,
@@ -1712,6 +1810,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
       name: name ?? this.name,
       hostname: hostname ?? this.hostname,
       port: port ?? this.port,
+      moshEnabled: moshEnabled ?? this.moshEnabled,
+      moshUdpPorts: moshUdpPorts ?? this.moshUdpPorts,
       username: username ?? this.username,
       note: note ?? this.note,
       tags: tags ?? this.tags,
@@ -1766,6 +1866,12 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
     if (port.present) {
       map['port'] = Variable<int>(port.value);
     }
+    if (moshEnabled.present) {
+      map['mosh_enabled'] = Variable<bool>(moshEnabled.value);
+    }
+    if (moshUdpPorts.present) {
+      map['mosh_udp_ports'] = Variable<String>(moshUdpPorts.value);
+    }
     if (username.present) {
       map['username'] = Variable<String>(username.value);
     }
@@ -1818,6 +1924,8 @@ class HostsCompanion extends UpdateCompanion<HostRow> {
           ..write('name: $name, ')
           ..write('hostname: $hostname, ')
           ..write('port: $port, ')
+          ..write('moshEnabled: $moshEnabled, ')
+          ..write('moshUdpPorts: $moshUdpPorts, ')
           ..write('username: $username, ')
           ..write('note: $note, ')
           ..write('tags: $tags, ')
@@ -3461,6 +3569,8 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   required String name,
   required String hostname,
   Value<int> port,
+  Value<bool> moshEnabled,
+  Value<String?> moshUdpPorts,
   Value<String> username,
   Value<String> note,
   Value<String> tags,
@@ -3485,6 +3595,8 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<String> name,
   Value<String> hostname,
   Value<int> port,
+  Value<bool> moshEnabled,
+  Value<String?> moshUdpPorts,
   Value<String> username,
   Value<String> note,
   Value<String> tags,
@@ -3558,6 +3670,16 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<int> get port => $composableBuilder(
     column: $table.port,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get moshEnabled => $composableBuilder(
+    column: $table.moshEnabled,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get moshUdpPorts => $composableBuilder(
+    column: $table.moshUdpPorts,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3676,6 +3798,16 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get moshEnabled => $composableBuilder(
+    column: $table.moshEnabled,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get moshUdpPorts => $composableBuilder(
+    column: $table.moshUdpPorts,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get username => $composableBuilder(
     column: $table.username,
     builder: (column) => ColumnOrderings(column),
@@ -3777,6 +3909,16 @@ class $$HostsTableAnnotationComposer
   GeneratedColumn<int> get port =>
       $composableBuilder(column: $table.port, builder: (column) => column);
 
+  GeneratedColumn<bool> get moshEnabled => $composableBuilder(
+    column: $table.moshEnabled,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get moshUdpPorts => $composableBuilder(
+    column: $table.moshUdpPorts,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<String> get username =>
       $composableBuilder(column: $table.username, builder: (column) => column);
 
@@ -3855,6 +3997,8 @@ class $$HostsTableTableManager
                 Value<String> name = const Value.absent(),
                 Value<String> hostname = const Value.absent(),
                 Value<int> port = const Value.absent(),
+                Value<bool> moshEnabled = const Value.absent(),
+                Value<String?> moshUdpPorts = const Value.absent(),
                 Value<String> username = const Value.absent(),
                 Value<String> note = const Value.absent(),
                 Value<String> tags = const Value.absent(),
@@ -3878,6 +4022,8 @@ class $$HostsTableTableManager
                 name: name,
                 hostname: hostname,
                 port: port,
+                moshEnabled: moshEnabled,
+                moshUdpPorts: moshUdpPorts,
                 username: username,
                 note: note,
                 tags: tags,
@@ -3903,6 +4049,8 @@ class $$HostsTableTableManager
                 required String name,
                 required String hostname,
                 Value<int> port = const Value.absent(),
+                Value<bool> moshEnabled = const Value.absent(),
+                Value<String?> moshUdpPorts = const Value.absent(),
                 Value<String> username = const Value.absent(),
                 Value<String> note = const Value.absent(),
                 Value<String> tags = const Value.absent(),
@@ -3926,6 +4074,8 @@ class $$HostsTableTableManager
                 name: name,
                 hostname: hostname,
                 port: port,
+                moshEnabled: moshEnabled,
+                moshUdpPorts: moshUdpPorts,
                 username: username,
                 note: note,
                 tags: tags,

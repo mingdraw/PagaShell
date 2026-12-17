@@ -19,6 +19,7 @@ class _SessionRuntime {
   Completer<bool>? hostKeyDecision;
   Completer<({String password, String? username})?>? passwordDecision;
   StreamSubscription<Object?>? outputSubscription;
+  StreamSubscription<bool>? moshReachability;
   Future<void>? x11Stop;
   Future<void>? shellCleanup;
   Future<void>? localOpening;
@@ -61,6 +62,12 @@ class _SessionRuntime {
   Future<void>? cancelOutputSubscription() {
     final cancellation = outputSubscription?.cancel();
     outputSubscription = null;
+    final statusCancellation = moshReachability?.cancel();
+    moshReachability = null;
+    if (statusCancellation != null) {
+      return Future.wait<void>([?cancellation, statusCancellation])
+          .then((_) {});
+    }
     return cancellation;
   }
 }

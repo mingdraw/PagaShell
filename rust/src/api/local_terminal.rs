@@ -1,4 +1,4 @@
-//! PTY sessions use their own handles, process lifetime and ACKs. Only screen
+//! Standalone terminals use their own handles, lifetime and ACKs. Only screen
 //! deltas cross FFI, using the same terminal core as SSH.
 
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ use crate::frb_generated::StreamSink;
 use crate::terminal::stream::{FrameAcks, FrameEmitter, FramePacer, ShellOutput};
 use crate::terminal::TerminalCore;
 
+#[path = "local_terminal/mosh_session.rs"]
+mod mosh_session;
 #[path = "local_terminal/telnet.rs"]
 mod telnet;
 #[path = "local_terminal/telnet_session.rs"]
@@ -39,6 +41,7 @@ const CHUNK_SIZE: usize = 8192;
 const INPUT_CHUNK_LIMIT: usize = 65536;
 
 struct LocalTerminal {
+    mosh_interrupted: Option<watch::Receiver<bool>>,
     recorder: Arc<crate::terminal::recording::Recorder>,
     input: mpsc::Sender<Vec<u8>>,
     size: watch::Sender<TerminalSize>,
@@ -97,6 +100,33 @@ pub async fn telnet_open(host: String, port: u16, cols: u32, rows: u32) -> Resul
     register(size(cols, rows), Backend::Telnet(socket)).await
 }
 
+#[flutter_rust_bridge::frb(ignore)]
+pub(super) async fn open_mosh(
+    bootstrap: crate::mosh::Bootstrap,
+    cols: u32,
+    rows: u32,
+    cancelled: CancellationToken,
+) -> Result<u32> {
+    let initial = mosh_session::size(cols, rows);
+    let client = mosh_session::Client::connect(bootstrap, initial, cancelled).await?;
+    register(initial, Backend::Mosh(Box::new(client))).await
+}
+
+/// Loss of reachability is temporary. Keep this out of the VT/recording stream.
+pub async fn mosh_interruptions(terminal_id: u32, output: StreamSink<bool>) {
+    let Ok(local) = terminal(terminal_id).await else {
+        return;
+    };
+    let Some(mut status) = local.mosh_interrupted.clone() else {
+        return;
+    };
+    loop {
+        if output.add(*status.borrow_and_update()).is_err() || status.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 pub(super) async fn recorder(id: u32) -> Result<Arc<crate::terminal::recording::Recorder>> {
     Ok(terminal(id).await?.recorder.clone())
 }
@@ -112,6 +142,7 @@ async fn open_terminal(initial_size: TerminalSize, command: Option<ShellCommand>
 enum Backend {
     Pty(PtyProcess),
     Telnet(tokio::net::TcpStream),
+    Mosh(Box<mosh_session::Client>),
 }
 
 async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
@@ -121,6 +152,10 @@ async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
     let (renderer_tx, renderer_rx) = oneshot::channel();
     let (stopped_tx, stopped) = watch::channel(false);
     let local = Arc::new(LocalTerminal {
+        mosh_interrupted: match &backend {
+            Backend::Mosh(client) => Some(client.interrupted.subscribe()),
+            _ => None,
+        },
         recorder: Arc::default(),
         input,
         size: size_tx,
@@ -145,6 +180,7 @@ async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
             Backend::Telnet(socket) => {
                 telnet_session::run(socket, &local, input_rx, size_rx, renderer_rx).await
             }
+            Backend::Mosh(client) => client.run(&local, input_rx, size_rx, renderer_rx).await,
         }
         let _ = local.recorder.stop().await;
         LOCAL_ACKS
@@ -196,7 +232,12 @@ pub async fn local_terminal_write(terminal_id: u32, data: Vec<u8>) -> Result<()>
 
 pub async fn local_terminal_resize(terminal_id: u32, cols: u32, rows: u32) {
     if let Ok(local) = terminal(terminal_id).await {
-        local.size.send_replace(size(cols, rows));
+        let size = if local.mosh_interrupted.is_some() {
+            mosh_session::size(cols, rows)
+        } else {
+            size(cols, rows)
+        };
+        local.size.send_replace(size);
     }
 }
 
@@ -601,21 +642,26 @@ fn spawn_windows_io(
 }
 
 #[cfg(all(test, unix))]
+#[path = "local_terminal/mosh_live_test.rs"]
+mod mosh_live_test;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    fn contains(frame: &TerminalFrame, needle: &str) -> bool {
+    pub(super) fn contains(frame: &TerminalFrame, needle: &str) -> bool {
         frame.lines.iter().any(|line| {
             let (cells, _) = line.cells.as_chunks::<4>();
             let row: String = cells
                 .iter()
+                .filter(|cell| cell[3] >> 22 != 0)
                 .filter_map(|cell| char::from_u32(cell[3] & ((1 << 22) - 1)))
                 .collect();
             row.contains(needle)
         })
     }
 
-    async fn next_matching(
+    pub(super) async fn next_matching(
         id: u32,
         frames: &mut mpsc::UnboundedReceiver<TerminalFrame>,
         predicate: impl Fn(&TerminalFrame) -> bool,

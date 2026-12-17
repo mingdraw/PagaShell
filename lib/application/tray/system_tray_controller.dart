@@ -743,6 +743,7 @@ class SystemTrayController extends GetxController {
   String _formatInteractiveSessionLabel(Session session) {
     final kind = switch (session.kind) {
       SessionKind.terminal when session.isX11Forwarding => 'X11',
+      SessionKind.terminal when session.host.moshEnabled => 'Mosh',
       SessionKind.fileTransfer => 'SFTP',
       SessionKind.remoteDesktop => session.host.isVnc ? 'VNC' : 'RDP',
       SessionKind.containerTerminal => 'Docker',

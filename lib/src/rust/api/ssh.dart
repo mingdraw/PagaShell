@@ -42,6 +42,24 @@ Future<void> sftpSaveText({
 Future<SshHandshake> sshHandshake({required String host, required int port}) =>
     RustLib.instance.api.crateApiSshSshHandshake(host: host, port: port);
 
+/// Keep host trust tied to the original hostname and UDP tied to this exact
+/// IPv4 or IPv6 TCP peer, including its IPv6 scope.
+Future<SshHandshake> moshHandshake({required String host, required int port}) =>
+    RustLib.instance.api.crateApiSshMoshHandshake(host: host, port: port);
+
+/// Only a terminal handle crosses the bridge, never the MOSH CONNECT record.
+Future<int> moshOpen({
+  required int sessionId,
+  String? udpPorts,
+  required int cols,
+  required int rows,
+}) => RustLib.instance.api.crateApiSshMoshOpen(
+  sessionId: sessionId,
+  udpPorts: udpPorts,
+  cols: cols,
+  rows: rows,
+);
+
 /// 通过已校验并认证的网关建立 direct-tcpip 通道，目标仍需独立校验指纹。
 /// gateway_id 必须为专用连接；失败或目标关闭时一并关闭该网关。
 Future<SshHandshake> sshHandshakeViaGateway({

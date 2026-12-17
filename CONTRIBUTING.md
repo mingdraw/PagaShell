@@ -64,6 +64,12 @@ flutter_rust_bridge_codegen generate
 
 确保 Cargo 的可执行目录已加入 `PATH`。在 `rust/` 目录执行 `cargo fmt -p rust_lib_pagashell -p pagashell-tun-helper --check`、`cargo clippy --workspace -- -D warnings` 和 `cargo test --workspace`。Rust 测试仅在本机回环地址启动临时服务，无需真实服务器或凭据。
 
+自研 Mosh 客户端位于 `rust/src/mosh/`。普通 Rust 测试覆盖协议编解码、包认证、乱序重组、输入确认和画面恢复。另有五项默认跳过的互操作测试，可在 macOS 或 Linux 的 `rust/` 目录运行。测试以官方 `mosh-server` 1.4.0 为对端，验证 IPv4 和 IPv6 回环连接、握手时取消、窗口缩放、UDP 断网与换端口、丢包和乱序下的长粘贴、持续刷屏时的单向中断，以及双方主动退出。若服务端程序已在 `PATH` 中，可以省略环境变量。测试无需本机 `mosh-client` 或系统 SSH 服务。
+
+```bash
+PAGASHELL_TEST_MOSH_SERVER=/path/to/mosh-server cargo test --locked -p rust_lib_pagashell embedded_mosh_ -- --ignored
+```
+
 ## 翻译贡献 Translations
 
 词表位于 [`assets/locales/`](assets/locales/)，每种翻译语言一个 UTF-8 JSON 文件，目前有英文 [`en_US.json`](assets/locales/en_US.json) 和繁体中文 [`zh_TW.json`](assets/locales/zh_TW.json)。协作者只需修改右侧的译文，保留左侧简体中文原文和 `@name`、`@count` 等参数名；简体中文直接显示原文，无需重复维护词表。

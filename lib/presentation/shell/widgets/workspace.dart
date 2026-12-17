@@ -508,7 +508,7 @@ class _TerminalHostState extends State<_TerminalHost> {
     final canSplit = controller.canSplitTerminal(session.id);
     final canTransfer = controller.canOpenFileTransfer(session.id);
     final canReconnect = controller.canReconnect(session.id);
-    final local = session.usesLocalEngine;
+    final local = session.usesStandaloneTerminal;
     final zoomed = widget.placement?.zoomed == true;
     final terminalView = AppTerminalView(
       session.terminal!,
@@ -548,6 +548,35 @@ class _TerminalHostState extends State<_TerminalHost> {
       fit: StackFit.expand,
       children: [
         terminalView,
+        if (session.moshInterrupted)
+          Positioned(
+            top: 10,
+            left: 10,
+            right: 10,
+            child: IgnorePointer(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.terminalControlBackground,
+                    border: Border.all(color: AppTheme.terminalSelectedBorder),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    'Mosh 暂时失去连接，正在自动恢复…'.tr,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppTheme.terminalForeground,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (session.phase == SessionPhase.closed)
           Positioned(
             left: 12,

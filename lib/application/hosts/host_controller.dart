@@ -43,6 +43,7 @@ class HostController extends DirectoryController<Host> {
 
   /// 批量删除之前先检查所有条目，避免遇到正在使用的条目时已经删掉一部分。
   void Function(String id)? checkRemoval;
+  bool Function(String id)? hasActiveForwarding;
 
   /// 注册删除主机前的异步清理回调。
   void addHostRemovingHandler(Future<void> Function(String hostId) handler) =>
@@ -75,7 +76,23 @@ class HostController extends DirectoryController<Host> {
   ///
   /// 兜底校验读仓库权威状态，避免依赖流投递时机；表单层应先用
   /// [isNameTaken] 校验并就地提示。
-  Future<void> save(Host host) => _treeRepository.saveHost(host);
+  Future<void> save(Host host) async {
+    if (host.moshEnabled) {
+      if (hasActiveForwarding?.call(host.id) == true) {
+        throw StateError('请先停止该服务的端口转发和 X11 转发，再启用 Mosh。');
+      }
+      if (_sessions?.sessions.any(
+            (s) =>
+                s.host.id == host.id &&
+                s.kind == SessionKind.fileTransfer &&
+                s.phase.isAlive,
+          ) ==
+          true) {
+        throw StateError('请先关闭该服务的文件传输会话，再启用 Mosh。');
+      }
+    }
+    await _treeRepository.saveHost(host);
+  }
 
   ServiceBatchWriter? get batchWriter => _repository is ServiceBatchWriter
       ? _repository as ServiceBatchWriter

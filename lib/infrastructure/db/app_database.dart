@@ -55,6 +55,8 @@ class Hosts extends Table {
   TextColumn get name => text()();
   TextColumn get hostname => text()();
   IntColumn get port => integer().withDefault(const Constant(22))();
+  BoolColumn get moshEnabled => boolean().withDefault(const Constant(false))();
+  TextColumn get moshUdpPorts => text().nullable()();
   TextColumn get username => text().withDefault(const Constant('root'))();
   TextColumn get note => text().withDefault(const Constant(''))();
   TextColumn get tags => text().withDefault(const Constant(''))();
@@ -129,7 +131,7 @@ class AppDatabase extends _$AppDatabase {
     : super(_open(directory: () async => directory, tempDirectory: directory));
 
   @override
-  int get schemaVersion => 23;
+  int get schemaVersion => 24;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -149,6 +151,10 @@ class AppDatabase extends _$AppDatabase {
     }),
     onUpgrade: (m, from, to) async {
       // 先补齐新列（均按实际 schema 幂等检查），后面的历史迁移会使用生成的整行查询。
+      if (from < 24) {
+        await _addColumnIfMissing(m, hosts, hosts.moshEnabled);
+        await _addColumnIfMissing(m, hosts, hosts.moshUdpPorts);
+      }
       if (from < 23) {
         await _addColumnIfMissing(m, hosts, hosts.sshAuth);
         await _addColumnIfMissing(m, hosts, hosts.sshAgentFingerprint);

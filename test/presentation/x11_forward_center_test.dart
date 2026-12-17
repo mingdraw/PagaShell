@@ -352,6 +352,54 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('Mosh 与 X11 和 SFTP 互斥，切回 SSH 后恢复已有的 X11 服务', (tester) async {
+    await mount(tester, saved: ['a']);
+    final mobile = _a.copyWith(moshEnabled: true);
+    final sshId = await sessions.open(_a, _credentials);
+    final x11Id = await sessions.openX11Terminal(_a, _credentials);
+    await expectLater(hosts.save(mobile), throwsStateError);
+    expect(sessions.sessionById(x11Id)!.x11Active, isTrue);
+    await center.stop(_a.id);
+    final transfer = await sessions.open(
+      _a,
+      _credentials,
+      kind: SessionKind.fileTransfer,
+    );
+    await expectLater(hosts.save(mobile), throwsStateError);
+    expect(sessions.sessionById(transfer)!.phase, SessionPhase.ready);
+    await tester.runAsync(() => sessions.close(transfer));
+    await hosts.save(mobile);
+    await tester.pumpAndSettle();
+    expect(center.orderedServices, isEmpty);
+    expect(center.canAddService(_a.id), isFalse);
+    expect(settings.x11ServiceIds, [_a.id]);
+    expect(sessions.canOpenFileTransfer(sshId), isFalse);
+    expect(await sessions.openFileTransfer(sshId), isNull);
+    expect(
+      () => sessions.openX11Terminal(_a, _credentials),
+      throwsArgumentError,
+    );
+    await expectLater(
+      sessions.open(_a, _credentials, kind: SessionKind.fileTransfer),
+      throwsA(isA<SshEngineException>()),
+    );
+    await center.start(
+      _a.id,
+      (_) async => fail('Mosh 不应准备 X11 凭据'),
+      checkDisplayFirst: true,
+    );
+    expect(engine.probes, 0);
+    expect(engine.connected, hasLength(3));
+
+    await hosts.save(_a);
+    await tester.pumpAndSettle();
+    expect(center.orderedServices.single.id, _a.id);
+    expect(sessions.canOpenFileTransfer(sshId), isTrue);
+    expect(await hosts.passwordOf(_a.id), 'fixture');
+    await tester.runAsync(sessions.closeAll);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('停止和重连同时发生时，新终端不会重新申请 X11', (tester) async {
     await mount(tester, saved: ['a']);
     final id = await sessions.openX11Terminal(_a, _credentials);

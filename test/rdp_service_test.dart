@@ -253,6 +253,22 @@ void main() {
       everyElement(closeTo(normal.first.width, 0.01)),
     );
     await capture(tester, 'service-types');
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('host-mosh-enabled'));
+    final badge = find.widgetWithText(shadcn.OutlineBadge, '实验性');
+    expect(badge, findsOneWidget);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('保存').hitTestable(), findsOneWidget);
+    expect(find.text('SSH 端口'), findsOneWidget);
+    expect(badge, findsOneWidget);
+    await tester.ensureVisible(find.byKey(const ValueKey('mosh-udp-ports')));
+    await tester.pumpAndSettle();
+    await capture(tester, 'mosh-service');
     final telnetCard = find.widgetWithText(
       shadcn.RadioCard<ServiceType>,
       'Telnet',
@@ -262,13 +278,40 @@ void main() {
       findsOneWidget,
     );
     expect(AppIcons.telnet.svg, isNot(AppIcons.network.svg));
+    await tester.ensureVisible(telnetCard);
     await tester.tap(telnetCard);
     await tester.pumpAndSettle();
+    expect(toggle, findsNothing);
+    expect(badge, findsNothing);
     width.value = 400;
     await tester.pumpAndSettle();
     expect(positions().map((r) => r.center.dy).toSet(), hasLength(2));
     expect(find.textContaining('Telnet 不加密'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('英文窄窗口中 Mosh 实验性标签和开关均可见', (tester) async {
+    await pumpApp(tester, FakeRdpEngine());
+    unawaited(Get.updateLocale(const Locale('en', 'US')));
+    await tester.pumpAndSettle();
+    unawaited(
+      AppNavigation.dialog<Host>(
+        const Center(child: SizedBox(width: 400, child: HostEditDialog())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('host-mosh-enabled'));
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('Enable Mosh').hitTestable(), findsOneWidget);
+    expect(find.text('Experimental'), findsOneWidget);
+    expect(toggle.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await capture(tester, 'mosh-english');
   });
 
   testWidgets('服务和凭证切换协议只替换默认用户名，保留自定义值', (tester) async {

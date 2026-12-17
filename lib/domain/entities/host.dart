@@ -23,6 +23,7 @@ enum ServiceType {
 
   /// Login happens inside the terminal, without a PagaShell identity or gateway.
   bool get usesTerminalLogin => this == telnet;
+
   int get defaultPort => switch (this) {
     ssh => 22,
     telnet => 23,
@@ -44,6 +45,16 @@ enum ServiceType {
   }
 }
 
+/// Optional mosh-server -p argument, a single UDP port or an inclusive range.
+bool validMoshUdpPorts(String ports) {
+  if (!RegExp(r'^[1-9][0-9]{0,4}(:[1-9][0-9]{0,4})?$').hasMatch(ports)) {
+    return false;
+  }
+  final parts = ports.split(':');
+  final end = int.parse(parts.last);
+  return end <= 65535 && int.parse(parts.first) <= end;
+}
+
 /// SSH authentication configured directly on a service.
 enum SshServiceAuth { privateKey, agent }
 
@@ -57,6 +68,8 @@ class Host implements NamedEntry {
     required this.name,
     required this.hostname,
     this.port = 22,
+    this.moshEnabled = false,
+    this.moshUdpPorts,
     this.username = 'root',
     this.note = '',
     this.tags = const [],
@@ -82,6 +95,13 @@ class Host implements NamedEntry {
   final String name;
   final String hostname;
   final int port;
+
+  /// SSH first authenticates the host and launches mosh-server. The terminal
+  /// then uses UDP and releases its SSH connection.
+  final bool moshEnabled;
+
+  /// Null lets mosh-server choose a free UDP port. [port] is always SSH for Mosh.
+  final String? moshUdpPorts;
   final String username;
   final String note;
   final List<String> tags;
@@ -93,6 +113,18 @@ class Host implements NamedEntry {
   final String? sshAgentFingerprint;
 
   bool get hasValidServiceAuth {
+    if (moshUdpPorts case final ports?) {
+      if (!moshEnabled || !validMoshUdpPorts(ports)) return false;
+    }
+    if (moshEnabled &&
+        (!isSsh ||
+            gatewayId != null ||
+            gatewayType != GatewayType.ssh ||
+            port < 1 ||
+            port > 65535 ||
+            hostname.trim().isEmpty)) {
+      return false;
+    }
     if (serviceType.usesTerminalLogin) {
       return port >= 1 &&
           port <= 65535 &&
@@ -120,6 +152,9 @@ class Host implements NamedEntry {
   bool get isRdp => serviceType == ServiceType.rdp;
   bool get isVnc => serviceType == ServiceType.vnc;
   bool get isSsh => serviceType == ServiceType.ssh;
+  String get connectionLabel => moshEnabled ? 'Mosh' : serviceType.label;
+  String get protocolSearchTerms => moshEnabled ? 'ssh mosh' : serviceType.name;
+  bool get supportsSshChannels => isSsh && !moshEnabled;
   bool get isDesktop => isRdp || isVnc;
   final String rdpDomain;
 
@@ -162,6 +197,8 @@ class Host implements NamedEntry {
     String? name,
     String? hostname,
     int? port,
+    bool? moshEnabled,
+    Object? moshUdpPorts = _unset,
     String? username,
     String? note,
     List<String>? tags,
@@ -186,6 +223,10 @@ class Host implements NamedEntry {
       name: name ?? this.name,
       hostname: hostname ?? this.hostname,
       port: port ?? this.port,
+      moshEnabled: moshEnabled ?? this.moshEnabled,
+      moshUdpPorts: identical(moshUdpPorts, _unset)
+          ? (moshEnabled == false ? null : this.moshUdpPorts)
+          : moshUdpPorts as String?,
       username: username ?? this.username,
       note: note ?? this.note,
       tags: tags ?? this.tags,

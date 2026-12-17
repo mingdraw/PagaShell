@@ -14,6 +14,173 @@ import 'package:pagashell/infrastructure/db/drift_identity_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 void main() {
+  test('schema 23 升级保留 SSH 服务，Mosh 共享 SSH 凭证并往返 UDP 设置', () async {
+    final directory = await Directory.systemTemp.createTemp('mosh-schema-');
+    addTearDown(() => directory.delete(recursive: true));
+    final file = File('${directory.path}/db.sqlite');
+    final old = AppDatabase.forTesting(NativeDatabase(file));
+    const ssh = Host(
+      id: 'first',
+      name: 'SSH',
+      hostname: 'ssh.test',
+      identityId: 'credential',
+    );
+    const identity = Identity(
+      id: 'credential',
+      name: 'Ops',
+      username: 'dev',
+      authType: AuthType.agent,
+    );
+    await DriftHostRepository(old).upsert(ssh);
+    await DriftIdentityRepository(old).upsert(identity);
+    await old.customStatement('ALTER TABLE hosts DROP COLUMN mosh_enabled');
+    await old.customStatement('ALTER TABLE hosts DROP COLUMN mosh_udp_ports');
+    await old.customStatement('PRAGMA user_version = 23');
+    await old.close();
+
+    final db = AppDatabase.forTesting(NativeDatabase(file));
+    addTearDown(db.close);
+    final hosts = DriftHostRepository(db);
+    final previous = (await hosts.getAll()).single;
+    expect(previous.isSsh, isTrue);
+    expect(previous.moshEnabled, isFalse);
+    expect(previous.supportsSshChannels, isTrue);
+    expect(previous.identityId, identity.id);
+    expect(previous.moshUdpPorts, isNull);
+    const mobile = Host(
+      id: 'second',
+      name: 'Mosh',
+      hostname: 'mobile.test',
+      port: 2200,
+      moshEnabled: true,
+      identityId: 'credential',
+      moshUdpPorts: '60005:60012',
+    );
+    await hosts.upsert(mobile);
+    final saved = ConnectionConfiguration(
+      services: await hosts.getAll(),
+      identities: await DriftIdentityRepository(db).getAll(),
+    );
+    final json = saved.toJson();
+    expect(json['version'], 8);
+    final restored = ConnectionConfiguration.fromJson(json);
+    final mosh = restored.services.singleWhere((h) => h.moshEnabled);
+    expect(mosh.port, 2200);
+    expect(mosh.moshUdpPorts, mobile.moshUdpPorts);
+    expect(mosh.identityId, identity.id);
+    expect(mosh.isSsh, isTrue);
+    expect(mosh.supportsSshChannels, isFalse);
+    final plain = mosh.copyWith(moshEnabled: false);
+    expect(plain.moshUdpPorts, isNull);
+    expect(plain.supportsSshChannels, isTrue);
+    expect(plain.identityId, identity.id);
+    expect(restored.identities.single.serviceType, ServiceType.ssh);
+    Identity credential(AuthType auth) =>
+        Identity(id: 'id', name: 'name', username: 'dev', authType: auth);
+    for (final auth in [
+      AuthType.password,
+      AuthType.privateKey,
+      AuthType.agent,
+    ]) {
+      expect(credential(auth).supports(mosh.serviceType), isTrue);
+    }
+    expect(
+      credential(AuthType.password)
+          .copyWith(serviceType: ServiceType.rdp)
+          .supports(mosh.serviceType),
+      isFalse,
+    );
+    final own = mosh.copyWith(
+      identityId: null,
+      sshAuth: SshServiceAuth.privateKey,
+      moshUdpPorts: null,
+    );
+    await hosts.upsert(own);
+    final updated = (await hosts.getAll()).singleWhere((h) => h.moshEnabled);
+    expect(updated.moshUdpPorts, isNull);
+    expect(updated.sshAuth, SshServiceAuth.privateKey);
+  });
+
+  test('仅启用 Mosh 的 SSH 服务导出开关，自动分配端口时也能正确导入', () {
+    const host = Host(id: 'm', name: 'Ops', hostname: 'mobile.test');
+    final json = ConnectionConfiguration(services: [host]).toJson();
+    expect(json['version'], 5);
+    Map<String, Object?> record(Map<String, Object?> config) =>
+        (config['services']! as List).single as Map<String, Object?>;
+    expect(record(json), isNot(contains('moshEnabled')));
+    final exported = ConnectionConfiguration(
+      services: [host.copyWith(moshEnabled: true)],
+    ).toJson();
+    expect(exported['version'], 8);
+    expect(record(exported)['serviceType'], 'ssh');
+    expect(record(exported)['moshEnabled'], isTrue);
+    expect(record(exported), isNot(contains('moshUdpPorts')));
+    final restored = ConnectionConfiguration.fromJson(exported);
+    expect(restored.services.single.moshEnabled, isTrue);
+    expect(restored.services.single.moshUdpPorts, isNull);
+    for (final value in ['true', 1, null]) {
+      record(exported)['moshEnabled'] = value;
+      expect(
+        () => ConnectionConfiguration.fromJson(exported),
+        throwsA(isA<ConfigurationException>()),
+      );
+    }
+  });
+
+  test('Mosh 配置拒绝无效端口、网关、非 SSH 凭证和其他类型误带 UDP 字段', () {
+    const host = Host(
+      id: 'm',
+      name: 'Mobile',
+      hostname: 'host.test',
+      moshEnabled: true,
+    );
+    expect(host.port, 22);
+    for (final port in ['1', '60001', '1:65535']) {
+      expect(host.copyWith(moshUdpPorts: port).hasValidServiceAuth, isTrue);
+    }
+    for (final invalid in [
+      for (final port in [
+        '',
+        '0',
+        '-1',
+        '1:',
+        '12:8',
+        '1:65536',
+        '99;id',
+        '80\n',
+      ])
+        host.copyWith(moshUdpPorts: port),
+      host.copyWith(gatewayId: 'jump'),
+      host.copyWith(gatewayType: GatewayType.page),
+      host.copyWith(moshEnabled: false, moshUdpPorts: '60001'),
+      host.copyWith(serviceType: ServiceType.telnet),
+      host.copyWith(serviceType: ServiceType.rdp),
+    ]) {
+      expect(invalid.hasValidServiceAuth, isFalse);
+      expect(
+        ConnectionConfiguration(services: [invalid]).validate,
+        throwsA(isA<ConfigurationException>()),
+      );
+    }
+    for (final type in [ServiceType.rdp, ServiceType.telnet]) {
+      expect(
+        ConnectionConfiguration(
+          services: [host.copyWith(identityId: 'id')],
+          identities: [
+            Identity(
+              id: 'id',
+              name: 'name',
+              username: 'user',
+              authType: AuthType.password,
+              serviceType: type,
+            ),
+          ],
+        ).validate,
+        throwsA(isA<ConfigurationException>()),
+      );
+    }
+  });
+
   test('schema 22 升级后保留已有凭证绑定并可保存服务自身认证', () async {
     final directory = await Directory.systemTemp.createTemp(
       'service-auth-schema-',

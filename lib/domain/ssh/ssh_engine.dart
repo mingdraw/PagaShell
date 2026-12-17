@@ -3,6 +3,7 @@ import '../entities/forward_port.dart';
 import '../entities/host.dart';
 import '../entities/identity.dart';
 import '../gateways/gateway_chain.dart';
+import '../terminal/local_terminal.dart';
 import 'host_key.dart';
 
 /// 连接凭据（仅存在于内存，随会话生命周期结束而丢弃）。
@@ -110,6 +111,18 @@ abstract interface class SshEngine {
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+  });
+}
+
+/// SSH is used only for trusted bootstrap. The terminal owns the UDP client.
+abstract interface class MoshEngine {
+  Future<LocalTerminalProcess> connectMosh(
+    Host host,
+    SshCredentials credentials, {
+    required HostKeyVerifier verifyHostKey,
+    required Future<void> cancelled,
+    required int cols,
+    required int rows,
   });
 }
 
@@ -221,6 +234,10 @@ class SshEngineException implements Exception {
   const SshEngineException(this.message, [this.cause]);
 
   static const connectionClosedMessage = 'SSH连接已断开，请刷新重新连接';
+  static const moshChannelsMessage = 'Mosh 模式不支持端口转发、X11 转发和文件传输。';
+
+  SshEngineException.unsupportedChannels(Host host)
+    : this(host.moshEnabled ? moshChannelsMessage : '远程桌面服务不支持 SSH 文件传输或端口转发');
 
   final String message;
   final Object? cause;

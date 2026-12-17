@@ -589,7 +589,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                 )
               : DashboardIconWell.service(
                   context,
-                  icon: AppIcons.forServiceType(host.serviceType),
+                  icon: AppIcons.forHost(host),
                   host: host,
                   size: 28,
                 ),
@@ -618,7 +618,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           trailing: host == null
               ? null
               : Text(
-                  host.serviceType.label,
+                  host.connectionLabel,
                   style: TextStyle(fontSize: 11, color: muted),
                 ),
           onTap: () {

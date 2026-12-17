@@ -42,6 +42,8 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
     name: row.name,
     hostname: row.hostname,
     port: row.port,
+    moshEnabled: row.moshEnabled,
+    moshUdpPorts: row.moshUdpPorts,
     username: row.username,
     note: row.note,
     tags: row.tags.isEmpty ? const [] : List.unmodifiable(row.tags.split('\n')),
@@ -319,7 +321,9 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
               ))
             .getSingleOrNull();
     if (otherGroup != null) throw StateError('服务与网关不能使用相同标识');
-    if (gateways && !host.isSsh) throw StateError('网关支持 SSH 或 Page 类型');
+    if (gateways && !host.supportsSshChannels) {
+      throw StateError('网关支持 SSH 或 Page 类型');
+    }
     final gatewayId = host.gatewayId;
     if (gateways) {
       await checkGatewayParent(host);
@@ -392,6 +396,8 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
         name: host.name,
         hostname: host.hostname,
         port: Value(host.port),
+        moshEnabled: Value(host.moshEnabled),
+        moshUdpPorts: Value(host.moshUdpPorts),
         username: Value(host.username),
         note: Value(host.note),
         tags: Value(host.tags.join('\n')),

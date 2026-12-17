@@ -53,7 +53,7 @@ class ConnectionTreeSelectPopup extends AppTreeSelectPopup {
          tree: _findTree<HostTreeController>(),
          candidates: () =>
              (candidates?.call() ?? Get.find<HostController>().hosts).where(
-               (host) => host.isSsh,
+               (host) => host.supportsSshChannels,
              ),
          itemBuilder: itemBuilder ?? _serviceLabel,
          selectedId: selectedId,

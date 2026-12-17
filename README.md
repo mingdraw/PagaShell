@@ -17,6 +17,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 - **命令历史与悬浮查找**：支持 `⇧⌘R` / `Ctrl+Shift+R` 打开「命令历史」侧板，多词搜索 Bash / Zsh / Fish / Ash / PowerShell 历史并按「最近 / 常用」排序，支持 `Enter` 填入或 `Shift+Enter` 执行及收藏；按 `⌘F` / `Ctrl+Shift+F` 呼出紧凑悬浮查找栏，不挤压终端布局，支持区分大小写与正则匹配。
 - **底部常用指令与外观预览**：内置系统、文件与日志、进程、网络、Docker、Kubernetes、数据库、Nginx、包管理与 Git 等十大分类速查卡片（支持在「设置 → 常用指令」自定义）；基于 Rust `alacritty_terminal` 内核，内置 Cascadia Mono、JetBrains Mono 与 Nerd Font 符号（亦可选本机等宽字体），支持在「设置 → 终端」实时预览配色与字号。
 - **原生本机终端**：顶栏与快捷键直达本机 Shell（macOS/Linux PTY、Windows ConPTY），同样支持多标签、分屏、同步输入与退出后快速重启。
+- **[SSH 的 Mosh 模式](docs/user-guide.md#mosh)** 在 SSH 服务的「高级选项」中开启此实验性功能。PagaShell 内置自研 Rust 客户端，本机无需安装 `mosh-client`。复用 SSH 凭证登录后，通过 IPv4 或 IPv6 直连远端 `mosh-server` 的 UDP 端口，短暂断网后自动恢复原会话。此模式不支持端口转发、X11 转发和文件传输。
 - **[Telnet](docs/user-guide.md#telnet)** 在「新建服务」中选择 Telnet，连接后在终端内交互登录。Telnet 使用明文传输，仅在可信网络中使用。
 - **[会话录制与回放](docs/user-guide.md#录制与回放)** 按窗格自动保存至终端设置指定的目录。「会话回放」页签集中管理本机录制和打开过的第三方 asciicast v2 文件，支持离线调速和跳转。可在设置中启用 [Argon2id 应用主密码](docs/user-guide.md#应用主密码) 保护启动入口。
 
@@ -111,8 +112,8 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 
 ## 快速上手
 
-1. **新建或导入服务**　在左侧「服务」组点击 `+`，选择 SSH、RDP、VNC 或 Telnet。已有 SSH 客户端配置可从「设置 → 数据与迁移」导入。SSH、RDP 和 VNC 支持在「凭证」组集中管理登录凭证。
-2. **首次连接与标签整理**　点击「保存并连接」或双击服务项。首次使用 SSH 时，核对服务器 SHA-256 指纹后选择「信任并连接」。可为服务添加标签与色标，便于侧栏筛选与快速分组。
+1. **新建或导入服务**　在左侧「服务」组点击 `+`，选择 SSH、RDP、VNC 或 Telnet。已有 SSH 客户端配置可从「设置 → 数据与迁移」导入。SSH 服务默认使用普通 SSH，按需在「高级选项」中启用 Mosh。
+2. **首次连接与标签整理**　点击「保存并连接」或双击服务项。首次连接 SSH 服务时，核对服务器 SHA-256 指纹后选择「信任并连接」。可为服务添加标签与色标，便于侧栏筛选与快速分组。
 3. **高效日常操作**：按 `⌘K`（macOS）或 `Ctrl+Shift+K`（Windows/Linux）打开命令面板搜索服务、切换分屏窗格或发起临时连接（如 `ops@server.example:2222`）；按 `⌘T` / `Ctrl+Shift+T` 快速打开本机终端。
 
 ## 文档索引
@@ -143,3 +144,5 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 ## 许可证
 
 [MIT](LICENSE)
+
+PagaShell 的 [Rust Mosh 客户端](rust/src/mosh/) 根据 [Mosh 公开协议](https://mosh.org/mosh-paper.pdf)和[消息定义](https://github.com/mobile-shell/mosh/tree/mosh-1.4.0/src/protobufs)独立实现，使用通用的加密、压缩和序列化库。应用随附[相关依赖的许可声明](assets/licenses/mosh-dependencies.txt)及 [Apache 2.0 许可全文](assets/licenses/Apache-2.0.txt)。

@@ -107,7 +107,7 @@ List<_SearchDocument> _hostDocuments(
     ].join(' · ');
     final typeLabel = section == SidebarSection.gateways
         ? host.gatewayType.label
-        : host.serviceType.label;
+        : host.protocolSearchTerms;
     documents.add((
       section: section,
       detail: detail,

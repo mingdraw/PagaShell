@@ -181,6 +181,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late final TextEditingController _name;
   late final TextEditingController _hostname;
   late final TextEditingController _port;
+  late final TextEditingController _moshUdpPorts;
   late final TextEditingController _username;
   late final TextEditingController _password;
   final _privateKey = TextEditingController();
@@ -201,9 +202,12 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late ServiceType _serviceType;
   bool get _isRdp => !widget.gateway && _serviceType == ServiceType.rdp;
   bool get _isVnc => !widget.gateway && _serviceType == ServiceType.vnc;
+  bool _moshEnabled = false;
+  bool get _isMosh => _offersSshKeyAuth && _moshEnabled;
   bool get _terminalLogin => _serviceType.usesTerminalLogin;
   bool get _offersSshKeyAuth =>
       !widget.gateway && _serviceType == ServiceType.ssh;
+  bool get _supportsGateway => !_terminalLogin && !_isMosh && !_isPage;
   bool get _canKeepServiceSecret =>
       _hasSavedPassword && widget.host?.serviceType == _serviceType;
   late _AuthMode _mode;
@@ -256,6 +260,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
     );
     _hostname = TextEditingController(text: h?.hostname ?? '');
     _port = TextEditingController(text: '${h?.port ?? 22}');
+    _moshEnabled = h?.moshEnabled ?? false;
+    _moshUdpPorts = TextEditingController(text: h?.moshUdpPorts);
     _username = TextEditingController(
       text: h?.username ?? _serviceType.defaultUsername,
     );
@@ -272,6 +278,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _folderId = h?.folderId ?? widget.initialFolderId;
     _gatewayId = _isPage ? null : h?.gatewayId;
     _advancedExpanded =
+        _isMosh ||
         _gatewayId != null ||
         _tags.chips.isNotEmpty ||
         (_colorValue ?? 0) != 0 ||
@@ -330,6 +337,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _name.dispose();
     _hostname.dispose();
     _port.dispose();
+    _moshUdpPorts.dispose();
     _username.dispose();
     _password.dispose();
     _privateKey.dispose();
@@ -359,7 +367,14 @@ class _HostEditDialogState extends State<HostEditDialog> {
         throw StateError(widget.gateway ? '所选网关已不存在' : '所选服务已不存在');
       }
       _applyTypedAddress();
-      if (_gatewayId case final gatewayId? when !_isPage && !_terminalLogin) {
+      // A collapsed section has no mounted form fields to validate.
+      if (_isMosh &&
+          !_advancedExpanded &&
+          _validMoshPorts(_moshUdpPorts.text) != null) {
+        setState(() => _advancedExpanded = true);
+        throw StateError('请输入 1–65535 的端口或递增范围，如 60000:61000');
+      }
+      if (_gatewayId case final gatewayId? when _supportsGateway) {
         final gateways = Get.isRegistered<GatewayController>()
             ? await Get.find<GatewayController>().loadChainNodes(gatewayId)
             : const <String, Host>{};
@@ -387,6 +402,10 @@ class _HostEditDialogState extends State<HostEditDialog> {
         name: name.isEmpty ? _hostname.text.trim() : name,
         hostname: _hostname.text.trim(),
         port: int.parse(_port.text.trim()),
+        moshEnabled: _isMosh,
+        moshUdpPorts: _isMosh && _moshUdpPorts.text.trim().isNotEmpty
+            ? _moshUdpPorts.text.trim()
+            : null,
         username: _isVnc
             ? username
             : username.isEmpty
@@ -405,7 +424,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                 fingerprint.isNotEmpty
             ? fingerprint
             : null,
-        gatewayId: _isPage || _terminalLogin ? null : _gatewayId,
+        gatewayId: _supportsGateway ? _gatewayId : null,
         gatewayType: _gatewayType,
         serviceType: _serviceType,
         rdpDomain: _isRdp ? _rdpDomain.text.trim() : '',
@@ -498,6 +517,13 @@ class _HostEditDialogState extends State<HostEditDialog> {
     return null;
   }
 
+  String? _validMoshPorts(String? value) {
+    final ports = value?.trim() ?? '';
+    return ports.isEmpty || validMoshUdpPorts(ports)
+        ? null
+        : '请输入 1–65535 的端口或递增范围，如 60000:61000'.tr;
+  }
+
   SshEndpoint? _splitAddress(String text) {
     if (_isPage || _serviceType != ServiceType.ssh) return null;
     final endpoint = parseSshEndpoint(text);
@@ -526,8 +552,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
     final address = value!.trim();
     if (!_isPage &&
         _serviceType == ServiceType.ssh &&
-        (RegExp(r'[\s@\[\]]').hasMatch(address) ||
-            ':'.allMatches(address).length == 1) &&
+        RegExp(r'[\s@:\[\]]').hasMatch(address) &&
+        !isSshIpv6Literal(address) &&
         parseSshEndpoint(address) == null) {
       return '请输入主机地址或有效的 SSH 连接地址'.tr;
     }
@@ -646,6 +672,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                                 _username.text = type.defaultUsername;
                               }
                               _serviceType = type;
+                              _moshEnabled = false;
                               _identityId = null;
                               if (_terminalLogin) {
                                 _gatewayId = null;
@@ -690,7 +717,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     Expanded(
                       child: AppTextFormField(
                         controller: _port,
-                        decoration: AppInputDecoration(labelText: '端口'.tr),
+                        decoration: AppInputDecoration(
+                          labelText: (_isMosh ? 'SSH 端口' : '端口').tr,
+                        ),
                         validator: _validPort,
                       ),
                     ),
@@ -880,6 +909,10 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     child: Text('高级选项'.tr),
                   ),
                   if (_advancedExpanded) ...[
+                    if (_offersSshKeyAuth) ...[
+                      _moshOptions(),
+                      const SizedBox(height: 12),
+                    ],
                     if (_isRdp) ...[
                       AppTextFormField(
                         key: const ValueKey('rdp-domain'),
@@ -896,7 +929,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     _tagsField(),
                     const SizedBox(height: 12),
                     _colorField(),
-                    if (!_terminalLogin) ...[
+                    if (_supportsGateway) ...[
                       const SizedBox(height: 12),
                       _gatewayField(),
                     ],
@@ -961,6 +994,72 @@ class _HostEditDialogState extends State<HostEditDialog> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _moshOptions() {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final label = '启用 Mosh'.tr;
+    final hint = TextStyle(fontSize: 12, color: colors.mutedForeground);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(label),
+                  shadcn.OutlineBadge(
+                    child: Text('实验性'.tr, style: const TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ),
+            ),
+            Semantics(
+              label: label,
+              child: shadcn.Switch(
+                key: const ValueKey('host-mosh-enabled'),
+                value: _isMosh,
+                onChanged: _saving || _gatewayId != null
+                    ? null
+                    : (enabled) => setState(() {
+                        _moshEnabled = enabled;
+                        _error = null;
+                      }),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          (_gatewayId != null
+                  ? 'Mosh 仅支持直连，请先取消网关。'
+                  : _isMosh
+                  ? '支持 IPv4 和 IPv6 直连。远端需安装 mosh-server 并开放 UDP 端口。'
+                  : '切换网络或短暂断网后自动恢复终端会话。')
+              .tr,
+          style: hint,
+        ),
+        if (_isMosh) ...[
+          Text(SshEngineException.moshChannelsMessage.tr, style: hint),
+          const SizedBox(height: 10),
+          AppTextFormField(
+            key: const ValueKey('mosh-udp-ports'),
+            controller: _moshUdpPorts,
+            smartPunctuation: false,
+            decoration: AppInputDecoration(
+              labelText: 'UDP 端口（可选）'.tr,
+              hintText: '自动分配，或填写 60001、60000:61000'.tr,
+            ),
+            validator: _validMoshPorts,
+          ),
+        ],
+      ],
     );
   }
 

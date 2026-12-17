@@ -2,6 +2,18 @@ import 'dart:io';
 
 typedef SshEndpoint = ({String hostname, String? username, int? port});
 
+/// Validate the address separately from its optional interface name or index.
+bool isSshIpv6Literal(String hostname) {
+  final parts = hostname.split('%');
+  if (parts.length > 2 ||
+      (parts.length == 2 &&
+          (parts.last.isEmpty || RegExp(r'[\s\[\]]').hasMatch(parts.last)))) {
+    return false;
+  }
+  return InternetAddress.tryParse(parts.first)?.type ==
+      InternetAddressType.IPv6;
+}
+
 /// Extracts a destination from a plain address or a simple SSH invocation.
 /// Deliberately rejects command options that the service form cannot represent.
 SshEndpoint? parseSshEndpoint(String input) {
@@ -34,11 +46,7 @@ SshEndpoint? parseSshEndpoint(String input) {
   var port = match[3] == null ? null : int.tryParse(match[3]!);
   if (hostname.startsWith('[')) {
     hostname = hostname.substring(1, hostname.length - 1);
-    if (!hostname.contains(':') ||
-        InternetAddress.tryParse(hostname.split('%').first)?.type !=
-            InternetAddressType.IPv6) {
-      return null;
-    }
+    if (!isSshIpv6Literal(hostname)) return null;
     explicit = true;
   } else if (hostname.contains(':')) {
     if (':'.allMatches(hostname).length == 1) {
@@ -46,8 +54,7 @@ SshEndpoint? parseSshEndpoint(String input) {
       hostname = parts.first;
       port = int.tryParse(parts.last);
       if (hostname.isEmpty || port == null) return null;
-    } else if (InternetAddress.tryParse(hostname.split('%').first)?.type !=
-        InternetAddressType.IPv6) {
+    } else if (!isSshIpv6Literal(hostname)) {
       return null;
     }
   }

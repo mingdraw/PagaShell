@@ -90,7 +90,7 @@ class X11ForwardingController extends GetxController {
       for (final id in ids)
         if (active[id] case final session? when session.x11Active)
           session.host
-        else if (hosts[id] case final host? when host.isSsh)
+        else if (hosts[id] case final host? when host.supportsSshChannels)
           host,
     ];
   }
@@ -99,11 +99,11 @@ class X11ForwardingController extends GetxController {
     final added = _ids.toSet();
     return [
       for (final host in _hosts.hosts)
-        if (host.isSsh && !added.contains(host.id)) host,
+        if (host.supportsSshChannels && !added.contains(host.id)) host,
     ];
   }
 
-  bool canAddService(String id) => _hosts.byId(id)?.isSsh == true;
+  bool canAddService(String id) => _hosts.byId(id)?.supportsSshChannels == true;
   bool isPreparing(String id) => _preparing.containsKey(id);
   bool get hasPending => _preparing.isNotEmpty;
 
@@ -181,7 +181,7 @@ class X11ForwardingController extends GetxController {
     bool checkDisplayFirst = false,
   }) async {
     if (terminals[id]?.x11Active == true) return locate(id);
-    if (isPreparing(id) || !_ids.contains(id)) return;
+    if (isPreparing(id) || !_ids.contains(id) || !canAddService(id)) return;
     final token = Object();
     _preparing[id] = token;
     bool current() => !isClosed && identical(_preparing[id], token);
@@ -200,14 +200,15 @@ class X11ForwardingController extends GetxController {
         }
       }
       final host = _hosts.byId(id);
-      if (host == null || !host.isSsh) return;
+      if (host == null || !host.supportsSshChannels) return;
       final login = await prepare(host);
       if (login == null || !current()) return;
       // A credentials or gateway dialog may outlive the selected service.
       final saved = await _hosts.findSaved(id);
       if (!current()) return;
       if (saved == null ||
-          !saved.isSsh ||
+          !saved.supportsSshChannels ||
+          !login.host.supportsSshChannels ||
           saved.id != login.host.id ||
           saved.hostname != login.host.hostname ||
           saved.port != login.host.port ||

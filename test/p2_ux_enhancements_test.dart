@@ -76,6 +76,18 @@ void main() {
       username: 'deploy',
       port: null,
     ));
+    expect(isSshIpv6Literal('2001:db8::1'), isTrue);
+    expect(isSshIpv6Literal('::ffff:192.0.2.1'), isTrue);
+    expect(isSshIpv6Literal('fe80::1%7'), isTrue);
+    expect(parseSshEndpoint('dev@[fe80::1%en0]:2222'), (
+      hostname: 'fe80::1%en0',
+      username: 'dev',
+      port: 2222,
+    ));
+    for (final invalid in ['2001:db8:::1', 'fe80::1%', 'fe80::1%en0%4']) {
+      expect(isSshIpv6Literal(invalid), isFalse);
+      expect(parseSshEndpoint('dev@[$invalid]:2222'), isNull);
+    }
     expect(parseSshEndpoint('ssh -J bastion root@host'), isNull);
     expect(parseSshEndpoint('ssh -p 2222 root@host:3000'), isNull);
     expect(parseSshEndpoint('root@host:65536'), isNull);

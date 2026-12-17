@@ -125,6 +125,7 @@ enum AppIcons {
   squarePen(Mdi.square_edit_outline),
   sun(Mdi.weather_sunny),
   tag(Mdi.tag_outline),
+  mosh(Mdi.wifi),
   telnet(Mdi.console_network),
   terminal(Mdi.console),
   trash2(Mdi.delete_outline),
@@ -138,6 +139,9 @@ enum AppIcons {
   const AppIcons(this.svg);
 
   final String svg;
+
+  static AppIcons forHost(Host host) =>
+      host.moshEnabled ? mosh : forServiceType(host.serviceType);
 
   static AppIcons forServiceType(ServiceType type) => switch (type) {
     ServiceType.ssh => fileTerminal,

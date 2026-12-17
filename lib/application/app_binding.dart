@@ -326,6 +326,11 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    sessions.savedMoshEnabled = (id) => hosts.byId(id)?.moshEnabled == true;
+    hosts.hasActiveForwarding = (id) =>
+        globalForward.isServiceAlive(id) ||
+        x11.isPreparing(id) ||
+        x11.terminals[id]?.x11Active == true;
     hosts.checkRemoval = (id) {
       globalForward.checkServiceRemoval(id);
       x11.checkServiceRemoval(id);
