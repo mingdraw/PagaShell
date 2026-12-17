@@ -60,6 +60,7 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
     SettingsTab.ai => AppIcons.bot,
     SettingsTab.dataMigration => AppIcons.fileImport,
     SettingsTab.security => AppIcons.shieldCheck,
+    SettingsTab.experimental => AppIcons.flask,
     SettingsTab.about => AppIcons.info,
   };
 

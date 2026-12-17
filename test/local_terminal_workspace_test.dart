@@ -12,6 +12,7 @@ import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/session/session_layout.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -168,6 +169,79 @@ void main() {
   );
   const login = SshCredentials.agent(username: 'operator');
 
+  test('关闭实验开关后，已存 Mosh 改用 SSH，编辑和重连不会丢失 UDP 配置', () async {
+    final engine = _MoshEngine();
+    InMemoryBinding(sshEngine: engine).dependencies();
+    final settings = Get.find<SettingsController>();
+    await settings.ready;
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    await hosts.save(mosh);
+    await settings.setExperimentalMosh(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(hosts.byId(mosh.id)!.supportsSshChannels, isTrue);
+    final saved = (await hosts.findSaved(mosh.id))!;
+    expect(saved.moshUdpPorts, isNull);
+    expect((await hosts.loadAll()).single.connectionLabel, 'SSH');
+    await hosts.save(saved.copyWith(note: 'note'));
+    await sessions.open(mosh, login);
+    expect(engine.sshAttempts, 1);
+    expect(engine.connections, isEmpty);
+    await settings.setExperimentalMosh(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(hosts.byId(mosh.id)!.moshEnabled, isTrue);
+    expect((await hosts.findSaved(mosh.id))!.moshUdpPorts, mosh.moshUdpPorts);
+    final id = await sessions.open(mosh, login);
+    expect(engine.connections, hasLength(1));
+    await settings.setExperimentalMosh(false);
+    expect(sessions.sessionById(id)!.host.moshEnabled, isTrue);
+    await sessions.reconnect(id);
+    expect(engine.connections, hasLength(1));
+    expect(engine.sshAttempts, 2);
+    expect(sessions.sessionById(id)!.host.moshEnabled, isFalse);
+    await sessions.closeAll();
+  });
+
+  testWidgets('默认提供 Mosh 选项，新建 SSH 服务不自动启用 Mosh', (tester) async {
+    await tester.pumpWidget(PagaShellApp(binding: InMemoryBinding()));
+    await tester.pumpAndSettle();
+    unawaited(showHostEditDialog(tester.element(find.text('服务'))));
+    await tester.pumpAndSettle();
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-mosh-enabled')), findsOneWidget);
+    expect(find.byKey(const ValueKey('mosh-udp-ports')), findsNothing);
+    final settings = Get.find<SettingsController>();
+    await settings.setExperimentalMosh(false);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-mosh-enabled')), findsNothing);
+    await settings.setExperimentalMosh(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-mosh-enabled')), findsOneWidget);
+  });
+
+  test('关闭实验开关会取消正在启动的 Mosh 并释放迟到的进程，重试使用 SSH', () async {
+    final engine = _MoshEngine()..waitForCancel = true;
+    final allowed = true.obs;
+    final sessions = SessionController(engine: engine, moshAllowed: allowed);
+    addTearDown(sessions.onClose);
+    final opening = sessions.open(mosh, login);
+    expect(engine.connections, hasLength(1));
+    allowed.value = false;
+    final id = await opening.timeout(const Duration(seconds: 2));
+    final stopped = sessions.sessionById(id)!;
+    expect(stopped.phase, SessionPhase.failed);
+    expect(stopped.terminal, isNull);
+    expect(stopped.host.supportsSshChannels, isTrue);
+    expect(engine.processes.single.closes, 1);
+    expect(engine.sshAttempts, 0);
+    await sessions.retry(id);
+    expect(engine.sshAttempts, 1);
+    await sessions.closeAll();
+  });
+
   test('Mosh 复用 SSH 信任，重新连接时拒绝变更的主机指纹', () async {
     final database = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(database.close);
@@ -181,6 +255,7 @@ void main() {
     final engine = _MoshEngine()..presented = key('trusted');
     await known.trustIfAbsent(engine.presented!);
     InMemoryBinding(sshEngine: engine, knownHosts: known).dependencies();
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final sessions = Get.find<SessionController>();
     final id = await sessions.open(mosh, login);
     final first = sessions.activeSession!;
@@ -235,6 +310,7 @@ void main() {
   test('Mosh 不走网关或文件传输，关闭等待中的连接会释放迟到的终端', () async {
     final engine = _MoshEngine()..waitForCancel = true;
     InMemoryBinding(sshEngine: engine).dependencies();
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final sessions = Get.find<SessionController>();
     await expectLater(
       sessions.open(mosh.copyWith(gatewayId: 'jump'), login),
@@ -268,6 +344,7 @@ void main() {
   test('失败的 SFTP 和 X11 标签不能绕过后来启用的 Mosh 设置重连', () async {
     final engine = _MoshEngine();
     InMemoryBinding(sshEngine: engine).dependencies();
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final hosts = Get.find<HostController>();
     final sessions = Get.find<SessionController>();
     final plain = mosh.copyWith(moshEnabled: false);
@@ -304,6 +381,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     final hosts = Get.find<HostController>();
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     await hosts.save(mosh);
     await hosts.savePassword(mosh.id, 'fixture');
     await tester.pumpAndSettle();
@@ -352,6 +430,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final context = tester.element(find.text('服务'));
     unawaited(showHostEditDialog(context));
     await tester.pumpAndSettle();
@@ -425,6 +504,19 @@ void main() {
 
     unawaited(showHostEditDialog(tester.element(find.text('服务')), host: host));
     await tester.pumpAndSettle();
+    expect(toggle, findsNothing);
+    expect(udp, findsNothing);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final saved = (await hosts.findSaved(host.id))!;
+    expect(saved.moshEnabled, isTrue);
+    expect(saved.moshUdpPorts, host.moshUdpPorts);
+    unawaited(showHostEditDialog(tester.element(find.text('服务')), host: saved));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
     expect(tester.widget<AppTextFormField>(udp).controller.text, '60001:60008');
     await tester.ensureVisible(toggle);
     await tester.tap(toggle);
@@ -432,7 +524,6 @@ void main() {
     expect(udp, findsNothing);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
-    final hosts = Get.find<HostController>();
     final plain = (await hosts.findSaved(host.id))!;
     expect(plain.supportsSshChannels, isTrue);
     expect(plain.hostname, host.hostname);

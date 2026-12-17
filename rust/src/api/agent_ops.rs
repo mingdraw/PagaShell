@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use russh::{ChannelMsg, Sig};
 use sha2::{Digest, Sha256};
 use tokio::time::{timeout, timeout_at, Instant};
@@ -345,6 +345,47 @@ pub async fn ssh_exec_stream(
     timeout_secs: u32,
     sink: StreamSink<SshExecEvent>,
 ) {
+    stream_operation(session_id, exec_id, command, &[], timeout_secs, sink).await
+}
+
+fn code_query_command() -> String {
+    // A fixed, isolated interpreter never imports modules from the project.
+    // Paths and search patterns travel as JSON on stdin, never as shell text.
+    format!(
+        "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin; export PATH; exec python3 -I -B -S -X utf8 -c {}",
+        shell_word(&include_str!("agent_code_query.py").replace("\r\n", "\n"))
+    )
+}
+
+pub async fn ssh_code_query_stream(
+    session_id: u32,
+    exec_id: u32,
+    query: String,
+    sink: StreamSink<SshExecEvent>,
+) {
+    if query.len() > 32_768 {
+        let _ = sink.add(SshExecEvent::new("exit", "查询参数过长".into()));
+        return;
+    }
+    stream_operation(
+        session_id,
+        exec_id,
+        code_query_command(),
+        query.as_bytes(),
+        25,
+        sink,
+    )
+    .await
+}
+
+async fn stream_operation(
+    session_id: u32,
+    exec_id: u32,
+    command: String,
+    input: &[u8],
+    timeout_secs: u32,
+    sink: StreamSink<SshExecEvent>,
+) {
     let mut terminal = SshExecEvent::new("exit", String::new());
     if command.trim().is_empty()
         || command.len() > 32_000
@@ -375,7 +416,7 @@ pub async fn ssh_exec_stream(
     let result = run_channel(
         session_id,
         command,
-        &[],
+        input,
         Duration::from_secs(timeout_secs.clamp(1, 600).into()),
         &cancellation,
         ChannelOutput::Stream(&mut batcher),
@@ -410,6 +451,7 @@ pub struct RemoteTextFile {
     pub modified_unix: Option<u32>,
     pub size_bytes: u32,
     pub used_sudo: bool,
+    pub unchanged: bool,
 }
 
 pub struct RemoteWriteOutcome {
@@ -427,6 +469,12 @@ fn secret_path(path: &str) -> bool {
                 | ".gnupg"
                 | ".aws"
                 | ".kube"
+                | ".docker"
+                | ".pypirc"
+                | ".git-credentials"
+                | ".git"
+                | ".svn"
+                | ".hg"
                 | "shadow"
                 | "gshadow"
                 | "master.passwd"
@@ -536,6 +584,49 @@ fn validate_text(bytes: &[u8]) -> Result<&str> {
     Ok(text)
 }
 
+fn file_encoding(label: Option<&str>) -> Result<&'static encoding_rs::Encoding> {
+    Ok(match label {
+        None | Some("utf-8") => encoding_rs::UTF_8,
+        Some("gb18030") => encoding_rs::GB18030,
+        Some("big5") => encoding_rs::BIG5,
+        Some("windows-1252") => encoding_rs::WINDOWS_1252,
+        _ => bail!("INVALID_TARGET"),
+    })
+}
+
+fn decode_file(bytes: &[u8], label: Option<&str>) -> Result<String> {
+    let codec = file_encoding(label)?;
+    if codec == encoding_rs::UTF_8 {
+        return Ok(validate_text(bytes)?.to_owned());
+    }
+    let text = codec
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or_else(|| anyhow!("INVALID_ENCODING"))?;
+    validate_text(text.as_bytes())?;
+    // Reject ambiguous mappings that would change untouched bytes on save.
+    let (roundtrip, _, errors) = codec.encode(&text);
+    ensure!(!errors && roundtrip == bytes, "INVALID_ENCODING");
+    Ok(text.into_owned())
+}
+
+fn encode_file<'a>(text: &'a str, label: Option<&str>) -> Result<std::borrow::Cow<'a, [u8]>> {
+    validate_text(text.as_bytes())?;
+    let codec = file_encoding(label)?;
+    let (bytes, _, errors) = codec.encode(text);
+    ensure!(!errors, "INVALID_ENCODING");
+    ensure!(bytes.len() <= FILE_LIMIT, "FILE_TOO_LARGE");
+    if codec != encoding_rs::UTF_8 {
+        ensure!(decode_file(&bytes, label)? == text, "INVALID_ENCODING");
+    }
+    Ok(bytes)
+}
+
+/// Local preflight for all files in a remote edit, including legacy encodings.
+pub fn ssh_validate_remote_text(content: String, encoding: String) -> Result<()> {
+    encode_file(&content, Some(&encoding))?;
+    Ok(())
+}
+
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -642,17 +733,32 @@ pub async fn ssh_read_remote_text(
     session_id: u32,
     path: String,
     use_sudo: bool,
+    encoding: Option<String>,
+    known_sha256: Option<String>,
 ) -> Result<RemoteTextFile> {
     validate_path(&path)?;
+    if let Some(known) = &known_sha256 {
+        validate_hash(known)?;
+    }
     let bytes = run_file_command(
         session_id,
         include_str!("agent_read_file.sh"),
-        &[&path],
+        &[&path, known_sha256.as_deref().unwrap_or("")],
         use_sudo,
         &[],
         false,
     )
     .await?;
+    if bytes == b"unchanged\n" {
+        return Ok(RemoteTextFile {
+            text: String::new(),
+            sha256: known_sha256.context("INVALID_TARGET")?,
+            modified_unix: None,
+            size_bytes: 0,
+            used_sudo: use_sudo,
+            unchanged: true,
+        });
+    }
     let separator = bytes
         .iter()
         .position(|b| *b == b'\n')
@@ -663,11 +769,12 @@ pub async fn ssh_read_remote_text(
     let content = &bytes[separator + 1..];
     ensure!(content.len() <= FILE_LIMIT, "FILE_TOO_LARGE");
     Ok(RemoteTextFile {
-        text: validate_text(content)?.into(),
+        text: decode_file(content, encoding.as_deref())?,
         sha256: hash(content),
         modified_unix,
         size_bytes: content.len() as u32,
         used_sudo: use_sudo,
+        unchanged: false,
     })
 }
 
@@ -679,6 +786,7 @@ pub struct RemoteWriteRequest {
     pub create_parent_dirs: bool,
     pub backup_suffix: String,
     pub use_sudo: bool,
+    pub encoding: Option<String>,
 }
 
 pub async fn ssh_write_remote_text(
@@ -686,12 +794,12 @@ pub async fn ssh_write_remote_text(
     request: RemoteWriteRequest,
 ) -> Result<RemoteWriteOutcome> {
     validate_path(&request.path)?;
-    validate_text(request.content.as_bytes())?;
+    let content = encode_file(&request.content, request.encoding.as_deref())?;
     validate_suffix(&request.backup_suffix)?;
     if let Some(expected) = &request.expected_sha256 {
         validate_hash(expected)?;
     }
-    let new_sha256 = hash(request.content.as_bytes());
+    let new_sha256 = hash(&content);
     run_file_command(
         session_id,
         include_str!("agent_write_file.sh"),
@@ -704,7 +812,7 @@ pub async fn ssh_write_remote_text(
             &new_sha256,
         ],
         request.use_sudo,
-        request.content.as_bytes(),
+        &content,
         true,
     )
     .await?;

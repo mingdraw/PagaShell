@@ -406,7 +406,15 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('未绑定时高级选项默认收起，绑定后自动展开且可取消绑定', (tester) async {
+  Future<void> expandServiceOptions(WidgetTester tester) async {
+    final toggle = find.byKey(const ValueKey('host-advanced-toggle'));
+    expect(find.byType(AppSelectField<String>), findsNothing);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('高级选项在绑定网关前后都默认收起，展开后可取消绑定', (tester) async {
     await pumpApp(tester);
     final gateways = Get.find<GatewayController>();
     final hosts = Get.find<HostController>();
@@ -425,9 +433,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('高级选项'), findsOneWidget);
     expect(find.text('密码保存在系统钥匙串，仅用于本服务'), findsNothing);
-    expect(find.byType(AppSelectField<String>), findsNothing);
-    await tester.tap(find.byKey(const ValueKey('host-advanced-toggle')));
-    await tester.pumpAndSettle();
+    await expandServiceOptions(tester);
     await tester.ensureVisible(find.byType(shadcn.Select<String>));
     await tester.tap(find.byType(shadcn.Select<String>));
     await tester.pump();
@@ -449,6 +455,7 @@ void main() {
     expect(hosts.hosts.single.gatewayId, endpoint.id);
     final editing = showHostEditDialog(context, host: hosts.hosts.single);
     await tester.pumpAndSettle();
+    await expandServiceOptions(tester);
     expect(find.byType(AppSelectField<String>), findsOneWidget);
     await tester.ensureVisible(find.byType(shadcn.Select<String>));
     final capture = Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'];
@@ -566,6 +573,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Advanced options'), findsOneWidget);
+    await expandServiceOptions(tester);
     expect(find.byType(AppSelectField<String>), findsOneWidget);
     await tester.ensureVisible(find.byType(AppSelectField<String>));
     expect(find.text('Save').hitTestable(), findsOneWidget);
@@ -656,6 +664,11 @@ void main() {
       host: configured,
     );
     await tester.pumpAndSettle();
+    expect(find.byType(shadcn.Select<String>), findsNothing);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(hosts.hosts.single.gatewayId, 'retired');
+    expect(find.byType(shadcn.Select<String>), findsOneWidget);
     await tester.ensureVisible(find.byType(shadcn.Select<String>));
     await tester.tap(find.byType(shadcn.Select<String>));
     await tester.pumpAndSettle();
@@ -699,6 +712,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     final preview = find.byKey(const ValueKey('host-gateway-chain-preview'));
+    await expandServiceOptions(tester);
     expect(tester.widget<Text>(preview).data, '网关链路中的上级网关已不存在，请检查网关配置');
     final picker = find.byType(shadcn.Select<String>);
     await tester.ensureVisible(picker);
@@ -979,6 +993,7 @@ void main() {
       host: target.copyWith(gatewayId: gw3.id),
     );
     await tester.pumpAndSettle();
+    await expandServiceOptions(tester);
     await tester.ensureVisible(
       find.byKey(const ValueKey('host-gateway-chain-preview')),
     );

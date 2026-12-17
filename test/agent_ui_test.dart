@@ -1551,7 +1551,8 @@ ss -lntp
         'manual-small',
       );
       await closeSettingsTab(tester);
-      expect(find.text('Your operations assistant'), findsOneWidget);
+      expect(find.text('Operations and development'), findsOneWidget);
+      expect(find.text('Remote development over SSH'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('agent-reasoning-select')));
       await pumpModelOptions(tester);
       await tester.tap(find.text('Extra high').hitTestable());
@@ -1852,6 +1853,161 @@ ss -lntp
     expect(focus.hasFocus, isTrue);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('SSH 远端开发按开关显示，快捷引用只列普通 SSH，保留草稿和已有引用', (tester) async {
+    final capture = await pump(tester, size: const Size(800, 600));
+    final settings = Get.find<SettingsController>();
+    final sessions = Get.find<SessionController>();
+    Session terminal(String id, {bool mosh = false}) => Session(
+      id: id,
+      host: Host(id: id, name: id, hostname: '$id.test', moshEnabled: mosh),
+      phase: SessionPhase.ready,
+      engineSession: _SshSession(),
+      terminal: Terminal(onOutput: (_) {}),
+    );
+    final mobile = terminal('Mobile', mosh: true);
+    final ssh = terminal('Project');
+    sessions.sessions.add(mobile);
+    sessions.activeSessionId.value = mobile.id;
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final header = find.byKey(const ValueKey('agent-remote-code'));
+    final picker = find.byKey(const ValueKey('agent-pick-ssh'));
+    final input = find.byKey(const ValueKey('agent-input'));
+    final prompt = find.text('梳理项目结构和测试入口');
+    final project = find.byKey(const ValueKey('agent-mention-Project'));
+    final other = find.byKey(const ValueKey('agent-mention-Mobile'));
+    expect(header, findsOneWidget);
+    await settings.setExperimentalRemoteCode(false);
+    await tester.pumpAndSettle();
+    expect(find.text('你的运维助手'), findsOneWidget);
+    expect(header, findsNothing);
+    expect(prompt, findsNothing);
+    expect(find.text('SSH 远端开发'), findsNothing);
+    await settings.setExperimentalRemoteCode(true);
+    await tester.pumpAndSettle();
+    expect(header, findsOneWidget);
+    expect(prompt, findsOneWidget);
+    expect(find.text('SSH 远端开发'), findsOneWidget);
+    expect(find.text('请先连接 SSH'), findsOneWidget);
+    expect(picker, findsNothing);
+    sessions.sessions.add(ssh);
+    await tester.pumpAndSettle();
+    expect(picker.hitTestable(), findsOneWidget);
+    await _capture(tester, capture, 'agent-remote-code-welcome');
+    await tester.tap(picker);
+    await pumpModelOptions(tester);
+    expect(find.text('SSH 终端'), findsOneWidget);
+    expect(project.hitTestable(), findsOneWidget);
+    expect(other, findsNothing);
+    await tester.tap(project);
+    await tester.pumpAndSettle();
+    expect(agent.selectedSessions.single, same(ssh));
+    expect(find.text('已引用 1 个 SSH 终端'), findsOneWidget);
+    await tester.ensureVisible(prompt);
+    await tester.pumpAndSettle();
+    await tester.tap(prompt);
+    await tester.pumpAndSettle();
+    final controller = tester.widget<AppTextFormField>(input).controller;
+    expect(controller.text, '@Project 梳理项目结构和测试入口');
+    await tester.tap(prompt);
+    await tester.pumpAndSettle();
+    expect(controller.text, '@Project 梳理项目结构和测试入口');
+    expect(agent.selectedSessions.single, same(ssh));
+    expect(agent.entries, isEmpty);
+    await _capture(tester, capture, 'agent-remote-code-selected');
+
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await pumpModelOptions(tester);
+    expect(other.hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    agent.entries.add(AgentEntry(AgentEntryKind.assistant, '已读取项目结构'));
+    await tester.pumpAndSettle();
+    expect(prompt, findsNothing);
+    expect(find.text('已引用 1 个 SSH 终端'), findsOneWidget);
+    await settings.setExperimentalRemoteCode(false);
+    await tester.pumpAndSettle();
+    expect(header, findsNothing);
+    expect(agent.selectedSessions.single, same(ssh));
+    expect(controller.text, '@Project 梳理项目结构和测试入口');
+    await settings.setExperimentalRemoteCode(true);
+    await tester.pumpAndSettle();
+    sessions.sessions.remove(ssh);
+    await tester.pumpAndSettle();
+    expect(find.text('请先连接 SSH'), findsOneWidget);
+    expect(agent.selectedSessions, isEmpty);
+    sessions.sessions.add(ssh);
+    await tester.enterText(input, '请运行 /srv/app 的测试');
+    controller.selection = const TextSelection(baseOffset: 4, extentOffset: 12);
+    await tester.pumpAndSettle();
+    await tester.tap(picker);
+    await pumpModelOptions(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(controller.text, '@Project 请运行 /srv/app 的测试');
+    expect(agent.selectedSessions.single, same(ssh));
+    expect(controller.selection.extentOffset, controller.text.length);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AI 设置显示 SSH 远端开发时保留模型配置草稿', (tester) async {
+    final capture = await pump(tester);
+    final settings = Get.find<SettingsController>();
+    await settings.setExperimentalRemoteCode(false);
+    await openModelEditor(tester);
+    final url = find.byKey(const ValueKey('ai-model-url'));
+    await tester.enterText(url, 'https://api.test/v1');
+    await settings.setExperimentalRemoteCode(true);
+    await tester.pumpAndSettle();
+    await _capture(tester, capture, 'agent-remote-code-settings');
+    final manage = find.byKey(const ValueKey('ai-remote-code-manage'));
+    await tester.ensureVisible(manage);
+    await tester.tap(manage);
+    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
+    expect(
+      tester.widget<AppTextFormField>(url).controller.text,
+      'https://api.test/v1',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SSH 远端开发入口在英文窄栏可用，关闭开关时收起专用选择器', (tester) async {
+    final capture = await pump(tester, size: const Size(800, 600));
+    final settings = Get.find<SettingsController>();
+    unawaited(Get.updateLocale(const Locale('en', 'US')));
+    await tester.pumpAndSettle();
+    await tester.tap(findAppIconButton('Settings'));
+    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
+    await _capture(tester, capture, 'agent-remote-code-settings-en');
+    await closeSettingsTab(tester);
+    final sessions = Get.find<SessionController>();
+    sessions.sessions.add(
+      Session(
+        id: 'ssh',
+        host: const Host(id: 'ssh', name: 'Project', hostname: 'project.test'),
+        phase: SessionPhase.ready,
+        engineSession: _SshSession(),
+        terminal: Terminal(onOutput: (_) {}),
+      ),
+    );
+    sessions.activeSessionId.value = 'ssh';
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    await _capture(tester, capture, 'agent-remote-code-en');
+    expect(find.text('Select SSH terminal').hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('agent-pick-ssh')));
+    await pumpModelOptions(tester);
+    expect(find.text('SSH terminals'), findsOneWidget);
+    await settings.setExperimentalRemoteCode(false);
+    await pumpModelOptions(tester);
+    expect(find.byKey(const ValueKey('agent-mention-popover')), findsNothing);
+    expect(find.byKey(const ValueKey('agent-remote-code')), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('@ 分组 Popover 使用会话页签命名和独立宽度，选择目标沿用审核模式', (tester) async {

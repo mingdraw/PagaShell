@@ -48,7 +48,7 @@ Future<HostController> _start(WidgetTester tester, Host host) async {
 void main() {
   tearDown(Get.reset);
 
-  testWidgets('服务备注默认折叠，编辑后收起仍保存，已有备注自动展开', (tester) async {
+  testWidgets('已有备注的服务仍默认折叠，手动展开可编辑，收起后仍保存', (tester) async {
     final hosts = await _start(tester, _host);
     final context = tester.element(find.byType(PagaShellApp));
     final toggle = find.byKey(const ValueKey('host-advanced-toggle'));
@@ -82,6 +82,9 @@ void main() {
     expect(saved.note, '订单主库，每晚备份');
 
     unawaited(showHostEditDialog(context, host: saved));
+    await tester.pumpAndSettle();
+    expect(note, findsNothing);
+    await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(tester.widget<AppTextFormField>(note).controller.text, saved.note);
     await tester.ensureVisible(note);

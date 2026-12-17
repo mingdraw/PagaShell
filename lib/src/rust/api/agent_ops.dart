@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `close_session`, `contains_ascii_ignore_case`, `ends_with_ascii_ignore_case`, `file_command`, `finish`, `flush`, `has_pending`, `hash`, `is_sensitive_key`, `is_sensitive_line`, `new`, `new`, `next_flush_at`, `push_into`, `push`, `register_operation`, `register`, `run_channel`, `run_file_command`, `secret_path`, `shell_word`, `validate_hash`, `validate_path`, `validate_suffix`, `validate_text`
+// These functions are ignored because they are not marked as `pub`: `close_session`, `code_query_command`, `contains_ascii_ignore_case`, `decode_file`, `encode_file`, `ends_with_ascii_ignore_case`, `file_command`, `file_encoding`, `finish`, `flush`, `has_pending`, `hash`, `is_sensitive_key`, `is_sensitive_line`, `new`, `new`, `next_flush_at`, `push_into`, `push`, `register_operation`, `register`, `run_channel`, `run_file_command`, `secret_path`, `shell_word`, `stream_operation`, `validate_hash`, `validate_path`, `validate_suffix`, `validate_text`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChannelExit`, `ChannelOutput`, `ExecBatcher`, `ExecRegistration`, `OperationId`, `Utf8Chunks`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `drop`, `eq`, `hash`
 
@@ -31,19 +31,42 @@ Stream<SshExecEvent> sshExecStream({
   timeoutSecs: timeoutSecs,
 );
 
+Stream<SshExecEvent> sshCodeQueryStream({
+  required int sessionId,
+  required int execId,
+  required String query,
+}) => RustLib.instance.api.crateApiAgentOpsSshCodeQueryStream(
+  sessionId: sessionId,
+  execId: execId,
+  query: query,
+);
+
 Future<String> sshReadServerProfile({required int sessionId}) => RustLib
     .instance
     .api
     .crateApiAgentOpsSshReadServerProfile(sessionId: sessionId);
 
+/// Local preflight for all files in a remote edit, including legacy encodings.
+Future<void> sshValidateRemoteText({
+  required String content,
+  required String encoding,
+}) => RustLib.instance.api.crateApiAgentOpsSshValidateRemoteText(
+  content: content,
+  encoding: encoding,
+);
+
 Future<RemoteTextFile> sshReadRemoteText({
   required int sessionId,
   required String path,
   required bool useSudo,
+  String? encoding,
+  String? knownSha256,
 }) => RustLib.instance.api.crateApiAgentOpsSshReadRemoteText(
   sessionId: sessionId,
   path: path,
   useSudo: useSudo,
+  encoding: encoding,
+  knownSha256: knownSha256,
 );
 
 Future<RemoteWriteOutcome> sshWriteRemoteText({
@@ -76,6 +99,7 @@ class RemoteTextFile {
   final int? modifiedUnix;
   final int sizeBytes;
   final bool usedSudo;
+  final bool unchanged;
 
   const RemoteTextFile({
     required this.text,
@@ -83,6 +107,7 @@ class RemoteTextFile {
     this.modifiedUnix,
     required this.sizeBytes,
     required this.usedSudo,
+    required this.unchanged,
   });
 
   @override
@@ -91,7 +116,8 @@ class RemoteTextFile {
       sha256.hashCode ^
       modifiedUnix.hashCode ^
       sizeBytes.hashCode ^
-      usedSudo.hashCode;
+      usedSudo.hashCode ^
+      unchanged.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -102,7 +128,8 @@ class RemoteTextFile {
           sha256 == other.sha256 &&
           modifiedUnix == other.modifiedUnix &&
           sizeBytes == other.sizeBytes &&
-          usedSudo == other.usedSudo;
+          usedSudo == other.usedSudo &&
+          unchanged == other.unchanged;
 }
 
 class RemoteWriteOutcome {
@@ -144,6 +171,7 @@ class RemoteWriteRequest {
   final bool createParentDirs;
   final String backupSuffix;
   final bool useSudo;
+  final String? encoding;
 
   const RemoteWriteRequest({
     required this.path,
@@ -153,6 +181,7 @@ class RemoteWriteRequest {
     required this.createParentDirs,
     required this.backupSuffix,
     required this.useSudo,
+    this.encoding,
   });
 
   @override
@@ -163,7 +192,8 @@ class RemoteWriteRequest {
       createIfMissing.hashCode ^
       createParentDirs.hashCode ^
       backupSuffix.hashCode ^
-      useSudo.hashCode;
+      useSudo.hashCode ^
+      encoding.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -176,7 +206,8 @@ class RemoteWriteRequest {
           createIfMissing == other.createIfMissing &&
           createParentDirs == other.createParentDirs &&
           backupSuffix == other.backupSuffix &&
-          useSudo == other.useSudo;
+          useSudo == other.useSudo &&
+          encoding == other.encoding;
 }
 
 class SshExecEvent {

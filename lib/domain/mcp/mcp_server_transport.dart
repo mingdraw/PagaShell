@@ -50,10 +50,15 @@ class McpToolDefinition {
 }
 
 class McpToolResult {
-  const McpToolResult({required this.text, this.isError = false});
+  const McpToolResult({
+    required this.text,
+    this.isError = false,
+    this.structuredContent,
+  });
 
   final String text;
   final bool isError;
+  final Map<String, Object?>? structuredContent;
 }
 
 class McpResourceDefinition {

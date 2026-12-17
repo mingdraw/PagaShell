@@ -10,6 +10,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../application/ai/agent_api_codec.dart';
 import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
+import '../../application/ai/remote_code_schema.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/ai_model.dart';
@@ -761,7 +762,10 @@ class AgentPanelState extends State<AgentPanel> {
 
   Widget _welcome() {
     final colors = shadcn.Theme.of(context).colorScheme;
-    const prompts = [
+    final remoteCode = _agent.remoteCodeEnabled;
+    final prompts = [
+      if (remoteCode)
+        (icon: AppIcons.code, prompt: '梳理项目结构和测试入口', subtitle: '请补充远端项目路径'),
       (
         icon: AppIcons.folderOpen,
         prompt: '全面巡检服务器状态与资源瓶颈',
@@ -804,7 +808,7 @@ class AgentPanelState extends State<AgentPanel> {
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  '你的运维助手'.tr,
+                  (remoteCode ? '运维与开发助手' : '你的运维助手').tr,
                   style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w600,
@@ -815,7 +819,10 @@ class AgentPanelState extends State<AgentPanel> {
           ),
           const SizedBox(height: 10),
           Text(
-            '巡检服务器、后台运行命令，并审阅、应用和回滚配置。'.tr,
+            (remoteCode
+                    ? '除了巡检和配置服务器，还可以搜索和修改远端代码，在服务器上构建和测试。'
+                    : '巡检服务器、后台运行命令，并审阅、应用和回滚配置。')
+                .tr,
             style: TextStyle(
               fontSize: 12,
               height: 1.7,
@@ -836,6 +843,17 @@ class AgentPanelState extends State<AgentPanel> {
             spacing: 6,
             runSpacing: 6,
             children: [
+              if (remoteCode)
+                shadcn.Tooltip(
+                  tooltip: (_) => shadcn.TooltipContainer(
+                    child: Text(
+                      RemoteCodeTool.values
+                          .map((tool) => tool.label.tr)
+                          .join('\n'),
+                    ),
+                  ),
+                  child: shadcn.OutlineBadge(child: Text('SSH 远端开发'.tr)),
+                ),
               for (final skill in AgentSkill.builtIn)
                 shadcn.Tooltip(
                   tooltip: (_) => shadcn.TooltipContainer(
@@ -866,7 +884,12 @@ class AgentPanelState extends State<AgentPanel> {
                 key: ValueKey('agent-welcome-prompt-$i'),
                 borderRadius: BorderRadius.circular(8),
                 onTap: () {
-                  final text = prompts[i].prompt.tr;
+                  // 已选的终端引用属于草稿，使用示例时保留引用及其连接身份。
+                  var text = prompts[i].prompt.tr;
+                  if (remoteCode && _input.mentions.isNotEmpty) {
+                    final draft = _input.text.trimRight();
+                    text = draft.endsWith(text) ? draft : '$draft $text';
+                  }
                   _input.value = TextEditingValue(
                     text: text,
                     selection: TextSelection.collapsed(offset: text.length),

@@ -6,6 +6,7 @@ import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../ai/ai_settings_controller.dart';
+import '../ai/remote_code_tools.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
@@ -24,6 +25,7 @@ class McpServerController extends GetxController {
     required GatewayController gateways,
     required IdentityController identities,
     required this._serverFactory,
+    this._remoteCode,
     KnownHostRepository? knownHosts,
     this.autoStart = true,
   }) {
@@ -33,6 +35,7 @@ class McpServerController extends GetxController {
       gateways: gateways,
       identities: identities,
       knownHosts: knownHosts,
+      remoteCode: _remoteCode,
       accessMode: () => _aiSettings.state.value.mcp.accessMode,
       onAudit: _recordAudit,
     );
@@ -42,6 +45,8 @@ class McpServerController extends GetxController {
 
   final AiSettingsController _aiSettings;
   final McpServerFactory _serverFactory;
+  final RemoteCodeTools? _remoteCode;
+  Worker? _codeWorker;
   final bool autoStart;
   late final McpToolExecutor _executor;
 
@@ -66,11 +71,18 @@ class McpServerController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    if (_remoteCode case final tools?) {
+      _codeWorker = ever(tools.enabled, (_) {
+        _executor.revokeCodeAccess();
+        _handle?.notifyToolsListChanged();
+      });
+    }
     unawaited(ready);
   }
 
   @override
   void onClose() {
+    _codeWorker?.dispose();
     token.value = null;
     final closing = _clientCountSubscription?.cancel();
     _clientCountSubscription = null;
@@ -178,6 +190,7 @@ class McpServerController extends GetxController {
     await _aiSettings.ready;
     if (config.accessMode == mode) return;
     await _aiSettings.saveMcpConfig(accessMode: mode);
+    _executor.revokeCodeAccess();
     _handle?.notifyToolsListChanged();
   });
 
@@ -188,6 +201,7 @@ class McpServerController extends GetxController {
   Future<String> rotateToken() => _queue(() async {
     await _aiSettings.ready;
     final nextToken = await _aiSettings.ensureMcpToken(rotate: true);
+    _executor.revokeCodeAccess();
     if (!isClosed) token.value = nextToken;
     _handle?.updateToken(nextToken);
     return nextToken;
@@ -242,6 +256,7 @@ class McpServerController extends GetxController {
   }
 
   Future<void> _shutdownHandle() async {
+    _executor.revokeCodeAccess();
     final handle = _handle;
     final sub = _clientCountSubscription;
     _handle = null;

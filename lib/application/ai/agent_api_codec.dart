@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import '../../domain/ai/ai_model.dart';
+import 'remote_code_schema.dart';
 import 'ssh_tool_schema.dart';
 
 part 'agent_gemini_codec.dart';
@@ -184,20 +185,40 @@ abstract final class AgentApiCodec {
     ),
   ]);
 
-  static final _responsesTools = _toolList([
-    for (final tool in tools) {'type': 'function', ...tool},
-  ]);
-  static final _chatTools = _toolList([
-    for (final tool in tools) {'type': 'function', 'function': tool},
-  ]);
-  static final _anthropicTools = _toolList([
-    for (final tool in tools)
+  static final _withCode = _toolList([
+    ...tools,
+    for (final tool in RemoteCodeTool.values)
       {
-        'name': tool['name']!,
-        'description': tool['description']!,
-        'input_schema': tool['parameters']!,
+        'name': tool.id,
+        'description': tool.description,
+        'parameters': tool.schema(),
       },
   ]);
+
+  static final _standard = _declarations(tools);
+  static final _development = _declarations(_withCode);
+
+  static ({
+    List<Map<String, Object>> responses,
+    List<Map<String, Object>> chat,
+    List<Map<String, Object>> anthropic,
+  })
+  _declarations(List<Map<String, Object>> source) => (
+    responses: _toolList([
+      for (final tool in source) {'type': 'function', ...tool},
+    ]),
+    chat: _toolList([
+      for (final tool in source) {'type': 'function', 'function': tool},
+    ]),
+    anthropic: _toolList([
+      for (final tool in source)
+        {
+          'name': tool['name']!,
+          'description': tool['description']!,
+          'input_schema': tool['parameters']!,
+        },
+    ]),
+  );
 
   static Map<String, Object> request(
     AiModelConfig model,
@@ -208,10 +229,17 @@ abstract final class AgentApiCodec {
     AiAvailableModel? capabilities,
     String? anthropicScope,
     bool stream = false,
+    bool remoteCode = false,
   }) {
     if (model.format == AiApiFormat.gemini) {
-      return _GeminiCodec.request(system, turns, geminiScope(model));
+      return _GeminiCodec.request(
+        system,
+        turns,
+        geminiScope(model),
+        remoteCode,
+      );
     }
+    final declarations = remoteCode ? _development : _standard;
     if (model.format == AiApiFormat.openaiResponses) {
       return {
         'model': model.model,
@@ -244,7 +272,7 @@ abstract final class AgentApiCodec {
                 },
             ],
         ],
-        'tools': _responsesTools,
+        'tools': declarations.responses,
       };
     }
     if (model.format == AiApiFormat.openai) {
@@ -273,7 +301,7 @@ abstract final class AgentApiCodec {
               if (turn.toolCallId != null) 'tool_call_id': turn.toolCallId,
             },
         ],
-        'tools': _chatTools,
+        'tools': declarations.chat,
       };
     }
     // Anthropic 的 tool_result 属于 user content，相邻结果合并为同一条消息。
@@ -316,7 +344,7 @@ abstract final class AgentApiCodec {
       ..._anthropicReasoning(effort, capabilities, anthropicMaxTokens),
       'stream': stream,
       'messages': messages,
-      'tools': _anthropicTools,
+      'tools': declarations.anthropic,
     };
   }
 

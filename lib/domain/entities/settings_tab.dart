@@ -8,6 +8,7 @@ enum SettingsTab {
   ai('AI', '配置外部大模型 API 与本地 MCP 服务'),
   dataMigration('数据与迁移', '备份配置和导入常见 SSH 工具的服务'),
   security('安全', '管理 SSH 主机指纹与 RDP 证书信任'),
+  experimental('实验性', '按需试用开发中的功能'),
   about('关于', '版本信息、项目主页与软件更新');
 
   const SettingsTab(this.label, this.description);

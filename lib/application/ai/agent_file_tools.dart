@@ -207,48 +207,27 @@ extension _AgentFileOperations on AgentController {
       validationCommand: edit.validation,
       generation: generation,
     );
-    _addEntry(
-      AgentEntry(
-        AgentEntryKind.fileChange,
-        proposal.purpose,
-        fileChange: proposal,
-      ),
-    );
-    if (_live(generation)) {
-      waitingForApproval.value = true;
-      activity.value = '等待批准';
-    }
-    if (!await proposal._decision.future ||
-        !_live(generation) ||
-        _boundSession(target) == null) {
-      if (proposal.state.value == AgentFileChangeState.pending) {
-        proposal.state.value = AgentFileChangeState.unavailable;
-      }
-      proposal.working.value = false;
-      proposal._content = null;
-      proposal._invalidateArchive();
+    if (!await _reviewFile(proposal)) {
       return 'File change declined or target no longer available. Nothing written.';
     }
-    waitingForApproval.value = false;
-    activity.value = '正在应用远程配置';
     final suffix = generateRemoteBackupSuffix();
     try {
       if (!_live(generation) || _boundSession(target) == null) {
         proposal.state.value = AgentFileChangeState.unavailable;
         return _missingSshTarget;
       }
-      final result = await files.writeRemoteText(
-        path,
-        proposal._content!,
-        expectedSha256: original?.sha256,
-        createIfMissing: edit.create,
-        createParentDirs: edit.parents,
-        backupSuffix: suffix,
-        useSudo: edit.sudo,
+      final result = await _writeReviewedFile(
+        proposal,
+        () => files.writeRemoteText(
+          path,
+          proposal._content!,
+          expectedSha256: original?.sha256,
+          createIfMissing: edit.create,
+          createParentDirs: edit.parents,
+          backupSuffix: suffix,
+          useSudo: edit.sudo,
+        ),
       );
-      proposal.backupPath.value = result.backupPath;
-      proposal._appliedSha256 = result.sha256;
-      proposal.state.value = AgentFileChangeState.applied;
       if (proposal.validationCommand case final command?
           when _live(generation) && _boundSession(target) != null) {
         final checked = await _collectExec(
@@ -273,25 +252,79 @@ extension _AgentFileOperations on AgentController {
         if (proposal.validationPassed.value == false) 'note': 'Validation did not pass. Do not reload the service; the user can roll the file back from the card.',
       });
     } on RemoteFileOpsException catch (error) {
-      proposal.state.value = AgentFileChangeState.failed;
-      proposal.error.value = describeRemoteFileError(error.error);
-      proposal.sudoPasswordRequired.value = error.isSudoPasswordRequired;
       return encodeRemoteFileToolError(error, path);
     } on Object {
-      proposal.state.value = AgentFileChangeState.failed;
-      proposal.error.value = describeRemoteFileError(
-        RemoteFileError.outcomeUnknown,
-      );
       return encodeRemoteFileToolError(
         const RemoteFileOpsException(RemoteFileError.outcomeUnknown),
         path,
       );
     } finally {
+      _finishFileReview(proposal);
+    }
+  }
+
+  Future<RemoteWriteResult> _writeReviewedFile(
+    AgentFileChangeProposal proposal,
+    Future<RemoteWriteResult> Function() commit,
+  ) async {
+    try {
+      final result = await commit();
+      proposal.backupPath.value = result.backupPath;
+      proposal._appliedSha256 = result.sha256;
+      proposal.state.value = AgentFileChangeState.applied;
+      return result;
+    } on RemoteCodeFailure {
+      proposal.state.value = AgentFileChangeState.unavailable;
+      rethrow;
+    } on Object catch (error) {
+      final failure = error is RemoteFileOpsException
+          ? error
+          : const RemoteFileOpsException(RemoteFileError.outcomeUnknown);
+      proposal.state.value = AgentFileChangeState.failed;
+      proposal.error.value = describeRemoteFileError(failure.error);
+      proposal.sudoPasswordRequired.value = failure.isSudoPasswordRequired;
+      rethrow;
+    }
+  }
+
+  void _finishFileReview(AgentFileChangeProposal proposal) {
+    proposal.working.value = false;
+    proposal._content = null;
+    proposal._invalidateArchive();
+    _saveFileCard(proposal);
+  }
+
+  Future<bool> _reviewFile(AgentFileChangeProposal proposal) async {
+    final generation = proposal.generation;
+    if (!_live(generation) || _boundSession(proposal.target) == null) {
+      return false;
+    }
+    _addEntry(
+      AgentEntry(
+        AgentEntryKind.fileChange,
+        proposal.purpose,
+        fileChange: proposal,
+      ),
+    );
+    if (_live(generation)) {
+      waitingForApproval.value = true;
+      activity.value = '等待批准';
+    }
+    final accepted = await proposal._decision.future;
+    if (_live(generation)) waitingForApproval.value = false;
+    if (!accepted ||
+        !_live(generation) ||
+        _boundSession(proposal.target) == null) {
+      if (proposal.state.value == AgentFileChangeState.pending) {
+        proposal.state.value = AgentFileChangeState.unavailable;
+      }
       proposal.working.value = false;
       proposal._content = null;
       proposal._invalidateArchive();
-      _saveFileCard(proposal);
+      return false;
     }
+    activity.value = '正在应用远程配置';
+    return true;
   }
 
   bool _ownsFileCard(AgentFileChangeProposal proposal) =>
@@ -360,6 +393,7 @@ extension _AgentFileOperations on AgentController {
       );
       return false;
     } finally {
+      _remoteCode?.invalidate();
       proposal.working.value = false;
       proposal._invalidateArchive();
       _saveFileCard(proposal);

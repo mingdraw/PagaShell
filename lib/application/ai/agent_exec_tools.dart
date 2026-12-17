@@ -50,11 +50,13 @@ extension _AgentExecOperations on AgentController {
     String command,
     int timeoutSecs, {
     AgentCommandProposal? proposal,
+    int outputLimit = 12000,
   }) async {
     final result = await collectSshExec(
       source,
       command,
       timeoutSecs,
+      outputLimit: outputLimit,
       onCancelReady: (cancel) => _tools.cancelExec = cancel,
       onCleanupCancel: (cancel) {
         if (identical(_tools.cancelExec, cancel)) _tools.cancelExec = null;
@@ -81,13 +83,22 @@ extension _AgentExecOperations on AgentController {
     );
     if (proposal != null) {
       final terminal = result.terminal;
-      proposal.stdout.value = result.stdout;
-      proposal.stderr.value = result.stderr;
+      proposal.stdout.value = truncateToolOutput(
+        result.stdout,
+        maxChars: 12000,
+      );
+      proposal.stderr.value = truncateToolOutput(
+        result.stderr,
+        maxChars: 12000,
+      );
       proposal.exitCode.value = terminal.exitCode;
       proposal.durationMs.value = result.durationMs;
       proposal.timedOut.value = terminal.timedOut;
       proposal.cancelled.value = terminal.cancelled;
-      proposal.truncated.value = terminal.truncated;
+      proposal.truncated.value =
+          terminal.truncated ||
+          result.stdout.length > 12000 ||
+          result.stderr.length > 12000;
       proposal.sudoPasswordRequired.value = result.sudoPasswordRequired;
       if (!terminal.cancelled &&
           terminal.exitCode == null &&

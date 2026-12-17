@@ -76,6 +76,67 @@ http_headers = { "Authorization" = "Bearer <token>" }
   - **Resources**：`pagashell://sessions`、`pagashell://hosts`、`pagashell://skills/<id>`。
   - **Prompts**：内置运维手册对应的 `ops_<skill_id>` 提示词模板。
 
+## SSH 远端开发
+
+「设置 → 实验性 → SSH 远端开发」默认开启。该开关不会自动启动 MCP 或更改 MCP 权限。项目和编译工具链留在远端，无需同步工作目录。文件操作使用远端 POSIX 命令，搜索与查找通过 SSH 临时运行 Python 3.7+ 标准库脚本，命令执行使用远端 `/bin/bash`。无需安装常驻进程。
+
+在「设置 → AI」可查看本地 MCP 服务是否运行，以及外部工具的代码访问权限。内置 Agent 可点击输入框里的「引用 SSH 终端」，也可通过 `@` 引用普通 SSH 终端。输入框显示当前草稿已引用的 SSH 终端数量。
+
+外部 Agent 通过 MCP 调用 `list_sessions`，选择 `supportsRemoteCode` 为真的会话。也可以通过 `connect_host` 打开已信任的普通 SSH 服务。下面以 `ssn-1` 为例，请换成实际的 `session_id`。Mosh、Telnet、本地终端、SFTP 和远程桌面均不能用作目标。
+
+| 工具 | 常用参数 | MCP 只读模式 |
+|---|---|---|
+| `find_remote_files` | `root` 为远端绝对目录，`globs` 支持文件名、相对路径、跨目录的 `**` 和以 `!` 开头的排除规则 | 可用 |
+| `search_remote_code` | 默认按字面量逐行搜索 `pattern`，可用 `regex`、`ignore_case`、`context`，`mode` 可选 `content`、`files`、`count`（每文件匹配行数） | 可用 |
+| `read_remote_code` | `path` 或最多 12 个 `files`，支持 `start_line`、`start_column`、`max_lines`、`encoding` 和 `if_sha256` | 可用 |
+| `replace_remote_code` | 最多 12 个文件，传共享或逐文件的 `edits`，也可用 `content` 新建或覆盖。默认只预览 | 不可用 |
+| `run_remote_bash` | `cwd`、`command` 和 `args`，默认超时 120 秒，可用 `timeout_secs` 调至 1–600 秒 | 不可用 |
+
+### 在远端定位、修改和测试
+
+以下 JSON 是 MCP `tools/call` 的 `params`。工具返回的 `structuredContent` 可直接解析，兼容客户端也能从 `content` 读取等价 JSON 文本。
+
+1. 查找源码，然后限制搜索目录和返回条数。返回路径相对于 `root`，用于读写时需拼成绝对路径。
+
+```json
+{"name":"find_remote_files","arguments":{"session_id":"ssn-1","root":"/srv/app","globs":["**/*.go","!vendor/**"],"limit":20}}
+```
+
+```json
+{"name":"search_remote_code","arguments":{"session_id":"ssn-1","root":"/srv/app","globs":["src/**/*.go"],"pattern":"timeoutSec","context":2,"limit":10}}
+```
+
+2. 只读取匹配位置附近的代码。需要再次核实时，可传上次返回的 `sha256` 作为 `if_sha256`，内容相同则只返回摘要和 `unchanged: true`。
+
+```json
+{"name":"read_remote_code","arguments":{"session_id":"ssn-1","files":[{"path":"/srv/app/src/client.go","start_line":20,"max_lines":30},{"path":"/srv/app/src/client_test.go","max_lines":40}]}}
+```
+
+3. 预览精确替换。默认要求各段旧文本唯一。需要全部替换时设置 `replace_all: true`，建议同时传 `expected_count` 限定匹配次数。
+
+```json
+{"name":"replace_remote_code","arguments":{"session_id":"ssn-1","files":[{"path":"/srv/app/src/client.go"},{"path":"/srv/app/src/client_test.go"}],"edits":[{"oldText":"timeoutSec = 3","newText":"timeoutSec = 5","expected_count":1}],"dry_run":true}}
+```
+
+4. 确认差异后再提交同一请求，将 `dry_run` 设为 `false`，把预览中各自的 `original_sha256` 填入对应文件的 `expected_sha256`。完整覆盖现有文件时必须提供摘要。新文件使用 `content` 和 `create_if_missing: true`，按需加 `create_parent_dirs: true`。工具不会提权。内置 Agent 还需提供 `purpose`，逐个文件审批差异。MCP 完全放行模式由外部工具审批。
+
+5. 在指定目录执行测试。命令中用双引号包裹位置参数，路径、空格和引号由工具处理。命令在独立 SSH 通道执行，不向交互终端发送输入。
+
+```json
+{"name":"run_remote_bash","arguments":{"session_id":"ssn-1","cwd":"/srv/app","command":"go test ./... -run \"$1\"","args":["TestClientTimeout"],"timeout_secs":180,"max_output_chars":4000}}
+```
+
+检查 `exitCode`、`completionKnown`、`timedOut`、`cancelled` 以及独立的 `stdout`、`stderr`。收到 `next_offset` 时，传回同一 `session_id`、`output_id` 和 `offset` 续读，省略命令与目录。输出按先 stdout 后 stderr 分页，可把 `offset` 设为返回的 `stderr_offset` 直接查看诊断。命令日志可在缓存中保留最多 2 分钟。若提示 `output_expired` 或捕获已达上限，请先核实执行结果，避免为取日志重复执行构建或部署。
+
+### 缓存、冲突与数据范围
+
+- 查找和搜索用 `next_offset` 续页。读取用 `next_start_line` 及可能出现的 `next_column` 续页，行号和 UTF-16 列号从 1 开始。默认 UTF-8，也可指定 `gb18030`、`big5` 或 `windows-1252`。单文件文本上限 2 MiB，编码不能无损写回时会拒绝修改。
+- 搜索默认跳过常见构建目录，可用 `include_generated: true` 纳入。跳过符号链接、已知凭据路径和无法解码的文本。出现 `skipped` 或 `incomplete` 时，请检查编码或缩小目录范围，不能据此断定全项目没有匹配。
+- 内置 Agent 与 MCP 复用按连接隔离的本机内存缓存，预算约 12 MiB，最多 96 项。文件可直接复用 5 秒，查询结果可复用 30 秒，`refresh: true` 可强制核实。文件快照在 2 分钟内可通过原始字节的 SHA-256 复核。关闭开关或断开连接会清理相应缓存，写入和运行命令时也会使旧快照失效。
+- 先预检整批内容，再逐文件校验当前摘要、备份并写入。批次中途失败时，请查阅 `applied`、`files` 与 `failed_path`，已写入的文件不会自动回退。内置 Agent 可点击变更卡回滚。MCP 可调用 `rollback_remote_file`，传入 `path`，将返回的 `sha256` 填入 `current_sha256`，将 `original_sha256` 填入 `backup_sha256` 并附上 `backup_path`。撤销新文件时省略两个备份参数。
+- 关闭功能会拒绝新的开发工具请求，并尝试取消查询与 Bash。已发出的写入或远端子进程仍可能完成。这个开关只控制上述五个工具，原有 SSH 运维工具仍按各自权限工作。
+- 缓存不写磁盘。所选代码片段、差异和日志会返回给调用方，内置 Agent 的上下文也会按原有机制进入本机加密历史。请只向获准访问项目的模型和客户端开放，避免在参数或命令中写入密钥。
+
 <details>
 <summary>接口、数据范围和开发验证</summary>
 
@@ -166,6 +227,7 @@ Enter 直接发送消息，Shift+Enter 在光标或选区插入换行；保留 C
 
 ```bash
 flutter analyze --no-pub
+flutter test --no-pub test/application/remote_code_tools_test.dart test/application/mcp_server_controller_test.dart
 flutter test --no-pub test/application/ai_settings_controller_test.dart test/application/agent_controller_test.dart test/application/agent_queue_test.dart test/infrastructure/agent_http_test.dart test/infrastructure/agent_stream_http_test.dart test/infrastructure/agent_conversation_repository_test.dart test/agent_input_controller_test.dart test/agent_message_body_test.dart test/agent_ui_test.dart test/theme_mode_test.dart
 ```
 

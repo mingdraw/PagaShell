@@ -126,7 +126,11 @@ void main() {
         expect(fieldText(tester, '名称'), '${original.name} (2)');
         expect(fieldText(tester, '$kind地址'), original.hostname);
         expect(fieldText(tester, '端口'), '2222');
-        expect(fieldText(tester, '备注'), original.note);
+        if (gateway) {
+          expect(fieldText(tester, '备注'), original.note);
+        } else {
+          expect(find.byKey(const ValueKey('host-note')), findsNothing);
+        }
         expect(controller.hosts, hasLength(1));
         if (boundIdentity) {
           expect(find.text('已有凭证'), findsOneWidget);
@@ -161,6 +165,13 @@ void main() {
         );
         await copyMenu(tester, original.name);
         expect(fieldText(tester, '名称'), '${original.name} (3)');
+        if (!gateway) {
+          final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+          await tester.ensureVisible(advanced);
+          await tester.tap(advanced);
+          await tester.pumpAndSettle();
+          expect(fieldText(tester, '备注'), original.note);
+        }
         await tester.tap(find.text('取消'));
         await tester.pumpAndSettle();
         expect(controller.hosts, hasLength(2));

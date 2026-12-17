@@ -11,7 +11,8 @@ check_secret_path() {
     lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
     case "$lower/" in
         /proc/*|/dev/*|/sys/*|/run/secrets/*|/var/run/secrets/*) exit 76 ;;
-        */.ssh/*|*/.gnupg/*|*/.aws/*|*/.kube/*|*/shadow/*|*/gshadow/*|*/shadow-/*|*/gshadow-/*|\
+        */.ssh/*|*/.gnupg/*|*/.aws/*|*/.kube/*|*/.docker/*|*/.pypirc/*|*/.git-credentials/*|\
+        */.git/*|*/.svn/*|*/.hg/*|*/shadow/*|*/gshadow/*|*/shadow-/*|*/gshadow-/*|\
         */master.passwd/*|*/.my.cnf/*|*/.pgpass/*|*/pgpass/*|*/.netrc/*|*/.npmrc/*|\
         */login.keychain-db/*|*/credentials/*|*/secret/*|*/secrets/*|*/id_rsa*/*|*/id_ed25519*/*|\
         */ssh_host_*/*|*/.env/*|*/.env.*/*|*/*.key/*|*/*.pem/*|*/*.p12/*|*/*.pfx/*|*/*.kdbx/*|*/*.jks/*)

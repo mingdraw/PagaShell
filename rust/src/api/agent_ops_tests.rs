@@ -7,6 +7,7 @@ use std::process::{Command, Output, Stdio};
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::PrivateKey;
 use russh::server;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::api::ssh::{key_ops_exec, ssh_authenticate, ssh_disconnect, ssh_handshake};
@@ -30,6 +31,158 @@ fn file_op(script: &str, arguments: &[&str], input: &[u8]) -> Output {
 const READ: &str = include_str!("agent_read_file.sh");
 const WRITE: &str = include_str!("agent_write_file.sh");
 const RESTORE: &str = include_str!("agent_restore_file.sh");
+
+fn query(input: &Value) -> Value {
+    let command = code_query_command();
+    assert!(command.len() <= 32_000);
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", &command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn project_queries_handle_unicode_globs_exclusions_and_search_modes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("项目 a'b $(unexpanded)");
+    for name in ["src/nested", "dev", "build", ".git", ".ssh", "test"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join("src/nested/引号'.rs"),
+        "\u{feff}一\r\n  App::new();\r\nDB_PASSWORD=omit-me\r\napp::test();\r\n结束\n",
+    )
+    .unwrap();
+    for name in [
+        "dev/pkg.rs",
+        "build/output.rs",
+        ".ssh/key.rs",
+        ".git/hidden.rs",
+        "test/a.rs",
+    ] {
+        fs::write(root.join(name), "hello\n").unwrap();
+    }
+    symlink(root.join("main.rs"), root.join("link.rs")).unwrap();
+    symlink(root.join("src"), root.join("outside")).unwrap();
+    let mut find = json!({"root":root, "op":"find", "offset":0, "globs":["**/*.rs", "!test/**"]});
+    let result = query(&find);
+    let paths: Vec<_> = result["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["main.rs", "dev/pkg.rs", "src/nested/引号'.rs"]);
+    find["offset"] = json!(1);
+    find["include_generated"] = json!(true);
+    assert_eq!(query(&find)["rows"][0]["path"], "build/output.rs");
+    let mut search = json!({"root":root,"op":"search","offset":0, "pattern":"app::",
+        "globs":["src/**/*.rs"], "context":1, "ignore_case":true});
+    let result = query(&search);
+    assert_eq!(result["rows"][0]["line"], 2);
+    assert_eq!(result["rows"][0]["column"], 3);
+    assert_eq!(result["rows"][0]["context"], json!([[1, "一"]]));
+    assert_eq!(result["rows"][1]["context"], json!([[5, "结束"]]));
+    assert!(!result.to_string().contains("omit-me"));
+    search["mode"] = json!("count");
+    search["regex"] = json!(true);
+    search["pattern"] = json!("app::[a-z]+");
+    assert_eq!(
+        query(&search)["rows"],
+        json!([{"path":"src/nested/引号'.rs", "lines":2}])
+    );
+    search["mode"] = json!("files");
+    assert_eq!(
+        query(&search)["rows"],
+        json!([{"path":"src/nested/引号'.rs"}])
+    );
+    search["pattern"] = json!("(");
+    assert_eq!(query(&search)["error"], "invalid_regex");
+    find["root"] = json!(root.join("outside"));
+    assert_eq!(query(&find)["error"], "invalid_or_protected_root");
+}
+
+#[test]
+fn search_windows_are_bounded_and_omit_private_files_and_binary_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for name in [
+        ".env.local",
+        "client.pem",
+        "id_ed25519",
+        "old.pagashell.bak.123",
+    ] {
+        fs::write(root.join(name), "match\n").unwrap();
+    }
+    fs::write(root.join("a.dat"), "match\0").unwrap();
+    fs::write(root.join("b"), "-----BEGIN PRIVATE KEY-----\nmatch\n").unwrap();
+    fs::write(root.join("test.txt"), "match\n".repeat(1005)).unwrap();
+    let mut args = json!({"root":root,"op":"search","offset":0,"pattern":"match"});
+    let first = query(&args);
+    assert_eq!(first["skipped"], 2);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1000);
+    args["offset"] = json!(1000);
+    let next = query(&args);
+    assert_eq!(next["rows"][0]["line"], 1001);
+    assert_eq!(next["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(next["more"], false);
+}
+
+#[test]
+fn code_files_revalidate_raw_bytes_and_round_trip_legacy_encodings() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("价格与单引号's.txt");
+    let path = file.to_str().unwrap();
+    for (label, text) in [
+        ("gb18030", "价格=五元\r\n"),
+        ("big5", "繁體中文\n"),
+        ("windows-1252", "prix=3€\r\n"),
+        ("utf-8", "\u{feff}中文🙂\n"),
+    ] {
+        let bytes = encode_file(text, Some(label)).unwrap();
+        assert_eq!(decode_file(&bytes, Some(label)).unwrap(), text);
+        assert_eq!(hash(&bytes), hash(&encode_file(text, Some(label)).unwrap()));
+    }
+    assert!(encode_file("测试", Some("windows-1252")).is_err());
+    assert!(decode_file(b"\xff", Some("utf-8")).is_err());
+    assert!(decode_file(b"\x81", Some("gb18030")).is_err());
+    assert!(encode_file("ok", Some("auto")).is_err());
+    let label = Some("gb18030");
+    let original = encode_file("价格=五元\r\n", label).unwrap();
+    let updated = encode_file("价格=十元\r\n", label).unwrap();
+    fs::write(&file, &original).unwrap();
+    let digest = hash(&original);
+    let cached = file_op(READ, &[path, &digest], &[]);
+    assert!(cached.status.success());
+    assert_eq!(cached.stdout, b"unchanged\n");
+    let matched =
+        query(&json!({"root":root,"op":"search","pattern":"五元","encoding":"gb18030","offset":0}));
+    assert_eq!(matched["rows"][0]["text"], "价格=五元");
+    let applied = file_op(
+        WRITE,
+        &[path, &digest, "0", "0", "test-enc", &hash(&updated)],
+        &updated,
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read(&file).unwrap(), updated.as_ref());
+    assert_eq!(
+        fs::read(format!("{path}.pagashell.bak.test-enc")).unwrap(),
+        original.as_ref()
+    );
+    let refreshed = file_op(READ, &[path, &digest], &[]);
+    assert!(refreshed.status.success());
+    assert!(refreshed.stdout.ends_with(&updated));
+}
 
 #[test]
 fn preserves_mode_and_refuses_to_overwrite_external_changes() {
@@ -119,11 +272,22 @@ fn rejects_sensitive_files_and_symbolic_links() {
     for path in [
         "/etc/../etc/shadow",
         "/etc/shadow",
+        "/home/me/.docker/config.json",
+        "/home/me/.pypirc",
+        "/home/me/.git-credentials",
+        "/home/me/.git/config",
         "/home/me/.ssh/key",
         "/etc/cert.pem",
     ] {
         assert!(validate_path(path).is_err());
     }
+    let docker = directory.path().join(".docker");
+    fs::create_dir(&docker).unwrap();
+    fs::write(docker.join("config.json"), "{}").unwrap();
+    let alias = directory.path().join("visible");
+    symlink(&docker, &alias).unwrap();
+    let denied = file_op(READ, &[alias.join("config.json").to_str().unwrap()], &[]);
+    assert_eq!(denied.status.code(), Some(76));
     for bytes in [
         b"-----BEGIN OPENSSH PRIVATE KEY-----".as_slice(),
         b"-----begin rsa private key-----",

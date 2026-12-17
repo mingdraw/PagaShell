@@ -4,11 +4,19 @@ abstract final class _GeminiCodec {
   static final _tools = _toolList([
     {'functionDeclarations': _toolList(AgentApiCodec.tools.map(_declaration))},
   ]);
+  static final _development = _toolList([
+    {
+      'functionDeclarations': _toolList(
+        AgentApiCodec._withCode.map(_declaration),
+      ),
+    },
+  ]);
 
   static Map<String, Object> request(
     String system,
     List<AgentTurn> turns,
     String scope,
+    bool remoteCode,
   ) {
     final contents = <Map<String, Object>>[];
     for (var i = 0; i < turns.length; i++) {
@@ -72,7 +80,7 @@ abstract final class _GeminiCodec {
         ],
       },
       'contents': contents,
-      'tools': _tools,
+      'tools': remoteCode ? _development : _tools,
     };
   }
 

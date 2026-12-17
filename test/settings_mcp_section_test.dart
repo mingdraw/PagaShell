@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
@@ -56,6 +57,49 @@ void main() {
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
   }
+
+  testWidgets('SSH 远端开发在 AI 设置中跟随开关和 MCP 实际权限，管理入口返回实验性设置', (tester) async {
+    await openAiSettingsTab(tester);
+    final settings = Get.find<SettingsController>();
+    final mcp = Get.find<McpServerController>();
+    final section = find.byKey(const ValueKey('ai-remote-code-section'));
+    expect(settings.experimentalRemoteCode.value, isTrue);
+    expect(section, findsOneWidget);
+    expect(find.text('SSH 远端开发'), findsOneWidget);
+    expect(find.textContaining('在 AI 助手中用 @ 引用 SSH 终端'), findsOneWidget);
+    expect(find.textContaining('本地 MCP 服务未运行'), findsOneWidget);
+    expect(mcp.running.value, isFalse);
+
+    await mcp.setAccessMode(McpAccessMode.readOnly);
+    await mcp.setEnabled(true);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('MCP 处于只读模式'), findsOneWidget);
+    expect(find.textContaining('本地 MCP 服务未运行'), findsNothing);
+    await mcp.setAccessMode(McpAccessMode.fullAccess);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('MCP 允许外部工具读写代码'), findsOneWidget);
+    expect(find.textContaining('MCP 处于只读模式'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('ai-remote-code-manage')));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('experimental-remote-code'));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tapSettingsNav(tester, SettingsTab.ai);
+    expect(section, findsNothing);
+    expect(mcp.running.value, isTrue);
+    expect(mcp.config.accessMode, McpAccessMode.fullAccess);
+    // 让广播流的关闭回调在真实事件循环中完成，再检查测试服务已停止。
+    final stopping = mcp.setEnabled(false);
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    expect(mcp.busy.value, isFalse);
+    await stopping;
+    expect(mcp.running.value, isFalse);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('设置 → AI 设置 渲染本地 MCP 服务，支持启停、改端口、切只读、令牌显隐/重置、复制 Codex 配置及审计日志', (
     tester,
@@ -205,5 +249,8 @@ void main() {
     expect(find.text('Copy Codex Config'), findsOneWidget);
     expect(find.text('Copy MCP JSON'), findsOneWidget);
     expect(find.text('Recent Tool Calls'), findsOneWidget);
+    expect(find.text('Remote development over SSH'), findsOneWidget);
+    expect(find.text('Experimental settings'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

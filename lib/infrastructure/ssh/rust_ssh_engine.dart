@@ -1528,54 +1528,43 @@ class _RustSshExecHandle implements SshExecHandle {
   _RustSshExecHandle(
     this._sessionId,
     this._id,
-    String command,
-    int timeoutSecs,
+    Stream<agent.SshExecEvent> events,
   ) {
     _events = StreamController<SshExecEvent>(onCancel: cancel);
-    agent
-        .sshExecStream(
-          sessionId: _sessionId,
-          execId: _id,
-          command: command,
-          timeoutSecs: timeoutSecs,
-        )
-        .listen(
-          (event) {
-            if (event.kind == 'started') {
-              _registered.complete(true);
-              return;
-            }
-            final kind = switch (event.kind) {
-              'stdout' => SshExecEventKind.stdout,
-              'stderr' => SshExecEventKind.stderr,
-              'exit' => SshExecEventKind.exit,
-              _ => null,
-            };
-            if (kind != null) {
-              _events.add(
-                SshExecEvent(
-                  kind,
-                  data: event.data,
-                  exitCode: event.exitCode,
-                  timedOut: event.timedOut,
-                  cancelled: event.cancelled,
-                  truncated: event.truncated,
-                ),
-              );
-            }
-          },
-          onError: (Object error, StackTrace stack) {
-            _events.addError(
-              const SshEngineException('SSH 后台命令未完成，请检查连接'),
-              stack,
-            );
-          },
-          onDone: () {
-            if (!_registered.isCompleted) _registered.complete(false);
-            _finished = true;
-            unawaited(_events.close());
-          },
-        );
+    events.listen(
+      (event) {
+        if (event.kind == 'started') {
+          _registered.complete(true);
+          return;
+        }
+        final kind = switch (event.kind) {
+          'stdout' => SshExecEventKind.stdout,
+          'stderr' => SshExecEventKind.stderr,
+          'exit' => SshExecEventKind.exit,
+          _ => null,
+        };
+        if (kind != null) {
+          _events.add(
+            SshExecEvent(
+              kind,
+              data: event.data,
+              exitCode: event.exitCode,
+              timedOut: event.timedOut,
+              cancelled: event.cancelled,
+              truncated: event.truncated,
+            ),
+          );
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        _events.addError(const SshEngineException('SSH 后台命令未完成，请检查连接'), stack);
+      },
+      onDone: () {
+        if (!_registered.isCompleted) _registered.complete(false);
+        _finished = true;
+        unawaited(_events.close());
+      },
+    );
   }
 
   final int _sessionId, _id;
@@ -1607,6 +1596,7 @@ class _RustEngineSession
         ServerStatusSource,
         ServerProfileSource,
         SshExecSource,
+        RemoteCodeQuerySource,
         RemoteFileOpsSource,
         CrontabSource,
         ProcessManagerSource,
@@ -1637,7 +1627,31 @@ class _RustEngineSession
   SshExecHandle startExec(String command, {required int timeoutSecs}) {
     if (_closed) throw const SshEngineException('终端已关闭');
     _nextExecId = (_nextExecId + 1) & 0xffffffff;
-    return _RustSshExecHandle(_sessionId, _nextExecId, command, timeoutSecs);
+    return _RustSshExecHandle(
+      _sessionId,
+      _nextExecId,
+      agent.sshExecStream(
+        sessionId: _sessionId,
+        execId: _nextExecId,
+        command: command,
+        timeoutSecs: timeoutSecs,
+      ),
+    );
+  }
+
+  @override
+  SshExecHandle startCodeQuery(String query) {
+    if (_closed) throw const SshEngineException('终端已关闭');
+    _nextExecId = (_nextExecId + 1) & 0xffffffff;
+    return _RustSshExecHandle(
+      _sessionId,
+      _nextExecId,
+      agent.sshCodeQueryStream(
+        sessionId: _sessionId,
+        execId: _nextExecId,
+        query: query,
+      ),
+    );
   }
 
   @override
@@ -1649,14 +1663,24 @@ class _RustEngineSession
   });
 
   @override
+  Future<void> validateRemoteText(String content, {required String encoding}) =>
+      _remoteFile(
+        () => agent.sshValidateRemoteText(content: content, encoding: encoding),
+      );
+
+  @override
   Future<RemoteTextSnapshot> readRemoteText(
     String path, {
     required bool useSudo,
+    String? encoding,
+    String? knownSha256,
   }) => _remoteFile(() async {
     final file = await agent.sshReadRemoteText(
       sessionId: _sessionId,
       path: path,
       useSudo: useSudo,
+      encoding: encoding,
+      knownSha256: knownSha256,
     );
     return RemoteTextSnapshot(
       text: file.text,
@@ -1664,6 +1688,7 @@ class _RustEngineSession
       sizeBytes: file.sizeBytes,
       modifiedUnix: file.modifiedUnix,
       usedSudo: file.usedSudo,
+      unchanged: file.unchanged,
     );
   });
 
@@ -1676,6 +1701,7 @@ class _RustEngineSession
     required bool createParentDirs,
     required String backupSuffix,
     required bool useSudo,
+    String? encoding,
   }) => _remoteFile(() async {
     final result = await agent.sshWriteRemoteText(
       sessionId: _sessionId,
@@ -1687,6 +1713,7 @@ class _RustEngineSession
         createParentDirs: createParentDirs,
         backupSuffix: backupSuffix,
         useSudo: useSudo,
+        encoding: encoding,
       ),
     );
     return RemoteWriteResult(
@@ -1728,6 +1755,8 @@ class _RustEngineSession
         'FILE_CONFLICT' || 'FILE_ALREADY_EXISTS' => RemoteFileError.conflict,
         'SUDO_PASSWORD_REQUIRED' => RemoteFileError.sudoPasswordRequired,
         'INVALID_TARGET' => RemoteFileError.invalidTarget,
+        'INVALID_ENCODING' ||
+        '仅支持 UTF-8 文本文件' => RemoteFileError.invalidEncoding,
         'SENSITIVE_FILE' => RemoteFileError.sensitive,
         'FILE_TOO_LARGE' || '文本文件不能超过 2 MiB' => RemoteFileError.tooLarge,
         'REMOTE_FILE_OUTCOME_UNKNOWN' => RemoteFileError.outcomeUnknown,

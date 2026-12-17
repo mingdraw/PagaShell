@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
@@ -140,6 +141,7 @@ class InMemoryBinding extends Bindings {
         transfers: transfers,
         rdpEngine: rdpEngine,
         savedServices: hostRepository,
+        moshAllowed: settings.experimentalMosh,
         vncEngine: vncEngine,
         knownHosts: knownHosts,
         systemProxy: systemProxy,
@@ -225,8 +227,12 @@ class InMemoryBinding extends Bindings {
       ),
     );
     Get.lazyPut<GetConnect>(AppConnect.new, tag: 'ai');
+    final remoteCode = Get.put(
+      RemoteCodeTools(settings.experimentalRemoteCode, sessions),
+    );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        remoteCode: remoteCode,
         connect: Get.find<GetConnect>(tag: 'ai'),
         settings: aiSettings,
         secretStore: secretStore,
@@ -239,6 +245,7 @@ class InMemoryBinding extends Bindings {
         repository: hostRepository,
         secretStore: secretStore,
         treeRepository: treeRepository,
+        moshAllowed: settings.experimentalMosh,
         sessions: sessions,
       ),
     );
@@ -334,6 +341,7 @@ class InMemoryBinding extends Bindings {
     final mcp = Get.put(
       McpServerController(
         aiSettings: aiSettings,
+        remoteCode: remoteCode,
         sessions: sessions,
         hosts: hosts,
         gateways: gateways,

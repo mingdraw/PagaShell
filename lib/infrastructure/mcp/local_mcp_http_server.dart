@@ -590,6 +590,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
               'content': [
                 {'type': 'text', 'text': result.text},
               ],
+              'structuredContent': ?result.structuredContent,
               if (result.isError) 'isError': true,
             }),
             createdSessionId: null,

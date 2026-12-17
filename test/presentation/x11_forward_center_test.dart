@@ -15,6 +15,7 @@ import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/session/session_layout.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -354,6 +355,7 @@ void main() {
 
   testWidgets('Mosh 与 X11 和 SFTP 互斥，切回 SSH 后恢复已有的 X11 服务', (tester) async {
     await mount(tester, saved: ['a']);
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final mobile = _a.copyWith(moshEnabled: true);
     final sshId = await sessions.open(_a, _credentials);
     final x11Id = await sessions.openX11Terminal(_a, _credentials);

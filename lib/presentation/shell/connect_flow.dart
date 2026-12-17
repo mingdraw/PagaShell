@@ -158,6 +158,8 @@ Future<void> _connectToHost(
   String? forwardSessionId,
   ({String sessionId, SessionSplitEdge edge})? splitTarget,
 }) async {
+  final sessionController = Get.find<SessionController>();
+  host = sessionController.connectionHost(host);
   if (host.moshEnabled && kind != SessionKind.terminal) {
     throw const SshEngineException(SshEngineException.moshChannelsMessage);
   }
@@ -167,7 +169,6 @@ Future<void> _connectToHost(
     }
     kind = SessionKind.remoteDesktop;
   }
-  final sessionController = Get.find<SessionController>();
   if (host.serviceType.usesTerminalLogin) {
     if (kind != SessionKind.terminal || splitTarget != null) return;
     if (!forceNew && sessionController.focusExisting(host.id)) return;

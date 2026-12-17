@@ -20,6 +20,8 @@ import '../session/session_controller.dart';
 import 'agent_api_codec.dart';
 import 'agent_sse.dart';
 import 'ai_settings_controller.dart';
+import 'remote_code_schema.dart';
+import 'remote_code_tools.dart';
 import 'ssh_ops_tools.dart';
 
 export '../../domain/ai/agent_conversation.dart'
@@ -37,6 +39,7 @@ part 'agent_api.dart';
 part 'agent_tools.dart';
 part 'agent_exec_tools.dart';
 part 'agent_file_tools.dart';
+part 'agent_code_tools.dart';
 part 'agent_inspection_tools.dart';
 part 'agent_queue.dart';
 part 'agent_preview.dart';
@@ -99,6 +102,7 @@ class AgentController extends GetxController {
     required this._secretStore,
     required this._sessions,
     required this._conversations,
+    this._remoteCode,
   });
 
   final GetConnect _connect;
@@ -106,6 +110,12 @@ class AgentController extends GetxController {
   final SecretStore _secretStore;
   final SessionController _sessions;
   final AgentConversationRepository _conversations;
+  final RemoteCodeTools? _remoteCode;
+  Worker? _codeWorker;
+  bool get remoteCodeEnabled => _remoteCode?.enabled.value == true;
+  bool supportsRemoteCode(Session session) =>
+      remoteCodeEnabled && isReadySshSession(session);
+  bool get _codeAvailable => _tools.activeTargets.any(supportsRemoteCode);
   final entries = <AgentEntry>[].obs;
   static const maxToolSteps = 24;
   final canContinueTurn = false.obs;
@@ -144,6 +154,14 @@ class AgentController extends GetxController {
     super.onInit();
     unawaited(loadConversations());
     _settingsWorker = ever(_settings.state, (_) => _syncApi());
+    if (_remoteCode case final code?) {
+      _codeWorker = ever(code.enabled, (enabled) {
+        if (!enabled && _tools.codeActive) {
+          _rejectPending();
+          _tools.cancelExec?.call();
+        }
+      });
+    }
     _sessionsWorker = ever(_sessions.sessions, (_) {
       if (_tools.activeTargets.any((target) => _boundSession(target) == null) ||
           _queue.continuation?.targets.any(
@@ -346,6 +364,10 @@ class AgentController extends GetxController {
 
   List<Session> get selectableSessions =>
       _sessions.sessions.where(_selectable).toList();
+
+  bool get hasRemoteCodeSession => _sessions.sessions.any(
+    (session) => _selectable(session) && supportsRemoteCode(session),
+  );
 
   bool canReferenceSession(Session session) =>
       _selectable(_boundSession(session));
@@ -579,6 +601,7 @@ class AgentController extends GetxController {
     _tools.cancelRunningTool = null;
     _tools.cancelExec?.call();
     _tools.cancelExec = null;
+    _tools.codeActive = false;
     _tools.cancelOutputWait?.call();
     _tools.activeTargets = const [];
     waitingForApproval.value = false;
@@ -613,6 +636,7 @@ class AgentController extends GetxController {
 
   @override
   void onClose() {
+    _codeWorker?.dispose();
     _settingsWorker?.dispose();
     _sessionsWorker?.dispose();
     stop();

@@ -52,6 +52,7 @@ import '../infrastructure/window/native_app_window.dart';
 import '../src/rust/api/app_password.dart' as password;
 import 'ai/agent_controller.dart';
 import 'ai/ai_settings_controller.dart';
+import 'ai/remote_code_tools.dart';
 import 'configuration/configuration_transfer.dart';
 import 'folders/folder_controller.dart';
 import 'forward/global_port_forward_controller.dart';
@@ -181,6 +182,7 @@ class AppBinding extends Bindings {
           bitmapCache: RdpBitmapCache(secretStore),
         ),
         savedServices: hostRepository,
+        moshAllowed: settings.experimentalMosh,
         vncEngine: const RustVncEngine(),
         knownHosts: knownHosts,
         transfers: transfers,
@@ -306,8 +308,13 @@ class AppBinding extends Bindings {
       tag: 'ai',
       fenix: true,
     );
+    final remoteCode = Get.put(
+      RemoteCodeTools(settings.experimentalRemoteCode, sessions),
+      permanent: true,
+    );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        remoteCode: remoteCode,
         connect: Get.find<GetConnect>(tag: 'ai'),
         settings: aiSettings,
         secretStore: secretStore,
@@ -322,6 +329,7 @@ class AppBinding extends Bindings {
         secretStore: secretStore,
         treeRepository: treeRepository,
         privateKeyValidator: sshEngine,
+        moshAllowed: settings.experimentalMosh,
         sessions: sessions,
       ),
       permanent: true,
@@ -410,6 +418,7 @@ class AppBinding extends Bindings {
     final mcpServer = Get.put<McpServerController>(
       McpServerController(
         aiSettings: aiSettings,
+        remoteCode: remoteCode,
         sessions: sessions,
         hosts: hosts,
         gateways: gateways,

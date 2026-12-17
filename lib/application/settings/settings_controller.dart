@@ -88,6 +88,11 @@ class SettingsController extends GetxController {
   final savingCloseTerminalOnDisconnect = false.obs;
   final minimizeToTrayOnClose = false.obs;
   final savingMinimizeToTrayOnClose = false.obs;
+  // 加载完成前不开放实验功能，避免短暂覆盖用户已保存的关闭选择。
+  final experimentalMosh = false.obs;
+  final experimentalRemoteCode = false.obs;
+  final savingExperimentalMosh = false.obs;
+  final savingExperimentalRemoteCode = false.obs;
   final RxBool rdpPerformanceMode;
   final RxBool rdpHardwareAcceleration;
   final rdpStartFullscreen = false.obs;
@@ -221,6 +226,16 @@ class SettingsController extends GetxController {
       repository.readMinimizeToTrayOnClose().then<void>((saved) {
         if (!isClosed) minimizeToTrayOnClose.value = saved;
       }, onError: (Object _) {}),
+      repository.readExperimentalFeature(ExperimentalFeature.mosh).then<void>((
+        saved,
+      ) {
+        if (!isClosed) experimentalMosh.value = saved;
+      }, onError: (Object _) {}),
+      repository
+          .readExperimentalFeature(ExperimentalFeature.remoteCode)
+          .then<void>((saved) {
+            if (!isClosed) experimentalRemoteCode.value = saved;
+          }, onError: (Object _) {}),
       repository.readRdpPerformanceMode().then<void>((saved) {
         if (!isClosed && saved != null) rdpPerformanceMode.value = saved;
       }, onError: (Object _) {}),
@@ -509,21 +524,39 @@ class SettingsController extends GetxController {
     );
   }
 
-  Future<void> setRdpPerformanceMode(bool enabled) => _setRdpFlag(
+  Future<void> setExperimentalMosh(bool enabled) => _setFlag(
+    enabled,
+    experimentalMosh,
+    savingExperimentalMosh,
+    (value) =>
+        _repository.saveExperimentalFeature(ExperimentalFeature.mosh, value),
+  );
+
+  Future<void> setExperimentalRemoteCode(bool enabled) => _setFlag(
+    enabled,
+    experimentalRemoteCode,
+    savingExperimentalRemoteCode,
+    (value) => _repository.saveExperimentalFeature(
+      ExperimentalFeature.remoteCode,
+      value,
+    ),
+  );
+
+  Future<void> setRdpPerformanceMode(bool enabled) => _setFlag(
     enabled,
     rdpPerformanceMode,
     savingRdpPerformanceMode,
     _repository.saveRdpPerformanceMode,
   );
 
-  Future<void> setRdpHardwareAcceleration(bool enabled) => _setRdpFlag(
+  Future<void> setRdpHardwareAcceleration(bool enabled) => _setFlag(
     enabled,
     rdpHardwareAcceleration,
     savingRdpHardwareAcceleration,
     _repository.saveRdpHardwareAcceleration,
   );
 
-  Future<void> setRdpStartFullscreen(bool enabled) => _setRdpFlag(
+  Future<void> setRdpStartFullscreen(bool enabled) => _setFlag(
     enabled,
     rdpStartFullscreen,
     savingRdpStartFullscreen,
@@ -531,7 +564,7 @@ class SettingsController extends GetxController {
   );
 
   /// 保存成功后再应用开关；写入期间禁用重复操作。
-  Future<void> _setRdpFlag(
+  Future<void> _setFlag(
     bool enabled,
     RxBool value,
     RxBool saving,

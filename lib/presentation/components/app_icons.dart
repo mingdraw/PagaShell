@@ -55,6 +55,7 @@ enum AppIcons {
   fileUp(Mdi.file_upload_outline),
   filter(Mdi.filter_outline),
   firewall(Mdi.shield_outline),
+  flask(Mdi.flask_outline),
   folder(Mdi.folder),
   folderKey(Mdi.folder_key),
   folderMarker(Mdi.folder_marker_outline),

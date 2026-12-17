@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:get/get.dart';
 
 import '../../domain/entities/host.dart';
@@ -26,13 +28,49 @@ class HostController extends DirectoryController<Host> {
     required this._treeRepository,
     this._privateKeyValidator,
     this._sessions,
-  }) : super(_repository.watchAll);
+    this._moshAllowed,
+  }) : super(() => _watchHosts(_repository, _moshAllowed));
 
   final HostRepository _repository;
   final SecretStore _secretStore;
   final HostTreeRepository _treeRepository;
   final PrivateKeyValidator? _privateKeyValidator;
   final SessionController? _sessions;
+  final RxBool? _moshAllowed;
+  bool get moshAllowed => _moshAllowed?.value == true;
+
+  // Re-project the original service snapshots on a preference change. No DB
+  // migration, and no hidden Mosh flag leaking into menus, search or tools.
+  static Stream<List<Host>> _watchHosts(
+    HostRepository repository,
+    RxBool? allowed,
+  ) => Stream.multi((events) {
+    List<Host>? saved;
+    void publish() {
+      if (saved case final items?) {
+        events.addSync(_effectiveHosts(items, allowed?.value == true));
+      }
+    }
+
+    final changes = allowed?.listen((_) => publish());
+    final services = repository.watchAll().listen(
+      (items) {
+        saved = items;
+        publish();
+      },
+      onError: events.addErrorSync,
+      onDone: events.closeSync,
+    );
+    events.onCancel = () async {
+      await changes?.cancel();
+      await services.cancel();
+    };
+  });
+
+  static List<Host> _effectiveHosts(List<Host> hosts, bool allowed) =>
+      allowed || !hosts.any((h) => h.moshEnabled)
+      ? hosts
+      : [for (final host in hosts) host.withMoshAllowed(false)];
 
   RxList<Host> get hosts => entries;
 
@@ -67,17 +105,38 @@ class HostController extends DirectoryController<Host> {
   }
 
   /// 读仓库中的最新配置，不等待侧边栏列表订阅刷新。
-  Future<List<Host>> loadAll({String? name, String? query}) =>
-      _repository.getAll(name: name, query: query?.trim().toLowerCase() ?? '');
+  Future<List<Host>> loadAll({String? name, String? query}) async =>
+      _effectiveHosts(
+        await _repository.getAll(
+          name: name,
+          query: query?.trim().toLowerCase() ?? '',
+        ),
+        moshAllowed,
+      );
 
-  Future<Host?> findSaved(String id) => _repository.getById(id);
+  Future<Host?> findSaved(String id) async =>
+      (await _repository.getById(id))?.withMoshAllowed(moshAllowed);
 
   /// 保存主机；同级（同文件夹）下主机名必须唯一。
   ///
   /// 兜底校验读仓库权威状态，避免依赖流投递时机；表单层应先用
   /// [isNameTaken] 校验并就地提示。
   Future<void> save(Host host) async {
-    if (host.moshEnabled) {
+    if (_moshAllowed != null &&
+        !moshAllowed &&
+        host.isSsh &&
+        host.gatewayId == null) {
+      // Editing a note or login while the experiment is off must not reset
+      // an existing direct service's dormant transport settings.
+      final saved = await _repository.getById(host.id);
+      if (saved?.moshEnabled == true) {
+        host = host.copyWith(
+          moshEnabled: true,
+          moshUdpPorts: saved!.moshUdpPorts,
+        );
+      }
+    }
+    if (moshAllowed && host.moshEnabled) {
       if (hasActiveForwarding?.call(host.id) == true) {
         throw StateError('请先停止该服务的端口转发和 X11 转发，再启用 Mosh。');
       }

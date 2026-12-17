@@ -482,8 +482,10 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('agent-toggle')));
     await tester.pumpAndSettle();
 
-    final promptCard = find.byKey(const ValueKey('agent-welcome-prompt-1'));
+    final promptCard = find.text('排查 SSH 服务或端口异常');
     expect(promptCard, findsOneWidget);
+    await tester.ensureVisible(promptCard);
+    await tester.pumpAndSettle();
     await tester.tap(promptCard);
     await tester.pumpAndSettle();
 

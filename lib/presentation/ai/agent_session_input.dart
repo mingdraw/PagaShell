@@ -12,6 +12,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
+import '../theme/app_theme.dart';
 import 'agent_input_controller.dart';
 
 typedef _MentionOption = ({
@@ -56,6 +57,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   TextEditingValue? _lastValue;
   int? _dismissedMentionStart;
   TextEditingValue? _buttonRequest;
+  bool _sshOnly = false;
   List<Object?> _lastOptions = [];
   int _revision = 0;
   late Worker _referencesWorker;
@@ -151,7 +153,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   bool _requestedByButton(TextEditingValue value) =>
       _buttonRequest == value && !_composing(value);
 
-  void _openMentions() {
+  void _openMentions({bool sshOnly = false}) {
     if (_composing(widget.controller.value)) return;
     if (!widget.controller.selection.isValid) {
       widget.controller.selection = TextSelection.collapsed(
@@ -163,6 +165,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     setState(() {
       // 每次点击保留独立快照，旧弹层的关闭回调不清除新的打开请求。
       _buttonRequest = widget.controller.value.copyWith();
+      _sshOnly = sshOnly;
       _dismissedMentionStart = null;
     });
   }
@@ -177,6 +180,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   void _syncPopover() {
     final value = widget.controller.value;
     final query = _query(value);
+    if (_requestedByButton(value) &&
+        _sshOnly &&
+        !widget.agent.remoteCodeEnabled) {
+      _dismissPopover();
+      return;
+    }
     if (_buttonRequest != value || !widget.focusNode.hasFocus) {
       _buttonRequest = null;
     }
@@ -216,8 +225,10 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   void _chooseSession(_MentionOption option) {
     final value = widget.controller.value;
     final query = _query(value);
+    final sshOnly = _requestedByButton(value) && _sshOnly;
     if (_composing(value) ||
         (query == null && !_requestedByButton(value)) ||
+        (sshOnly && !widget.agent.supportsRemoteCode(option.session)) ||
         !widget.agent.canReferenceSession(option.session)) {
       return;
     }
@@ -226,13 +237,22 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     final selection = value.selection.isValid
         ? value.selection
         : TextSelection.collapsed(offset: value.text.length);
+    // 远端开发入口为整条草稿选择终端，不覆盖用户正在编辑的选区。
+    final prepend = sshOnly && query == null;
     widget.controller.insertSession(
       option.session,
       option.reference,
-      query == null
+      prepend
+          ? const TextRange.collapsed(0)
+          : query == null
           ? TextRange(start: selection.start, end: selection.end)
           : TextRange(start: query.start, end: query.end),
     );
+    if (prepend && value.text.isNotEmpty) {
+      widget.controller.selection = TextSelection.collapsed(
+        offset: widget.controller.text.length,
+      );
+    }
     widget.focusNode.requestFocus();
   }
 
@@ -304,7 +324,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                   key: const ValueKey('agent-mention-group-sessions'),
                   padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
                   child: Text(
-                    '会话'.tr,
+                    (_buttonRequest != null && _sshOnly ? 'SSH 终端' : '会话').tr,
                     style: TextStyle(
                       fontSize: 11,
                       color: shadcn.Theme.of(context)
@@ -393,8 +413,9 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   List<_MentionOption> _search(
     List<Session> sessions,
     Set<String> selected,
-    String query,
-  ) {
+    String query, {
+    required bool sshOnly,
+  }) {
     final terms = query
         .split(_termsPattern)
         .where((term) => term.isNotEmpty)
@@ -410,6 +431,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
           '$title · ${session.kind == SessionKind.remoteDesktop ? desktop : terminal}';
       titles[title] = (titles[title] ?? 0) + 1;
       final ordinal = counts[label] = (counts[label] ?? 0) + 1;
+      if (sshOnly && !widget.agent.supportsRemoteCode(session)) continue;
       if (terms.isEmpty ||
           terms.every(
             '$title ${session.host.address}'.toLowerCase().contains,
@@ -429,6 +451,73 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     }).toList();
   }
 
+  Widget _remoteCodeHeader(BuildContext context, TextEditingValue value) {
+    final agent = widget.agent;
+    final count = agent.selectedSessions.where(agent.supportsRemoteCode).length;
+    final ready = count > 0;
+    final available = ready || agent.hasRemoteCodeSession;
+    final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
+    final color = ready ? AppTheme.agentMentionForeground(context) : muted;
+    return Padding(
+      key: const ValueKey('agent-remote-code'),
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 6,
+            children: [
+              AppIcon(AppIcons.code, size: 15, color: color),
+              Flexible(
+                child: Text(
+                  '远端开发'.tr,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: color,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (ready || !available)
+            Text(
+              ready
+                  ? '已引用 @count 个 SSH 终端'.trParams({'count': '$count'})
+                  : '请先连接 SSH'.tr,
+              style: TextStyle(fontSize: 11, color: color),
+            )
+          else
+            AppIconButton.text(
+              key: const ValueKey('agent-pick-ssh'),
+              density: shadcn.ButtonDensity.compact,
+              semanticLabel: '引用 SSH 终端'.tr,
+              icon: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 2,
+                children: [
+                  Flexible(
+                    child: Text(
+                      '引用 SSH 终端'.tr,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                  ),
+                  const AppIcon(AppIcons.chevronDown, size: 13),
+                ],
+              ),
+              onPressed: _composing(value)
+                  ? null
+                  : () => _openMentions(sshOnly: true),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) =>
       ValueListenableBuilder<TextEditingValue>(
@@ -437,6 +526,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
           final agent = widget.agent;
           final query = _query(value);
           final byButton = _requestedByButton(value);
+          final remoteCode = agent.remoteCodeEnabled;
+          final sshOnly = byButton && _sshOnly;
           final selected = agent.selectedSessions();
           final sessions = query == null && !byButton
               ? const <Session>[]
@@ -444,6 +535,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
           final identities = <Object?>[
             query,
             byButton,
+            sshOnly,
+            if (sshOnly) remoteCode,
             // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
             for (final session in sessions) ObjectKey(session),
             for (final session in selected) session.id,
@@ -455,9 +548,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
             final revision = ++_revision;
             final options = sessions.isEmpty
                 ? const <_MentionOption>[]
-                : _search(sessions, {
-                    for (final session in selected) session.id,
-                  }, query?.query ?? '');
+                : _search(
+                    sessions,
+                    {for (final session in selected) session.id},
+                    query?.query ?? '',
+                    sshOnly: sshOnly,
+                  );
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted || revision != _revision) return;
               _highlight.value = options.isEmpty ? -1 : 0;
@@ -465,6 +561,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
               _syncPopover();
             });
           }
+          final header = remoteCode ? _remoteCodeHeader(context, value) : null;
           return ListenableBuilder(
             listenable: _popover,
             builder: (context, _) => CallbackShortcuts(
@@ -498,6 +595,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                 smartPunctuation: false,
                 decoration: AppInputDecoration(
                   hintText: '输入消息，@ 选择会话…'.tr,
+                  header: header,
                   footer: Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Row(

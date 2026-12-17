@@ -181,6 +181,9 @@ void main() {
     );
     await tester.pumpAndSettle();
     final tags = find.byKey(const ValueKey('host-tags'));
+    expect(tags, findsNothing);
+    await tester.tap(find.byKey(const ValueKey('host-advanced-toggle')));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(tags);
     await tester.pumpAndSettle();
     final demoChip = find.widgetWithText(shadcn.Chip, 'demo');

@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
@@ -20,6 +21,30 @@ import 'support/settings_page_driver.dart';
 
 void main() {
   tearDown(Get.reset);
+
+  testWidgets('两个实验性开关默认开启，手动关闭后独立保存', (tester) async {
+    final binding = InMemoryBinding();
+    await tester.pumpWidget(PagaShellApp(binding: binding));
+    await tester.pumpAndSettle();
+    openSettingsPage(tab: SettingsTab.experimental);
+    await tester.pumpAndSettle();
+    final settings = Get.find<SettingsController>();
+    expect(settings.experimentalMosh.value, isTrue);
+    expect(settings.experimentalRemoteCode.value, isTrue);
+    for (final id in ['mosh', 'remote-code']) {
+      final toggle = find.byKey(ValueKey('experimental-$id'));
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(settings.experimentalMosh.value, isFalse);
+      expect(settings.experimentalRemoteCode.value, id == 'mosh');
+    }
+    final restored = SettingsController(repository: binding.settingsRepository);
+    await restored.ready;
+    expect(restored.experimentalMosh.value, isFalse);
+    expect(restored.experimentalRemoteCode.value, isFalse);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('安全设置可保存 Agent 端点并清空为自动发现', (tester) async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());

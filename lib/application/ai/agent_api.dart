@@ -33,6 +33,7 @@ extension _AgentApiOperations on AgentController {
       capabilities: capabilities,
       anthropicScope: anthropicScope,
       stream: stream,
+      remoteCode: _codeAvailable,
     );
     final endpoint = model.endpoint.toString();
     final headers = _headers(

@@ -16,6 +16,7 @@ import '../../domain/ai/ai_model.dart';
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/settings_tab.dart';
+import '../../domain/mcp/mcp_models.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_radio_card_field.dart';
@@ -32,6 +33,7 @@ import 'mcp_settings_section.dart';
 import 'quick_commands_settings_section.dart';
 import 'rdp_settings_section.dart';
 import 'settings_page_layout.dart';
+import 'settings_switch.dart';
 import 'shortcut_settings_section.dart';
 import 'ssh_agent_settings_section.dart';
 import 'terminal_settings_section.dart';
@@ -416,6 +418,15 @@ class _SettingsPageState extends State<SettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 16,
         children: [
+          if (_appSettings.experimentalRemoteCode.value)
+            _RemoteCodeSettings(
+              access: mcp != null && mcp.running.value
+                  ? mcp.config.accessMode
+                  : null,
+              onManage: busy
+                  ? null
+                  : () => _sessions.selectSettingsTab(SettingsTab.experimental),
+            ),
           SettingsSectionCard(
             title: 'AI 模型配置',
             child: _aiModelSection(context, busy: busy),
@@ -434,6 +445,7 @@ class _SettingsPageState extends State<SettingsPage> {
           SshAgentSettingsSection(settings: _appSettings),
         ],
       ),
+      SettingsTab.experimental => _ExperimentalSettings(_appSettings),
       SettingsTab.about => const AboutSettingsSection(),
     };
     return SettingsPageLayout(
@@ -940,6 +952,115 @@ class _SettingsPageState extends State<SettingsPage> {
       ],
     ),
   );
+}
+
+class _RemoteCodeSettings extends StatelessWidget {
+  const _RemoteCodeSettings({required this.access, required this.onManage});
+
+  final McpAccessMode? access;
+  final VoidCallback? onManage;
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = TextStyle(
+      fontSize: 12,
+      height: 1.5,
+      color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+    );
+    final mcpHint = switch (access) {
+      null => '本地 MCP 服务未运行，外部工具暂时无法使用远端开发。',
+      McpAccessMode.readOnly => 'MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
+      McpAccessMode.fullAccess => 'MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
+    };
+    return SettingsSectionCard(
+      key: const ValueKey('ai-remote-code-section'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 4,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 8,
+                children: [
+                  const AppIcon(AppIcons.code, size: 16),
+                  Flexible(
+                    child: Text(
+                      'SSH 远端开发'.tr,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const AppIcon(
+                    AppIcons.circleCheck,
+                    size: 14,
+                    color: StatusColors.ready,
+                  ),
+                  Text('已启用'.tr, style: hint),
+                ],
+              ),
+              shadcn.GhostButton(
+                key: const ValueKey('ai-remote-code-manage'),
+                onPressed: onManage,
+                size: shadcn.ButtonSize.small,
+                density: shadcn.ButtonDensity.compact,
+                trailing: const AppIcon(AppIcons.chevronRight, size: 14),
+                child: Text('实验性设置'.tr),
+              ),
+            ],
+          ),
+          Text(
+            '在 AI 助手中用 @ 引用 SSH 终端，即可查找、搜索和读写代码。修改文件或执行 Bash 前需要确认。'.tr,
+            style: hint,
+          ),
+          Text(mcpHint.tr, style: hint),
+        ],
+      ),
+    );
+  }
+}
+
+class _ExperimentalSettings extends StatelessWidget {
+  const _ExperimentalSettings(this.settings);
+  final SettingsController settings;
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+    final loading = !settings.isLoaded.value;
+    return SettingsSectionCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SettingsSwitch(
+            id: 'experimental-mosh',
+            label: 'Mosh 协议'.tr,
+            description: '在 SSH 服务的高级选项中显示 Mosh。关闭后保留原配置，新建和重连会话使用普通 SSH。'.tr,
+            value: settings.experimentalMosh.value,
+            onChanged: loading || settings.savingExperimentalMosh.value
+                ? null
+                : settings.setExperimentalMosh,
+          ),
+          const SizedBox(height: 24),
+          SettingsSwitch(
+            id: 'experimental-remote-code',
+            label: 'SSH 远端开发'.tr,
+            description: '允许 Agent 和 MCP 按各自权限读写远端代码、执行 Bash。代码片段会返回给模型或外部工具。查找与搜索需要远端 Python 3.7+。'
+                .tr,
+            value: settings.experimentalRemoteCode.value,
+            onChanged: loading || settings.savingExperimentalRemoteCode.value
+                ? null
+                : settings.setExperimentalRemoteCode,
+          ),
+        ],
+      ),
+    );
+  });
 }
 
 class _GeneralSettings extends StatelessWidget {

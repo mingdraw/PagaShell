@@ -13,6 +13,7 @@ import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/rdp_drive_mapping.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
@@ -165,6 +166,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(domain, findsNothing);
     expect(find.text('交换文件(2)'), findsNothing);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
@@ -210,6 +212,11 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     final remove = find.byKey(const ValueKey('rdp-drive-remove-exchange'));
+    expect(remove, findsNothing);
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    await tester.ensureVisible(advanced);
+    await tester.tap(advanced);
+    await tester.pump();
     await tester.ensureVisible(remove);
     await tester.tap(remove);
     await tester.pump();
@@ -228,6 +235,7 @@ void main() {
 
   testWidgets('四种服务类型在默认宽度同行显示，窄窗口自动换行', (tester) async {
     await pumpApp(tester, FakeRdpEngine());
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     final width = ValueNotifier<double>(800);
     addTearDown(width.dispose);
     unawaited(
@@ -292,6 +300,7 @@ void main() {
 
   testWidgets('英文窄窗口中 Mosh 实验性标签和开关均可见', (tester) async {
     await pumpApp(tester, FakeRdpEngine());
+    await Get.find<SettingsController>().setExperimentalMosh(true);
     unawaited(Get.updateLocale(const Locale('en', 'US')));
     await tester.pumpAndSettle();
     unawaited(

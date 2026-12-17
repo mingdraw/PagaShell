@@ -6,6 +6,8 @@ import 'package:get/get.dart';
 import 'package:pagashell/application/ai/agent_api_codec.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/ai/remote_code_schema.dart';
+import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/agent_conversation.dart';
@@ -99,6 +101,7 @@ void main() {
     AiApiFormat format = AiApiFormat.openai,
     InMemoryAgentConversationRepository? history,
     InMemoryAiSettingsRepository? preferences,
+    RxBool? remoteDevelopment,
   }) async {
     final store = InMemorySecretStore();
     final settings = AiSettingsController(
@@ -113,8 +116,12 @@ void main() {
       apiKey: 'private-test-key',
     );
     final sessions = SessionController(engine: _Engine());
+    final code = remoteDevelopment == null
+        ? null
+        : (RemoteCodeTools(remoteDevelopment, sessions)..onInit());
     final conversations = history ?? InMemoryAgentConversationRepository();
     final agent = AgentController(
+      remoteCode: code,
       connect: connect,
       settings: settings,
       secretStore: store,
@@ -123,6 +130,7 @@ void main() {
     );
     addTearDown(() {
       agent.onClose();
+      code?.onClose();
       sessions.onClose();
       connect.dispose();
       settings.onClose();
@@ -200,6 +208,141 @@ void main() {
     }
     throw StateError('No pending file change');
   }
+
+  test('四种 Agent 协议默认隐藏开发工具，启用时按相同参数声明工具', () async {
+    for (final format in AiApiFormat.values) {
+      final app = await setup(
+        FakeAiConnect((_) => openAiReply('ok')),
+        format: format,
+      );
+      final model = app.agent.currentModel!;
+      for (final enabled in [false, true]) {
+        final request = AgentApiCodec.request(
+          model,
+          'test',
+          [],
+          remoteCode: enabled,
+        );
+        final declared = jsonEncode(request['tools']);
+        for (final tool in RemoteCodeTool.values) {
+          expect(
+            declared.contains('"${tool.id}"'),
+            enabled,
+            reason: format.name,
+          );
+        }
+        expect(declared.contains('if_sha256'), enabled);
+        expect(declared.contains('replace_all'), enabled);
+        expect(declared.contains('max_output_chars'), enabled);
+      }
+    }
+  });
+
+  test('开发工具只在引用 SSH 时可见，文件显示审批和回滚卡，Bash 即使完全放行也需审批', () async {
+    var count = 0;
+    const path = '/work/src/main.dart';
+    final connect = FakeAiConnect(
+      (_) => switch (++count) {
+        1 => openAiReply('ok'),
+        2 => openAiReply(
+          '',
+          calls: [
+            tool('read_remote_code', {'path': path}),
+            tool('replace_remote_code', {
+              'purpose': 'change function',
+              'dry_run': false,
+              'files': [
+                {'path': path},
+              ],
+              'edits': [
+                {'oldText': 'foo', 'newText': 'bar'},
+              ],
+            }, id: 'edit'),
+            tool('run_remote_bash', {
+              'purpose': 'Build',
+              'cwd': '/work',
+              'command': 'make',
+            }, id: 'build'),
+          ],
+        ),
+        _ => openAiReply('done'),
+      },
+    );
+    final app = await setup(connect, remoteDevelopment: true.obs);
+    final ssh = AgentSshFixture()
+      ..files[path] = 'foo();\n'
+      ..onExec = (handle) => handle.finish(code: 0);
+    final session = terminal('code', [], engine: ssh);
+    app.sessions.sessions.add(session);
+    app.agent.selectAccessMode(AgentAccessMode.fullAccess);
+    await app.agent.send('general advice');
+    expect(
+      jsonEncode(connect.requests.first.body['tools']),
+      isNot(contains('read_remote_code')),
+    );
+    final run = app.agent.send('Edit and build', referencedSessions: [session]);
+    final card = await pendingFile(app.agent);
+    expect(
+      jsonEncode(connect.requests.last.body['tools']),
+      contains('read_remote_code'),
+    );
+    expect(card.diffPreview, contains('+bar();'));
+    expect(card.useSudo, isFalse);
+    expect(ssh.writes, isEmpty);
+    expect(app.agent.approveFileChange(card), isTrue);
+    final command = await pendingCommand(app.agent);
+    expect(card.state.value, AgentFileChangeState.applied);
+    expect(ssh.files[path], 'bar();\n');
+    expect(ssh.execs, isEmpty);
+    expect(command.command, contains('exec /bin/bash'));
+    expect(app.agent.approveCommand(command), isTrue);
+    await run;
+    expect(ssh.execs.single.command, command.command);
+    expect(command.exitCode.value, 0);
+    expect(await app.agent.rollbackFileChange(card), isTrue);
+    expect(ssh.files[path], 'foo();\n');
+    expect(card.state.value, AgentFileChangeState.rolledBack);
+  });
+
+  test('关闭远端开发会拒绝待审批的操作，后续按名称直接调用也无法绕过', () async {
+    var count = 0;
+    final enabled = true.obs;
+    final connect = FakeAiConnect(
+      (_) => switch (++count) {
+        1 => openAiReply(
+          '',
+          calls: [
+            tool('run_remote_bash', {
+              'purpose': 'test',
+              'cwd': '/work',
+              'command': 'make test',
+            }),
+            tool('read_remote_code', {
+              'path': '/work/file',
+            }, id: 'read-after-disable'),
+          ],
+        ),
+        _ => openAiReply('done'),
+      },
+    );
+    final app = await setup(connect, remoteDevelopment: enabled);
+    app.agent.onInit();
+    final ssh = AgentSshFixture();
+    final session = terminal('code', [], engine: ssh);
+    app.sessions.sessions.add(session);
+    final run = app.agent.send('Build', referencedSessions: [session]);
+    final command = await pendingCommand(app.agent);
+    enabled.value = false;
+    await run;
+    expect(command.state.value, AgentCommandState.rejected);
+    expect(app.agent.approveCommand(command), isFalse);
+    expect(ssh.execs, isEmpty);
+    expect(ssh.reads, isEmpty);
+    expect(
+      jsonEncode(connect.requests.last.body['tools']),
+      isNot(contains('run_remote_bash')),
+    );
+  });
 
   test('OpenAI 多轮聊天、正确鉴权且默认不发送会话地址和备注', () async {
     final connect = FakeAiConnect((_) => openAiReply('Hello'));

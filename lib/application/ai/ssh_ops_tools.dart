@@ -169,6 +169,7 @@ String describeRemoteFileError(RemoteFileError error) => switch (error) {
   RemoteFileError.notFound => '远程文件不存在',
   RemoteFileError.sudoPasswordRequired => '需要 sudo 密码',
   RemoteFileError.invalidTarget => '目标不是可安全操作的普通文件',
+  RemoteFileError.invalidEncoding => '文件编码不匹配或包含无法保存的字符',
   RemoteFileError.sensitive => '凭据或私钥文件不可读取或修改',
   RemoteFileError.tooLarge => '文本文件不能超过 2 MiB',
   RemoteFileError.outcomeUnknown => '远程文件操作结果未知，请检查文件和备份',
@@ -385,6 +386,7 @@ Future<SshExecCollectedResult> collectSshExec(
   SshExecSource source,
   String command,
   int timeoutSecs, {
+  int outputLimit = 12000,
   void Function(SshExecHandle handle)? onStarted,
   void Function(void Function() cancel)? onCancelReady,
   void Function(void Function() cancel)? onCleanupCancel,
@@ -483,7 +485,10 @@ Future<SshExecCollectedResult> collectSshExec(
               _sudoErrorPattern.hasMatch(err)));
   final stdout = cleanSshOutputText(output[0].toString());
   final stderr = cleanSshOutputText(err);
-  if (stopped || clipped || stdout.length > 12000 || stderr.length > 12000) {
+  if (stopped ||
+      clipped ||
+      stdout.length > outputLimit ||
+      stderr.length > outputLimit) {
     terminal = SshExecEvent(
       terminal.kind,
       data: terminal.data,
@@ -493,13 +498,13 @@ Future<SshExecCollectedResult> collectSshExec(
       truncated:
           terminal.truncated ||
           clipped ||
-          stdout.length > 12000 ||
-          stderr.length > 12000,
+          stdout.length > outputLimit ||
+          stderr.length > outputLimit,
     );
   }
   return SshExecCollectedResult(
-    stdout: truncateToolOutput(stdout, maxChars: 12000),
-    stderr: truncateToolOutput(stderr, maxChars: 12000),
+    stdout: truncateToolOutput(stdout, maxChars: outputLimit),
+    stderr: truncateToolOutput(stderr, maxChars: outputLimit),
     terminal: terminal,
     durationMs: elapsed.elapsedMilliseconds,
     sudoPasswordRequired: needsSudo,

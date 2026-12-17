@@ -203,7 +203,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
   bool get _isRdp => !widget.gateway && _serviceType == ServiceType.rdp;
   bool get _isVnc => !widget.gateway && _serviceType == ServiceType.vnc;
   bool _moshEnabled = false;
-  bool get _isMosh => _offersSshKeyAuth && _moshEnabled;
+  Worker? _moshWorker;
+  bool get _offersMosh => _offersSshKeyAuth && _controller.moshAllowed;
+  bool get _isMosh => _offersMosh && _moshEnabled;
   bool get _terminalLogin => _serviceType.usesTerminalLogin;
   bool get _offersSshKeyAuth =>
       !widget.gateway && _serviceType == ServiceType.ssh;
@@ -236,6 +238,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
   @override
   void initState() {
     super.initState();
+    if (!widget.gateway && Get.isRegistered<SettingsController>()) {
+      _moshWorker = ever(Get.find<SettingsController>().experimentalMosh, (_) {
+        if (mounted && _offersSshKeyAuth) setState(() {});
+      });
+    }
     final h = widget.host ?? widget.copyFrom;
     _gatewayType = h?.gatewayType ?? GatewayType.ssh;
     _pageClientId = TextEditingController(text: h?.pageClientId ?? '');
@@ -277,14 +284,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _identityId = h?.identityId;
     _folderId = h?.folderId ?? widget.initialFolderId;
     _gatewayId = _isPage ? null : h?.gatewayId;
-    _advancedExpanded =
-        _isMosh ||
-        _note.text.trim().isNotEmpty ||
-        _gatewayId != null ||
-        _tags.chips.isNotEmpty ||
-        (_colorValue ?? 0) != 0 ||
-        (_isRdp &&
-            (_rdpDomain.text.isNotEmpty || _rdpDriveMappings.isNotEmpty));
     _mode = h?.identityId != null
         ? _AuthMode.identity
         : switch (_offersSshKeyAuth ? h?.sshAuth : null) {
@@ -335,6 +334,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
 
   @override
   void dispose() {
+    _moshWorker?.dispose();
     _name.dispose();
     _hostname.dispose();
     _port.dispose();
@@ -905,7 +905,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     child: Text('高级选项'.tr),
                   ),
                   if (_advancedExpanded) ...[
-                    if (_offersSshKeyAuth) ...[
+                    if (_offersMosh) ...[
                       _moshOptions(),
                       const SizedBox(height: 12),
                     ],

@@ -44,12 +44,24 @@ class AgentSshFixture extends Fake
     implements
         SshEngineSession,
         SshExecSource,
+        RemoteCodeQuerySource,
         RemoteFileOpsSource,
         ServerProfileSource,
         ProcessManagerSource,
         NetworkPortsSource,
         DockerManagerSource {
   final execs = <AgentExecFixture>[];
+  final queries = <String>[];
+  void Function(AgentExecFixture)? onQuery;
+
+  @override
+  SshExecHandle startCodeQuery(String query) {
+    queries.add(query);
+    final exec = AgentExecFixture('query', 25);
+    onQuery?.call(exec);
+    return exec;
+  }
+
   void Function(AgentExecFixture)? onExec;
   final files = <String, String>{};
   final backups = <String, String>{};
@@ -70,9 +82,17 @@ class AgentSshFixture extends Fake
   }
 
   @override
+  Future<void> validateRemoteText(
+    String content, {
+    required String encoding,
+  }) async {}
+
+  @override
   Future<RemoteTextSnapshot> readRemoteText(
     String path, {
     required bool useSudo,
+    String? encoding,
+    String? knownSha256,
   }) async {
     reads.add((path, useSudo));
     if (readError case final error?) throw RemoteFileOpsException(error);
@@ -84,7 +104,8 @@ class AgentSshFixture extends Fake
       throw const RemoteFileOpsException(RemoteFileError.notFound);
     }
     return RemoteTextSnapshot(
-      text: text,
+      text: knownSha256 == fingerprint(text) ? '' : text,
+      unchanged: knownSha256 == fingerprint(text),
       sha256: fingerprint(text),
       sizeBytes: utf8.encode(text).length,
       usedSudo: useSudo,
@@ -100,6 +121,7 @@ class AgentSshFixture extends Fake
     required bool createParentDirs,
     required String backupSuffix,
     required bool useSudo,
+    String? encoding,
   }) async {
     if (writeError case final error?) throw RemoteFileOpsException(error);
     final old = files[path];

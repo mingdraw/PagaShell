@@ -27,6 +27,11 @@ abstract interface class SshExecSource {
   SshExecHandle startExec(String command, {required int timeoutSecs});
 }
 
+/// Runs only the bundled read-only project scanner, with JSON over SSH stdin.
+abstract interface class RemoteCodeQuerySource {
+  SshExecHandle startCodeQuery(String query);
+}
+
 abstract interface class ServerProfileSource {
   Future<ServerProfile> readServerProfile();
 }
@@ -134,11 +139,13 @@ class RemoteTextSnapshot {
     required this.sizeBytes,
     this.modifiedUnix,
     this.usedSudo = false,
+    this.unchanged = false,
   });
   final String text, sha256;
   final int sizeBytes;
   final int? modifiedUnix;
   final bool usedSudo;
+  final bool unchanged;
 }
 
 class RemoteWriteResult {
@@ -158,6 +165,7 @@ enum RemoteFileError {
   notFound,
   sudoPasswordRequired,
   invalidTarget,
+  invalidEncoding,
   sensitive,
   tooLarge,
   outcomeUnknown,
@@ -173,9 +181,15 @@ class RemoteFileOpsException implements Exception {
 }
 
 abstract interface class RemoteFileOpsSource {
+  /// Run the same encoding and content checks used at write time, locally.
+  /// Batch edits can fail preflight before any remote file is changed.
+  Future<void> validateRemoteText(String content, {required String encoding});
+
   Future<RemoteTextSnapshot> readRemoteText(
     String path, {
     required bool useSudo,
+    String? encoding,
+    String? knownSha256,
   });
 
   Future<RemoteWriteResult> writeRemoteText(
@@ -186,6 +200,7 @@ abstract interface class RemoteFileOpsSource {
     required bool createParentDirs,
     required String backupSuffix,
     required bool useSudo,
+    String? encoding,
   });
 
   Future<void> restoreRemoteBackup(

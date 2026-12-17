@@ -189,6 +189,7 @@ _setup({
   }
   final hosts = HostController(
     repository: hostRepo,
+    moshAllowed: true.obs,
     secretStore: secretStore,
     treeRepository: treeRepo,
   );

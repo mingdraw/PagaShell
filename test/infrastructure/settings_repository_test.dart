@@ -38,6 +38,32 @@ class _SettingsReads extends QueryInterceptor {
 }
 
 void main() {
+  test('未设置时两个实验开关默认开启，启动快照优先使用各自保存的选择', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final settings = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await settings.ready;
+    expect(settings.experimentalMosh.value, isTrue);
+    expect(settings.experimentalRemoteCode.value, isTrue);
+    expect(await db.select(db.appSettings).get(), isEmpty);
+    await settings.setExperimentalMosh(false);
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await restored.ready;
+    expect(restored.experimentalMosh.value, isFalse);
+    expect(restored.experimentalRemoteCode.value, isTrue);
+    await restored.setExperimentalRemoteCode(false);
+    await restored.setExperimentalMosh(true);
+    final reopened = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await reopened.ready;
+    expect(reopened.experimentalMosh.value, isTrue);
+    expect(reopened.experimentalRemoteCode.value, isFalse);
+  });
   test('X11 只持久化有序服务 ID，快照隔离且损坏数据安全回退', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

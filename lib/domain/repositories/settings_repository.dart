@@ -9,6 +9,14 @@ import '../entities/terminal_appearance.dart';
 import '../terminal/quick_command.dart';
 import '../window/window_placement.dart';
 
+enum ExperimentalFeature {
+  mosh(enabledByDefault: true),
+  remoteCode(enabledByDefault: true);
+
+  const ExperimentalFeature({required this.enabledByDefault});
+  final bool enabledByDefault;
+}
+
 abstract interface class BatchSettingsSnapshot {
   Future<void> runWithSnapshot(
     Future<void> Function(SettingsRepository snapshot) read,
@@ -21,6 +29,13 @@ abstract interface class WindowPlacementRepository {
 }
 
 abstract interface class SettingsRepository {
+  Future<bool> readExperimentalFeature(ExperimentalFeature feature);
+
+  Future<void> saveExperimentalFeature(
+    ExperimentalFeature feature,
+    bool enabled,
+  );
+
   Future<AppThemeMode> readThemeMode();
 
   Future<void> saveThemeMode(AppThemeMode mode);

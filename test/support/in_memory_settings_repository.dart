@@ -37,6 +37,20 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool automaticUpdates;
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
+  final experimental = <ExperimentalFeature, bool>{};
+
+  @override
+  Future<bool> readExperimentalFeature(ExperimentalFeature feature) async =>
+      experimental[feature] ?? feature.enabledByDefault;
+
+  @override
+  Future<void> saveExperimentalFeature(
+    ExperimentalFeature feature,
+    bool enabled,
+  ) async {
+    experimental[feature] = enabled;
+  }
+
   bool? rdpPerformanceMode;
   bool? rdpHardwareAcceleration;
   bool rdpStartFullscreen;

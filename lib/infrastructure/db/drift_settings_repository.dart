@@ -43,6 +43,10 @@ class DriftSettingsRepository
   static const _terminalAppearanceKey = 'terminal_appearance';
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
+  static const _experimentalKeys = {
+    ExperimentalFeature.mosh: 'experimental_mosh',
+    ExperimentalFeature.remoteCode: 'experimental_remote_code',
+  };
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
   static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
   static const _rdpStartFullscreenKey = 'rdp_start_fullscreen';
@@ -120,7 +124,8 @@ class DriftSettingsRepository
 
   // app_settings is shared with other repositories, including potentially
   // large conversation bodies. Fetch only the preferences this repository reads.
-  static const _snapshotKeys = {
+  static final _snapshotKeys = {
+    ..._experimentalKeys.values,
     _themeModeKey,
     _languageCodeKey,
     _shortcutOverridesKey,
@@ -196,6 +201,16 @@ class DriftSettingsRepository
       );
 
   @override
+  Future<bool> readExperimentalFeature(ExperimentalFeature feature) async =>
+      await _readFlag(_experimentalKeys[feature]!) ?? feature.enabledByDefault;
+
+  @override
+  Future<void> saveExperimentalFeature(
+    ExperimentalFeature feature,
+    bool enabled,
+  ) => _saveFlag(_experimentalKeys[feature]!, enabled);
+
+  @override
   Future<bool> readCloseTerminalOnDisconnect() async =>
       await _readSetting(_closeTerminalOnDisconnectKey) == 'true';
 
@@ -230,34 +245,33 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<bool?> readRdpPerformanceMode() =>
-      _readRdpFlag(_rdpPerformanceModeKey);
+  Future<bool?> readRdpPerformanceMode() => _readFlag(_rdpPerformanceModeKey);
 
   @override
   Future<void> saveRdpPerformanceMode(bool enabled) =>
-      _saveRdpFlag(_rdpPerformanceModeKey, enabled);
+      _saveFlag(_rdpPerformanceModeKey, enabled);
 
   @override
   Future<bool?> readRdpHardwareAcceleration() async {
-    final saved = await _readRdpFlag(_rdpHardwareAccelerationKey);
+    final saved = await _readFlag(_rdpHardwareAccelerationKey);
     if (saved != null) return saved;
-    final legacyGpu = await _readRdpFlag(_legacyRdpGpuAccelerationKey);
-    final legacyH264 = await _readRdpFlag(_legacyRdpH264HardwareDecodingKey);
+    final legacyGpu = await _readFlag(_legacyRdpGpuAccelerationKey);
+    final legacyH264 = await _readFlag(_legacyRdpH264HardwareDecodingKey);
     if (legacyGpu == null && legacyH264 == null) return null;
     return legacyGpu == true || legacyH264 == true;
   }
 
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) =>
-      _saveRdpFlag(_rdpHardwareAccelerationKey, enabled);
+      _saveFlag(_rdpHardwareAccelerationKey, enabled);
 
   @override
   Future<bool> readRdpStartFullscreen() async =>
-      await _readRdpFlag(_rdpStartFullscreenKey) ?? false;
+      await _readFlag(_rdpStartFullscreenKey) ?? false;
 
   @override
   Future<void> saveRdpStartFullscreen(bool enabled) =>
-      _saveRdpFlag(_rdpStartFullscreenKey, enabled);
+      _saveFlag(_rdpStartFullscreenKey, enabled);
 
   @override
   Future<String?> readSshAgentEndpoint() => _readSetting(_sshAgentEndpointKey);
@@ -269,12 +283,12 @@ class DriftSettingsRepository
         AppSettingsCompanion.insert(key: _sshAgentEndpointKey, value: endpoint),
       );
 
-  Future<bool?> _readRdpFlag(String key) async {
+  Future<bool?> _readFlag(String key) async {
     final saved = await _readSetting(key);
     return saved == null ? null : saved == 'true';
   }
 
-  Future<void> _saveRdpFlag(String key, bool enabled) => _db
+  Future<void> _saveFlag(String key, bool enabled) => _db
       .into(_db.appSettings)
       .insertOnConflictUpdate(
         AppSettingsCompanion.insert(key: key, value: enabled.toString()),

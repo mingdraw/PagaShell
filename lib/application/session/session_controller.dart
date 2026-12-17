@@ -75,6 +75,7 @@ class SessionController extends GetxController {
     this._vncEngine,
     this._systemProxy,
     this._proxyTun,
+    this._moshAllowed,
     this._shouldCloseTerminalOnDisconnect,
   }) {
     _sessionsChanged = sessions.listen(
@@ -91,6 +92,9 @@ class SessionController extends GetxController {
   final VncEngine? _vncEngine;
   final SystemProxy? _systemProxy;
   final ProxyTun? _proxyTun;
+  final RxBool? _moshAllowed;
+  Host connectionHost(Host host) =>
+      host.withMoshAllowed(_moshAllowed?.value == true);
   final KnownHostRepository? _knownHosts;
   final TransferController? _transfers;
   final bool Function()? _shouldCloseTerminalOnDisconnect;
@@ -435,7 +439,7 @@ class SessionController extends GetxController {
     return current?.kind == SessionKind.terminal &&
         current!.host.isSsh &&
         host.isSsh &&
-        current.host.moshEnabled == host.moshEnabled &&
+        current.host.moshEnabled == connectionHost(host).moshEnabled &&
         canSplitTerminal(id);
   }
 
@@ -547,7 +551,9 @@ class SessionController extends GetxController {
 
   bool _moshBlocksChannels(Host host, {required bool temporary}) =>
       host.moshEnabled ||
-      (!temporary && savedMoshEnabled?.call(host.id) == true);
+      (!temporary &&
+          _moshAllowed?.value == true &&
+          savedMoshEnabled?.call(host.id) == true);
 
   bool canOpenFileTransfer(String id) {
     final source = _find(id);
@@ -933,6 +939,7 @@ class SessionController extends GetxController {
     SshCredentials credentials, {
     SshGateway? gateway,
   }) {
+    host = connectionHost(host);
     if (!host.isSsh || _moshBlocksChannels(host, temporary: false)) {
       throw ArgumentError('X11 requires a regular SSH service');
     }
@@ -1070,9 +1077,11 @@ class SessionController extends GetxController {
     try {
       final opened = await open(display.viewWidth, display.viewHeight);
       process = opened;
-      final phase = _find(id)?.phase;
+      final current = _find(id);
+      final phase = current?.phase;
       if (_disposed ||
           runtime.connectionCancel?.isCompleted == true ||
+          (current?.host.moshEnabled == true && _moshAllowed?.value != true) ||
           (phase != SessionPhase.connecting &&
               phase != SessionPhase.authenticating)) {
         return;
@@ -1181,6 +1190,7 @@ class SessionController extends GetxController {
     bool x11 = false,
     Future<String?>? fileTransferDirectory,
   }) async {
+    host = connectionHost(host);
     if (host.serviceType.usesTerminalLogin) {
       throw ArgumentError('请通过终端服务入口打开会话');
     }
@@ -1823,6 +1833,7 @@ class SessionController extends GetxController {
     SshCredentials credentials, {
     SshGateway? gateway,
   }) async {
+    host = connectionHost(host);
     final session = _find(id);
     if (session == null ||
         session.host.id != host.id ||
@@ -1873,7 +1884,7 @@ class SessionController extends GetxController {
     }
     final credentials = _runtimes[id]?.credentials;
     if (session == null || credentials == null) return;
-    final host = updatedHost ?? session.host;
+    final host = connectionHost(updatedHost ?? session.host);
     _update(
       id,
       (s) => Session(
@@ -2252,6 +2263,11 @@ class SessionController extends GetxController {
     Host host,
     SshCredentials credentials,
   ) async {
+    final effective = connectionHost(host);
+    if (!identical(effective, host)) {
+      host = effective;
+      _update(id, (s) => s.copyWith(host: effective));
+    }
     final cancellation = Completer<void>();
     final runtime = _runtimes[id];
     runtime?.connectionCancel = cancellation;
@@ -2278,23 +2294,53 @@ class SessionController extends GetxController {
         if (engine is! MoshEngine) {
           throw const SshEngineException('当前引擎不支持 Mosh');
         }
-        await _startStandaloneTerminal(
-          id,
-          runtime,
-          'Mosh 无法连接，请检查服务器 UDP 端口和防火墙',
-          (cols, rows) => (engine as MoshEngine).connectMosh(
-            host,
-            credentials,
-            verifyHostKey: (key) => _verifyHostKey(
-              id,
-              key,
-              connectionCancelled: () => cancellation.isCompleted,
+        // Cancel only the pending bootstrap. Never tear down a running terminal
+        // or retry authentication automatically when this preference changes.
+        var disabled = false;
+        final gate = _moshAllowed?.listen((allowed) {
+          if (allowed ||
+              cancellation.isCompleted ||
+              _find(id)?.phase.isBusy != true) {
+            return;
+          }
+          disabled = true;
+          cancellation.complete();
+          confirmHostKey(id, trust: false);
+        });
+        try {
+          await _startStandaloneTerminal(
+            id,
+            runtime,
+            'Mosh 无法连接，请检查服务器 UDP 端口和防火墙',
+            (cols, rows) => (engine as MoshEngine).connectMosh(
+              host,
+              credentials,
+              verifyHostKey: (key) => _verifyHostKey(
+                id,
+                key,
+                connectionCancelled: () => cancellation.isCompleted,
+              ),
+              cancelled: cancellation.future,
+              cols: cols,
+              rows: rows,
             ),
-            cancelled: cancellation.future,
-            cols: cols,
-            rows: rows,
-          ),
-        );
+          );
+        } finally {
+          await gate?.cancel();
+        }
+        if ((disabled || _moshAllowed?.value != true) &&
+            !_disposed &&
+            identical(runtime.connectionCancel, cancellation) &&
+            _find(id)?.phase != SessionPhase.ready) {
+          _update(
+            id,
+            (s) => s.copyWith(
+              host: host.withMoshAllowed(false),
+              phase: SessionPhase.failed,
+              error: 'Mosh 已关闭，请重新连接以使用 SSH',
+            ),
+          );
+        }
         return null;
       }
       if (host.isDesktop) {

@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show RxBool;
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
@@ -83,6 +86,10 @@ class _InMemoryKnownHosts implements KnownHostRepository {
 
 class _McpSshSession extends AgentSshFixture
     implements TerminalScreenSource, ServerStatusSource {
+  @override
+  String fingerprint(String text) =>
+      sha256.convert(utf8.encode(text)).toString();
+
   final _frames = StreamController<TerminalFrame>.broadcast();
   final written = <String>[];
 
@@ -258,6 +265,7 @@ void main() {
     late GatewayController gateways;
     late IdentityController identities;
     late McpServerController mcp;
+    late RemoteCodeTools code;
     late HttpClient client;
 
     const trustedHost = Host(
@@ -433,7 +441,9 @@ void main() {
       await hosts.savePassword('h-new', 'new-node-password');
       await hosts.savePassword('h-changed', 'changed-node-password');
 
+      code = RemoteCodeTools(RxBool(false), sessions)..onInit();
       mcp = McpServerController(
+        remoteCode: code,
         aiSettings: aiSettings,
         sessions: sessions,
         hosts: hosts,
@@ -442,6 +452,7 @@ void main() {
         knownHosts: knownHosts,
         serverFactory: const LocalMcpServerFactory(),
       );
+      mcp.onInit();
       await mcp.ready;
       client = HttpClient();
     });
@@ -451,6 +462,7 @@ void main() {
       await mcp.stopForExit();
       await sessions.closeAll();
       mcp.onClose();
+      code.onClose();
       sessions.onClose();
     });
 
@@ -732,6 +744,108 @@ void main() {
       expect(reused['reused'], isTrue);
       expect(reused['session_id'], sessionId);
       expect(sshEngine.connectCalls, beforeCalls);
+    });
+
+    test('MCP 实验工具实时刷新，按权限发现和调用，返回结构化结果且审计不含代码', () async {
+      await mcp.setEnabled(true);
+      final token = mcp.token.value!;
+      final port = mcp.boundPort.value!;
+      const path = "/repo/示例's.dart";
+      final shell = _McpSshSession()..files[path] = 'fixture_source = 1;\n';
+      sessions.sessions.add(
+        Session(
+          id: 'tab',
+          host: trustedHost,
+          phase: SessionPhase.ready,
+          engineSession: shell,
+        ),
+      );
+      Future<Set<String>> names() async {
+        final response = await _mcpCall(client, port, token, 'tools/list');
+        final tools = _asList(_asMap(response['result'])['tools']);
+        return tools.map((t) => _asMap(t)['name'] as String).toSet();
+      }
+
+      Future<Map<String, dynamic>> call(
+        String name,
+        Map<String, Object?> args,
+      ) => _mcpCall(
+        client,
+        port,
+        token,
+        'tools/call',
+        params: {
+          'name': name,
+          'arguments': {'session_id': 'tab', ...args},
+        },
+      );
+      const read = 'read_remote_code',
+          replace = 'replace_remote_code',
+          bash = 'run_remote_bash';
+      const readers = [read, 'find_remote_files', 'search_remote_code'];
+      final original = await names();
+      expect(original.intersection({...readers, replace, bash}), isEmpty);
+      expect(_isToolError(await call(read, {'path': path})), true);
+      expect(shell.reads, isEmpty);
+      await mcp.setAccessMode(McpAccessMode.readOnly);
+      code.enabled.value = true;
+      final limited = await names();
+      expect(limited, containsAll(readers));
+      expect(limited.intersection({replace, bash}), isEmpty);
+      for (final name in [replace, bash]) {
+        expect(_isToolError(await call(name, {})), true);
+        expect(mcp.auditLogs.first.status, McpAuditStatus.denied);
+      }
+      final result = await call(read, {'path': path});
+      final data = _asMap(_asMap(result['result'])['structuredContent']);
+      expect(data, jsonDecode(_toolText(result)));
+      expect(data['content'], shell.files[path]);
+      expect(data['session_id'], 'tab');
+      await mcp.setAccessMode(McpAccessMode.fullAccess);
+      expect(await names(), containsAll([...readers, replace, bash]));
+      final preview = {
+        'files': [
+          {'path': path, 'expected_sha256': data['sha256']},
+        ],
+        'edits': [
+          {'oldText': 'fixture_source = 1', 'newText': 'fixture_source = 2'},
+        ],
+      };
+      final dry = await call(replace, preview);
+      expect(_toolText(dry), contains('"dry_run":true'));
+      expect(shell.writes, isEmpty);
+      final applied = await call(replace, {...preview, 'dry_run': false});
+      expect(_isToolError(applied), false);
+      final file = _asMap(
+        _asList(_asMap(_asMap(applied['result'])['structuredContent'])['files'])
+            .single,
+      );
+      expect(shell.files[path], 'fixture_source = 2;\n');
+      final rollback = await call('rollback_remote_file', {
+        'path': path,
+        'backup_path': file['backup_path'],
+        'current_sha256': file['sha256'],
+        'backup_sha256': file['original_sha256'],
+      });
+      expect(_isToolError(rollback), false);
+      expect(shell.files[path], 'fixture_source = 1;\n');
+      expect(
+        mcp.auditLogs.map((log) => log.summary).join(),
+        isNot(contains('fixture_source')),
+      );
+      final started = Completer<AgentExecFixture>();
+      shell.onExec = started.complete;
+      final running = call(bash, {'cwd': '/repo', 'command': 'make'});
+      final handle = await started.future;
+      await mcp.setAccessMode(McpAccessMode.readOnly);
+      expect(_isToolError(await running), true);
+      expect(handle.cancels, 1);
+      code.enabled.value = false;
+      expect(
+        (await names()).intersection({...readers, replace, bash}),
+        isEmpty,
+      );
+      expect(_isToolError(await call(read, {'path': path})), true);
     });
 
     test('完全放行与只读模式隔离、配置编辑+备份+校验+回滚、脱敏和令牌轮换', () async {

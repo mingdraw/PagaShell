@@ -155,6 +155,10 @@ class Host implements NamedEntry {
   String get connectionLabel => moshEnabled ? 'Mosh' : serviceType.label;
   String get protocolSearchTerms => moshEnabled ? 'ssh mosh' : serviceType.name;
   bool get supportsSshChannels => isSsh && !moshEnabled;
+
+  /// Runtime projection only. The saved service keeps its own UDP settings.
+  Host withMoshAllowed(bool allowed) =>
+      moshEnabled && !allowed ? copyWith(moshEnabled: false) : this;
   bool get isDesktop => isRdp || isVnc;
   final String rdpDomain;
 
