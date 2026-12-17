@@ -28,6 +28,8 @@ class HostSearchIndex<T extends HostSearchEntry> {
   List<T> _all = const [];
   List<T> _matches = const [];
   String _lastQuery = '';
+  RegExp? _pattern;
+  RegExp? get pattern => _pattern;
   Set<String> _recent = const {};
   Set<String> _connected = const {};
 
@@ -91,9 +93,14 @@ class HostSearchIndex<T extends HostSearchEntry> {
     Set<String> connectedIds = const {},
   }) {
     _updateHosts(sorted, recentIds, connectedIds);
-    if (terms.isEmpty) return _all;
+    if (terms.isEmpty) {
+      _lastQuery = '';
+      _pattern = null;
+      return _all;
+    }
     final query = terms.join(' ');
     if (query == _lastQuery) return _matches;
+    _pattern = connectionSearchPattern(terms);
     // 末尾追加时只核对上轮命中的服务，从被续写的词或第一个新词开始。
     var source = _all;
     if (_lastQuery.isNotEmpty && query.startsWith(_lastQuery)) {
@@ -112,6 +119,72 @@ class HostSearchIndex<T extends HostSearchEntry> {
     }
     return _matches = matches;
   }
+}
+
+RegExp connectionSearchPattern(List<String> terms) => RegExp(
+  (terms.toList()..sort((a, b) => b.length.compareTo(a.length)))
+      .map(RegExp.escape)
+      .join('|'),
+  caseSensitive: false,
+  unicode: true,
+);
+
+/// 只为可见的搜索结果截取备注，给命中词留出位置，避免长备注把它挤到行尾。
+String hostSearchDetail(Host host, RegExp? pattern, {String? fallback}) {
+  final note = host.note;
+  final match = note.isEmpty ? null : pattern?.firstMatch(note);
+  if (match == null) return fallback ?? host.address;
+  final before = note
+      .substring(0, match.start)
+      .characters
+      .takeLast(6)
+      .toString();
+  final after = note.substring(match.end).characters.take(14).toString();
+  final excerpt = [
+    if (before.length < match.start) '…',
+    before,
+    match[0]!,
+    after,
+    if (match.end + after.length < note.length) '…',
+  ].join().replaceAll(HostSearchIndex._space, ' ').trim();
+  return '$excerpt · ${host.address}';
+}
+
+Text connectionMatchText(
+  String text,
+  RegExp? pattern,
+  TextStyle style, {
+  Color? matchColor,
+}) {
+  final spans = <InlineSpan>[];
+  var start = 0;
+  for (final match in pattern?.allMatches(text) ?? const <RegExpMatch>[]) {
+    if (start < match.start) {
+      spans.add(TextSpan(text: text.substring(start, match.start)));
+    }
+    spans.add(
+      TextSpan(
+        text: match[0],
+        style: TextStyle(fontWeight: FontWeight.w700, color: matchColor),
+      ),
+    );
+    start = match.end;
+  }
+  if (spans.isEmpty) {
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: style,
+    );
+  }
+  if (start < text.length) spans.add(TextSpan(text: text.substring(start)));
+  return Text.rich(
+    TextSpan(children: spans),
+    style: style,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+  );
 }
 
 String connectionShortcutHint(Host? host, bool isMac) {

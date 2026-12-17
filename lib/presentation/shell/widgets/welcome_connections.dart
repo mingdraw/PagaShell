@@ -16,6 +16,7 @@ import '../../components/app_menu.dart';
 import '../../dashboard/dashboard_icon_well.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../hosts/host_tag_pill.dart';
+import '../../hosts/host_tooltip.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
 
@@ -380,9 +381,8 @@ class _HostDetails extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
     final colors = theme.colorScheme;
-    return shadcn.Tooltip(
-      tooltip: (_) =>
-          shadcn.TooltipContainer(child: Text('${host.name}\n${host.address}')),
+    return HostTooltip(
+      host: host,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.start,

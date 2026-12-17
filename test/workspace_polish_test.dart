@@ -112,7 +112,14 @@ void main() {
 
     expect(find.byKey(const ValueKey('host-quick-edit-h1')), findsOneWidget);
     expect(find.byKey(const ValueKey('host-quick-sftp-h1')), findsOneWidget);
-    expect(find.text('deploy@10.0.0.10'), findsNothing);
+    // 地址只在悬浮提示中显示，服务行本身保持单行。
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('sidebar-host-row-h1')),
+        matching: find.text('deploy@10.0.0.10'),
+      ),
+      findsNothing,
+    );
     // 悬停出现快捷操作按钮时，行内标签胶囊保持可见并自适应缩容，不发生溢出。
     expect(tags, findsOneWidget);
 

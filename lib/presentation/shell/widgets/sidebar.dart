@@ -47,11 +47,13 @@ import '../../folders/folder_dialogs.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../hosts/host_labels_quick_dialog.dart';
 import '../../hosts/host_tag_pill.dart';
+import '../../hosts/host_tooltip.dart';
 import '../../identities/identity_edit_dialog.dart';
 import '../../identities/public_key_deploy_dialog.dart';
 import '../../navigation/app_notice.dart';
 import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
+import '../connection_search.dart';
 import 'host_tree_drag.dart';
 
 part 'sidebar_search.dart';
@@ -567,7 +569,7 @@ class SidebarStateView extends State<Sidebar> {
     final matches = _searchHits = _lookupSearch(terms);
     final hits = matches.hits;
     if (hits.isEmpty) return _EmptyHint(text: '没有匹配的结果'.tr);
-    final pattern = _searchPattern(terms);
+    final pattern = connectionSearchPattern(terms);
     return ListView.builder(
       key: const ValueKey('sidebar-search-results'),
       controller: _searchScroll,
@@ -600,6 +602,9 @@ class SidebarStateView extends State<Sidebar> {
         }
         final index = matches.indexAt(slot);
         final hit = hits[index];
+        final detail = hit.host == null
+            ? hit.detail
+            : hostSearchDetail(hit.host!, pattern, fallback: hit.detail);
         final key = ValueKey((hit.section, hit.identity?.id ?? hit.host!.id));
         return AppIndexedSelection(
           key: key,
@@ -609,7 +614,7 @@ class SidebarStateView extends State<Sidebar> {
           builder: (_, selected) {
             final display = (
               pattern: pattern,
-              detail: hit.detail,
+              detail: detail,
               selected: selected,
             );
             if (hit.identity case final identity?) {
@@ -1391,7 +1396,7 @@ class _IdentityTileState extends State<_IdentityTile> {
     ];
 
     final search = widget.search;
-    final titleText = _sidebarMatchText(
+    final titleText = connectionMatchText(
       identity.name,
       search?.pattern,
       const TextStyle(fontSize: 13),
@@ -1721,10 +1726,13 @@ class _HostTileState extends State<_HostTile> {
       color: AppTheme.hostIconColor(context, host),
     );
     final search = widget.search;
-    final titleText = _sidebarMatchText(
-      host.name,
-      search?.pattern,
-      const TextStyle(fontSize: 13),
+    final titleText = HostTooltip(
+      host: host,
+      child: connectionMatchText(
+        host.name,
+        search?.pattern,
+        const TextStyle(fontSize: 13),
+      ),
     );
 
     Widget buildHostTitle({

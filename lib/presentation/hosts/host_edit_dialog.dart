@@ -279,6 +279,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _gatewayId = _isPage ? null : h?.gatewayId;
     _advancedExpanded =
         _isMosh ||
+        _note.text.trim().isNotEmpty ||
         _gatewayId != null ||
         _tags.chips.isNotEmpty ||
         (_colorValue ?? 0) != 0 ||
@@ -873,12 +874,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     ),
                 ],
                 const SizedBox(height: 12),
-                AppTextFormField(
-                  key: const ValueKey('host-note'),
-                  controller: _note,
-                  decoration: AppInputDecoration(labelText: '备注'.tr),
-                ),
                 if (widget.gateway) ...[
+                  _noteField(),
                   const SizedBox(height: 12),
                   if (_isPage)
                     Align(
@@ -895,7 +892,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
                   else
                     _parentGatewayField(),
                 ] else ...[
-                  const SizedBox(height: 12),
                   shadcn.GhostButton(
                     key: const ValueKey('host-advanced-toggle'),
                     onPressed: () =>
@@ -929,6 +925,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
                     _tagsField(),
                     const SizedBox(height: 12),
                     _colorField(),
+                    const SizedBox(height: 12),
+                    _noteField(),
                     if (_supportsGateway) ...[
                       const SizedBox(height: 12),
                       _gatewayField(),
@@ -996,6 +994,12 @@ class _HostEditDialogState extends State<HostEditDialog> {
       ),
     );
   }
+
+  Widget _noteField() => AppTextFormField(
+    key: const ValueKey('host-note'),
+    controller: _note,
+    decoration: AppInputDecoration(labelText: '备注'.tr),
+  );
 
   Widget _moshOptions() {
     final colors = shadcn.Theme.of(context).colorScheme;

@@ -305,10 +305,11 @@ void main() {
     await tester.tap(advanced);
     await tester.pumpAndSettle();
     final toggle = find.byKey(const ValueKey('host-mosh-enabled'));
-    await tester.ensureVisible(toggle);
+    // 窄窗口下标题和徽章会换行，居中显示整行，避免顶部裁掉标题。
+    await Scrollable.ensureVisible(tester.element(toggle), alignment: 0.5);
     await tester.pumpAndSettle();
     expect(find.text('Enable Mosh').hitTestable(), findsOneWidget);
-    expect(find.text('Experimental'), findsOneWidget);
+    expect(find.text('Experimental').hitTestable(), findsOneWidget);
     expect(toggle.hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
     await capture(tester, 'mosh-english');
@@ -562,8 +563,16 @@ void main() {
     expect(find.text('Service type'), findsOneWidget);
     expect(find.text('Save').hitTestable(), findsOneWidget);
     await capture(tester, 'rdp-service-english-top');
-    await tester.ensureVisible(find.byKey(const ValueKey('host-note')));
+    final note = find.byKey(const ValueKey('host-note'));
+    final advanced = find.byKey(const ValueKey('host-advanced-toggle'));
+    expect(note, findsNothing);
+    await tester.ensureVisible(advanced);
     await tester.pumpAndSettle();
+    await tester.tap(advanced);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(note);
+    await tester.pumpAndSettle();
+    expect(note.hitTestable(), findsOneWidget);
     expect(find.text('Save').hitTestable(), findsOneWidget);
     expect(find.text('Cancel').hitTestable(), findsOneWidget);
     await capture(tester, 'rdp-service-english-bottom');

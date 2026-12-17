@@ -642,6 +642,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
       Widget title, {
       Color? color,
       String? subtitle,
+      RegExp? pattern,
       Widget? trailing,
     }) => AppListRow(
       key: ValueKey(key),
@@ -654,11 +655,11 @@ class _CommandPaletteState extends State<_CommandPalette> {
           ? null
           : Padding(
               padding: const EdgeInsets.only(top: 4),
-              child: Text(
+              child: connectionMatchText(
                 subtitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+                pattern,
+                TextStyle(fontSize: 11, color: colors.mutedForeground),
+                matchColor: colors.foreground,
               ),
             ),
       trailing: trailing,
@@ -701,7 +702,8 @@ class _CommandPaletteState extends State<_CommandPalette> {
             ],
           ),
           color: AppTheme.hostIconColor(context, host),
-          subtitle: host.address,
+          subtitle: hostSearchDetail(host, _search.pattern),
+          pattern: _search.pattern,
           trailing: entry.actions,
         );
       case _TabPaletteEntry(:final tab, :final session):

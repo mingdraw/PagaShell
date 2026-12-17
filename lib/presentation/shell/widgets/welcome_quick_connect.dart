@@ -605,15 +605,15 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           ),
           subtitle: host == null
               ? null
-              : Text(
-                  host.address,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.typography.mono.copyWith(
+              : connectionMatchText(
+                  hostSearchDetail(host, _search.pattern),
+                  _search.pattern,
+                  theme.typography.mono.copyWith(
                     fontSize: 11.5,
                     height: 1.4,
                     color: muted,
                   ),
+                  matchColor: theme.colorScheme.foreground,
                 ),
           trailing: host == null
               ? null

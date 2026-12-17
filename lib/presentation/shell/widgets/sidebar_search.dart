@@ -103,7 +103,6 @@ List<_SearchDocument> _hostDocuments(
       host.address,
       if (via != null) '经由 @gateway'.trParams({'gateway': via}),
       if (host.tags.isNotEmpty) host.tags.join(', '),
-      if (host.note.isNotEmpty) host.note,
     ].join(' · ');
     final typeLabel = section == SidebarSection.gateways
         ? host.gatewayType.label
@@ -111,7 +110,8 @@ List<_SearchDocument> _hostDocuments(
     documents.add((
       section: section,
       detail: detail,
-      text: '${host.searchText} ${host.port} $detail $typeLabel'.toLowerCase(),
+      text: '${host.searchText} ${host.port} $detail ${host.note} $typeLabel'
+          .toLowerCase(),
       host: host,
       identity: null,
     ));
@@ -150,61 +150,15 @@ List<_SearchDocument> _identityDocuments(IdentityTreeSnapshot tree) {
   return documents;
 }
 
-RegExp _searchPattern(List<String> terms) => RegExp(
-  (terms.toList()..sort((a, b) => b.length.compareTo(a.length)))
-      .map(RegExp.escape)
-      .join('|'),
-  caseSensitive: false,
-);
-
-Widget _sidebarMatchText(String text, RegExp? pattern, TextStyle style) {
-  if (pattern == null) {
-    return Text(
-      text,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: style,
-    );
-  }
-  final spans = <InlineSpan>[];
-  var start = 0;
-  for (final match in pattern.allMatches(text)) {
-    if (start < match.start) {
-      spans.add(TextSpan(text: text.substring(start, match.start)));
-    }
-    spans.add(
-      TextSpan(
-        text: match[0],
-        style: const TextStyle(fontWeight: FontWeight.w700),
-      ),
-    );
-    start = match.end;
-  }
-  if (spans.isEmpty) {
-    return Text(
-      text,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: style,
-    );
-  }
-  if (start < text.length) spans.add(TextSpan(text: text.substring(start)));
-  return Text.rich(
-    TextSpan(children: spans),
-    style: style,
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-  );
-}
-
 Widget? _searchSubtitle(BuildContext context, _SearchDisplay? search) =>
     search == null
     ? null
-    : _sidebarMatchText(
+    : connectionMatchText(
         search.detail,
         search.pattern,
         TextStyle(
           fontSize: 11,
           color: shadcn.Theme.of(context).colorScheme.mutedForeground,
         ),
+        matchColor: shadcn.Theme.of(context).colorScheme.foreground,
       );

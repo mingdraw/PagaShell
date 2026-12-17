@@ -372,6 +372,12 @@ abstract final class AppTheme {
   static const double agentResizeWidth = 5;
   static const Duration sidebarTransitionDuration = Duration(milliseconds: 220);
   static const double sidebarItemHeight = 34;
+  static const double hostTooltipMaxWidth = 320;
+  static const hostTooltipTheme = shadcn.TooltipTheme(
+    backgroundColor: Color(0xFF34363B),
+    padding: EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+    borderRadius: BorderRadius.all(Radius.circular(6)),
+  );
   static const double sidebarIconSize = 16;
   static const double sidebarSearchFontSize = 12;
   static const double sidebarSearchIconSize = 13;
