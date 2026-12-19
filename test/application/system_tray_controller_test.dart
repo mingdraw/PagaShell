@@ -206,6 +206,9 @@ class _FakeMcpFactory implements McpServerFactory {
   _FakeMcpHandle? lastHandle;
 
   @override
+  Future<void> changePort(int port, Future<void> Function() save) => save();
+
+  @override
   Future<McpServerHandle> start({
     required int port,
     required String token,

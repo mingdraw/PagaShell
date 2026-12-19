@@ -161,15 +161,30 @@ class McpPromptResult {
   };
 }
 
+/// 单个客户端的会话有效期。同一授权可同时有多个独立会话。
+abstract interface class McpToolSession {
+  bool get active;
+
+  /// 会话结束时同步通知。返回的函数用于在操作完成时取消订阅。
+  void Function() onClose(void Function() listener);
+}
+
 /// MCP 业务能力委派接口：将协议传输层与 PagaShell 会话/运维执行解耦。
 abstract interface class McpServerDelegate {
   String get serverName;
   String get serverVersion;
   String get instructions;
 
+  /// 撤销本次授权下尚未执行的代码操作，含排队中和等待确认的请求。
+  void invalidatePendingCodeRequests();
+
   List<McpToolDefinition> listTools();
 
-  Future<McpToolResult> callTool(String name, Map<String, dynamic> arguments);
+  Future<McpToolResult> callTool(
+    String name,
+    Map<String, dynamic> arguments, {
+    McpToolSession? clientSession,
+  });
 
   List<McpResourceDefinition> listResources();
 
@@ -183,7 +198,7 @@ abstract interface class McpServerDelegate {
   );
 }
 
-/// 已启动的本地 MCP HTTP 服务句柄。
+/// 同一个回环监听器上的一份授权。会话、通知和工具均按授权隔离。
 abstract interface class McpServerHandle {
   int get port;
   int get activeSessionCount;
@@ -194,10 +209,22 @@ abstract interface class McpServerHandle {
   Future<void> close();
 }
 
-/// 启动本地 MCP HTTP 服务的工厂接口（基础设施层实现，应用层仅依赖此抽象）。
+/// 每个实例只管理一个回环监听器。最后一份授权关闭时释放端口。
 abstract interface class McpServerFactory {
   Future<McpServerHandle> start({
     required int port,
+    required String token,
+    required McpServerDelegate delegate,
+  });
+
+  /// 新端口绑定成功后才保存配置。绑定或保存失败时保留原监听。
+  Future<void> changePort(int port, Future<void> Function() save);
+}
+
+/// 项目只需要共用地址和注册自己的工具，不接触运维令牌或执行器。
+abstract interface class ProjectMcpHost {
+  String get endpointUrl;
+  Future<McpServerHandle> registerProject({
     required String token,
     required McpServerDelegate delegate,
   });

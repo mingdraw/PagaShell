@@ -22,6 +22,7 @@ import '../domain/window/app_window.dart';
 import '../infrastructure/db/app_database.dart';
 import '../infrastructure/db/drift_agent_conversation_repository.dart';
 import '../infrastructure/db/drift_ai_settings_repository.dart';
+import '../infrastructure/db/drift_code_project_repository.dart';
 import '../infrastructure/db/drift_configuration_repository.dart';
 import '../infrastructure/db/drift_folder_repository.dart';
 import '../infrastructure/db/drift_host_repository.dart';
@@ -67,6 +68,7 @@ import 'identities/public_key_deploy_controller.dart';
 import 'mcp/mcp_server_controller.dart';
 import 'network/app_connect.dart';
 import 'network/app_proxy_resolver.dart';
+import 'projects/code_projects_controller.dart';
 import 'proxy/global_dynamic_proxy_controller.dart';
 import 'session/recording_library.dart';
 import 'session/session_controller.dart';
@@ -312,17 +314,6 @@ class AppBinding extends Bindings {
       RemoteCodeTools(settings.experimentalRemoteCode, sessions),
       permanent: true,
     );
-    Get.lazyPut<AgentController>(
-      () => AgentController(
-        remoteCode: remoteCode,
-        connect: Get.find<GetConnect>(tag: 'ai'),
-        settings: aiSettings,
-        secretStore: secretStore,
-        sessions: sessions,
-        conversations: DriftAgentConversationRepository(db, secretStore),
-      ),
-      fenix: true,
-    );
     final hosts = Get.put<HostController>(
       HostController(
         repository: hostRepository,
@@ -424,9 +415,31 @@ class AppBinding extends Bindings {
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: const LocalMcpServerFactory(),
+        serverFactory: LocalMcpServerFactory(),
       ),
       permanent: true,
+    );
+    final codeProjects = Get.put(
+      CodeProjectsController(
+        enabled: settings.experimentalRemoteCode,
+        sessions: sessions,
+        repository: DriftCodeProjectRepository(db),
+        secrets: secretStore,
+        mcp: mcpServer,
+      ),
+      permanent: true,
+    );
+    Get.lazyPut<AgentController>(
+      () => AgentController(
+        projects: codeProjects,
+        remoteCode: remoteCode,
+        connect: Get.find<GetConnect>(tag: 'ai'),
+        settings: aiSettings,
+        secretStore: secretStore,
+        sessions: sessions,
+        conversations: DriftAgentConversationRepository(db, secretStore),
+      ),
+      fenix: true,
     );
     final SystemTray systemTray = NativeSystemTray();
     Get.put<SystemTray>(systemTray, permanent: true);
@@ -436,6 +449,7 @@ class AppBinding extends Bindings {
         settings: settings,
         sessions: sessions,
         mcp: mcpServer,
+        codeProjects: codeProjects,
         globalProxy: globalProxy,
         globalForward: globalForward,
         x11: x11,

@@ -203,9 +203,16 @@ abstract final class AgentApiCodec {
     List<Map<String, Object>> chat,
     List<Map<String, Object>> anthropic,
   })
-  _declarations(List<Map<String, Object>> source) => (
+  _declarations(List<Map<String, Object>> source, {bool project = false}) => (
     responses: _toolList([
-      for (final tool in source) {'type': 'function', ...tool},
+      for (final tool in source)
+        {
+          'type': 'function',
+          ...tool,
+          // Range, symbol and patch inputs use mutually exclusive optional
+          // fields. PagaCode validates each submitted combination itself.
+          if (project) 'strict': false,
+        },
     ]),
     chat: _toolList([
       for (final tool in source) {'type': 'function', 'function': tool},
@@ -230,6 +237,7 @@ abstract final class AgentApiCodec {
     String? anthropicScope,
     bool stream = false,
     bool remoteCode = false,
+    List<Map<String, Object>>? projectTools,
   }) {
     if (model.format == AiApiFormat.gemini) {
       return _GeminiCodec.request(
@@ -237,9 +245,14 @@ abstract final class AgentApiCodec {
         turns,
         geminiScope(model),
         remoteCode,
+        projectTools,
       );
     }
-    final declarations = remoteCode ? _development : _standard;
+    final declarations = projectTools != null
+        ? _declarations(projectTools, project: true)
+        : remoteCode
+        ? _development
+        : _standard;
     if (model.format == AiApiFormat.openaiResponses) {
       return {
         'model': model.model,

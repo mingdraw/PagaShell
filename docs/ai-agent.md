@@ -53,7 +53,7 @@ PagaShell 内置纯本地 **MCP Streamable HTTP** 服务，允许本机的 **Ope
 ### 启用与接入
 
 1. 打开「设置 → AI」，下滑至 **本地 MCP 服务** 区域（无需先配置第三方模型 API Key）。
-2. 开启「启用本地 MCP 服务」（默认关闭）。服务仅监听 `http://127.0.0.1:<端口>/mcp`（默认端口 `47321`），并自动生成高熵 Bearer 令牌存入本机凭据保险库/钥匙串。
+2. 开启「启用运维 MCP」（默认关闭）。服务仅监听 `http://127.0.0.1:<端口>/mcp`（默认端口 `47321`），并自动生成高熵 Bearer 令牌存入本机凭据保险库/钥匙串。只需要项目工具时，请直接在[远端代码开发标签](remote-code-projects.md)中启用项目 MCP。
 3. 点击「复制 Codex 配置」，粘贴到 `~/.codex/config.toml`：
 
 ```toml
@@ -76,9 +76,19 @@ http_headers = { "Authorization" = "Bearer <token>" }
   - **Resources**：`pagashell://sessions`、`pagashell://hosts`、`pagashell://skills/<id>`。
   - **Prompts**：内置运维手册对应的 `ops_<skill_id>` 提示词模板。
 
-## SSH 远端开发
+## 远端代码开发
 
-「设置 → 实验性 → SSH 远端开发」默认开启。该开关不会自动启动 MCP 或更改 MCP 权限。项目和编译工具链留在远端，无需同步工作目录。文件操作使用远端 POSIX 命令，搜索与查找通过 SSH 临时运行 Python 3.7+ 标准库脚本，命令执行使用远端 `/bin/bash`。无需安装常驻进程。
+「设置 → 实验性 → 远端代码开发」统一控制 PagaCode 项目和普通 SSH 终端的开发工具。没有保存过选择时默认开启，升级保留原开关状态。启用时不自动连接项目、启动 MCP 或改变访问权限。
+
+### 引用 PagaCode 项目
+
+在 Windows、macOS 或 Linux 远端安装 [PagaCode](https://github.com/mingdraw/PagaCode) 并登记目录。Windows 可使用 OpenSSH Server 与 `pagacode.exe`，项目工具无需 Bash 或 Python。从顶栏或 Agent 输入框的代码图标打开「远端代码开发」标签。连接后点击「在 Agent 中引用」，工具和返回内容仅限当前项目的授权范围。项目对话临时保存在内存中，退出项目时清空。
+
+外部 harness 可在项目卡片中独立启用「项目 MCP」。项目和运维共用同一个 `/mcp` 地址，默认 `http://127.0.0.1:47321/mcp`。每个令牌只对应一份授权。仅启用项目时，客户端无法调用运维工具。请参阅[部署、授权与调用示例](remote-code-projects.md)。
+
+### 普通 SSH 终端工具
+
+在具备 POSIX 环境的主机上，也可直接引用终端使用下面五项工具。文件操作使用远端 POSIX 命令，搜索与查找通过 SSH 临时运行 Python 3.7+ 标准库脚本，命令执行使用远端 `/bin/bash`。无需安装常驻进程。
 
 在「设置 → AI」可查看本地 MCP 服务是否运行，以及外部工具的代码访问权限。内置 Agent 可点击输入框里的「引用 SSH 终端」，也可通过 `@` 引用普通 SSH 终端。输入框显示当前草稿已引用的 SSH 终端数量。
 
@@ -134,7 +144,7 @@ http_headers = { "Authorization" = "Bearer <token>" }
 - 搜索默认跳过常见构建目录，可用 `include_generated: true` 纳入。跳过符号链接、已知凭据路径和无法解码的文本。出现 `skipped` 或 `incomplete` 时，请检查编码或缩小目录范围，不能据此断定全项目没有匹配。
 - 内置 Agent 与 MCP 复用按连接隔离的本机内存缓存，预算约 12 MiB，最多 96 项。文件可直接复用 5 秒，查询结果可复用 30 秒，`refresh: true` 可强制核实。文件快照在 2 分钟内可通过原始字节的 SHA-256 复核。关闭开关或断开连接会清理相应缓存，写入和运行命令时也会使旧快照失效。
 - 先预检整批内容，再逐文件校验当前摘要、备份并写入。批次中途失败时，请查阅 `applied`、`files` 与 `failed_path`，已写入的文件不会自动回退。内置 Agent 可点击变更卡回滚。MCP 可调用 `rollback_remote_file`，传入 `path`，将返回的 `sha256` 填入 `current_sha256`，将 `original_sha256` 填入 `backup_sha256` 并附上 `backup_path`。撤销新文件时省略两个备份参数。
-- 关闭功能会拒绝新的开发工具请求，并尝试取消查询与 Bash。已发出的写入或远端子进程仍可能完成。这个开关只控制上述五个工具，原有 SSH 运维工具仍按各自权限工作。
+- 关闭实验开关会断开 PagaCode 项目、撤销项目 MCP 授权，拒绝新的终端开发工具请求，并尝试取消查询与 Bash。已发出的写入或远端子进程仍可能完成。原有 SSH 运维工具仍按各自权限工作。
 - 缓存不写磁盘。所选代码片段、差异和日志会返回给调用方，内置 Agent 的上下文也会按原有机制进入本机加密历史。请只向获准访问项目的模型和客户端开放，避免在参数或命令中写入密钥。
 
 <details>

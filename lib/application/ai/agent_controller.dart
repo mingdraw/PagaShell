@@ -10,11 +10,14 @@ import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/ai_model.dart';
 import '../../domain/ai/command_classifier.dart';
+import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/agent_conversation_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/vault/secret_store.dart';
 import '../network/app_connect.dart';
+import '../projects/code_projects_controller.dart';
+import '../projects/project_client.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import 'agent_api_codec.dart';
@@ -103,6 +106,7 @@ class AgentController extends GetxController {
     required this._sessions,
     required this._conversations,
     this._remoteCode,
+    this.projects,
   });
 
   final GetConnect _connect;
@@ -111,6 +115,32 @@ class AgentController extends GetxController {
   final SessionController _sessions;
   final AgentConversationRepository _conversations;
   final RemoteCodeTools? _remoteCode;
+  final CodeProjectsController? projects;
+  final _project = Rxn<ProjectClient>();
+  ProjectClient? get project => _project.value;
+  Worker watchProject(void Function() callback) =>
+      ever(_project, (_) => callback());
+  Worker? _projectWorker;
+  String? _projectProvider;
+
+  /// Project conversations are isolated from saved chats and SSH references.
+  bool selectProject(ProjectClient? client) {
+    if (busy.value || isClosed) return false;
+    if (client != null &&
+        (!client.connected ||
+            !identical(projects?.clients[client.target.id], client))) {
+      return false;
+    }
+    if (identical(client, project)) return true;
+    clear();
+    _project.value = client;
+    final api = currentModel;
+    _projectProvider = client == null || api == null
+        ? null
+        : _providerScope(api);
+    return true;
+  }
+
   Worker? _codeWorker;
   bool get remoteCodeEnabled => _remoteCode?.enabled.value == true;
   bool supportsRemoteCode(Session session) =>
@@ -154,6 +184,16 @@ class AgentController extends GetxController {
     super.onInit();
     unawaited(loadConversations());
     _settingsWorker = ever(_settings.state, (_) => _syncApi());
+    if (projects case final workspace?) {
+      _projectWorker = ever(workspace.clients, (_) {
+        final client = project;
+        if (client != null &&
+            !identical(workspace.clients[client.target.id], client)) {
+          clear();
+          error.value = '远端项目连接已结束，临时对话已清空';
+        }
+      });
+    }
     if (_remoteCode case final code?) {
       _codeWorker = ever(code.enabled, (enabled) {
         if (!enabled && _tools.codeActive) {
@@ -326,6 +366,12 @@ class AgentController extends GetxController {
     _syncModes();
     final api = _settings.state.value.apiConfig;
     final scope = api == null ? null : _providerScope(api);
+    if (project != null &&
+        _projectProvider != null &&
+        scope != _projectProvider) {
+      clear();
+      error.value = '模型服务已变更，请重新引用远端项目';
+    }
     if (_api.scope != scope) {
       _api.scope = scope;
       _api.lastModelId = api?.model;
@@ -370,7 +416,7 @@ class AgentController extends GetxController {
   );
 
   bool canReferenceSession(Session session) =>
-      _selectable(_boundSession(session));
+      project == null && _selectable(_boundSession(session));
 
   /// 当前草稿的关联。发送后使用独立快照，编辑下一条草稿不改变运行目标。
   void setReferencedSessions(Iterable<Session> sessions) {
@@ -491,6 +537,15 @@ class AgentController extends GetxController {
       }
       final model = request.model ?? currentModel;
       if (model == null) throw const AgentApiException('请先在设置中配置 AI API');
+      final client = project;
+      if (client != null) {
+        _projectProvider ??= _providerScope(model);
+        if (!client.connected ||
+            targets.isNotEmpty ||
+            _projectProvider != _providerScope(model)) {
+          throw const AgentApiException('远端项目不可用，请重新引用');
+        }
+      }
       final mode = request.accessMode ?? accessMode.value;
       _conversationModel = model.model;
       final effort = model.format == AiApiFormat.gemini
@@ -513,7 +568,19 @@ class AgentController extends GetxController {
       _trimHistory(turns);
       if (!_live(generation)) return;
       final capabilities = _api.modelDetails[_capabilityScope(model)];
-      final system = request.system ??= _system(targets, mode, labels);
+      final system = request.system ??= client == null
+          ? _system(targets, mode, labels)
+          : _projectSystem;
+      final projectTools = client == null
+          ? null
+          : <Map<String, Object>>[
+              for (final tool in client.capabilities.definitions)
+                {
+                  'name': tool.name,
+                  'description': tool.description,
+                  'parameters': tool.inputSchema,
+                },
+            ];
       final anthropicScope = request.anthropicScope ??=
           '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
       for (var step = 0; step < maxToolSteps; step++) {
@@ -529,6 +596,7 @@ class AgentController extends GetxController {
           effort: effort,
           capabilities: capabilities,
           anthropicScope: anthropicScope,
+          projectTools: projectTools,
           onDelta: preview.add,
         );
         if (!_live(generation)) return;
@@ -590,6 +658,7 @@ class AgentController extends GetxController {
   void rejectCommand(AgentCommandProposal proposal) => _rejectCommand(proposal);
 
   void stop() {
+    project?.cancelApproval(ProjectCaller.agent);
     final active = _queue.active;
     final wasBusy = busy.value || active != null;
     _discardContinuation();
@@ -625,6 +694,8 @@ class AgentController extends GetxController {
     _cancelHistoryOpen();
     currentConversationId.value = null;
     _conversationModel = null;
+    _project.value = null;
+    _projectProvider = null;
     selectedSessions.clear();
     entries.clear();
     _setHistory([]);
@@ -637,6 +708,7 @@ class AgentController extends GetxController {
   @override
   void onClose() {
     _codeWorker?.dispose();
+    _projectWorker?.dispose();
     _settingsWorker?.dispose();
     _sessionsWorker?.dispose();
     stop();

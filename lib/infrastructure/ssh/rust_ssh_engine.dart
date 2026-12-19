@@ -16,6 +16,7 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/entities/small_text_file.dart';
+import '../../domain/projects/code_project.dart';
 import '../../domain/proxy/dynamic_proxy_engine.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
@@ -45,6 +46,7 @@ import '../../src/rust/api/desktop.dart' as desktop;
 import '../../src/rust/api/docker.dart' as docker;
 import '../../src/rust/api/firewall.dart' as firewall;
 import '../../src/rust/api/network_ports.dart' as network_ports;
+import '../../src/rust/api/paga_code.dart' as paga_code;
 import '../../src/rust/api/page.dart' as page;
 import '../../src/rust/api/proxy.dart' as proxy;
 import '../../src/rust/api/ssh.dart' as rust;
@@ -1585,6 +1587,23 @@ class _RustSshExecHandle implements SshExecHandle {
   }();
 }
 
+class _RustPagaCodeChannel implements PagaCodeChannel {
+  _RustPagaCodeChannel(this._session, this._connection);
+  final int _session;
+  final int _connection;
+
+  @override
+  Future<String> exchange(String frame) => paga_code.pagaCodeRequest(
+    sessionId: _session,
+    connectionId: _connection,
+    frame: frame,
+  );
+
+  @override
+  Future<void> close() =>
+      paga_code.pagaCodeClose(sessionId: _session, connectionId: _connection);
+}
+
 class _RustEngineSession
     with RustTerminalRecorder
     implements
@@ -1596,6 +1615,7 @@ class _RustEngineSession
         ServerStatusSource,
         ServerProfileSource,
         SshExecSource,
+        PagaCodeSource,
         RemoteCodeQuerySource,
         RemoteFileOpsSource,
         CrontabSource,
@@ -1622,6 +1642,13 @@ class _RustEngineSession
   bool get recordsSsh => true;
 
   static int _nextExecId = 0;
+
+  @override
+  Future<PagaCodeChannel> openPagaCode() async {
+    if (_closed) throw const SshEngineException('终端已关闭');
+    final id = await paga_code.pagaCodeOpen(sessionId: _sessionId);
+    return _RustPagaCodeChannel(_sessionId, id);
+  }
 
   @override
   SshExecHandle startExec(String command, {required int timeoutSecs}) {

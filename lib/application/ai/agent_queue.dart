@@ -53,6 +53,12 @@ extension _AgentQueueOperations on AgentController {
   }) {
     final text = input.trim();
     if (text.isEmpty || isClosed) return Future<void>.value();
+    if (project != null &&
+        (!project!.connected ||
+            (referencedSessions ?? selectedSessions).isNotEmpty)) {
+      error.value = '远端项目不可用，请重新引用';
+      return Future<void>.value();
+    }
     if (text.length > 20000) {
       error.value = '消息过长，请缩短后发送';
       return Future<void>.value();

@@ -6,6 +6,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
+import '../../application/projects/code_projects_controller.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../components/app_copy_button.dart';
@@ -36,6 +37,9 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
   bool _auditExpanded = false;
   int _syncedPort = McpServerConfig.defaultPort;
   String? _portError;
+  int get _projectCount => Get.isRegistered<CodeProjectsController>()
+      ? Get.find<CodeProjectsController>().serving.length
+      : 0;
 
   @override
   void initState() {
@@ -64,7 +68,11 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
     try {
       await _mcp.setEnabled(enabled);
       if (!mounted) return;
-      AppNotice.success(enabled ? '本地 MCP 服务已启动' : '本地 MCP 服务已停止');
+      AppNotice.success(
+        _projectCount > 0
+            ? (enabled ? '运维 MCP 已启动' : '运维 MCP 已停止')
+            : (enabled ? '本地 MCP 服务已启动' : '本地 MCP 服务已停止'),
+      );
     } on McpServerException catch (error) {
       if (mounted) AppNotice.error(error.message);
     } on AiSettingsException catch (error) {
@@ -183,6 +191,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
         _portController.text = '$_syncedPort';
       }
       final running = _mcp.running.value;
+      final projectCount = _projectCount;
       final busy = _mcp.busy.value;
       final clients = _mcp.activeClients.value;
       final statusError = _mcp.statusError.value;
@@ -193,7 +202,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
           !busy && parsedPort != null && parsedPort != config.port;
       final logs = _mcp.auditLogs;
 
-      final switchLabel = '启用本地 MCP 服务'.tr;
+      final switchLabel = '启用运维 MCP'.tr;
       final modeHint = switch (config.accessMode) {
         McpAccessMode.fullAccess =>
           '暴露巡检、按需连接、命令执行、配置编辑与回滚工具，操作审批交由外部工具处理；文件修改自动备份，始终拦截凭据文件与明文密码命令。',
@@ -226,7 +235,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                     Row(
                       children: [
                         Text(
-                          '本地 MCP 服务'.tr,
+                          (projectCount == 0 ? '本地 MCP 服务' : '运维 MCP').tr,
                           style: const TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
@@ -242,6 +251,17 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                           .tr,
                       style: TextStyle(fontSize: 12, height: 1.5, color: muted),
                     ),
+                    if (projectCount > 0)
+                      Text(
+                        '另有 @count 个项目共用此端口，分别在远端代码开发标签页管理。'.trParams({
+                          'count': '$projectCount',
+                        }),
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.5,
+                          color: muted,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -296,7 +316,8 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
                   decoration: AppInputDecoration(
                     labelText: '监听端口'.tr,
                     hintText: '${McpServerConfig.defaultPort}',
-                    helperText: _portError?.tr ?? '范围 1024–65535，默认 47321'.tr,
+                    helperText:
+                        _portError?.tr ?? '运维与项目共用，范围 1024–65535，默认 47321'.tr,
                   ),
                 ),
               ),

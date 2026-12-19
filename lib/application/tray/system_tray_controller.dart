@@ -16,12 +16,13 @@ import '../ai/ai_settings_controller.dart';
 import '../forward/global_port_forward_controller.dart';
 import '../forward/x11_forwarding_controller.dart';
 import '../mcp/mcp_server_controller.dart';
+import '../projects/code_projects_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 
-enum BackgroundService { dynamicProxy, portForward, x11, mcp }
+enum BackgroundService { dynamicProxy, portForward, x11, mcp, projectMcp }
 
 /// 桌面系统托盘状态与右键菜单控制器。
 ///
@@ -33,6 +34,7 @@ class SystemTrayController extends GetxController {
     required this._settings,
     required this._sessions,
     this._mcp,
+    this._codeProjects,
     this._globalProxy,
     this._globalForward,
     this._x11,
@@ -71,6 +73,7 @@ class SystemTrayController extends GetxController {
   final SettingsController _settings;
   final SessionController _sessions;
   final McpServerController? _mcp;
+  final CodeProjectsController? _codeProjects;
   final GlobalDynamicProxyController? _globalProxy;
   final GlobalPortForwardController? _globalForward;
   final X11ForwardingController? _x11;
@@ -108,6 +111,7 @@ class SystemTrayController extends GetxController {
       _settings.languageCode,
       _settings.isLoaded,
       _sessions.sessions,
+      if (_codeProjects case final projects?) projects.serving,
       if (_mcp case final mcp?) ...[
         mcp.running,
         mcp.busy,
@@ -201,6 +205,8 @@ class SystemTrayController extends GetxController {
       if (_globalProxy?.isRunning == true) BackgroundService.dynamicProxy,
       if ((forwards?.running ?? 0) > 0) BackgroundService.portForward,
       if (_mcp?.running.value == true) BackgroundService.mcp,
+      if (_codeProjects?.serving.isNotEmpty == true)
+        BackgroundService.projectMcp,
     };
     for (final session in _sessions.sessions) {
       if (session.phase != SessionPhase.ready) continue;
@@ -261,7 +267,10 @@ class SystemTrayController extends GetxController {
             : '动态代理'.tr
       else if (activeProxies.isNotEmpty)
         '动态代理 @count'.trParams({'count': '${activeProxies.length}'}),
-      if (mcpRunning) 'MCP :@port'.trParams({'port': '$mcpPort'}),
+      if (mcpRunning || _codeProjects?.serving.isNotEmpty == true)
+        'MCP :@port'.trParams({'port': '$mcpPort'}),
+      if (_codeProjects?.serving.isNotEmpty == true)
+        '项目 MCP @count'.trParams({'count': '${_codeProjects!.serving.length}'}),
       if (interactiveSessions.isNotEmpty)
         '会话 @count'.trParams({'count': '${interactiveSessions.length}'}),
     ];
@@ -672,10 +681,13 @@ class SystemTrayController extends GetxController {
     required int port,
     required bool hasError,
   }) {
-    final header = running
+    final projects = _codeProjects?.serving.length ?? 0;
+    final header = running || projects > 0
         ? '本地 MCP 服务（运行中 :@port）'.trParams({'port': '$port'})
         : '本地 MCP 服务（已停止）'.tr;
-    final statusLine = running
+    final statusLine = projects > 0 && !running
+        ? '运维 MCP 已停止'.tr
+        : running
         ? clients > 0
               ? '状态：运行中 · @count 个客户端'.trParams({'count': '$clients'})
               : '状态：运行中（127.0.0.1:@port）'.trParams({'port': '$port'})
@@ -686,12 +698,18 @@ class SystemTrayController extends GetxController {
       label: header,
       children: [
         SystemTrayMenuItem.info(statusLine),
+        if (projects > 0)
+          SystemTrayMenuItem.info(
+            '项目 MCP @count'.trParams({'count': '$projects'}),
+          ),
         const SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.action(
           id: actionToggleMcp,
           label:
               (busy
                       ? '正在处理…'
+                      : projects > 0
+                      ? (running ? '停止运维 MCP' : '启用运维 MCP')
                       : running
                       ? '停止本地 MCP 服务'
                       : '启动本地 MCP 服务')
@@ -1020,7 +1038,11 @@ class SystemTrayController extends GetxController {
     try {
       await mcp.setEnabled(enable);
       if (!windowHiddenInTray.value) {
-        onNoticeSuccess?.call(enable ? '本地 MCP 服务已启动' : '本地 MCP 服务已停止');
+        onNoticeSuccess?.call(
+          _codeProjects?.serving.isNotEmpty == true
+              ? (enable ? '运维 MCP 已启动' : '运维 MCP 已停止')
+              : (enable ? '本地 MCP 服务已启动' : '本地 MCP 服务已停止'),
+        );
       }
     } on McpServerException catch (error) {
       await _invokeAsync(() async => onShowWindow?.call());

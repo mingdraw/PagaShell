@@ -13,6 +13,8 @@ import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
+import '../../application/projects/code_projects_controller.dart';
+import '../../application/projects/project_client.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
@@ -32,6 +34,7 @@ import '../components/app_dialog.dart';
 import '../hosts/host_edit_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
+import '../projects/project_review.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../settings/app_update_section.dart';
 import '../settings/settings_page.dart';
@@ -48,7 +51,7 @@ import 'widgets/workspace.dart';
 import 'window_close_confirmation.dart';
 import 'workspace_visibility.dart';
 
-enum _ExitCleanup { agent, mcp, forward, tray }
+enum _ExitCleanup { agent, mcp, projects, forward, tray }
 
 typedef _ExitIssue = ({String? reason, String consequence});
 
@@ -86,6 +89,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   bool _destroying = false;
   bool _trayDisposing = false;
   SystemTrayController? _tray;
+  CodeProjectsController? _projects;
   GlobalDynamicProxyController? _globalProxy;
   GlobalPortForwardController? _globalForward;
   AppUpdateController? _updates;
@@ -158,6 +162,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       globalForward.onOpenForwardCenter = _openGlobalForwardCenter;
       globalForward.onResolveTarget = _resolveGlobalForwardTarget;
       globalForward.onReviewHostKey = _reviewGlobalProxyHostKey;
+    }
+    if (Get.isRegistered<CodeProjectsController>()) {
+      _projects = Get.find<CodeProjectsController>()..onReview = _reviewProject;
     }
     if (Get.isRegistered<SystemTrayController>()) {
       final tray = _tray = Get.find<SystemTrayController>();
@@ -406,6 +413,12 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
+  Future<bool> _reviewProject(ProjectReview review) async {
+    if (_hiddenInTray) await _showFromTray();
+    if (!mounted || _destroying || _fullscreenId != null) return false;
+    return showProjectReview(review);
+  }
+
   Future<void> _showFromTray() async {
     if (_destroying) return;
     _hiddenInTray = false;
@@ -582,6 +595,18 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       }
     }
 
+    if (_projects case final projects?) {
+      final failure = await _runExitCleanup(
+        _ExitCleanup.projects,
+        projects.stopForExit,
+      );
+      if (failure != null &&
+          !await _confirmExit([
+            _cleanupIssue('停止项目 MCP 服务', '正在通过 MCP 执行的请求可能被中断。', failure),
+          ])) {
+        return false;
+      }
+    }
     if (Get.isRegistered<McpServerController>()) {
       final failure = await _runExitCleanup(
         _ExitCleanup.mcp,
@@ -811,6 +836,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void dispose() {
+    if (_projects?.onReview == _reviewProject) _projects?.onReview = null;
     if (_globalForward case final globalForward?) {
       if (globalForward.onOpenForwardCenter == _openGlobalForwardCenter) {
         globalForward.onOpenForwardCenter = null;

@@ -63,7 +63,8 @@ class McpToolExecutor implements McpServerDelegate {
   final RemoteCodeTools? remoteCode;
   int _codeGeneration = 0;
 
-  void revokeCodeAccess() {
+  @override
+  void invalidatePendingCodeRequests() {
     _codeGeneration++;
     remoteCode?.revokeMcp();
   }
@@ -355,8 +356,9 @@ class McpToolExecutor implements McpServerDelegate {
   @override
   Future<McpToolResult> callTool(
     String name,
-    Map<String, dynamic> arguments,
-  ) async {
+    Map<String, dynamic> arguments, {
+    McpToolSession? clientSession,
+  }) async {
     final stopwatch = Stopwatch()..start();
     String? targetLabel;
 
@@ -394,10 +396,11 @@ class McpToolExecutor implements McpServerDelegate {
         final generation = _codeGeneration;
         bool allowed() =>
             generation == _codeGeneration &&
+            clientSession?.active != false &&
             (!codeTool.writes || accessMode() == McpAccessMode.fullAccess);
         if (tools == null || !tools.enabled.value || !allowed()) {
           final reason = tools?.enabled.value != true
-              ? 'SSH remote development is disabled.'
+              ? 'Remote code development is disabled.'
               : 'MCP server is in read-only mode.';
           return finish(
             McpToolResult(text: reason, isError: true),

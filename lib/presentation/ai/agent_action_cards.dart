@@ -596,8 +596,9 @@ class ArchivedFileChangeCard extends StatelessWidget {
 }
 
 class UnifiedDiffView extends StatefulWidget {
-  const UnifiedDiffView({required this.diffText, super.key});
+  const UnifiedDiffView({required this.diffText, this.code = false, super.key});
   final String diffText;
+  final bool code;
 
   @override
   State<UnifiedDiffView> createState() => _UnifiedDiffViewState();
@@ -630,7 +631,11 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
       _maxChars = 0;
       return;
     }
-    final rows = diffText.trimRight().split('\n');
+    final rows =
+        (widget.code
+                ? diffText.replaceFirst(RegExp(r'\r?\n$'), '')
+                : diffText.trimRight())
+            .split('\n');
     var largest = 0;
     for (final row in rows) {
       if (row.length > largest) largest = row.length;
@@ -657,7 +662,7 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
       children: [
         Row(
           children: [
-            Expanded(child: _small('配置差异'.tr)),
+            Expanded(child: _small((widget.code ? '代码差异' : '配置差异').tr)),
             AppCopyButton(text: widget.diffText),
             AppIconButton(
               semanticLabel: (_expanded ? '折叠差异' : '展开差异').tr,
@@ -687,7 +692,7 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
                   child: SizedBox(
                     width: max(
                       constraints.maxWidth,
-                      min(chars, 4096) * 10.0 + 16,
+                      min(chars, widget.code ? 180 : 4096) * 10.0 + 16,
                     ),
                     child: RawScrollbar(
                       controller: _vertical,
@@ -696,7 +701,7 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
                         controller: _vertical,
                         padding: const EdgeInsets.only(bottom: 10),
                         itemCount: rows.length,
-                        itemExtent: 18,
+                        itemExtent: widget.code ? null : 18,
                         itemBuilder: (context, index) {
                           final line = rows[index];
                           final added = line.startsWith('+') && index > 1;
@@ -725,8 +730,8 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
                               child: Text(
                                 line,
                                 style: _mono,
-                                maxLines: 1,
-                                softWrap: false,
+                                maxLines: widget.code ? null : 1,
+                                softWrap: widget.code,
                               ),
                             ),
                           );

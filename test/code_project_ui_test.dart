@@ -1,0 +1,427 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:pagashell/app.dart';
+import 'package:pagashell/application/ai/agent_controller.dart';
+import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/projects/project_client.dart';
+import 'package:pagashell/application/projects/project_mcp_delegate.dart';
+import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/application/session/session.dart';
+import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/entities/settings_tab.dart';
+import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/presentation/ai/agent_panel.dart';
+import 'package:pagashell/presentation/components/app_dialog.dart';
+import 'package:pagashell/presentation/components/app_text_form_field.dart';
+import 'package:pagashell/presentation/projects/project_center.dart';
+import 'package:pagashell/presentation/projects/project_review.dart';
+import 'package:pagashell/presentation/shell/widgets/workspace_header_actions.dart';
+
+import 'support/code_project_fixture.dart';
+import 'support/fake_ai_connect.dart';
+import 'support/in_memory_agent_conversation_repository.dart';
+import 'support/in_memory_ai_settings_repository.dart';
+import 'support/in_memory_binding.dart';
+import 'support/shadcn_test_app.dart';
+
+const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+
+void main() {
+  setUpAll(() async {
+    for (final (family, asset) in [
+      (
+        'packages/shadcn_flutter/GeistSans',
+        'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
+      ),
+      (
+        'packages/shadcn_flutter/LucideIcons',
+        'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
+      ),
+      ('Cascadia Mono', 'assets/fonts/CascadiaMono-Regular.ttf'),
+    ]) {
+      await (FontLoader(family)..addFont(rootBundle.load(asset))).load();
+    }
+    final font = File('/System/Library/Fonts/STHeiti Light.ttc');
+    if (font.existsSync()) {
+      final bytes = ByteData.sublistView(await font.readAsBytes());
+      for (final family in ['PingFang SC', 'Microsoft YaHei UI']) {
+        await (FontLoader(family)..addFont(Future.value(bytes))).load();
+      }
+    }
+  });
+
+  final captureKey = GlobalKey();
+  Future<void> capture(WidgetTester tester, String name) async {
+    if (_captureDir.isEmpty) return;
+    final boundary =
+        captureKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      try {
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        await Directory(_captureDir).create(recursive: true);
+        await File('$_captureDir/project-$name.png')
+            .writeAsBytes(data!.buffer.asUint8List());
+      } finally {
+        image.dispose();
+      }
+    });
+  }
+
+  tearDown(() {
+    Get.reset();
+    Get.locale = null;
+    Get.fallbackLocale = null;
+    Get.clearTranslations();
+  });
+
+  Future<ProjectFixture> pump(
+    WidgetTester tester, {
+    Size size = const Size(740, 560),
+  }) async {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final fx = ProjectFixture();
+    await fx.workspace.ready;
+    addTearDown(fx.dispose);
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: captureKey,
+        child: ShadcnTestApp(home: ProjectCenter(fx.workspace)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return fx;
+  }
+
+  Finder key(String name) => find.byKey(ValueKey(name));
+  Future<void> tap(WidgetTester tester, String id) async {
+    await tester.ensureVisible(key(id));
+    await tester.pumpAndSettle();
+    await tester.tap(key(id));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('设置和顶栏共用远端代码开发标签，切换保留草稿，关闭视图保留连接，关闭实验撤权', (tester) async {
+    tester.view.physicalSize = const Size(1220, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final fx = ProjectFixture();
+    addTearDown(fx.dispose);
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: captureKey,
+        child: PagaShellApp(
+          binding: InMemoryBinding(),
+          platform: TargetPlatform.macOS,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    final settings = Get.find<SettingsController>();
+    final projects = Get.find<CodeProjectsController>();
+    expect(projects.enabled, same(settings.experimentalRemoteCode));
+    sessions.openSettings(tab: SettingsTab.experimental);
+    await tester.pumpAndSettle();
+    expect(key('experimental-code-projects'), findsNothing);
+    expect(key('experimental-remote-code'), findsOneWidget);
+    await capture(tester, 'settings');
+    await tap(tester, 'settings-open-code-projects');
+    final id = SessionController.remoteCodeSessionId;
+    expect(sessions.activeSessionId.value, id);
+    expect(sessions.activeSession!.kind, SessionKind.remoteCode);
+    expect(sessions.canReconnect(id), false);
+    expect(sessions.canSplitTerminal(id), false);
+    expect(find.byType(AppDialog), findsNothing);
+    expect(find.textContaining('pagacode.exe register'), findsOneWidget);
+    await capture(tester, 'workspace');
+    await tap(tester, 'project-platform-mac');
+    expect(find.textContaining('/Users/dev/src/demo'), findsOneWidget);
+    await tap(tester, 'project-platform-linux');
+    expect(find.textContaining('/srv/code/demo'), findsOneWidget);
+    sessions.sessions.add(fx.session);
+    await tester.pumpAndSettle();
+    await tap(tester, 'project-add');
+    expect(key('project-port'), findsNothing);
+    expect(find.byType(AppDialog), findsNothing);
+    tester.widget<AppTextFormField>(key('project-name')).controller.text =
+        'Windows demo';
+    tester.widget<AppTextFormField>(key('project-selector')).controller.text =
+        r'C:\Work space\项目';
+    sessions.openSettings();
+    await tester.pumpAndSettle();
+    await tap(tester, 'open-code-projects');
+    expect(sessions.activeSessionId.value, id);
+    expect(
+      sessions.sessions.where((s) => s.kind == SessionKind.remoteCode),
+      hasLength(1),
+    );
+    expect(
+      tester.widget<AppTextFormField>(key('project-name')).controller.text,
+      'Windows demo',
+    );
+    await tap(tester, 'project-save');
+    final project = projects.projects.single;
+    expect(project.selector, r'C:\Work space\项目');
+    await tap(tester, 'project-connect-${project.id}');
+    final live = projects.clients[project.id]!;
+    expect(live.capabilities.os, 'windows');
+    expect(find.textContaining('Windows x64'), findsOneWidget);
+    expect(find.textContaining('内存索引'), findsNothing);
+    expect(
+      (fx.stub.frames.first['args'] as ProjectJson)['project'],
+      project.selector,
+    );
+    await sessions.close(id);
+    await tester.pumpAndSettle();
+    expect(live.connected, isTrue);
+    expect(find.byType(ProjectCenter), findsNothing);
+    await tap(tester, 'open-code-projects');
+    await capture(tester, 'workspace-project');
+    await tap(tester, 'project-agent-${project.id}');
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppDialog),
+        matching: find.text('在 Agent 中引用'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    expect(agent.project, same(live));
+    expect(key('agent-exit-project'), findsOneWidget);
+    await tap(tester, 'agent-exit-project');
+    expect(agent.project, isNull);
+    sessions.openSettings();
+    await tester.pumpAndSettle();
+    await tap(tester, 'agent-pick-project');
+    expect(sessions.activeSessionId.value, id);
+    expect(
+      sessions.sessions.where((s) => s.kind == SessionKind.remoteCode),
+      hasLength(1),
+    );
+    expect(find.byType(AppDialog), findsNothing);
+    await settings.setExperimentalRemoteCode(false);
+    await tester.pumpAndSettle();
+    expect(sessions.sessionById(id), isNull);
+    expect(key('open-code-projects'), findsNothing);
+    expect(live.connected, false);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('添加项目时更新 SSH 列表，断开后保留草稿且不自动换用其他连接', (tester) async {
+    final fx = await pump(tester);
+    await tap(tester, 'project-add');
+    for (final id in ['project-name', 'project-selector']) {
+      tester.widget<AppTextFormField>(key(id)).controller.text = 'demo';
+    }
+    fx.sessions.sessions.clear();
+    await tester.pumpAndSettle();
+    await tap(tester, 'project-save');
+    expect(fx.workspace.projects, isEmpty);
+    fx.sessions.sessions.add(fx.terminal(ProjectStub()));
+    await tester.pumpAndSettle();
+    await tap(tester, 'project-save');
+    expect(fx.workspace.projects, isEmpty);
+    expect(find.text('请先连接 SSH'), findsOneWidget);
+    expect(
+      tester.widget<AppTextFormField>(key('project-name')).controller.text,
+      'demo',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'project center creates a status-only project and shows its MCP settings',
+    (tester) async {
+      final fx = await pump(tester, size: const Size(620, 500));
+      await tap(tester, 'project-add');
+      await capture(tester, 'editor');
+      expect(key('project-write'), findsNothing);
+      await tap(tester, 'project-save');
+      expect(fx.workspace.projects, isEmpty);
+      for (final id in ['project-name', 'project-selector']) {
+        await tester.ensureVisible(key(id));
+        final field = tester.widget<AppTextFormField>(key(id));
+        field.controller.text = 'demo';
+        await tester.pumpAndSettle();
+      }
+      await tap(tester, 'project-save');
+      final project = fx.workspace.projects.single;
+      expect(project.access, ProjectAccess.status);
+      expect(project.writable, false);
+      expect(project.run, false);
+      expect(fx.workspace.serving, isEmpty);
+      await tap(tester, 'project-connect-${project.id}');
+      await tap(tester, 'project-mcp-${project.id}');
+      expect(find.byType(AppDialog), findsNothing);
+      expect(find.text(fx.workspace.endpointUrl), findsOneWidget);
+      expect(find.textContaining(project.tokenEnvironment), findsOneWidget);
+      expect(find.textContaining('bearer_token_env_var'), findsOneWidget);
+      await capture(tester, 'mcp');
+      expect(await fx.secrets.read(project.tokenRef), isNull);
+      await tap(tester, 'project-back');
+      await tap(tester, 'project-edit-${project.id}');
+      expect(find.byType(AppDialog), findsNothing);
+      expect(key('project-port'), findsNothing);
+      expect(key('project-ssh'), findsNothing);
+      tester.widget<AppTextFormField>(key('project-name')).controller.text =
+          'renamed';
+      await tap(tester, 'project-save');
+      expect(fx.workspace.projects.single.name, 'renamed');
+      expect(fx.workspace.projects.single.id, project.id);
+      expect(fx.workspace.clients, isEmpty);
+      expect(find.text('renamed'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'project inspector searches on a live channel and stops displaying results on disconnect',
+    (tester) async {
+      final fx = await pump(tester);
+      final p = await fx.bind();
+      await tester.pumpAndSettle();
+      await capture(tester, 'center');
+      await tap(tester, 'project-inspect-${p.id}');
+      await tap(tester, 'project-search');
+      expect(find.text('demo.rs'), findsOneWidget);
+      await capture(tester, 'search');
+      await tester.tap(find.text('片段'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppDialog), findsNothing);
+      expect(find.text(fx.stub.text), findsOneWidget);
+      final old = fx.stub.text;
+      final previousHash = fx.stub.sha;
+      fx.stub.text = 'fn updated() {}';
+      fx.stub.sha = 'b' * 64;
+      await tap(tester, 'project-refresh-detail');
+      final request = fx.stub.frames.last['args'] as ProjectJson;
+      final file = (request['files'] as List<dynamic>).single as ProjectJson;
+      expect(file['if_sha256'], previousHash);
+      expect(find.text(old), findsNothing);
+      expect(find.text(fx.stub.text), findsOneWidget);
+      await tap(tester, 'project-back');
+      expect(find.text('demo.rs'), findsOneWidget);
+      await fx.workspace.disconnect(p.id);
+      await tester.pumpAndSettle();
+      expect(find.text('demo.rs'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'review displays the actual patch and can be denied on a short window',
+    (tester) async {
+      final fx = await pump(tester, size: const Size(650, 420));
+      final review = showProjectReview(
+        ProjectReview(
+          fx.project(),
+          ProjectTool.apply,
+          ProjectCaller.mcp,
+          'demo.rs',
+          diff: '--- demo.rs\n+++ demo.rs\n@@ -1 +1 @@\n-old\n+new\n',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(key('project-approve'), findsOneWidget);
+      await capture(tester, 'review');
+      await tap(tester, 'project-deny');
+      expect(await review, false);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('revocation removes the visible diff and cannot be approved', (
+    tester,
+  ) async {
+    final fx = await pump(tester);
+    final p = await fx.bind();
+    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    fx.workspace.onReview = showProjectReview;
+    final result = delegate.callTool('project_apply', {'change_id': 'pending'});
+    await tester.pumpAndSettle();
+    expect(key('project-approve'), findsOneWidget);
+    delegate.revoke();
+    await tester.pumpAndSettle();
+    expect(key('project-approve'), findsNothing);
+    expect(find.text('demo.rs'), findsNothing);
+    await tap(tester, 'project-expired-close');
+    expect((await result).isError, true);
+    expect(fx.stub.ops, isNot(contains('apply')));
+  });
+
+  testWidgets(
+    'temporary Agent chat shows project-only suggestions and hides history and terminal context',
+    (tester) async {
+      final fx = ProjectFixture();
+      addTearDown(fx.dispose);
+      final p = await fx.bind();
+      final settings = Get.put(
+        AiSettingsController(
+          repository: InMemoryAiSettingsRepository(),
+          secretStore: fx.secrets,
+        ),
+      );
+      await settings.ready;
+      final connect = FakeAiConnect((_) => openAiReply('example'));
+      addTearDown(connect.dispose);
+      final agent = Get.put(
+        AgentController(
+          settings: settings,
+          connect: connect,
+          secretStore: fx.secrets,
+          sessions: fx.sessions,
+          conversations: InMemoryAgentConversationRepository(),
+          projects: fx.workspace,
+        ),
+      );
+      expect(agent.selectProject(fx.workspace.clients[p.id]), true);
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: captureKey,
+          child: const ShadcnTestApp(
+            home: Center(child: SizedBox(width: 380, child: AgentPanel())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(key('agent-history'), findsNothing);
+      expect(key('agent-add-context'), findsNothing);
+      expect(find.text('查看当前项目的可用能力'), findsOneWidget);
+      expect(find.text('请补充远端项目路径'), findsNothing);
+      expect(find.text('全面巡检服务器状态与资源瓶颈'), findsNothing);
+      await capture(tester, 'agent');
+      await tap(tester, 'agent-exit-project');
+      expect(key('agent-history'), findsOneWidget);
+      expect(key('agent-add-context'), findsOneWidget);
+      expect(agent.project, isNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('project header follows the experimental flag', (tester) async {
+    final fx = ProjectFixture();
+    Get.put<CodeProjectsController>(fx.workspace);
+    addTearDown(fx.sessions.onClose);
+    await tester.pumpWidget(
+      ShadcnTestApp(home: Obx(() => WorkspaceHeaderTrailingActions())),
+    );
+    await tester.pumpAndSettle();
+    expect(key('open-code-projects'), findsOneWidget);
+    fx.workspace.enabled.value = false;
+    await tester.pumpAndSettle();
+    expect(key('open-code-projects'), findsNothing);
+  });
+}

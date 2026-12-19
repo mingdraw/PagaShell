@@ -1823,6 +1823,7 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
         }
         entry.x11.stop();
         super::agent_ops::close_session(session_id);
+        super::paga_code::close_session(session_id);
         super::docker::close_logs_for_session(session_id).await;
         *entry.remote_forwards.write().unwrap() = None;
         if let Some((cancel, mut task)) = entry.forwards {

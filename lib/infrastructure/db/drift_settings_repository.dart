@@ -201,8 +201,16 @@ class DriftSettingsRepository
       );
 
   @override
-  Future<bool> readExperimentalFeature(ExperimentalFeature feature) async =>
-      await _readFlag(_experimentalKeys[feature]!) ?? feature.enabledByDefault;
+  Future<bool> readExperimentalFeature(ExperimentalFeature feature) async {
+    final saved = await _readFlag(_experimentalKeys[feature]!);
+    // An explicit SSH tool opt-out must survive consolidation of the two flags.
+    if (saved != null) return saved;
+    if (feature == ExperimentalFeature.remoteCode) {
+      return await _readFlag('experimental_code_projects') ??
+          feature.enabledByDefault;
+    }
+    return feature.enabledByDefault;
+  }
 
   @override
   Future<void> saveExperimentalFeature(

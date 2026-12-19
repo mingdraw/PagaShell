@@ -12,6 +12,9 @@ List<dynamic> _asList(Object? value) => value! as List<dynamic>;
 
 class _FakeDelegate implements McpServerDelegate {
   @override
+  void invalidatePendingCodeRequests() {}
+
+  @override
   String get serverName => 'pagashell';
 
   @override
@@ -46,8 +49,9 @@ class _FakeDelegate implements McpServerDelegate {
   @override
   Future<McpToolResult> callTool(
     String name,
-    Map<String, dynamic> arguments,
-  ) async {
+    Map<String, dynamic> arguments, {
+    McpToolSession? clientSession,
+  }) async {
     calls.add((name, arguments));
     if (name == 'fail') {
       return const McpToolResult(text: 'boom', isError: true);
@@ -134,12 +138,14 @@ void main() {
   late HttpClient client;
   late _FakeDelegate delegate;
   late McpServerHandle handle;
+  late LocalMcpServerFactory factory;
   const initialToken = 'secret-test-token-123';
 
   setUp(() async {
     client = HttpClient();
     delegate = _FakeDelegate();
-    handle = await const LocalMcpServerFactory().start(
+    factory = LocalMcpServerFactory();
+    handle = await factory.start(
       port: 0,
       token: initialToken,
       delegate: delegate,
@@ -149,6 +155,74 @@ void main() {
   tearDown(() async {
     client.close(force: true);
     await handle.close();
+  });
+
+  test('共享监听拒绝重复令牌及跨授权的 POST、SSE 和 DELETE，配置保存失败不影响旧会话', () async {
+    final port = handle.port;
+    const secondToken = 'another-test-token';
+    final other = await factory.start(
+      port: port,
+      token: secondToken,
+      delegate: _FakeDelegate(),
+    );
+    addTearDown(other.close);
+    await expectLater(
+      factory.start(port: port, token: initialToken, delegate: _FakeDelegate()),
+      throwsA(isA<McpServerException>()),
+    );
+    expect(
+      () => other.updateToken(initialToken),
+      throwsA(isA<McpServerException>()),
+    );
+    final init = await _sendRequest(
+      client,
+      method: 'POST',
+      port: port,
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $initialToken'},
+      body: {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'},
+    );
+    final session = init.headers.value('mcp-session-id')!;
+    for (final method in ['POST', 'GET', 'DELETE']) {
+      final denied = await _sendRequest(
+        client,
+        method: method,
+        port: port,
+        headers: {
+          HttpHeaders.authorizationHeader: 'Bearer $secondToken',
+          'MCP-Session-Id': session,
+          HttpHeaders.acceptHeader: 'text/event-stream',
+        },
+        body: method == 'POST'
+            ? {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}
+            : null,
+      );
+      expect(denied.statusCode, HttpStatus.notFound);
+    }
+    expect(handle.activeSessionCount, 1);
+    expect(other.activeSessionCount, 0);
+    await expectLater(
+      factory.changePort(0, () async => throw StateError('save failed')),
+      throwsStateError,
+    );
+    expect(handle.port, port);
+    expect(handle.activeSessionCount, 1);
+    await handle.close();
+    final closed = await _sendRequest(
+      client,
+      method: 'POST',
+      port: port,
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $initialToken'},
+      body: {'jsonrpc': '2.0', 'id': 3, 'method': 'ping'},
+    );
+    expect(closed.statusCode, HttpStatus.unauthorized);
+    final alive = await _sendRequest(
+      client,
+      method: 'POST',
+      port: port,
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $secondToken'},
+      body: {'jsonrpc': '2.0', 'id': 4, 'method': 'ping'},
+    );
+    expect(alive.statusCode, HttpStatus.ok);
   });
 
   test('鉴权、Host/Origin 防 DNS Rebinding、路径与请求体上限防护', () async {

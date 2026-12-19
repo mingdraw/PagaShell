@@ -52,10 +52,14 @@ enum SessionKind {
   remoteDesktop,
   publicKeyDeploy,
   recordings,
+  remoteCode,
   settings;
 
   bool get isToolPage =>
-      this == settings || this == recordings || this == x11Forward;
+      this == settings ||
+      this == recordings ||
+      this == x11Forward ||
+      this == remoteCode;
 
   bool get isInteractiveTerminal =>
       this == terminal || this == containerTerminal || this == localTerminal;

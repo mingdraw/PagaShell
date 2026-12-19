@@ -17,6 +17,7 @@ import 'package:pagashell/application/identities/identity_tree_controller.dart';
 import 'package:pagashell/application/identities/public_key_deploy_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
+import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -56,6 +57,7 @@ import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_identity_tree_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import 'code_project_fixture.dart' show MemoryProjects;
 import 'fake_app_window.dart';
 import 'fake_system_tray.dart';
 import 'in_memory_agent_conversation_repository.dart';
@@ -233,6 +235,7 @@ class InMemoryBinding extends Bindings {
     Get.lazyPut<AgentController>(
       () => AgentController(
         remoteCode: remoteCode,
+        projects: Get.find<CodeProjectsController>(),
         connect: Get.find<GetConnect>(tag: 'ai'),
         settings: aiSettings,
         secretStore: secretStore,
@@ -350,6 +353,15 @@ class InMemoryBinding extends Bindings {
         serverFactory: const _InMemoryMcpServerFactory(),
       ),
     );
+    final projects = Get.put(
+      CodeProjectsController(
+        enabled: settings.experimentalRemoteCode,
+        sessions: sessions,
+        repository: MemoryProjects(),
+        secrets: secretStore,
+        mcp: mcp,
+      ),
+    );
     Get.put<SystemTray>(systemTray);
     Get.put(
       SystemTrayController(
@@ -357,6 +369,7 @@ class InMemoryBinding extends Bindings {
         settings: settings,
         sessions: sessions,
         mcp: mcp,
+        codeProjects: projects,
         globalProxy: globalProxy,
         globalForward: globalForward,
         x11: x11,
@@ -367,6 +380,9 @@ class InMemoryBinding extends Bindings {
 
 class _InMemoryMcpServerFactory implements McpServerFactory {
   const _InMemoryMcpServerFactory();
+
+  @override
+  Future<void> changePort(int port, Future<void> Function() save) => save();
 
   @override
   Future<McpServerHandle> start({

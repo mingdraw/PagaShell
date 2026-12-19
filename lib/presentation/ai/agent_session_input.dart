@@ -12,6 +12,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
+import '../projects/project_center.dart';
 import '../theme/app_theme.dart';
 import 'agent_input_controller.dart';
 
@@ -524,9 +525,10 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
         valueListenable: widget.controller,
         builder: (context, value, _) => Obx(() {
           final agent = widget.agent;
-          final query = _query(value);
-          final byButton = _requestedByButton(value);
-          final remoteCode = agent.remoteCodeEnabled;
+          final project = agent.project;
+          final query = project == null ? _query(value) : null;
+          final byButton = project == null && _requestedByButton(value);
+          final remoteCode = project == null && agent.remoteCodeEnabled;
           final sshOnly = byButton && _sshOnly;
           final selected = agent.selectedSessions();
           final sessions = query == null && !byButton
@@ -561,7 +563,39 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
               _syncPopover();
             });
           }
-          final header = remoteCode ? _remoteCodeHeader(context, value) : null;
+          final header = project == null
+              ? remoteCode
+                    ? _remoteCodeHeader(context, value)
+                    : null
+              : Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      const AppIcon(AppIcons.code, size: 14),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '临时项目对话 · @name'.trParams({
+                            'name': project.target.name,
+                          }),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      AppIconButton.text(
+                        key: const ValueKey('agent-exit-project'),
+                        semanticLabel: '退出并清空临时对话'.tr,
+                        tooltip: '退出并清空临时对话'.tr,
+                        icon: const AppIcon(AppIcons.x, size: 13),
+                        onPressed: agent.busy.value
+                            ? null
+                            : () => agent.selectProject(null),
+                      ),
+                    ],
+                  ),
+                );
+          final showProjects = agent.projects?.enabled.value == true;
           return ListenableBuilder(
             listenable: _popover,
             builder: (context, _) => CallbackShortcuts(
@@ -594,7 +628,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                 minLines: 2,
                 smartPunctuation: false,
                 decoration: AppInputDecoration(
-                  hintText: '输入消息，@ 选择会话…'.tr,
+                  hintText: (project == null ? '输入消息，@ 选择会话…' : '输入项目开发需求…').tr,
                   header: header,
                   footer: Padding(
                     padding: const EdgeInsets.only(top: 8),
@@ -605,17 +639,37 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              AppIconButton.text(
-                                key: const ValueKey('agent-add-context'),
-                                density: shadcn.ButtonDensity.compact,
-                                semanticLabel: '添加上下文'.tr,
-                                icon: const AppIcon(AppIcons.plus, size: 15),
-                                onPressed: _composing(value)
-                                    ? null
-                                    : _openMentions,
-                              ),
+                              if (showProjects)
+                                AppIconButton.text(
+                                  key: const ValueKey('agent-pick-project'),
+                                  density: shadcn.ButtonDensity.compact,
+                                  semanticLabel: '引用远端项目'.tr,
+                                  tooltip: '引用远端项目'.tr,
+                                  icon: const AppIcon(AppIcons.code, size: 15),
+                                  onPressed: _composing(value)
+                                      ? null
+                                      : openProjectCenter,
+                                ),
+                              if (project == null)
+                                AppIconButton.text(
+                                  key: const ValueKey('agent-add-context'),
+                                  density: shadcn.ButtonDensity.compact,
+                                  semanticLabel: '添加上下文'.tr,
+                                  icon: const AppIcon(AppIcons.plus, size: 15),
+                                  onPressed: _composing(value)
+                                      ? null
+                                      : _openMentions,
+                                ),
                               const SizedBox(width: 5),
-                              Expanded(child: widget.modeControls),
+                              if (project == null)
+                                Expanded(child: widget.modeControls)
+                              else
+                                Expanded(
+                                  child: Text(
+                                    '逐次审批'.tr,
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
                             ],
                           ),
                         ),

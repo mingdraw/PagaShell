@@ -96,6 +96,7 @@ void main() {
         const ValueKey('global-public-key-deploy-header-button'),
       );
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
+      final codeButton = find.byKey(const ValueKey('open-code-projects'));
       final dashboard = find.byKey(const ValueKey('open-dashboard'));
       final dashboardBounds = tester.getRect(dashboard);
       expect(
@@ -108,10 +109,16 @@ void main() {
         ),
       );
       final agentBounds = tester.getRect(agentButton);
+      final codeBounds = tester.getRect(codeButton);
       final settingsBounds = tester.getRect(settingsButton);
       final leftButtons = [sidebarToggle, forward, x11, proxy, deploy];
       final leftBounds = leftButtons.map(tester.getRect).toList();
-      for (final bounds in [...leftBounds, agentBounds, settingsBounds]) {
+      for (final bounds in [
+        ...leftBounds,
+        agentBounds,
+        codeBounds,
+        settingsBounds,
+      ]) {
         expect(bounds.top, 4);
         expect(bounds.size, const Size.square(28));
       }
@@ -128,12 +135,14 @@ void main() {
         proxy,
         deploy,
         dashboard,
+        codeButton,
         settingsButton,
       ]) {
         expect(button, findsOneWidget);
         await tester.drag(button, const Offset(40, 0));
       }
-      expect(agentBounds.right, settingsBounds.left);
+      expect(agentBounds.right, codeBounds.left);
+      expect(codeBounds.right, settingsBounds.left);
       expect(settingsBounds.right, switch (platform) {
         TargetPlatform.macOS => 1280 - 4,
         TargetPlatform.windows => 1280 - 46 * 3,
@@ -487,7 +496,11 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(agentToggle.right, settingsButton.left);
+        final codeButton = tester.getRect(
+          find.byKey(const ValueKey('open-code-projects')),
+        );
+        expect(agentToggle.right, codeButton.left);
+        expect(codeButton.right, settingsButton.left);
         if (platform == TargetPlatform.macOS) {
           expect(settingsButton.right, width - 4);
           expect(find.byType(WindowButtons), findsNothing);
@@ -908,13 +921,14 @@ void main() {
         const ValueKey('global-public-key-deploy-header-button'),
       );
       final agent = find.byKey(const ValueKey('agent-toggle'));
+      final code = find.byKey(const ValueKey('open-code-projects'));
       final local = find.byKey(const ValueKey('open-local-terminal'));
       final playback = find.byKey(const ValueKey('open-playback'));
       final appSettings = find.byKey(const ValueKey('app-settings-button'));
       final dashboard = find.byKey(const ValueKey('open-dashboard'));
 
       final leftButtons = [toggle, forward, x11, proxy, deploy];
-      final rightButtons = [agent, local, playback, appSettings];
+      final rightButtons = [agent, code, local, playback, appSettings];
       final expectedLeft = leftButtons.map(tester.getRect).toList();
       final expectedRight = rightButtons.map(tester.getRect).toList();
 
@@ -942,7 +956,7 @@ void main() {
         _ => 1280 - 44 * 3,
       });
 
-      for (final button in [local, playback]) {
+      for (final button in [code, local, playback]) {
         await tester.drag(button, const Offset(40, 0));
       }
       await tester.pumpAndSettle();
@@ -972,7 +986,7 @@ void main() {
       );
       expect(findAppIcon(AppIcons.chevronDown), findsNothing);
 
-      // 打开会话后仅会话列表有 1 个向下箭头，且标签右边缘避让 [AI + 本地终端 + 回放 + 设置]。
+      // 打开会话后仅会话列表有 1 个向下箭头，标签右边缘避让右侧全部操作。
       sessions.sessions.add(
         Session(
           id: 'split-check',

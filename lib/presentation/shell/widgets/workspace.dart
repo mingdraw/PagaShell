@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../../application/projects/code_projects_controller.dart';
 import '../../../application/session/recording_library.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
@@ -19,6 +20,7 @@ import '../../forward/x11_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../identities/public_key_deploy_center_panel.dart';
 import '../../localization/app_translations.dart';
+import '../../projects/project_center.dart';
 import '../../proxy/dynamic_proxy_center_panel.dart';
 import '../../proxy/dynamic_proxy_panel.dart';
 import '../../rdp/rdp_certificate_prompt.dart';
@@ -265,6 +267,9 @@ class _SessionView extends StatelessWidget {
     final fullscreen = RdpFullscreenScope.maybeOf(context);
     if (session.kind == SessionKind.settings) {
       return const SettingsPage();
+    }
+    if (session.kind == SessionKind.remoteCode) {
+      return ProjectCenter(Get.find<CodeProjectsController>());
     }
     if (session.kind == SessionKind.recordings) {
       return RecordingPage(

@@ -7,6 +7,7 @@ pub mod docker;
 pub mod firewall;
 pub mod local_terminal;
 pub mod network_ports;
+pub mod paga_code;
 pub mod page;
 pub mod proxy;
 pub mod ssh;

@@ -17,7 +17,7 @@ import 'mcp_tool_executor.dart';
 ///
 /// 负责按 `AiSettings.mcp` 自动启停回环监听、串行处理端口/权限/令牌变更，
 /// 并在运行内存中维护最近 50 条脱敏调用审计日志。
-class McpServerController extends GetxController {
+class McpServerController extends GetxController implements ProjectMcpHost {
   McpServerController({
     required this._aiSettings,
     required SessionController sessions,
@@ -59,21 +59,55 @@ class McpServerController extends GetxController {
   final auditLogs = <McpAuditEntry>[].obs;
 
   McpServerHandle? _handle;
+  bool _closing = false;
   StreamSubscription<int>? _clientCountSubscription;
   Future<void> _pending = Future<void>.value();
   late final Future<void> ready = _initialize();
 
   McpServerConfig get config => _aiSettings.state.value.mcp;
 
+  @override
   String get endpointUrl =>
       'http://${McpServerConfig.loopbackHost}:${boundPort.value ?? config.port}${McpServerConfig.mcpPath}';
+
+  /// 项目可以单独使用回环端口，不会启动运维工具或读取运维令牌。
+  @override
+  Future<McpServerHandle> registerProject({
+    required String token,
+    required McpServerDelegate delegate,
+  }) => _queue(() async {
+    await _aiSettings.ready;
+    if (_aiSettings.loadFailed.value) {
+      throw const McpServerException('无法启动本地 MCP 服务，请检查端口设置后重试');
+    }
+    return _register(config.port, token, delegate);
+  });
+
+  Future<McpServerHandle> _register(
+    int port,
+    String token,
+    McpServerDelegate delegate,
+  ) async {
+    const closed = McpServerException('MCP 服务控制器已关闭');
+    if (_closing || isClosed) throw closed;
+    final handle = await _serverFactory.start(
+      port: port,
+      token: token,
+      delegate: delegate,
+    );
+    if (_closing || isClosed) {
+      await handle.close();
+      throw closed;
+    }
+    return handle;
+  }
 
   @override
   void onInit() {
     super.onInit();
     if (_remoteCode case final tools?) {
       _codeWorker = ever(tools.enabled, (_) {
-        _executor.revokeCodeAccess();
+        _executor.invalidatePendingCodeRequests();
         _handle?.notifyToolsListChanged();
       });
     }
@@ -82,6 +116,7 @@ class McpServerController extends GetxController {
 
   @override
   void onClose() {
+    _closing = true;
     _codeWorker?.dispose();
     token.value = null;
     final closing = _clientCountSubscription?.cancel();
@@ -122,7 +157,7 @@ class McpServerController extends GetxController {
   Future<T> _queue<T>(Future<T> Function() action) {
     final completer = Completer<T>();
     _pending = _pending.then((_) async {
-      if (isClosed) {
+      if (_closing || isClosed) {
         completer.completeError(const McpServerException('MCP 服务控制器已关闭'));
         return;
       }
@@ -164,33 +199,23 @@ class McpServerController extends GetxController {
     }
     if (port == config.port && (!config.enabled || running.value)) return;
     statusError.value = null;
-    if (running.value) {
-      // 先绑定新端口再关闭旧端口，失败时保持原监听不受影响。
-      final previousHandle = _handle;
-      final previousSub = _clientCountSubscription;
-      final activeToken = await _ensureTokenLocked();
-      try {
-        final nextHandle = await _serverFactory.start(
-          port: port,
-          token: activeToken,
-          delegate: _executor,
-        );
-        _bindHandle(nextHandle);
-        await previousSub?.cancel();
-        await previousHandle?.close();
-      } on McpServerException catch (error) {
-        statusError.value = error.message;
-        rethrow;
-      }
+    try {
+      await _serverFactory.changePort(
+        port,
+        () => _aiSettings.saveMcpConfig(port: port),
+      );
+      if (running.value) boundPort.value = port;
+    } on McpServerException catch (error) {
+      statusError.value = error.message;
+      rethrow;
     }
-    await _aiSettings.saveMcpConfig(port: port);
   });
 
   Future<void> setAccessMode(McpAccessMode mode) => _queue(() async {
     await _aiSettings.ready;
     if (config.accessMode == mode) return;
     await _aiSettings.saveMcpConfig(accessMode: mode);
-    _executor.revokeCodeAccess();
+    _executor.invalidatePendingCodeRequests();
     _handle?.notifyToolsListChanged();
   });
 
@@ -201,7 +226,7 @@ class McpServerController extends GetxController {
   Future<String> rotateToken() => _queue(() async {
     await _aiSettings.ready;
     final nextToken = await _aiSettings.ensureMcpToken(rotate: true);
-    _executor.revokeCodeAccess();
+    _executor.invalidatePendingCodeRequests();
     if (!isClosed) token.value = nextToken;
     _handle?.updateToken(nextToken);
     return nextToken;
@@ -219,7 +244,7 @@ class McpServerController extends GetxController {
 
   Future<String> _ensureTokenLocked() async {
     final ensured = await _aiSettings.ensureMcpToken();
-    if (!isClosed) token.value = ensured;
+    if (!isClosed && !_closing) token.value = ensured;
     return ensured;
   }
 
@@ -228,11 +253,11 @@ class McpServerController extends GetxController {
     final activeToken = await _ensureTokenLocked();
     await _shutdownHandle();
     try {
-      final handle = await _serverFactory.start(
-        port: port,
-        token: activeToken,
-        delegate: _executor,
-      );
+      final handle = await _register(port, activeToken, _executor);
+      if (_closing || isClosed) {
+        await handle.close();
+        throw const McpServerException('MCP 服务控制器已关闭');
+      }
       _bindHandle(handle);
       statusError.value = null;
     } on McpServerException catch (error) {
@@ -256,7 +281,7 @@ class McpServerController extends GetxController {
   }
 
   Future<void> _shutdownHandle() async {
-    _executor.revokeCodeAccess();
+    _executor.invalidatePendingCodeRequests();
     final handle = _handle;
     final sub = _clientCountSubscription;
     _handle = null;

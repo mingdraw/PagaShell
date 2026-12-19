@@ -15,6 +15,7 @@ import 'api/docker.dart';
 import 'api/firewall.dart';
 import 'api/local_terminal.dart';
 import 'api/network_ports.dart';
+import 'api/paga_code.dart';
 import 'api/page.dart';
 import 'api/proxy.dart';
 import 'api/ssh.dart';

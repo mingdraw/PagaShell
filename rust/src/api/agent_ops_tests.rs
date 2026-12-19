@@ -353,12 +353,29 @@ fn utf8_packets_join_without_corrupting_multibyte_output() {
 struct LoopbackExec {
     channels: HashMap<russh::ChannelId, (bool, Vec<u8>)>,
     ready: tokio::sync::mpsc::UnboundedSender<()>,
+    project: Option<ProjectPipe>,
+    project_channel: Option<russh::ChannelId>,
+    fixture_secret: Option<String>,
+}
+
+struct ProjectPipe {
+    child: tokio::process::Child,
+    output: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
 
 impl server::Handler for LoopbackExec {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<server::Auth, Self::Error> {
+        if let Some(secret) = &self.fixture_secret {
+            if user != "fixture" || password != secret {
+                return Ok(server::Auth::reject());
+            }
+        }
         Ok(server::Auth::Accept)
     }
 
@@ -378,6 +395,16 @@ impl server::Handler for LoopbackExec {
         command: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if command == b"pagacode serve" {
+            self.project_channel = Some(channel);
+            session.channel_success(channel)?;
+            return Ok(());
+        }
+        if self.fixture_secret.is_some() {
+            session.channel_failure(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         if command == b"bounded" {
             session.channel_success(channel)?;
             session.data(channel, b"out".to_vec())?;
@@ -398,8 +425,29 @@ impl server::Handler for LoopbackExec {
         &mut self,
         channel: russh::ChannelId,
         data: &[u8],
-        _: &mut server::Session,
+        session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.project_channel == Some(channel) {
+            if let Some(pipe) = &mut self.project {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                pipe.child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(data)
+                    .await
+                    .unwrap();
+                if data.ends_with(b"\n") {
+                    let mut reply = Vec::new();
+                    pipe.output.read_until(b'\n', &mut reply).await.unwrap();
+                    assert!(!reply.is_empty());
+                    session.data(channel, reply)?;
+                }
+            } else {
+                session.data(channel, data.to_vec())?;
+            }
+            return Ok(());
+        }
         self.channels
             .get_mut(&channel)
             .unwrap()
@@ -413,6 +461,16 @@ impl server::Handler for LoopbackExec {
         channel: russh::ChannelId,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if self.project_channel == Some(channel) {
+            self.project_channel = None;
+            if let Some(mut pipe) = self.project.take() {
+                drop(pipe.child.stdin.take());
+                let _ = pipe.child.wait().await;
+            }
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         let (reply, input) = self.channels.remove(&channel).unwrap();
         if reply {
             session.data(channel, input)?;
@@ -447,33 +505,17 @@ async fn loopback_exec() -> (
     tokio::sync::mpsc::UnboundedReceiver<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (ready, started) = tokio::sync::mpsc::unbounded_channel();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        let config = Arc::new(server::Config {
-            keys: vec![PrivateKey::new(
-                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[84; 32])),
-                "loopback fixture",
-            )
-            .unwrap()],
-            ..Default::default()
-        });
-        let (socket, _) = listener.accept().await.unwrap();
-        let channel = server::run_stream(
-            config,
-            socket,
-            LoopbackExec {
-                channels: HashMap::new(),
-                ready,
-            },
-        )
-        .await
-        .unwrap();
-        let _ = channel.await;
-    });
+    loopback_with_project(None).await
+}
+
+async fn loopback_with_project(
+    project: Option<ProjectPipe>,
+) -> (
+    u32,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (port, started, server) = start_loopback(project, None).await;
     let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
     let session = ssh_authenticate(
         handshake.session_id,
@@ -484,6 +526,181 @@ async fn loopback_exec() -> (
     .await
     .unwrap();
     (session, started, server)
+}
+
+async fn start_loopback(
+    project: Option<ProjectPipe>,
+    fixture_secret: Option<String>,
+) -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (ready, started) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut seed = [84; 32];
+        if fixture_secret.is_some() {
+            getrandom::fill(&mut seed).unwrap();
+        }
+        let key = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)),
+            "loopback fixture",
+        )
+        .unwrap();
+        if fixture_secret.is_some() {
+            let fingerprint = key
+                .public_key()
+                .fingerprint(russh::keys::ssh_key::HashAlg::Sha256);
+            println!("PROJECT_FIXTURE {port} {fingerprint}");
+            std::io::stdout().flush().unwrap();
+        }
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let channel = server::run_stream(
+            config,
+            socket,
+            LoopbackExec {
+                channels: HashMap::new(),
+                ready,
+                project,
+                project_channel: None,
+                fixture_secret,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = channel.await;
+    });
+    (port, started, server)
+}
+
+// One disposable connection for project_mcp_lifecycle_test.dart. Only test
+// builds include this entry point. Cargo relays the ephemeral port and host
+// fingerprint on stdout. The secret is never printed or passed to PagaCode.
+#[tokio::test]
+#[ignore = "started by the optional Flutter MCP + SSH integration test"]
+async fn flutter_project_ssh_fixture() {
+    let secret = std::env::var("PAGASHELL_PROJECT_FIXTURE_SECRET").unwrap();
+    assert!(secret.len() >= 32);
+    let config = std::env::var_os("PAGACODE_CONFIG").unwrap();
+    let mut child = tokio::process::Command::new(std::env::var_os("PAGACODE_BIN").unwrap())
+        .arg("serve")
+        .env("PAGACODE_CONFIG", config)
+        .env_remove("PAGASHELL_PROJECT_FIXTURE_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let (_, _, server) = start_loopback(Some(ProjectPipe { child, output }), Some(secret)).await;
+    timeout(Duration::from_secs(45), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pagacode_loopback_roundtrips_frames_on_one_channel() {
+    use crate::api::paga_code::*;
+    let (session, _, server) = loopback_exec().await;
+    let id = paga_code_open(session).await.unwrap();
+    for input in ["数据".repeat(12000), "second".into()] {
+        let frame = json!({"id":1,"args":{"text":input}}).to_string();
+        assert_eq!(
+            paga_code_request(session, id, frame.clone()).await.unwrap(),
+            frame
+        );
+    }
+    ssh_disconnect(session).await.unwrap();
+    assert!(paga_code_request(session, id, "{}".into()).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "set PAGACODE_BIN to the local PagaCode executable"]
+async fn pagacode_native_ssh_smoke() {
+    use crate::api::paga_code::*;
+    let bin = std::env::var_os("PAGACODE_BIN").expect("PAGACODE_BIN");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("demo.rs");
+    fs::write(&file, "fn hello() { /* 中文 */ }\n").unwrap();
+    // Use the normal registration path, including macOS /var -> /private/var.
+    let config = tmp.path().join("policy/projects.json");
+    let registered = tokio::process::Command::new(&bin)
+        .args(["register", "demo"])
+        .arg(&root)
+        .args(["--code", "--write", "--fts"])
+        .env("PAGACODE_CONFIG", &config)
+        .output()
+        .await
+        .unwrap();
+    assert!(registered.status.success());
+    let mut child = tokio::process::Command::new(bin)
+        .arg("serve")
+        .env("PAGACODE_CONFIG", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let (session, _, server) = loopback_with_project(Some(ProjectPipe { child, output })).await;
+    let id = paga_code_open(session).await.unwrap();
+    let rpc = |n: u32, op: &'static str, args: Value| async move {
+        let frame = json!({"id":n,"op":op,"args":args}).to_string();
+        let raw = paga_code_request(session, id, frame).await.unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["id"], n);
+        assert!(result["error"].is_null(), "{result}");
+        result["result"].clone()
+    };
+    assert_eq!(
+        rpc(
+            1,
+            "hello",
+            json!({"project":"demo","protocol":1,"access":"code","writable":true})
+        )
+        .await["protocol"],
+        1
+    );
+    assert_eq!(
+        rpc(2, "search", json!({"kind":"symbol","query":"hello"})).await["rows"][0]["line"],
+        1
+    );
+    let read = rpc(
+        3,
+        "read",
+        json!({"files":[{"path":"demo.rs","symbol":"hello"}]}),
+    )
+    .await;
+    assert!(read["files"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("中文"));
+    let preview = rpc(
+        4,
+        "preview",
+        json!({"files":[{"path":"demo.rs","edits":[{"old_text":"hello","new_text":"bye"}]}]}),
+    )
+    .await;
+    let change = json!({"change_id":preview["change_id"]});
+    assert_eq!(rpc(5, "apply", change.clone()).await["count"], 1);
+    assert!(fs::read_to_string(&file).unwrap().contains("bye"));
+    assert_eq!(rpc(6, "rollback", change).await["count"], 1);
+    assert!(fs::read_to_string(file).unwrap().contains("hello"));
+    paga_code_close(session, id).await;
+    ssh_disconnect(session).await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

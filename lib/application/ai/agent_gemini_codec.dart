@@ -17,6 +17,7 @@ abstract final class _GeminiCodec {
     List<AgentTurn> turns,
     String scope,
     bool remoteCode,
+    List<Map<String, Object>>? projectTools,
   ) {
     final contents = <Map<String, Object>>[];
     for (var i = 0; i < turns.length; i++) {
@@ -80,7 +81,17 @@ abstract final class _GeminiCodec {
         ],
       },
       'contents': contents,
-      'tools': remoteCode ? _development : _tools,
+      'tools': projectTools != null
+          ? [
+              {
+                'functionDeclarations': _toolList(
+                  projectTools.map(_declaration),
+                ),
+              },
+            ]
+          : remoteCode
+          ? _development
+          : _tools,
     };
   }
 

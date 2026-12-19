@@ -22,6 +22,7 @@ extension _AgentApiOperations on AgentController {
     AiReasoningEffort effort = AiReasoningEffort.auto,
     AiAvailableModel? capabilities,
     String? anthropicScope,
+    List<Map<String, Object>>? projectTools,
     void Function(String text, bool reasoning)? onDelta,
   }) async {
     Map<String, Object> body({bool stream = false}) => AgentApiCodec.request(
@@ -34,6 +35,7 @@ extension _AgentApiOperations on AgentController {
       anthropicScope: anthropicScope,
       stream: stream,
       remoteCode: _codeAvailable,
+      projectTools: projectTools,
     );
     final endpoint = model.endpoint.toString();
     final headers = _headers(

@@ -139,6 +139,7 @@ class SessionController extends GetxController {
     SessionKind.recordings ||
     SessionKind.x11Forward ||
     SessionKind.settings ||
+    SessionKind.remoteCode ||
     SessionKind.localTerminal ||
     SessionKind.publicKeyDeploy => null,
     _ => (session!.host.id, session.kind.usesGatewayEndpoint),
@@ -1284,6 +1285,7 @@ class SessionController extends GetxController {
   static const globalX11SessionId = 'global:x11-forward';
   static const globalPublicKeyDeploySessionId = 'global:public-key-deploy';
   static const settingsSessionId = 'global:settings';
+  static const remoteCodeSessionId = 'global:remote-code';
   static const recordingsSessionId = 'global:recordings';
 
   /// 首页是工作区未选中会话时的常驻视图，不占用标签序号或连接资源。
@@ -1291,6 +1293,10 @@ class SessionController extends GetxController {
 
   String openRecordings() =>
       _openTool(recordingsSessionId, SessionKind.recordings, '会话回放');
+
+  /// 关闭标签只销毁视图，连接和 MCP 授权由项目控制器管理。
+  String openRemoteCode() =>
+      _openTool(remoteCodeSessionId, SessionKind.remoteCode, '远端代码开发');
 
   String openX11Center() =>
       _openTool(globalX11SessionId, SessionKind.x11Forward, 'X11 转发');

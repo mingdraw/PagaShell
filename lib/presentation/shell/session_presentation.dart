@@ -36,6 +36,7 @@ extension SessionPresentation on Session {
     SessionKind.publicKeyDeploy => '免密部署'.tr,
     SessionKind.remoteDesktop => '远程桌面'.tr,
     SessionKind.settings => '设置'.tr,
+    SessionKind.remoteCode => '远端代码开发'.tr,
     SessionKind.recordings => '会话回放'.tr,
   };
 
@@ -55,6 +56,7 @@ extension SessionPresentation on Session {
     SessionKind.containerTerminal => AppIcons.container,
     SessionKind.containerLogs => AppIcons.fileText,
     SessionKind.settings => AppIcons.settings,
+    SessionKind.remoteCode => AppIcons.code,
     SessionKind.remoteDesktop => AppIcons.forServiceType(host.serviceType),
   };
 }

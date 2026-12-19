@@ -8,6 +8,7 @@ import '../../application/ai/agent_api_codec.dart';
 import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
+import '../../application/projects/code_projects_controller.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/settings/app_password_controller.dart';
 import '../../application/settings/settings_controller.dart';
@@ -24,6 +25,7 @@ import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
+import '../projects/project_center.dart';
 import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
 import 'app_password.dart';
@@ -968,9 +970,9 @@ class _RemoteCodeSettings extends StatelessWidget {
       color: shadcn.Theme.of(context).colorScheme.mutedForeground,
     );
     final mcpHint = switch (access) {
-      null => '本地 MCP 服务未运行，外部工具暂时无法使用远端开发。',
-      McpAccessMode.readOnly => 'MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
-      McpAccessMode.fullAccess => 'MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
+      null => '运维 MCP 未运行。可在远端代码开发标签页单独授权项目。',
+      McpAccessMode.readOnly => '运维 MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
+      McpAccessMode.fullAccess => '运维 MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
     };
     return SettingsSectionCard(
       key: const ValueKey('ai-remote-code-section'),
@@ -990,7 +992,7 @@ class _RemoteCodeSettings extends StatelessWidget {
                   const AppIcon(AppIcons.code, size: 16),
                   Flexible(
                     child: Text(
-                      'SSH 远端开发'.tr,
+                      '远端代码开发'.tr,
                       style: const TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w600,
@@ -1016,7 +1018,7 @@ class _RemoteCodeSettings extends StatelessWidget {
             ],
           ),
           Text(
-            '在 AI 助手中用 @ 引用 SSH 终端，即可查找、搜索和读写代码。修改文件或执行 Bash 前需要确认。'.tr,
+            '在 AI 助手中用 @ 引用 SSH 终端，或在远端代码开发标签页选择 PagaCode 项目。项目工具受单独授权限制。'.tr,
             style: hint,
           ),
           Text(mcpHint.tr, style: hint),
@@ -1049,14 +1051,26 @@ class _ExperimentalSettings extends StatelessWidget {
           const SizedBox(height: 24),
           SettingsSwitch(
             id: 'experimental-remote-code',
-            label: 'SSH 远端开发'.tr,
-            description: '允许 Agent 和 MCP 按各自权限读写远端代码、执行 Bash。代码片段会返回给模型或外部工具。查找与搜索需要远端 Python 3.7+。'
+            label: '远端代码开发'.tr,
+            description: '通过 PagaCode 管理 Windows、macOS 和 Linux 项目，也可直接引用 SSH 终端读写代码、执行 Bash。获准的代码片段会返回给模型或外部工具。'
                 .tr,
             value: settings.experimentalRemoteCode.value,
             onChanged: loading || settings.savingExperimentalRemoteCode.value
                 ? null
                 : settings.setExperimentalRemoteCode,
           ),
+          if (settings.experimentalRemoteCode.value &&
+              Get.isRegistered<CodeProjectsController>()) ...[
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: shadcn.OutlineButton(
+                key: const ValueKey('settings-open-code-projects'),
+                onPressed: openProjectCenter,
+                child: Text('打开远端代码开发'.tr),
+              ),
+            ),
+          ],
         ],
       ),
     );

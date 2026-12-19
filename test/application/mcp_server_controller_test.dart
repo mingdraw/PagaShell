@@ -18,6 +18,8 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
+import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
+import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -33,6 +35,7 @@ import 'package:pagashell/infrastructure/mcp/local_mcp_http_server.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/code_project_fixture.dart';
 import '../support/fixture_terminal.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 
@@ -166,6 +169,27 @@ class _ScriptedSshEngine implements SshEngine {
       if (!ok) throw const SshEngineException('主机指纹未通过验证');
     }
     return sessionFactory(host, credentials);
+  }
+}
+
+class _SlowMcpFactory extends LocalMcpServerFactory {
+  final bound = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<McpServerHandle> start({
+    required int port,
+    required String token,
+    required McpServerDelegate delegate,
+  }) async {
+    final handle = await super.start(
+      port: port,
+      token: token,
+      delegate: delegate,
+    );
+    bound.complete();
+    await resume.future;
+    return handle;
   }
 }
 
@@ -450,7 +474,7 @@ void main() {
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: const LocalMcpServerFactory(),
+        serverFactory: LocalMcpServerFactory(),
       );
       mcp.onInit();
       await mcp.ready;
@@ -466,6 +490,116 @@ void main() {
       sessions.onClose();
     });
 
+    test('项目与运维使用同一端口，授权隔离，改端口与撤权对所有入口生效', () async {
+      final fx = ProjectFixture(mcp: mcp);
+      addTearDown(fx.dispose);
+      final first = await fx.bind();
+      final second = await fx.bind(access: ProjectAccess.status, run: false);
+      final workspace = fx.workspace;
+      final firstToken = await workspace.token(first);
+      final secondToken = await workspace.token(second);
+      expect(first.tokenEnvironment, isNot(second.tokenEnvironment));
+      await workspace.startMcp(first);
+      await workspace.startMcp(second);
+      expect(mcp.running.value, isFalse);
+      expect(mcp.config.enabled, isFalse);
+      expect(mcp.token.value, isNull);
+      expect(workspace.endpointUrl, mcp.endpointUrl);
+      Future<Set<String>> tools(String token) async {
+        final data = await _mcpCall(
+          client,
+          mcp.config.port,
+          token,
+          'tools/list',
+        );
+        return _asList(_asMap(data['result'])['tools'])
+            .map((tool) => _asMap(tool)['name'] as String)
+            .toSet();
+      }
+
+      expect(await tools(firstToken), contains('project_read'));
+      expect(await tools(secondToken), isNot(contains('project_read')));
+      expect(await tools(secondToken), contains('project_status'));
+      final previous = mcp.config.port;
+      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(reserved.close);
+      await expectLater(
+        mcp.updatePort(reserved.port),
+        throwsA(isA<McpServerException>()),
+      );
+      expect(mcp.config.port, previous);
+      expect(await tools(firstToken), contains('project_read'));
+      final next = await _reserveFreeLoopbackPort();
+      await mcp.updatePort(next);
+      expect(workspace.endpointUrl, 'http://127.0.0.1:$next/mcp');
+      expect(await tools(secondToken), contains('project_status'));
+      final released = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        previous,
+      );
+      await released.close();
+      await mcp.setEnabled(true);
+      final opsToken = mcp.token.value!;
+      expect(await tools(opsToken), contains('exec_ssh_command'));
+      expect(await tools(opsToken), isNot(contains('project_status')));
+      expect(await tools(firstToken), isNot(contains('exec_ssh_command')));
+      expect(
+        _isToolError(
+          await _mcpCall(
+            client,
+            next,
+            firstToken,
+            'tools/call',
+            params: {
+              'name': 'exec_ssh_command',
+              'arguments': {'command': 'pwd'},
+            },
+          ),
+        ),
+        isTrue,
+      );
+      await mcp.updatePort(await _reserveFreeLoopbackPort());
+      expect(workspace.endpointUrl, mcp.endpointUrl);
+      expect(await tools(opsToken), contains('exec_ssh_command'));
+      expect(await tools(secondToken), contains('project_status'));
+      await workspace.resetToken(first);
+      expect(await tools(secondToken), contains('project_status'));
+      expect(await tools(opsToken), contains('exec_ssh_command'));
+      await mcp.setEnabled(false);
+      expect(await tools(secondToken), contains('project_status'));
+      await workspace.stopMcp(second);
+      final free = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        mcp.config.port,
+      );
+      await free.close();
+    });
+
+    test('控制器关闭时回收延迟启动的监听，不保留令牌', () async {
+      final factory = _SlowMcpFactory();
+      final closing = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        serverFactory: factory,
+      );
+      await closing.ready;
+      final starting = closing.setEnabled(true);
+      await factory.bound.future.timeout(const Duration(seconds: 3));
+      closing.onClose();
+      factory.resume.complete();
+      await expectLater(starting, throwsA(isA<McpServerException>()));
+      expect(closing.token.value, isNull);
+      expect(closing.running.value, isFalse);
+      final probe = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        closing.config.port,
+      );
+      await probe.close();
+    });
+
     test('关闭的 MCP 服务启动时不载入已保存的令牌，打开设置仍可读取原令牌', () async {
       final savedToken = await aiSettings.ensureMcpToken();
       final disabled = McpServerController(
@@ -475,7 +609,7 @@ void main() {
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: const LocalMcpServerFactory(),
+        serverFactory: LocalMcpServerFactory(),
       );
       addTearDown(disabled.onClose);
       await disabled.ready;

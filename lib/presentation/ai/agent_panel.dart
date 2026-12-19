@@ -46,6 +46,7 @@ class AgentPanelState extends State<AgentPanel> {
   final _scroll = ScrollController();
   late final AgentController _agent = Get.find<AgentController>();
   late final Worker _entries;
+  late final Worker _projectChanges;
   final _stickToBottom = ValueNotifier<bool>(true);
   final _modelPopover = shadcn.OverlayController();
   bool _bottomScheduled = false;
@@ -70,6 +71,10 @@ class AgentPanelState extends State<AgentPanel> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    _projectChanges = _agent.watchProject(() {
+      _input.clear();
+      if (_showingHistory && mounted) _closeHistory();
+    });
     _entries = ever(_agent.entries, (_) {
       if (_agent.entries.isEmpty) {
         if (!_stickToBottom.value && mounted) {
@@ -117,6 +122,7 @@ class AgentPanelState extends State<AgentPanel> {
   @override
   void dispose() {
     _entries.dispose();
+    _projectChanges.dispose();
     _scroll.removeListener(_onScroll);
     _stickToBottom.dispose();
     _modelPopover.dispose();
@@ -127,6 +133,7 @@ class AgentPanelState extends State<AgentPanel> {
   }
 
   void _insertToTerminal(String code) {
+    if (_agent.project != null) return;
     final sessions = Get.isRegistered<SessionController>()
         ? Get.find<SessionController>()
         : null;
@@ -141,6 +148,10 @@ class AgentPanelState extends State<AgentPanel> {
 
   /// 将终端选区追加为可编辑的草稿，保留已有输入。
   void quoteTerminalSelection(String text) {
+    if (_agent.project != null) {
+      AppNotice.error('请先退出临时项目对话');
+      return;
+    }
     final selection = text.trimRight();
     if (selection.isEmpty) return;
     final quote = selection.split('\n').map((line) => '> $line').join('\n');
@@ -227,15 +238,19 @@ class AgentPanelState extends State<AgentPanel> {
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
             ),
-            AppIconButton(
-              key: const ValueKey('agent-history'),
-              semanticLabel: '历史对话'.tr,
-              tooltip: '历史对话'.tr,
-              icon: const AppIcon(
-                AppIcons.history,
-                size: AppTheme.toolbarIconSize,
-              ),
-              onPressed: _showHistory,
+            Obx(
+              () => _agent.project != null
+                  ? const SizedBox.shrink()
+                  : AppIconButton(
+                      key: const ValueKey('agent-history'),
+                      semanticLabel: '历史对话'.tr,
+                      tooltip: '历史对话'.tr,
+                      icon: const AppIcon(
+                        AppIcons.history,
+                        size: AppTheme.toolbarIconSize,
+                      ),
+                      onPressed: _showHistory,
+                    ),
             ),
             AppIconButton(
               key: const ValueKey('agent-new-chat'),
@@ -263,7 +278,7 @@ class AgentPanelState extends State<AgentPanel> {
         ),
       ),
       Obx(
-        () => _agent.historyError.value == null
+        () => _agent.project != null || _agent.historyError.value == null
             ? const SizedBox.shrink()
             : Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -762,30 +777,58 @@ class AgentPanelState extends State<AgentPanel> {
 
   Widget _welcome() {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final remoteCode = _agent.remoteCodeEnabled;
+    final project = _agent.project;
+    final caps = project?.capabilities;
+    final remoteCode = project == null && _agent.remoteCodeEnabled;
     final prompts = [
-      if (remoteCode)
-        (icon: AppIcons.code, prompt: '梳理项目结构和测试入口', subtitle: '请补充远端项目路径'),
-      (
-        icon: AppIcons.folderOpen,
-        prompt: '全面巡检服务器状态与资源瓶颈',
-        subtitle: '系统基线、进程、磁盘和监听端口',
-      ),
-      (
-        icon: AppIcons.terminal,
-        prompt: '排查 SSH 服务或端口异常',
-        subtitle: 'Linux/macOS 排障、资源、网络、服务与安全命令建议',
-      ),
-      (
-        icon: AppIcons.folderOpen,
-        prompt: '分析并优化当前 MySQL 配置',
-        subtitle: '内存预算、运行指标和配置变更',
-      ),
-      (
-        icon: AppIcons.settings2,
-        prompt: '调优系统文件句柄与内核参数',
-        subtitle: '内核、PAM、systemd 与运行态复验',
-      ),
+      if (caps != null) ...[
+        (
+          icon: AppIcons.settings2,
+          prompt: '查看当前项目的可用能力',
+          subtitle: '项目权限、索引和预设任务',
+        ),
+        if (caps.view)
+          (
+            icon: AppIcons.folderOpen,
+            prompt: '梳理项目结构和测试入口',
+            subtitle: '先查找文件和关键符号',
+          ),
+        if (caps.git)
+          (
+            icon: AppIcons.code,
+            prompt: '检查当前项目的 Git 变更',
+            subtitle: caps.code ? '按文件查看差异' : '列出已修改的文件',
+          ),
+        if (caps.tasks.isNotEmpty)
+          (
+            icon: AppIcons.terminal,
+            prompt: '汇总最近的构建和测试结果',
+            subtitle: '查看任务状态和测试统计',
+          ),
+      ] else ...[
+        if (remoteCode)
+          (icon: AppIcons.code, prompt: '梳理项目结构和测试入口', subtitle: '请补充远端项目路径'),
+        (
+          icon: AppIcons.folderOpen,
+          prompt: '全面巡检服务器状态与资源瓶颈',
+          subtitle: '系统基线、进程、磁盘和监听端口',
+        ),
+        (
+          icon: AppIcons.terminal,
+          prompt: '排查 SSH 服务或端口异常',
+          subtitle: 'Linux/macOS 排障、资源、网络、服务与安全命令建议',
+        ),
+        (
+          icon: AppIcons.folderOpen,
+          prompt: '分析并优化当前 MySQL 配置',
+          subtitle: '内存预算、运行指标和配置变更',
+        ),
+        (
+          icon: AppIcons.settings2,
+          prompt: '调优系统文件句柄与内核参数',
+          subtitle: '内核、PAM、systemd 与运行态复验',
+        ),
+      ],
     ];
     return SingleChildScrollView(
       padding: const EdgeInsets.all(18),
@@ -808,7 +851,8 @@ class AgentPanelState extends State<AgentPanel> {
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  (remoteCode ? '运维与开发助手' : '你的运维助手').tr,
+                  project?.target.name ??
+                      (remoteCode ? '运维与开发助手' : '你的运维助手').tr,
                   style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w600,
@@ -819,7 +863,9 @@ class AgentPanelState extends State<AgentPanel> {
           ),
           const SizedBox(height: 10),
           Text(
-            (remoteCode
+            (project != null
+                    ? '当前为临时项目对话，仅使用此项目已获准的工具。退出后清空对话。'
+                    : remoteCode
                     ? '除了巡检和配置服务器，还可以搜索和修改远端代码，在服务器上构建和测试。'
                     : '巡检服务器、后台运行命令，并审阅、应用和回滚配置。')
                 .tr,
@@ -852,15 +898,26 @@ class AgentPanelState extends State<AgentPanel> {
                           .join('\n'),
                     ),
                   ),
-                  child: shadcn.OutlineBadge(child: Text('SSH 远端开发'.tr)),
+                  child: shadcn.OutlineBadge(child: Text('远端代码开发'.tr)),
                 ),
-              for (final skill in AgentSkill.builtIn)
-                shadcn.Tooltip(
-                  tooltip: (_) => shadcn.TooltipContainer(
-                    child: Text(skill.description.tr),
+              if (project != null && caps != null) ...[
+                shadcn.OutlineBadge(
+                  child: Text(project.target.access.label.tr),
+                ),
+                if (caps.writable) shadcn.OutlineBadge(child: Text('补丁需审批'.tr)),
+                if (caps.git) const shadcn.OutlineBadge(child: Text('Git')),
+                if (caps.languages.isNotEmpty)
+                  const shadcn.OutlineBadge(child: Text('LSP')),
+                if (caps.tasks.isNotEmpty)
+                  shadcn.OutlineBadge(child: Text('后台任务'.tr)),
+              ] else
+                for (final skill in AgentSkill.builtIn)
+                  shadcn.Tooltip(
+                    tooltip: (_) => shadcn.TooltipContainer(
+                      child: Text(skill.description.tr),
+                    ),
+                    child: shadcn.OutlineBadge(child: Text(skill.title.tr)),
                   ),
-                  child: shadcn.OutlineBadge(child: Text(skill.title.tr)),
-                ),
             ],
           ),
           const SizedBox(height: 18),
@@ -980,7 +1037,10 @@ class AgentPanelState extends State<AgentPanel> {
       return ArchivedFileChangeCard(change: change);
     }
     if (entry.kind != AgentEntryKind.user) {
-      return _AgentReply(entry: entry, onInsertToTerminal: _insertToTerminal);
+      return _AgentReply(
+        entry: entry,
+        onInsertToTerminal: _agent.project == null ? _insertToTerminal : null,
+      );
     }
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -1138,7 +1198,7 @@ class _AgentReply extends StatelessWidget {
   const _AgentReply({required this.entry, required this.onInsertToTerminal});
 
   final AgentEntry entry;
-  final ValueChanged<String> onInsertToTerminal;
+  final ValueChanged<String>? onInsertToTerminal;
 
   @override
   Widget build(BuildContext context) => Obx(() {

@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
+import '../../../application/projects/code_projects_controller.dart';
 import '../../../application/session/recording_library.dart';
 import '../../../application/session/session_controller.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
+import '../../projects/project_center.dart';
 import '../../theme/app_theme.dart';
 import '../session_presentation.dart';
 import 'window_controls.dart';
@@ -75,20 +77,36 @@ class WorkspaceHeaderTrailingActions extends StatelessWidget {
     _sessions = sessions;
     _showLocalTerminal = sessions != null && sessions.canOpenLocalTerminal();
     _showPlayback = sessions != null && Get.isRegistered<RecordingLibrary>();
+    _showProjects =
+        Get.isRegistered<CodeProjectsController>() &&
+        Get.find<CodeProjectsController>().enabled.value;
   }
 
   late final SessionController? _sessions;
   late final bool _showLocalTerminal;
   late final bool _showPlayback;
+  late final bool _showProjects;
 
   double get width =>
       AppTheme.windowToolbarButtonSize *
-      ((_showLocalTerminal ? 1 : 0) + (_showPlayback ? 1 : 0));
+      ((_showLocalTerminal ? 1 : 0) +
+          (_showPlayback ? 1 : 0) +
+          (_showProjects ? 1 : 0));
 
   @override
   Widget build(BuildContext context) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
+      if (_showProjects)
+        WindowHeaderButton(
+          child: AppIconButton(
+            key: const ValueKey('open-code-projects'),
+            semanticLabel: '远端代码开发'.tr,
+            tooltip: '远端代码开发'.tr,
+            icon: const AppIcon(AppIcons.code, size: 16),
+            onPressed: openProjectCenter,
+          ),
+        ),
       if (_showLocalTerminal)
         WindowHeaderButton(
           child: AppIconButton(

@@ -254,6 +254,7 @@ void main() {
       const ValueKey('global-public-key-deploy-header-button'),
     );
     final agent = find.byKey(const ValueKey('agent-toggle'));
+    final code = find.byKey(const ValueKey('open-code-projects'));
     final local = find.byKey(const ValueKey('open-local-terminal'));
     final playback = find.byKey(const ValueKey('open-playback'));
     final appSettings = find.byKey(const ValueKey('app-settings-button'));
@@ -270,6 +271,7 @@ void main() {
       ].map(tester.getRect).toList();
       final rightRects = [
         agent,
+        code,
         local,
         playback,
         appSettings,

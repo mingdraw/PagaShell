@@ -105,7 +105,7 @@ extension _AgentHistoryOperations on AgentController {
   }
 
   void _saveConversation({bool deferred = false}) {
-    if (entries.isEmpty || isClosed) return;
+    if (project != null || entries.isEmpty || isClosed) return;
     if (deferred) {
       _storage.savePending = true;
       _storage.saveDebounce ??= Timer(const Duration(milliseconds: 500), () {
@@ -122,7 +122,7 @@ extension _AgentHistoryOperations on AgentController {
   }
 
   void _saveConversationNow() {
-    if (entries.isEmpty) return;
+    if (project != null || entries.isEmpty) return;
     final now = DateTime.now();
     final id = currentConversationId.value ??= List.generate(
       16,

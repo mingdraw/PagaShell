@@ -12,18 +12,91 @@ import '../../domain/mcp/mcp_server_transport.dart';
 /// 仅绑定 `127.0.0.1` 回环地址，强制校验 `Host`/`Origin` 防 DNS Rebinding，
 /// 并使用常量时间比较校验 `Authorization: Bearer <token>`。
 class LocalMcpServerFactory implements McpServerFactory {
-  const LocalMcpServerFactory();
+  HttpServer? _server;
+  final _routes = <_LocalMcpServerHandle>{};
+  Future<void> _pending = Future<void>.value();
+
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final result = _pending.then((_) => action());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<HttpServer> _bind(int port) async {
+    try {
+      return await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+        shared: false,
+      );
+    } on SocketException {
+      throw const McpServerException('MCP 服务端口已被占用或无权监听，请更换端口后重试');
+    } on Object {
+      throw const McpServerException('无法启动本地 MCP 服务，请检查端口设置后重试');
+    }
+  }
+
+  void _listen(HttpServer server) {
+    _server = server;
+    server.listen(
+      (request) => unawaited(_handleRequest(server, request)),
+      onError: (Object _, StackTrace _) {},
+    );
+  }
+
+  void _checkToken(String token, [_LocalMcpServerHandle? current]) {
+    if (token.isEmpty ||
+        _routes.any((r) => r != current && r._token == token)) {
+      throw const McpServerException('MCP 令牌无效或重复，请重置令牌');
+    }
+  }
 
   @override
   Future<McpServerHandle> start({
     required int port,
     required String token,
     required McpServerDelegate delegate,
-  }) =>
-      _LocalMcpServerHandle.bind(port: port, token: token, delegate: delegate);
+  }) => _serialize(() async {
+    _checkToken(token);
+    if (_server == null) {
+      _listen(await _bind(port));
+    } else if (port != _server!.port) {
+      throw const McpServerException('MCP 端口已变更，请重试');
+    }
+    final route = _LocalMcpServerHandle(this, token, delegate);
+    _routes.add(route);
+    return route;
+  });
+
+  @override
+  Future<void> changePort(int port, Future<void> Function() save) =>
+      _serialize(() async {
+        final previous = _server;
+        if (previous == null || previous.port == port) return save();
+        final next = await _bind(port);
+        try {
+          await save();
+        } on Object {
+          await next.close(force: true);
+          rethrow;
+        }
+        _listen(next);
+        final closing = [for (final route in _routes) route._clearSessions()];
+        await previous.close(force: true);
+        await Future.wait(closing);
+      });
+
+  Future<void> _remove(_LocalMcpServerHandle route) => _serialize(() async {
+    _routes.remove(route);
+    if (_routes.isEmpty) {
+      final server = _server;
+      _server = null;
+      await server?.close(force: true);
+    }
+  });
 }
 
-class _McpSession {
+class _McpSession implements McpToolSession {
   _McpSession({required this.id, required this.protocolVersion})
     : lastActiveAt = DateTime.now();
 
@@ -31,6 +104,29 @@ class _McpSession {
   final String protocolVersion;
   DateTime lastActiveAt;
   final Set<_SseListener> sseListeners = {};
+  final _onClose = <void Function()>{};
+  bool _active = true;
+
+  @override
+  bool get active => _active;
+
+  @override
+  void Function() onClose(void Function() listener) {
+    if (!_active) {
+      listener();
+      return () {};
+    }
+    _onClose.add(listener);
+    return () => _onClose.remove(listener);
+  }
+
+  void end() {
+    _active = false;
+    for (final listener in _onClose.toList()) {
+      listener();
+    }
+    _onClose.clear();
+  }
 }
 
 class _SseListener {
@@ -53,62 +149,21 @@ class _SseListener {
 }
 
 class _LocalMcpServerHandle implements McpServerHandle {
-  _LocalMcpServerHandle._({
-    required this._server,
-    required this._token,
-    required this._delegate,
-  }) {
-    _server.listen(
-      (request) => unawaited(_handleRequest(request)),
-      onError: (Object _, StackTrace _) {},
-    );
-  }
+  _LocalMcpServerHandle(this._owner, this._token, this._delegate);
 
-  static const supportedProtocolVersions = [
-    '2025-06-18',
-    '2025-03-26',
-    '2024-11-05',
-  ];
-  static const _maxBodyBytes = 4 * 1024 * 1024;
-  static const _maxOverflowDrainBytes = 256 * 1024;
-  static const _maxSessions = 32;
-  static const _maxConcurrentCalls = 8;
   static const _sessionIdleTtl = Duration(hours: 24);
-  static const _sseKeepaliveInterval = Duration(seconds: 25);
 
-  final HttpServer _server;
+  final LocalMcpServerFactory _owner;
   final McpServerDelegate _delegate;
   String _token;
   bool _closed = false;
+  int _generation = 0;
   int _inFlightCalls = 0;
   final Map<String, _McpSession> _sessions = {};
   final _sessionCountController = StreamController<int>.broadcast();
 
-  static Future<_LocalMcpServerHandle> bind({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  }) async {
-    try {
-      final server = await HttpServer.bind(
-        InternetAddress.loopbackIPv4,
-        port,
-        shared: false,
-      );
-      return _LocalMcpServerHandle._(
-        server: server,
-        token: token,
-        delegate: delegate,
-      );
-    } on SocketException {
-      throw const McpServerException('MCP 服务端口已被占用或无权监听，请更换端口后重试');
-    } on Object {
-      throw const McpServerException('无法启动本地 MCP 服务，请检查端口设置后重试');
-    }
-  }
-
   @override
-  int get port => _server.port;
+  int get port => _owner._server!.port;
 
   @override
   int get activeSessionCount => _sessions.length;
@@ -118,7 +173,16 @@ class _LocalMcpServerHandle implements McpServerHandle {
 
   @override
   void updateToken(String token) {
+    if (_closed || token == _token) return;
+    _owner._checkToken(token, this);
     _token = token;
+    _generation++;
+    _delegate.invalidatePendingCodeRequests();
+    for (final session in _sessions.values) {
+      for (final listener in session.sseListeners.toList()) {
+        unawaited(listener.close());
+      }
+    }
   }
 
   @override
@@ -145,20 +209,22 @@ class _LocalMcpServerHandle implements McpServerHandle {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    await Future.wait([_clearSessions(), _owner._remove(this)]);
+    await _sessionCountController.close();
+  }
+
+  Future<void> _clearSessions() async {
+    _generation++;
+    _delegate.invalidatePendingCodeRequests();
     final listeners = <_SseListener>[
       for (final session in _sessions.values) ...session.sseListeners,
     ];
+    for (final session in _sessions.values) {
+      session.end();
+    }
     _sessions.clear();
     _emitSessionCount();
-    for (final listener in listeners) {
-      await listener.close();
-    }
-    try {
-      await _server.close(force: true);
-    } on Object {
-      // 退出期间忽略关闭异常。
-    }
-    await _sessionCountController.close();
+    await Future.wait(listeners.map((listener) => listener.close()));
   }
 
   void _emitSessionCount() {
@@ -179,12 +245,14 @@ class _LocalMcpServerHandle implements McpServerHandle {
         .toList();
     if (expired.isEmpty) return;
     for (final id in expired) {
-      _sessions.remove(id);
+      _sessions.remove(id)?.end();
     }
     _emitSessionCount();
   }
+}
 
-  Future<void> _handleRequest(HttpRequest request) async {
+extension _McpRouter on LocalMcpServerFactory {
+  Future<void> _handleRequest(HttpServer server, HttpRequest request) async {
     final response = request.response;
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('X-Content-Type-Options', 'nosniff');
@@ -199,7 +267,11 @@ class _LocalMcpServerHandle implements McpServerHandle {
         return;
       }
 
-      if (!_isAllowedHost(request.headers.value(HttpHeaders.hostHeader)) ||
+      if (!identical(server, _server) ||
+          !_isAllowedHost(
+            request.headers.value(HttpHeaders.hostHeader),
+            server.port,
+          ) ||
           !_isAllowedOrigin(request.headers.value('origin'))) {
         await _sendJson(response, HttpStatus.forbidden, {
           'jsonrpc': '2.0',
@@ -212,9 +284,10 @@ class _LocalMcpServerHandle implements McpServerHandle {
         return;
       }
 
-      if (!_isAuthorized(
+      final route = _authorize(
         request.headers.value(HttpHeaders.authorizationHeader),
-      )) {
+      );
+      if (route == null) {
         response.headers.set(
           HttpHeaders.wwwAuthenticateHeader,
           'Bearer realm="PagaShell MCP"',
@@ -230,15 +303,15 @@ class _LocalMcpServerHandle implements McpServerHandle {
         return;
       }
 
-      _evictExpiredSessions();
+      route._evictExpiredSessions();
 
       switch (request.method.toUpperCase()) {
         case 'POST':
-          await _handlePost(request);
+          await route._handlePost(request);
         case 'GET':
-          await _handleGetSse(request);
+          await route._handleGetSse(request);
         case 'DELETE':
-          await _handleDelete(request);
+          await route._handleDelete(request);
         default:
           response.headers.set(HttpHeaders.allowHeader, 'POST, GET, DELETE');
           await _sendJson(response, HttpStatus.methodNotAllowed, {
@@ -258,7 +331,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
     }
   }
 
-  bool _isAllowedHost(String? hostHeader) {
+  bool _isAllowedHost(String? hostHeader, int port) {
     if (hostHeader == null || hostHeader.trim().isEmpty) return true;
     final normalized = hostHeader.trim().toLowerCase();
     return normalized == '127.0.0.1' ||
@@ -277,11 +350,17 @@ class _LocalMcpServerHandle implements McpServerHandle {
         (host == '127.0.0.1' || host == 'localhost');
   }
 
-  bool _isAuthorized(String? authHeader) {
-    if (authHeader == null) return false;
+  _LocalMcpServerHandle? _authorize(String? authHeader) {
+    if (authHeader == null) return null;
     final parts = authHeader.trim().split(RegExp(r'\s+'));
-    if (parts.length != 2 || parts[0].toLowerCase() != 'bearer') return false;
-    return _constantTimeEquals(parts[1], _token);
+    if (parts.length != 2 || parts[0].toLowerCase() != 'bearer') return null;
+    _LocalMcpServerHandle? match;
+    for (final route in _routes) {
+      if (_constantTimeEquals(parts[1], route._token) && !route._closed) {
+        match = route;
+      }
+    }
+    return match;
   }
 
   static bool _constantTimeEquals(String a, String b) {
@@ -298,10 +377,28 @@ class _LocalMcpServerHandle implements McpServerHandle {
     }
     return diff == 0 && bBytes.isNotEmpty;
   }
+}
+
+extension _McpRequests on _LocalMcpServerHandle {
+  static const supportedProtocolVersions = [
+    '2025-06-18',
+    '2025-03-26',
+    '2024-11-05',
+  ];
+  static const _maxBodyBytes = 4 * 1024 * 1024;
+  static const _maxOverflowDrainBytes = 256 * 1024;
+  static const _maxSessions = 32;
+  static const _maxConcurrentCalls = 8;
+  static const _sseKeepaliveInterval = Duration(seconds: 25);
 
   Future<void> _handlePost(HttpRequest request) async {
     final response = request.response;
+    final generation = _generation;
+    Future<void> revoked() => _sendJson(response, HttpStatus.unauthorized, {
+      'error': 'MCP authorization changed.',
+    }, closeConnection: true);
     final bytes = await _readBodyBounded(request);
+    if (_closed || generation != _generation) return revoked();
     if (bytes == null) {
       await _sendJson(response, HttpStatus.requestEntityTooLarge, {
         'jsonrpc': '2.0',
@@ -339,13 +436,8 @@ class _LocalMcpServerHandle implements McpServerHandle {
       return;
     }
 
-    final containsInitialize = messages.any(
-      (item) => item is Map<String, dynamic> && item['method'] == 'initialize',
-    );
     _McpSession? activeSession;
-    if (!containsInitialize &&
-        sessionIdHeader != null &&
-        sessionIdHeader.isNotEmpty) {
+    if (sessionIdHeader != null && sessionIdHeader.isNotEmpty) {
       activeSession = _sessions[sessionIdHeader];
       if (activeSession == null) {
         await _sendJson(response, HttpStatus.notFound, {
@@ -368,9 +460,16 @@ class _LocalMcpServerHandle implements McpServerHandle {
         responses.add(_rpcError(null, -32600, 'Invalid Request.'));
         continue;
       }
-      final outcome = await _dispatchJsonRpc(raw);
+      final outcome = await _dispatchJsonRpc(raw, activeSession);
+      if (_closed || generation != _generation) return revoked();
+      if (activeSession?.active == false) {
+        return _sendJson(response, HttpStatus.notFound, {
+          'error': 'Unknown or expired MCP session.',
+        }, closeConnection: true);
+      }
       if (outcome.createdSessionId != null) {
         createdSessionId = outcome.createdSessionId;
+        activeSession ??= _sessions[createdSessionId];
       }
       if (outcome.payload != null) {
         responses.add(outcome.payload!);
@@ -472,6 +571,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
       });
       return;
     }
+    removed.end();
     for (final listener in removed.sseListeners.toList()) {
       await listener.close();
     }
@@ -482,7 +582,10 @@ class _LocalMcpServerHandle implements McpServerHandle {
   }
 
   Future<({Map<String, Object?>? payload, String? createdSessionId})>
-  _dispatchJsonRpc(Map<String, dynamic> message) async {
+  _dispatchJsonRpc(
+    Map<String, dynamic> message,
+    _McpSession? activeSession,
+  ) async {
     final hasId = message.containsKey('id');
     final id = message['id'];
     final method = message['method'];
@@ -584,6 +687,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
           final result = await _delegate.callTool(
             name.trim(),
             (rawArgs as Map<String, dynamic>?) ?? const {},
+            clientSession: activeSession,
           );
           return (
             payload: _rpcResult(id, {
@@ -691,7 +795,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
       final oldest = _sessions.values.reduce(
         (a, b) => a.lastActiveAt.isBefore(b.lastActiveAt) ? a : b,
       );
-      _sessions.remove(oldest.id);
+      _sessions.remove(oldest.id)?.end();
       for (final listener in oldest.sseListeners.toList()) {
         unawaited(listener.close());
       }
@@ -742,22 +846,22 @@ class _LocalMcpServerHandle implements McpServerHandle {
     'id': id,
     'error': {'code': code, 'message': message},
   };
+}
 
-  Future<void> _sendJson(
-    HttpResponse response,
-    int statusCode,
-    Object body, {
-    bool closeConnection = false,
-  }) async {
-    if (closeConnection) {
-      response.persistentConnection = false;
-    }
-    response.statusCode = statusCode;
-    response.headers.set(
-      HttpHeaders.contentTypeHeader,
-      'application/json; charset=utf-8',
-    );
-    response.add(utf8.encode(jsonEncode(body)));
-    await response.close();
+Future<void> _sendJson(
+  HttpResponse response,
+  int statusCode,
+  Object body, {
+  bool closeConnection = false,
+}) async {
+  if (closeConnection) {
+    response.persistentConnection = false;
   }
+  response.statusCode = statusCode;
+  response.headers.set(
+    HttpHeaders.contentTypeHeader,
+    'application/json; charset=utf-8',
+  );
+  response.add(utf8.encode(jsonEncode(body)));
+  await response.close();
 }

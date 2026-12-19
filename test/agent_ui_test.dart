@@ -1359,7 +1359,11 @@ ss -lntp
         find.byKey(const ValueKey('app-settings-button')),
       );
       expect(tester.getSize(viewport).width, 0);
-      expect(agentButtonBounds.right, settingsButtonBounds.left);
+      final projectsButtonBounds = tester.getRect(
+        find.byKey(const ValueKey('open-code-projects')),
+      );
+      expect(agentButtonBounds.right, projectsButtonBounds.left);
+      expect(projectsButtonBounds.right, settingsButtonBounds.left);
       expect(
         settingsButtonBounds.right,
         windowButtons?.left ??
@@ -1552,7 +1556,7 @@ ss -lntp
       );
       await closeSettingsTab(tester);
       expect(find.text('Operations and development'), findsOneWidget);
-      expect(find.text('Remote development over SSH'), findsOneWidget);
+      expect(find.text('Remote code development'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('agent-reasoning-select')));
       await pumpModelOptions(tester);
       await tester.tap(find.text('Extra high').hitTestable());
@@ -1855,7 +1859,7 @@ ss -lntp
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('SSH 远端开发按开关显示，快捷引用只列普通 SSH，保留草稿和已有引用', (tester) async {
+  testWidgets('远端代码开发按开关显示，快捷引用只列普通 SSH，保留草稿和已有引用', (tester) async {
     final capture = await pump(tester, size: const Size(800, 600));
     final settings = Get.find<SettingsController>();
     final sessions = Get.find<SessionController>();
@@ -1885,12 +1889,12 @@ ss -lntp
     expect(find.text('你的运维助手'), findsOneWidget);
     expect(header, findsNothing);
     expect(prompt, findsNothing);
-    expect(find.text('SSH 远端开发'), findsNothing);
+    expect(find.text('远端代码开发'), findsNothing);
     await settings.setExperimentalRemoteCode(true);
     await tester.pumpAndSettle();
     expect(header, findsOneWidget);
     expect(prompt, findsOneWidget);
-    expect(find.text('SSH 远端开发'), findsOneWidget);
+    expect(find.text('远端代码开发'), findsOneWidget);
     expect(find.text('请先连接 SSH'), findsOneWidget);
     expect(picker, findsNothing);
     sessions.sessions.add(ssh);
@@ -1953,7 +1957,7 @@ ss -lntp
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('AI 设置显示 SSH 远端开发时保留模型配置草稿', (tester) async {
+  testWidgets('AI 设置显示 远端代码开发时保留模型配置草稿', (tester) async {
     final capture = await pump(tester);
     final settings = Get.find<SettingsController>();
     await settings.setExperimentalRemoteCode(false);
@@ -1975,7 +1979,7 @@ ss -lntp
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('SSH 远端开发入口在英文窄栏可用，关闭开关时收起专用选择器', (tester) async {
+  testWidgets('远端代码开发入口在英文窄栏可用，关闭开关时收起专用选择器', (tester) async {
     final capture = await pump(tester, size: const Size(800, 600));
     final settings = Get.find<SettingsController>();
     unawaited(Get.updateLocale(const Locale('en', 'US')));

@@ -4,12 +4,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import 'support/code_project_fixture.dart';
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
@@ -58,23 +61,23 @@ void main() {
     await tapSettingsNav(tester, SettingsTab.ai);
   }
 
-  testWidgets('SSH 远端开发在 AI 设置中跟随开关和 MCP 实际权限，管理入口返回实验性设置', (tester) async {
+  testWidgets('远端代码开发在 AI 设置中跟随开关和 MCP 实际权限，管理入口返回实验性设置', (tester) async {
     await openAiSettingsTab(tester);
     final settings = Get.find<SettingsController>();
     final mcp = Get.find<McpServerController>();
     final section = find.byKey(const ValueKey('ai-remote-code-section'));
     expect(settings.experimentalRemoteCode.value, isTrue);
     expect(section, findsOneWidget);
-    expect(find.text('SSH 远端开发'), findsOneWidget);
+    expect(find.text('远端代码开发'), findsOneWidget);
     expect(find.textContaining('在 AI 助手中用 @ 引用 SSH 终端'), findsOneWidget);
-    expect(find.textContaining('本地 MCP 服务未运行'), findsOneWidget);
+    expect(find.textContaining('运维 MCP 未运行'), findsOneWidget);
     expect(mcp.running.value, isFalse);
 
     await mcp.setAccessMode(McpAccessMode.readOnly);
     await mcp.setEnabled(true);
     await tester.pumpAndSettle();
     expect(find.textContaining('MCP 处于只读模式'), findsOneWidget);
-    expect(find.textContaining('本地 MCP 服务未运行'), findsNothing);
+    expect(find.textContaining('运维 MCP 未运行'), findsNothing);
     await mcp.setAccessMode(McpAccessMode.fullAccess);
     await tester.pumpAndSettle();
     expect(find.textContaining('MCP 允许外部工具读写代码'), findsOneWidget);
@@ -235,6 +238,52 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('仅运行项目时可改统一端口，启停运维 MCP 不会关闭项目', (tester) async {
+    await openAiSettingsTab(tester);
+    final fx = ProjectFixture();
+    addTearDown(fx.dispose);
+    final projects = Get.find<CodeProjectsController>();
+    final mcp = Get.find<McpServerController>();
+    final p = fx.project();
+    Get.find<SessionController>().sessions.add(fx.session);
+    await projects.save(p);
+    await projects.connect(p, fx.session);
+    await projects.startMcp(p);
+    await tester.pumpAndSettle();
+    expect(mcp.running.value, isFalse);
+    expect(mcp.token.value, isNull);
+    expect(find.text('运维 MCP'), findsOneWidget);
+    expect(find.textContaining('另有 1 个项目共用此端口'), findsOneWidget);
+    final input = find.byKey(const ValueKey('mcp-port-input'));
+    await tester.ensureVisible(input);
+    await tester.enterText(input, '49327');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('mcp-port-apply')));
+    await tester.pumpAndSettle();
+    expect(projects.endpointUrl, 'http://127.0.0.1:49327/mcp');
+    expect(mcp.endpointUrl, projects.endpointUrl);
+    expect(mcp.running.value, isFalse);
+    expect(mcp.token.value, isNull);
+    final toggle = find.byKey(const ValueKey('mcp-enabled-switch'));
+    for (final enabled in [true, false]) {
+      await tester.pump(const Duration(seconds: 6));
+      await tester.ensureVisible(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+      expect(find.text(enabled ? '运维 MCP 已启动' : '运维 MCP 已停止'), findsOneWidget);
+      expect(mcp.running.value, enabled);
+      expect(projects.serving, contains(p.id));
+    }
+    await projects.disconnect(p.id);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('另有 1 个项目共用此端口'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('英文界面下本地 MCP 设置文案完整翻译', (tester) async {
     Get.locale = AppTranslations.englishLocale;
     await tester.pumpWidget(
@@ -249,7 +298,7 @@ void main() {
     expect(find.text('Copy Codex Config'), findsOneWidget);
     expect(find.text('Copy MCP JSON'), findsOneWidget);
     expect(find.text('Recent Tool Calls'), findsOneWidget);
-    expect(find.text('Remote development over SSH'), findsOneWidget);
+    expect(find.text('Remote code development'), findsOneWidget);
     expect(find.text('Experimental settings'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
