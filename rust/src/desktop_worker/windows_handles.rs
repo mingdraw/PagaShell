@@ -39,13 +39,13 @@ use super::wire::{MapOffer, MAX_FRAME_BYTES};
 const TUNNEL_PIPE_BUFFER: u32 = 256 * 1024;
 static TUNNEL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct WorkerJob {
+pub(crate) struct WorkerJob {
     job: OwnedHandle,
     process: OwnedHandle,
 }
 
 impl WorkerJob {
-    pub(super) fn attach(child: RawHandle) -> io::Result<Self> {
+    pub(crate) fn attach(child: RawHandle) -> io::Result<Self> {
         // Neither the Job handle nor the parent's process handle is inherited.
         let job = owned(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -84,7 +84,7 @@ impl WorkerJob {
         Ok(Self { job, process })
     }
 
-    pub(super) fn terminate(&self) {
+    pub(crate) fn terminate(&self) {
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
 

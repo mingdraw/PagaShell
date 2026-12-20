@@ -3665,6 +3665,7 @@ dependencies = [
  "ring",
  "russh",
  "russh-sftp",
+ "rustix",
  "rustls-native-certs",
  "serde",
  "serde_json",

@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
@@ -10,15 +9,13 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use tokio::{
-    process::Command,
     sync::{watch, Mutex},
     time,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::{
+    handles::{FrameReader, TunnelPipe},
     rpc::{Client, Messages, RDP_MESSAGES, VNC_MESSAGES},
-    windows_handles::{FrameReader, TunnelPipe, WorkerJob},
     wire::{Reply, Request, MAX_FRAME_BYTES, VERSION},
 };
 use crate::api::desktop::{
@@ -27,6 +24,7 @@ use crate::api::desktop::{
 };
 use crate::api::page::PageGateway;
 use crate::api::vnc::VncInputEvent;
+use crate::worker_process::{WorkerJob, WorkerProcess};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
 // RDP authentication and activation can each take up to 30s.
@@ -56,45 +54,19 @@ async fn spawn_worker(
     session_id: u32,
     registry: &'static LazyLock<Mutex<HashMap<u32, Arc<Worker>>>>,
 ) -> Result<DesktopWorkerStarted> {
-    let mut child = Command::new(std::env::current_exe().context("无法定位 PagaShell")?)
-        .arg("--pagashell-rdp-worker")
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(if crate::desktop_diagnostics::frame_metrics_enabled() {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true)
-        .spawn()
-        .context("无法启动 Windows 远程桌面会话进程")?;
-    let process_id = child.id().context("远程桌面会话进程已退出")?;
-    let process = child.raw_handle().context("远程桌面会话进程已退出")?;
-    // The child blocks on its private input until this succeeds. No network or
-    // credentials reach a child that is not enrolled in its own Job Object.
-    let job = Arc::new(WorkerJob::attach(process).context("无法隔离 Windows 远程桌面会话进程")?);
-    let input = child.stdin.take().context("无法打开远程桌面会话进程输入")?;
-    let output = child
-        .stdout
-        .take()
-        .context("无法打开远程桌面会话进程输出")?;
+    let WorkerProcess {
+        process_id,
+        input,
+        output,
+        job,
+        monitor,
+    } = WorkerProcess::spawn(
+        "--pagashell-rdp-worker",
+        crate::desktop_diagnostics::frame_metrics_enabled(),
+    )?;
     let client = Client::start_with_messages(output, input, messages);
-    let (exited_tx, exited) = watch::channel(false);
-    let monitor = client.clone();
-    let monitored_job = job.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = child.wait() => {}
-            _ = monitor.stopped() => {
-                monitored_job.terminate();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        monitored_job.terminate();
-        exited_tx.send_replace(true);
-    });
+    let observer = client.clone();
+    let exited = monitor.start(async move { observer.stopped().await });
     let worker = Arc::new(Worker {
         client,
         messages,
@@ -490,6 +462,7 @@ impl Worker {
                     *slot = Some(current);
                     return Ok(None);
                 }
+                #[cfg(windows)]
                 Reply::GpuFrame { mut frame, surface } => {
                     crate::rdp::validate_desktop_size(frame.width, frame.height)
                         .map_err(|_| self.protocol_error())?;

@@ -55,7 +55,7 @@ Future<void> desktopClipboardCancel({required int sessionId}) => RustLib
     .api
     .crateApiDesktopDesktopClipboardCancel(sessionId: sessionId);
 
-/// Starts a Windows RDP worker and returns its cancellable session before
+/// Starts an RDP worker and returns its cancellable session before
 /// any network operation starts. No target or credentials are passed on argv.
 Future<DesktopWorkerStarted> desktopWorkerOpen() =>
     RustLib.instance.api.crateApiDesktopDesktopWorkerOpen();

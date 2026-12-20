@@ -29,7 +29,6 @@ class _ProjectMcp extends StatelessWidget {
   Widget build(BuildContext context) => Obx(() {
     final serving = workspace.serving.contains(project.id);
     final busy = workspace.busy.value;
-    final ready = workspace.clients.containsKey(project.id);
     final endpoint = workspace.endpointUrl;
     final variable = project.tokenEnvironment;
     final snippet =
@@ -46,9 +45,9 @@ class _ProjectMcp extends StatelessWidget {
           SettingsSwitch(
             id: 'project-mcp-toggle',
             label: (serving ? '项目 MCP 已启动' : '项目 MCP 已停止').tr,
-            description: ready ? '仅授权当前项目。SSH 断开或关闭实验功能时自动停止。'.tr : '请先连接项目'.tr,
+            description: '首次调用工具时独立连接 SSH。首次信任主机指纹请在项目卡片点击「连接项目」。'.tr,
             value: serving,
-            onChanged: busy || !ready
+            onChanged: busy
                 ? null
                 : (v) => _guard(
                     () => v

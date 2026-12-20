@@ -676,43 +676,29 @@ class RustRdpEngine implements RdpEngine {
       }
       checkCancelled();
       final desktop.DesktopHandshake prepared;
-      if (Platform.isWindows) {
-        // Register a cancellable handle before the worker starts network I/O.
-        final worker = await desktop.desktopWorkerOpen();
-        id = worker.sessionId;
-        checkCancelled();
-        if (gateway?.host.gatewayType == GatewayType.page) {
-          prepared = await desktop.desktopWorkerHandshakeViaPage(
-            sessionId: id,
-            host: host.hostname,
-            port: host.port,
-            gateway: _pageSettings(gateway!),
-          );
-        } else if (sshGateway != null) {
-          prepared = await desktop.desktopWorkerHandshakeViaSsh(
-            sessionId: id,
-            host: host.hostname,
-            port: host.port,
-            sshGatewayId: sshGateway._sessionId,
-          );
-        } else {
-          prepared = await desktop.desktopWorkerHandshake(
-            sessionId: id,
-            host: host.hostname,
-            port: host.port,
-          );
-        }
-      } else if (gateway?.host.gatewayType == GatewayType.page) {
-        prepared = await desktop.desktopHandshakeViaPage(
+      // Register a cancellable worker before starting network I/O on any OS.
+      final worker = await desktop.desktopWorkerOpen();
+      id = worker.sessionId;
+      checkCancelled();
+      if (gateway?.host.gatewayType == GatewayType.page) {
+        prepared = await desktop.desktopWorkerHandshakeViaPage(
+          sessionId: id,
           host: host.hostname,
           port: host.port,
           gateway: _pageSettings(gateway!),
         );
-      } else {
-        prepared = await desktop.desktopHandshake(
+      } else if (sshGateway != null) {
+        prepared = await desktop.desktopWorkerHandshakeViaSsh(
+          sessionId: id,
           host: host.hostname,
           port: host.port,
-          sshGatewayId: sshGateway?._sessionId,
+          sshGatewayId: sshGateway._sessionId,
+        );
+      } else {
+        prepared = await desktop.desktopWorkerHandshake(
+          sessionId: id,
+          host: host.hostname,
+          port: host.port,
         );
       }
       id = prepared.sessionId;
@@ -856,29 +842,18 @@ class RustVncEngine implements VncEngine {
       final pageGateway = gateway?.host.gatewayType == GatewayType.page
           ? _pageSettings(gateway!)
           : null;
-      if (Platform.isWindows) {
-        final worker = await vnc.vncWorkerOpen();
-        id = worker.sessionId;
-        checkCancelled();
-        await vnc.vncWorkerConnect(
-          sessionId: id,
-          host: host.hostname,
-          port: host.port,
-          username: username,
-          password: credentials.password ?? '',
-          sshGatewayId: sshGateway?._sessionId,
-          pageGateway: pageGateway,
-        );
-      } else {
-        id = await vnc.vncConnect(
-          host: host.hostname,
-          port: host.port,
-          username: username,
-          password: credentials.password ?? '',
-          sshGatewayId: sshGateway?._sessionId,
-          pageGateway: pageGateway,
-        );
-      }
+      final worker = await vnc.vncWorkerOpen();
+      id = worker.sessionId;
+      checkCancelled();
+      await vnc.vncWorkerConnect(
+        sessionId: id,
+        host: host.hostname,
+        port: host.port,
+        username: username,
+        password: credentials.password ?? '',
+        sshGatewayId: sshGateway?._sessionId,
+        pageGateway: pageGateway,
+      );
       checkCancelled();
       if (_desktopTextureEnabled) {
         textureAttached = await _RustDesktopSession.attachTextureForSession(id);
@@ -1024,13 +999,15 @@ class _RustDesktopSession
         RdpEngineSession,
         RdpNetworkSession,
         RdpClipboardSession,
-        RdpFrameVisibilitySession {
+        RdpFrameVisibilitySession,
+        RdpPresentationSession {
   _RustDesktopSession(
     this.id,
     this.gateway, {
     this.isVnc = false,
     bool preAttachedTexture = false,
   }) {
+    _textureWanted = preAttachedTexture;
     if (preAttachedTexture) {
       _textureRegistration = Future<bool>.value(true);
     }
@@ -1061,6 +1038,7 @@ class _RustDesktopSession
   final int id;
   final _RustEngineSession? gateway;
   final bool isVnc;
+  bool _textureWanted = false;
   bool _closed = false;
   Future<void>? _closing;
   Future<bool>? _textureRegistration;
@@ -1083,6 +1061,22 @@ class _RustDesktopSession
       );
     }
     if (visible) _resumeFrames?.call();
+  }
+
+  @override
+  Future<void> suspendPresentation() async {
+    if (_closed) return;
+    _networkTimer?.cancel();
+    _networkTimer = null;
+    await _detachTexture(preserveIntent: true);
+  }
+
+  @override
+  Future<void> resumePresentation() async {
+    if (_closed || !_textureWanted || _textureRegistration != null) return;
+    if (await attachTextureForSession(id)) {
+      _textureRegistration = Future<bool>.value(true);
+    }
   }
 
   RdpNetworkStats? _latestNetworkStats;
@@ -1168,10 +1162,11 @@ class _RustDesktopSession
     }
   }
 
-  Future<void> _detachTexture() async {
+  Future<void> _detachTexture({bool preserveIntent = false}) async {
     final registration = _textureRegistration;
+    if (!preserveIntent) _textureWanted = false;
     if (registration == null) return;
-    _textureRegistration = Future<bool>.value(false);
+    _textureRegistration = preserveIntent ? null : Future<bool>.value(false);
     if (!await registration) return;
     await detachTextureForSession(id);
   }
@@ -1468,6 +1463,7 @@ class _RustDesktopSession
   @override
   Future<void> close() => _closing ??= () async {
     _closed = true;
+    _textureWanted = false;
     _networkTimer?.cancel();
     _networkTimer = null;
     if (_networkController != null && !_networkController!.isClosed) {

@@ -6,29 +6,27 @@ use crate::frb_generated::StreamSink;
 
 macro_rules! route_worker {
     ($id:expr, $method:ident($($arg:expr),* $(,)?)) => {
-        #[cfg(windows)]
         if let Some(worker) = crate::desktop_worker::get($id).await {
             return worker.$method($($arg),*).await;
         }
     };
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopHandshake {
     pub session_id: u32,
     pub fingerprint: String,
     pub certificate_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct DesktopClipboardEvent {
     pub sequence: u32,
     /// 0: ready, 1: text, 2: cached files, 3: receiving, 4: error,
     /// 5: text offer, 6: file list ready, 7: offer cleared, 8: file offer.
     pub kind: u8,
     /// Nonzero for an offer and the information returned for that offer.
-    #[cfg_attr(any(windows, test), serde(default))]
+    #[serde(default)]
     pub offer_id: u32,
     pub text: Option<String>,
     /// File names in the list (kind 6), local cache paths on completion (kind 2).
@@ -78,7 +76,7 @@ pub async fn desktop_clipboard_cancel(session_id: u32) -> Result<()> {
     crate::desktop::clipboard_cancel(session_id).await
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopFrame {
     pub sequence: u32,
     /// Full desktop size. Pixels contain the whole image or a packed atlas.
@@ -87,16 +85,16 @@ pub struct DesktopFrame {
     pub bitmap_width: u16,
     pub bitmap_height: u16,
     // The process transport carries the actual pixels in shared memory.
-    #[cfg_attr(any(windows, test), serde(skip))]
+    #[serde(skip)]
     pub rgba: Vec<u8>,
     pub tiles: Vec<DesktopTile>,
     pub cursor: Option<DesktopCursor>,
-    #[cfg_attr(any(windows, test), serde(skip))]
+    #[serde(skip)]
     pub texture_id: Option<i64>,
 }
 
 #[repr(C)]
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopTile {
     pub x: u16,
     pub y: u16,
@@ -106,8 +104,7 @@ pub struct DesktopTile {
     pub source_y: u16,
 }
 
-#[derive(Clone)]
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct DesktopCursor {
     /// 0: local default pointer; 1: hidden; 2: RGBA bitmap.
     pub kind: u8,
@@ -119,8 +116,7 @@ pub struct DesktopCursor {
 }
 
 /// Real-time RDP network telemetry and adaptive quality status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DesktopNetworkStats {
     /// Smoothed round-trip latency in milliseconds, when measured.
     pub rtt_ms: Option<u32>,
@@ -147,13 +143,10 @@ pub struct DesktopWorkerStarted {
     pub process_id: u32,
 }
 
-/// Starts a Windows RDP worker and returns its cancellable session before
+/// Starts an RDP worker and returns its cancellable session before
 /// any network operation starts. No target or credentials are passed on argv.
 pub async fn desktop_worker_open() -> Result<DesktopWorkerStarted> {
-    #[cfg(windows)]
-    return crate::desktop_worker::open().await;
-    #[cfg(not(windows))]
-    anyhow::bail!("RDP 会话进程仅支持 Windows");
+    crate::desktop_worker::open().await
 }
 
 pub async fn desktop_worker_handshake(
@@ -211,13 +204,13 @@ pub async fn desktop_handshake_via_page(
     crate::desktop::prepare_with_page(host, port, None, Some(gateway)).await
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopDriveMapping {
     pub name: String,
     pub local_path: String,
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopBitmapCache {
     pub directory: String,
     pub key: Vec<u8>,
@@ -292,11 +285,9 @@ pub async fn desktop_frame(
 }
 
 async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<DesktopFrame>> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
         return worker.frame(session_id, after_sequence).await;
     }
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.vnc_frame(session_id, after_sequence).await;
     }
@@ -377,11 +368,9 @@ pub fn desktop_frame_stream_open(session_id: u32) -> u32 {
 }
 
 async fn frame_stream_end(session_id: u32) -> anyhow::Error {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
         return worker.frame_stream_end().await;
     }
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.frame_stream_end().await;
     }
@@ -490,7 +479,7 @@ pub async fn desktop_input(
     crate::desktop::input(session_id, kind, code, flags, x, y, text).await
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopInputEvent {
     pub pointer: bool,
     pub code: u16,
@@ -527,7 +516,6 @@ pub async fn desktop_disconnect(session_id: u32) -> Result<()> {
     crate::desktop_frame_stream::stop(session_id, None);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     crate::desktop_texture::pagashell_rdp_texture_detach(session_id);
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::remove(session_id).await {
         worker.close().await;
         return Ok(());

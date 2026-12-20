@@ -5,7 +5,6 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
-import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
@@ -245,9 +244,7 @@ void main() {
     final projects = Get.find<CodeProjectsController>();
     final mcp = Get.find<McpServerController>();
     final p = fx.project();
-    Get.find<SessionController>().sessions.add(fx.session);
     await projects.save(p);
-    await projects.connect(p, fx.session);
     await projects.startMcp(p);
     await tester.pumpAndSettle();
     expect(mcp.running.value, isFalse);

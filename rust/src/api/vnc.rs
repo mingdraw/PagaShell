@@ -7,13 +7,10 @@ use crate::api::desktop::{
 };
 use crate::frb_generated::StreamSink;
 
-/// Starts a Windows VNC worker and returns its cancellable session before any
+/// Starts a VNC worker and returns its cancellable session before any
 /// network operation starts. No target or credentials are passed on argv.
 pub async fn vnc_worker_open() -> Result<DesktopWorkerStarted> {
-    #[cfg(windows)]
-    return crate::desktop_worker::open_vnc().await;
-    #[cfg(not(windows))]
-    anyhow::bail!("VNC 会话进程仅支持 Windows");
+    crate::desktop_worker::open_vnc().await
 }
 
 pub async fn vnc_worker_connect(
@@ -25,7 +22,6 @@ pub async fn vnc_worker_connect(
     ssh_gateway_id: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
 ) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         worker
             .vnc_connect(host, port, username, password, ssh_gateway_id, page_gateway)
@@ -56,7 +52,7 @@ pub async fn vnc_connect(
     crate::vnc::connect(host, port, username, password, ssh_gateway_id, page_gateway).await
 }
 
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct VncInputEvent {
     pub pointer: bool,
     pub code: u32,
@@ -71,7 +67,6 @@ pub async fn vnc_frame(
     after_sequence: u32,
     sink: StreamSink<Option<DesktopFrame>, DcoCodec>,
 ) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         let _ = sink.add(worker.vnc_frame(session_id, after_sequence).await?);
         return Ok(());
@@ -115,7 +110,6 @@ pub async fn vnc_input(
     y: u16,
     text: String,
 ) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.vnc_input(kind, code, flags, x, y, text).await;
     }
@@ -124,7 +118,6 @@ pub async fn vnc_input(
 
 /// Send ordered VNC keyboard and pointer events in one batched call.
 pub async fn vnc_input_batch(session_id: u32, events: Vec<VncInputEvent>) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.vnc_input_batch(events).await;
     }
@@ -133,7 +126,6 @@ pub async fn vnc_input_batch(session_id: u32, events: Vec<VncInputEvent>) -> Res
 
 /// Returns the latest VNC network latency, speed, packet loss, and adaptive quality snapshot.
 pub async fn vnc_network_stats(session_id: u32) -> Result<DesktopNetworkStats> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.network_stats().await;
     }
@@ -142,7 +134,6 @@ pub async fn vnc_network_stats(session_id: u32) -> Result<DesktopNetworkStats> {
 
 /// Selects the VNC adaptive quality policy: 0 = Auto, 1 = High, 2 = Balanced, 3 = Low.
 pub async fn vnc_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.set_quality_mode(mode).await;
     }
@@ -151,7 +142,6 @@ pub async fn vnc_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
 
 /// Requests a VNC ExtendedDesktopSize resize. False means the server does not support it.
 pub async fn vnc_resize(session_id: u32, width: u16, height: u16) -> Result<bool> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.resize(width, height).await;
     }
@@ -159,7 +149,6 @@ pub async fn vnc_resize(session_id: u32, width: u16, height: u16) -> Result<bool
 }
 
 pub async fn vnc_clipboard_active(session_id: u32, active: bool) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_active(active, String::new()).await;
     }
@@ -167,7 +156,6 @@ pub async fn vnc_clipboard_active(session_id: u32, active: bool) -> Result<()> {
 }
 
 pub async fn vnc_clipboard_update(session_id: u32, text: Option<String>) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_update(text, Vec::new()).await;
     }
@@ -178,7 +166,6 @@ pub async fn vnc_clipboard_event(
     session_id: u32,
     after_sequence: u32,
 ) -> Result<Option<DesktopClipboardEvent>> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_event(after_sequence).await;
     }
@@ -186,7 +173,6 @@ pub async fn vnc_clipboard_event(
 }
 
 pub async fn vnc_clipboard_request(session_id: u32, offer_id: u32) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_request(offer_id, false).await;
     }
@@ -194,7 +180,6 @@ pub async fn vnc_clipboard_request(session_id: u32, offer_id: u32) -> Result<()>
 }
 
 pub async fn vnc_clipboard_prepare_paste(session_id: u32) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_prepare_paste().await;
     }
@@ -202,7 +187,6 @@ pub async fn vnc_clipboard_prepare_paste(session_id: u32) -> Result<()> {
 }
 
 pub async fn vnc_clipboard_cancel(session_id: u32) -> Result<()> {
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.clipboard_cancel().await;
     }
@@ -213,7 +197,6 @@ pub async fn vnc_disconnect(session_id: u32) -> Result<()> {
     crate::desktop_frame_stream::stop(session_id, None);
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     crate::desktop_texture::pagashell_rdp_texture_detach(session_id);
-    #[cfg(windows)]
     if let Some(worker) = crate::desktop_worker::remove_vnc(session_id).await {
         worker.close().await;
         return Ok(());

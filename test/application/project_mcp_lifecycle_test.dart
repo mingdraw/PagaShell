@@ -32,7 +32,8 @@ class _Mcp {
     final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     fx.port = socket.port;
     await socket.close();
-    final p = await fx.bind(selector: selector);
+    final p = fx.project(selector: selector);
+    await fx.workspace.save(p);
     await fx.workspace.startMcp(p);
     return connect(
       Uri.parse(fx.workspace.endpointUrl),
@@ -235,16 +236,66 @@ Future<ProjectFixture> _sshFixture(
     port: int.parse(match[1]!),
     username: 'fixture',
   );
-  final ssh = await const RustSshEngine().connect(
-    host,
-    SshCredentials.password(secret),
-    verifyHostKey: (key) async => key.fingerprint == match[2],
+  SshEngineSession? connection;
+  addTearDown(() async => connection?.close());
+  return ProjectFixture(
+    host: host,
+    dial: () async {
+      final ssh = await const RustSshEngine().connect(
+        host,
+        SshCredentials.password(secret),
+        verifyHostKey: (key) async => key.fingerprint == match[2],
+      );
+      connection = ssh;
+      return (ssh as PagaCodeSource).openPagaCode();
+    },
   );
-  addTearDown(ssh.close);
-  return ProjectFixture(ssh: ssh, host: host);
 }
 
 void main() {
+  test('MCP discovery stays offline and a failed SSH dial is visible and retryable', () async {
+    final fx = ProjectFixture()..failure = 'ssh_connect_failed';
+    addTearDown(fx.dispose);
+    final http = await _Mcp.start(fx);
+    final tools = await http.rpc('tools/list', {});
+    expect(jsonEncode(tools), contains('project_graph'));
+    expect(fx.opens, 0);
+    final reply = await http.rpc('tools/call', {
+      'name': 'project_status',
+      'arguments': <String, dynamic>{},
+    });
+    expect(reply['isError'], true);
+    expect(jsonEncode(reply), contains('ssh_connect_failed'));
+    expect(fx.opens, 1);
+    expect(fx.sessions.sessions, isEmpty);
+    fx.failure = null;
+    await Future.wait([http.call('status'), http.call('status')]);
+    expect(fx.opens, 2);
+    expect(fx.stub.ops, ['hello', 'status', 'status']);
+    expect(fx.sessions.sessions, isEmpty);
+  });
+
+  test('SSH transport loss reaches the MCP caller without a replay', () async {
+    final fx = ProjectFixture();
+    addTearDown(fx.dispose);
+    final http = await _Mcp.start(fx);
+    await http.call('status');
+    fx.stub.drop = true;
+    final result = await http.rpc('tools/call', {
+      'name': 'project_status',
+      'arguments': <String, dynamic>{},
+    });
+    expect(result['isError'], true);
+    expect(jsonEncode(result), contains('connection_lost'));
+    expect(jsonEncode(result), isNot(contains('private endpoint')));
+    expect(fx.stub.ops, ['hello', 'status', 'status']);
+    expect(fx.opens, 1);
+    fx.stub.drop = false;
+    await http.call('status');
+    expect(fx.opens, 2);
+    expect(fx.stub.ops, ['hello', 'status', 'status', 'hello', 'status']);
+  });
+
   for (final closeOwner in [true, false]) {
     test(
       'ending a project MCP session ${closeOwner ? 'cancels its own' : 'preserves another client’s'} pending approval',
@@ -315,7 +366,7 @@ void main() {
 
   for (final cause in [
     'disable',
-    'replace',
+    'remove saved service',
     'exit',
     'changePort',
     'resetToken',
@@ -341,8 +392,8 @@ void main() {
         switch (cause) {
           case 'disable':
             fx.workspace.enabled.value = false;
-          case 'replace':
-            fx.sessions.sessions[0] = fx.terminal(ProjectStub());
+          case 'remove saved service':
+            fx.services.clear();
           case 'exit':
             await fx.workspace.stopForExit();
           case 'resetToken':
@@ -560,7 +611,25 @@ void main() {
         return true;
       };
       final http = await _Mcp.start(fx);
+      expect(fx.opens, 0);
       expect((await http.call('status'))['project'], 'demo');
+      expect(fx.opens, 1);
+      final graph = await http.call('graph', {
+        'symbol': 'sum',
+        'direction': 'in',
+        'relation': 'calls',
+      });
+      expect(jsonEncode(graph['nodes']), contains('main'));
+      expect(jsonEncode(graph['edges']), contains('calls'));
+      expect(
+        (await http.call('graph', {
+          'symbol': 'sum',
+          'direction': 'in',
+          'relation': 'calls',
+          'if_result_sha256': graph['result_sha256'],
+        }))['unchanged'],
+        isTrue,
+      );
       expect((await http.call('refresh'))['files'], 1);
       final search = await http.call('search', {
         'kind': 'symbol',

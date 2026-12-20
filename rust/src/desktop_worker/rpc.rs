@@ -14,7 +14,6 @@ pub(super) const STALLED: &str = "RDP 会话进程无响应，请重新连接";
 pub(super) const INVALID_REPLY: &str = "RDP 会话进程通信失败，请重新连接";
 pub(super) const CLOSED: &str = "RDP 会话已关闭";
 
-#[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(super) struct Messages {
     pub exited: &'static str,
@@ -23,7 +22,6 @@ pub(super) struct Messages {
     pub closed: &'static str,
 }
 
-#[cfg(windows)]
 pub(super) const RDP_MESSAGES: Messages = Messages {
     exited: EXITED,
     stalled: STALLED,
@@ -31,7 +29,6 @@ pub(super) const RDP_MESSAGES: Messages = Messages {
     closed: CLOSED,
 };
 
-#[cfg(windows)]
 pub(super) const VNC_MESSAGES: Messages = Messages {
     exited: "VNC 会话进程已退出，请重新连接",
     stalled: "VNC 会话进程无响应，请重新连接",
@@ -61,7 +58,6 @@ impl Client {
         Self::start_inner(reader, writer, EXITED, STALLED, INVALID_REPLY, CLOSED)
     }
 
-    #[cfg(windows)]
     pub(super) fn start_with_messages(
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,

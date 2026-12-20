@@ -132,6 +132,41 @@ class _MultiHopRustApi extends RustLibApi {
   }
 
   @override
+  Future<DesktopWorkerStarted> crateApiDesktopDesktopWorkerOpen() async =>
+      const DesktopWorkerStarted(sessionId: 800, processId: 1);
+
+  @override
+  Future<DesktopHandshake> crateApiDesktopDesktopWorkerHandshake({
+    required int sessionId,
+    required String host,
+    required int port,
+  }) => crateApiDesktopDesktopHandshake(host: host, port: port);
+
+  @override
+  Future<DesktopHandshake> crateApiDesktopDesktopWorkerHandshakeViaPage({
+    required int sessionId,
+    required String host,
+    required int port,
+    required PageGateway gateway,
+  }) => crateApiDesktopDesktopHandshakeViaPage(
+    host: host,
+    port: port,
+    gateway: gateway,
+  );
+
+  @override
+  Future<DesktopHandshake> crateApiDesktopDesktopWorkerHandshakeViaSsh({
+    required int sessionId,
+    required String host,
+    required int port,
+    required int sshGatewayId,
+  }) => crateApiDesktopDesktopHandshake(
+    host: host,
+    port: port,
+    sshGatewayId: sshGatewayId,
+  );
+
+  @override
   Future<void> crateApiDesktopDesktopAuthenticate({
     required int sessionId,
     required String expectedFingerprint,
@@ -175,6 +210,25 @@ class _MultiHopRustApi extends RustLibApi {
   Future<void> crateApiVncVncDisconnect({required int sessionId}) async {
     disconnectedVnc.add(sessionId);
     events.add('vncDisconnect($sessionId)');
+  }
+
+  @override
+  Future<DesktopWorkerStarted> crateApiVncVncWorkerOpen() async =>
+      const DesktopWorkerStarted(sessionId: 900, processId: 1);
+
+  @override
+  Future<void> crateApiVncVncWorkerConnect({
+    required int sessionId,
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    int? sshGatewayId,
+    PageGateway? pageGateway,
+  }) async {
+    events.add(
+      'vncConnect(ssh=$sshGatewayId,page=${pageGateway?.clientId}):$host:$port',
+    );
   }
 
   @override

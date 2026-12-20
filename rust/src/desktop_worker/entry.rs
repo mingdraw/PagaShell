@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::{
@@ -7,10 +7,8 @@ use tokio::{
 };
 
 use super::{
-    windows_handles::{accept_tunnel, FrameWriter},
-    wire::{
-        self, GpuSurfaceOffer, Packet, Reply, Request, MAX_FRAME_BYTES, MAX_IN_FLIGHT, VERSION,
-    },
+    handles::{accept_tunnel, FrameWriter},
+    wire::{self, Packet, Reply, Request, MAX_FRAME_BYTES, MAX_IN_FLIGHT, VERSION},
 };
 use crate::{desktop, vnc};
 
@@ -37,23 +35,14 @@ impl SessionKind {
     }
 }
 
-/// Called by the Windows runner before it creates a Flutter engine.
+/// Called by the platform runner before it creates a Flutter engine.
 #[no_mangle]
 pub extern "system" fn pagashell_rdp_worker_main() -> isize {
-    std::panic::catch_unwind(|| {
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        else {
-            return 1;
-        };
-        let result = runtime.block_on(serve(tokio::io::stdin(), tokio::io::stdout()));
-        // A blocking pipe operation in a dying child must not hold up exit.
-        runtime.shutdown_timeout(Duration::from_millis(100));
-        isize::from(result.is_err())
-    })
-    .unwrap_or(1)
+    #[cfg(unix)]
+    if super::handles::initialize().is_err() {
+        return 1;
+    }
+    crate::worker_process::run(async { serve(tokio::io::stdin(), tokio::io::stdout()).await })
 }
 
 async fn serve<R, W>(mut input: R, mut output: W) -> Result<()>
@@ -310,6 +299,8 @@ async fn invoke(
                 gpu_adapter_luid,
             },
         ) => {
+            // A CVPixelBuffer pointer is local to its process. Unix workers
+            // send packed damage via shared memory, retaining hardware decode.
             desktop::authenticate_with_gpu(
                 session_id,
                 fingerprint,
@@ -317,7 +308,11 @@ async fn invoke(
                 password,
                 domain,
                 preferences,
-                gpu_adapter_luid,
+                if cfg!(windows) {
+                    gpu_adapter_luid
+                } else {
+                    None
+                },
             )
             .await?;
         }
@@ -347,12 +342,14 @@ async fn invoke(
             }
             let (mut frame, gpu, is_bgra) = match session {
                 SessionKind::Rdp(session_id) => {
-                    let Some(delivery) = desktop::frame_delivery(session_id, after, native).await?
+                    let Some(delivery) =
+                        desktop::frame_delivery(session_id, after, native && cfg!(windows)).await?
                     else {
                         return Ok(Reply::Frame(None));
                     };
                     (delivery.frame, delivery.gpu, false)
                 }
+                #[cfg(windows)]
                 SessionKind::Vnc(session_id) if native => {
                     let Some((frame, is_bgra)) = vnc::frame_native(session_id, after).await? else {
                         return Ok(Reply::Frame(None));
@@ -366,6 +363,11 @@ async fn invoke(
                     (frame, None, false)
                 }
             };
+            #[cfg(unix)]
+            if gpu.is_some() {
+                bail!("桌面会话进程画面无效");
+            }
+            #[cfg(windows)]
             if let Some(gpu_frame) = gpu {
                 let surface = tokio::task::spawn_blocking(move || {
                     if !gpu_frame.wait_ready() {
@@ -374,7 +376,7 @@ async fn invoke(
                     let d3d = gpu_frame
                         .as_any()
                         .downcast_ref::<ironrdp_egfx_native::D3D11PresentedFrame>()?;
-                    let offer = GpuSurfaceOffer {
+                    let offer = wire::GpuSurfaceOffer {
                         handle: d3d.shared_handle(),
                         generation: d3d.generation(),
                     };

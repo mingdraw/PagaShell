@@ -1,10 +1,9 @@
 part of 'project_center.dart';
 
 class _ProjectEditor extends StatefulWidget {
-  const _ProjectEditor(this.workspace, {this.project, required this.onBack});
+  const _ProjectEditor(this.workspace, {this.project});
   final CodeProjectsController workspace;
   final CodeProject? project;
-  final VoidCallback onBack;
   @override
   State<_ProjectEditor> createState() => _ProjectEditorState();
 }
@@ -13,9 +12,37 @@ class _ProjectEditorState extends State<_ProjectEditor> {
   final _form = GlobalKey<FormState>();
   late final _name = TextEditingController(text: widget.project?.name);
   late final _selector = TextEditingController(text: widget.project?.selector);
-  late Session? _selected = widget.project == null
-      ? widget.workspace.terminals.firstOrNull
-      : null;
+  late (String, String)? _selected = _initialService();
+  (String, String)? _initialService() {
+    final p = widget.project;
+    if (p != null) return (p.hostId, p.address);
+    final saved = widget.workspace.services;
+    return saved.length == 1 ? (saved.single.id, saved.single.address) : null;
+  }
+
+  Host? _service() => widget.workspace.services
+      .where((s) => (s.id, s.address) == _selected)
+      .firstOrNull;
+
+  Future<void> _addService() async {
+    final before = widget.workspace.services.map((s) => s.id).toSet();
+    // Use the standard service editor, but do not open a terminal on return.
+    final saved = await AppNavigation.dialog<Host>(const HostEditDialog());
+    if (!mounted) return;
+    final created =
+        saved ??
+        widget.workspace.services
+            .where((s) => !before.contains(s.id))
+            .firstOrNull;
+    if (created == null || !created.isSsh) return;
+    final effective =
+        widget.workspace.services
+            .where((s) => s.id == created.id)
+            .firstOrNull ??
+        created;
+    setState(() => _selected = (effective.id, effective.address));
+  }
+
   late ProjectAccess _access = widget.project?.access ?? ProjectAccess.status;
   late bool _write = widget.project?.writable ?? false;
   late bool _run = widget.project?.run ?? false;
@@ -32,12 +59,12 @@ class _ProjectEditorState extends State<_ProjectEditor> {
   Future<void> _save() async {
     if (_saving || !_form.currentState!.validate()) return;
     final previous = widget.project;
-    final session = widget.workspace.boundTerminal(_selected);
-    if (previous == null && session == null) return;
+    final service = _service();
+    if (service == null) return;
     final project = CodeProject(
       id: previous?.id ?? CodeProject.randomId(),
-      hostId: session?.host.id ?? previous!.hostId,
-      address: session?.address ?? previous!.address,
+      hostId: service.id,
+      address: service.address,
       name: _name.text.trim(),
       selector: _selector.text.trim(),
       access: _access,
@@ -50,7 +77,7 @@ class _ProjectEditorState extends State<_ProjectEditor> {
     });
     try {
       await widget.workspace.save(project);
-      if (mounted) widget.onBack();
+      if (mounted) AppNavigation.closeDialog<void>();
     } on Object catch (e) {
       if (mounted) {
         setState(() {
@@ -64,10 +91,11 @@ class _ProjectEditorState extends State<_ProjectEditor> {
   @override
   Widget build(BuildContext context) {
     final existing = widget.project;
-    return _ProjectPage(
-      title: (existing == null ? '添加远端项目' : '编辑远端项目').tr,
-      maxWidth: 720,
-      onBack: widget.onBack,
+    return AppDialog(
+      key: const ValueKey('project-editor-dialog'),
+      title: Text((existing == null ? '添加远端项目' : '编辑远端项目').tr),
+      maxWidth: 540,
+      scrollable: true,
       content: Form(
         key: _form,
         child: Column(
@@ -86,32 +114,45 @@ class _ProjectEditorState extends State<_ProjectEditor> {
               validator: (s) =>
                   CodeProject.validText(s ?? '', 80) ? null : '请输入有效的项目名称'.tr,
             ),
-            if (existing == null)
-              Obx(() {
-                // A terminal can close while this tab is in the background.
-                // Never silently move a draft to another host.
-                final terminals = widget.workspace.terminals;
-                return AppSelectField<Session>(
-                  key: const ValueKey('project-ssh'),
-                  label: '已连接的 SSH 终端'.tr,
-                  initialValue: widget.workspace.boundTerminal(_selected),
-                  items: [
-                    for (final (i, s) in terminals.indexed)
-                      AppSelectOption(
-                        value: s,
-                        child: Text('${i + 1}  ·  ${s.title}  ·  ${s.address}'),
+            Obx(() {
+              final saved = widget.workspace.services;
+              final current = _service();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 6,
+                children: [
+                  AppSelectField<(String, String)>(
+                    key: const ValueKey('project-ssh'),
+                    label: 'SSH 服务'.tr,
+                    initialValue: current == null
+                        ? null
+                        : (current.id, current.address),
+                    items: [
+                      for (final s in saved)
+                        AppSelectOption(
+                          value: (s.id, s.address),
+                          child: Text('${s.name}  ·  ${s.address}'),
+                        ),
+                    ],
+                    onChanged: saved.isEmpty
+                        ? null
+                        : (s) => setState(() => _selected = s),
+                    validator: (_) =>
+                        _service() == null ? '请选择已保存的 SSH 服务'.tr : null,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(child: _Hint('使用时独立连接，无需打开 SSH 终端。'.tr)),
+                      shadcn.GhostButton(
+                        size: shadcn.ButtonSize.small,
+                        onPressed: _saving ? null : _addService,
+                        child: Text('新建服务'.tr),
                       ),
-                  ],
-                  onChanged: terminals.isEmpty
-                      ? null
-                      : (s) => setState(() => _selected = s),
-                  validator: (s) => widget.workspace.boundTerminal(s) == null
-                      ? '请先连接 SSH'.tr
-                      : null,
-                );
-              })
-            else
-              Text(existing.address),
+                    ],
+                  ),
+                ],
+              );
+            }),
             AppTextFormField(
               key: const ValueKey('project-selector'),
               controller: _selector,
@@ -172,7 +213,7 @@ class _ProjectEditorState extends State<_ProjectEditor> {
             ),
       actions: [
         shadcn.GhostButton(
-          onPressed: _saving ? null : widget.onBack,
+          onPressed: _saving ? null : () => AppNavigation.closeDialog<void>(),
           child: Text('取消'.tr),
         ),
         shadcn.PrimaryButton(

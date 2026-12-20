@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/projects/code_project.dart';
+import 'project_connector.dart';
 import 'project_response.dart';
 import 'project_tools.dart';
 
@@ -30,67 +31,79 @@ class ProjectReview {
 
 typedef ReviewProjectAction = Future<bool> Function(ProjectReview review);
 
-/// One instance per explicit SSH binding. Never reuse approvals, cached data or
-/// queued work with a replacement terminal, even if its tab ID is unchanged.
+/// A project grant outlives terminal tabs. No SSH connection is made during
+/// discovery. A failed initial dial may be retried by a new request.
 class ProjectClient {
-  ProjectClient._(
-    this.target,
-    this._channel,
-    this._bound,
-    this._review,
-    this._lost,
-  );
+  ProjectClient({
+    required this.target,
+    required this._connector,
+    required this._bound,
+    required this._review,
+    required this._lost,
+    required this._onCapabilitiesChanged,
+  }) : _caps = ProjectCapabilities.pending(target).obs;
   final CodeProject target;
-  final PagaCodeChannel _channel;
+  final ProjectConnector _connector;
+  final void Function() _onCapabilitiesChanged;
+  PagaCodeChannel? _channel;
+  Future<void>? _opening;
+  final _cancelled = Completer<void>();
   final bool Function() _bound;
   final ReviewProjectAction _review;
   final void Function() _lost;
-  late final ProjectCapabilities capabilities;
+  final Rx<ProjectCapabilities> _caps;
+  ProjectCapabilities get capabilities => _caps.value;
   final _cache = <String, ({String body, String hash})>{};
   int _seq = 0;
   int _pending = 0;
+  int _connectionGeneration = 0;
   final _closed = false.obs;
   ProjectReview? _activeReview;
   Future<void> _tail = Future.value();
 
-  static Future<ProjectClient> connect({
-    required CodeProject target,
-    required PagaCodeSource source,
-    required bool Function() bound,
-    required ReviewProjectAction review,
-    required void Function() lost,
-  }) async {
+  Future<void> ensureConnected({ProjectTrust? trust}) async {
+    _check();
+    if (connected) return;
+    await (_opening ??= _open(trust).whenComplete(() => _opening = null));
+    _check();
+  }
+
+  Future<void> _open(ProjectTrust? trust) async {
     target.validate();
-    if (!bound()) throw const ProjectException('disconnected');
-    final PagaCodeChannel channel;
-    try {
-      channel = await source.openPagaCode();
-    } on Object {
-      throw const ProjectException('helper_unavailable');
+    final channel = await _connector.open(
+      target,
+      cancelled: _cancelled.future,
+      trust: trust,
+    );
+    if (!active) {
+      await channel.close();
+      throw const ProjectException('disconnected');
     }
-    final client = ProjectClient._(target, channel, bound, review, lost);
+    _channel = channel;
     try {
-      final hello = await client._request('hello', {
+      final hello = await _request('hello', {
         'protocol': 1,
         'project': target.selector,
         'access': target.access.name,
         'writable': target.writable,
         'run': target.run,
       });
-      client.capabilities = ProjectCapabilities(target, hello);
-      return client;
+      _check();
+      _caps.value = ProjectCapabilities(target, hello);
+      _onCapabilitiesChanged();
     } on ProjectException {
-      await client.close();
+      await _closeChannel();
       rethrow;
     } on Object {
-      await client.close();
+      await _closeChannel();
       throw const ProjectException('protocol_mismatch');
     }
   }
 
-  bool get connected => !_closed.value && _bound();
+  bool get active => !_closed.value && _bound();
+  bool get connected => active && !capabilities.pending;
   void _check([bool Function()? authorized]) {
-    if (!connected || authorized?.call() == false) {
+    if (!active || authorized?.call() == false) {
       throw const ProjectException('disconnected');
     }
   }
@@ -104,7 +117,21 @@ class ProjectClient {
       throw const ProjectException('frame_too_large');
     }
     try {
-      final raw = await _channel.exchange(frame);
+      final String raw;
+      try {
+        raw = await _channel!.exchange(frame);
+      } on Object {
+        _check();
+        if (op == 'hello') throw const ProjectException('helper_unavailable');
+        // Keep the MCP response channel alive to report an uncertain outcome.
+        // Never replay an operation or run already queued calls on a new SSH link.
+        _connectionGeneration++;
+        _cache.clear();
+        _caps.value = ProjectCapabilities.pending(target);
+        _onCapabilitiesChanged();
+        await _closeChannel();
+        throw const ProjectException('connection_lost');
+      }
       _check();
       final object = jsonDecode(raw) as ProjectJson;
       if (object.length != 2 || object['id'] != id) {
@@ -143,9 +170,7 @@ class ProjectClient {
     } on Object {
       if (!_closed.value) _lost();
       await close();
-      throw ProjectException(
-        op == 'hello' ? 'helper_unavailable' : 'connection_lost',
-      );
+      throw const ProjectException('protocol_mismatch');
     }
   }
 
@@ -157,10 +182,9 @@ class ProjectClient {
     McpToolSession? clientSession,
   }) async {
     _check(authorized);
-    final tool = capabilities.tools
-        .where((t) => t.toolName == name)
-        .firstOrNull;
-    if (tool == null) throw const ProjectException('access_denied');
+    if (!capabilities.tools.any((t) => t.toolName == name)) {
+      throw const ProjectException('access_denied');
+    }
     if (_pending >= 8) throw const ProjectException('project_busy');
     // Snapshot arguments before crossing an asynchronous approval boundary.
     final body = jsonEncode(arguments);
@@ -168,13 +192,22 @@ class ProjectClient {
       throw const ProjectException('frame_too_large');
     }
     final args = jsonDecode(body) as ProjectJson;
+    final generation = _connectionGeneration;
     final old = _tail;
     final done = Completer<void>();
     _tail = done.future;
     _pending++;
     try {
+      await ensureConnected();
       await old;
       _check(authorized);
+      if (generation != _connectionGeneration) {
+        throw const ProjectException('connection_lost');
+      }
+      final tool = capabilities.tools
+          .where((t) => t.toolName == name)
+          .firstOrNull;
+      if (tool == null) throw const ProjectException('access_denied');
       if (tool == ProjectTool.search &&
           !capabilities.code &&
           !const {'file', 'symbol'}.contains(args['kind'])) {
@@ -335,10 +368,17 @@ class ProjectClient {
   Future<void> close() async {
     if (_closed.value) return;
     _closed.value = true;
+    _cancelled.complete();
     _activeReview?._expire();
     _cache.clear();
+    await _closeChannel();
+  }
+
+  Future<void> _closeChannel() async {
+    final channel = _channel;
+    _channel = null;
     try {
-      await _channel.close();
+      await channel?.close();
     } on Object {
       /* The SSH session may already have closed. */
     }

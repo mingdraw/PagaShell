@@ -53,7 +53,7 @@ macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可
 - 实时采集内核 TCP RTT / 丢包、接收吞吐和交付帧率。VNC 自动模式也会在连续观测到有画面变化的慢更新且交付帧率不超过 10 FPS 时降级，低 RTT 时同样有效。已收到 Tight JPEG 的会话在降级时优先请求较低的 JPEG 质量。
 - 识别到 Apple 屏幕共享时，自动档保留原生 32 位像素格式，按画质档依次在 ZRLE、Zlib、Hextile 等编码之间调整优先级；已收到 Tight JPEG 时也可优先选择它。当前排序是默认策略，最合适的顺序仍需在目标 Mac 上比较。
 - 支持直连、SSH `direct-tcpip` 和 Page TCP 通道；每个桌面独立建立、取消和释放连接。
-- Windows 上直连、SSH 网关与 Page 网关 VNC 会话均运行在独立子进程中（SSH 隧道通过本机单实例匿名命名管道桥接，不暴露本地 TCP 端口），子进程崩溃或无响应可限时关闭并在当前页签重连，回归见 `integration_test/rdp_worker_windows_test.dart`。
+- Windows、macOS 和 Linux 上直连、SSH 网关与 Page 网关 VNC 会话均运行在独立子进程中（SSH 隧道通过进程私有管道桥接，不暴露本地 TCP 端口），子进程崩溃或无响应可限时关闭并在当前页签重连，回归见 `integration_test/session_worker_test.dart`。
 
 ### 凭证与升级
 

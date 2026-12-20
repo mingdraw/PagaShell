@@ -94,6 +94,7 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
   }
 
   Widget _detailBody(ProjectTool tool, ProjectJson data) {
+    if (tool == ProjectTool.graph) return _relations(data);
     if (tool == ProjectTool.taskStatus) return _taskResult(data);
     if (tool == ProjectTool.gitDiff && data['diff'] is String) {
       final diff = data['diff'] as String;
@@ -184,11 +185,76 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
     );
   }
 
-  void _search() => _load(ProjectTool.search, {
-    'kind': _kind,
-    'query': _input.text,
-    'limit': 24,
-  });
+  void _search() {
+    if (_kind == 'graph') {
+      final name = _input.text.trim();
+      if (name.isEmpty) {
+        setState(() => _errorText = '请输入完整符号名'.tr);
+        return;
+      }
+      unawaited(_load(ProjectTool.graph, {'symbol': name, 'limit': 24}));
+      return;
+    }
+    unawaited(
+      _load(ProjectTool.search, {
+        'kind': _kind,
+        'query': _input.text,
+        'limit': 24,
+      }),
+    );
+  }
+
+  Widget _relations(ProjectJson data) {
+    final nodes = (data['nodes'] as List<dynamic>).cast<ProjectJson>();
+    final edges = (data['edges'] as List<dynamic>).cast<ProjectJson>();
+    String relation(Object? kind) => switch (kind) {
+      'calls' => '调用'.tr,
+      'imports' => '导入'.tr,
+      'inherits' => '继承'.tr,
+      'contains' => '包含'.tr,
+      _ => '引用'.tr,
+    };
+    return AppSelectableRegion(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: [
+          _Hint('按语法分析关联，同名符号可能有多个候选。'.tr),
+          if (data['incomplete'] == true || data['truncated'] == true)
+            _Hint('结果已截断，请缩小查询范围'.tr),
+          if (nodes.isEmpty) Text('暂无结果'.tr),
+          for (final index in (data['roots'] as List<dynamic>).cast<int>())
+            Text(
+              '${nodes[index]["name"]}  ·  ${nodes[index]["lang"]}  ·  ${nodes[index]["path"]}:${nodes[index]["line"]}',
+              style: _mono,
+            ),
+          for (final edge in edges)
+            Builder(
+              builder: (context) {
+                final from = nodes[edge['from'] as int];
+                final to = nodes[edge['to'] as int];
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      [
+                        from['name'],
+                        relation(edge['kind']),
+                        to['name'],
+                        if (edge['ambiguous'] == true) '（候选）'.tr,
+                      ].join('  '),
+                    ),
+                    _Hint(
+                      '${from["path"]}:${edge["line"]}  →  ${to["path"]}:${to["line"]}',
+                    ),
+                  ],
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => Obx(() {
@@ -273,6 +339,11 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
                               value: 'symbol',
                               child: Text('符号'.tr),
                             ),
+                            if (_caps.graph)
+                              AppSelectOption(
+                                value: 'graph',
+                                child: Text('代码关联'.tr),
+                              ),
                             if (_caps.code)
                               AppSelectOption(
                                 value: 'text',
@@ -290,8 +361,11 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
                           compact: true,
                           smartPunctuation: false,
                           decoration: AppInputDecoration(
-                            hintText:
-                                (_kind == 'text' ? '输入搜索文本' : '留空列出全部').tr,
+                            hintText: switch (_kind) {
+                              'text' => '输入搜索文本'.tr,
+                              'graph' => '请输入完整符号名'.tr,
+                              _ => '留空列出全部'.tr,
+                            },
                           ),
                           onFieldSubmitted: (_) => _search(),
                         ),
@@ -336,6 +410,10 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
   });
 
   Iterable<Widget> _results(ProjectJson data) sync* {
+    if (_tool == ProjectTool.graph) {
+      yield _relations(data);
+      return;
+    }
     if (_tool == ProjectTool.status || _tool == ProjectTool.refresh) {
       final cache = _tool == ProjectTool.status ? data['cache'] : data;
       yield Text(widget.client.target.access.label.tr);
@@ -347,9 +425,19 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
             'watch': (cache['watching'] == true ? '监听中' : '按需扫描').tr,
           }),
         );
+        if (cache['graph'] case final ProjectJson graph) {
+          final languages = graph['languages'] as ProjectJson;
+          yield _Hint(
+            '符号 @count · 引用 @refs · 语言 @langs'.trParams({
+              'count': '${graph["symbols"]}',
+              'refs': '${graph["references"]}',
+              'langs': languages.keys.join(', '),
+            }),
+          );
+        }
         if (cache['incomplete'] == true) yield _Hint('结果已截断，请缩小查询范围'.tr);
       } else if (_caps.view) {
-        yield _Hint('第一次搜索时自动建立索引。'.tr);
+        yield _Hint(_caps.graph ? '首次查询时加载远端索引。'.tr : '第一次搜索时自动建立索引。'.tr);
       }
       if (_caps.languages.isNotEmpty) {
         yield Text('LSP  ·  ${_caps.languages.join(", ")}');
@@ -396,6 +484,22 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
               ],
             ),
           ),
+          if (_caps.graph &&
+              _tool == ProjectTool.search &&
+              path is String &&
+              _query['kind'] != 'text')
+            shadcn.GhostButton(
+              onPressed: _busy
+                  ? null
+                  : () => _detail(title, ProjectTool.graph, {
+                      'path': path,
+                      if (row['name'] != null) ...{
+                        'symbol': row['name'],
+                        'line': row['line'],
+                      },
+                    }),
+              child: Text('关联'.tr),
+            ),
           if (isTask) ...[
             if (state == 'running' || state == 'queued')
               shadcn.GhostButton(

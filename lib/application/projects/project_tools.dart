@@ -8,6 +8,10 @@ enum ProjectTool {
     'status',
     'Read project capabilities, named tasks, languages and index status.',
   ),
+  graph(
+    'graph',
+    'Find related declarations using a symbol or file path. Edges reference zero-based nodes. Use direction in for callers and out for dependencies. Syntax matches can be ambiguous. Prefer depth 1 and small limits. Reuse result_sha256 as if_result_sha256.',
+  ),
   search(
     'search',
     'Use narrow globs and few hits. For the next page pass next_offset as offset and keep revision. If next_path is present, also set start_path to it. Reuse result_sha256 as if_result_sha256 for unchanged queries. Set refresh once after external edits.',
@@ -99,6 +103,22 @@ enum ProjectTool {
 
   Map<String, Object> schema(ProjectCapabilities grant) => switch (this) {
     status || refresh || gitStatus || taskList => _object({}),
+    graph => _object({
+      'symbol': _text,
+      'path': _text,
+      'line': _positive,
+      'direction': {
+        'type': 'string',
+        'enum': ['in', 'out', 'both'],
+      },
+      'relation': {
+        'type': 'string',
+        'enum': ['all', 'calls', 'imports', 'inherits', 'contains', 'uses'],
+      },
+      'depth': {..._positive, 'maximum': 3},
+      'limit': {..._positive, 'maximum': 80},
+      'if_result_sha256': _text,
+    }),
     search => _object(
       {
         'kind': {
@@ -174,7 +194,7 @@ enum ProjectTool {
     ),
     taskStart => _object(
       {
-        'name': {'type': 'string', 'enum': grant.tasks},
+        'name': {'type': 'string', if (!grant.pending) 'enum': grant.tasks},
       },
       ['name'],
     ),
@@ -195,8 +215,29 @@ enum ProjectTool {
 }
 
 class ProjectCapabilities {
+  // MCP discovery must remain local. Only the saved ceiling is known until
+  // the first call. The hello reply always narrows it before any operation.
+  ProjectCapabilities.pending(CodeProject target)
+    : pending = true,
+      code = target.access == ProjectAccess.code,
+      view = target.access != ProjectAccess.status,
+      writable = target.writable,
+      git = target.access != ProjectAccess.status,
+      graph = target.access != ProjectAccess.status,
+      run = target.run,
+      os = '',
+      arch = '',
+      version = '',
+      remoteId = '',
+      index = '',
+      tasks = const [],
+      languages = const [];
+
   ProjectCapabilities(CodeProject target, ProjectJson response)
-    : code = target.access == ProjectAccess.code,
+    : pending = false,
+      code = target.access == ProjectAccess.code,
+      run = target.run,
+      graph = response['graph'] == true,
       view = target.access != ProjectAccess.status,
       writable = target.writable,
       git = response['git'] == true,
@@ -239,10 +280,14 @@ class ProjectCapabilities {
   final bool view;
   final bool writable;
   final bool git;
+  final bool run;
+  final bool graph;
+  final bool pending;
 
   late final List<ProjectTool> tools = List.unmodifiable([
     ProjectTool.status,
     if (view) ...[ProjectTool.search, ProjectTool.refresh],
+    if (view && graph) ProjectTool.graph,
     if (code) ProjectTool.read,
     if (writable) ...[
       ProjectTool.preview,
@@ -251,8 +296,8 @@ class ProjectCapabilities {
     ],
     if (git && view) ProjectTool.gitStatus,
     if (git && code) ProjectTool.gitDiff,
-    if (code && languages.isNotEmpty) ProjectTool.lsp,
-    if (tasks.isNotEmpty) ...[
+    if (code && (languages.isNotEmpty || (pending && run))) ProjectTool.lsp,
+    if (tasks.isNotEmpty || (pending && run)) ...[
       ProjectTool.taskStart,
       ProjectTool.taskList,
       ProjectTool.taskStatus,

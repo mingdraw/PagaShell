@@ -295,6 +295,19 @@ class RdpSurface extends ChangeNotifier {
     }
   }
 
+  /// Drop presentation images while the window is hidden. The next frame
+  /// stream is opened from sequence zero, so the remote side sends a fresh
+  /// base instead of a patch that depends on the released image.
+  void suspend() {
+    if (_disposed) return;
+    _clearAtlases();
+    textureId = null;
+    width = 0;
+    height = 0;
+    generation++;
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _disposed = true;

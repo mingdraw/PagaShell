@@ -39,6 +39,7 @@ use crate::terminal::TerminalCore;
 mod mosh;
 
 /// SFTP 目录条目（跨 FFI 的普通数据结构）。
+#[derive(Clone, Debug)]
 pub struct SftpEntry {
     pub name: String,
     pub is_dir: bool,
@@ -49,6 +50,7 @@ pub struct SftpEntry {
     pub symlink_target: Option<String>,
 }
 
+#[derive(Clone, Debug)]
 pub struct SftpTextFile {
     pub text: String,
     pub modified_unix: Option<u32>,
@@ -181,6 +183,7 @@ async fn save_small_text(
 }
 
 /// 传输进度事件。校验阶段单独上报已核对字节和断点，不计入传输量。
+#[derive(Clone, Debug)]
 pub struct TransferProgress {
     pub transferred: u64,
     pub total: u64,

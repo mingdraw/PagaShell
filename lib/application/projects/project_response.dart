@@ -45,8 +45,22 @@ abstract final class ProjectResponse {
   static void _cache(ProjectJson data) {
     _only(
       data,
-      'index watching files indexed dirty skipped incomplete revision',
+      'index watching files indexed dirty skipped incomplete revision graph',
     );
+    if (data['graph'] != null) {
+      final graph = data['graph'] as ProjectJson;
+      _only(graph, 'languages symbols references truncated_files');
+      final languages = graph['languages'] as ProjectJson;
+      _require(
+        _number(graph['symbols']) &&
+            _number(graph['references']) &&
+            _number(graph['truncated_files']) &&
+            languages.length <= 64 &&
+            languages.entries.every(
+              (e) => _matches(e.key, _name) && _number(e.value),
+            ),
+      );
+    }
     _require(
       _number(data['files']) &&
           _number(data['skipped']) &&
@@ -57,6 +71,69 @@ abstract final class ProjectResponse {
           _matches(data['revision'], _id) &&
           const {'memory', 'sqlite', 'fts'}.contains(data['index']),
     );
+  }
+
+  static void _graph(
+    ProjectJson result,
+    ProjectJson args,
+    ProjectCapabilities caps,
+  ) {
+    _require(caps.view && caps.graph);
+    if (result['unchanged'] == true) {
+      _search(result, args, caps);
+      return;
+    }
+    _only(
+      result,
+      'revision resolution roots nodes edges truncated incomplete result_sha256',
+    );
+    final nodes = _list(result['nodes'], 88);
+    final edges = _list(result['edges'], 80);
+    bool validId(Object? value) =>
+        value is int && value >= 0 && value < nodes.length;
+    _require(
+      _matches(result['revision'], _id) &&
+          result['incomplete'] is bool &&
+          _list(result['roots'], 8).every(validId),
+    );
+    if (result['incomplete'] == true && !result.containsKey('resolution')) {
+      _only(result, 'revision roots nodes edges incomplete');
+      _require(nodes.isEmpty && edges.isEmpty);
+      return;
+    }
+    _require(
+      _matches(result['result_sha256'], _hex) &&
+          result['resolution'] == 'syntax' &&
+          result['truncated'] is bool,
+    );
+    for (final node in nodes.cast<ProjectJson>()) {
+      _only(node, 'path name kind line end_line lang');
+      _require(
+        _path(node['path']) &&
+            _matches(node['lang'], _name) &&
+            _matches(node['kind'], _name) &&
+            node['name'] is String &&
+            CodeProject.validText(node['name'] as String, 2048) &&
+            _number(node['line'], 1) &&
+            _number(node['end_line'], node['line'] as int),
+      );
+    }
+    for (final edge in edges.cast<ProjectJson>()) {
+      _only(edge, 'from to kind line ambiguous');
+      _require(
+        validId(edge['from']) &&
+            validId(edge['to']) &&
+            _number(edge['line'], 1) &&
+            (!edge.containsKey('ambiguous') || edge['ambiguous'] is bool) &&
+            const {
+              'calls',
+              'contains',
+              'inherits',
+              'uses',
+              'imports',
+            }.contains(edge['kind']),
+      );
+    }
   }
 
   static void _task(
@@ -173,12 +250,14 @@ abstract final class ProjectResponse {
     if (op == 'hello' || op == 'status') {
       _only(
         result,
-        'protocol version os arch project access writable git index tasks languages cache',
+        'protocol version os arch project access writable git index tasks languages cache graph',
       );
       final caps = ProjectCapabilities(target, result);
       _require(
         _matches(result['arch'], _name) &&
             result['git'] is bool &&
+            (!result.containsKey('graph') || result['graph'] is bool) &&
+            (!caps.graph || caps.view) &&
             (caps.code || caps.languages.isEmpty) &&
             (caps.view ||
                 (!caps.git &&
@@ -192,6 +271,7 @@ abstract final class ProjectResponse {
               caps.arch == grant.arch &&
               caps.version == grant.version &&
               caps.git == grant.git &&
+              caps.graph == grant.graph &&
               caps.index == grant.index &&
               caps.tasks.join(',') == grant.tasks.join(',') &&
               caps.languages.join(',') == grant.languages.join(','),
@@ -206,6 +286,8 @@ abstract final class ProjectResponse {
         _cache(result);
       case 'search':
         _search(result, args, caps);
+      case 'graph':
+        _graph(result, args, caps);
       case 'read':
         _only(result, 'files');
         final files = args['files'] as List<dynamic>;

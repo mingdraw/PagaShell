@@ -99,6 +99,13 @@ abstract interface class RdpFrameVisibilitySession {
   void setFramesVisible(bool visible);
 }
 
+/// Releases presentation-only resources while the workspace is hidden.
+/// The remote desktop session remains connected and can be resumed in place.
+abstract interface class RdpPresentationSession {
+  Future<void> suspendPresentation();
+  Future<void> resumePresentation();
+}
+
 sealed class RdpInputEvent {
   const RdpInputEvent();
 }

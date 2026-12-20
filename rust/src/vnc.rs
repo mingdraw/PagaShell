@@ -46,7 +46,6 @@ const MAX_INPUT_BATCH: usize = 64;
 const MAX_CLIPBOARD_TEXT: usize = 1024 * 1024;
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Session>>>> = LazyLock::new(Default::default);
 
-#[cfg(windows)]
 pub(crate) fn reserve_session_id() -> u32 {
     crate::desktop_frame::reserve_desktop_session_id()
 }
@@ -325,7 +324,6 @@ struct Session {
     network_stats: watch::Sender<DesktopNetworkStats>,
     quality_mode: watch::Sender<u8>,
     clipboard: Arc<VncClipboard>,
-    #[cfg(any(windows, test))]
     probes: mpsc::Sender<oneshot::Sender<()>>,
     cancel: CancellationToken,
     finished: watch::Sender<bool>,
@@ -919,7 +917,6 @@ pub(crate) async fn connect(
     .await
 }
 
-#[cfg(windows)]
 pub(crate) async fn connect_transport(
     username: String,
     password: String,
@@ -951,9 +948,9 @@ async fn connect_inner(
             let stream = open_stream.await?;
             let (transport_kind, tcp_probe) = match &stream {
                 Transport::Direct { probe, .. } => (TRANSPORT_TCP, Some(Arc::clone(probe))),
-                Transport::Ssh(_) | Transport::Page(_) => (TRANSPORT_TUNNEL, None),
-                #[cfg(windows)]
-                Transport::Pipe(_) => (TRANSPORT_TUNNEL, None),
+                Transport::Ssh(_) | Transport::Page(_) | Transport::Pipe(_) => {
+                    (TRANSPORT_TUNNEL, None)
+                }
             };
             let handshake_started = Instant::now();
             let metered = MeteredTransport {
@@ -1010,7 +1007,6 @@ async fn connect_inner(
     let (inputs, input_rx) = mpsc::channel(64);
     let (network_stats, _) = watch::channel(initial_stats);
     let (quality_mode, _) = watch::channel(QUALITY_MODE_AUTO);
-    #[cfg(any(windows, test))]
     let (probes, probe_rx) = mpsc::channel(4);
     let (finished, _) = watch::channel(false);
     let session = Arc::new(Session {
@@ -1020,7 +1016,6 @@ async fn connect_inner(
         network_stats,
         quality_mode,
         clipboard: Arc::new(VncClipboard::new()),
-        #[cfg(any(windows, test))]
         probes,
         cancel: CancellationToken::new(),
         finished,
@@ -1034,13 +1029,8 @@ async fn connect_inner(
     let id = crate::desktop_frame::reserve_desktop_session_id();
     let visibility = crate::desktop_frame_stream::watch_producer_visibility(id);
     SESSIONS.lock().await.insert(id, Arc::clone(&session));
-    #[cfg(any(windows, test))]
     tokio::spawn(run(
         session, client, telemetry, visibility, frame_rx, input_rx, probe_rx,
-    ));
-    #[cfg(not(any(windows, test)))]
-    tokio::spawn(run(
-        session, client, telemetry, visibility, frame_rx, input_rx,
     ));
     Ok(id)
 }
@@ -1344,7 +1334,7 @@ async fn run(
     mut visibility: ProducerVisibility,
     mut frames: mpsc::Receiver<FrameRequest>,
     mut inputs: mpsc::Receiver<InputRequest>,
-    #[cfg(any(windows, test))] mut probes: mpsc::Receiver<oneshot::Sender<()>>,
+    mut probes: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
     let mut image = Framebuffer::default();
     let mut lease = ImageLease::default();
@@ -1486,10 +1476,7 @@ async fn run(
                 _ => None,
             };
             let deadline = fetch.filter(|at| *at > now).into_iter().chain(partial).chain(stop_deadline).min();
-            #[cfg(any(windows, test))]
             let next_probe = probes.recv();
-            #[cfg(not(any(windows, test)))]
-            let next_probe = std::future::pending::<Option<oneshot::Sender<()>>>();
             tokio::select! {
                 _ = session.cancel.cancelled() => return Ok(()),
                 _ = lease.released(), if leased => {},
@@ -1590,7 +1577,6 @@ async fn run(
     drop(frames);
     drop(pending);
     drop(inputs);
-    #[cfg(any(windows, test))]
     drop(probes);
     if session.cancel.is_cancelled() {
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -1894,7 +1880,6 @@ pub(crate) async fn clipboard_event(id: u32, after: u32) -> Result<Option<Deskto
         .unwrap_or(Ok(None))
 }
 
-#[cfg(any(windows, test, not(any(target_os = "macos", target_os = "linux"))))]
 pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
     request_frame(id, after, None).await
 }
@@ -2159,7 +2144,6 @@ async fn apply_input(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
 pub(crate) async fn probe(id: u32) -> Result<()> {
     let session = get(id).await?;
     let (reply, waiter) = oneshot::channel();
@@ -2185,7 +2169,6 @@ pub(crate) async fn disconnect(id: u32) {
     .await;
 }
 
-#[cfg(windows)]
 pub(crate) async fn disconnect_worker(id: u32) {
     let Some(session) = SESSIONS.lock().await.remove(&id) else {
         return;

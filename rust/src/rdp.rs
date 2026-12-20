@@ -119,16 +119,15 @@ pub(crate) fn config() -> connector::Config {
     }
 }
 
-#[derive(Default)]
-#[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClientPreferences {
     pub keyboard_layout: Option<u32>,
     pub performance_mode: bool,
-    #[cfg_attr(any(windows, test), serde(default))]
+    #[serde(default)]
     pub h264_hardware_decoding: bool,
-    #[cfg_attr(any(windows, test), serde(default))]
+    #[serde(default)]
     pub rdp_drive_mappings: Vec<crate::api::desktop::DesktopDriveMapping>,
-    #[cfg_attr(any(windows, test), serde(default))]
+    #[serde(default)]
     pub bitmap_cache: Option<crate::api::desktop::DesktopBitmapCache>,
 }
 

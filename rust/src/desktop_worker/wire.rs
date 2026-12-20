@@ -11,7 +11,6 @@ use crate::api::vnc::VncInputEvent;
 
 pub(super) const VERSION: u32 = 2;
 pub(super) const MAX_IN_FLIGHT: usize = 16;
-#[cfg(windows)]
 pub(super) const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 // Clipboard text can be 16 MiB; JSON control-character escaping can expand it
 // by six. Desktop pixels are never encoded into a pipe message.
@@ -337,7 +336,6 @@ fn decode_request(mut input: &[u8]) -> io::Result<Packet<Request>> {
     Ok(Packet { id, body })
 }
 
-#[cfg(any(windows, test))]
 pub(super) async fn read_request(
     source: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Packet<Request>> {
@@ -562,7 +560,6 @@ pub(super) async fn read_reply(source: &mut (impl AsyncRead + Unpin)) -> io::Res
     }
 }
 
-#[cfg(any(windows, test))]
 pub(super) async fn write_reply(
     target: &mut (impl AsyncWrite + Unpin),
     packet: Packet<Reply>,

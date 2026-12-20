@@ -389,7 +389,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path rust/Cargo.toml -p rust_lib_pagashell --lib desktop_worker::windows_handles
           if ($LASTEXITCODE -ne 0) { throw 'RDP worker mapping tests failed' }
-          flutter test --no-pub -d windows integration_test/rdp_worker_windows_test.dart --reporter expanded
+          flutter test --no-pub -d windows integration_test/session_worker_test.dart --reporter expanded
       - name: Build macOS
         if: matrix.target == 'macos'
         env:

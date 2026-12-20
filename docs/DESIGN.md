@@ -87,7 +87,7 @@
 
 - **RDP**：基于补丁版 `IronRDP` 实现，支持 NLA / TLS 证书指纹核验、网络 RTT/丢包采样与自适应画质、可选硬件加速（`ironrdp-egfx-native`：GPU 合成 + OpenH264 解码）、性能模式、动态分辨率、本机输入法 / 远端键盘切换、延迟按需文件剪贴板（`ironrdp-cliprdr`），以及每服务最多 16 个**本机文件夹磁盘映射**（`ironrdp-rdpdr`）。详见 [RDP 远程桌面](rdp-service.md)。
 - **VNC**：基于补丁版 `vnc-rs` 实现，支持 RFB 3.3/3.7/3.8 与 **macOS 屏幕共享 / 远程管理（Apple ARD 安全类型 30）**、Tight/JPEG、ZRLE、RFB Zlib、Hextile 编码、网络延迟监测与自适应画质（含 RGB565 动态切换）、`ExtendedDesktopSize` 动态分辨率、双向文本剪贴板及 macOS `Option`/`Command` 键位映射。详见 [VNC 远程桌面](vnc-service.md)。
-- **原生渲染与进程隔离**：两类桌面均支持 macOS/Linux/Windows 原生纹理直出（可回退 Flutter 绘制）；Windows 下所有直连与网关 RDP/VNC 会话均运行在独立子进程 `desktop_worker` 中，避免单会话卡死影响主界面。
+- **原生渲染与进程隔离**：两类桌面均支持 macOS/Linux/Windows 原生纹理直出（可回退 Flutter 绘制）；直连与网关 RDP/VNC 会话在 macOS、Windows、Linux 都运行于独立子进程 `desktop_worker`，桌面会话的卡死或异常退出不会阻塞主界面。SSH 网络、终端解析、SFTP 与运维通道继续由主 Rust 进程统一管理，保证终端工具和文件传输的会话状态一致。
 
 ### 2.6 全局动态代理中心 & 端口转发中心
 
@@ -136,7 +136,7 @@
 | SSH / SFTP 引擎 | Rust `russh 0.62` + `russh-sftp 2.3` + `tokio 1.54` | 经 `flutter_rust_bridge 2.13` + cargokit 自动编译接入，密集网络 I/O 不占用 Dart isolate |
 | 终端内核与视图 | `rust/src/terminal/`（`alacritty_terminal 0.26.0`）+ `lib/terminal/`（`paga_terminal`） | Rust 解析与增量行流；Flutter 负责绘制、字形缓存、IME 与选区 |
 | 本地终端 PTY | Unix `portable-pty 0.9` / Windows 原生 Win32 ConPTY | 与 SSH 终端共享渲染、查找与分屏基础设施 |
-| 远程桌面 | Rust 补丁版 `IronRDP`（含 OpenH264、`ironrdp-egfx-native`、`ironrdp-rdpdr`）+ `vnc-rs` | 原生桌面流、纹理渲染与 Windows 独立工作子进程 `desktop_worker` |
+| 远程桌面 | Rust 补丁版 `IronRDP`（含 OpenH264、`ironrdp-egfx-native`、`ironrdp-rdpdr`）+ `vnc-rs` | 原生桌面流、纹理渲染与三端独立工作子进程 `desktop_worker` |
 | 动态代理与虚拟网卡 | Rust `hyper 1.x` + `ipnet` + `rust/virtual_adapter` | 独立助手二进制实现 Windows Wintun、macOS `utun`、Linux TUN 与分域 DNS |
 | 状态、路由与 HTTP | `get ^4.7.3`（GetX Rx/Obx、`GetPageRoute`、`AppTranslations`、`GetConnect`） | 构造注入依赖、原生路由与中英文翻译（中文原文为键）；AI/更新请求经 `AppConnect` |
 | 本地数据库 | `drift ^2.35` + `drift_flutter`（SQLite schema 21） | 元数据、已知主机、应用偏好与加密后的 AI 对话记录 |
@@ -151,7 +151,7 @@
 | Rust FFI 跨平台构建复杂 | cargokit 将 Cargo 构建融入 `flutter build`；CI 缓存依赖并在 `CONTRIBUTING.md` 明确工具链要求 |
 | 首次连接与中间人风险 | 先握手获取主机指纹或 TLS 证书并由用户确认后再提交凭据；指纹变更默认强拦截 |
 | 终端高频输出卡顿 | Rust 限制 10k 行回滚并以约 16 ms 合并增量行推送，Flutter 复用按行段落缓存与帧 ACK 背压 |
-| 桌面远程会话阻塞或崩溃 | Windows 上将 RDP/VNC 隔离至 `desktop_worker` 子进程，支持单标签重连与限超时销毁 |
+| 桌面远程会话阻塞或崩溃 | macOS、Windows、Linux 将 RDP/VNC 隔离至 `desktop_worker` 子进程，支持单标签重连与限超时销毁 |
 | 代理异常停止残留系统网络设置 | 系统代理与虚拟网卡均采用租约（Lease）模型，监听与清理分阶段回滚，退出时校验并提示恢复状态 |
 
 ---
@@ -320,7 +320,7 @@ PagaShell/
 │   ├── src/
 │   │   ├── api/                      # FRB 导出接口：ssh, terminal, desktop, vnc, proxy, docker, firewall, agent_ops, page, local_terminal
 │   │   ├── terminal/                 # alacritty_terminal 状态机、流控与追踪
-│   │   ├── desktop_worker/           # Windows 独立远程桌面子进程与 IPC
+│   │   ├── desktop_worker/           # 三端独立远程桌面子进程与 IPC
 │   │   ├── rdp.rs · vnc.rs · proxy.rs · page.rs · docker_*.rs ...
 │   ├── virtual_adapter/              # 独立 Rust crate：Windows/macOS/Linux 虚拟网卡与分域 DNS 助手
 │   └── vendor/                       # 补丁版 IronRDP、vnc-rs 等本地依赖

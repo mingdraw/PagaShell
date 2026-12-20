@@ -126,6 +126,7 @@ void main() {
         'project_status',
         'project_search',
         'project_refresh',
+        'project_graph',
         'project_git_status',
       ]),
     );
@@ -196,58 +197,104 @@ void main() {
     },
   );
 
-  test(
-    'same tab replacement, feature shutdown and config edits invalidate grants',
-    () async {
-      final p = await fx.bind();
-      final client = fx.workspace.clients[p.id]!;
-      final secret = await fx.workspace.token(p);
-      expect(await fx.secrets.read(p.tokenRef), secret);
-      final replacement = fx.terminal(ProjectStub());
-      fx.sessions.sessions[0] = replacement;
-      await Future<void>.delayed(Duration.zero);
-      expect(client.connected, false);
-      expect(fx.stub.closed, true);
-      expect(fx.workspace.clients, isEmpty);
-      await expectLater(
-        fx.workspace.connect(p, fx.session),
-        throwsA(isA<ProjectException>()),
-      );
-      await fx.workspace.connect(p, replacement);
-      fx.workspace.enabled.value = false;
-      await Future<void>.delayed(Duration.zero);
-      expect(fx.workspace.clients, isEmpty);
-      await expectLater(
-        fx.workspace.connect(p, replacement),
-        throwsA(isA<ProjectException>()),
-      );
-      fx.workspace.enabled.value = true;
-      final edited = fx.project(id: p.id, access: ProjectAccess.view);
-      await fx.workspace.save(edited);
-      expect(await fx.secrets.read(p.tokenRef), isNull);
-      expect(await fx.workspace.token(edited), isNot(secret));
-      await fx.workspace.remove(edited);
-      expect(fx.workspace.projects, isEmpty);
-      expect(await fx.secrets.read(p.tokenRef), isNull);
-    },
-  );
-
-  test('an account change on the same terminal revokes the project', () async {
+  test('terminal changes preserve the dedicated channel, feature and project edits revoke it', () async {
     final p = await fx.bind();
     final client = fx.workspace.clients[p.id]!;
-    final otherLogin = fx.session.copyWith(loginUsername: 'another-user');
-    fx.sessions.sessions[0] = otherLogin;
+    final secret = await fx.workspace.token(p);
+    expect(await fx.secrets.read(p.tokenRef), secret);
+    expect(fx.sessions.sessions, isEmpty);
+    fx.sessions.sessions.add(fx.session);
+    fx.sessions.sessions[0] = fx.terminal(ProjectStub());
+    fx.sessions.sessions.clear();
+    await Future<void>.delayed(Duration.zero);
+    expect(client.connected, true);
+    expect(fx.stub.closed, false);
+    await fx.workspace.connect(p);
+    expect(fx.opens, 1);
+    fx.workspace.enabled.value = false;
     await Future<void>.delayed(Duration.zero);
     expect(fx.workspace.clients, isEmpty);
-    expect(fx.workspace.matching(p), isEmpty);
+    expect(fx.stub.closed, true);
+    await expectLater(
+      fx.workspace.connect(p),
+      throwsA(isA<ProjectException>()),
+    );
+    fx.workspace.enabled.value = true;
+    final edited = fx.project(id: p.id, access: ProjectAccess.view);
+    await fx.workspace.save(edited);
+    expect(await fx.secrets.read(p.tokenRef), isNull);
+    expect(await fx.workspace.token(edited), isNot(secret));
+    await fx.workspace.remove(edited);
+    expect(fx.workspace.projects, isEmpty);
+    expect(await fx.secrets.read(p.tokenRef), isNull);
+  });
+
+  test('changing the saved service account revokes the project', () async {
+    final p = await fx.bind();
+    final client = fx.workspace.clients[p.id]!;
+    fx.services[0] = fx.session.host.copyWith(username: 'another-user');
+    await Future<void>.delayed(Duration.zero);
+    expect(fx.workspace.clients, isEmpty);
     expect(client.connected, isFalse);
     expect(fx.stub.closed, isTrue);
     await expectLater(
-      fx.workspace.connect(p, otherLogin),
+      fx.workspace.connect(p),
       throwsA(isA<ProjectException>()),
     );
     expect(fx.stub.ops, ['hello']);
   });
+
+  test('a queued write cannot cross a broken transport', () async {
+    final p = await fx.bind();
+    final client = fx.workspace.clients[p.id]!;
+    final delegate = ProjectMcpDelegate(client);
+    fx.stub.drop = true;
+    final results = await Future.wait([
+      delegate.callTool('project_status', {}),
+      delegate.callTool('project_apply', {'change_id': 'queued'}),
+    ]);
+    expect(results.map((v) => v.text), ['connection_lost', 'connection_lost']);
+    expect(fx.stub.ops, ['hello', 'status']);
+    expect(client.connected, false);
+  });
+
+  test(
+    'metadata graph rejects invalid endpoints and extra source fields',
+    () async {
+      for (final extraSource in [true, false]) {
+        final p = await fx.bind(access: ProjectAccess.view);
+        final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+        fx.stub.responses['graph'] = {
+          'revision': 'b' * 32,
+          'result_sha256': 'c' * 64,
+          'resolution': 'syntax',
+          'roots': [0],
+          'nodes': [
+            {
+              'path': 'demo.rs',
+              'lang': 'rust',
+              'name': 'hello',
+              'kind': 'fn',
+              'line': 1,
+              'end_line': 1,
+              if (extraSource) 'text': 'secret',
+            },
+          ],
+          'edges': [
+            {'from': 0, 'to': extraSource ? 0 : 1, 'line': 1, 'kind': 'calls'},
+          ],
+          'incomplete': false,
+          'truncated': false,
+        };
+        final result = await delegate.callTool('project_graph', {
+          'symbol': 'hello',
+        });
+        expect(result.isError, true);
+        expect(result.text, isNot(contains('secret')));
+        expect(fx.workspace.clients, isEmpty);
+      }
+    },
+  );
 
   test('view rejects source fields in a malformed metadata reply', () async {
     final p = await fx.bind(access: ProjectAccess.view);

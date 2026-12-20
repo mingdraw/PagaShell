@@ -1,8 +1,28 @@
 import Cocoa
 import FlutterMacOS
 
+@_silgen_name("pagashell_rdp_worker_main")
+private func runDesktopWorker() -> Int
+
 @main
 class AppDelegate: FlutterAppDelegate {
+  static func main() {
+    // Workers do not initialize AppKit, Flutter, the vault or the tray.
+    if CommandLine.arguments.count == 2 {
+      if CommandLine.arguments[1] == "--pagashell-rdp-worker" {
+        _exit(Int32(runDesktopWorker()))
+      }
+    }
+    _ = NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)
+  }
+
+  override func applicationDidFinishLaunching(_ notification: Notification) {
+    // Keep the main window and its native minimize button, while letting the
+    // menu-bar tray own the app entry instead of showing a Dock icon.
+    NSApp.setActivationPolicy(.accessory)
+    super.applicationDidFinishLaunching(notification)
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     if let window = mainFlutterWindow as? MainFlutterWindow, window.isHiddenInTray {
       return false

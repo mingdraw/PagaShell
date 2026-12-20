@@ -18,6 +18,7 @@ import 'package:pagashell/application/identities/public_key_deploy_controller.da
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -356,6 +357,13 @@ class InMemoryBinding extends Bindings {
     final projects = Get.put(
       CodeProjectsController(
         enabled: settings.experimentalRemoteCode,
+        connector: SavedProjectConnector(
+          engine: sshEngine,
+          hosts: hosts,
+          identities: identities,
+          gateways: gateways,
+          knownHosts: knownHosts,
+        ),
         sessions: sessions,
         repository: MemoryProjects(),
         secrets: secretStore,

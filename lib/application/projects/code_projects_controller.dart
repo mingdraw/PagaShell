@@ -2,13 +2,13 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 
+import '../../domain/entities/host.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/projects/code_project.dart';
 import '../../domain/vault/secret_store.dart';
-import '../ai/ssh_ops_tools.dart';
-import '../session/session.dart';
 import '../session/session_controller.dart';
 import 'project_client.dart';
+import 'project_connector.dart';
 import 'project_mcp_delegate.dart';
 
 typedef _Listener = ({McpServerHandle handle, ProjectMcpDelegate delegate});
@@ -17,6 +17,7 @@ class CodeProjectsController extends GetxController {
   CodeProjectsController({
     required this.enabled,
     required this._sessions,
+    required this._connector,
     required this._repository,
     required this._secrets,
     required this._mcp,
@@ -24,6 +25,7 @@ class CodeProjectsController extends GetxController {
 
   final RxBool enabled;
   final SessionController _sessions;
+  final ProjectConnector _connector;
   final CodeProjectRepository _repository;
   final SecretStore _secrets;
   final ProjectMcpHost _mcp;
@@ -31,7 +33,6 @@ class CodeProjectsController extends GetxController {
   final projects = <CodeProject>[].obs;
   final clients = <String, ProjectClient>{}.obs;
   final _listeners = <String, _Listener>{};
-  final _bindings = <String, Session>{};
   final _workers = <Worker>[];
   final serving = <String>{}.obs;
   final busy = false.obs;
@@ -58,11 +59,12 @@ class CodeProjectsController extends GetxController {
       }),
     );
     _workers.add(
-      ever(_sessions.sessions, (_) {
-        for (final entry in _bindings.entries.toList()) {
-          if (boundTerminal(entry.value) == null) {
-            unawaited(disconnect(entry.key));
-          }
+      _connector.watch(() {
+        if (clients.isEmpty) return;
+        final saved = {for (final s in services) s.id: s.address};
+        for (final client in clients.values.toList()) {
+          final p = client.target;
+          if (saved[p.hostId] != p.address) unawaited(disconnect(p.id));
         }
       }),
     );
@@ -79,29 +81,7 @@ class CodeProjectsController extends GetxController {
     }
   }
 
-  List<Session> get terminals => [
-    for (final session in _sessions.sessions)
-      if (isReadySshSession(session) && session.engineSession is PagaCodeSource)
-        session,
-  ];
-
-  Session? boundTerminal(Session? selected) {
-    if (selected == null) return null;
-    final current = _sessions.boundSession(selected);
-    if (current == null ||
-        current.host.id != selected.host.id ||
-        current.address != selected.address ||
-        !isReadySshSession(current) ||
-        current.engineSession is! PagaCodeSource) {
-      return null;
-    }
-    return current;
-  }
-
-  bool matches(CodeProject p, Session s) =>
-      p.hostId == s.host.id && p.address == s.address;
-  List<Session> matching(CodeProject p) =>
-      terminals.where((s) => matches(p, s)).toList();
+  List<Host> get services => _connector.services;
 
   Future<T> _exclusive<T>(Future<T> Function() action) async {
     await ready;
@@ -162,48 +142,41 @@ class CodeProjectsController extends GetxController {
     }
   }
 
-  Future<void> connect(CodeProject project, Session session) =>
-      _exclusive(() async {
-        _checkSaved(project);
-        final engine = session.engineSession;
-        if (!matches(project, session) || boundTerminal(session) == null) {
-          throw const ProjectException('wrong_terminal');
-        }
-        final generation = _generation;
-        await disconnect(project.id);
-        bool valid() =>
-            generation == _generation &&
-            !_stopping &&
-            !isClosed &&
-            enabled.value &&
-            identical(_bindings[project.id], session) &&
-            boundTerminal(session) != null;
-        _bindings[project.id] = session;
-        try {
-          final client = await ProjectClient.connect(
-            target: project,
-            source: engine as PagaCodeSource,
-            bound: valid,
-            review: _review,
-            lost: () {
-              if (valid()) unawaited(disconnect(project.id));
-            },
-          );
-          if (!valid()) {
-            await client.close();
-            throw const ProjectException('disconnected');
-          }
-          clients[project.id] = client;
-        } on Object {
-          if (identical(_bindings[project.id], session)) {
-            _bindings.remove(project.id);
-          }
-          rethrow;
-        }
-      });
+  ProjectClient _client(CodeProject project) {
+    _checkSaved(project);
+    final id = project.id;
+    final existing = clients[id];
+    if (existing != null && existing.active) return existing;
+    final generation = _generation;
+    late final ProjectClient client;
+    bool valid() =>
+        generation == _generation &&
+        !_stopping &&
+        !isClosed &&
+        enabled.value &&
+        identical(clients[id], client);
+    client = ProjectClient(
+      target: project,
+      connector: _connector,
+      bound: valid,
+      review: _review,
+      onCapabilitiesChanged: () =>
+          _listeners[id]?.handle.notifyToolsListChanged(),
+      lost: () {
+        if (valid()) unawaited(disconnect(id));
+      },
+    );
+    clients[id] = client;
+    return client;
+  }
+
+  Future<ProjectClient> forAgent(CodeProject project) =>
+      _exclusive(() async => _client(project));
+
+  Future<void> connect(CodeProject project, {ProjectTrust? trust}) =>
+      _exclusive(() => _client(project).ensureConnected(trust: trust));
 
   Future<void> disconnect(String id) async {
-    _bindings.remove(id);
     final client = clients.remove(id);
     await Future.wait([_stop(id), if (client != null) client.close()]);
   }
@@ -230,17 +203,13 @@ class CodeProjectsController extends GetxController {
   });
 
   Future<void> startMcp(CodeProject p) => _exclusive(() async {
-    _checkSaved(p);
-    final client = clients[p.id];
-    if (client == null || !client.connected) {
-      throw const ProjectException('disconnected');
-    }
+    final client = _client(p);
     if (_listeners.containsKey(p.id)) return;
     final token = await _getToken(p);
-    if (!client.connected) throw const ProjectException('disconnected');
+    if (!client.active) throw const ProjectException('disconnected');
     final delegate = ProjectMcpDelegate(client);
     final handle = await _mcp.registerProject(token: token, delegate: delegate);
-    if (!client.connected) {
+    if (!client.active) {
       delegate.revoke();
       await handle.close();
       throw const ProjectException('disconnected');
@@ -261,7 +230,7 @@ class CodeProjectsController extends GetxController {
 
   Future<void> _revokeAll() async {
     _generation++;
-    final ids = {..._bindings.keys, ...clients.keys, ..._listeners.keys};
+    final ids = {...clients.keys, ..._listeners.keys};
     await Future.wait(ids.map(disconnect));
   }
 

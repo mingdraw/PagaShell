@@ -555,4 +555,25 @@ void main() {
       expect(surface.retainedPixels, 0);
     });
   });
+
+  testWidgets('窗口隐藏时释放远程桌面图像缓存', (tester) async {
+    await tester.runAsync(() async {
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      await surface.apply(
+        RdpFrame(
+          width: 640,
+          height: 360,
+          rgba: solid(640, 360, [18, 24, 35, 255]),
+        ),
+      );
+      expect(surface.hasImage, isTrue);
+      expect(surface.retainedPixels, 640 * 360);
+      surface.suspend();
+      expect(surface.hasImage, isFalse);
+      expect(surface.width, 0);
+      expect(surface.height, 0);
+      expect(surface.retainedPixels, 0);
+    });
+  });
 }

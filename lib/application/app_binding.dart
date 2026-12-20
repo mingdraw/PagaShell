@@ -69,6 +69,7 @@ import 'mcp/mcp_server_controller.dart';
 import 'network/app_connect.dart';
 import 'network/app_proxy_resolver.dart';
 import 'projects/code_projects_controller.dart';
+import 'projects/project_connector.dart';
 import 'proxy/global_dynamic_proxy_controller.dart';
 import 'session/recording_library.dart';
 import 'session/session_controller.dart';
@@ -104,9 +105,18 @@ class AppBinding extends Bindings {
     permanent: true,
   );
 
+  AppDatabase createDatabase() => AppDatabase();
+
+  SecretStore createSecretStore() => (Platform.isMacOS || Platform.isWindows)
+      ? EncryptedSecretStore(
+          keychain: _keychain,
+          storage: FileEncryptedVaultStorage(),
+        )
+      : _keychain;
+
   @override
   void dependencies() {
-    final db = AppDatabase();
+    final db = createDatabase();
     final HostRepository hostRepository = DriftHostRepository(db);
     final IdentityRepository identityRepository = DriftIdentityRepository(db);
     final FolderRepository folderRepository = DriftFolderRepository(db);
@@ -129,14 +139,7 @@ class AppBinding extends Bindings {
     // macOS 上默认的 Data Protection Keychain 需要 keychain-access-groups
     // 授权 + 开发者证书签名，否则写入报 -34018（A required entitlement isn't
     // present）。改用传统 login keychain：无需特殊授权，密文仍由系统钥匙串加密。
-    const keychain = _keychain;
-    // 传统钥匙串逐条授权；只托管一把主密钥，更新后无需对每个服务再次授权。
-    final SecretStore secretStore = (Platform.isMacOS || Platform.isWindows)
-        ? EncryptedSecretStore(
-            keychain: keychain,
-            storage: FileEncryptedVaultStorage(),
-          )
-        : keychain;
+    final secretStore = createSecretStore();
     final sshEngine = RustSshEngine(
       readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
     );
@@ -422,6 +425,13 @@ class AppBinding extends Bindings {
     final codeProjects = Get.put(
       CodeProjectsController(
         enabled: settings.experimentalRemoteCode,
+        connector: SavedProjectConnector(
+          engine: sshEngine,
+          hosts: hosts,
+          identities: identities,
+          gateways: gateways,
+          knownHosts: knownHosts,
+        ),
         sessions: sessions,
         repository: DriftCodeProjectRepository(db),
         secrets: secretStore,

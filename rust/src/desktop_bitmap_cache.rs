@@ -314,7 +314,6 @@ impl PersistentCacheStore for BitmapCache {
     }
 }
 
-#[cfg(windows)]
 pub(crate) async fn finish_writes() {
     let _ =
         tokio::time::timeout(Duration::from_millis(250), IO.acquire_many(IO_SLOTS as u32)).await;

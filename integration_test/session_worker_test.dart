@@ -13,7 +13,6 @@ const _deadline = Duration(seconds: 10);
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-  if (!Platform.isWindows) return;
   setUpAll(RustLib.init);
 
   test('关闭没有应答的 RDP 进程不会结束另一会话进程', () async {
@@ -155,6 +154,7 @@ Future<_Worker> _openVncWorker() async {
 
 class _Worker {
   _Worker(this.info) {
+    if (!Platform.isWindows) return;
     // Keep the original process handle so a reused PID cannot make the exit
     // assertion refer to a different process.
     // SYNCHRONIZE | PROCESS_TERMINATE.
@@ -163,6 +163,10 @@ class _Worker {
   }
 
   static final _kernel = DynamicLibrary.open('kernel32.dll');
+  static final _kill = DynamicLibrary.process()
+      .lookupFunction<Int32 Function(Int32, Int32), int Function(int, int)>(
+        'kill',
+      );
   static final _open = _kernel
       .lookupFunction<
         Pointer<Void> Function(Uint32, Int32, Uint32),
@@ -188,17 +192,27 @@ class _Worker {
   late final Pointer<Void> _handle;
 
   // WAIT_OBJECT_0: the process has exited. Zero timeout never blocks Flutter.
-  bool get exited => _wait(_handle, 0) == 0;
+  bool get exited => Platform.isWindows
+      ? _wait(_handle, 0) == 0
+      : _kill(info.processId, 0) != 0;
 
-  void terminate() => expect(_terminate(_handle, 1), isNot(0));
+  void terminate() {
+    if (Platform.isWindows) {
+      expect(_terminate(_handle, 1), isNot(0));
+    } else {
+      expect(Process.killPid(info.processId, ProcessSignal.sigkill), isTrue);
+    }
+  }
 
   Future<void> waitForExit() async {
     final elapsed = Stopwatch()..start();
     while (!exited && elapsed.elapsed < _deadline) {
       await Future<void>.delayed(const Duration(milliseconds: 25));
     }
-    expect(exited, isTrue, reason: 'RDP worker was left running');
+    expect(exited, isTrue, reason: 'Session worker was left running');
   }
 
-  void closeHandle() => _close(_handle);
+  void closeHandle() {
+    if (Platform.isWindows) _close(_handle);
+  }
 }

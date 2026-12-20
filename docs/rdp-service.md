@@ -49,7 +49,7 @@ PagaShell 会检查证书链、有效期和连接地址。首次连接、证书�
 
 所有 RDP 服务使用同一套图形协商，默认按窗口调整分辨率。远端报告图形错误并结束连接时，标签会保留错误码供排查。
 
-Windows 上会为每个 RDP（直连、SSH 网关、Page 网关）和 VNC 会话启动独立子进程。会话进程崩溃或长期无响应时，可以在该页签重连；结束一个会话不会终止其他会话。
+macOS、Windows、Linux 上都会为每个 RDP（直连、SSH 网关、Page 网关）和 VNC 会话启动独立子进程。会话进程崩溃或长期无响应时，可以在该页签重连；结束一个会话不会终止其他会话。SSH 网关隧道通过父进程与桌面子进程之间的私有管道桥接。
 
 密码沿用本机 SecretStore 存储，不进入 SQLite 或日志。RDP 与 SSH 的可信记录按协议隔离。RDP 服务不显示 SSH 文件传输和端口转发入口。
 
@@ -88,7 +88,13 @@ RDP 会话通过 CLIPRDR 虚拟通道同步 Unicode 文字、多个文件和目�
 - SSH 网关隧道由主进程保持 SSH 会话，经单实例、仅限本机的匿名命名管道（`DuplicateHandle` 移交未绑定 IOCP 的客户端句柄）桥接到子进程，不监听本地 TCP 端口。
 - 控制和像素分开传输。启用外部纹理且走 GPU 直通路径时，子进程通过管道仅传递 DXGI 共享纹理句柄和代际号，跳过共享内存像素拷贝；CPU 合成路径和 VNC 使用按需扩容的匿名共享内存，帧内容不经管道序列化。
 - 健康检查由 RDP/VNC 会话循环应答，静止画面不会触发超时。关闭会话时先尝试正常断开，1.2 秒内没有应答就终止该子进程。主进程异常退出后由 Windows Job Object 回收子进程。
-- Windows 原生回归：`flutter test -d windows integration_test/rdp_worker_windows_test.dart`。覆盖 RDP 和 VNC 握手无应答限时关闭、子进程终止唤醒等待，以及并行会话互不影响。Windows 实机还需在保持 SSH 页签连接的同时，验证网关隧道和高负载桌面卡死时仍能切换标签和重连；若 Flutter 渲染本身卡住，则另行定位。
+- 跨平台原生回归：`flutter test -d macos integration_test/session_worker_test.dart` 或 `flutter test -d windows integration_test/session_worker_test.dart`。覆盖 RDP 和 VNC 握手无应答限时关闭、子进程终止唤醒等待，以及并行会话互不影响。Linux 使用相同用例，需在图形会话中运行。
+
+### macOS 与 Linux 会话隔离
+
+- 两个平台在原生 runner 创建 Flutter 引擎之前识别 worker 参数，直接进入 Rust 会话入口。控制消息通过标准输入输出传递，Unix 网关隧道通过私有 Unix socket pair 桥接，桌面帧使用仅由父子进程持有的共享内存文件描述符。
+- Unix worker 不使用 Windows DXGI 共享句柄，主进程继续负责原生纹理呈现和 Flutter 回退路径。worker 的退出、RPC 超时和关闭流程与 Windows 保持相同的会话级隔离语义。
+- macOS 已在 `integration_test/session_worker_test.dart` 完成实机回归。Linux 需要在 Linux 图形会话中运行同一用例后再记录实机结果。
 
 ### 剪贴板验证
 

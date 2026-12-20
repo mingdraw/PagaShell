@@ -9,7 +9,6 @@ class _ProjectPage extends StatelessWidget {
     this.backLabel,
     this.toolbar = const [],
     this.actions = const [],
-    this.feedback,
     this.maxWidth = 960,
     this.controller,
     super.key,
@@ -21,7 +20,6 @@ class _ProjectPage extends StatelessWidget {
   final String? backLabel;
   final List<Widget> toolbar;
   final List<Widget> actions;
-  final Widget? feedback;
   final double maxWidth;
   final ScrollController? controller;
 
@@ -79,7 +77,7 @@ class _ProjectPage extends StatelessWidget {
                     child: content,
                   ),
                 ),
-                if (actions.isNotEmpty || feedback != null)
+                if (actions.isNotEmpty)
                   Container(
                     decoration: BoxDecoration(
                       border: Border(
@@ -90,18 +88,11 @@ class _ProjectPage extends StatelessWidget {
                       horizontal: padding,
                       vertical: 12,
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
                       spacing: 8,
-                      children: [
-                        ?feedback,
-                        Wrap(
-                          alignment: WrapAlignment.end,
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: actions,
-                        ),
-                      ],
+                      runSpacing: 6,
+                      children: actions,
                     ),
                   ),
               ],
@@ -137,7 +128,7 @@ class _SetupGuideState extends State<_SetupGuide> {
     final windows = _platform == _RemotePlatform.windows;
     final bin = windows ? 'pagacode.exe' : 'pagacode';
     final commands = [
-      if (windows) 'Get-Service sshd',
+      if (windows) 'pagacode.exe ssh enable',
       '$bin --version',
       '$bin register demo "${_platform.directory}"',
     ].join('\n');
@@ -177,7 +168,7 @@ class _SetupGuideState extends State<_SetupGuide> {
           ),
           Text(
             windows
-                ? '请由管理员启用 Windows OpenSSH Server，将 pagacode.exe 加入 SSH 用户的 PATH。在远端 PowerShell 中检查服务并登记目录。'
+                ? '将 pagacode.exe 加入 SSH 用户的 PATH。在 Windows 主机上双击 Enable-SSH.cmd 或运行下方启用命令，按提示确认管理员授权。'
                       .tr
                 : '在远端安装 pagacode，确认 SSH 用户的 PATH 能找到它，再登记目录。'.tr,
             style: const TextStyle(fontSize: 13, height: 1.5),
@@ -207,7 +198,9 @@ class _SetupGuideState extends State<_SetupGuide> {
               ],
             ),
           ),
-          _Hint('替换示例目录后执行。默认仅返回状态。连接同一用户的 SSH 终端，点击「添加项目」并填写登记 ID。'.tr),
+          _Hint(
+            '替换示例目录后执行。登记时自动建立远端索引，默认仅返回状态。添加项目时选择同一账号的 SSH 服务并填写登记 ID。'.tr,
+          ),
           _Hint('按需添加 --view 查看目录和符号，或 --code 允许代码片段。额外添加 --write 才可写入。'.tr),
         ],
       ),

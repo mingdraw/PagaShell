@@ -9,6 +9,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_mcp_delegate.dart';
@@ -18,6 +19,8 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/settings_tab.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/repositories/known_host_repository.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/presentation/ai/agent_panel.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
@@ -33,6 +36,20 @@ import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
 
 const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+
+class _KnownHost extends Fake implements KnownHostRepository {
+  @override
+  Future<SshHostKey?> find(
+    String hostname,
+    int port, {
+    ServerIdentityProtocol protocol = ServerIdentityProtocol.ssh,
+  }) async => SshHostKey(
+    hostname: hostname,
+    port: port,
+    keyType: 'ssh-ed25519',
+    fingerprint: 'SHA256:test',
+  );
+}
 
 void main() {
   setUpAll(() async {
@@ -112,18 +129,19 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('设置和顶栏共用远端代码开发标签，切换保留草稿，关闭视图保留连接，关闭实验撤权', (tester) async {
+  testWidgets('远端代码开发标签弹框添加项目，按需独立连接，关闭视图保留连接，关闭实验撤权', (tester) async {
     tester.view.physicalSize = const Size(1220, 720);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final fx = ProjectFixture();
     addTearDown(fx.dispose);
+    final engine = ProjectEngine(fx.stub);
     await tester.pumpWidget(
       RepaintBoundary(
         key: captureKey,
         child: PagaShellApp(
-          binding: InMemoryBinding(),
+          binding: InMemoryBinding(sshEngine: engine, knownHosts: _KnownHost()),
           platform: TargetPlatform.macOS,
         ),
       ),
@@ -146,20 +164,26 @@ void main() {
     expect(sessions.canSplitTerminal(id), false);
     expect(find.byType(AppDialog), findsNothing);
     expect(find.textContaining('pagacode.exe register'), findsOneWidget);
+    expect(find.textContaining('pagacode.exe ssh enable'), findsOneWidget);
     await capture(tester, 'workspace');
     await tap(tester, 'project-platform-mac');
     expect(find.textContaining('/Users/dev/src/demo'), findsOneWidget);
     await tap(tester, 'project-platform-linux');
     expect(find.textContaining('/srv/code/demo'), findsOneWidget);
-    sessions.sessions.add(fx.session);
+    final hosts = Get.find<HostController>();
+    await hosts.save(fx.session.host);
+    await hosts.savePassword(fx.session.host.id, 'test-only');
     await tester.pumpAndSettle();
     await tap(tester, 'project-add');
     expect(key('project-port'), findsNothing);
-    expect(find.byType(AppDialog), findsNothing);
+    expect(key('project-editor-dialog'), findsOneWidget);
     tester.widget<AppTextFormField>(key('project-name')).controller.text =
         'Windows demo';
     tester.widget<AppTextFormField>(key('project-selector')).controller.text =
         r'C:\Work space\项目';
+    await tap(tester, 'project-save');
+    expect(find.byType(AppDialog), findsNothing);
+    expect(engine.attempts, isEmpty);
     sessions.openSettings();
     await tester.pumpAndSettle();
     await tap(tester, 'open-code-projects');
@@ -168,15 +192,16 @@ void main() {
       sessions.sessions.where((s) => s.kind == SessionKind.remoteCode),
       hasLength(1),
     );
-    expect(
-      tester.widget<AppTextFormField>(key('project-name')).controller.text,
-      'Windows demo',
-    );
-    await tap(tester, 'project-save');
+    expect(find.text('Windows demo'), findsOneWidget);
     final project = projects.projects.single;
     expect(project.selector, r'C:\Work space\项目');
     await tap(tester, 'project-connect-${project.id}');
     final live = projects.clients[project.id]!;
+    expect(engine.authenticated, hasLength(1));
+    expect(
+      sessions.sessions.any((s) => s.host.id == fx.session.host.id),
+      isFalse,
+    );
     expect(live.capabilities.os, 'windows');
     expect(find.textContaining('Windows x64'), findsOneWidget);
     expect(find.textContaining('内存索引'), findsNothing);
@@ -217,24 +242,25 @@ void main() {
     expect(sessions.sessionById(id), isNull);
     expect(key('open-code-projects'), findsNothing);
     expect(live.connected, false);
+    expect(engine.authenticated.single.closed, 1);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('添加项目时更新 SSH 列表，断开后保留草稿且不自动换用其他连接', (tester) async {
+  testWidgets('添加项目时删除保存的 SSH 服务后保留草稿，且不自动换用其他账号', (tester) async {
     final fx = await pump(tester);
     await tap(tester, 'project-add');
     for (final id in ['project-name', 'project-selector']) {
       tester.widget<AppTextFormField>(key(id)).controller.text = 'demo';
     }
-    fx.sessions.sessions.clear();
+    fx.services.clear();
     await tester.pumpAndSettle();
     await tap(tester, 'project-save');
     expect(fx.workspace.projects, isEmpty);
-    fx.sessions.sessions.add(fx.terminal(ProjectStub()));
+    fx.services.add(fx.session.host.copyWith(username: 'another'));
     await tester.pumpAndSettle();
     await tap(tester, 'project-save');
     expect(fx.workspace.projects, isEmpty);
-    expect(find.text('请先连接 SSH'), findsOneWidget);
+    expect(find.text('请选择已保存的 SSH 服务'), findsOneWidget);
     expect(
       tester.widget<AppTextFormField>(key('project-name')).controller.text,
       'demo',
@@ -263,8 +289,8 @@ void main() {
       expect(project.writable, false);
       expect(project.run, false);
       expect(fx.workspace.serving, isEmpty);
-      await tap(tester, 'project-connect-${project.id}');
       await tap(tester, 'project-mcp-${project.id}');
+      expect(fx.opens, 0);
       expect(find.byType(AppDialog), findsNothing);
       expect(find.text(fx.workspace.endpointUrl), findsOneWidget);
       expect(find.textContaining(project.tokenEnvironment), findsOneWidget);
@@ -273,9 +299,9 @@ void main() {
       expect(await fx.secrets.read(project.tokenRef), isNull);
       await tap(tester, 'project-back');
       await tap(tester, 'project-edit-${project.id}');
-      expect(find.byType(AppDialog), findsNothing);
+      expect(key('project-editor-dialog'), findsOneWidget);
       expect(key('project-port'), findsNothing);
-      expect(key('project-ssh'), findsNothing);
+      expect(key('project-ssh'), findsOneWidget);
       tester.widget<AppTextFormField>(key('project-name')).controller.text =
           'renamed';
       await tap(tester, 'project-save');
@@ -298,6 +324,41 @@ void main() {
       await tap(tester, 'project-search');
       expect(find.text('demo.rs'), findsOneWidget);
       await capture(tester, 'search');
+      fx.stub.responses['graph'] = {
+        'revision': 'b' * 32,
+        'result_sha256': 'c' * 64,
+        'resolution': 'syntax',
+        'roots': [0],
+        'nodes': [
+          {
+            'path': 'demo.rs',
+            'lang': 'rust',
+            'name': 'demo.rs',
+            'kind': 'file',
+            'line': 1,
+            'end_line': 5,
+          },
+          {
+            'path': 'demo.rs',
+            'lang': 'rust',
+            'name': 'hello',
+            'kind': 'function',
+            'line': 2,
+            'end_line': 4,
+          },
+        ],
+        'edges': [
+          {'from': 0, 'to': 1, 'line': 2, 'kind': 'contains'},
+        ],
+        'incomplete': false,
+        'truncated': false,
+      };
+      await tester.tap(find.text('关联'));
+      await tester.pumpAndSettle();
+      expect(fx.stub.frames.last['args'], {'path': 'demo.rs'});
+      expect(find.textContaining('包含  hello'), findsOneWidget);
+      await capture(tester, 'graph');
+      await tap(tester, 'project-back');
       await tester.tap(find.text('片段'));
       await tester.pumpAndSettle();
       expect(find.byType(AppDialog), findsNothing);

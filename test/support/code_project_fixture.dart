@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -10,6 +11,7 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/mcp/local_mcp_http_server.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
@@ -27,23 +29,44 @@ class MemoryProjects implements CodeProjectRepository {
       list = List.of(projects);
 }
 
-class ProjectFixture implements ProjectMcpHost {
-  ProjectFixture({
-    ProjectMcpHost? mcp,
-    PagaCodeChannel? channel,
-    SshEngineSession? ssh,
-    Host? host,
-  }) : assert(ssh == null || channel == null) {
+class ProjectFixture implements ProjectMcpHost, ProjectConnector {
+  ProjectFixture({ProjectMcpHost? mcp, this.channel, this.dial, Host? host})
+    : assert(dial == null || channel == null) {
     workspace = CodeProjectsController(
       enabled: true.obs,
       sessions: sessions,
+      connector: this,
       repository: repo,
       secrets: secrets,
       mcp: mcp ?? this,
     )..onStart();
-    session = terminal(channel ?? stub, ssh: ssh, host: host);
-    sessions.sessions.add(session);
+    session = terminal(ProjectStub(), host: host);
+    services.add(session.host);
   }
+  final PagaCodeChannel? channel;
+  final Future<PagaCodeChannel> Function()? dial;
+  String? failure;
+  int opens = 0;
+  @override
+  final RxList<Host> services = <Host>[].obs;
+  @override
+  Worker watch(void Function() changed) => ever(services, (_) => changed());
+  @override
+  Future<PagaCodeChannel> open(
+    CodeProject project, {
+    required Future<void> cancelled,
+    ProjectTrust? trust,
+  }) async {
+    opens++;
+    if (failure case final String error) throw ProjectException(error);
+    if (!services.any(
+      (h) => h.id == project.hostId && h.address == project.address,
+    )) {
+      throw const ProjectException('ssh_service_changed');
+    }
+    return dial == null ? channel ?? stub : await dial!();
+  }
+
   final sessions = SessionController(engine: _Engine());
   final repo = MemoryProjects();
   final secrets = InMemorySecretStore();
@@ -101,7 +124,7 @@ class ProjectFixture implements ProjectMcpHost {
   }) async {
     final p = project(access: access, run: run, selector: selector);
     await workspace.save(p);
-    await workspace.connect(p, session);
+    await workspace.connect(p);
     return p;
   }
 
@@ -117,13 +140,53 @@ class ProjectSsh extends Fake implements SshEngineSession, PagaCodeSource {
   final PagaCodeChannel channel;
   @override
   Future<PagaCodeChannel> openPagaCode() async => channel;
+  int closed = 0;
   @override
-  Future<void> close() async {}
+  Future<void> close() async => closed++;
+}
+
+class ProjectEngine extends Fake implements SshEngine {
+  ProjectEngine(this.channel);
+  final ProjectStub channel;
+  final authenticated = <ProjectSsh>[];
+  final attempts = <Host>[];
+  String fingerprint = 'SHA256:test';
+  SshGateway? gatewayUsed;
+  bool simulateFailure = false;
+
+  @override
+  Future<SshEngineSession> connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+  }) async {
+    attempts.add(host);
+    gatewayUsed = gateway;
+    if (simulateFailure) throw StateError('private endpoint');
+    for (final h in [...?gateway?.chain.map((g) => g.host), host]) {
+      if (!await verifyHostKey!(
+        SshHostKey(
+          hostname: h.hostname,
+          port: h.port,
+          keyType: 'ssh-ed25519',
+          fingerprint: fingerprint,
+        ),
+      )) {
+        throw const SshEngineException('untrusted');
+      }
+    }
+    final session = ProjectSsh(channel);
+    authenticated.add(session);
+    return session;
+  }
 }
 
 class ProjectStub implements PagaCodeChannel {
   bool closed = false;
   bool mismatch = false;
+  bool drop = false;
   String sha = 'a' * 64;
   String text = 'fn hello() {}';
   final frames = <ProjectJson>[];
@@ -140,6 +203,7 @@ class ProjectStub implements PagaCodeChannel {
     frames.add(frame);
     final args = frame['args'] as ProjectJson;
     final op = frame['op'] as String;
+    if (drop) throw StateError('private endpoint');
     if (op == 'hello') {
       final selector = args['project'] as String;
       final windows = RegExp(r'^[A-Za-z]:[\\/]').hasMatch(selector);
@@ -153,6 +217,7 @@ class ProjectStub implements PagaCodeChannel {
         'index': 'memory',
         'version': '0.1.0',
         'git': args['access'] != 'status',
+        'graph': args['access'] != 'status',
         'tasks': ifRun(args, ['check']),
         'languages': args['access'] == 'code'
             ? ifRun(args, ['rust'])

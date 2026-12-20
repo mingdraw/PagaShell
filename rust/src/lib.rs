@@ -17,7 +17,6 @@ mod desktop_network;
 mod desktop_texture;
 mod desktop_transport;
 mod desktop_udp;
-#[cfg(any(windows, test))]
 mod desktop_worker;
 mod docker_operations;
 mod frb_generated;
@@ -30,3 +29,4 @@ mod ssh_agent;
 mod ssh_x11;
 mod terminal;
 mod vnc;
+mod worker_process;

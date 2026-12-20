@@ -85,6 +85,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["net", "fs", "mm", "shm"] }
 portable-pty = "0.9.0"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]

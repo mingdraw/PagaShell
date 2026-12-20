@@ -12,7 +12,7 @@ import 'page.dart';
 
 // These functions are ignored because they are not marked as `pub`: `frame_once`
 
-/// Starts a Windows VNC worker and returns its cancellable session before any
+/// Starts a VNC worker and returns its cancellable session before any
 /// network operation starts. No target or credentials are passed on argv.
 Future<DesktopWorkerStarted> vncWorkerOpen() =>
     RustLib.instance.api.crateApiVncVncWorkerOpen();

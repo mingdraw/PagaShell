@@ -127,7 +127,7 @@ class AgentController extends GetxController {
   bool selectProject(ProjectClient? client) {
     if (busy.value || isClosed) return false;
     if (client != null &&
-        (!client.connected ||
+        (!client.active ||
             !identical(projects?.clients[client.target.id], client))) {
       return false;
     }
@@ -540,7 +540,7 @@ class AgentController extends GetxController {
       final client = project;
       if (client != null) {
         _projectProvider ??= _providerScope(model);
-        if (!client.connected ||
+        if (!client.active ||
             targets.isNotEmpty ||
             _projectProvider != _providerScope(model)) {
           throw const AgentApiException('远端项目不可用，请重新引用');
@@ -571,16 +571,6 @@ class AgentController extends GetxController {
       final system = request.system ??= client == null
           ? _system(targets, mode, labels)
           : _projectSystem;
-      final projectTools = client == null
-          ? null
-          : <Map<String, Object>>[
-              for (final tool in client.capabilities.definitions)
-                {
-                  'name': tool.name,
-                  'description': tool.description,
-                  'parameters': tool.inputSchema,
-                },
-            ];
       final anthropicScope = request.anthropicScope ??=
           '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
       for (var step = 0; step < maxToolSteps; step++) {
@@ -596,7 +586,17 @@ class AgentController extends GetxController {
           effort: effort,
           capabilities: capabilities,
           anthropicScope: anthropicScope,
-          projectTools: projectTools,
+          // The first tool can narrow the saved grant during SSH negotiation.
+          projectTools: client == null
+              ? null
+              : [
+                  for (final tool in client.capabilities.definitions)
+                    {
+                      'name': tool.name,
+                      'description': tool.description,
+                      'parameters': tool.inputSchema,
+                    },
+                ],
           onDelta: preview.add,
         );
         if (!_live(generation)) return;

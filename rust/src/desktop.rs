@@ -55,6 +55,8 @@ pub(crate) enum Transport {
     Page(Box<crate::page::PageStream>),
     #[cfg(windows)]
     Pipe(tokio::net::windows::named_pipe::NamedPipeClient),
+    #[cfg(unix)]
+    Pipe(tokio::net::UnixStream),
 }
 impl AsyncRead for Transport {
     fn poll_read(
@@ -69,7 +71,6 @@ impl AsyncRead for Transport {
             }
             Self::Ssh(s) => Pin::new(s).poll_read(cx, buf),
             Self::Page(s) => Pin::new(s).poll_read(cx, buf),
-            #[cfg(windows)]
             Self::Pipe(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -87,7 +88,6 @@ impl AsyncWrite for Transport {
             }
             Self::Ssh(s) => Pin::new(s).poll_write(cx, buf),
             Self::Page(s) => Pin::new(s).poll_write(cx, buf),
-            #[cfg(windows)]
             Self::Pipe(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -96,7 +96,6 @@ impl AsyncWrite for Transport {
             Self::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
             Self::Ssh(s) => Pin::new(s).poll_flush(cx),
             Self::Page(s) => Pin::new(s).poll_flush(cx),
-            #[cfg(windows)]
             Self::Pipe(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -105,7 +104,6 @@ impl AsyncWrite for Transport {
             Self::Direct { stream, .. } => Pin::new(stream).poll_shutdown(cx),
             Self::Ssh(s) => Pin::new(s).poll_shutdown(cx),
             Self::Page(s) => Pin::new(s).poll_shutdown(cx),
-            #[cfg(windows)]
             Self::Pipe(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
@@ -415,7 +413,6 @@ pub(crate) async fn prepare_with_page(
     .await
 }
 
-#[cfg(windows)]
 pub(crate) async fn prepare_transport(
     host: String,
     port: u16,
@@ -783,7 +780,6 @@ pub(crate) async fn set_quality_mode(id: u32, mode: u8) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn disable_gpu(id: u32) {
     if let Ok(entry) = session(id).await {
         entry.gpu_disable.send_replace(true);
@@ -1020,7 +1016,6 @@ pub(crate) async fn disconnect(id: u32) {
     }
 }
 
-#[cfg(windows)]
 pub(crate) async fn disconnect_worker(id: u32) {
     let Ok(entry) = session(id).await else {
         return;
@@ -1039,7 +1034,6 @@ pub(crate) async fn disconnect_worker(id: u32) {
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) async fn probe(id: u32) -> Result<()> {
     let entry = session(id).await?;
     let barrier = entry.clipboard.barrier()?;

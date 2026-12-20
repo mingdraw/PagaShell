@@ -217,12 +217,13 @@ class _RecordingPageState extends State<RecordingPage> {
                   AppIconButton(
                     semanticLabel: '刷新'.tr,
                     tooltip: '刷新'.tr,
-                    icon: const AppIcon(AppIcons.refreshCw, size: 16),
+                    icon: const AppIcon(AppIcons.refreshCw, size: 14),
                     onPressed: _busy ? null : () => setState(() {}),
                   ),
                   shadcn.OutlineButton(
                     key: const ValueKey('open-recording-file'),
-                    leading: const AppIcon(AppIcons.folderOpen, size: 16),
+                    size: shadcn.ButtonSize.small,
+                    leading: const AppIcon(AppIcons.folderOpen, size: 14),
                     onPressed: _busy ? null : () => _open(),
                     child: Text('打开录制文件'.tr),
                   ),
