@@ -17,9 +17,9 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
-    // Keep the main window and its native minimize button, while letting the
-    // menu-bar tray own the app entry instead of showing a Dock icon.
-    NSApp.setActivationPolicy(.accessory)
+    // Normal windows remain regular Dock applications. The window switches to
+    // accessory only while it is explicitly hidden in the menu-bar tray.
+    NSApp.setActivationPolicy(.regular)
     super.applicationDidFinishLaunching(notification)
   }
 

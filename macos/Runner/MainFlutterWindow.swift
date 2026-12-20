@@ -380,6 +380,7 @@ class MainFlutterWindow: NSWindow {
 
   func showWindowFromTray() {
     isHiddenInTray = false
+    NSApp.setActivationPolicy(.regular)
     if isMiniaturized {
       deminiaturize(nil)
     }
@@ -391,10 +392,12 @@ class MainFlutterWindow: NSWindow {
   func hideWindowToTray() {
     isHiddenInTray = true
     orderOut(nil)
+    NSApp.setActivationPolicy(.accessory)
   }
 
   func destroyWindowForExit() {
     isHiddenInTray = false
+    NSApp.setActivationPolicy(.regular)
     cleanupTray()
     DispatchQueue.main.async {
       NSApp.terminate(nil)
