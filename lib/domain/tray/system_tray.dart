@@ -131,3 +131,6 @@ abstract interface class SystemTray {
 
   Future<void> dispose();
 }
+
+/// 菜单由宿主独立生成，Flutter 只处理窗口可见性与菜单动作。
+abstract interface class ExternallyManagedTray implements SystemTray {}

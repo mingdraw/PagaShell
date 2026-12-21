@@ -189,11 +189,21 @@ impl X11Manager {
             .into_iter()
             .filter(|id| !id.trim().is_empty() && seen.insert(id.clone()))
             .collect();
-        {
+        let changed = {
             let mut inner = self.inner.write().await;
-            inner.service_ids = deduped;
+            if inner.service_ids == deduped {
+                false
+            } else {
+                inner.service_ids = deduped;
+                true
+            }
+        };
+        if changed {
+            self.refresh_tray_and_emit().await;
+        } else {
+            // Host names and UI sessions can change without changing X11 config.
+            self.refresh_tray_summary().await;
         }
-        self.refresh_tray_and_emit().await;
     }
 
     pub(crate) async fn probe(&self) -> Value {
@@ -740,6 +750,11 @@ impl X11Manager {
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
+        self.update_tray_summary(&hub).await;
+        hub.refresh_tray().await;
+    }
+
+    pub(crate) async fn update_tray_summary(&self, hub: &DaemonHub) {
         let (running, busy, interrupted, has_terminals, entries, overflow) = {
             let state = hub.state.read().await;
             let inner = self.inner.read().await;
@@ -755,7 +770,6 @@ impl X11Manager {
             state.services.x11_entries = entries;
             state.services.x11_overflow = overflow;
         }
-        hub.refresh_tray().await;
     }
 
     async fn refresh_tray_and_emit(&self) {

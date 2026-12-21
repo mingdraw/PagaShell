@@ -40,8 +40,8 @@ use super::{
     },
     mcp_ops_schema::{ops_instructions, ops_list_prompts, ops_list_resources, ops_list_tools},
     ops_collectors::{
-        docker_resource_summary, parse_docker_details, parse_docker_resources, parse_network_ports,
-        parse_processes, parse_server_profile, parse_server_status_snapshot,
+        docker_resource_summary, parse_docker_details, parse_docker_resources,
+        parse_server_profile, parse_server_status_snapshot, port_summary, process_summary,
     },
     ops_parsers::{
         apply_text_file_edits, classify_shell_command, clean_ssh_output_text,
@@ -102,6 +102,24 @@ impl Default for OpsRuntime {
     }
 }
 
+// One unfiltered public response per daemon, never search terms or vault data.
+// Session membership is compared exactly, including order and headless liveness.
+struct CachedHostCatalog {
+    revision: (u64, u64),
+    sessions: Vec<(String, String)>,
+    count: usize,
+    text: String,
+}
+
+impl CachedHostCatalog {
+    fn same_sessions<'a>(&self, mut live: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+        self.sessions
+            .iter()
+            .all(|(host, id)| live.next().is_some_and(|(h, s)| h == host && s == id))
+            && live.next().is_none()
+    }
+}
+
 pub(crate) struct OpsMcpManager {
     hub: Weak<DaemonHub>,
     http: Arc<McpHttpServer>,
@@ -111,6 +129,7 @@ pub(crate) struct OpsMcpManager {
     code_cache: Arc<RemoteCodeCache>,
     audit_logs: Mutex<VecDeque<McpAuditEntry>>,
     daemon_sessions: Mutex<HashMap<String, DaemonSshSession>>,
+    host_catalog: std::sync::Mutex<Option<CachedHostCatalog>>,
     next_session_seq: AtomicU64,
     in_flight_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
     next_exec_seq: AtomicU64,
@@ -156,6 +175,7 @@ impl OpsMcpManager {
             code_cache: RemoteCodeCache::new(),
             audit_logs: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             daemon_sessions: Mutex::new(HashMap::new()),
+            host_catalog: std::sync::Mutex::new(None),
             next_session_seq: AtomicU64::new(1),
             in_flight_cancels: std::sync::Mutex::new(HashMap::new()),
             next_exec_seq: AtomicU64::new(1),
@@ -262,6 +282,10 @@ impl OpsMcpManager {
             r.close().await;
         }
         self.close_all_daemon_sessions().await;
+        self.host_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.code_cache.clear().await;
         self.sync_services_and_emit(false).await;
     }
@@ -683,21 +707,65 @@ impl OpsMcpManager {
         out
     }
 
-    async fn host_summaries(&self, query: Option<&str>) -> Vec<Value> {
+    async fn host_summaries(&self, query: Option<&str>) -> (usize, String) {
+        // Serialize only the public fields. Do not materialize an intermediate
+        // Value per host or expose notes, credentials or the host key itself.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HostSummary<'a> {
+            connected_session_ids: &'a [&'a str],
+            has_saved_credentials: bool,
+            host_key_trusted: bool,
+            #[serde(rename = "host_id")]
+            host_id: &'a str,
+            hostname: &'a str,
+            name: &'a str,
+            port: u16,
+            tags: &'a [String],
+            username: &'a str,
+            via_gateway: bool,
+        }
+
+        #[derive(Serialize)]
+        struct Catalog<'a> {
+            hosts: Vec<HostSummary<'a>>,
+        }
+
         let Some(hub) = self.hub() else {
-            return Vec::new();
+            return (0, r#"{"hosts":[]}"#.into());
         };
-        let q = query.map(|s| s.trim().to_ascii_lowercase());
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let daemon_live = self.live_daemon_sessions().await;
 
         let state = hub.state.read().await;
+        let sessions = state
+            .ui_sessions
+            .iter()
+            .filter(|s| is_ready_ui_ssh(s))
+            .filter_map(|s| Some((s.host_id.as_deref()?, s.id.as_str())))
+            .chain(
+                daemon_live
+                    .iter()
+                    .map(|s| (s.host_id.as_str(), s.session_id.as_str())),
+            );
+        let revision = state.catalog_revision();
+        if q.is_none() {
+            let catalog = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = catalog.as_ref() {
+                if cached.revision == revision && cached.same_sessions(sessions.clone()) {
+                    return (cached.count, cached.text.clone());
+                }
+            }
+        }
         let mut hosts: Vec<&SyncedHost> = state
             .hosts
             .values()
             .filter(|h| h.supports_ssh_channels())
             .filter(|h| match &q {
                 None => true,
-                Some(term) if term.is_empty() => true,
                 Some(term) => {
                     let hay = format!(
                         "{} {} {} {}",
@@ -713,43 +781,45 @@ impl OpsMcpManager {
             .collect();
         hosts.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut connected: HashMap<String, Vec<String>> = HashMap::new();
-        for s in &state.ui_sessions {
-            if is_ready_ui_ssh(s) {
-                if let Some(hid) = &s.host_id {
-                    connected.entry(hid.clone()).or_default().push(s.id.clone());
-                }
-            }
-        }
-        for d in &daemon_live {
-            connected
-                .entry(d.host_id.clone())
-                .or_default()
-                .push(d.session_id.clone());
+        let mut connected: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (host, id) in sessions.clone() {
+            connected.entry(host).or_default().push(id);
         }
 
-        hosts
-            .into_iter()
-            .map(|h| {
-                let has_creds = h
-                    .has_saved_credentials
-                    .unwrap_or_else(|| has_credentials_in_state(&state, h));
-                let trusted = state.find_known_host("ssh", &h.hostname, h.port).is_some();
-                let conn_ids = connected.get(&h.id).cloned().unwrap_or_default();
-                json!({
-                    "host_id": h.id,
-                    "name": h.name,
-                    "hostname": h.hostname,
-                    "port": h.port,
-                    "username": h.username,
-                    "tags": h.tags,
-                    "viaGateway": h.gateway_id.is_some(),
-                    "hasSavedCredentials": has_creds,
-                    "hostKeyTrusted": trusted,
-                    "connectedSessionIds": conn_ids,
+        let count = hosts.len();
+        let catalog = Catalog {
+            hosts: hosts
+                .into_iter()
+                .map(|h| HostSummary {
+                    host_id: &h.id,
+                    name: &h.name,
+                    hostname: &h.hostname,
+                    port: h.port,
+                    username: &h.username,
+                    tags: &h.tags,
+                    via_gateway: h.gateway_id.is_some(),
+                    has_saved_credentials: h
+                        .has_saved_credentials
+                        .unwrap_or_else(|| has_credentials_in_state(&state, h)),
+                    host_key_trusted: state.find_known_host("ssh", &h.hostname, h.port).is_some(),
+                    connected_session_ids: connected.get(h.id.as_str()).map_or(&[], Vec::as_slice),
                 })
-            })
-            .collect()
+                .collect(),
+        };
+        let text =
+            serde_json::to_string(&catalog).expect("host summaries contain only JSON primitives");
+        if q.is_none() {
+            let cached = CachedHostCatalog {
+                revision,
+                sessions: sessions
+                    .map(|(h, s)| (h.to_owned(), s.to_owned()))
+                    .collect(),
+                count,
+                text: text.clone(),
+            };
+            *self.host_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached);
+        }
+        (count, text)
     }
 
     async fn resolve_session_target(
@@ -1019,14 +1089,13 @@ impl OpsMcpManager {
             }
             "list_hosts" => {
                 let q = args_map.get("query").and_then(Value::as_str);
-                let list = self.host_summaries(q).await;
-                let count = list.len();
+                let (count, text) = self.host_summaries(q).await;
                 return finish(
                     self.clone(),
                     name,
                     None,
                     McpToolResult {
-                        text: json!({ "hosts": list }).to_string(),
+                        text,
                         is_error: false,
                         structured_content: None,
                     },
@@ -1646,21 +1715,18 @@ impl OpsMcpManager {
             "get_processes" => {
                 let by_mem = args.get("sort").and_then(Value::as_str) == Some("memory");
                 let limit = bounded_usize(args.get("limit"), 20, 1, 100);
-                match tokio::time::timeout(Duration::from_secs(20), ssh_read_processes(ssh_id))
+                match tokio::time::timeout(Duration::from_secs(20), ssh_read_processes(ssh_id, None))
                     .await
                 {
-                    Ok(Ok(raw)) => match parse_processes(&raw, by_mem, limit) {
-                        Ok(res) => (
+                    Ok(Ok(sample)) => (
                             McpToolResult {
-                                text: json!({ "session_id": sid, "result": res }).to_string(),
+                                text: json!({ "session_id": sid, "result": process_summary(&sample, by_mem, limit) }).to_string(),
                                 is_error: false,
                                 structured_content: None,
                             },
                             Some("ok".into()),
                             None,
                         ),
-                        Err(e) => tool_err(e),
-                    },
                     Ok(Err(_)) => tool_err("Failed to read processes.".into()),
                     Err(_) => tool_timeout(),
                 }
@@ -1669,18 +1735,15 @@ impl OpsMcpManager {
                 match tokio::time::timeout(Duration::from_secs(20), ssh_read_network_ports(ssh_id))
                     .await
                 {
-                    Ok(Ok(raw)) => match parse_network_ports(&raw) {
-                        Ok(res) => (
+                    Ok(Ok(sample)) => (
                             McpToolResult {
-                                text: json!({ "session_id": sid, "result": res }).to_string(),
+                                text: json!({ "session_id": sid, "result": port_summary(&sample) }).to_string(),
                                 is_error: false,
                                 structured_content: None,
                             },
                             Some("ok".into()),
                             None,
                         ),
-                        Err(e) => tool_err(e),
-                    },
                     Ok(Err(_)) => tool_err("Failed to read network ports.".into()),
                     Err(_) => tool_timeout(),
                 }
@@ -2403,11 +2466,11 @@ impl McpDelegate for OpsMcpDelegate {
                 });
             }
             if uri == "pagashell://hosts" {
-                let hosts = mgr.host_summaries(None).await;
+                let (_, text) = mgr.host_summaries(None).await;
                 return Some(McpResourceContent {
                     uri,
                     mime_type: "application/json".into(),
-                    text: json!({ "hosts": hosts }).to_string(),
+                    text,
                 });
             }
             if let Some(id) = uri.strip_prefix("pagashell://skills/") {
@@ -2717,11 +2780,92 @@ fn format_unix_iso8601(secs: u64) -> String {
 }
 
 #[cfg(test)]
+mod catalog_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::ipc_server::NoopHostCallbacks;
     use std::collections::HashSet;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn cached_host_catalog_tracks_snapshots_trust_sessions_and_credential_presence() {
+        use crate::daemon::state::{DaemonSnapshot, SyncedKnownHost};
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let manager = &hub.ops_mcp;
+        let snapshot = |name: &str| DaemonSnapshot {
+            hosts: vec![SyncedHost {
+                id: "h".into(),
+                name: name.into(),
+                hostname: "host.test".into(),
+                port: 22,
+                service_type: "ssh".into(),
+                gateway_type: "ssh".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        hub.state.write().await.apply_snapshot(snapshot("old"));
+        let first = manager.host_summaries(None).await;
+        assert_eq!(first.0, 1);
+        assert_eq!(manager.host_summaries(Some("  ")).await, first);
+        assert_eq!(manager.host_summaries(Some("no-match")).await.0, 0);
+        assert_eq!(manager.host_summaries(None).await, first);
+        {
+            let mut state = hub.state.write().await;
+            state.record_known_host(SyncedKnownHost {
+                protocol: "ssh".into(),
+                hostname: "host.test".into(),
+                port: 22,
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "private-fp".into(),
+            });
+        }
+        let read = async || {
+            let (_, text) = manager.host_summaries(None).await;
+            assert!(!text.contains("private-"));
+            serde_json::from_str::<Value>(&text).unwrap()["hosts"][0].clone()
+        };
+        assert_eq!(read().await["hostKeyTrusted"], true);
+        hub.state
+            .write()
+            .await
+            .secrets
+            .apply_updates(HashMap::from([(
+                "sec-host-h".into(),
+                Some("private-secret".into()),
+            )]));
+        assert_eq!(read().await["hasSavedCredentials"], true);
+        hub.state.write().await.ui_sessions.push(SyncedUiSession {
+            id: "s".into(),
+            host_id: Some("h".into()),
+            kind: "terminal".into(),
+            phase: "ready".into(),
+            supports_ops: true,
+            ..Default::default()
+        });
+        assert_eq!(read().await["connectedSessionIds"], json!(["s"]));
+        hub.state.write().await.ui_sessions[0].phase = "closed".into();
+        assert_eq!(read().await["connectedSessionIds"], json!([]));
+        hub.state
+            .write()
+            .await
+            .secrets
+            .apply_updates(HashMap::from([("sec-host-h".into(), None)]));
+        assert_eq!(read().await["hasSavedCredentials"], false);
+        assert!(hub.state.write().await.remove_known_host_if_matches(
+            "ssh",
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "private-fp",
+        ));
+        assert_eq!(read().await["hostKeyTrusted"], false);
+        hub.state.write().await.apply_snapshot(snapshot("new"));
+        assert_eq!(read().await["name"], "new");
+    }
 
     #[tokio::test]
     async fn lists_tools_respects_read_only_and_remote_code_and_records_audits() {
@@ -2745,6 +2889,13 @@ mod tests {
                     ..SyncedHost::default()
                 },
             );
+            state.record_known_host(crate::daemon::state::SyncedKnownHost {
+                protocol: "ssh".into(),
+                hostname: " 10.0.0.5 ".into(),
+                port: 22,
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "private-fingerprint".into(),
+            });
             state.ui_sessions.push(SyncedUiSession {
                 id: "s1".into(),
                 title: "prod-api".into(),
@@ -2796,6 +2947,18 @@ mod tests {
         assert!(!res.is_error);
         assert!(!res.text.contains("secret note"));
         assert!(res.text.contains("prod-api"));
+        assert!(!res.text.contains("private-fingerprint"));
+        let (_, filtered) = mgr.host_summaries(Some("  DEPLOY  ")).await;
+        assert_eq!(filtered, res.text);
+        let catalog: Value = serde_json::from_str(&filtered).unwrap();
+        assert_eq!(catalog["hosts"][0]["host_id"], "h1");
+        assert_eq!(catalog["hosts"][0]["connectedSessionIds"], json!(["s1"]));
+        assert_eq!(catalog["hosts"][0]["hostKeyTrusted"], true);
+        assert_eq!(catalog["hosts"][0]["hasSavedCredentials"], true);
+        assert_eq!(
+            mgr.host_summaries(Some("unknown")).await,
+            (0, r#"{"hosts":[]}"#.into())
+        );
 
         // Verify list_sessions returns UI session
         let res = delegate

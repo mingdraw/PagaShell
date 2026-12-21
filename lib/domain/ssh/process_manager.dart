@@ -1,6 +1,7 @@
 /// 后台 SSH 连接的可选能力；所有操作使用无 PTY 的独立命令通道。
 abstract interface class ProcessManagerSource {
-  Future<ProcessSnapshot> readProcesses();
+  /// 仅轮询面板传入最后一次已接收的同连接样本，其他查询不参与差分。
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous});
   Future<ProcessDetails> readProcessDetails(RemoteProcess process);
   Future<void> terminateProcess(RemoteProcess process);
 }
@@ -65,6 +66,13 @@ class ProcessSnapshot {
   final List<RemoteProcess> processes;
 }
 
+/// 引擎持有不可变的采样表，视图按需读取已排序的行。
+abstract interface class IndexedProcessSnapshot implements ProcessSnapshot {
+  List<ProcessUsage> rows({ProcessSort? order});
+  Future<List<ProcessUsage>> search(ProcessSort order, String term);
+  RemoteProcess? lookup(int pid);
+}
+
 class ProcessUsage {
   const ProcessUsage({
     required this.process,
@@ -77,35 +85,6 @@ class ProcessUsage {
   /// 100% 表示一个逻辑核心；多线程进程可以超过 100%。
   final double cpuPercent;
   final double memoryPercent;
-
-  static List<ProcessUsage> fromSamples(
-    ProcessSnapshot sample,
-    ProcessSnapshot? previous,
-  ) {
-    final elapsed = previous == null
-        ? 0.0
-        : sample.sampledAtSeconds - previous.sampledAtSeconds;
-    final old = {
-      for (final p in previous?.processes ?? <RemoteProcess>[]) p.identity: p,
-    };
-    return [
-      for (final process in sample.processes)
-        ProcessUsage(
-          process: process,
-          cpuPercent:
-              elapsed > 0 &&
-                  old[process.identity] != null &&
-                  process.cpuSeconds >= old[process.identity]!.cpuSeconds
-              ? (process.cpuSeconds - old[process.identity]!.cpuSeconds) /
-                    elapsed *
-                    100
-              : process.cpuPercent,
-          memoryPercent: sample.memoryTotal > 0
-              ? process.memoryBytes / sample.memoryTotal * 100
-              : 0,
-        ),
-    ];
-  }
 }
 
 enum ProcessSort { cpu, memory }

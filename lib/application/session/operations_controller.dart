@@ -42,8 +42,65 @@ class PanelFilter<T> {
   }
 }
 
+/// 只保留最后一次筛选。晚到的结果不能覆盖新查询、刷新后的采样或已关闭面板。
+class PanelSearch<T> {
+  final _rows = Rxn<List<T>>();
+  final _pending = false.obs;
+  int _generation = 0;
+  Future<void>? _running;
+  Future<void> Function()? _queued;
+
+  Future<void> get ready => _running ?? Future<void>.value();
+  bool get pending => _pending.value;
+  List<T> get rows => _rows.value ?? const [];
+
+  void update(
+    Future<List<T>> Function()? search,
+    void Function(Object) onError,
+  ) {
+    final generation = ++_generation;
+    _rows.value = null;
+    _pending.value = search != null;
+    if (search == null) {
+      _queued = null;
+      return;
+    }
+    // 一次在途、一次候选。快速输入或采样替换不会让旧的原生表排队等待释放。
+    _queued = () async {
+      try {
+        final rows = await search();
+        if (generation == _generation) _rows.value = rows;
+      } on Object catch (error) {
+        if (generation == _generation) onError(error);
+      } finally {
+        if (generation == _generation) _pending.value = false;
+      }
+    };
+    _running ??= Future<void>.microtask(_drain);
+  }
+
+  Future<void> _drain() async {
+    try {
+      while (_queued != null) {
+        final next = _queued!;
+        _queued = null;
+        await next();
+      }
+    } finally {
+      _running = null;
+    }
+  }
+
+  void dispose() {
+    _generation++;
+    _queued = null;
+  }
+}
+
 class PanelRows<T> extends RxList<T> {
   final _filter = PanelFilter<T>();
+
+  List<T> get currentRows => value;
 
   List<T> filtered(
     String term,
@@ -100,6 +157,7 @@ abstract class PollingController<T> extends AutoRefreshController {
   bool get disposed => _disposed;
   bool get enabled => _enabled && !_disposed;
   int get refreshGeneration => _generation;
+  T? get previousSample => _previous;
 
   Future<T> readSample();
   void applySample(T sample, T? previous);

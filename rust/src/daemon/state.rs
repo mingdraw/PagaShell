@@ -286,6 +286,15 @@ pub(crate) struct SyncedSettings {
     pub code_projects: Option<Value>,
 }
 
+/// UI-only preferences. Applying these must not reset service configuration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TrayPreferences {
+    pub language_code: String,
+    pub minimize_to_tray_on_close: bool,
+    pub saving_minimize_to_tray_on_close: bool,
+}
+
 impl Default for SyncedSettings {
     fn default() -> Self {
         Self {
@@ -398,42 +407,83 @@ pub(crate) struct RunningServiceSummary {
 }
 
 #[derive(Default)]
-pub(crate) struct SecretVault(HashMap<String, Zeroizing<String>>);
+pub(crate) struct SecretVault {
+    entries: HashMap<String, Zeroizing<String>>,
+    membership_revision: u64,
+}
 
 impl SecretVault {
     pub(crate) fn apply_updates(&mut self, updates: HashMap<String, Option<String>>) {
         for (key, value) in updates {
-            match value {
-                Some(secret) => {
-                    self.0.insert(key, Zeroizing::new(secret));
-                }
-                None => {
-                    self.0.remove(&key);
-                }
+            let changed = match value {
+                Some(secret) => self.entries.insert(key, Zeroizing::new(secret)).is_none(),
+                None => self.entries.remove(&key).is_some(),
+            };
+            if changed {
+                self.membership_revision = self.membership_revision.wrapping_add(1);
             }
         }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(|v| v.as_str())
+        self.entries.get(key).map(|v| v.as_str())
     }
 
     pub(crate) fn contains(&self, key: &str) -> bool {
-        self.0.contains_key(key)
+        self.entries.contains_key(key)
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.entries.clear();
+        self.membership_revision = self.membership_revision.wrapping_add(1);
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 }
 
 impl fmt::Debug for SecretVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecretVault({} entries)", self.0.len())
+        write!(f, "SecretVault({} entries)", self.entries.len())
+    }
+}
+
+// The first record wins if a legacy snapshot contains equivalent endpoints.
+// Keep the original records so conditional removal can expose the next one.
+#[derive(Debug, Default)]
+pub(crate) struct KnownHosts {
+    records: Vec<SyncedKnownHost>,
+    first: HashMap<(String, u16, String), usize>,
+    revision: u64,
+}
+
+impl KnownHosts {
+    fn endpoint(protocol: &str, hostname: &str, port: u16) -> (String, u16, String) {
+        (
+            protocol.to_owned(),
+            port,
+            hostname.trim().to_ascii_lowercase(),
+        )
+    }
+
+    fn reindex(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.first.clear();
+        self.first.reserve(self.records.len());
+        for (index, record) in self.records.iter().enumerate() {
+            self.first
+                .entry(Self::endpoint(
+                    &record.protocol,
+                    &record.hostname,
+                    record.port,
+                ))
+                .or_insert(index);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
     }
 }
 
@@ -445,13 +495,33 @@ pub(crate) struct DaemonState {
     pub hosts: HashMap<String, SyncedHost>,
     pub gateways: HashMap<String, SyncedHost>,
     pub identities: HashMap<String, SyncedIdentity>,
-    pub known_hosts: Vec<SyncedKnownHost>,
+    pub known_hosts: KnownHosts,
     pub ui_sessions: Vec<SyncedUiSession>,
     pub services: RunningServiceSummary,
     pub secrets: SecretVault,
 }
 
 impl DaemonState {
+    // Full snapshots always replace the trust index together with hosts and
+    // identities. A password rotation alone does not change the public catalog.
+    pub(crate) fn catalog_revision(&self) -> (u64, u64) {
+        (self.known_hosts.revision, self.secrets.membership_revision)
+    }
+
+    pub(crate) fn apply_tray_preferences(&mut self, prefs: TrayPreferences) -> bool {
+        let old = &mut self.settings;
+        if old.language_code == prefs.language_code
+            && old.minimize_to_tray_on_close == prefs.minimize_to_tray_on_close
+            && old.saving_minimize_to_tray_on_close == prefs.saving_minimize_to_tray_on_close
+        {
+            return false;
+        }
+        old.language_code = prefs.language_code;
+        old.minimize_to_tray_on_close = prefs.minimize_to_tray_on_close;
+        old.saving_minimize_to_tray_on_close = prefs.saving_minimize_to_tray_on_close;
+        true
+    }
+
     pub(crate) fn apply_snapshot(&mut self, snapshot: DaemonSnapshot) {
         self.settings = snapshot.settings;
         self.hosts = snapshot
@@ -469,7 +539,8 @@ impl DaemonState {
             .into_iter()
             .map(|i| (i.id.clone(), i))
             .collect();
-        self.known_hosts = snapshot.known_hosts;
+        self.known_hosts.records = snapshot.known_hosts;
+        self.known_hosts.reindex();
         self.ui_sessions = snapshot.ui_sessions;
     }
 
@@ -479,23 +550,20 @@ impl DaemonState {
         hostname: &str,
         port: u16,
     ) -> Option<&SyncedKnownHost> {
-        let host_lower = hostname.trim().to_ascii_lowercase();
-        self.known_hosts.iter().find(|entry| {
-            entry.protocol == protocol
-                && entry.port == port
-                && entry.hostname.trim().to_ascii_lowercase() == host_lower
-        })
+        let index = self
+            .known_hosts
+            .first
+            .get(&KnownHosts::endpoint(protocol, hostname, port))?;
+        self.known_hosts.records.get(*index)
     }
 
     pub(crate) fn record_known_host(&mut self, record: SyncedKnownHost) {
-        let target = record.hostname.trim().to_ascii_lowercase();
-        if !self.known_hosts.iter().any(|existing| {
-            existing.protocol == record.protocol
-                && existing.port == record.port
-                && existing.hostname.trim().to_ascii_lowercase() == target
-        }) {
-            self.known_hosts.push(record);
-        }
+        let key = KnownHosts::endpoint(&record.protocol, &record.hostname, record.port);
+        self.known_hosts.first.entry(key).or_insert_with(|| {
+            self.known_hosts.revision = self.known_hosts.revision.wrapping_add(1);
+            self.known_hosts.records.push(record);
+            self.known_hosts.records.len() - 1
+        });
     }
 
     pub(crate) fn remove_known_host_if_matches(
@@ -506,16 +574,19 @@ impl DaemonState {
         key_type: &str,
         fingerprint: &str,
     ) -> bool {
-        let target = hostname.trim().to_ascii_lowercase();
         let before = self.known_hosts.len();
-        self.known_hosts.retain(|entry| {
+        self.known_hosts.records.retain(|entry| {
             !(entry.protocol == protocol
                 && entry.port == port
-                && entry.hostname.trim().to_ascii_lowercase() == target
+                && entry.hostname.trim().eq_ignore_ascii_case(hostname.trim())
                 && entry.key_type == key_type
                 && entry.fingerprint == fingerprint)
         });
-        self.known_hosts.len() != before
+        if self.known_hosts.len() == before {
+            return false;
+        }
+        self.known_hosts.reindex();
+        true
     }
 }
 
@@ -529,4 +600,80 @@ fn default_proxy_config() -> String {
 
 fn default_language() -> String {
     "zh_CN".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_index_keeps_first_match_and_never_crosses_protocol_or_port() {
+        let record = |protocol: &str, port, key: &str| SyncedKnownHost {
+            protocol: protocol.into(),
+            hostname: " EDGE.test ".into(),
+            port,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: key.into(),
+        };
+        let mut state = DaemonState::default();
+        state.apply_snapshot(DaemonSnapshot {
+            known_hosts: vec![
+                record("ssh", 22, "one"),
+                record("ssh", 22, "two"),
+                record("ssh", 2200, "alternate"),
+                record("rdp", 22, "desktop"),
+            ],
+            ..Default::default()
+        });
+        state.record_known_host(record("ssh", 22, "replacement"));
+        assert_eq!(state.known_hosts.len(), 4);
+        assert_eq!(
+            state
+                .find_known_host("ssh", "edge.test", 22)
+                .unwrap()
+                .fingerprint,
+            "one"
+        );
+        assert!(!state.remove_known_host_if_matches("ssh", "edge.test", 22, "ssh-rsa", "one"));
+        assert!(!state.remove_known_host_if_matches(
+            "ssh",
+            "edge.test",
+            22,
+            "ssh-ed25519",
+            "other"
+        ));
+        assert!(state.remove_known_host_if_matches("ssh", " Edge.Test ", 22, "ssh-ed25519", "one"));
+        assert_eq!(
+            state
+                .find_known_host("ssh", "edge.test ", 22)
+                .unwrap()
+                .fingerprint,
+            "two"
+        );
+        assert_eq!(
+            state
+                .find_known_host("ssh", "edge.test", 2200)
+                .unwrap()
+                .fingerprint,
+            "alternate"
+        );
+        assert_eq!(
+            state
+                .find_known_host("rdp", "edge.test", 22)
+                .unwrap()
+                .fingerprint,
+            "desktop"
+        );
+        assert!(state.find_known_host("ssh", "edge.test", 23).is_none());
+        state.apply_snapshot(DaemonSnapshot::default());
+        assert!(state.find_known_host("ssh", "edge.test", 22).is_none());
+        state.record_known_host(record("ssh", 22, "new"));
+        assert_eq!(
+            state
+                .find_known_host("ssh", "edge.test", 22)
+                .unwrap()
+                .fingerprint,
+            "new"
+        );
+    }
 }

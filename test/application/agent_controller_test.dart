@@ -69,12 +69,12 @@ class _CountingHistory extends _ControlledHistory {
 class _SshSession extends Fake implements SshEngineSession, ServerStatusSource {
   int reads = 0;
   @override
-  Future<ServerStatusSample> readServerStatus() async {
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async {
     reads++;
     return const ServerStatusSample(
       uptimeSeconds: 100,
-      cpuTotal: 1000,
-      cpuIdle: 900,
       memoryTotal: 8000,
       memoryAvailable: 4000,
       filesystems: [],

@@ -132,7 +132,8 @@ class _ProcessManagerPanelState
                           child: Padding(
                             padding: const EdgeInsets.all(16),
                             child: Text(
-                              (updated == null && loading
+                              (controller.search.pending ||
+                                          (updated == null && loading)
                                       ? '正在获取进程列表…'
                                       : controller.query.value.trim().isNotEmpty
                                       ? '没有匹配的进程'

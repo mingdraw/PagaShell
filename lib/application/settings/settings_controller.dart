@@ -91,6 +91,7 @@ class SettingsController extends GetxController {
   final savingCloseTerminalOnDisconnect = false.obs;
   final minimizeToTrayOnClose = false.obs;
   final savingMinimizeToTrayOnClose = false.obs;
+  final sshAgentEndpointRevision = 0.obs;
   final trayIdleExitMinutes = defaultTrayIdleExitMinutes.obs;
   final savingTrayIdleExitMinutes = false.obs;
   // 加载完成前不开放实验功能，避免短暂覆盖用户已保存的关闭选择。
@@ -135,8 +136,10 @@ class SettingsController extends GetxController {
 
   Future<String?> readSshAgentEndpoint() => _repository.readSshAgentEndpoint();
 
-  Future<void> saveSshAgentEndpoint(String endpoint) =>
-      _repository.saveSshAgentEndpoint(endpoint.trim());
+  Future<void> saveSshAgentEndpoint(String endpoint) async {
+    await _repository.saveSshAgentEndpoint(endpoint.trim());
+    if (!isClosed) sshAgentEndpointRevision.value++;
+  }
 
   @override
   void onInit() {

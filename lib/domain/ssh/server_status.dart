@@ -1,6 +1,6 @@
 /// 独立 SSH 命令通道采样，不使用交互终端的输入或输出。
 abstract interface class ServerStatusSource {
-  Future<ServerStatusSample> readServerStatus();
+  Future<ServerStatusSample> readServerStatus({ServerStatusSample? previous});
 }
 
 class ServerStatusSample {
@@ -12,11 +12,9 @@ class ServerStatusSample {
     this.swapTotal,
     this.swapUsed,
     this.storage = const [],
-    this.measuredCpuFraction,
+    this.cpuFraction,
     this.cpuCores = const {},
     required this.uptimeSeconds,
-    required this.cpuTotal,
-    required this.cpuIdle,
     required this.memoryTotal,
     required this.memoryAvailable,
     required this.filesystems,
@@ -32,20 +30,18 @@ class ServerStatusSample {
   final List<double> loadAverage;
   String get systemLabel => systemRelease ?? system;
 
-  /// macOS top 的第二次（1 秒间隔）采样已给出增量 CPU 利用率。
-  final double? measuredCpuFraction;
+  /// 速率由引擎使用同一连接上最近一次接受的采样计算。首次采样或重置时为空。
+  final double? cpuFraction;
   final double uptimeSeconds;
-  final int cpuTotal;
-  final int cpuIdle;
-  final Map<int, CpuCounters> cpuCores;
+  final Map<int, double?> cpuCores;
   final int memoryTotal;
   final int memoryAvailable;
   final int? swapTotal;
   final int? swapUsed;
   final List<FilesystemUsage> filesystems;
   final List<DiskUsage> storage;
-  final Map<String, IoCounters> network;
-  final Map<String, IoCounters> disks;
+  final Map<String, IoRate> network;
+  final Map<String, IoRate> disks;
 
   int get memoryUsed => (memoryTotal - memoryAvailable).clamp(0, memoryTotal);
   double get memoryFraction => memoryTotal > 0 ? memoryUsed / memoryTotal : 0;
@@ -54,14 +50,6 @@ class ServerStatusSample {
       : swapTotal! > 0
       ? (swapUsed! / swapTotal!).clamp(0, 1).toDouble()
       : 0;
-}
-
-/// 每个逻辑核心的累计时钟计数，按核心编号匹配相邻采样。
-class CpuCounters {
-  const CpuCounters(this.total, this.idle);
-
-  final int total;
-  final int idle;
 }
 
 class FilesystemUsage {
@@ -115,74 +103,8 @@ class DiskUsage {
       : 0;
 }
 
-class IoCounters {
-  const IoCounters(this.read, this.write);
-  final int read;
-  final int write;
-}
-
 class IoRate {
   const IoRate(this.readPerSecond, this.writePerSecond);
   final double? readPerSecond;
   final double? writePerSecond;
-}
-
-/// CPU 和吞吐速率由两次采样的增量计算，首次采样或计数器重置时为空。
-class ServerStatus {
-  ServerStatus.fromSamples(this.sample, ServerStatusSample? previous) {
-    final elapsed = previous == null
-        ? 0.0
-        : sample.uptimeSeconds - previous.uptimeSeconds;
-    cpuFraction =
-        sample.measuredCpuFraction ??
-        _cpuFraction(
-          CpuCounters(sample.cpuTotal, sample.cpuIdle),
-          previous == null
-              ? null
-              : CpuCounters(previous.cpuTotal, previous.cpuIdle),
-          elapsed,
-        );
-    final coreIds = sample.cpuCores.keys.toList()..sort();
-    cpuCores = {
-      for (final id in coreIds)
-        id: _cpuFraction(sample.cpuCores[id]!, previous?.cpuCores[id], elapsed),
-    };
-    network = _rates(sample.network, previous?.network, elapsed);
-    disks = _rates(sample.disks, previous?.disks, elapsed);
-  }
-
-  final ServerStatusSample sample;
-  late final double? cpuFraction;
-  late final Map<int, double?> cpuCores;
-  late final Map<String, IoRate> network;
-  late final Map<String, IoRate> disks;
-
-  static double? _cpuFraction(
-    CpuCounters current,
-    CpuCounters? previous,
-    double elapsed,
-  ) {
-    if (previous == null || elapsed <= 0) return null;
-    final total = current.total - previous.total;
-    final idle = current.idle - previous.idle;
-    if (total <= 0 || idle < 0 || idle > total) return null;
-    return ((total - idle) / total).clamp(0, 1).toDouble();
-  }
-
-  static Map<String, IoRate> _rates(
-    Map<String, IoCounters> current,
-    Map<String, IoCounters>? previous,
-    double elapsed,
-  ) => {
-    for (final entry in current.entries)
-      entry.key: IoRate(
-        _rate(entry.value.read, previous?[entry.key]?.read, elapsed),
-        _rate(entry.value.write, previous?[entry.key]?.write, elapsed),
-      ),
-  };
-
-  static double? _rate(int current, int? previous, double elapsed) =>
-      previous != null && current >= previous && elapsed > 0
-      ? (current - previous) / elapsed
-      : null;
 }

@@ -16,3 +16,8 @@ abstract interface class KnownHostRepository {
   /// 只删除端点和指纹均与旧记录一致的密钥，避免清除并发更新后的信任。
   Future<bool> removeIfMatches(SshHostKey key);
 }
+
+/// 数据库事务提交后通知，覆盖手动信任、移除和配置导入。
+abstract interface class KnownHostChangeSource {
+  Stream<void> get changes;
+}

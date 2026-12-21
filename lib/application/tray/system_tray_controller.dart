@@ -105,6 +105,12 @@ class SystemTrayController extends GetxController {
       onIconActivated: _handleIconActivated,
       onMenuItemSelected: _handleMenuItemSelected,
     );
+    if (_tray is! ExternallyManagedTray) _watchMenu();
+    _startup = _start();
+    unawaited(_startup);
+  }
+
+  void _watchMenu() {
     final observables = <RxInterface<Object?>>[
       windowHiddenInTray,
       _settings.minimizeToTrayOnClose,
@@ -137,22 +143,19 @@ class SystemTrayController extends GetxController {
     ];
     _workers.add(everAll(observables, (_) => refreshMenu()));
     if (_x11 case final x11?) _workers.add(x11.watchServices(refreshMenu));
-    final startup = _start();
-    _startup = startup;
-    unawaited(startup);
   }
 
   Future<void> _start() async {
     if (_disposed) return;
     await _tray.initialize();
-    if (_disposed) return;
+    if (_disposed || _tray is ExternallyManagedTray) return;
     _initialized = true;
     await _syncNow();
   }
 
   /// 立即排队刷新托盘提示与菜单（如语言切换完成后调用）。
   void refreshMenu() {
-    if (_disposed || _syncScheduled) return;
+    if (_disposed || _syncScheduled || _tray is ExternallyManagedTray) return;
     _syncScheduled = true;
     scheduleMicrotask(() {
       _syncScheduled = false;

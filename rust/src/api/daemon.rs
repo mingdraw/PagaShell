@@ -8,14 +8,14 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 
 use crate::{
     daemon::{
         ipc_client::IpcClient,
         paths::{spawn_detached_self, DaemonPaths},
-        protocol::{ClientRole, IpcError, IpcMessage},
+        protocol::{ClientRole, IpcError, IpcMessage, MAX_IPC_FRAME_BYTES},
     },
     frb_generated::StreamSink,
 };
@@ -111,11 +111,15 @@ pub async fn daemon_request(method: String, params_json: String) -> Result<Strin
         .as_ref()
         .map(|entry| entry.client.clone())
         .context("daemon_disconnected:尚未连接后台守护进程")?;
-    let params: serde_json::Value = if params_json.trim().is_empty() {
-        json!({})
+    if params_json.len() > MAX_IPC_FRAME_BYTES || method.len() > MAX_IPC_FRAME_BYTES {
+        bail!("frame_too_large:IPC 请求超出大小限制");
+    }
+    let raw = if params_json.trim().is_empty() {
+        "{}"
     } else {
-        serde_json::from_str(&params_json).context("无效的 IPC 请求参数")?
+        &params_json
     };
+    let params: &RawValue = serde_json::from_str(raw).context("无效的 IPC 请求参数")?;
     let timeout = match method.as_str() {
         "projects.connect"
         | "projects.call"

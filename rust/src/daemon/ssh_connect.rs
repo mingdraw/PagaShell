@@ -50,6 +50,29 @@ pub(crate) struct ConnectChainRequest {
     pub trusted_hosts: Vec<SyncedKnownHost>,
 }
 
+impl ConnectChainRequest {
+    fn from_endpoints(
+        state: &DaemonState,
+        target: ConnectEndpointSpec,
+        gateway_chain: Vec<ConnectEndpointSpec>,
+    ) -> Self {
+        // Pin the keys used by this attempt before releasing the state lock.
+        // Unrelated endpoints need not follow every connection through retries.
+        let trusted_hosts = gateway_chain
+            .iter()
+            .chain(std::iter::once(&target))
+            .filter_map(|ep| state.find_known_host("ssh", &ep.hostname, ep.port))
+            .cloned()
+            .collect();
+        Self {
+            target,
+            gateway_chain,
+            direct_addresses: Vec::new(),
+            trusted_hosts,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostKeyReviewPrompt {
     pub host_id: String,
@@ -345,14 +368,16 @@ async fn verify_endpoint_key(
     cancel: &CancellationToken,
     newly_trusted: &mut Vec<SyncedKnownHost>,
 ) -> std::result::Result<(), ConnectError> {
-    let host_lower = endpoint.hostname.trim().to_ascii_lowercase();
     let existing = trusted_hosts
         .iter()
         .chain(newly_trusted.iter())
         .find(|item| {
             item.protocol == "ssh"
                 && item.port == endpoint.port
-                && item.hostname.trim().to_ascii_lowercase() == host_lower
+                && item
+                    .hostname
+                    .trim()
+                    .eq_ignore_ascii_case(endpoint.hostname.trim())
         });
 
     let prompt = HostKeyReviewPrompt {
@@ -488,12 +513,7 @@ pub(crate) fn build_connect_chain_from_state(
     let gateway_chain = resolve_gateway_hops(state, &host.id, host.gateway_id.as_deref())?;
 
     Ok((
-        ConnectChainRequest {
-            target,
-            gateway_chain,
-            direct_addresses: Vec::new(),
-            trusted_hosts: state.known_hosts.clone(),
-        },
+        ConnectChainRequest::from_endpoints(state, target, gateway_chain),
         effective_address,
     ))
 }
@@ -554,12 +574,11 @@ pub(crate) fn build_gateway_connect_target_from_state(
     let gateway_chain = resolve_gateway_hops(state, &gw.id, gw.gateway_id.as_deref())?;
     let control_hostname = gateway_chain.first().unwrap_or(&target).hostname.clone();
     Ok(GatewayConnectTarget::Ssh {
-        request: Box::new(ConnectChainRequest {
+        request: Box::new(ConnectChainRequest::from_endpoints(
+            state,
             target,
             gateway_chain,
-            direct_addresses: Vec::new(),
-            trusted_hosts: state.known_hosts.clone(),
-        }),
+        )),
         control_hostname,
     })
 }
@@ -871,12 +890,7 @@ pub(crate) fn build_connect_chain_from_override(
     for gw in chain.gateways {
         gateway_chain.push(convert_override_endpoint(gw, agent_ep, true)?);
     }
-    let request = ConnectChainRequest {
-        target,
-        gateway_chain,
-        direct_addresses: Vec::new(),
-        trusted_hosts: state.known_hosts.clone(),
-    };
+    let request = ConnectChainRequest::from_endpoints(state, target, gateway_chain);
     validate_chain(&request)?;
     Ok(request)
 }
@@ -936,6 +950,41 @@ mod tests {
             }),
             page_gateway: None,
         }
+    }
+
+    #[test]
+    fn connection_pins_only_its_own_ssh_keys_in_hop_order() {
+        let mut state = DaemonState::default();
+        for (protocol, port) in [
+            ("ssh", 22),
+            ("rdp", 22),
+            ("ssh", 2222),
+            ("ssh", 2223),
+            ("ssh", 2224),
+        ] {
+            state.record_known_host(SyncedKnownHost {
+                protocol: protocol.into(),
+                port,
+                hostname: " 127.0.0.1 ".into(),
+                key_type: "ssh-ed25519".into(),
+                fingerprint: format!("{protocol}-{port}"),
+            });
+        }
+        let request = ConnectChainRequest::from_endpoints(
+            &state,
+            sample_endpoint("target", 22),
+            vec![
+                sample_endpoint("jump1", 2223),
+                sample_endpoint("jump2", 2222),
+            ],
+        );
+        state.apply_snapshot(Default::default());
+        let pinned: Vec<_> = request
+            .trusted_hosts
+            .iter()
+            .map(|k| k.fingerprint.as_str())
+            .collect();
+        assert_eq!(pinned, ["ssh-2223", "ssh-2222", "ssh-22"]);
     }
 
     #[test]

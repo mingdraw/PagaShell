@@ -158,7 +158,9 @@
 
 ## 4. 系统分层与核心运行时
 
-严格保持单向依赖：**Presentation → Application → Domain ← Infrastructure → Rust Engine / Helper**：
+依赖方向为 **Presentation → Application → Domain ← Infrastructure → Rust Engine / Helper**。
+
+Flutter 负责界面渲染、交互状态与引擎接口适配。核心计算由 Rust 承担。引擎与守护进程分开部署时，共享解析和计算代码，运行时状态由所属进程持有。
 
 ```
 ┌───────────────────────────────────────────────────────────────────┐
@@ -186,6 +188,9 @@
 
 ### 4.1 核心运行时对象
 
+- **桌面引擎与后台守护进程**。交互式 SSH 采集通过 FRB 调用当前进程内的 Rust 引擎。托盘、后台转发、代理和 MCP 由独立的 Rust 守护进程管理。跨进程 IPC 通过本地套接字或命名管道传递配置和状态，不通过该通道转发每一帧终端输出。
+- **UI 同步**。启动时发送完整配置，附着后根据守护进程声明的能力，用 `sync.ui_delta` 合并焦点和托盘偏好。旧守护进程使用协议 v1 的快照与会话列表。服务运行状态通知只刷新显示，避免反向触发配置同步。托盘由原生进程接管时以原生菜单为准。
+- **运维采样**。服务器状态、进程和监听端口的解析由 Rust 引擎和 MCP 共用。每个可见面板最多有一次采样在途。差分只使用同一 SSH 连接上最近一次被面板接受的样本，隐藏、重连或采样失败后重新建立基线。Rust 持有进程及端口表、排序索引和异步筛选结果，Flutter 按 64 行读取，单个视图最多缓存 4 页。趋势图只保留 24 个绘图数据点。
 - **`SessionController` 与 `_SessionRuntime`** 通过 `SessionKind` 统一管理工作区标签。`Session` 为不可变快照供 UI 订阅。凭据、网关、流订阅与清理任务集中于内部 `_SessionRuntime`。
 - **`SessionTab` / `SessionLayout`**：描述多标签页与二叉嵌套分屏树，追踪焦点窗格与同标签广播输入目标。
 - **`SessionPhase` 状态机**：`connecting → hostKeyPending / credentialsPending / authenticating → ready → reconnecting → stopping → failed / closed`。

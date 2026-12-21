@@ -757,21 +757,23 @@ impl DynamicProxyManager {
 
     async fn sync_tray_only(&self) {
         if let Some(hub) = self.hub.upgrade() {
-            let tray_input = {
-                let inner = self.inner.lock().await;
-                ProxyTrayInput::from_inner(&inner)
-            };
-            {
-                let mut state = hub.state.write().await;
-                Self::write_tray_summary(
-                    &mut state,
-                    &tray_input,
-                    &*self.system_proxy,
-                    &*self.proxy_tun,
-                );
-            }
+            self.update_tray_summary(&hub).await;
             hub.refresh_tray().await;
         }
+    }
+
+    pub(crate) async fn update_tray_summary(&self, hub: &DaemonHub) {
+        let tray_input = {
+            let inner = self.inner.lock().await;
+            ProxyTrayInput::from_inner(&inner)
+        };
+        let mut state = hub.state.write().await;
+        Self::write_tray_summary(
+            &mut state,
+            &tray_input,
+            &*self.system_proxy,
+            &*self.proxy_tun,
+        );
     }
 
     fn write_tray_summary(
@@ -4140,7 +4142,7 @@ mod tests {
                     ..SyncedHost::default()
                 },
             );
-            state.known_hosts.push(SyncedKnownHost {
+            state.record_known_host(SyncedKnownHost {
                 protocol: "ssh".into(),
                 hostname: "10.0.0.1".into(),
                 port: 22,

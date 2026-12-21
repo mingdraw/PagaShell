@@ -4,6 +4,8 @@
 
 PagaShell 是基于 Flutter 和 Rust 引擎的纯本地桌面 SSH/SFTP 客户端，支持 macOS、Windows 和 Linux。
 
+Flutter 负责 UI 渲染、交互与引擎接口适配。核心逻辑放在 Rust，桌面界面和独立守护进程共用同一套实现。新增高频数据通路优先传递增量、不可变句柄和可见页，避免在 UI 线程解析、遍历或排序完整采样。性能结论要注明场景、数据规模、基线及测量边界。
+
 - `lib/presentation/`：组件与桌面界面；`lib/application/`：GetX 控制器与依赖装配。
 - `lib/domain/`：纯 Dart 实体与接口；`lib/infrastructure/`：数据库、SSH 与凭据存储实现。
 - `rust/src/api/`：Rust 引擎接口；`rust_builder/`：原生构建集成。

@@ -9,7 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -25,18 +26,34 @@ use super::{
     mcp_ops::OpsMcpManager,
     paths::DaemonPaths,
     projects::ProjectsManager,
-    protocol::{read_frame, write_frame, ClientRole, IpcError, IpcMessage, IPC_PROTOCOL_VERSION},
+    protocol::{
+        read_frame, read_packet, write_frame, ClientRole, IpcError, IpcMessage,
+        IPC_PROTOCOL_VERSION,
+    },
     proxy::{
         map_proxy_ipc_error, DynamicProxyManager, SyncedGlobalDynamicProxyConfig, SyncedProxyRule,
     },
     ssh_connect::OverrideConnectChain,
-    state::{DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedUiSession},
+    state::{DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedUiSession, TrayPreferences},
     tray_menu::{self, TrayMenuState},
     x11::X11Manager,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const UI_WAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// After the handshake clients only send requests and callback replies.
+/// Keep request parameters raw until the method selects the target type.
+#[derive(Deserialize)]
+struct ClientPacket {
+    #[serde(rename = "type")]
+    kind: String,
+    id: u64,
+    method: Option<String>,
+    params: Option<Box<RawValue>>,
+    result: Option<Value>,
+    error: Option<IpcError>,
+}
 
 pub(crate) trait DaemonHostCallbacks: Send + Sync + 'static {
     fn update_tray(&self, state: &TrayMenuState);
@@ -86,6 +103,7 @@ impl Drop for PendingUiCallback {
 pub(crate) struct DaemonHub {
     pub state: RwLock<DaemonState>,
     callbacks: Arc<dyn DaemonHostCallbacks>,
+    last_tray: Mutex<Option<TrayMenuState>>,
     pub mcp_http: Arc<McpHttpServer>,
     pub ops_mcp: Arc<OpsMcpManager>,
     pub projects: Arc<ProjectsManager>,
@@ -115,6 +133,7 @@ impl DaemonHub {
             Self {
                 state: RwLock::new(DaemonState::default()),
                 callbacks,
+                last_tray: Mutex::new(None),
                 mcp_http,
                 ops_mcp,
                 projects,
@@ -132,11 +151,16 @@ impl DaemonHub {
     }
 
     pub(crate) async fn refresh_tray(&self) {
+        // Serialize publications so a delayed update cannot overwrite a newer menu.
+        let mut last = self.last_tray.lock().await;
         let menu = {
             let guard = self.state.read().await;
             tray_menu::build_tray_menu(&guard)
         };
-        self.callbacks.update_tray(&menu);
+        if last.as_ref() != Some(&menu) {
+            self.callbacks.update_tray(&menu);
+            *last = Some(menu);
+        }
     }
 
     pub(crate) async fn send_event_to_ui(&self, event: &str, data: Value) {
@@ -463,7 +487,7 @@ impl DaemonHub {
                 })
                 .await;
         }
-        Ok(json!({ "attached": true, "queuedCommands": queued }))
+        Ok(json!({ "attached": true, "queuedCommands": queued, "uiDelta": true }))
     }
 
     async fn detach_ui(&self, conn_id: u64) {
@@ -499,6 +523,138 @@ impl DaemonHub {
         Ok(self.state.write().await)
     }
 
+    async fn handle_sync_request(
+        &self,
+        conn_id: u64,
+        conn_cancel: &CancellationToken,
+        method: &str,
+        raw: &str,
+    ) -> Result<Value, IpcError> {
+        match method {
+            "sync.snapshot" => {
+                let snapshot: DaemonSnapshot = serde_json::from_str(raw)
+                    .map_err(|_| IpcError::new("invalid_params", "无效快照"))?;
+                let rc_enabled = snapshot.settings.experimental_remote_code;
+                let code_projects_val = snapshot.settings.code_projects.clone();
+                let forward_cfg_val = snapshot.settings.port_forward_config.clone();
+                let x11_ids = snapshot.settings.x11_service_ids.clone();
+                let mcp_cfg = snapshot.settings.mcp_config.clone();
+                self.sync_state(conn_id, conn_cancel)
+                    .await?
+                    .apply_snapshot(snapshot);
+                self.ops_mcp.set_remote_code_enabled(rc_enabled).await;
+                self.apply_mcp_config(mcp_cfg).await;
+                if let Some(Value::Array(items)) = code_projects_val {
+                    let parsed: Vec<SyncedCodeProject> = items
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect();
+                    self.projects.sync(rc_enabled, parsed).await;
+                } else {
+                    self.projects.set_enabled(rc_enabled).await;
+                    self.projects.reconcile_hosts().await;
+                }
+                if let Some(cfg_val) = forward_cfg_val {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<SyncedGlobalPortForwardConfig>(cfg_val)
+                    {
+                        self.forward.sync_config(parsed).await;
+                    } else {
+                        self.forward.refresh_tray_summary().await;
+                    }
+                } else {
+                    self.forward.refresh_tray_summary().await;
+                }
+                self.x11.sync_config(x11_ids).await;
+                self.proxy.on_snapshot_updated().await;
+                self.refresh_tray().await;
+                Ok(json!({ "ok": true }))
+            }
+            "sync.ui_delta" => {
+                let params: Value = serde_json::from_str(raw)
+                    .map_err(|_| IpcError::new("invalid_params", "无效的 UI 变更"))?;
+                // Absent means no focus change. Explicit null selects the dashboard.
+                let active = match params.get("activeSessionId") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(id)) => Some(Some(id.as_str())),
+                    Some(_) => return Err(IpcError::new("invalid_params", "无效的会话 ID")),
+                };
+                let preferences: Option<TrayPreferences> = params
+                    .get("preferences")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|_| IpcError::new("invalid_params", "无效的托盘设置"))?;
+                let (refresh, language_changed) = {
+                    let ui = self.ui_conn.lock().await;
+                    if conn_cancel.is_cancelled()
+                        || ui.as_ref().is_none_or(|c| c.conn_id != conn_id)
+                    {
+                        return Ok(json!({ "ok": false }));
+                    }
+                    let mut state = self.state.write().await;
+                    if let Some(id) = active {
+                        for session in &mut state.ui_sessions {
+                            session.active = Some(session.id.as_str()) == id;
+                        }
+                    }
+                    let language_changed = preferences
+                        .as_ref()
+                        .is_some_and(|prefs| prefs.language_code != state.settings.language_code);
+                    (
+                        preferences.is_some_and(|prefs| state.apply_tray_preferences(prefs)),
+                        language_changed,
+                    )
+                };
+                // Focus is only reported by MCP. It does not change the tray or X11.
+                if language_changed {
+                    self.forward.update_tray_summary(self).await;
+                    self.x11.update_tray_summary(self).await;
+                    self.proxy.update_tray_summary(self).await;
+                }
+                if refresh {
+                    self.refresh_tray().await;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "sync.ui_sessions" => {
+                #[derive(Deserialize)]
+                struct Sessions {
+                    #[serde(default)]
+                    sessions: Vec<SyncedUiSession>,
+                }
+                let Sessions { sessions } = serde_json::from_str(raw)
+                    .map_err(|_| IpcError::new("invalid_params", "无效会话列表"))?;
+                {
+                    let ui = self.ui_conn.lock().await;
+                    if ui.as_ref().is_none_or(|c| c.conn_id != conn_id) {
+                        return Ok(json!({ "ok": false }));
+                    }
+                    let mut guard = self.state.write().await;
+                    guard.ui_sessions = sessions;
+                }
+                self.x11.refresh_tray_summary().await;
+                Ok(json!({ "ok": true }))
+            }
+            "sync.secrets" => {
+                #[derive(Deserialize)]
+                struct Secrets {
+                    #[serde(default)]
+                    entries: HashMap<String, Option<String>>,
+                }
+                let Secrets { entries } = serde_json::from_str(raw)
+                    .map_err(|_| IpcError::new("invalid_params", "无效凭据更新参数"))?;
+                let count = {
+                    let mut guard = self.sync_state(conn_id, conn_cancel).await?;
+                    guard.secrets.apply_updates(entries);
+                    guard.secrets.len()
+                };
+                Ok(json!({ "count": count }))
+            }
+            _ => Err(IpcError::new("method_not_found", "未知同步方法")),
+        }
+    }
+
     async fn handle_request(
         &self,
         conn_id: u64,
@@ -506,8 +662,15 @@ impl DaemonHub {
         tx: &mpsc::Sender<IpcMessage>,
         conn_cancel: &CancellationToken,
         method: &str,
-        params: Value,
+        raw: &str,
     ) -> Result<Value, IpcError> {
+        if method.starts_with("sync.") {
+            return self
+                .handle_sync_request(conn_id, conn_cancel, method, raw)
+                .await;
+        }
+        let params: Value = serde_json::from_str(raw)
+            .map_err(|_| IpcError::new("invalid_params", "无效的 IPC 请求参数"))?;
         match method {
             "daemon.ping" => {
                 let guard = self.state.read().await;
@@ -580,80 +743,6 @@ impl DaemonHub {
                 }
                 self.detach_ui(conn_id).await;
                 Ok(json!({ "detached": true }))
-            }
-            "sync.snapshot" => {
-                let snapshot: DaemonSnapshot = serde_json::from_value(params)
-                    .map_err(|e| IpcError::new("invalid_params", format!("无效快照: {e}")))?;
-                let rc_enabled = snapshot.settings.experimental_remote_code;
-                let code_projects_val = snapshot.settings.code_projects.clone();
-                let forward_cfg_val = snapshot.settings.port_forward_config.clone();
-                let x11_ids = snapshot.settings.x11_service_ids.clone();
-                let mcp_cfg = snapshot.settings.mcp_config.clone();
-                self.sync_state(conn_id, conn_cancel)
-                    .await?
-                    .apply_snapshot(snapshot);
-                self.ops_mcp.set_remote_code_enabled(rc_enabled).await;
-                self.apply_mcp_config(mcp_cfg).await;
-                if let Some(Value::Array(items)) = code_projects_val {
-                    let parsed: Vec<SyncedCodeProject> = items
-                        .into_iter()
-                        .filter_map(|v| serde_json::from_value(v).ok())
-                        .collect();
-                    self.projects.sync(rc_enabled, parsed).await;
-                } else {
-                    self.projects.set_enabled(rc_enabled).await;
-                    self.projects.reconcile_hosts().await;
-                }
-                if let Some(cfg_val) = forward_cfg_val {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<SyncedGlobalPortForwardConfig>(cfg_val)
-                    {
-                        self.forward.sync_config(parsed).await;
-                    } else {
-                        self.forward.refresh_tray_summary().await;
-                    }
-                } else {
-                    self.forward.refresh_tray_summary().await;
-                }
-                self.x11.sync_config(x11_ids).await;
-                self.proxy.on_snapshot_updated().await;
-                self.refresh_tray().await;
-                Ok(json!({ "ok": true }))
-            }
-            "sync.ui_sessions" => {
-                let sessions: Vec<SyncedUiSession> = serde_json::from_value(
-                    params
-                        .get("sessions")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Array(Vec::new())),
-                )
-                .map_err(|e| IpcError::new("invalid_params", format!("无效会话列表: {e}")))?;
-                {
-                    let ui = self.ui_conn.lock().await;
-                    if ui.as_ref().is_none_or(|c| c.conn_id != conn_id) {
-                        return Ok(json!({ "ok": false }));
-                    }
-                    let mut guard = self.state.write().await;
-                    guard.ui_sessions = sessions;
-                }
-                self.x11.refresh_tray_summary().await;
-                self.refresh_tray().await;
-                Ok(json!({ "ok": true }))
-            }
-            "sync.secrets" => {
-                let updates: HashMap<String, Option<String>> = serde_json::from_value(
-                    params
-                        .get("entries")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-                )
-                .map_err(|_e| IpcError::new("invalid_params", "无效凭据更新参数"))?;
-                let count = {
-                    let mut guard = self.sync_state(conn_id, conn_cancel).await?;
-                    guard.secrets.apply_updates(updates);
-                    guard.secrets.len()
-                };
-                Ok(json!({ "count": count }))
             }
             "tray.action" => {
                 let action = params
@@ -1502,13 +1591,16 @@ where
         let frame = tokio::select! {
             biased;
             _ = conn_cancel.cancelled() => break,
-            result = read_frame(&mut reader) => match result {
+            result = read_packet::<ClientPacket, _>(&mut reader) => match result {
                 Ok(Some(frame)) => frame,
                 _ => break,
             }
         };
-        match frame {
-            IpcMessage::Request { id, method, params } => {
+        let id = frame.id;
+        match frame.kind.as_str() {
+            "request" => {
+                let Some(method) = frame.method else { break };
+                let params = frame.params;
                 let hub_req = hub.clone();
                 let tx_req = tx.clone();
                 let cancel_req = conn_cancel.clone();
@@ -1523,8 +1615,9 @@ where
                     } else {
                         None
                     };
+                    let raw = params.as_deref().map_or("null", RawValue::get);
                     let reply = match hub_req
-                        .handle_request(conn_id, role, &tx_req, &cancel_req, &method, params)
+                        .handle_request(conn_id, role, &tx_req, &cancel_req, &method, raw)
                         .await
                     {
                         Ok(result) => IpcMessage::Response {
@@ -1541,8 +1634,9 @@ where
                     let _ = tx_req.send(reply).await;
                 });
             }
-            IpcMessage::CallbackReply { id, result, error } => {
-                hub.handle_callback_reply(conn_id, id, result, error).await;
+            "callback_reply" => {
+                hub.handle_callback_reply(conn_id, id, frame.result, frame.error)
+                    .await;
             }
             _ => {}
         }
@@ -2067,7 +2161,8 @@ mod tests {
         let (ui2, mut rx2) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
             .await
             .unwrap();
-        ui2.request("ui.attach", json!({})).await.unwrap();
+        let attached = ui2.request("ui.attach", json!({})).await.unwrap();
+        assert_eq!(attached["uiDelta"], true);
         assert!(hub.state.read().await.ui_sessions.is_empty());
         ui2.request(
             "sync.ui_sessions",
@@ -2075,6 +2170,50 @@ mod tests {
         )
         .await
         .unwrap();
+
+        hub.state.write().await.settings.experimental_remote_code = true;
+        ui2.request("sync.ui_delta", json!({"activeSessionId":"s-new"}))
+            .await
+            .unwrap();
+        ui2.request(
+            "sync.ui_delta",
+            json!({"preferences":{
+                "languageCode": "en_US",
+                "minimizeToTrayOnClose": true,
+                "savingMinimizeToTrayOnClose": false
+            }}),
+        )
+        .await
+        .unwrap();
+        {
+            let state = hub.state.read().await;
+            assert!(state.ui_sessions[0].active);
+            assert!(state.settings.experimental_remote_code);
+            assert!(state.settings.minimize_to_tray_on_close);
+            assert_eq!(state.settings.language_code, "en_US");
+        }
+        assert!(ui2
+            .request("sync.ui_delta", json!({"activeSessionId":123}))
+            .await
+            .is_err());
+        assert!(ui2
+            .request(
+                "sync.ui_delta",
+                json!({"preferences":{"experimentalRemoteCode":false}})
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            ui1.request("sync.ui_delta", json!({"activeSessionId":null}))
+                .await
+                .unwrap()["ok"],
+            false
+        );
+        assert!(hub.state.read().await.ui_sessions[0].active);
+        ui2.request("sync.ui_delta", json!({"activeSessionId":null}))
+            .await
+            .unwrap();
+        assert!(!hub.state.read().await.ui_sessions[0].active);
 
         // Start a pending callback targeting ui2, then have stale ui1 call ui.detach_to_tray and ui.set_visible.
         let hub_cb = hub.clone();

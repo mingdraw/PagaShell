@@ -9,9 +9,11 @@ import '../support/server_status_fixture.dart';
 
 class _Source implements ServerStatusSource {
   final List<Completer<ServerStatusSample>> requests = [];
+  final List<ServerStatusSample?> baselines = [];
 
   @override
-  Future<ServerStatusSample> readServerStatus() {
+  Future<ServerStatusSample> readServerStatus({ServerStatusSample? previous}) {
+    baselines.add(previous);
     final request = Completer<ServerStatusSample>();
     requests.add(request);
     return request.future;
@@ -36,16 +38,14 @@ void main() {
     controller.setEnabled(false);
     controller.setEnabled(true);
     expect(source.requests, hasLength(2));
-    source.requests[1].complete(
-      statusSample(uptime: 1003, cpu: 1300, idle: 900),
-    );
+    source.requests[1].complete(statusSample(uptime: 1003, cpuFraction: 2 / 3));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 1));
     expect(source.requests, hasLength(3));
-    expect(controller.status.value!.sample.uptimeSeconds, 1000);
-    source.requests[2].complete(
-      statusSample(uptime: 1006, cpu: 1600, idle: 1000),
-    );
+    expect(controller.status.value!.uptimeSeconds, 1000);
+    expect(source.baselines[1]?.uptimeSeconds, 1000);
+    expect(source.baselines[2], isNull);
+    source.requests[2].complete(statusSample(uptime: 1006));
     await tester.pump();
     expect(controller.status.value!.cpuFraction, isNull);
     controller.setEnabled(false);
@@ -63,8 +63,9 @@ void main() {
     source.requests[1].completeError(const SshEngineException('服务状态采集超时'));
     await tester.pump();
     expect(controller.error.value, '服务状态采集超时');
-    expect(controller.status.value!.sample.uptimeSeconds, 1000);
+    expect(controller.status.value!.uptimeSeconds, 1000);
     await tester.pump(const Duration(seconds: 3));
+    expect(source.baselines[2], isNull);
     source.requests[2].complete(statusSample(uptime: 1006));
     await tester.pump();
     expect(controller.error.value, isNull);
@@ -73,7 +74,7 @@ void main() {
     controller.onClose();
     source.requests[3].complete(statusSample(uptime: 1009));
     await tester.pump(const Duration(seconds: 30));
-    expect(controller.status.value!.sample.uptimeSeconds, 1006);
+    expect(controller.status.value!.uptimeSeconds, 1006);
     expect(source.requests, hasLength(4));
   });
 
@@ -86,20 +87,23 @@ void main() {
     expect(source.requests, hasLength(2));
 
     controller.setAutoRefreshPaused(true);
-    source.requests[1].complete(statusSample(uptime: 1003, cpu: 1300));
+    source.requests[1].complete(statusSample(uptime: 1003, cpuFraction: 1));
     await tester.pump(const Duration(seconds: 30));
     expect(source.requests, hasLength(2));
-    expect(controller.history.map((sample) => sample.sample.uptimeSeconds), [
-      1000,
-    ]);
+    expect(controller.history.map((sample) => sample.uptimeSeconds), [1000]);
 
     final manual = controller.refreshStatus();
     expect(source.requests, hasLength(3));
+    expect(source.baselines[2]?.uptimeSeconds, 1000);
     source.requests[2].complete(
-      statusSample(uptime: 1033, cpu: 2000, idle: 1300, read: 7396),
+      statusSample(
+        uptime: 1033,
+        cpuFraction: .5,
+        network: const {'eth0': IoRate(100, 0)},
+      ),
     );
     await manual;
-    expect(controller.status.value?.sample.uptimeSeconds, 1033);
+    expect(controller.status.value?.uptimeSeconds, 1033);
     expect(controller.status.value?.cpuFraction, closeTo(.5, .001));
     expect(controller.status.value?.network['eth0']?.readPerSecond, 100);
     await tester.pump(const Duration(seconds: 3));
@@ -107,15 +111,11 @@ void main() {
 
     controller.setAutoRefreshPaused(false);
     expect(source.requests, hasLength(4));
-    source.requests[3].complete(
-      statusSample(uptime: 1036, cpu: 2300, idle: 1400),
-    );
+    source.requests[3].complete(statusSample(uptime: 1036, cpuFraction: 2 / 3));
     await tester.pump(const Duration(seconds: 3));
-    source.requests[4].complete(
-      statusSample(uptime: 1039, cpu: 2600, idle: 1500),
-    );
+    source.requests[4].complete(statusSample(uptime: 1039, cpuFraction: 2 / 3));
     await tester.pump();
-    expect(controller.history.map((sample) => sample.sample.uptimeSeconds), [
+    expect(controller.history.map((sample) => sample.uptimeSeconds), [
       1000,
       1033,
       1036,

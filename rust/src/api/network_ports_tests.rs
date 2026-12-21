@@ -104,6 +104,22 @@ fn real_macos_lsof_observes_owned_tcp_udp_and_ipv6_sockets() {
     assert!(text.contains(&format!("n127.0.0.1:{}", udp.local_addr().unwrap().port())));
     assert!(text.contains(&format!("n[::1]:{}", ipv6.local_addr().unwrap().port())));
     assert!(text.contains(&format!("p{}\n", std::process::id())));
+    let sample = super::parse_ports(&text).unwrap();
+    for (socket, protocol) in [
+        (tcp.local_addr().unwrap(), "tcp"),
+        (udp.local_addr().unwrap(), "udp"),
+        (ipv6.local_addr().unwrap(), "tcp"),
+    ] {
+        assert!(sample.table.rows.iter().any(|row| {
+            row.port == socket.port()
+                && row.protocol.name() == protocol
+                && row
+                    .addresses
+                    .iter()
+                    .any(|a| a.address == socket.ip().to_string())
+                && row.processes.iter().any(|p| p.pid == std::process::id())
+        }));
+    }
 }
 
 #[test]

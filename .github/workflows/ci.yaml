@@ -400,6 +400,23 @@ jobs:
             -configuration Release -derivedDataPath build/macos \
             -destination 'generic/platform=macOS' \
             ARCHS="$XCODE_ARCH" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
+      - name: Verify the native operations bridge in the release bundle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            lib=build/macos/Build/Products/Release/pagashell.app/Contents/Frameworks/rust_lib_pagashell.framework/rust_lib_pagashell
+          else
+            libs=(build/linux/*/release/bundle/lib/librust_lib_pagashell.so)
+            lib="${libs[0]}"
+          fi
+          test -f "$lib"
+          flutter test --no-pub --dart-define=PAGASHELL_NATIVE_LIBRARY="$PWD/$lib" \
+            test/infrastructure/process_parser_test.dart \
+            test/infrastructure/network_ports_parser_test.dart \
+            test/infrastructure/network_ports_native_test.dart \
+            test/infrastructure/server_status_parser_test.dart \
+            test/infrastructure/server_status_storage_test.dart
       - name: Verify the bundled virtual adapter
         run: python scripts/package_release.py --check-virtual-adapter --platform ${{ matrix.target }} --arch ${{ matrix.arch }}
 

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:get/get.dart';
 
@@ -12,7 +11,6 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/host_key.dart';
-import '../../domain/vault/secret_store.dart';
 import '../ai/ai_settings_controller.dart';
 import '../ai/ssh_ops_tools.dart';
 import '../forward/global_port_forward_controller.dart';
@@ -27,125 +25,10 @@ import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 import '../tray/system_tray_controller.dart';
+import 'daemon_secret_sync.dart';
 import 'host_secret_callback.dart';
 
-/// 将本地凭据保险库中的后台服务密文增量同步到守护进程内存（禁止落盘）。
-class DaemonSecretSync {
-  const DaemonSecretSync({
-    required this._daemon,
-    required this._hostRepository,
-    required this._gatewayRepository,
-    required this._identityRepository,
-    required this._secretStore,
-  });
-
-  static const mcpTokenSecretKey = '__daemon.mcp.ops.token';
-
-  final DaemonClient _daemon;
-  final HostRepository _hostRepository;
-  final HostRepository _gatewayRepository;
-  final IdentityRepository _identityRepository;
-  final SecretStore _secretStore;
-
-  Future<void> syncHostSecrets(String hostId) async {
-    final host = await _hostRepository.getById(hostId);
-    if (host == null) return;
-    final updates = <String, String?>{};
-    final visitedGateways = <String>{};
-    await _collectEndpointSecrets(host, updates, visitedGateways);
-    await pushUpdates(updates);
-  }
-
-  Future<void> syncGatewaySecrets(String gatewayId) async {
-    final updates = <String, String?>{};
-    final visitedGateways = <String>{};
-    await _collectGatewayChainSecrets(gatewayId, updates, visitedGateways);
-    await pushUpdates(updates);
-  }
-
-  Future<Map<String, String?>> collectBatch({
-    Iterable<String> hostIds = const [],
-    Iterable<String> gatewayIds = const [],
-    String? mcpToken,
-    bool includeMcpToken = false,
-  }) async {
-    final updates = <String, String?>{};
-    final visitedGateways = <String>{};
-    for (final hostId in hostIds) {
-      final host = await _hostRepository.getById(hostId);
-      if (host != null) {
-        await _collectEndpointSecrets(host, updates, visitedGateways);
-      }
-    }
-    for (final gatewayId in gatewayIds) {
-      await _collectGatewayChainSecrets(gatewayId, updates, visitedGateways);
-    }
-    if (includeMcpToken && mcpToken != null && mcpToken.isNotEmpty) {
-      updates[mcpTokenSecretKey] = mcpToken;
-    }
-    return updates;
-  }
-
-  Future<void> pushUpdates(Map<String, String?> updates) async {
-    if (updates.isEmpty) return;
-    try {
-      await _daemon.request('sync.secrets', {'entries': updates});
-    } on Object {
-      // 守护进程断开或锁屏状态下跳过，下次交互时会重新按需同步。
-    }
-  }
-
-  Future<void> _collectGatewayChainSecrets(
-    String gatewayId,
-    Map<String, String?> updates,
-    Set<String> visited,
-  ) async {
-    var currentId = gatewayId;
-    while (visited.add(currentId)) {
-      final gw = await _gatewayRepository.getById(currentId);
-      if (gw == null) break;
-      await _collectEndpointSecrets(gw, updates, visited, walkGateway: false);
-      final nextId = gw.gatewayId;
-      if (nextId == null || nextId.isEmpty) break;
-      currentId = nextId;
-    }
-  }
-
-  Future<void> _collectEndpointSecrets(
-    Host host,
-    Map<String, String?> updates,
-    Set<String> visitedGateways, {
-    bool walkGateway = true,
-  }) async {
-    if (host.gatewayType == GatewayType.page) {
-      await _readSecretRef(hostPasswordSecretRef(host.id), updates);
-    } else if (host.identityId case final idId?) {
-      final identity = await _identityRepository.getById(idId);
-      if (identity?.secretRef case final ref? when ref.isNotEmpty) {
-        await _readSecretRef(ref, updates);
-      }
-    } else if (host.sshAuth == SshServiceAuth.privateKey) {
-      await _readSecretRef(servicePrivateKeySecretRef(host.id), updates);
-    } else if (host.sshAuth == null) {
-      await _readSecretRef(hostPasswordSecretRef(host.id), updates);
-    }
-
-    if (walkGateway) {
-      if (host.gatewayId case final gwId? when gwId.isNotEmpty) {
-        await _collectGatewayChainSecrets(gwId, updates, visitedGateways);
-      }
-    }
-  }
-
-  Future<void> _readSecretRef(String ref, Map<String, String?> updates) async {
-    if (updates.containsKey(ref)) return;
-    try {
-      updates[ref] = await _secretStore.read(ref);
-    } on Object {
-      // 钥匙串受锁时跳过该条目，避免覆盖守护进程中仍有效的缓存。
-    }
-  }
-}
+export 'daemon_secret_sync.dart';
 
 /// 负责 Flutter UI 与 Rust 守护进程之间的状态快照、活动会话、凭据及系统托盘通知双向同步。
 class DaemonSyncService extends GetxController {
@@ -195,13 +78,20 @@ class DaemonSyncService extends GetxController {
 
   late final Future<void> ready = _initialize();
   final _workers = <Worker>[];
-  final _knownPresentSecretRefs = <String>{};
+  StreamSubscription<void>? _trustSub;
 
   StreamSubscription<DaemonEvent>? _eventsSub;
   StreamSubscription<DaemonCallback>? _callbacksSub;
   Timer? _snapshotTimer;
   Timer? _sessionsTimer;
   Future<void> _syncChain = Future<void>.value();
+  Future<void>? _queuedSnapshot;
+  Future<void>? _queuedSessions;
+  bool _started = false;
+  bool _supportsUiDelta = false;
+  bool _deltaQueued = false;
+  bool _preferencesChanged = false;
+  bool _focusChanged = false;
   bool _applyingDaemonMinimizeToTray = false;
   bool _uiAttachRequested = false;
   bool _disposed = false;
@@ -213,26 +103,36 @@ class DaemonSyncService extends GetxController {
     _callbacksSub = _daemon.callbacks.listen(
       (callback) => unawaited(_handleDaemonCallback(callback)),
     );
+    if (_knownHosts case final KnownHostChangeSource source) {
+      _trustSub = source.changes.listen((_) => _scheduleSnapshotSync());
+    }
+    var lastMcp = _aiSettings.state.value.mcp;
     _workers.addAll([
       ever(_hosts.hosts, (_) => _scheduleSnapshotSync()),
       ever(_gateways.hosts, (_) => _scheduleSnapshotSync()),
       ever(_identities.identities, (_) => _scheduleSnapshotSync()),
-      ever(_settings.languageCode, (_) => _scheduleSnapshotSync()),
+      ever(_settings.languageCode, (_) => _scheduleUiDelta(preferences: true)),
       ever(_settings.minimizeToTrayOnClose, (_) {
-        if (!_applyingDaemonMinimizeToTray) _scheduleSnapshotSync();
+        if (!_applyingDaemonMinimizeToTray) _scheduleUiDelta(preferences: true);
       }),
       ever(
         _settings.savingMinimizeToTrayOnClose,
-        (_) => _scheduleSnapshotSync(),
+        (_) => _scheduleUiDelta(preferences: true),
       ),
+      ever(_settings.sshAgentEndpointRevision, (_) => _scheduleSnapshotSync()),
       ever(_settings.experimentalRemoteCode, (_) => _scheduleSnapshotSync()),
-      ever(_aiSettings.state, (_) => _scheduleSnapshotSync()),
+      ever(_aiSettings.state, (value) {
+        if (lastMcp == value.mcp) return;
+        lastMcp = value.mcp;
+        _scheduleSnapshotSync();
+      }),
+      ever(_mcp.running, (_) => _scheduleSnapshotSync()),
       ever(_globalForward.config, (_) => _scheduleSnapshotSync()),
       ever(_globalProxy.config, (_) => _scheduleSnapshotSync()),
       ever(_codeProjects.projects, (_) => _scheduleSnapshotSync()),
-      _x11.watchServices(_scheduleSnapshotSync),
+      _x11.watchServiceIds(_scheduleSnapshotSync),
       ever(_sessions.sessions, (_) => _scheduleUiSessionsSync()),
-      ever(_sessions.activeSessionId, (_) => _scheduleUiSessionsSync()),
+      ever(_sessions.activeSessionId, (_) => _scheduleUiDelta(focus: true)),
     ]);
     unawaited(ready);
   }
@@ -240,6 +140,9 @@ class DaemonSyncService extends GetxController {
   @override
   void onClose() {
     _disposed = true;
+    _secretSync.dispose();
+    unawaited(_trustSub?.cancel());
+    _trustSub = null;
     _snapshotTimer?.cancel();
     _snapshotTimer = null;
     _sessionsTimer?.cancel();
@@ -274,19 +177,21 @@ class DaemonSyncService extends GetxController {
   }
 
   Future<void> _initialize() async {
-    await Future.wait([
-      _settings.ready,
-      _aiSettings.ready,
-      _globalForward.ready,
-      _globalProxy.ready,
-      _x11.ready,
-      _codeProjects.ready,
-    ]);
+    try {
+      await Future.wait([
+        _settings.ready,
+        _aiSettings.ready,
+        _globalForward.ready,
+        _globalProxy.ready,
+        _x11.ready,
+        _codeProjects.ready,
+      ]);
+    } finally {
+      // 单项配置读取失败时也允许后续保存触发重新同步。
+      _started = !_disposed;
+    }
     if (_disposed) return;
-    await _runSerialized(() async {
-      await _syncConfiguredSecretsLocked();
-      await _sendSnapshotLocked();
-    });
+    await syncSnapshotNow();
   }
 
   /// 在桌面壳层完成托盘与对话回调注册后调用，通知守护进程可以安全投递排队指令。
@@ -300,7 +205,8 @@ class DaemonSyncService extends GetxController {
     }
     if (_disposed) return;
     try {
-      await _daemon.request('ui.attach');
+      final attached = await _daemon.request('ui.attach');
+      _supportsUiDelta = attached['uiDelta'] == true;
       // 首次快照和附着之间的会话变更可能被守护进程忽略，附着后补发最新列表。
       await syncUiSessionsNow();
     } on Object {
@@ -309,7 +215,7 @@ class DaemonSyncService extends GetxController {
   }
 
   void _scheduleSnapshotSync() {
-    if (_disposed) return;
+    if (_disposed || !_started || _queuedSnapshot != null) return;
     _snapshotTimer?.cancel();
     _snapshotTimer = Timer(_syncDebounce, () {
       _snapshotTimer = null;
@@ -318,7 +224,7 @@ class DaemonSyncService extends GetxController {
   }
 
   void _scheduleUiSessionsSync() {
-    if (_disposed) return;
+    if (_disposed || !_started || _queuedSessions != null) return;
     _sessionsTimer?.cancel();
     _sessionsTimer = Timer(_syncDebounce, () {
       _sessionsTimer = null;
@@ -326,12 +232,61 @@ class DaemonSyncService extends GetxController {
     });
   }
 
-  Future<void> syncSnapshotNow() => _runSerialized(() async {
-    await _syncConfiguredSecretsLocked();
-    await _sendSnapshotLocked();
-  });
+  // 合并同一轮 UI 的变化。慢请求执行期间至多再排队一次，发送时读取最新值。
+  void _scheduleUiDelta({bool preferences = false, bool focus = false}) {
+    if (_disposed || !_started) return;
+    if (!_supportsUiDelta) {
+      if (preferences) _scheduleSnapshotSync();
+      if (focus) _scheduleUiSessionsSync();
+      return;
+    }
+    _preferencesChanged |= preferences;
+    _focusChanged |= focus;
+    if (_deltaQueued) return;
+    _deltaQueued = true;
+    unawaited(
+      _runSerialized(() async {
+        _deltaQueued = false;
+        final sendPreferences = _preferencesChanged;
+        final sendFocus = _focusChanged;
+        _preferencesChanged = _focusChanged = false;
+        try {
+          final result = await _daemon.request('sync.ui_delta', {
+            if (sendPreferences) 'preferences': _trayPreferences(),
+            if (sendFocus) 'activeSessionId': _sessions.activeSessionId.value,
+          });
+          if (result['ok'] == true) return;
+        } on DaemonException catch (error) {
+          if (error.code == 'method_not_found') _supportsUiDelta = false;
+        } on Object {
+          // 连接已更换时用兼容路径补发，不能丢掉最后一次修改。
+        }
+        if (sendPreferences) {
+          _scheduleSnapshotSync();
+        } else if (sendFocus) {
+          _scheduleUiSessionsSync();
+        }
+      }),
+    );
+  }
 
-  Future<void> syncUiSessionsNow() => _runSerialized(_sendUiSessionsLocked);
+  Future<void> syncSnapshotNow() {
+    _snapshotTimer?.cancel();
+    _snapshotTimer = null;
+    return _queuedSnapshot ??= _runSerialized(() async {
+      _queuedSnapshot = null;
+      await _sendSnapshotLocked();
+    });
+  }
+
+  Future<void> syncUiSessionsNow() {
+    _sessionsTimer?.cancel();
+    _sessionsTimer = null;
+    return _queuedSessions ??= _runSerialized(() async {
+      _queuedSessions = null;
+      await _sendUiSessionsLocked();
+    });
+  }
 
   /// 无交互页签最小化到托盘时，刷盘并移交控制权给纯原生守护进程后断开 UI 连接。
   Future<bool> detachToTray() async {
@@ -391,52 +346,11 @@ class DaemonSyncService extends GetxController {
     return next;
   }
 
-  Future<void> _syncConfiguredSecretsLocked() async {
-    if (_disposed) return;
-    final forwardHostIds = [
-      for (final entry in _globalForward.config.value.services) entry.hostId,
-    ];
-    final proxyGatewayIds = [
-      for (final entry in _globalProxy.config.value.gateways) entry.gatewayId,
-    ];
-    final x11Ids = _x11.serviceIds;
-    final projectHostIds = _settings.experimentalRemoteCode.value
-        ? [for (final p in _codeProjects.projects) p.hostId]
-        : const <String>[];
-
-    final mcpEnabled =
-        _mcp.running.value || _aiSettings.state.value.mcp.enabled;
-    final allHosts = mcpEnabled
-        ? await _hostRepository.getAll()
-        : const <Host>[];
-    final mcpHostIds = [
-      for (final host in allHosts)
-        if (host.supportsSshChannels) host.id,
-    ];
-    String? mcpToken;
-    if (mcpEnabled && _aiSettings.state.value.mcp.tokenSecretRef != null) {
-      try {
-        mcpToken = await _aiSettings.readMcpToken();
-      } on Object {
-        mcpToken = null;
-      }
-    }
-
-    final updates = await _secretSync.collectBatch(
-      hostIds: {...forwardHostIds, ...x11Ids, ...projectHostIds, ...mcpHostIds},
-      gatewayIds: proxyGatewayIds,
-      mcpToken: mcpToken,
-      includeMcpToken: mcpEnabled,
-    );
-    for (final entry in updates.entries) {
-      if (entry.value != null) {
-        _knownPresentSecretRefs.add(entry.key);
-      } else {
-        _knownPresentSecretRefs.remove(entry.key);
-      }
-    }
-    await _secretSync.pushUpdates(updates);
-  }
+  Map<String, Object?> _trayPreferences() => {
+    'languageCode': _resolveLanguageCode(_settings.languageCode.value),
+    'minimizeToTrayOnClose': _settings.minimizeToTrayOnClose.value,
+    'savingMinimizeToTrayOnClose': _settings.savingMinimizeToTrayOnClose.value,
+  };
 
   Future<void> _sendSnapshotLocked() async {
     if (_disposed) return;
@@ -458,36 +372,44 @@ class DaemonSyncService extends GetxController {
     final x11Ids = _x11.loadFailed.value
         ? await _settingsRepository.readX11ServiceIds()
         : _x11.serviceIds;
-    final x11Set = x11Ids.toSet();
+    final mcp = _aiSettings.state.value.mcp;
+    final mcpEnabled = _mcp.running.value || mcp.enabled;
+    final remoteCode = _settings.experimentalRemoteCode.value;
     final projectsJson = [for (final p in _codeProjects.projects) p.toJson()];
+    await _secretSync.syncConfigured(
+      hosts: hosts,
+      gateways: gateways,
+      identities: identities,
+      hostIds: {
+        if (forwardCfg != null)
+          for (final entry in forwardCfg.services) entry.hostId,
+        ...x11Ids,
+        if (remoteCode)
+          for (final p in _codeProjects.projects) p.hostId,
+      },
+      gatewayIds: [
+        if (proxyCfg != null)
+          for (final entry in proxyCfg.gateways) entry.gatewayId,
+      ],
+      includeSshHosts: mcpEnabled,
+      tokenRef: mcpEnabled ? mcp.tokenSecretRef : null,
+    );
+    if (_disposed) return;
 
     try {
       await _daemon.request('sync.snapshot', {
         'settings': {
-          'languageCode': _resolveLanguageCode(_settings.languageCode.value),
-          'minimizeToTrayOnClose': _settings.minimizeToTrayOnClose.value,
-          'savingMinimizeToTrayOnClose':
-              _settings.savingMinimizeToTrayOnClose.value,
-          'experimentalRemoteCode': _settings.experimentalRemoteCode.value,
+          ..._trayPreferences(),
+          'experimentalRemoteCode': remoteCode,
           'sshAgentEndpoint': sshAgentEndpoint,
           if (forwardCfg != null) 'portForwardConfig': forwardCfg.toJson(),
           if (proxyCfg != null) 'dynamicProxyConfig': proxyCfg.toJson(),
           'x11ServiceIds': x11Ids,
-          'mcpConfig': _aiSettings.state.value.mcp.toJson(),
+          'mcpConfig': mcp.toJson(),
           'codeProjects': projectsJson,
         },
-        'hosts': [
-          for (final host in hosts)
-            _encodeHost(
-              host,
-              isGateway: false,
-              x11Enabled: x11Set.contains(host.id),
-            ),
-        ],
-        'gateways': [
-          for (final gw in gateways)
-            _encodeHost(gw, isGateway: true, x11Enabled: false),
-        ],
+        'hosts': [for (final host in hosts) _encodeHost(host)],
+        'gateways': [for (final gw in gateways) _encodeHost(gw)],
         'identities': [for (final ident in identities) _encodeIdentity(ident)],
         'knownHosts': [for (final kh in knownHosts) _encodeKnownHost(kh)],
         'uiSessions': _encodeUiSessions(),
@@ -508,46 +430,30 @@ class DaemonSyncService extends GetxController {
     }
   }
 
-  Map<String, Object?> _encodeHost(
-    Host host, {
-    required bool isGateway,
-    required bool x11Enabled,
-  }) {
-    final secretRef = host.sshAuth == SshServiceAuth.privateKey
-        ? servicePrivateKeySecretRef(host.id)
-        : (host.sshAuth == null && host.identityId == null
-              ? hostPasswordSecretRef(host.id)
-              : null);
-    final hasSavedCredentials =
-        host.identityId != null ||
-        host.sshAuth != null ||
-        (secretRef != null && _knownPresentSecretRefs.contains(secretRef));
-    return {
-      'id': host.id,
-      'name': host.name,
-      'hostname': host.hostname,
-      'port': host.port,
-      'username': host.username,
-      'isGateway': isGateway,
-      'gatewayId': host.gatewayId,
+  // 只发送 Rust 后台服务消费的字段。其余使用协议 v1 的默认值。
+  Map<String, Object?> _encodeHost(Host host) => {
+    'id': host.id,
+    'name': host.name,
+    'hostname': host.hostname,
+    'port': host.port,
+    'username': host.username,
+    if (host.gatewayId != null) 'gatewayId': host.gatewayId,
+    if (host.gatewayType != GatewayType.ssh)
       'gatewayType': host.gatewayType.name,
-      'identityId': host.identityId,
-      'sshAuth': host.sshAuth?.name,
+    if (host.identityId != null) 'identityId': host.identityId,
+    if (host.sshAuth != null) 'sshAuth': host.sshAuth?.name,
+    if (host.sshAgentFingerprint != null)
       'sshAgentFingerprint': host.sshAgentFingerprint,
-      'pageClientId': host.pageClientId,
+    if (host.pageClientId.isNotEmpty) 'pageClientId': host.pageClientId,
+    if (host.pageServerFingerprint.isNotEmpty)
       'pageServerFingerprint': host.pageServerFingerprint,
-      'secretRef': secretRef,
+    if (host.serviceType != ServiceType.ssh)
       'serviceType': host.serviceType.name,
-      'moshEnabled': host.moshEnabled,
-      'x11Enabled': x11Enabled,
-      'proxyConfigJson': jsonEncode(host.proxyConfig.toJson()),
-      'tags': host.tags,
-      'hasSavedCredentials': hasSavedCredentials ? true : null,
-      'note': '',
-      'folderId': host.folderId,
-      'sortOrder': host.sortOrder,
-    };
-  }
+    if (host.moshEnabled) 'moshEnabled': true,
+    if (host.tags.isNotEmpty) 'tags': host.tags,
+    if (host.identityId != null || host.sshAuth != null)
+      'hasSavedCredentials': true,
+  };
 
   Map<String, Object?> _encodeIdentity(Identity identity) => {
     'id': identity.id,
@@ -570,40 +476,40 @@ class DaemonSyncService extends GetxController {
   List<Map<String, Object?>> _encodeUiSessions() {
     final activeId = _sessions.activeSessionId.value;
     final remoteCodeOn = _settings.experimentalRemoteCode.value;
-    return [
-      for (final s in _sessions.sessions)
-        {
-          'id': s.id,
-          'title': s.host.name,
-          'kind': s.kind.name,
-          'phase': s.phase.name,
-          'hostId': s.host.id,
-          'isLocalShell': s.isLocalShell,
-          'moshEnabled': s.host.moshEnabled,
-          'isVnc': s.host.isVnc,
-          'isX11Forwarding': s.isX11Forwarding,
-          'x11Active': s.x11Active,
-          'x11Status': s.x11Status?.name,
-          'needsProxyCleanup': _sessions.proxyNeedsCleanup(s.id),
-          'proxySummary': _proxySummaryFor(s),
-          'hostname': s.host.hostname,
-          'port': s.host.port,
-          'username': s.loginUsername ?? s.host.username,
-          'protocol': s.host.serviceType.name,
-          'viaGateway': s.host.gatewayId != null,
-          'active': s.id == activeId,
-          'supportsOps': isReadySshSession(s),
-          'supportsExec':
-              isReadySshSession(s) && s.engineSession is SshExecSource,
-          'supportsFileOps':
-              isReadySshSession(s) && s.engineSession is RemoteFileOpsSource,
-          'supportsRemoteCode':
-              remoteCodeOn &&
-              isReadySshSession(s) &&
-              s.engineSession is RemoteCodeQuerySource &&
-              s.engineSession is RemoteFileOpsSource,
-        },
-    ];
+    return _sessions.sessions
+        .map((s) {
+          final ready = isReadySshSession(s);
+          final files = ready && s.engineSession is RemoteFileOpsSource;
+          return <String, Object?>{
+            'id': s.id,
+            'title': s.host.name,
+            'kind': s.kind.name,
+            'phase': s.phase.name,
+            'hostId': s.host.id,
+            if (s.isLocalShell) 'isLocalShell': true,
+            if (s.host.moshEnabled) 'moshEnabled': true,
+            if (s.host.isVnc) 'isVnc': true,
+            if (s.isX11Forwarding) 'isX11Forwarding': true,
+            if (s.x11Active) 'x11Active': true,
+            if (s.x11Status != null) 'x11Status': s.x11Status?.name,
+            if (_sessions.proxyNeedsCleanup(s.id)) 'needsProxyCleanup': true,
+            'proxySummary': ?_proxySummaryFor(s),
+            'hostname': s.host.hostname,
+            'port': s.host.port,
+            'username': s.loginUsername ?? s.host.username,
+            'protocol': s.host.serviceType.name,
+            if (s.host.gatewayId != null) 'viaGateway': true,
+            if (s.id == activeId) 'active': true,
+            if (ready) 'supportsOps': true,
+            if (ready && s.engineSession is SshExecSource) 'supportsExec': true,
+            if (files) 'supportsFileOps': true,
+            if (remoteCodeOn &&
+                files &&
+                s.engineSession is RemoteCodeQuerySource)
+              'supportsRemoteCode': true,
+          };
+        })
+        .toList(growable: false);
   }
 
   String? _proxySummaryFor(Session s) {

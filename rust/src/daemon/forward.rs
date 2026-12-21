@@ -1003,6 +1003,11 @@ impl PortForwardManager {
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
+        self.update_tray_summary(&hub).await;
+        hub.refresh_tray().await;
+    }
+
+    pub(crate) async fn update_tray_summary(&self, hub: &DaemonHub) {
         let (running, busy, entries, overflow) = {
             let state = hub.state.read().await;
             let inner = self.inner.read().await;
@@ -1016,7 +1021,6 @@ impl PortForwardManager {
             state.services.port_forward_entries = entries;
             state.services.port_forward_overflow = overflow;
         }
-        hub.refresh_tray().await;
     }
 
     async fn refresh_tray_and_emit(&self) {
@@ -1330,7 +1334,7 @@ mod tests {
                     ..SyncedHost::default()
                 },
             );
-            state.known_hosts.push(SyncedKnownHost {
+            state.record_known_host(SyncedKnownHost {
                 protocol: "ssh".into(),
                 hostname: "10.0.0.1".into(),
                 port: 22,

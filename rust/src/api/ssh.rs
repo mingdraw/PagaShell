@@ -27,8 +27,12 @@ use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use super::processes::{
+    decode_process_details, parse_processes, ProcessInformation, ProcessSample, ProcessTable,
+};
+use super::server_status::{parse_status, StatusBaseline, StatusSample};
 use super::terminal::TerminalFrame;
-use crate::frb_generated::StreamSink;
+use crate::frb_generated::{RustOpaque, StreamSink};
 use crate::ssh_x11;
 #[cfg(test)]
 use crate::terminal::stream::FRAME_INTERVAL;
@@ -1462,8 +1466,19 @@ pub fn ssh_terminal_ack(session_id: u32, frame_id: u32) {
     }
 }
 
+/// Resolve counters and device topology off the UI isolate. A prior sample
+/// from a different SSH connection is discarded even if the host is the same.
+pub async fn ssh_read_status_sample(
+    session_id: u32,
+    previous: Option<RustOpaque<StatusBaseline>>,
+) -> Result<StatusSample> {
+    let output = ssh_read_server_status(session_id).await?;
+    parse_status(&output, Some(session_id), previous.as_deref())
+}
+
 /// 用独立、无 PTY 的 exec 通道执行固定只读采集脚本，不影响交互终端。
-pub async fn ssh_read_server_status(session_id: u32) -> Result<String> {
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn ssh_read_server_status(session_id: u32) -> Result<String> {
     let cache = SESSIONS
         .lock()
         .await
@@ -1623,7 +1638,10 @@ pub(crate) fn server_status_command(script: &str) -> String {
 }
 
 /// 列举进程，不分配 PTY，也不读取进程的命令行参数。
-pub async fn ssh_read_processes(session_id: u32) -> Result<String> {
+pub async fn ssh_read_processes(
+    session_id: u32,
+    previous: Option<RustOpaque<ProcessTable>>,
+) -> Result<ProcessSample> {
     let (output, code) = process_exec(
         session_id,
         server_status_command(include_str!("processes.sh")),
@@ -1632,8 +1650,7 @@ pub async fn ssh_read_processes(session_id: u32) -> Result<String> {
     if code != 0 {
         return Err(anyhow!("无法读取进程列表，请检查远端系统及权限"));
     }
-    // Unix 的进程名不保证是 UTF-8；无效字节仅替换在显示名称中。
-    Ok(String::from_utf8_lossy(&output).into_owned())
+    parse_processes(&output, Some(session_id), previous.as_deref())
 }
 
 /// 按需只读查询单个进程，采集前后核对 PID 与启动时间。
@@ -1641,11 +1658,11 @@ pub async fn ssh_read_process_details(
     session_id: u32,
     pid: u32,
     started_at: String,
-) -> Result<String> {
+) -> Result<ProcessInformation> {
     let command = process_target_command(include_str!("process_details.sh"), pid, &started_at)?;
     let (output, code) = process_exec(session_id, command).await?;
     match code {
-        0 => Ok(String::from_utf8_lossy(&output).into_owned()),
+        0 => decode_process_details(output, pid, started_at),
         64 => Err(anyhow!("进程管理仅支持 Linux 和 macOS")),
         65 => Err(anyhow!("进程已退出，请刷新列表")),
         66 => Err(anyhow!("进程已变化，请刷新后重试")),
@@ -5745,12 +5762,26 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         async fn exec_request(
             &mut self,
             channel: russh::ChannelId,
-            _: &[u8],
+            command: &[u8],
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
             self.events.send(TerminalEvent::Exec).unwrap();
+            // Reply to the full and the lightweight status command separately.
+            // Never execute commands received by the loopback test server.
+            let body = if command == status_sample_command((true, true)).as_bytes() {
+                "PAGASHELL_STATUS_ARCHITECTURE\naarch64\n\
+                 PAGASHELL_STATUS_FILESYSTEMS\n/dev/sda1 1000 400 500 44% /\n\
+                 PAGASHELL_STATUS_UPTIME\n100\nPAGASHELL_STATUS_CPU\ncpu 100 0 0 900 0 0 0 0\n"
+            } else {
+                assert_eq!(command, status_sample_command((false, false)).as_bytes());
+                "PAGASHELL_STATUS_UPTIME\n102\nPAGASHELL_STATUS_CPU\ncpu 150 0 0 1050 0 0 0 0\n"
+            };
+            let sample = format!(
+                "PAGASHELL_STATUS_OS\nLinux\n{body}PAGASHELL_STATUS_MEMORY\n\
+                 MemTotal: 1000 kB\nMemAvailable: 500 kB\nPAGASHELL_STATUS_END\n"
+            );
             session.channel_success(channel)?;
-            session.data(channel, b"PAGASHELL_STATUS_OS\nLinux\n".to_vec())?;
+            session.data(channel, sample.into_bytes())?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
@@ -6527,9 +6558,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
             let result = ssh_read_network_ports(id).await;
             if let Some(message) = error {
-                assert_eq!(result.unwrap_err().to_string(), message);
+                assert_eq!(result.err().unwrap().to_string(), message);
             } else {
-                assert_eq!(result.unwrap().as_bytes(), frame);
+                let sample = result.unwrap();
+                assert!(sample.limited);
+                assert_eq!(sample.count, 0);
             }
             assert!(rx.try_recv().is_err());
             ssh_write(id, b"echo shell-still-open\n".to_vec())
@@ -6554,7 +6587,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         ready.notified().await;
         tokio::time::advance(Duration::from_secs(8)).await;
         assert_eq!(
-            request.await.unwrap().unwrap_err().to_string(),
+            request.await.unwrap().err().unwrap().to_string(),
             "网络端口查询超时，请重试"
         );
         drop(registry);
@@ -6563,7 +6596,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     #[tokio::test]
     async fn process_commands_use_separate_exec_channels_and_check_limits_and_exit_status() {
         for (terminate, output, code, error) in [
-            (false, b"PAGA_PROCESSES_V1\n".to_vec(), 0, None),
+            (false, b"PAGA_PROCESSES_V1\nTIME 10\nMEMORY 8192\nPROCESSES\n42 root 1.5 1 0:01 Fri Nov 6 14:20:00 2026 worker\nPAGA_PROCESSES_END\n".to_vec(), 0, None),
+            (false, b"PAGA_PROCESSES_V1\n".to_vec(), 0, Some("进程数据格式无效")),
             (
                 false,
                 b"private platform diagnostic".to_vec(),
@@ -6592,7 +6626,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             } else {
                 server_status_command(include_str!("processes.sh"))
             };
-            let expected = output.clone();
             let (id, task) = process_test_connection(StatusServer {
                 output,
                 exit_code: code,
@@ -6603,19 +6636,17 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             let (tx, mut rx) = mpsc::channel(4);
             SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
             let result = if terminate {
-                ssh_terminate_process(id, 42, start.into())
-                    .await
-                    .map(|_| String::new())
+                ssh_terminate_process(id, 42, start.into()).await.map(|_| 0)
             } else {
-                ssh_read_processes(id).await
+                ssh_read_processes(id, None).await.map(|sample| sample.count)
             };
             if let Some(message) = error {
                 assert_eq!(result.unwrap_err().to_string(), message);
             } else if terminate {
                 assert!(result.is_ok());
             } else {
-                assert_eq!(result.unwrap().as_bytes(), expected);
-                assert_eq!(ssh_read_processes(id).await.unwrap().as_bytes(), expected);
+                assert_eq!(result.unwrap(), 1);
+                assert_eq!(ssh_read_processes(id, None).await.unwrap().count, 1);
             }
             assert!(rx.try_recv().is_err());
             ssh_write(id, b"echo terminal-still-open\n".to_vec())
@@ -6637,7 +6668,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             (66, Some("进程已变化，请刷新后重试")),
             (68, Some("无法读取进程详情，请检查进程状态和读取权限")),
         ] {
-            let output = b"PAGA_PROCESS_DETAILS_V1\nPAGA_PROCESS_PATH\0/bin/worker\0\nPAGA_PROCESS_DETAILS_END\n".to_vec();
+            let output = b"PAGA_PROCESS_DETAILS_V1\n1 0 root 1.0 2.0 1024 2048 S 0 1:05 0:03 Fri Nov 6 14:20:00 2026 worker\nPAGA_PROCESS_PATH\0/bin/worker\0\nPAGA_PROCESS_DETAILS_END\n".to_vec();
             let (id, task) = process_test_connection(StatusServer {
                 output: output.clone(),
                 exit_code: code,
@@ -6652,7 +6683,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             if let Some(message) = expected_error {
                 assert_eq!(result.unwrap_err().to_string(), message);
             } else {
-                assert_eq!(result.unwrap().as_bytes(), output);
+                assert_eq!(
+                    result.unwrap().executable_path.as_deref(),
+                    Some("/bin/worker")
+                );
             }
             assert!(rx.try_recv().is_err());
             assert!(SESSIONS.lock().await.contains_key(&id));
@@ -6671,7 +6705,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         })
         .await;
         assert_eq!(
-            ssh_read_processes(id).await.unwrap_err().to_string(),
+            ssh_read_processes(id, None)
+                .await
+                .err()
+                .unwrap()
+                .to_string(),
             "进程操作超时"
         );
         assert!(SESSIONS.lock().await.contains_key(&id));
@@ -7141,6 +7179,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .await
         .unwrap();
 
+        let mut previous = None;
         for input in ["echo 中文", " after status"] {
             ssh_write(id, input.as_bytes().to_vec()).await.unwrap();
             assert_eq!(
@@ -7154,10 +7193,18 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             assert!(frame_text(&frame).contains(input));
             ssh_terminal_ack(id, frame.frame_id);
             allow_open.notify_one();
-            assert_eq!(
-                ssh_read_server_status(id).await.unwrap(),
-                "PAGASHELL_STATUS_OS\nLinux\n"
-            );
+            let refresh = previous.is_some();
+            let sample = ssh_read_status_sample(id, previous).await.unwrap();
+            assert_eq!(sample.system, "Linux");
+            assert_eq!(sample.architecture.as_deref(), Some("aarch64"));
+            if refresh {
+                assert_eq!(sample.cpu_fraction, Some(0.25));
+                assert!(sample.storage.is_none());
+            } else {
+                assert!(sample.cpu_fraction.is_none());
+                assert_eq!(sample.storage.unwrap().filesystems[0].mount, "/");
+            }
+            previous = Some(sample.baseline);
             assert_eq!(
                 next_terminal_event(&mut events).await,
                 TerminalEvent::Opening

@@ -141,7 +141,19 @@ class AppBinding extends Bindings {
     // macOS 上默认的 Data Protection Keychain 需要 keychain-access-groups
     // 授权 + 开发者证书签名，否则写入报 -34018（A required entitlement isn't
     // present）。改用传统 login keychain：无需特殊授权，密文仍由系统钥匙串加密。
-    final secretStore = createSecretStore();
+    final vault = createSecretStore();
+    final daemon = daemonClient;
+    final gatewayRepository = DriftHostRepository(db, gateways: true);
+    final secretSync = daemon == null
+        ? null
+        : DaemonSecretSync(
+            daemon: daemon,
+            hostRepository: hostRepository,
+            gatewayRepository: gatewayRepository,
+            identityRepository: identityRepository,
+            secretStore: vault,
+          );
+    final secretStore = secretSync?.observedStore ?? vault;
     // Register SettingsController before IdentityController so its initial
     // snapshot query enters Drift's SQLite executor first.
     final settings = Get.put<SettingsController>(
@@ -206,22 +218,11 @@ class AppBinding extends Bindings {
       permanent: true,
     );
 
-    final daemon = daemonClient;
     if (daemon != null) {
       Get.put<DaemonClient>(daemon, permanent: true);
     }
-    final gatewayRepository = DriftHostRepository(db, gateways: true);
     final gatewayFolders = DriftFolderRepository(db, gateways: true);
     final gatewayTree = DriftHostTreeRepository(db, gateways: true);
-    final secretSync = daemon == null
-        ? null
-        : DaemonSecretSync(
-            daemon: daemon,
-            hostRepository: hostRepository,
-            gatewayRepository: gatewayRepository,
-            identityRepository: identityRepository,
-            secretStore: secretStore,
-          );
     Get.put<ConfigurationTransfer>(
       ConfigurationTransfer(
         repository: DriftConfigurationRepository(db, secretStore),

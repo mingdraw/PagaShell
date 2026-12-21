@@ -16,9 +16,13 @@ import 'api/docker.dart';
 import 'api/firewall.dart';
 import 'api/local_terminal.dart';
 import 'api/network_ports.dart';
+import 'api/operation_rows.dart';
 import 'api/paga_code.dart';
 import 'api/page.dart';
+import 'api/port_table.dart';
+import 'api/processes.dart';
 import 'api/proxy.dart';
+import 'api/server_status.dart';
 import 'api/ssh.dart';
 import 'api/ssh_keys.dart';
 import 'api/terminal.dart';
@@ -28,6 +32,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'frb_generated.dart';
+import 'lib.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_web.dart';
 
@@ -38,6 +43,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     required super.generalizedFrbRustBinding,
     required super.portManager,
   });
+
+  CrossPlatformFinalizerArg get rust_arc_decrement_strong_count_PortTablePtr =>
+      wire.rust_arc_decrement_strong_count_RustOpaque_PortTable;
+
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_ProcessTablePtr =>
+      wire.rust_arc_decrement_strong_count_RustOpaque_ProcessTable;
+
+  CrossPlatformFinalizerArg get rust_arc_decrement_strong_count_RowIndexesPtr =>
+      wire.rust_arc_decrement_strong_count_RustOpaque_RowIndexes;
+
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_StatusBaselinePtr =>
+      wire.rust_arc_decrement_strong_count_RustOpaque_StatusBaseline;
 
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_CastPlayerPtr => wire
@@ -63,6 +82,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCastPlayer(
     dynamic raw,
   );
+
+  @protected
+  PortTable dco_decode_RustOpaque_PortTable(dynamic raw);
+
+  @protected
+  ProcessTable dco_decode_RustOpaque_ProcessTable(dynamic raw);
+
+  @protected
+  RowIndexes dco_decode_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  StatusBaseline dco_decode_RustOpaque_StatusBaseline(dynamic raw);
 
   @protected
   CastPlayer
@@ -122,6 +153,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  ProcessTable dco_decode_box_autoadd_RustOpaque_ProcessTable(dynamic raw);
+
+  @protected
+  RowIndexes dco_decode_box_autoadd_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  StatusBaseline dco_decode_box_autoadd_RustOpaque_StatusBaseline(dynamic raw);
+
+  @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
 
   @protected
@@ -137,6 +177,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DesktopFrame dco_decode_box_autoadd_desktop_frame(dynamic raw);
+
+  @protected
+  double dco_decode_box_autoadd_f_64(dynamic raw);
 
   @protected
   ForwardPortDirection dco_decode_box_autoadd_forward_port_direction(
@@ -156,6 +199,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PageGateway dco_decode_box_autoadd_page_gateway(dynamic raw);
 
   @protected
+  PortProtocol dco_decode_box_autoadd_port_protocol(dynamic raw);
+
+  @protected
+  ProcessRecord dco_decode_box_autoadd_process_record(dynamic raw);
+
+  @protected
   ProxyTraffic dco_decode_box_autoadd_proxy_traffic(dynamic raw);
 
   @protected
@@ -166,6 +215,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshX11Status dco_decode_box_autoadd_ssh_x_11_status(dynamic raw);
+
+  @protected
+  StatusStorage dco_decode_box_autoadd_status_storage(dynamic raw);
 
   @protected
   TerminalFrame dco_decode_box_autoadd_terminal_frame(dynamic raw);
@@ -272,6 +324,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ForwardPortSpec> dco_decode_list_forward_port_spec(dynamic raw);
 
   @protected
+  List<PortAddress> dco_decode_list_port_address(dynamic raw);
+
+  @protected
+  List<PortOwner> dco_decode_list_port_owner(dynamic raw);
+
+  @protected
+  List<PortRecord> dco_decode_list_port_record(dynamic raw);
+
+  @protected
+  Float64List dco_decode_list_prim_f_64_strict(dynamic raw);
+
+  @protected
   Uint32List dco_decode_list_prim_u_32_strict(dynamic raw);
 
   @protected
@@ -279,6 +343,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  List<ProcessRecord> dco_decode_list_process_record(dynamic raw);
 
   @protected
   List<ProxyGatewayBinding> dco_decode_list_proxy_gateway_binding(dynamic raw);
@@ -298,6 +365,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SftpEntry> dco_decode_list_sftp_entry(dynamic raw);
 
   @protected
+  List<StatusCore> dco_decode_list_status_core(dynamic raw);
+
+  @protected
+  List<StatusDisk> dco_decode_list_status_disk(dynamic raw);
+
+  @protected
+  List<StatusFilesystem> dco_decode_list_status_filesystem(dynamic raw);
+
+  @protected
+  List<StatusThroughput> dco_decode_list_status_throughput(dynamic raw);
+
+  @protected
   List<TerminalCluster> dco_decode_list_terminal_cluster(dynamic raw);
 
   @protected
@@ -308,6 +387,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  ProcessTable? dco_decode_opt_box_autoadd_RustOpaque_ProcessTable(dynamic raw);
+
+  @protected
+  RowIndexes? dco_decode_opt_box_autoadd_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  StatusBaseline? dco_decode_opt_box_autoadd_RustOpaque_StatusBaseline(
+    dynamic raw,
+  );
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
@@ -329,6 +419,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DesktopFrame? dco_decode_opt_box_autoadd_desktop_frame(dynamic raw);
 
   @protected
+  double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
+
+  @protected
   ForwardPortDirection? dco_decode_opt_box_autoadd_forward_port_direction(
     dynamic raw,
   );
@@ -346,10 +439,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PageGateway? dco_decode_opt_box_autoadd_page_gateway(dynamic raw);
 
   @protected
+  PortProtocol? dco_decode_opt_box_autoadd_port_protocol(dynamic raw);
+
+  @protected
+  ProcessRecord? dco_decode_opt_box_autoadd_process_record(dynamic raw);
+
+  @protected
   ProxyTraffic? dco_decode_opt_box_autoadd_proxy_traffic(dynamic raw);
 
   @protected
   SshX11Status? dco_decode_opt_box_autoadd_ssh_x_11_status(dynamic raw);
+
+  @protected
+  StatusStorage? dco_decode_opt_box_autoadd_status_storage(dynamic raw);
 
   @protected
   TerminalFrame? dco_decode_opt_box_autoadd_terminal_frame(dynamic raw);
@@ -364,7 +466,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PageGateway dco_decode_page_gateway(dynamic raw);
 
   @protected
+  PortAddress dco_decode_port_address(dynamic raw);
+
+  @protected
   PortForwardEvent dco_decode_port_forward_event(dynamic raw);
+
+  @protected
+  PortOwner dco_decode_port_owner(dynamic raw);
+
+  @protected
+  PortProtocol dco_decode_port_protocol(dynamic raw);
+
+  @protected
+  PortRecord dco_decode_port_record(dynamic raw);
+
+  @protected
+  PortSample dco_decode_port_sample(dynamic raw);
+
+  @protected
+  ProcessInformation dco_decode_process_information(dynamic raw);
+
+  @protected
+  ProcessRecord dco_decode_process_record(dynamic raw);
+
+  @protected
+  ProcessSample dco_decode_process_sample(dynamic raw);
 
   @protected
   ProxyGatewayBinding dco_decode_proxy_gateway_binding(dynamic raw);
@@ -386,6 +512,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RemoteWriteRequest dco_decode_remote_write_request(dynamic raw);
+
+  @protected
+  RowSelection dco_decode_row_selection(dynamic raw);
 
   @protected
   RustGeneratedSshKeyPair dco_decode_rust_generated_ssh_key_pair(dynamic raw);
@@ -416,6 +545,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshX11Status dco_decode_ssh_x_11_status(dynamic raw);
+
+  @protected
+  StatusCore dco_decode_status_core(dynamic raw);
+
+  @protected
+  StatusDisk dco_decode_status_disk(dynamic raw);
+
+  @protected
+  StatusFilesystem dco_decode_status_filesystem(dynamic raw);
+
+  @protected
+  StatusSample dco_decode_status_sample(dynamic raw);
+
+  @protected
+  StatusStorage dco_decode_status_storage(dynamic raw);
+
+  @protected
+  StatusThroughput dco_decode_status_throughput(dynamic raw);
 
   @protected
   TerminalCluster dco_decode_terminal_cluster(dynamic raw);
@@ -468,6 +615,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   CastPlayer
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCastPlayer(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PortTable sse_decode_RustOpaque_PortTable(SseDeserializer deserializer);
+
+  @protected
+  ProcessTable sse_decode_RustOpaque_ProcessTable(SseDeserializer deserializer);
+
+  @protected
+  RowIndexes sse_decode_RustOpaque_RowIndexes(SseDeserializer deserializer);
+
+  @protected
+  StatusBaseline sse_decode_RustOpaque_StatusBaseline(
     SseDeserializer deserializer,
   );
 
@@ -535,6 +696,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  ProcessTable sse_decode_box_autoadd_RustOpaque_ProcessTable(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RowIndexes sse_decode_box_autoadd_RustOpaque_RowIndexes(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StatusBaseline sse_decode_box_autoadd_RustOpaque_StatusBaseline(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
@@ -558,6 +734,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  double sse_decode_box_autoadd_f_64(SseDeserializer deserializer);
+
+  @protected
   ForwardPortDirection sse_decode_box_autoadd_forward_port_direction(
     SseDeserializer deserializer,
   );
@@ -573,6 +752,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PageGateway sse_decode_box_autoadd_page_gateway(SseDeserializer deserializer);
+
+  @protected
+  PortProtocol sse_decode_box_autoadd_port_protocol(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProcessRecord sse_decode_box_autoadd_process_record(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ProxyTraffic sse_decode_box_autoadd_proxy_traffic(
@@ -591,6 +780,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshX11Status sse_decode_box_autoadd_ssh_x_11_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StatusStorage sse_decode_box_autoadd_status_storage(
     SseDeserializer deserializer,
   );
 
@@ -737,6 +931,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PortAddress> sse_decode_list_port_address(SseDeserializer deserializer);
+
+  @protected
+  List<PortOwner> sse_decode_list_port_owner(SseDeserializer deserializer);
+
+  @protected
+  List<PortRecord> sse_decode_list_port_record(SseDeserializer deserializer);
+
+  @protected
+  Float64List sse_decode_list_prim_f_64_strict(SseDeserializer deserializer);
+
+  @protected
   Uint32List sse_decode_list_prim_u_32_strict(SseDeserializer deserializer);
 
   @protected
@@ -744,6 +950,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  List<ProcessRecord> sse_decode_list_process_record(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<ProxyGatewayBinding> sse_decode_list_proxy_gateway_binding(
@@ -769,6 +980,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SftpEntry> sse_decode_list_sftp_entry(SseDeserializer deserializer);
 
   @protected
+  List<StatusCore> sse_decode_list_status_core(SseDeserializer deserializer);
+
+  @protected
+  List<StatusDisk> sse_decode_list_status_disk(SseDeserializer deserializer);
+
+  @protected
+  List<StatusFilesystem> sse_decode_list_status_filesystem(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<StatusThroughput> sse_decode_list_status_throughput(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<TerminalCluster> sse_decode_list_terminal_cluster(
     SseDeserializer deserializer,
   );
@@ -785,6 +1012,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  ProcessTable? sse_decode_opt_box_autoadd_RustOpaque_ProcessTable(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RowIndexes? sse_decode_opt_box_autoadd_RustOpaque_RowIndexes(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StatusBaseline? sse_decode_opt_box_autoadd_RustOpaque_StatusBaseline(
+    SseDeserializer deserializer,
+  );
 
   @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
@@ -810,6 +1052,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  double? sse_decode_opt_box_autoadd_f_64(SseDeserializer deserializer);
+
+  @protected
   ForwardPortDirection? sse_decode_opt_box_autoadd_forward_port_direction(
     SseDeserializer deserializer,
   );
@@ -829,12 +1074,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PortProtocol? sse_decode_opt_box_autoadd_port_protocol(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProcessRecord? sse_decode_opt_box_autoadd_process_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProxyTraffic? sse_decode_opt_box_autoadd_proxy_traffic(
     SseDeserializer deserializer,
   );
 
   @protected
   SshX11Status? sse_decode_opt_box_autoadd_ssh_x_11_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StatusStorage? sse_decode_opt_box_autoadd_status_storage(
     SseDeserializer deserializer,
   );
 
@@ -853,7 +1113,33 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PageGateway sse_decode_page_gateway(SseDeserializer deserializer);
 
   @protected
+  PortAddress sse_decode_port_address(SseDeserializer deserializer);
+
+  @protected
   PortForwardEvent sse_decode_port_forward_event(SseDeserializer deserializer);
+
+  @protected
+  PortOwner sse_decode_port_owner(SseDeserializer deserializer);
+
+  @protected
+  PortProtocol sse_decode_port_protocol(SseDeserializer deserializer);
+
+  @protected
+  PortRecord sse_decode_port_record(SseDeserializer deserializer);
+
+  @protected
+  PortSample sse_decode_port_sample(SseDeserializer deserializer);
+
+  @protected
+  ProcessInformation sse_decode_process_information(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProcessRecord sse_decode_process_record(SseDeserializer deserializer);
+
+  @protected
+  ProcessSample sse_decode_process_sample(SseDeserializer deserializer);
 
   @protected
   ProxyGatewayBinding sse_decode_proxy_gateway_binding(
@@ -883,6 +1169,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RemoteWriteRequest sse_decode_remote_write_request(
     SseDeserializer deserializer,
   );
+
+  @protected
+  RowSelection sse_decode_row_selection(SseDeserializer deserializer);
 
   @protected
   RustGeneratedSshKeyPair sse_decode_rust_generated_ssh_key_pair(
@@ -919,6 +1208,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SshX11Status sse_decode_ssh_x_11_status(SseDeserializer deserializer);
+
+  @protected
+  StatusCore sse_decode_status_core(SseDeserializer deserializer);
+
+  @protected
+  StatusDisk sse_decode_status_disk(SseDeserializer deserializer);
+
+  @protected
+  StatusFilesystem sse_decode_status_filesystem(SseDeserializer deserializer);
+
+  @protected
+  StatusSample sse_decode_status_sample(SseDeserializer deserializer);
+
+  @protected
+  StatusStorage sse_decode_status_storage(SseDeserializer deserializer);
+
+  @protected
+  StatusThroughput sse_decode_status_throughput(SseDeserializer deserializer);
 
   @protected
   TerminalCluster sse_decode_terminal_cluster(SseDeserializer deserializer);
@@ -977,6 +1284,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCastPlayer(
     CastPlayer self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_RustOpaque_PortTable(
+    PortTable self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_RustOpaque_ProcessTable(
+    ProcessTable self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_RustOpaque_RowIndexes(
+    RowIndexes self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_RustOpaque_StatusBaseline(
+    StatusBaseline self,
     SseSerializer serializer,
   );
 
@@ -1054,6 +1385,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_RustOpaque_ProcessTable(
+    ProcessTable self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_RustOpaque_RowIndexes(
+    RowIndexes self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_RustOpaque_StatusBaseline(
+    StatusBaseline self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -1081,6 +1430,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_f_64(double self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_forward_port_direction(
     ForwardPortDirection self,
     SseSerializer serializer,
@@ -1105,6 +1457,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_port_protocol(
+    PortProtocol self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_process_record(
+    ProcessRecord self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_proxy_traffic(
     ProxyTraffic self,
     SseSerializer serializer,
@@ -1125,6 +1489,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_ssh_x_11_status(
     SshX11Status self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_status_storage(
+    StatusStorage self,
     SseSerializer serializer,
   );
 
@@ -1303,6 +1673,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_port_address(
+    List<PortAddress> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_port_owner(
+    List<PortOwner> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_port_record(
+    List<PortRecord> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_prim_f_64_strict(
+    Float64List self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_32_strict(
     Uint32List self,
     SseSerializer serializer,
@@ -1314,6 +1708,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_process_record(
+    List<ProcessRecord> self,
     SseSerializer serializer,
   );
 
@@ -1348,6 +1748,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_status_core(
+    List<StatusCore> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_status_disk(
+    List<StatusDisk> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_status_filesystem(
+    List<StatusFilesystem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_status_throughput(
+    List<StatusThroughput> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_terminal_cluster(
     List<TerminalCluster> self,
     SseSerializer serializer,
@@ -1367,6 +1791,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_RustOpaque_ProcessTable(
+    ProcessTable? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_RustOpaque_RowIndexes(
+    RowIndexes? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_RustOpaque_StatusBaseline(
+    StatusBaseline? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
@@ -1396,6 +1838,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_f_64(double? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_forward_port_direction(
     ForwardPortDirection? self,
     SseSerializer serializer,
@@ -1420,6 +1865,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_port_protocol(
+    PortProtocol? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_process_record(
+    ProcessRecord? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_proxy_traffic(
     ProxyTraffic? self,
     SseSerializer serializer,
@@ -1428,6 +1885,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_ssh_x_11_status(
     SshX11Status? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_status_storage(
+    StatusStorage? self,
     SseSerializer serializer,
   );
 
@@ -1447,10 +1910,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_page_gateway(PageGateway self, SseSerializer serializer);
 
   @protected
+  void sse_encode_port_address(PortAddress self, SseSerializer serializer);
+
+  @protected
   void sse_encode_port_forward_event(
     PortForwardEvent self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_port_owner(PortOwner self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_port_protocol(PortProtocol self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_port_record(PortRecord self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_port_sample(PortSample self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_process_information(
+    ProcessInformation self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_process_record(ProcessRecord self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_process_sample(ProcessSample self, SseSerializer serializer);
 
   @protected
   void sse_encode_proxy_gateway_binding(
@@ -1487,6 +1977,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     RemoteWriteRequest self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_row_selection(RowSelection self, SseSerializer serializer);
 
   @protected
   void sse_encode_rust_generated_ssh_key_pair(
@@ -1529,6 +2022,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ssh_x_11_status(SshX11Status self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_status_core(StatusCore self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_status_disk(StatusDisk self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_status_filesystem(
+    StatusFilesystem self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_status_sample(StatusSample self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_status_storage(StatusStorage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_status_throughput(
+    StatusThroughput self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_terminal_cluster(
@@ -1575,6 +2092,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 class RustLibWire implements BaseWire {
   RustLibWire.fromExternalLibrary(ExternalLibrary lib);
 
+  void rust_arc_increment_strong_count_RustOpaque_PortTable(int ptr) =>
+      wasmModule.rust_arc_increment_strong_count_RustOpaque_PortTable(ptr);
+
+  void rust_arc_decrement_strong_count_RustOpaque_PortTable(int ptr) =>
+      wasmModule.rust_arc_decrement_strong_count_RustOpaque_PortTable(ptr);
+
+  void rust_arc_increment_strong_count_RustOpaque_ProcessTable(int ptr) =>
+      wasmModule.rust_arc_increment_strong_count_RustOpaque_ProcessTable(ptr);
+
+  void rust_arc_decrement_strong_count_RustOpaque_ProcessTable(int ptr) =>
+      wasmModule.rust_arc_decrement_strong_count_RustOpaque_ProcessTable(ptr);
+
+  void rust_arc_increment_strong_count_RustOpaque_RowIndexes(int ptr) =>
+      wasmModule.rust_arc_increment_strong_count_RustOpaque_RowIndexes(ptr);
+
+  void rust_arc_decrement_strong_count_RustOpaque_RowIndexes(int ptr) =>
+      wasmModule.rust_arc_decrement_strong_count_RustOpaque_RowIndexes(ptr);
+
+  void rust_arc_increment_strong_count_RustOpaque_StatusBaseline(int ptr) =>
+      wasmModule.rust_arc_increment_strong_count_RustOpaque_StatusBaseline(ptr);
+
+  void rust_arc_decrement_strong_count_RustOpaque_StatusBaseline(int ptr) =>
+      wasmModule.rust_arc_decrement_strong_count_RustOpaque_StatusBaseline(ptr);
+
   void
   rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCastPlayer(
     int ptr,
@@ -1598,6 +2139,30 @@ external RustLibWasmModule get wasmModule;
 @JS()
 @anonymous
 extension type RustLibWasmModule._(JSObject _) implements JSObject {
+  external void rust_arc_increment_strong_count_RustOpaque_PortTable(int ptr);
+
+  external void rust_arc_decrement_strong_count_RustOpaque_PortTable(int ptr);
+
+  external void rust_arc_increment_strong_count_RustOpaque_ProcessTable(
+    int ptr,
+  );
+
+  external void rust_arc_decrement_strong_count_RustOpaque_ProcessTable(
+    int ptr,
+  );
+
+  external void rust_arc_increment_strong_count_RustOpaque_RowIndexes(int ptr);
+
+  external void rust_arc_decrement_strong_count_RustOpaque_RowIndexes(int ptr);
+
+  external void rust_arc_increment_strong_count_RustOpaque_StatusBaseline(
+    int ptr,
+  );
+
+  external void rust_arc_decrement_strong_count_RustOpaque_StatusBaseline(
+    int ptr,
+  );
+
   external void
   rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCastPlayer(
     int ptr,

@@ -4,7 +4,7 @@ import '../../domain/daemon/daemon_client.dart';
 import '../../domain/tray/system_tray.dart';
 
 /// 守护进程持有原生托盘图标时的轻量级代理托盘实现：仅接收来自守护进程的 UI 唤醒指令与回传窗口可见性。
-class DaemonSystemTray implements SystemTray {
+class DaemonSystemTray implements ExternallyManagedTray {
   DaemonSystemTray(this._daemon, {this.focusActionId = 'window.show'});
 
   final DaemonClient _daemon;

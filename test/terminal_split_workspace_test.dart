@@ -1,9 +1,6 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -50,6 +47,7 @@ import 'support/network_ports_fixture.dart';
 import 'support/process_fixture.dart';
 import 'support/server_status_fixture.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 class _DockerLogs implements DockerLogSession {
   final chunks = StreamController<String>();
@@ -261,7 +259,7 @@ class _Session extends FakeSftpSession
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() async {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async {
     processReads++;
     return processSnapshot(
       time: 1000 + processReads * 3,
@@ -303,14 +301,15 @@ class _Session extends FakeSftpSession
   Completer<void>? statusGate;
 
   @override
-  Future<ServerStatusSample> readServerStatus() async {
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async {
     samples++;
     if (statusGate case final gate?) await gate.future;
     return statusSample(
       systemRelease: 'Ubuntu 24.04 LTS',
       uptime: 1000 + samples * 3,
-      cpu: 1000 + samples * 100,
-      idle: 800 + samples * 40,
+      cpuFraction: previous == null ? null : .6,
     );
   }
 
@@ -454,25 +453,6 @@ class _Engine implements SshEngine {
 
 const _host = Host(id: 'one', name: 'Linux server', hostname: 'example.test');
 const _credentials = SshCredentials.password('test-only', username: 'rocky');
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 Finder _button(String name) => find.byKey(ValueKey('terminal-$name'));
 
 Future<void> _toolKey(
@@ -566,29 +546,17 @@ Future<(SessionController, _Engine, GlobalKey)> _mount(
 }
 
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      'packages/shadcn_flutter/RadixIcons':
-          'packages/shadcn_flutter/lib/icons/RadixIcons.otf',
-      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
-      'JetBrains Mono': 'assets/fonts/JetBrainsMono-Regular.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(
+    () => loadCaptureFonts(
+      fonts: const [
+        geistSans,
+        lucideIcons,
+        radixIcons,
+        cascadiaMono,
+        jetBrainsMono,
+      ],
+    ),
+  );
 
   tearDown(() {
     Get.reset();
@@ -678,7 +646,7 @@ void main() {
         isTrue,
       );
       if (platform == TargetPlatform.macOS) {
-        await _capture(tester, captureKey, 'ssh-tools-status-quick');
+        await captureWidget(tester, captureKey, 'ssh-tools-status-quick');
       }
       await _toolKey(tester, AppShortcut.quickCommands, platform);
       expect(field('quick-commands-search'), findsNothing);
@@ -834,7 +802,7 @@ void main() {
     await tester.tap(_button('toolbar-more'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
-    await _capture(tester, captureKey, 'ssh-tools-more');
+    await captureWidget(tester, captureKey, 'ssh-tools-more');
     await tester.tap(find.widgetWithText(shadcn.MenuButton, '定时任务'.tr));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('crontab-close')), findsOneWidget);
@@ -966,7 +934,7 @@ void main() {
       expect(source.cronReads, 1);
       expect(engine.sessions, hasLength(1));
       expect(find.text('/opt/scripts/backup.sh'), findsOneWidget);
-      await _capture(tester, captureKey, 'crontab-panel-$locale');
+      await captureWidget(tester, captureKey, 'crontab-panel-$locale');
       await enter('crontab-search', 'BACKUP');
       expect(find.text('/usr/local/bin/health-check'), findsNothing);
       await enter('crontab-search', '');
@@ -982,7 +950,7 @@ void main() {
         '0 9 * * 1,3,5',
       );
       expect(find.text('2026-12-18 09:00'), findsOneWidget);
-      await _capture(tester, captureKey, 'crontab-weekly-$locale');
+      await captureWidget(tester, captureKey, 'crontab-weekly-$locale');
       await tap('cron-save');
       expect(source.crontab, '${original}0 9 * * 1,3,5 /opt/scripts/sync.sh\n');
       await tap('crontab-edit-7');
@@ -1023,7 +991,7 @@ void main() {
       expect(key('cron-save').hitTestable(), findsOneWidget);
       expect(find.textContaining('09:00–17:45'), findsOneWidget);
       expect(find.text('2026-12-16 11:45'), findsOneWidget);
-      await _capture(tester, captureKey, 'crontab-custom-$locale');
+      await captureWidget(tester, captureKey, 'crontab-custom-$locale');
       await tap('cron-cancel');
       expect(source.cronWrites, 3);
       expect(source.written, isEmpty);
@@ -1097,7 +1065,7 @@ void main() {
       expect(find.text('53'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('network-ports-filter-all')));
       await tester.pumpAndSettle();
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'network-ports-${locale.languageCode}',
@@ -1133,7 +1101,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getSize(panel).width, lessThan(width));
       expect(tester.takeException(), isNull);
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'network-ports-narrow-${locale.languageCode}',
@@ -1233,14 +1201,14 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('docker-details-refresh')));
         await tester.pumpAndSettle();
         expect(source.dockerDetailReads, hasLength(detailReads + 1));
-        await _capture(
+        await captureWidget(
           tester,
           captureKey,
           'docker-${kind.name}-details-${locale.languageCode}',
         );
         await tester.tap(find.byKey(const ValueKey('docker-details-close')));
         await tester.pumpAndSettle();
-        await _capture(
+        await captureWidget(
           tester,
           captureKey,
           'docker-${kind.name}-${locale.languageCode}',
@@ -1261,7 +1229,7 @@ void main() {
         await tester.tap(find.byKey(ValueKey('docker-tab-${kind.name}')));
         await tester.pumpAndSettle();
       }
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-narrow-${locale.languageCode}',
@@ -1317,7 +1285,7 @@ void main() {
     expect(find.byKey(const ValueKey('docker-manager-panel')), findsNothing);
     expect(controller.serverStatusSource(container.id), isNull);
     expect(controller.dockerManagerSource(container.id), isNull);
-    await _capture(tester, captureKey, 'docker-container-terminal-tab');
+    await captureWidget(tester, captureKey, 'docker-container-terminal-tab');
     final connections = engine.sessions.length;
     await tester.tap(_button('split-horizontal'));
     await tester.pumpAndSettle();
@@ -1327,7 +1295,7 @@ void main() {
     expect(engine.sessions.last.dockerShellStarts, [container.dockerTarget]);
     expect(_button('toolbar-status'), findsNothing);
     expect(_button('toolbar-docker'), findsNothing);
-    await _capture(tester, captureKey, 'docker-container-terminal-split');
+    await captureWidget(tester, captureKey, 'docker-container-terminal-split');
     await tester.runAsync(controller.closeActive);
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, hostId);
@@ -1373,7 +1341,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(error.tr), findsOneWidget);
       expect(toast, findsNothing);
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-terminal-failure-${locale.languageCode}',
@@ -1469,7 +1437,7 @@ void main() {
           findsOneWidget,
         );
         if (reason.contains('127')) {
-          await _capture(
+          await captureWidget(
             tester,
             captureKey,
             'docker-terminal-exit-127-${locale.languageCode}',
@@ -1533,7 +1501,7 @@ void main() {
         find.descendant(of: card(unused), matching: find.text('未使用'.tr)),
         findsOneWidget,
       );
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-images-${locale.languageCode}',
@@ -1543,7 +1511,7 @@ void main() {
       expect(engine.imageActions, isEmpty);
       expect(find.text('仅允许删除未被任何容器使用的镜像。'.tr), findsNothing);
       expect(find.text('删除镜像后，再次使用时需要重新拉取或构建。'.tr), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-image-delete-${locale.languageCode}',
@@ -1569,7 +1537,7 @@ void main() {
       expect(find.text('清理镜像'.tr), findsOneWidget);
       expect(find.text('清理范围为当前 Docker 服务，不受搜索条件影响。'.tr), findsOneWidget);
       expect(engine.imageActions, hasLength(1));
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-image-cleanup-${locale.languageCode}',
@@ -1619,7 +1587,7 @@ void main() {
         findsOneWidget,
       );
       expect(engine.imageActions, hasLength(2));
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-image-cleanup-all-${locale.languageCode}',
@@ -1707,7 +1675,7 @@ void main() {
     expect(engine.actions, hasLength(2));
     tester.widget<AppTextFormField>(input).controller.text = resource.name;
     await tester.pumpAndSettle();
-    await _capture(tester, captureKey, 'docker-delete-confirmation');
+    await captureWidget(tester, captureKey, 'docker-delete-confirmation');
     await tester.tap(confirm);
     await tester.pumpAndSettle();
     expect(engine.actions.last.$2, DockerContainerAction.delete);
@@ -1772,7 +1740,7 @@ void main() {
           'ghcr.io/tale/headplane:latest';
       await tester.tap(force);
       await tester.pumpAndSettle();
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'docker-upgrade-${locale.languageCode}',
@@ -2195,7 +2163,7 @@ void main() {
       engine.sessions[i].output.add('rocky@example:~\$ session ${i + 1}\r\n');
     }
     await tester.pumpAndSettle();
-    await _capture(tester, captureKey, 'terminal-nested-split');
+    await captureWidget(tester, captureKey, 'terminal-nested-split');
     expect(tester.takeException(), isNull);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
@@ -2241,7 +2209,7 @@ void main() {
       tester.widget<EditableText>(search).focusNode.hasPrimaryFocus,
       isTrue,
     );
-    await _capture(tester, captureKey, 'terminal-command-history');
+    await captureWidget(tester, captureKey, 'terminal-command-history');
     await tester.enterText(search, 'GIT');
     await tester.pumpAndSettle();
     expect(find.text('pwd'), findsNothing);
@@ -2964,7 +2932,7 @@ void main() {
       );
     }
     await tester.pumpAndSettle();
-    await _capture(tester, captureKey, 'terminal-resize-before');
+    await captureWidget(tester, captureKey, 'terminal-resize-before');
     final before = tester.getRect(_pane(first));
     final dragger = find.byType(shadcn.VerticalResizableDragger);
     expect(dragger, findsOneWidget);
@@ -2989,7 +2957,7 @@ void main() {
         );
       }
     }
-    await _capture(tester, captureKey, 'terminal-resize-dragging');
+    await captureWidget(tester, captureKey, 'terminal-resize-dragging');
     await gesture.up();
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 200));
@@ -3020,7 +2988,7 @@ void main() {
       );
     }
     expect(tester.takeException(), isNull);
-    await _capture(tester, captureKey, 'terminal-resize-after');
+    await captureWidget(tester, captureKey, 'terminal-resize-after');
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
   });
@@ -3066,7 +3034,7 @@ void main() {
       await tester.pumpAndSettle();
       expectPromptsVisible();
     }
-    await _capture(tester, captureKey, 'terminal-short-nested-resize');
+    await captureWidget(tester, captureKey, 'terminal-short-nested-resize');
     expect(tester.takeException(), isNull);
     await tester.runAsync(controller.closeAll);
     await tester.pumpAndSettle();
@@ -3330,7 +3298,7 @@ void main() {
         '服务状态'.tr,
       );
       expect(tester.takeException(), isNull);
-      await _capture(tester, captureKey, 'terminal-status-${mode.name}');
+      await captureWidget(tester, captureKey, 'terminal-status-${mode.name}');
     }
     await settings.updateTerminalAppearance(
       (value) =>
@@ -3402,7 +3370,7 @@ void main() {
       expect(details, findsOneWidget);
       expect(find.text('父进程 PID'.tr), findsOneWidget);
       expect(find.text('1-02:03:04'), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'process-details-${locale.languageCode}',
@@ -3711,7 +3679,7 @@ void main() {
           tester.getTopLeft(find.byKey(const ValueKey('process-card-42'))).dy,
         ),
       );
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'process-manager-${locale.languageCode}',
@@ -3792,7 +3760,7 @@ void main() {
         closeTo(AppTheme.serverStatusMinWidth, 1),
       );
       expect(tester.takeException(), isNull);
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'process-manager-narrow-${locale.languageCode}',
@@ -3831,7 +3799,7 @@ void main() {
         tester.widget<shadcn.DestructiveButton>(confirmation).onPressed,
         isNull,
       );
-      await _capture(
+      await captureWidget(
         tester,
         captureKey,
         'process-terminate-confirmation-${locale.languageCode}',
@@ -3999,7 +3967,11 @@ void main() {
       }
       expect(statusSource.samples, samples + 1);
       expect(engine.sessions.first.samples, 0);
-      await _capture(tester, captureKey, 'status-split-$direction-connecting');
+      await captureWidget(
+        tester,
+        captureKey,
+        'status-split-$direction-connecting',
+      );
       gate.complete();
       await tester.pumpAndSettle();
       expect(controller.activeSession!.phase, SessionPhase.ready);
@@ -4008,7 +3980,11 @@ void main() {
       expect(engine.sessions.last.samples, 0);
       expect(statusSource.samples, samples + 1);
       expect(engine.sessions, hasLength(3));
-      await _capture(tester, captureKey, 'status-split-$direction-connected');
+      await captureWidget(
+        tester,
+        captureKey,
+        'status-split-$direction-connected',
+      );
       await tester.tap(find.byKey(ValueKey('terminal-pane-close-$second')));
       await tester.pumpAndSettle();
       expect(tester.element(details), same(originalElement));

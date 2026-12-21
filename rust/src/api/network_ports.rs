@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
 use std::time::Duration;
 
+use super::port_table::parse_ports;
+pub use super::port_table::{PortSample, PortTable, RowIndexes};
 use super::ssh::{
     defer_sudo_probe, read_only_exec, server_status_command, should_probe_sudo, ReadOnlyExecPolicy,
     SudoProbe,
@@ -36,7 +38,7 @@ fn network_ports_frame(output: &str) -> Option<&str> {
 }
 
 /// 固定只读命令，独立 exec 通道，无 PTY，不读取进程命令行参数。
-pub async fn ssh_read_network_ports(session_id: u32) -> Result<String> {
+pub async fn ssh_read_network_ports(session_id: u32) -> Result<PortSample> {
     let probe = should_probe_sudo(session_id, SudoProbe::Ports);
     let mut command = server_status_command(include_str!("network_ports.sh"));
     if !probe {
@@ -48,10 +50,11 @@ pub async fn ssh_read_network_ports(session_id: u32) -> Result<String> {
             let output = String::from_utf8_lossy(&output);
             let frame = network_ports_frame(&output)
                 .ok_or_else(|| anyhow!("网络端口数据格式无效，请重试"))?;
-            if probe && frame.lines().nth(1) == Some("ACCESS LIMITED") {
+            let sample = parse_ports(frame)?;
+            if probe && sample.limited {
                 defer_sudo_probe(session_id, SudoProbe::Ports);
             }
-            Ok(frame.to_owned())
+            Ok(sample)
         }
         64 => Err(anyhow!("网络端口仅支持 Linux 和 macOS")),
         69 => Err(anyhow!("未找到端口采集工具，请安装 ss 或 lsof")),

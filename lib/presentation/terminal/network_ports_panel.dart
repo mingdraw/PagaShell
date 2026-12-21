@@ -198,7 +198,7 @@ class _NetworkPortsPanelState
                   Expanded(
                     child: entries.isEmpty
                         ? panelMessage(
-                            (loading && !hasData
+                            (controller.search.pending || (loading && !hasData)
                                     ? '正在获取网络端口…'
                                     : error != null && !hasData
                                     ? '可点击刷新重试'

@@ -37,7 +37,7 @@ class _ActionSource implements NetworkPortsSource, ProcessManagerSource {
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() async {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async {
     processReads++;
     return processes;
   }

@@ -27,11 +27,13 @@ class ListeningNetworkPort {
     required this.port,
     required this.addresses,
     required this.processes,
+    this.ownersVerified = false,
   });
   final NetworkPortProtocol protocol;
   final int port;
   final List<NetworkPortAddress> addresses;
   final List<NetworkPortProcess> processes;
+  final bool ownersVerified;
 
   String get identity =>
       '${protocol.name}:$port:${processes.map((p) => '${p.pid}:${p.name}').join(',')}';
@@ -39,6 +41,17 @@ class ListeningNetworkPort {
       term.isEmpty ||
       '$port'.contains(term) ||
       processes.any((p) => p.name.toLowerCase().contains(term));
+}
+
+/// 原生快照已经按协议和端口建立索引，过滤和归属核验无需遍历整个列表。
+abstract interface class IndexedNetworkPorts
+    implements List<ListeningNetworkPort> {
+  bool get missingOwners;
+  Future<List<ListeningNetworkPort>> select(
+    NetworkPortProtocol? protocol,
+    String term,
+  );
+  List<ListeningNetworkPort> group(NetworkPortProtocol protocol, int port);
 }
 
 class NetworkPortsSnapshot {

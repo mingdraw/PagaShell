@@ -9,16 +9,20 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
     task::AbortHandle,
 };
 
 use super::{
     paths::DaemonPaths,
-    protocol::{read_frame, write_frame, ClientRole, IpcError, IpcMessage, IPC_PROTOCOL_VERSION},
+    protocol::{
+        encode_frame, read_frame, write_frame, ClientRole, IpcError, IpcMessage,
+        IPC_PROTOCOL_VERSION,
+    },
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,7 +32,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>>>;
 
 pub(crate) struct IpcClient {
-    tx: mpsc::Sender<IpcMessage>,
+    tx: mpsc::Sender<Vec<u8>>,
     pending: PendingReplies,
     next_id: AtomicU64,
     closed: AtomicBool,
@@ -145,13 +149,16 @@ impl IpcClient {
             _ => bail!("守护进程拒绝了连接或令牌无效"),
         };
 
-        let (tx, mut rx) = mpsc::channel::<IpcMessage>(128);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IpcMessage>(128);
         let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
 
+        let pending_writer = pending.clone();
         let writer_handle = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if write_frame(&mut writer, &msg).await.is_err() {
+            while let Some(frame) = rx.recv().await {
+                if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+                    rx.close();
+                    drain_pending_with_disconnect(&pending_writer);
                     break;
                 }
             }
@@ -216,13 +223,27 @@ impl IpcClient {
     pub(crate) async fn request_with_timeout(
         &self,
         method: &str,
-        params: Value,
+        params: impl Serialize,
         timeout: Duration,
     ) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst) {
             bail!("daemon_disconnected:守护进程连接已关闭");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // RawValue is validated once by the bridge. Pass it through unchanged.
+        #[derive(Serialize)]
+        struct Request<'a, T> {
+            r#type: &'static str,
+            id: u64,
+            method: &'a str,
+            params: T,
+        }
+        let frame = encode_frame(&Request {
+            r#type: "request",
+            id,
+            method,
+            params,
+        })?;
         let (wait_tx, wait_rx) = oneshot::channel();
         {
             self.pending
@@ -237,16 +258,7 @@ impl IpcClient {
                 .remove(&id);
             bail!("daemon_disconnected:守护进程连接已关闭");
         }
-        if self
-            .tx
-            .send(IpcMessage::Request {
-                id,
-                method: method.to_owned(),
-                params,
-            })
-            .await
-            .is_err()
-        {
+        if self.tx.send(frame).await.is_err() {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -277,7 +289,11 @@ impl IpcClient {
             bail!("daemon_disconnected:守护进程连接已关闭");
         }
         self.tx
-            .send(IpcMessage::CallbackReply { id, result, error })
+            .send(encode_frame(&IpcMessage::CallbackReply {
+                id,
+                result,
+                error,
+            })?)
             .await
             .map_err(|_| anyhow!("daemon_disconnected:守护进程连接已关闭"))
     }
@@ -316,6 +332,28 @@ mod tests {
             .await
             .unwrap();
         (client, incoming, server_task)
+    }
+
+    #[tokio::test]
+    async fn oversize_fails_before_queueing_and_does_not_break_the_next_request() {
+        let (client, _incoming, _server) = connect_open_duplex().await;
+        let large = "x".repeat(crate::daemon::protocol::MAX_IPC_FRAME_BYTES);
+        let err = client
+            .request("sync.snapshot", json!({"data":large}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("frame_too_large:"));
+        assert!(client.pending.lock().unwrap().is_empty());
+        let params: &serde_json::value::RawValue =
+            serde_json::from_str(r#"{"nested":[true,1]}"#).unwrap();
+        let err = client
+            .request_with_timeout("daemon.ping", params, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        // This test peer reads frames but deliberately never replies.
+        assert!(err.to_string().starts_with("daemon_timeout:"));
+        assert!(!client.tx.is_closed());
+        assert!(client.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -4,10 +4,15 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import 'app_database.dart';
 
-class DriftKnownHostRepository implements KnownHostRepository {
+class DriftKnownHostRepository
+    implements KnownHostRepository, KnownHostChangeSource {
   DriftKnownHostRepository(this._db);
 
   final AppDatabase _db;
+
+  @override
+  Stream<void> get changes =>
+      _db.tableUpdates(TableUpdateQuery.onTable(_db.knownHosts)).map((_) {});
 
   static String _normalize(String hostname) => hostname.trim().toLowerCase();
 

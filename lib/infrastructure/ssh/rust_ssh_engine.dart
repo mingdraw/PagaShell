@@ -58,13 +58,12 @@ import '../terminal/rust_terminal_frame.dart';
 import '../terminal/rust_terminal_recording.dart';
 import 'docker_parser.dart';
 import 'firewall_parser.dart';
-import 'network_ports_parser.dart';
-import 'process_parser.dart';
 import 'rdp_bitmap_cache.dart';
 import 'rdp_connection_error.dart';
+import 'rust_operation_tables.dart';
+import 'rust_server_status.dart';
 import 'rust_transfer_stream.dart';
 import 'server_profile_parser.dart';
-import 'server_status_parser.dart';
 import 'terminal_directory_query.dart';
 import 'terminal_history_query.dart';
 
@@ -1897,23 +1896,36 @@ class _RustEngineSession
   }
 
   @override
-  Future<ServerStatusSample> readServerStatus() => _guard(() async {
-    if (_closed) throw const SshEngineException('终端已关闭');
-    return parseServerStatus(
-      await rust.sshReadServerStatus(sessionId: _sessionId),
-    );
-  });
+  Future<ServerStatusSample> readServerStatus({ServerStatusSample? previous}) =>
+      _guard(() async {
+        if (_closed) throw const SshEngineException('终端已关闭');
+        final prior = previous is RustServerStatus ? previous : null;
+        return RustServerStatus.fromNative(
+          await rust.sshReadStatusSample(
+            sessionId: _sessionId,
+            previous: prior?.baseline,
+          ),
+          prior,
+        );
+      });
 
   @override
-  Future<ProcessSnapshot> readProcesses() => _guard(() async {
-    if (_closed) throw const SshEngineException('进程管理连接已关闭');
-    return parseProcesses(await rust.sshReadProcesses(sessionId: _sessionId));
-  });
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) =>
+      _guard(() async {
+        if (_closed) throw const SshEngineException('进程管理连接已关闭');
+        final sample = await rust.sshReadProcesses(
+          sessionId: _sessionId,
+          previous: previous is RustProcessSnapshot
+              ? previous.sample.table
+              : null,
+        );
+        return RustProcessSnapshot(sample);
+      });
 
   @override
   Future<NetworkPortsSnapshot> readNetworkPorts() => _guard(() async {
     if (_closed) throw const SshEngineException('网络端口连接已关闭');
-    return parseNetworkPorts(
+    return rustNetworkPorts(
       await network_ports.sshReadNetworkPorts(sessionId: _sessionId),
     );
   });
@@ -2153,13 +2165,12 @@ class _RustEngineSession
   Future<ProcessDetails> readProcessDetails(RemoteProcess process) =>
       _guard(() async {
         if (_closed) throw const SshEngineException('进程管理连接已关闭');
-        return parseProcessDetails(
+        return rustProcessDetails(
           await rust.sshReadProcessDetails(
             sessionId: _sessionId,
             pid: process.pid,
             startedAt: process.startedAt,
           ),
-          process,
         );
       });
 

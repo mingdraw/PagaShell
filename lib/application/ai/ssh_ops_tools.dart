@@ -519,7 +519,7 @@ Map<String, Object?> formatServerStatusSnapshot(
   'system': sample.systemLabel,
   'architecture': sample.architecture,
   'uptimeSeconds': sample.uptimeSeconds,
-  'cpuFraction': sample.measuredCpuFraction,
+  'cpuFraction': sample.cpuFraction,
   'cpuCores': sample.cpuCores.isEmpty ? null : sample.cpuCores.length,
   'cpuNote':
       'null means unavailable from a single sample; do not interpret as zero.',
@@ -722,15 +722,18 @@ Future<({String? error, String? json})> runSshInspectionTool(
       result = profile.toJson();
     case 'get_processes' when source is ProcessManagerSource:
       final snapshot = await (source as ProcessManagerSource).readProcesses();
-      final processes = snapshot.processes.toList();
       final byMemory = args['sort'] == 'memory';
-      processes.sort(
-        (a, b) => byMemory
-            ? b.memoryBytes.compareTo(a.memoryBytes)
-            : b.cpuPercent.compareTo(a.cpuPercent),
-      );
+      final processes = snapshot is IndexedProcessSnapshot
+          ? snapshot
+                .rows(order: byMemory ? ProcessSort.memory : ProcessSort.cpu)
+                .map((row) => row.process)
+          : (snapshot.processes.toList()..sort(
+              (a, b) => byMemory
+                  ? b.memoryBytes.compareTo(a.memoryBytes)
+                  : b.cpuPercent.compareTo(a.cpuPercent),
+            ));
       result = {
-        'total': processes.length,
+        'total': snapshot.processes.length,
         'sort': byMemory ? 'memory' : 'cpu',
         'sampledAtSeconds': snapshot.sampledAtSeconds,
         'processes': [

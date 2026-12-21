@@ -115,21 +115,20 @@ class _McpSshSession extends AgentSshFixture
   }
 
   @override
-  Future<ServerStatusSample> readServerStatus() async =>
-      const ServerStatusSample(
-        system: 'Linux',
-        systemRelease: 'Ubuntu 24.04',
-        architecture: 'x86_64',
-        loadAverage: [0.42, 0.38, 0.31],
-        uptimeSeconds: 7200,
-        cpuTotal: 1000,
-        cpuIdle: 800,
-        memoryTotal: 16 * 1024 * 1024 * 1024,
-        memoryAvailable: 8 * 1024 * 1024 * 1024,
-        filesystems: [],
-        network: {},
-        disks: {},
-      );
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async => const ServerStatusSample(
+    system: 'Linux',
+    systemRelease: 'Ubuntu 24.04',
+    architecture: 'x86_64',
+    loadAverage: [0.42, 0.38, 0.31],
+    uptimeSeconds: 7200,
+    memoryTotal: 16 * 1024 * 1024 * 1024,
+    memoryAvailable: 8 * 1024 * 1024 * 1024,
+    filesystems: [],
+    network: {},
+    disks: {},
+  );
 
   @override
   Future<void> close() async {

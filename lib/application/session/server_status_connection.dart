@@ -73,14 +73,18 @@ class ServerStatusConnection
   }
 
   @override
-  Future<ServerStatusSample> readServerStatus() async {
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async {
     final session = await _getSession();
     if (_closed) throw const SshEngineException('连接已取消');
     try {
       if (session is! ServerStatusSource) {
         throw const SshEngineException('此连接不支持服务状态采集');
       }
-      return await (session as ServerStatusSource).readServerStatus();
+      return await (session as ServerStatusSource).readServerStatus(
+        previous: previous,
+      );
     } on Object {
       if (identical(_session, session)) {
         await _resetConnection(_generation);
@@ -90,14 +94,16 @@ class ServerStatusConnection
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() async {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async {
     final session = await _getSession();
     if (_closed) throw const SshEngineException('连接已取消');
     try {
       if (session is! ProcessManagerSource) {
         throw const SshEngineException('此连接不支持进程管理');
       }
-      return await (session as ProcessManagerSource).readProcesses();
+      return await (session as ProcessManagerSource).readProcesses(
+        previous: previous,
+      );
     } on Object {
       if (identical(_session, session)) {
         await _resetConnection(_generation);

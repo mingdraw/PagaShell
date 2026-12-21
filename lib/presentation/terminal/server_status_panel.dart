@@ -128,13 +128,13 @@ class _ServerStatusPanelState
                 'basic',
                 '基础'.tr,
                 ServerSystemLogo(
-                  system: status.sample.system,
-                  systemRelease: status.sample.systemRelease,
+                  system: status.system,
+                  systemRelease: status.systemRelease,
                 ),
                 [
-                  _fact('系统版本'.tr, status.sample.systemLabel),
-                  _fact('架构'.tr, status.sample.architecture ?? '—'),
-                  _fact('运行时长'.tr, _uptime(status.sample.uptimeSeconds)),
+                  _fact('系统版本'.tr, status.systemLabel),
+                  _fact('架构'.tr, status.architecture ?? '—'),
+                  _fact('运行时长'.tr, _uptime(status.uptimeSeconds)),
                   const SizedBox(height: 4),
                   _loadAverage(status),
                 ],
@@ -193,10 +193,10 @@ class _ServerStatusPanelState
                 [
                   _usage(
                     '内存占用'.tr,
-                    status.sample.memoryFraction,
+                    status.memoryFraction,
                     color: AppTheme.serverStatusMemoryColor,
                     detail:
-                        '${_bytes(status.sample.memoryUsed)} / ${_bytes(status.sample.memoryTotal)}',
+                        '${_bytes(status.memoryUsed)} / ${_bytes(status.memoryTotal)}',
                   ),
                   AppTreeExpansion(
                     expanded: _memoryExpanded,
@@ -204,31 +204,25 @@ class _ServerStatusPanelState
                       const SizedBox(height: 14),
                       _usage(
                         'Swap',
-                        status.sample.swapFraction,
+                        status.swapFraction,
                         color: AppTheme.serverStatusMemoryColor,
                         detail:
-                            status.sample.swapTotal == null ||
-                                status.sample.swapUsed == null
+                            status.swapTotal == null || status.swapUsed == null
                             ? '暂无可用数据'.tr
-                            : status.sample.swapTotal == 0
+                            : status.swapTotal == 0
                             ? '未启用 Swap'.tr
-                            : '${_bytes(status.sample.swapUsed!)} / ${_bytes(status.sample.swapTotal!)}',
+                            : '${_bytes(status.swapUsed!)} / ${_bytes(status.swapTotal!)}',
                       ),
                     ],
                   ),
                   ServerStatusTrend(
                     key: const ValueKey('server-status-memory-trend'),
                     series: [
-                      [
-                        for (final item in history)
-                          item.sample.memoryTotal > 0
-                              ? item.sample.memoryFraction
-                              : null,
-                      ],
+                      [for (final item in history) item.memoryFraction],
                     ],
                     colors: [
                       _usageColor(
-                        status.sample.memoryFraction,
+                        status.memoryFraction,
                         AppTheme.serverStatusMemoryColor,
                       ),
                     ],
@@ -249,14 +243,10 @@ class _ServerStatusPanelState
                 ),
               ),
               _card('storage', '硬盘'.tr, const AppIcon(AppIcons.statusDisk), [
-                if (status.sample.storage.isEmpty) _empty(),
-                for (
-                  var index = 0;
-                  index < status.sample.storage.length;
-                  index++
-                ) ...[
+                if (status.storage.isEmpty) _empty(),
+                for (var index = 0; index < status.storage.length; index++) ...[
                   if (index > 0) const SizedBox(height: 16),
-                  _disk(status.sample.storage[index]),
+                  _disk(status.storage[index]),
                 ],
               ]),
               _ioCard(
@@ -284,9 +274,9 @@ class _ServerStatusPanelState
     });
   }
 
-  Widget _loadAverage(ServerStatus status) {
-    final loads = status.sample.loadAverage;
-    final cores = status.sample.cpuCores.length;
+  Widget _loadAverage(ServerStatusSample status) {
+    final loads = status.loadAverage;
+    final cores = status.cpuCores.length;
     const windows = [1, 5, 15];
     double? fraction(int index) => cores > 0 && index < loads.length
         ? (loads[index] / cores).clamp(0, 1).toDouble()
@@ -596,7 +586,7 @@ class _ServerStatusPanelState
     String title,
     AppIcons icon,
     Map<String, IoRate> rates,
-    List<ServerStatus> history,
+    List<ServerStatusPoint> history,
     String readLabel,
     String writeLabel,
   ) {

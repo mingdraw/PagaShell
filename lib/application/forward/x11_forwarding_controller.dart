@@ -81,6 +81,10 @@ class X11ForwardingController extends GetxController {
     daemonRuntimes,
   ], (_) => refresh());
 
+  /// 只把用户配置传回守护进程，避免运行时事件触发下一轮配置同步。
+  Worker watchServiceIds(void Function() refresh) =>
+      ever(_ids, (_) => refresh());
+
   @override
   void onInit() {
     super.onInit();

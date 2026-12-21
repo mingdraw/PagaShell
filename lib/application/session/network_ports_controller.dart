@@ -17,10 +17,14 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
     required this.source,
     super.interval,
     this.timeout = networkPortsQueryTimeout,
-  });
+  }) {
+    _worker = everAll([query, filter], (_) => _updateSearch());
+  }
   final NetworkPortsSource source;
   final Duration timeout;
   final ports = PanelRows<ListeningNetworkPort>();
+  final search = PanelSearch<ListeningNetworkPort>();
+  late final Worker _worker;
   final filter = NetworkPortsFilter.all.obs;
   final actionFailures = <NetworkPortTerminationFailure>[].obs;
   final preparing = <int>{}.obs;
@@ -46,10 +50,16 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
     NetworkPortsSnapshot sample,
     NetworkPortsSnapshot? previous,
   ) {
-    _terminablePorts = _indexTerminablePorts(sample.ports);
-    ports.value = sample.ports;
+    final rows = sample.ports;
+    _terminablePorts = rows is IndexedNetworkPorts
+        ? const {}
+        : _indexTerminablePorts(rows);
+    ports.value = rows;
     limited.value = sample.limited;
-    missingOwners.value = sample.ports.any((port) => port.processes.isEmpty);
+    missingOwners.value = rows is IndexedNetworkPorts
+        ? rows.missingOwners
+        : rows.any((port) => port.processes.isEmpty);
+    _updateSearch();
   }
 
   Future<void> refreshPorts({bool automatic = false}) =>
@@ -67,9 +77,9 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
     final processSource = reader as ProcessManagerSource;
     return (() async {
       final processes = await processSource.readProcesses();
-      final process = processes.processes.firstWhereOrNull(
-        (p) => p.pid == owner.pid,
-      );
+      final process = processes is IndexedProcessSnapshot
+          ? processes.lookup(owner.pid)
+          : processes.processes.firstWhereOrNull((p) => p.pid == owner.pid);
       final current = await source.readNetworkPorts();
       if (!enabled ||
           generation != refreshGeneration ||
@@ -113,12 +123,16 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
   List<ListeningNetworkPort> _samePort(
     Iterable<ListeningNetworkPort> entries,
     ListeningNetworkPort port,
-  ) => entries
-      .where((p) => p.protocol == port.protocol && p.port == port.port)
-      .toList();
+  ) => entries is IndexedNetworkPorts
+      ? entries.group(port.protocol, port.port)
+      : entries
+            .where((p) => p.protocol == port.protocol && p.port == port.port)
+            .toList();
 
   bool canTerminatePort(ListeningNetworkPort port) =>
-      _terminablePorts.contains((port.protocol, port.port));
+      ports.currentRows is IndexedNetworkPorts
+      ? canTerminate && port.ownersVerified
+      : _terminablePorts.contains((port.protocol, port.port));
 
   Set<(NetworkPortProtocol, int)> _indexTerminablePorts(
     List<ListeningNetworkPort> snapshot,
@@ -163,13 +177,37 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
     return owners;
   }
 
+  NetworkPortProtocol? get _selected => switch (filter.value) {
+    NetworkPortsFilter.all => null,
+    NetworkPortsFilter.tcp => NetworkPortProtocol.tcp,
+    NetworkPortsFilter.udp => NetworkPortProtocol.udp,
+  };
+
+  void _updateSearch() {
+    final rows = ports.currentRows;
+    final term = query.value.trim();
+    final selected = _selected;
+    search.update(
+      rows is IndexedNetworkPorts && (term.isNotEmpty || selected != null)
+          ? () => rows.select(selected, term)
+          : null,
+      (cause) => error.value = failureMessage(cause),
+    );
+  }
+
+  @override
+  void onClose() {
+    _worker.dispose();
+    search.dispose();
+    super.onClose();
+  }
+
   List<ListeningNetworkPort> get visiblePorts {
     final term = query.value.trim().toLowerCase();
-    final selected = switch (filter.value) {
-      NetworkPortsFilter.all => null,
-      NetworkPortsFilter.tcp => NetworkPortProtocol.tcp,
-      NetworkPortsFilter.udp => NetworkPortProtocol.udp,
-    };
+    final selected = _selected;
+    if (ports.currentRows case final IndexedNetworkPorts native) {
+      return selected == null && term.isEmpty ? native : search.rows;
+    }
     return ports.filtered(
       term,
       selected == null && term.isEmpty
@@ -187,7 +225,7 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
     if (!enabled || !canTerminatePort(port)) {
       return null;
     }
-    final displayed = _owners(_samePort(ports, port));
+    final displayed = _owners(_samePort(ports.currentRows, port));
     if (displayed.keys.any(
       (pid) => preparing.contains(pid) || terminating.contains(pid),
     )) {
@@ -201,7 +239,10 @@ class NetworkPortsController extends PollingController<NetworkPortsSnapshot>
         final snapshot = await (source as ProcessManagerSource).readProcesses();
         final targets = <RemoteProcess>[];
         final seen = <int>{};
-        for (final process in snapshot.processes) {
+        final candidates = snapshot is IndexedProcessSnapshot
+            ? displayed.keys.map(snapshot.lookup).whereType<RemoteProcess>()
+            : snapshot.processes;
+        for (final process in candidates) {
           if (!displayed.containsKey(process.pid)) continue;
           if (!seen.add(process.pid) ||
               !process.canTerminate ||

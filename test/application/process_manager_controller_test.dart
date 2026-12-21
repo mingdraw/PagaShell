@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/session/operations_controller.dart';
 import 'package:pagashell/application/session/process_manager_controller.dart';
 import 'package:pagashell/domain/ssh/process_manager.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -23,7 +24,7 @@ class _Source implements ProcessManagerSource {
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) {
     final request = Completer<ProcessSnapshot>();
     reads.add(request);
     return request.future;
@@ -38,6 +39,49 @@ class _Source implements ProcessManagerSource {
 }
 
 void main() {
+  test('异步筛选只执行在途和最后一次，清空与关闭后不显示过期结果', () async {
+    final search = PanelSearch<int>();
+    final errors = <Object>[];
+    final first = Completer<List<int>>();
+    final last = Completer<List<int>>();
+    var calls = 0;
+    search.update(() => first.future, errors.add);
+    await Future<void>.delayed(Duration.zero);
+    for (var i = 0; i < 100; i++) {
+      search.update(() async => [++calls], errors.add);
+    }
+    search.update(() => last.future, errors.add);
+    first.complete([1]);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, 0);
+    expect(search.pending, isTrue);
+    expect(search.rows, isEmpty);
+    last.complete([2]);
+    await search.ready;
+    expect(search.rows, [2]);
+    expect(search.pending, isFalse);
+
+    final cleared = Completer<List<int>>();
+    search.update(() => cleared.future, errors.add);
+    await Future<void>.delayed(Duration.zero);
+    search.update(null, errors.add);
+    cleared.complete([3]);
+    await search.ready;
+    expect(search.pending, isFalse);
+    expect(search.rows, isEmpty);
+
+    final closed = Completer<List<int>>();
+    search.update(() => closed.future, errors.add);
+    await Future<void>.delayed(Duration.zero);
+    search.update(() async => [++calls], errors.add);
+    search.dispose();
+    closed.completeError(StateError('closed'));
+    await search.ready;
+    expect(calls, 0);
+    expect(errors, isEmpty);
+    expect(search.rows, isEmpty);
+  });
+
   testWidgets('详情按需读取，隐藏后忽略迟到响应，关闭后不能再查询', (tester) async {
     final source = _Source();
     final controller = ProcessManagerController(source: source);

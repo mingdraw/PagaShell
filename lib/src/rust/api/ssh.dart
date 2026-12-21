@@ -8,9 +8,11 @@ import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'page.dart';
+import 'processes.dart';
+import 'server_status.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `ssh_session_is_alive`, `ssh_start_daemon_x11`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
+// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `ssh_read_server_status`, `ssh_session_is_alive`, `ssh_start_daemon_x11`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferSftp`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_tcpip`, `server_channel_open_x11`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
@@ -206,16 +208,27 @@ void sshTerminalAck({required int sessionId, required int frameId}) => RustLib
     .api
     .crateApiSshSshTerminalAck(sessionId: sessionId, frameId: frameId);
 
-/// 用独立、无 PTY 的 exec 通道执行固定只读采集脚本，不影响交互终端。
-Future<String> sshReadServerStatus({required int sessionId}) =>
-    RustLib.instance.api.crateApiSshSshReadServerStatus(sessionId: sessionId);
+/// Resolve counters and device topology off the UI isolate. A prior sample
+/// from a different SSH connection is discarded even if the host is the same.
+Future<StatusSample> sshReadStatusSample({
+  required int sessionId,
+  StatusBaseline? previous,
+}) => RustLib.instance.api.crateApiSshSshReadStatusSample(
+  sessionId: sessionId,
+  previous: previous,
+);
 
 /// 列举进程，不分配 PTY，也不读取进程的命令行参数。
-Future<String> sshReadProcesses({required int sessionId}) =>
-    RustLib.instance.api.crateApiSshSshReadProcesses(sessionId: sessionId);
+Future<ProcessSample> sshReadProcesses({
+  required int sessionId,
+  ProcessTable? previous,
+}) => RustLib.instance.api.crateApiSshSshReadProcesses(
+  sessionId: sessionId,
+  previous: previous,
+);
 
 /// 按需只读查询单个进程，采集前后核对 PID 与启动时间。
-Future<String> sshReadProcessDetails({
+Future<ProcessInformation> sshReadProcessDetails({
   required int sessionId,
   required int pid,
   required String startedAt,

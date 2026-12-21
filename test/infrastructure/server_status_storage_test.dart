@@ -1,8 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pagashell/infrastructure/ssh/server_status_parser.dart';
 
+import '../support/native_operations.dart';
 import '../support/server_status_fixture.dart';
 
 String _section(String output, String name, String data) => output.replaceFirst(
@@ -10,9 +10,11 @@ String _section(String output, String name, String data) => output.replaceFirst(
   'PAGASHELL_STATUS_$name\n$data\n',
 );
 
-void main() {
-  test('Linux 重复挂载只计一次，缺失拓扑的分区保持独立', () {
-    final sample = parseServerStatus(
+void main() => nativeOperationTests('Rust 服务状态', _tests);
+
+void _tests() {
+  test('Linux 重复挂载只计一次，缺失拓扑的分区保持独立', () async {
+    final sample = await parseServerStatus(
       _section(linuxStatusOutput, 'FILESYSTEMS', '''
 /dev/sda1 1000 500 450 53% /
 /dev/sda1 1000 500 450 53% /var/lib/container
@@ -27,7 +29,7 @@ void main() {
     expect(sample.storage.last.id, 'sdb');
   });
 
-  test('Linux 无 lsblk 时仍利用设备别名合并 mapper 与 dm 挂载', () {
+  test('Linux 无 lsblk 时仍利用设备别名合并 mapper 与 dm 挂载', () async {
     final output = _section(
       _section(
         linuxStatusOutput,
@@ -40,14 +42,14 @@ void main() {
 /dev/dm-0 1000 500 400 56% /bind
 ''',
     );
-    final sample = parseServerStatus(output);
+    final sample = await parseServerStatus(output);
     expect(sample.storage, hasLength(1));
     expect(sample.storage.single.id, 'dm-0');
     expect(sample.storage.single.total, 1000 * 1024);
     expect(sample.storage.single.filesystems, hasLength(2));
   });
 
-  test('Linux 通过 mapper 别名追踪多级设备，将同盘各分区汇总', () {
+  test('Linux 通过 mapper 别名追踪多级设备，将同盘各分区汇总', () async {
     final topology = {
       'blockdevices': [
         {
@@ -84,7 +86,7 @@ void main() {
         },
       ],
     };
-    final sample = parseServerStatus(
+    final sample = await parseServerStatus(
       _section(
         _section(linuxStatusOutput, 'LINUX_STORAGE', jsonEncode(topology)),
         'FILESYSTEMS',
@@ -106,8 +108,8 @@ void main() {
     expect(unmounted.fraction, isNull);
   });
 
-  test('跨盘共享 UUID 组成一个存储组，不能在两块物理盘重复计数', () {
-    final sample = parseServerStatus(
+  test('跨盘共享 UUID 组成一个存储组，不能在两块物理盘重复计数', () async {
+    final sample = await parseServerStatus(
       _section(
         _section(
           linuxStatusOutput,
@@ -144,15 +146,15 @@ void main() {
     expect(sample.storage.single.fraction, .25);
   });
 
-  test('可选拓扑与 Swap 缺失不会丢失 CPU 和内存采样', () {
-    final sample = parseServerStatus(
+  test('可选拓扑与 Swap 缺失不会丢失 CPU 和内存采样', () async {
+    final sample = await parseServerStatus(
       _section(linuxStatusOutput, 'LINUX_STORAGE', 'not json')
           .replaceFirst('SwapTotal: 524288 kB\nSwapFree: 393216 kB\n', '')
           .replaceFirst('x86_64\n', '')
           .replaceFirst('0.50 0.75 1.25 1/100 1000\n', ''),
     );
     expect(sample.memoryTotal, greaterThan(0));
-    expect(sample.cpuTotal, 1000);
+    expect(sample.cpuCores.keys, [0, 1]);
     expect(sample.architecture, isNull);
     expect(sample.loadAverage, isEmpty);
     expect(sample.swapFraction, isNull);
@@ -160,15 +162,15 @@ void main() {
     expect(sample.storage.first.total, sample.filesystems.first.total);
   });
 
-  test('Swap 未启用与字段缺失分别为零和未知，支持 macOS G 单位', () {
-    final linux = parseServerStatus(
+  test('Swap 未启用与字段缺失分别为零和未知，支持 macOS G 单位', () async {
+    final linux = await parseServerStatus(
       linuxStatusOutput
           .replaceFirst('SwapTotal: 524288', 'SwapTotal: 0')
           .replaceFirst('SwapFree: 393216', 'SwapFree: 0'),
     );
     expect(linux.swapTotal, 0);
     expect(linux.swapFraction, 0);
-    final mac = parseServerStatus(
+    final mac = await parseServerStatus(
       _section(
         macStatusOutput,
         'MAC_SWAP',
@@ -178,13 +180,14 @@ void main() {
     expect(mac.swapTotal, 2 * 1024 * 1024 * 1024);
     expect(mac.swapFraction, .25);
     expect(
-      parseServerStatus(_section(macStatusOutput, 'MAC_SWAP', '')).swapFraction,
+      (await parseServerStatus(_section(macStatusOutput, 'MAC_SWAP', '')))
+          .swapFraction,
       isNull,
     );
   });
 
-  test('macOS 排除磁盘镜像，共享容器容量不随挂载数量翻倍', () {
-    final sample = parseServerStatus(
+  test('macOS 排除磁盘镜像，共享容器容量不随挂载数量翻倍', () async {
+    final sample = await parseServerStatus(
       _section(macStatusOutput, 'FILESYSTEMS', '''
 /dev/disk3s1s1 1048576 65536 524288 12% /
 /dev/disk3s2 1048576 400000 524288 43% /System/Volumes/Data
@@ -202,14 +205,14 @@ void main() {
     ]);
   });
 
-  test('macOS diskutil 不可用时保留容量并按系统 APFS 设备去重', () {
+  test('macOS diskutil 不可用时保留容量并按系统 APFS 设备去重', () async {
     var output = _section(macStatusOutput, 'MAC_STORAGE', '');
     output = _section(output, 'MAC_APFS', '');
     output = _section(output, 'FILESYSTEMS', '''
 /dev/disk3s1s1 1000 20 400 5% /
 /dev/disk3s2 1000 500 400 56% /System/Volumes/Data
 ''');
-    final sample = parseServerStatus(output);
+    final sample = await parseServerStatus(output);
     expect(sample.storage, hasLength(1));
     expect(sample.storage.single.total, 1000 * 1024);
     expect(sample.storage.single.used, 600 * 1024);

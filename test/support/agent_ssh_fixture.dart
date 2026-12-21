@@ -172,30 +172,31 @@ class AgentSshFixture extends Fake
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() async => const ProcessSnapshot(
-    sampledAtSeconds: 12,
-    memoryTotal: 4096,
-    processes: [
-      RemoteProcess(
-        pid: 3,
-        user: 'db',
-        name: 'mysqld',
-        startedAt: '',
-        cpuPercent: 5,
-        cpuSeconds: 1,
-        memoryBytes: 200,
-      ),
-      RemoteProcess(
-        pid: 8,
-        user: 'svc',
-        name: 'nginx',
-        startedAt: '',
-        cpuPercent: 15,
-        cpuSeconds: 2,
-        memoryBytes: 100,
-      ),
-    ],
-  );
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async =>
+      const ProcessSnapshot(
+        sampledAtSeconds: 12,
+        memoryTotal: 4096,
+        processes: [
+          RemoteProcess(
+            pid: 3,
+            user: 'db',
+            name: 'mysqld',
+            startedAt: '',
+            cpuPercent: 5,
+            cpuSeconds: 1,
+            memoryBytes: 200,
+          ),
+          RemoteProcess(
+            pid: 8,
+            user: 'svc',
+            name: 'nginx',
+            startedAt: '',
+            cpuPercent: 15,
+            cpuSeconds: 2,
+            memoryBytes: 100,
+          ),
+        ],
+      );
 
   @override
   Future<NetworkPortsSnapshot> readNetworkPorts() async =>

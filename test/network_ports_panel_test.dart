@@ -36,7 +36,7 @@ class _Source implements NetworkPortsSource, ProcessManagerSource {
   @override
   Future<NetworkPortsSnapshot> readNetworkPorts() async => ports;
   @override
-  Future<ProcessSnapshot> readProcesses() async {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async {
     processReads++;
     await lookupGate?.future;
     return processes;

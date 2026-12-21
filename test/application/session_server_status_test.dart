@@ -172,7 +172,7 @@ class _StatusSession extends FakeSftpSession
   }
 
   @override
-  Future<ProcessSnapshot> readProcesses() async {
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async {
     processReads++;
     return processSnapshot();
   }
@@ -184,7 +184,9 @@ class _StatusSession extends FakeSftpSession
   }
 
   @override
-  Future<ServerStatusSample> readServerStatus() async {
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async {
     if (sampleFailure case final failure?) throw failure;
     samples++;
     return statusSample(uptime: 1000 + samples * 3);

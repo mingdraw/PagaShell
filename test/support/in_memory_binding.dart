@@ -74,6 +74,7 @@ import 'in_memory_settings_repository.dart';
 class InMemoryBinding extends Bindings {
   InMemoryBinding({
     SettingsRepository? settingsRepository,
+    this.hostRepository,
     this.sshEngine = const _StubEngine(),
     this.sshKeyGenerator,
     this.localTerminalEngine,
@@ -98,6 +99,7 @@ class InMemoryBinding extends Bindings {
        localFiles = localFiles ?? InMemoryLocalFileRepository();
 
   final SettingsRepository settingsRepository;
+  final HostRepository? hostRepository;
   final DaemonClient? daemon;
   final SshEngine sshEngine;
   final SshKeyGenerator? sshKeyGenerator;
@@ -119,7 +121,8 @@ class InMemoryBinding extends Bindings {
     if (knownHosts case final repository?) {
       Get.put<KnownHostRepository>(repository);
     }
-    final HostRepository hostRepository = InMemoryHostRepository();
+    final HostRepository hostRepository =
+        this.hostRepository ?? InMemoryHostRepository();
     final FolderRepository folderRepository = InMemoryFolderRepository();
     final HostTreeRepository treeRepository = InMemoryHostTreeRepository(
       folders: folderRepository,
@@ -141,8 +144,9 @@ class InMemoryBinding extends Bindings {
             hostRepository: hostRepository,
             gatewayRepository: gatewayRepository,
             identityRepository: identityRepository,
-            secretStore: secretStore,
+            secretStore: this.secretStore,
           );
+    final secretStore = secretSync?.observedStore ?? this.secretStore;
     final gatewayFolders = InMemoryFolderRepository();
     final gatewayTree = InMemoryHostTreeRepository(
       folders: gatewayFolders,

@@ -1,10 +1,6 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -31,6 +27,7 @@ import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/server_status_fixture.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 class _Session extends FakeSftpSession implements ServerStatusSource {
   int samples = 0;
@@ -44,34 +41,38 @@ class _Session extends FakeSftpSession implements ServerStatusSource {
   final List<(int, int)> sizes = [];
 
   @override
-  Future<ServerStatusSample> readServerStatus() async {
+  Future<ServerStatusSample> readServerStatus({
+    ServerStatusSample? previous,
+  }) async {
     samples++;
+    IoRate rate(int scale) => previous == null
+        ? const IoRate(null, null)
+        : IoRate(scale / 3, scale * 2 / 3);
     return statusSample(
       system: system,
       systemRelease:
           systemRelease ??
           (system == 'macOS' ? 'macOS 15.0.1' : 'Ubuntu 24.04 LTS'),
-      measuredCpuFraction: system == 'macOS' ? .6 : null,
+      cpuFraction: system == 'macOS' || previous != null ? .6 : null,
       uptime: 1000 + samples * 3,
-      cpu: 1000 + samples * 100,
-      idle: 800 + samples * 40,
       loadAverage: loadAverage,
       cpuCores: showCpuCores
-          ? {
-              0: CpuCounters(1000 + samples * 100, 800 + samples * 20),
-              1: CpuCounters(1000 + samples * 100, 800 + samples * 70),
-            }
+          ? {0: previous == null ? null : .8, 1: previous == null ? null : .3}
           : const {},
-      read: 4096 + samples * 2048,
-      write: 2048 + samples * 1024,
-      network: networkDevices?.map(
-        (name, scale) =>
-            MapEntry(name, IoCounters(samples * scale, samples * scale * 2)),
-      ),
-      disks: diskDevices?.map(
-        (name, scale) =>
-            MapEntry(name, IoCounters(samples * scale, samples * scale * 2)),
-      ),
+      network:
+          networkDevices?.map((name, scale) => MapEntry(name, rate(scale))) ??
+          {
+            'eth0': previous == null
+                ? const IoRate(null, null)
+                : const IoRate(2048 / 3, 1024 / 3),
+          },
+      disks:
+          diskDevices?.map((name, scale) => MapEntry(name, rate(scale))) ??
+          {
+            'nvme0n1': previous == null
+                ? const IoRate(null, null)
+                : const IoRate(4096 / 3, 2048 / 3),
+          },
       storage: storage,
     );
   }
@@ -82,11 +83,12 @@ class _Session extends FakeSftpSession implements ServerStatusSource {
 
 class _MultiPanelSession extends _Session implements ProcessManagerSource {
   @override
-  Future<ProcessSnapshot> readProcesses() async => const ProcessSnapshot(
-    sampledAtSeconds: 1,
-    memoryTotal: 1024 * 1024 * 1024,
-    processes: [],
-  );
+  Future<ProcessSnapshot> readProcesses({ProcessSnapshot? previous}) async =>
+      const ProcessSnapshot(
+        sampledAtSeconds: 1,
+        memoryTotal: 1024 * 1024 * 1024,
+        processes: [],
+      );
 
   @override
   Future<ProcessDetails> readProcessDetails(RemoteProcess process) async =>
@@ -123,48 +125,12 @@ class _Engine implements SshEngine {
   }
 }
 
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      'packages/shadcn_flutter/RadixIcons':
-          'packages/shadcn_flutter/lib/icons/RadixIcons.otf',
-      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(
+    () => loadCaptureFonts(
+      fonts: const [geistSans, lucideIcons, radixIcons, cascadiaMono],
+    ),
+  );
 
   tearDown(() {
     Get.reset();
@@ -275,7 +241,7 @@ void main() {
       same(state),
     );
     expect(scroll.offset, closeTo(offset, .001));
-    await _capture(tester, capture, 'server-status-resized');
+    await captureWidget(tester, capture, 'server-status-resized');
 
     await tester.dragFrom(tester.getCenter(dragger), const Offset(200, 0));
     await tester.pumpAndSettle();
@@ -386,7 +352,7 @@ void main() {
     expect(tester.getSize(terminal).width, lessThan(fullWidth));
     expect(tester.state<TerminalViewState>(terminal), same(state));
     expect(tester.takeException(), isNull);
-    await _capture(tester, capture, 'server-status-opening');
+    await captureWidget(tester, capture, 'server-status-opening');
 
     await tester.tap(toggle);
     await tester.pump();
@@ -413,7 +379,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 80));
     expect(tester.getSize(viewport).width, inExclusiveRange(0, preferredWidth));
     expect(tester.getSize(details).width, preferredWidth);
-    await _capture(tester, capture, 'server-status-closing');
+    await captureWidget(tester, capture, 'server-status-closing');
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
     expect(details, findsNothing);
@@ -641,7 +607,7 @@ void main() {
       expect(find.text('128.0 MiB / 512.0 MiB'), findsNothing);
       expect(find.text('CPU 0'), findsNothing);
       expect(find.text('/data with spaces'), findsNothing);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'server-status-load-expanded-${locale.languageCode}-320',
@@ -657,7 +623,7 @@ void main() {
       expect(summary, findsOneWidget);
       expect(find.byKey(const ValueKey('server-status-load-5')), findsNothing);
       expect(find.byKey(const ValueKey('server-status-load-15')), findsNothing);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'server-status-six-cards-${locale.languageCode}-320',
@@ -746,7 +712,7 @@ void main() {
       expect(find.text('8.0 KiB/s'), findsOneWidget);
       expect(find.text('CPU 0'), findsOneWidget);
       expect(find.text('/data with spaces'), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'server-status-io-selected-${locale.languageCode}',
@@ -772,14 +738,14 @@ void main() {
           find.byKey(const ValueKey('server-status-card-basic')),
         );
         await tester.pumpAndSettle();
-        await _capture(
+        await captureWidget(
           tester,
           capture,
           'server-status-cards-${locale.languageCode}-${width.toInt()}-top',
         );
         await tester.ensureVisible(disks);
         await tester.pumpAndSettle();
-        await _capture(
+        await captureWidget(
           tester,
           capture,
           'server-status-cards-${locale.languageCode}-${width.toInt()}-io',
@@ -788,7 +754,7 @@ void main() {
         await tester.pumpAndSettle();
         checkPopupWidth(network, 'network');
         expect(find.text('ens192').last.hitTestable(), findsOneWidget);
-        await _capture(
+        await captureWidget(
           tester,
           capture,
           'server-status-cards-${locale.languageCode}-${width.toInt()}-select',
@@ -890,7 +856,7 @@ void main() {
         tester.getRect(toolbar).bottom,
         lessThanOrEqualTo(tester.getRect(find.byType(TerminalView)).top),
       );
-      await _capture(
+      await captureWidget(
         tester,
         key,
         'server-status-collapsed-${locale.languageCode}-1280',
@@ -934,7 +900,11 @@ void main() {
       await tester.pump();
       expect(source.samples, 2);
       expect(find.text('60.0%'), findsOneWidget);
-      await _capture(tester, key, 'server-status-${locale.languageCode}-1280');
+      await captureWidget(
+        tester,
+        key,
+        'server-status-${locale.languageCode}-1280',
+      );
       expect(find.text('CPU 0'), findsNothing);
       await tester.tap(findAppIconButton('展开 CPU 核心'.tr));
       await tester.pumpAndSettle();
@@ -944,7 +914,7 @@ void main() {
       expect(find.text('30.0%'), findsOneWidget);
       expect(find.text('60.0%'), findsOneWidget);
       expect(tester.takeException(), isNull);
-      await _capture(
+      await captureWidget(
         tester,
         key,
         'server-status-cpu-cores-${locale.languageCode}-1280',
@@ -961,7 +931,7 @@ void main() {
       expect(find.byKey(const ValueKey('server-status-details')), findsNothing);
       expect(toolbarToggle, findsOneWidget);
       expect(floatingToggle, findsNothing);
-      await _capture(
+      await captureWidget(
         tester,
         key,
         'server-status-collapsed-after-${locale.languageCode}-1280',
@@ -990,7 +960,7 @@ void main() {
       expect(find.text('Macintosh HD'), findsOneWidget);
       expect(find.text('/'), findsNothing);
       expect(find.text('60.0%'), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         key,
         'server-status-macos-${locale.languageCode}-1280',
@@ -1000,13 +970,21 @@ void main() {
       tester.view.physicalSize = const Size(1000, 680);
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      await _capture(tester, key, 'server-status-${locale.languageCode}-1000');
+      await captureWidget(
+        tester,
+        key,
+        'server-status-${locale.languageCode}-1000',
+      );
       tester.view.physicalSize = const Size(640, 600);
       await tester.pumpAndSettle();
       expect(toolbarToggle, findsOneWidget);
       expect(floatingToggle, findsNothing);
       expect(find.byKey(const ValueKey('server-status-details')), findsNothing);
-      await _capture(tester, key, 'server-status-${locale.languageCode}-640');
+      await captureWidget(
+        tester,
+        key,
+        'server-status-${locale.languageCode}-640',
+      );
       tester.view.physicalSize = const Size(640, 360);
       await tester.pumpAndSettle();
       final before = source.samples;
