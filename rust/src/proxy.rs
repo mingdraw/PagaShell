@@ -2177,6 +2177,24 @@ pub(crate) async fn start_multi(
     spawn_proxy_listeners(ports, Arc::new(router), None).await
 }
 
+#[cfg(test)]
+pub(crate) fn validate_multi_config_json_for_test(json: &str) -> Result<()> {
+    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    validate_tun_addresses(&config)?;
+    let _ = collect_ports(&config)?;
+    let local_ports: HashSet<u16> = [config.http_port, config.https_port, config.socks5_port]
+        .into_iter()
+        .filter(|&p| p > 0)
+        .collect();
+    let _ = UpstreamRouter::parse(config.upstream, &local_ports)?;
+    for entry in config.gateways {
+        for rule in entry.rules {
+            let _ = Rule::parse(rule)?;
+        }
+    }
+    Ok(())
+}
+
 fn spawn(
     tracker: &TaskTracker,
     token: &CancellationToken,

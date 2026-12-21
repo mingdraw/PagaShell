@@ -9,6 +9,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/settings/app_password_controller.dart';
 import '../components/app_dialog.dart';
+import '../components/app_launch_splash.dart';
 import '../components/app_text_form_field.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
@@ -22,12 +23,16 @@ class AppPasswordGate extends StatefulWidget {
     required this.controller,
     required this.child,
     this.showWindow,
+    this.initialRequiresUnlock,
+    this.preResolvedUnlocked = false,
     super.key,
   });
 
   final AppPasswordController controller;
   final Widget child;
   final VoidCallback? showWindow;
+  final Future<bool>? initialRequiresUnlock;
+  final bool preResolvedUnlocked;
 
   @override
   State<AppPasswordGate> createState() => _AppPasswordGateState();
@@ -37,16 +42,22 @@ class _AppPasswordGateState extends State<AppPasswordGate> {
   bool _open = false;
   bool _checking = true;
   bool _failed = false;
+  bool _contentRevealed = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_check());
+    if (widget.preResolvedUnlocked) {
+      _open = true;
+      _checking = false;
+      return;
+    }
+    unawaited(_check(initialCheck: widget.initialRequiresUnlock));
   }
 
-  Future<void> _check() async {
+  Future<void> _check({Future<bool>? initialCheck}) async {
     try {
-      if (!await widget.controller.requiresUnlock()) {
+      if (!await (initialCheck ?? widget.controller.requiresUnlock())) {
         if (mounted) setState(() => _open = true);
         return;
       }
@@ -75,7 +86,11 @@ class _AppPasswordGateState extends State<AppPasswordGate> {
   @override
   Widget build(BuildContext context) {
     if (_open) return widget.child;
-    if (_checking) return const SizedBox.shrink();
+    if (_checking) return const AppLaunchSplash();
+    if (!_contentRevealed) {
+      _contentRevealed = true;
+      AppLaunchSplash.scheduleRevealContent();
+    }
     return shadcn.ShadcnApp(
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightFor(defaultTargetPlatform),

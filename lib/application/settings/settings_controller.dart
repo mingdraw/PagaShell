@@ -84,10 +84,15 @@ class SettingsController extends GetxController {
   List<String> get sidebarRecentHostIds => _sidebarRecent.value;
   List<String> get recentLocalDirectories => _recentLocalDirectories.value;
 
+  static const defaultTrayIdleExitMinutes = 5;
+  static const trayIdleExitOptions = <int>[0, 1, 5, 15, 30, -1];
+
   final closeTerminalOnDisconnect = false.obs;
   final savingCloseTerminalOnDisconnect = false.obs;
   final minimizeToTrayOnClose = false.obs;
   final savingMinimizeToTrayOnClose = false.obs;
+  final trayIdleExitMinutes = defaultTrayIdleExitMinutes.obs;
+  final savingTrayIdleExitMinutes = false.obs;
   // 加载完成前不开放实验功能，避免短暂覆盖用户已保存的关闭选择。
   final experimentalMosh = false.obs;
   final experimentalRemoteCode = false.obs;
@@ -225,6 +230,11 @@ class SettingsController extends GetxController {
       }, onError: (Object _) {}),
       repository.readMinimizeToTrayOnClose().then<void>((saved) {
         if (!isClosed) minimizeToTrayOnClose.value = saved;
+      }, onError: (Object _) {}),
+      repository.readTrayIdleExitMinutes().then<void>((saved) {
+        if (!isClosed) {
+          trayIdleExitMinutes.value = _normalizeTrayIdleExitMinutes(saved);
+        }
       }, onError: (Object _) {}),
       repository.readExperimentalFeature(ExperimentalFeature.mosh).then<void>((
         saved,
@@ -503,6 +513,12 @@ class SettingsController extends GetxController {
     }
   }
 
+  static int _normalizeTrayIdleExitMinutes(int minutes) {
+    if (trayIdleExitOptions.contains(minutes)) return minutes;
+    if (minutes < 0) return -1;
+    return defaultTrayIdleExitMinutes;
+  }
+
   Future<void> setMinimizeToTrayOnClose(bool enabled) async {
     if (isClosed || savingMinimizeToTrayOnClose.value) return;
     savingMinimizeToTrayOnClose.value = true;
@@ -513,6 +529,20 @@ class SettingsController extends GetxController {
       if (!isClosed) minimizeToTrayOnClose.value = enabled;
     } finally {
       if (!isClosed) savingMinimizeToTrayOnClose.value = false;
+    }
+  }
+
+  Future<void> setTrayIdleExitMinutes(int minutes) async {
+    final normalized = _normalizeTrayIdleExitMinutes(minutes);
+    if (isClosed || savingTrayIdleExitMinutes.value) return;
+    savingTrayIdleExitMinutes.value = true;
+    try {
+      await ready;
+      if (isClosed || trayIdleExitMinutes.value == normalized) return;
+      await _repository.saveTrayIdleExitMinutes(normalized);
+      if (!isClosed) trayIdleExitMinutes.value = normalized;
+    } finally {
+      if (!isClosed) savingTrayIdleExitMinutes.value = false;
     }
   }
 

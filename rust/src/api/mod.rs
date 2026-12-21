@@ -2,6 +2,7 @@ pub mod agent_ops;
 pub mod app_password;
 pub mod cast;
 pub mod crontab;
+pub mod daemon;
 pub mod desktop;
 pub mod docker;
 pub mod firewall;

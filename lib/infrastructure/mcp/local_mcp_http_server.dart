@@ -46,7 +46,7 @@ class LocalMcpServerFactory implements McpServerFactory {
 
   void _checkToken(String token, [_LocalMcpServerHandle? current]) {
     if (token.isEmpty ||
-        _routes.any((r) => r != current && r._token == token)) {
+        _routes.any((r) => !r._closed && r != current && r._token == token)) {
       throw const McpServerException('MCP 令牌无效或重复，请重置令牌');
     }
   }
@@ -69,22 +69,22 @@ class LocalMcpServerFactory implements McpServerFactory {
   });
 
   @override
-  Future<void> changePort(int port, Future<void> Function() save) =>
-      _serialize(() async {
-        final previous = _server;
-        if (previous == null || previous.port == port) return save();
-        final next = await _bind(port);
-        try {
-          await save();
-        } on Object {
-          await next.close(force: true);
-          rethrow;
-        }
-        _listen(next);
-        final closing = [for (final route in _routes) route._clearSessions()];
-        await previous.close(force: true);
-        await Future.wait(closing);
-      });
+  Future<void> changePort(int port, Future<void> Function() save) => _serialize(
+    () async {
+      final previous = _server;
+      if (previous == null || previous.port == port) return save();
+      final next = await _bind(port);
+      try {
+        await save();
+      } on Object {
+        await next.close(force: true);
+        rethrow;
+      }
+      _listen(next);
+      await Future.wait([for (final route in _routes) route._clearSessions()]);
+      await previous.close(force: true);
+    },
+  );
 
   Future<void> _remove(_LocalMcpServerHandle route) => _serialize(() async {
     _routes.remove(route);
@@ -132,16 +132,47 @@ class _McpSession implements McpToolSession {
 class _SseListener {
   _SseListener(this.response, this.keepalive);
 
+  static const _closeTimeout = Duration(seconds: 2);
+
   final HttpResponse response;
   final Timer keepalive;
   bool closed = false;
+  Future<void> _pending = Future<void>.value();
+  Future<void>? _closing;
 
-  Future<void> close() async {
-    if (closed) return;
+  Future<bool> send(List<int> bytes) {
+    if (closed) return Future<bool>.value(false);
+    final task = _pending.then((_) async {
+      if (closed) return false;
+      try {
+        response.add(bytes);
+        await response.flush();
+        return true;
+      } on Object {
+        return false;
+      }
+    });
+    _pending = task.then<void>((_) {});
+    return task;
+  }
+
+  Future<void> close() {
+    if (_closing case final pending?) return pending;
     closed = true;
     keepalive.cancel();
+    final task = _doClose();
+    _closing = task;
+    return task;
+  }
+
+  Future<void> _doClose() async {
     try {
-      await response.close();
+      await _pending.timeout(_closeTimeout);
+    } on Object {
+      // 忽略超时的挂起刷新。
+    }
+    try {
+      await response.close().timeout(_closeTimeout);
     } on Object {
       // 忽略已断开的连接关闭错误。
     }
@@ -157,6 +188,7 @@ class _LocalMcpServerHandle implements McpServerHandle {
   final McpServerDelegate _delegate;
   String _token;
   bool _closed = false;
+  Future<void>? _closing;
   int _generation = 0;
   int _inFlightCalls = 0;
   final Map<String, _McpSession> _sessions = {};
@@ -194,22 +226,30 @@ class _LocalMcpServerHandle implements McpServerHandle {
     for (final session in _sessions.values.toList()) {
       for (final listener in session.sseListeners.toList()) {
         if (listener.closed) continue;
-        try {
-          listener.response.add(bytes);
-          unawaited(listener.response.flush().catchError((Object _) {}));
-        } on Object {
-          session.sseListeners.remove(listener);
-          unawaited(listener.close());
-        }
+        unawaited(
+          listener.send(bytes).then((ok) {
+            if (!ok && !listener.closed) {
+              session.sseListeners.remove(listener);
+              unawaited(listener.close());
+            }
+          }),
+        );
       }
     }
   }
 
   @override
-  Future<void> close() async {
-    if (_closed) return;
+  Future<void> close() {
+    if (_closing case final pending?) return pending;
     _closed = true;
-    await Future.wait([_clearSessions(), _owner._remove(this)]);
+    final task = _doClose();
+    _closing = task;
+    return task;
+  }
+
+  Future<void> _doClose() async {
+    await _clearSessions();
+    await _owner._remove(this);
     await _sessionCountController.close();
   }
 
@@ -532,21 +572,23 @@ extension _McpRequests on _LocalMcpServerHandle {
     late final _SseListener listener;
     final keepalive = Timer.periodic(_sseKeepaliveInterval, (_) {
       if (listener.closed || _closed) return;
-      try {
-        response.add(utf8.encode(': keepalive\n\n'));
-        unawaited(response.flush().catchError((Object _) {}));
-      } on Object {
-        session.sseListeners.remove(listener);
-        unawaited(listener.close());
-      }
+      unawaited(
+        listener.send(utf8.encode(': keepalive\n\n')).then((ok) {
+          if (!ok && !listener.closed) {
+            session.sseListeners.remove(listener);
+            unawaited(listener.close());
+          }
+        }),
+      );
     });
     listener = _SseListener(response, keepalive);
     session.sseListeners.add(listener);
 
     try {
-      response.add(utf8.encode(': connected\n\n'));
-      await response.flush();
-      await response.done;
+      final ok = await listener.send(utf8.encode(': connected\n\n'));
+      if (ok) {
+        await response.done;
+      }
     } on Object {
       // 客户端断开 SSE 流。
     } finally {

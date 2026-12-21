@@ -375,6 +375,22 @@ void main() {
       expect(find.text(fx.stub.text), findsOneWidget);
       await tap(tester, 'project-back');
       expect(find.text('demo.rs'), findsOneWidget);
+      await tester.tap(find.text('文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('正文').last);
+      await tester.pumpAndSettle();
+      await tap(tester, 'project-search');
+      final error = find.byKey(const ValueKey('project-inspector-error'));
+      expect(error, findsOneWidget);
+      expect(tester.widget<Text>(error).data, '输入搜索文本');
+      expect(
+        fx.stub.frames.where(
+          (f) =>
+              f['op'] == 'search' &&
+              (f['args'] as ProjectJson)['kind'] == 'text',
+        ),
+        isEmpty,
+      );
       await fx.workspace.disconnect(p.id);
       await tester.pumpAndSettle();
       expect(find.text('demo.rs'), findsNothing);

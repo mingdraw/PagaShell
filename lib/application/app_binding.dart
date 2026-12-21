@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get/get.dart';
 
+import '../domain/daemon/daemon_client.dart';
 import '../domain/entities/sidebar_state.dart';
 import '../domain/rdp/rdp_clipboard.dart';
 import '../domain/repositories/folder_repository.dart';
@@ -19,6 +20,7 @@ import '../domain/ssh/ssh_engine.dart';
 import '../domain/tray/system_tray.dart';
 import '../domain/vault/secret_store.dart';
 import '../domain/window/app_window.dart';
+import '../infrastructure/daemon/daemon_system_tray.dart';
 import '../infrastructure/db/app_database.dart';
 import '../infrastructure/db/drift_agent_conversation_repository.dart';
 import '../infrastructure/db/drift_ai_settings_repository.dart';
@@ -55,6 +57,7 @@ import 'ai/agent_controller.dart';
 import 'ai/ai_settings_controller.dart';
 import 'ai/remote_code_tools.dart';
 import 'configuration/configuration_transfer.dart';
+import 'daemon/daemon_sync_service.dart';
 import 'folders/folder_controller.dart';
 import 'forward/global_port_forward_controller.dart';
 import 'forward/x11_forwarding_controller.dart';
@@ -85,9 +88,10 @@ import 'updates/app_update_controller.dart';
 /// macOS 凭据存加密保险库、主密钥存钥匙串；其他平台使用系统安全存储。
 /// 控制器一律构造函数注入，不在内部调用 Get.find，保证可脱离容器单测。
 class AppBinding extends Bindings {
-  AppBinding({this.localHomeDirectory});
+  AppBinding({this.localHomeDirectory, this.daemonClient});
 
   final String? localHomeDirectory;
+  final DaemonClient? daemonClient;
 
   // Traditional login keychain also works for ad hoc signed macOS builds.
   static const _keychain = SecureSecretStore(
@@ -96,14 +100,17 @@ class AppBinding extends Bindings {
     ),
   );
 
-  AppPasswordController bindAppPassword() => Get.put(
-    AppPasswordController(
-      store: _keychain,
-      derive: password.createAppPassword,
-      verify: password.verifyAppPassword,
-    ),
-    permanent: true,
-  );
+  static AppPasswordController createAppPasswordController() =>
+      AppPasswordController(
+        store: _keychain,
+        derive: password.createAppPassword,
+        verify: password.verifyAppPassword,
+      );
+
+  AppPasswordController bindAppPassword() =>
+      Get.isRegistered<AppPasswordController>()
+      ? Get.find<AppPasswordController>()
+      : Get.put(createAppPasswordController(), permanent: true);
 
   AppDatabase createDatabase() => AppDatabase();
 
@@ -140,6 +147,17 @@ class AppBinding extends Bindings {
     // 授权 + 开发者证书签名，否则写入报 -34018（A required entitlement isn't
     // present）。改用传统 login keychain：无需特殊授权，密文仍由系统钥匙串加密。
     final secretStore = createSecretStore();
+    // Register SettingsController before IdentityController so its initial
+    // snapshot query enters Drift's SQLite executor first.
+    final settings = Get.put<SettingsController>(
+      SettingsController(
+        repository: settingsRepository,
+        secretStore: secretStore,
+        systemFontProvider: const NativeSystemFontProvider(),
+        rdpDefaults: RustRdpEngine.startupPreferences,
+      ),
+      permanent: true,
+    );
     final sshEngine = RustSshEngine(
       readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
     );
@@ -156,15 +174,6 @@ class AppBinding extends Bindings {
     );
     final transfers = Get.put<TransferController>(
       TransferController(),
-      permanent: true,
-    );
-    final settings = Get.put<SettingsController>(
-      SettingsController(
-        repository: settingsRepository,
-        secretStore: secretStore,
-        systemFontProvider: const NativeSystemFontProvider(),
-        rdpDefaults: RustRdpEngine.startupPreferences,
-      ),
       permanent: true,
     );
     final proxyTun = DesktopProxyTun.forCurrentPlatform(
@@ -199,9 +208,22 @@ class AppBinding extends Bindings {
       permanent: true,
     );
 
+    final daemon = daemonClient;
+    if (daemon != null) {
+      Get.put<DaemonClient>(daemon, permanent: true);
+    }
     final gatewayRepository = DriftHostRepository(db, gateways: true);
     final gatewayFolders = DriftFolderRepository(db, gateways: true);
     final gatewayTree = DriftHostTreeRepository(db, gateways: true);
+    final secretSync = daemon == null
+        ? null
+        : DaemonSecretSync(
+            daemon: daemon,
+            hostRepository: hostRepository,
+            gatewayRepository: gatewayRepository,
+            identityRepository: identityRepository,
+            secretStore: secretStore,
+          );
     Get.put<ConfigurationTransfer>(
       ConfigurationTransfer(
         repository: DriftConfigurationRepository(db, secretStore),
@@ -227,17 +249,19 @@ class AppBinding extends Bindings {
         knownHosts: knownHosts,
         systemProxy: systemProxy,
         proxyTun: proxyTun,
+        daemon: daemon,
+        syncGatewaySecrets: secretSync?.syncGatewaySecrets,
       ),
       permanent: true,
     );
     gateways.checkRemoval = globalProxy.checkGatewayRemoval;
     macHelper?.onInstallationChanged = (state) {
       sessions.networkHelperChanged(state);
-      globalProxy.tunInstallation.value = state;
+      if (daemon == null) globalProxy.tunInstallation.value = state;
     };
     macHelper?.onActionChanged = (action) {
       sessions.networkHelperActionChanged(action);
-      globalProxy.tunInstallationAction.value = action;
+      if (daemon == null) globalProxy.tunInstallationAction.value = action;
     };
     macHelper?.inUse = () =>
         sessions.networkHelperInUse || globalProxy.networkHelperInUse;
@@ -334,6 +358,8 @@ class AppBinding extends Bindings {
         settingsRepository: settingsRepository,
         hosts: hosts,
         knownHosts: knownHosts,
+        daemon: daemon,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
       permanent: true,
     );
@@ -343,6 +369,9 @@ class AppBinding extends Bindings {
         settingsRepository: settingsRepository,
         sessions: sessions,
         hosts: hosts,
+        daemon: daemon,
+        knownHosts: knownHosts,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
       permanent: true,
     );
@@ -419,6 +448,7 @@ class AppBinding extends Bindings {
         identities: identities,
         knownHosts: knownHosts,
         serverFactory: LocalMcpServerFactory(),
+        daemon: daemon,
       ),
       permanent: true,
     );
@@ -436,6 +466,9 @@ class AppBinding extends Bindings {
         repository: DriftCodeProjectRepository(db),
         secrets: secretStore,
         mcp: mcpServer,
+        daemon: daemon,
+        knownHosts: knownHosts,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
       permanent: true,
     );
@@ -451,9 +484,11 @@ class AppBinding extends Bindings {
       ),
       fenix: true,
     );
-    final SystemTray systemTray = NativeSystemTray();
+    final SystemTray systemTray = daemon != null
+        ? DaemonSystemTray(daemon)
+        : NativeSystemTray();
     Get.put<SystemTray>(systemTray, permanent: true);
-    Get.put<SystemTrayController>(
+    final systemTrayController = Get.put<SystemTrayController>(
       SystemTrayController(
         tray: systemTray,
         settings: settings,
@@ -466,5 +501,31 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    if (daemon != null && secretSync != null) {
+      Get.put<DaemonSyncService>(
+        DaemonSyncService(
+          daemon: daemon,
+          hostRepository: hostRepository,
+          gatewayRepository: gatewayRepository,
+          identityRepository: identityRepository,
+          knownHosts: knownHosts,
+          settingsRepository: settingsRepository,
+          secretSync: secretSync,
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          settings: settings,
+          aiSettings: aiSettings,
+          sessions: sessions,
+          globalForward: globalForward,
+          globalProxy: globalProxy,
+          x11: x11,
+          codeProjects: codeProjects,
+          mcp: mcpServer,
+          tray: systemTrayController,
+        ),
+        permanent: true,
+      );
+    }
   }
 }

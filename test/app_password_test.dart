@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -10,8 +12,15 @@ import 'support/shadcn_test_app.dart';
 
 class _Store extends InMemorySecretStore {
   bool fail = false;
+  int readCount = 0;
+  Completer<String?>? pendingRead;
+
   @override
   Future<String?> read(String ref) {
+    readCount++;
+    if (pendingRead case final pending?) {
+      return pending.future;
+    }
     if (fail) throw StateError('unavailable');
     return super.read(ref);
   }
@@ -111,5 +120,58 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.enabled.value, isTrue);
     expect(find.text('停用主密码'), findsOneWidget);
+  });
+
+  testWidgets(
+    'preResolvedUnlocked mounts child on frame 0 without re-reading store',
+    (tester) async {
+      final store = _Store();
+      final controller = _controller(store);
+      var starts = 0;
+      await tester.pumpWidget(
+        AppPasswordGate(
+          controller: controller,
+          preResolvedUnlocked: true,
+          child: Builder(
+            builder: (_) {
+              starts++;
+              return const SizedBox();
+            },
+          ),
+        ),
+      );
+      expect(starts, 1);
+      expect(store.readCount, 0);
+    },
+  );
+
+  testWidgets('initialRequiresUnlock reuses in-flight check cleanly', (
+    tester,
+  ) async {
+    await tester.runAsync(AppTranslations.load);
+    final store = _Store()..pendingRead = Completer<String?>();
+    final controller = _controller(store);
+    final initialCheck = controller.requiresUnlock();
+    var starts = 0;
+    await tester.pumpWidget(
+      AppPasswordGate(
+        controller: controller,
+        initialRequiresUnlock: initialCheck,
+        child: Builder(
+          builder: (_) {
+            starts++;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    expect(starts, 0);
+    expect(store.readCount, 1);
+
+    store.pendingRead!.complete('a');
+    await tester.pumpAndSettle();
+    expect(starts, 0);
+    expect(store.readCount, 1);
+    expect(find.text('解锁'.tr), findsOneWidget);
   });
 }

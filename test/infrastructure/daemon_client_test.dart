@@ -1,0 +1,318 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:isolate';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/domain/daemon/daemon_client.dart';
+import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
+
+import '../support/in_memory_daemon_client.dart';
+
+void main() {
+  test(
+    'DaemonException parses structured IPC error codes and fallback text',
+    () {
+      final coded = DaemonException.fromErrorMessage(
+        'ui_unavailable: UI 已退入托盘\nstack',
+      );
+      expect(coded.code, 'ui_unavailable');
+      expect(coded.message, 'UI 已退入托盘');
+
+      final generic = DaemonException.fromErrorMessage('unexpected failure');
+      expect(generic.code, 'daemon_error');
+      expect(generic.message, 'unexpected failure');
+    },
+  );
+
+  test('RustDaemonClient parses hello_ok, event, and callback frames', () {
+    final hello = RustDaemonClient.parseIncomingFrame(
+      jsonEncode({
+        'type': 'hello_ok',
+        'pid': 1024,
+        'version': 1,
+        'ui_already_attached': true,
+      }),
+    );
+    expect(hello, isA<DaemonHelloFrame>());
+    final helloInfo = (hello! as DaemonHelloFrame).info;
+    expect(helloInfo.pid, 1024);
+    expect(helloInfo.protocolVersion, 1);
+    expect(helloInfo.uiAlreadyAttached, isTrue);
+
+    final event = RustDaemonClient.parseIncomingFrame(
+      jsonEncode({
+        'type': 'event',
+        'event': 'ui.command',
+        'data': {'action': 'window.show'},
+      }),
+    );
+    expect(event, isA<DaemonEventFrame>());
+    final eventFrame = event! as DaemonEventFrame;
+    expect(eventFrame.event.event, 'ui.command');
+    expect(eventFrame.event.data['action'], 'window.show');
+
+    final callback = RustDaemonClient.parseIncomingFrame(
+      jsonEncode({
+        'type': 'callback',
+        'id': 77,
+        'method': 'project.review',
+        'params': {'tool': 'apply'},
+      }),
+    );
+    expect(callback, isA<DaemonCallbackFrame>());
+    final callbackFrame = callback! as DaemonCallbackFrame;
+    expect(callbackFrame.callback.id, 77);
+    expect(callbackFrame.callback.method, 'project.review');
+    expect(callbackFrame.callback.params['tool'], 'apply');
+  });
+
+  test(
+    'InMemoryDaemonClient records requests, events, and callback replies',
+    () async {
+      final client = InMemoryDaemonClient(
+        onRequest: (method, params) async => {
+          'method': method,
+          'echo': params['v'],
+        },
+      );
+      addTearDown(client.dispose);
+
+      expect(await client.ensureStarted(), 4242);
+      final info = await client.connect();
+      expect(info.pid, 4242);
+
+      final reply = await client.request('daemon.ping', {'v': 'ok'});
+      expect(reply, {'method': 'daemon.ping', 'echo': 'ok'});
+
+      final events = <DaemonEvent>[];
+      final sub = client.events.listen(events.add);
+      addTearDown(sub.cancel);
+      client.emitEvent('ui.focus');
+      await Future<void>.delayed(Duration.zero);
+      expect(events.single.event, 'ui.focus');
+
+      await client.replyCallback(9, result: {'approved': true});
+      expect(client.callbackReplies.single.id, 9);
+      expect(client.callbackReplies.single.result, {'approved': true});
+    },
+  );
+
+  group('RustDaemonClient.disconnect', () {
+    Stream<String> buildFrbLikeStream(
+      ReceivePort receivePort,
+      Object closeSentinel, {
+      void Function()? onClosed,
+    }) {
+      final rawStream = () async* {
+        try {
+          await for (final raw in receivePort) {
+            if (identical(raw, closeSentinel)) break;
+            yield raw as String;
+          }
+        } finally {
+          receivePort.close();
+          onClosed?.call();
+        }
+      }();
+      final controller = StreamController<String>(sync: true);
+      final inner = rawStream.listen(
+        controller.add,
+        onError: controller.addError,
+        onDone: controller.close,
+      );
+      controller
+        ..onPause = inner.pause
+        ..onResume = inner.resume
+        ..onCancel = inner.cancel;
+      return controller.stream;
+    }
+
+    test(
+      'calls daemonDisconnect before cancelling blocked ReceivePort stream',
+      () async {
+        const closeSentinel = Object();
+        final receivePort = ReceivePort();
+        addTearDown(receivePort.close);
+        final streamClosed = Completer<void>();
+        var disconnectCalls = 0;
+
+        final client = RustDaemonClient(
+          connectStreamFn: () => buildFrbLikeStream(
+            receivePort,
+            closeSentinel,
+            onClosed: () {
+              if (!streamClosed.isCompleted) streamClosed.complete();
+            },
+          ),
+          disconnectFn: () async {
+            disconnectCalls++;
+            if (disconnectCalls >= 1) {
+              // Simulate fixed Rust daemon_disconnect() dropping StreamSink<String>.
+              receivePort.sendPort.send(closeSentinel);
+            }
+          },
+          cancelTimeout: const Duration(seconds: 2),
+        );
+        addTearDown(client.dispose);
+
+        final connectFuture = client.connect();
+        receivePort.sendPort.send(
+          jsonEncode({
+            'type': 'hello_ok',
+            'pid': 7788,
+            'version': 1,
+            'ui_already_attached': false,
+          }),
+        );
+        final info = await connectFuture;
+        expect(info.pid, 7788);
+
+        await client.disconnect().timeout(const Duration(milliseconds: 500));
+        expect(disconnectCalls, 1);
+        await streamClosed.future.timeout(const Duration(milliseconds: 200));
+      },
+    );
+
+    test(
+      'completes within cancelTimeout even if underlying stream never closes',
+      () async {
+        const closeSentinel = Object();
+        final receivePort = ReceivePort();
+        addTearDown(receivePort.close);
+        var disconnectCalls = 0;
+
+        final client = RustDaemonClient(
+          connectStreamFn: () => buildFrbLikeStream(receivePort, closeSentinel),
+          disconnectFn: () async {
+            disconnectCalls++;
+          },
+          cancelTimeout: const Duration(milliseconds: 50),
+        );
+        addTearDown(client.dispose);
+
+        final connectFuture = client.connect();
+        receivePort.sendPort.send(
+          jsonEncode({
+            'type': 'hello_ok',
+            'pid': 8899,
+            'version': 1,
+            'ui_already_attached': false,
+          }),
+        );
+        await connectFuture;
+
+        await client.disconnect().timeout(const Duration(milliseconds: 300));
+        expect(disconnectCalls, 1);
+      },
+    );
+
+    test(
+      'tryConnectExisting returns null on failure and info when reachable',
+      () async {
+        final missing = RustDaemonClient(
+          connectStreamFn: () => Stream<String>.error(StateError('no socket')),
+          disconnectFn: () async {},
+        );
+        addTearDown(missing.dispose);
+        expect(await missing.tryConnectExisting(), isNull);
+
+        const closeSentinel = Object();
+        final receivePort = ReceivePort();
+        addTearDown(receivePort.close);
+        final client = RustDaemonClient(
+          connectStreamFn: () => buildFrbLikeStream(receivePort, closeSentinel),
+          disconnectFn: () async {
+            receivePort.sendPort.send(closeSentinel);
+          },
+        );
+        addTearDown(client.dispose);
+
+        final infoFuture = client.tryConnectExisting();
+        receivePort.sendPort.send(
+          jsonEncode({
+            'type': 'hello_ok',
+            'pid': 9001,
+            'version': 1,
+            'ui_already_attached': false,
+          }),
+        );
+        final info = await infoFuture;
+        expect(info?.pid, 9001);
+        expect(info?.uiAlreadyAttached, isFalse);
+      },
+    );
+
+    test(
+      'startAndConnectInBackground gates requests until connected',
+      () async {
+        const closeSentinel = Object();
+        final receivePort = ReceivePort();
+        addTearDown(receivePort.close);
+        final startedGate = Completer<void>();
+        var requestCalls = 0;
+
+        final client = RustDaemonClient(
+          ensureStartedFn: () async {
+            await startedGate.future;
+            return 9002;
+          },
+          connectStreamFn: () {
+            receivePort.sendPort.send(
+              jsonEncode({
+                'type': 'hello_ok',
+                'pid': 9002,
+                'version': 1,
+                'ui_already_attached': false,
+              }),
+            );
+            return buildFrbLikeStream(receivePort, closeSentinel);
+          },
+          requestFn: ({required method, required paramsJson}) async {
+            requestCalls++;
+            return jsonEncode({'ok': true, 'method': method});
+          },
+          disconnectFn: () async {
+            receivePort.sendPort.send(closeSentinel);
+          },
+        );
+        addTearDown(client.dispose);
+
+        client.startAndConnectInBackground();
+        final replyFuture = client.request('ui.attach');
+        await Future<void>.delayed(Duration.zero);
+        expect(requestCalls, 0);
+
+        startedGate.complete();
+        final reply = await replyFuture;
+        expect(requestCalls, 1);
+        expect(reply['method'], 'ui.attach');
+      },
+    );
+
+    test(
+      'disconnect during startAndConnectInBackground aborts before connecting',
+      () async {
+        final startedGate = Completer<void>();
+        var connectCalls = 0;
+        final client = RustDaemonClient(
+          ensureStartedFn: () async {
+            await startedGate.future;
+            return 9003;
+          },
+          connectStreamFn: () {
+            connectCalls++;
+            return const Stream<String>.empty();
+          },
+          disconnectFn: () async {},
+        );
+        addTearDown(client.dispose);
+
+        client.startAndConnectInBackground();
+        await client.disconnect();
+        startedGate.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(connectCalls, 0);
+      },
+    );
+  });
+}

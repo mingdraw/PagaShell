@@ -172,4 +172,33 @@ void main() {
     expect(engine.authenticated, isEmpty);
     expect(await trust.listAll(), isEmpty);
   });
+
+  test('failed manual connect cleans up orphan client unless already held by Agent or MCP', () async {
+    engine.simulateFailure = true;
+    await expectLater(
+      workspace.connect(target),
+      throwsA(
+        isA<ProjectException>().having(
+          (e) => e.code,
+          'code',
+          'ssh_connect_failed',
+        ),
+      ),
+    );
+    expect(workspace.clients, isEmpty);
+
+    final agent = await workspace.forAgent(target);
+    await expectLater(
+      workspace.connect(target),
+      throwsA(
+        isA<ProjectException>().having(
+          (e) => e.code,
+          'code',
+          'ssh_connect_failed',
+        ),
+      ),
+    );
+    expect(workspace.clients[target.id], same(agent));
+    expect(agent.active, isTrue);
+  });
 }

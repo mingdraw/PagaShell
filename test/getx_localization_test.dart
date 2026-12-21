@@ -60,13 +60,26 @@ void main() {
       try {
         await AppTranslations.prepareLocale(AppTranslations.defaultLocale);
         expect(AppTranslations().keys.keys, ['zh_CN']);
+        expect(AppTranslations().keys['zh_CN'], isEmpty);
+        AppTranslations.registerLoaded();
+        Get.locale = AppTranslations.defaultLocale;
+        expect('新建服务'.tr, '新建服务');
+        expect(
+          AppTranslations.error('连接超时: example.test:22'),
+          '连接超时: example.test:22',
+        );
         await AppTranslations.prepareLocale(
           AppTranslations.traditionalChineseLocale,
         );
         AppTranslations.registerLoaded();
         expect(AppTranslations().keys.keys, ['zh_TW', 'zh_CN']);
+        expect(AppTranslations().keys['zh_CN'], isNotEmpty);
         Get.locale = AppTranslations.traditionalChineseLocale;
         expect('新建服务'.tr, '新增服務');
+        expect(
+          AppTranslations.error('连接超时: example.test:22'),
+          '連線超時: example.test:22',
+        );
         Get.locale = const Locale('zh');
         expect('新建服务'.tr, '新建服务');
       } finally {

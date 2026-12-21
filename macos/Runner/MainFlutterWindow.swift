@@ -2,6 +2,7 @@ import CFNetwork
 import Cocoa
 import FlutterMacOS
 import Darwin
+import QuartzCore
 import Security
 import SystemConfiguration
 
@@ -122,18 +123,27 @@ class MainFlutterWindow: NSWindow {
   private let systemProxy = MacSystemProxy()
   private var systemTray: MacSystemTray?
   private var headerMouseDownEvent: NSEvent?
+  private var launchOverlay: MacLaunchOverlayView?
+  private var launchRevealFallback: DispatchWorkItem?
+  private var contentRevealed = false
   private(set) var isHiddenInTray = false
+  private(set) var exitingToDaemon = false
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
+    let launchColor = MacLaunchOverlayView.canvasColor
+    self.backgroundColor = launchColor
+    flutterViewController.backgroundColor = launchColor
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
+    self.center()
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     rdpTextures = MacRdpTextureRegistry(controller: flutterViewController)
 
     super.awakeFromNib()
+    installLaunchOverlay()
 
     let fonts = FlutterMethodChannel(
       name: "pagashell/fonts",
@@ -288,6 +298,16 @@ class MainFlutterWindow: NSWindow {
         result(nil)
         return
       }
+      if call.method == "exitUiToTray" {
+        self?.exitUiToTray()
+        result(nil)
+        return
+      }
+      if call.method == "revealContent" {
+        self?.revealContent()
+        result(nil)
+        return
+      }
       if call.method == "destroyWindow" {
         self?.destroyWindowForExit()
         result(nil)
@@ -390,18 +410,61 @@ class MainFlutterWindow: NSWindow {
   }
 
   func hideWindowToTray() {
+    revealContent()
     isHiddenInTray = true
     orderOut(nil)
     NSApp.setActivationPolicy(.accessory)
   }
 
+  func exitUiToTray() {
+    launchRevealFallback?.cancel()
+    launchRevealFallback = nil
+    exitingToDaemon = true
+    isHiddenInTray = false
+    orderOut(nil)
+    DispatchQueue.main.async {
+      NSApp.terminate(nil)
+    }
+  }
+
   func destroyWindowForExit() {
+    launchRevealFallback?.cancel()
+    launchRevealFallback = nil
     isHiddenInTray = false
     NSApp.setActivationPolicy(.regular)
     cleanupTray()
     DispatchQueue.main.async {
       NSApp.terminate(nil)
     }
+  }
+
+  private func installLaunchOverlay() {
+    guard launchOverlay == nil, let contentView else { return }
+    let overlay = MacLaunchOverlayView(frame: contentView.bounds)
+    overlay.autoresizingMask = [.width, .height]
+    contentView.addSubview(overlay, positioned: .above, relativeTo: nil)
+    launchOverlay = overlay
+    let fallback = DispatchWorkItem { [weak self] in
+      self?.revealContent()
+    }
+    launchRevealFallback = fallback
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: fallback)
+  }
+
+  func revealContent() {
+    launchRevealFallback?.cancel()
+    launchRevealFallback = nil
+    guard !contentRevealed else { return }
+    contentRevealed = true
+    guard let overlay = launchOverlay else { return }
+    launchOverlay = nil
+    NSAnimationContext.runAnimationGroup({ context in
+      context.duration = 0.06
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      overlay.animator().alphaValue = 0
+    }, completionHandler: { [weak overlay] in
+      overlay?.removeFromSuperview()
+    })
   }
 
   func reopenFromDock() {
@@ -680,7 +743,7 @@ private final class MacSystemProxy {
 }
 
 /// macOS 菜单栏系统托盘与后台 App Nap 抑制管理。
-private final class MacSystemTray: NSObject, NSMenuDelegate {
+final class MacSystemTray: NSObject, NSMenuDelegate {
   private static let iconSize = NSSize(width: 22, height: 18)
 
   private final class ServiceBadgeView: NSImageView {
@@ -688,6 +751,7 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
   }
 
   private weak var channel: FlutterMethodChannel?
+  var onMenuItemSelected: ((String) -> Void)?
   private var statusItem: NSStatusItem?
   private weak var serviceBadge: NSImageView?
   private var menu = NSMenu()
@@ -695,11 +759,18 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
   private var pendingItems: [[String: Any]]?
   private var backgroundActivity: NSObjectProtocol?
 
-  init(channel: FlutterMethodChannel) {
-    self.channel = channel
+  override init() {
     super.init()
     menu.autoenablesItems = false
     menu.delegate = self
+  }
+
+  convenience init(channel: FlutterMethodChannel) {
+    self.init()
+    self.channel = channel
+    self.onMenuItemSelected = { [weak channel] id in
+      channel?.invokeMethod("onMenuItemSelected", arguments: ["id": id])
+    }
   }
 
   deinit {
@@ -719,7 +790,7 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
       let tooltip = args["tooltip"] as? String ?? "PagaShell"
       let items = args["items"] as? [[String: Any]] ?? []
       let hasActiveServices = args["hasActiveServices"] as? Bool ?? false
-      update(tooltip: tooltip, items: items, hasActiveServices: hasActiveServices)
+      applyState(tooltip: tooltip, items: items, hasActiveServices: hasActiveServices)
       result(nil)
     case "setBackgroundMode":
       let args = call.arguments as? [String: Any] ?? [:]
@@ -781,7 +852,7 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
     serviceBadge = badge
   }
 
-  private func update(tooltip: String, items: [[String: Any]], hasActiveServices: Bool) {
+  func applyState(tooltip: String, items: [[String: Any]], hasActiveServices: Bool) {
     initialize()
     statusItem?.button?.toolTip = tooltip
     serviceBadge?.isHidden = !hasActiveServices
@@ -840,7 +911,7 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
 
   @objc private func onMenuItemClicked(_ sender: NSMenuItem) {
     guard let id = sender.representedObject as? String, !id.isEmpty else { return }
-    channel?.invokeMethod("onMenuItemSelected", arguments: ["id": id])
+    onMenuItemSelected?(id)
   }
 
   func menuWillOpen(_ menu: NSMenu) {
@@ -859,7 +930,7 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
     }
   }
 
-  private func setBackgroundMode(_ active: Bool) {
+  func setBackgroundMode(_ active: Bool) {
     if active {
       if backgroundActivity == nil {
         backgroundActivity = ProcessInfo.processInfo.beginActivity(
@@ -884,5 +955,101 @@ private final class MacSystemTray: NSObject, NSMenuDelegate {
       statusItem = nil
     }
     menu.removeAllItems()
+  }
+}
+
+private final class MacLaunchOverlayView: NSView {
+  static let canvasColor = NSColor(name: nil) { appearance in
+    let best = appearance.bestMatch(from: [.darkAqua, .aqua])
+    if best == .darkAqua {
+      return NSColor(srgbRed: 14 / 255, green: 16 / 255, blue: 19 / 255, alpha: 1)
+    }
+    return NSColor(srgbRed: 247 / 255, green: 249 / 255, blue: 251 / 255, alpha: 1)
+  }
+
+  private static let titleColor = NSColor(name: nil) { appearance in
+    let best = appearance.bestMatch(from: [.darkAqua, .aqua])
+    if best == .darkAqua {
+      return NSColor(srgbRed: 231 / 255, green: 236 / 255, blue: 242 / 255, alpha: 1)
+    }
+    return NSColor(srgbRed: 20 / 255, green: 24 / 255, blue: 31 / 255, alpha: 1)
+  }
+
+  private static let accentColor = NSColor(name: nil) { appearance in
+    let best = appearance.bestMatch(from: [.darkAqua, .aqua])
+    if best == .darkAqua {
+      return NSColor(srgbRed: 114 / 255, green: 214 / 255, blue: 189 / 255, alpha: 1)
+    }
+    return NSColor(srgbRed: 8 / 255, green: 116 / 255, blue: 102 / 255, alpha: 1)
+  }
+
+  private let accentBar = NSView()
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    setupSubviews()
+    applyAppearance()
+  }
+
+  required init?(coder: NSCoder) {
+    return nil
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    nil
+  }
+
+  override func layout() {
+    super.layout()
+    applyAppearance()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    applyAppearance()
+  }
+
+  private func applyAppearance() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = Self.canvasColor.cgColor
+      accentBar.layer?.backgroundColor = Self.accentColor.cgColor
+    }
+  }
+
+  private func setupSubviews() {
+    let iconView = NSImageView()
+    iconView.image = NSImage(named: NSImage.applicationIconName) ?? NSApp?.applicationIconImage
+    iconView.imageScaling = .scaleProportionallyUpOrDown
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      iconView.widthAnchor.constraint(equalToConstant: 68),
+      iconView.heightAnchor.constraint(equalToConstant: 68),
+    ])
+
+    let titleLabel = NSTextField(labelWithString: "PagaShell")
+    titleLabel.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
+    titleLabel.textColor = Self.titleColor
+    titleLabel.alignment = .center
+
+    accentBar.wantsLayer = true
+    accentBar.layer?.cornerRadius = 1.5
+    accentBar.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      accentBar.widthAnchor.constraint(equalToConstant: 96),
+      accentBar.heightAnchor.constraint(equalToConstant: 3),
+    ])
+
+    let stack = NSStackView(views: [iconView, titleLabel, accentBar])
+    stack.orientation = .vertical
+    stack.alignment = .centerX
+    stack.spacing = 16
+    stack.translatesAutoresizingMaskIntoConstraints = false
+
+    addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+      stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+    ])
   }
 }

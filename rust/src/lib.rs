@@ -1,4 +1,5 @@
 pub mod api;
+pub(crate) mod daemon;
 mod desktop;
 mod desktop_bitmap_cache;
 mod desktop_clipboard;

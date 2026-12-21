@@ -129,9 +129,12 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
     return Obx(() {
       final services = _center.orderedServices;
       final byHost = _center.terminals;
+      final byDaemon = _center.daemonRuntimes;
       final summary = WorkspaceCenter.x11.status();
       final active =
-          _center.hasPending || byHost.values.any((s) => s.x11Active);
+          _center.hasPending ||
+          byHost.values.any((s) => s.x11Active) ||
+          _center.hasActiveDaemonTunnels;
       final display = _center.displayStatus.value ?? X11Status.requesting;
       final ids = {for (final h in services) h.id};
       _keys.removeWhere((k, _) => !ids.contains(k));
@@ -142,6 +145,7 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
             _card(
               host,
               byHost[host.id],
+              byDaemon[host.id],
               index,
               services,
               colors,
@@ -317,6 +321,7 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
   Widget _card(
     Host host,
     Session? session,
+    DaemonX11Runtime? daemon,
     int index,
     List<Host> services,
     shadcn.ColorScheme colors,
@@ -324,9 +329,14 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
   ) {
     final id = host.id;
     final preparing = _center.isPreparing(id);
-    final active = preparing || session?.x11Active == true;
-    final status = preparing ? X11Status.requesting : session?.x11Status;
-    final failed = session?.phase == SessionPhase.failed;
+    final active =
+        preparing || session?.x11Active == true || daemon?.active == true;
+    final status = preparing
+        ? X11Status.requesting
+        : (session?.x11Status ?? daemon?.status);
+    final failed =
+        session?.phase == SessionPhase.failed ||
+        (daemon != null && !daemon.active && daemon.error != null);
     final canReorder = services.length > 1 && _query.isEmpty;
     String? gateway;
     if (host.gatewayId case final gatewayId?
@@ -443,12 +453,22 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
                     if (!compact) ...[const SizedBox(width: 8), actions],
                   ],
                 ),
+                if (daemon?.active == true && daemon?.display != null)
+                  Text(
+                    'DISPLAY=${daemon!.display}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
                 if (failed ||
                     (status != null &&
                         status != X11Status.ready &&
                         status != X11Status.requesting))
                   Text(
-                    failed ? '请在对应终端查看 SSH 连接错误。'.tr : status!.hint,
+                    failed
+                        ? (daemon?.error ?? '请在对应终端查看 SSH 连接错误。'.tr)
+                        : status!.hint,
                     style: const TextStyle(
                       color: StatusColors.failed,
                       fontSize: 12,

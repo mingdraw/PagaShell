@@ -256,8 +256,18 @@ abstract final class AppTheme {
       shadcn.Theme.of(context).brightness == Brightness.dark;
 
   // 仪表盘的操作色来自应用图标的连接线，服务色标和运行状态独立保留。
+  static Color launchAccent(Brightness brightness) =>
+      brightness == Brightness.dark
+      ? const Color(0xFF72D6BD)
+      : const Color(0xFF087466);
+
+  static Color launchCanvas(Brightness brightness) =>
+      brightness == Brightness.dark
+      ? const Color(0xFF0E1013)
+      : const Color(0xFFF7F9FB);
+
   static Color dashboardAccent(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF72D6BD) : const Color(0xFF087466);
+      launchAccent(shadcn.Theme.of(context).brightness);
 
   static Color dashboardTint(BuildContext context, {bool selected = false}) =>
       dashboardAccent(context).withValues(
@@ -267,7 +277,7 @@ abstract final class AppTheme {
       );
 
   static Color dashboardCanvas(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF0E1013) : const Color(0xFFF7F9FB);
+      launchCanvas(shadcn.Theme.of(context).brightness);
 
   // 页头与选中的固定标签相接，交界处使用完全相同的不透明底色。
   static Color dashboardHeader(BuildContext context) =>

@@ -1,9 +1,9 @@
 #include "system_tray.h"
 
-#include <flutter_windows.h>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 
 #include "resource.h"
 
@@ -153,8 +153,25 @@ int ResolveSmallIconMetric(int index, UINT dpi) {
 HICON LoadTrayIcon(HWND hwnd, UINT requested_dpi, bool has_active_services,
                    bool* owns_icon) {
   const HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-  const UINT taskbar_dpi = taskbar ? FlutterDesktopGetDpiForMonitor(
-      MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY)) : 0;
+  UINT taskbar_dpi = 0;
+  if (taskbar != nullptr) {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const HMODULE shcore =
+        LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const auto get_dpi_for_monitor = shcore != nullptr
+        ? reinterpret_cast<GetDpiForMonitorFn>(
+              GetProcAddress(shcore, "GetDpiForMonitor"))
+        : nullptr;
+    if (get_dpi_for_monitor != nullptr) {
+      UINT dpi_x = 0;
+      UINT dpi_y = 0;
+      if (SUCCEEDED(get_dpi_for_monitor(
+              MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY), 0, &dpi_x,
+              &dpi_y))) {
+        taskbar_dpi = dpi_x;
+      }
+    }
+  }
   const UINT dpi = taskbar_dpi > 0 ? taskbar_dpi
                                    : ResolveWindowDpi(hwnd, requested_dpi);
   const int cx = ResolveSmallIconMetric(SM_CXSMICON, dpi);
@@ -191,7 +208,30 @@ WindowsSystemTray::WindowsSystemTray(
     flutter::MethodChannel<flutter::EncodableValue>* channel)
     : hwnd_(hwnd), channel_(channel) {}
 
+WindowsSystemTray::WindowsSystemTray(
+    HWND hwnd,
+    std::function<void()> on_icon_activated,
+    std::function<void(const std::string&)> on_menu_item_selected)
+    : hwnd_(hwnd),
+      on_icon_activated_(std::move(on_icon_activated)),
+      on_menu_item_selected_(std::move(on_menu_item_selected)) {}
+
 WindowsSystemTray::~WindowsSystemTray() { Dispose(); }
+
+void WindowsSystemTray::ApplyState(const std::string& tooltip,
+                                   bool has_active_services,
+                                   std::vector<MenuItem> items) {
+  if (disposed_) return;
+  if (!initialized_) {
+    Initialize();
+  }
+  if (has_active_services_ != has_active_services) {
+    has_active_services_ = has_active_services;
+    ReloadIcon();
+  }
+  UpdateTooltip(tooltip.empty() ? "PagaShell" : tooltip);
+  items_ = std::move(items);
+}
 
 void WindowsSystemTray::Handle(const flutter::MethodCall<Value>& call,
                                std::unique_ptr<Result> result) {
@@ -207,20 +247,13 @@ void WindowsSystemTray::Handle(const flutter::MethodCall<Value>& call,
       result->Error("tray_invalid", "Invalid tray payload");
       return;
     }
-    if (!initialized_) {
-      Initialize();
-    }
-    const bool has_active_services =
-        ReadBool(*args, "hasActiveServices", false);
-    if (has_active_services_ != has_active_services) {
-      has_active_services_ = has_active_services;
-      ReloadIcon();
-    }
-    UpdateTooltip(ReadString(*args, "tooltip", "PagaShell"));
     const auto* raw_items = FindArgument(*args, "items");
     const auto* item_list =
         raw_items ? std::get_if<List>(raw_items) : nullptr;
-    items_ = item_list ? ParseMenuItems(*item_list) : std::vector<MenuItem>{};
+    ApplyState(
+        ReadString(*args, "tooltip", "PagaShell"),
+        ReadBool(*args, "hasActiveServices", false),
+        item_list ? ParseMenuItems(*item_list) : std::vector<MenuItem>{});
     result->Success();
     return;
   }
@@ -351,7 +384,9 @@ std::optional<LRESULT> WindowsSystemTray::HandleMessage(HWND hwnd,
 
   const UINT event = LOWORD(lparam);
   if (event == WM_LBUTTONUP) {
-    if (channel_) {
+    if (on_icon_activated_) {
+      on_icon_activated_();
+    } else if (channel_) {
       channel_->InvokeMethod("onIconActivated", nullptr);
     }
     return 0;
@@ -388,12 +423,15 @@ void WindowsSystemTray::ShowContextMenu() {
   PostMessageW(hwnd, WM_NULL, 0, 0);
   menu_open_ = false;
 
-  if (!disposed_ && channel_ && selected >= 1 &&
-      selected <= command_ids.size()) {
+  if (!disposed_ && selected >= 1 && selected <= command_ids.size()) {
     const std::string& item_id = command_ids[selected - 1];
-    channel_->InvokeMethod(
-        "onMenuItemSelected",
-        std::make_unique<Value>(Map{{Value("id"), Value(item_id)}}));
+    if (on_menu_item_selected_) {
+      on_menu_item_selected_(item_id);
+    } else if (channel_) {
+      channel_->InvokeMethod(
+          "onMenuItemSelected",
+          std::make_unique<Value>(Map{{Value("id"), Value(item_id)}}));
+    }
   }
 }
 
@@ -483,5 +521,7 @@ void WindowsSystemTray::Dispose() {
   icon_ = nullptr;
   owns_icon_ = false;
   channel_ = nullptr;
+  on_icon_activated_ = nullptr;
+  on_menu_item_selected_ = nullptr;
   items_.clear();
 }

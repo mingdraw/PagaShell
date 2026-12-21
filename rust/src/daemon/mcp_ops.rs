@@ -1,0 +1,2789 @@
+//! Daemon-owned Operations MCP service manager, delegate, headless SSH pool, and audit log.
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Result};
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use crate::api::{
+    agent_ops::{
+        run_exec_capture, ssh_read_remote_text, ssh_read_server_profile, ssh_restore_remote_backup,
+        ssh_write_remote_text, RemoteWriteRequest,
+    },
+    docker::{ssh_read_docker_details, ssh_read_docker_resources, DockerResourceKind},
+    network_ports::ssh_read_network_ports,
+    ssh::{
+        sftp_list_dir, ssh_disconnect, ssh_read_processes, ssh_read_server_status,
+        ssh_session_is_alive,
+    },
+};
+
+use super::{
+    ipc_server::DaemonHub,
+    mcp_http::{
+        McpDelegate, McpHttpServer, McpPromptDefinition, McpPromptMessage, McpPromptResult,
+        McpResourceContent, McpResourceDefinition, McpRouteHandle, McpSessionHandle,
+        McpToolDefinition, McpToolResult, DEFAULT_MCP_PORT,
+    },
+    mcp_ops_remote_code::{
+        execute_remote_code_tool, is_remote_code_tool, remote_code_tool_writes, RemoteCodeCache,
+    },
+    mcp_ops_schema::{ops_instructions, ops_list_prompts, ops_list_resources, ops_list_tools},
+    ops_collectors::{
+        docker_resource_summary, parse_docker_details, parse_docker_resources, parse_network_ports,
+        parse_processes, parse_server_profile, parse_server_status_snapshot,
+    },
+    ops_parsers::{
+        apply_text_file_edits, classify_shell_command, clean_ssh_output_text,
+        contains_sensitive_output, find_skill, generate_remote_backup_suffix,
+        has_ssh_control_characters, is_agent_validation_command, is_protected_config,
+        is_valid_agent_command, is_valid_agent_path, scrub_agent_output, truncate_tool_output,
+        unified_diff_between, utf16_len, AgentCommandRisk,
+    },
+    ssh_connect::{build_connect_chain_from_state, connect_chain, ConnectError, HostKeyPolicy},
+    state::{DaemonState, SyncedHost, SyncedUiSession},
+};
+
+const MAX_AUDIT_ENTRIES: usize = 50;
+pub(crate) const OPS_TOKEN_SECRET_KEY: &str = "__daemon.mcp.ops.token";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpAuditEntry {
+    pub timestamp_ms: u64,
+    pub tool_name: String,
+    pub target: Option<String>,
+    pub status: String, // "success" | "denied" | "error"
+    pub duration_ms: u64,
+    pub summary: String,
+}
+
+#[derive(Clone)]
+struct DaemonSshSession {
+    session_id: String,
+    ssh_session_id: u32,
+    host_id: String,
+    name: String,
+    hostname: String,
+    port: u16,
+    username: String,
+    via_gateway: bool,
+}
+
+struct OpsRuntime {
+    port: u16,
+    access_mode: String, // "fullAccess" | "readOnly"
+    remote_code_enabled: bool,
+    status_error: Option<String>,
+    active_clients: usize,
+    route: Option<Arc<McpRouteHandle>>,
+}
+
+impl Default for OpsRuntime {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_MCP_PORT,
+            access_mode: "fullAccess".into(),
+            remote_code_enabled: false,
+            status_error: None,
+            active_clients: 0,
+            route: None,
+        }
+    }
+}
+
+pub(crate) struct OpsMcpManager {
+    hub: Weak<DaemonHub>,
+    http: Arc<McpHttpServer>,
+    op_lock: Mutex<()>,
+    runtime: RwLock<OpsRuntime>,
+    code_generation: AtomicU64,
+    code_cache: Arc<RemoteCodeCache>,
+    audit_logs: Mutex<VecDeque<McpAuditEntry>>,
+    daemon_sessions: Mutex<HashMap<String, DaemonSshSession>>,
+    next_session_seq: AtomicU64,
+    in_flight_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
+    next_exec_seq: AtomicU64,
+}
+
+impl OpsMcpManager {
+    pub(crate) fn new(hub: Weak<DaemonHub>, http: Arc<McpHttpServer>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            http,
+            op_lock: Mutex::new(()),
+            runtime: RwLock::new(OpsRuntime::default()),
+            code_generation: AtomicU64::new(0),
+            code_cache: RemoteCodeCache::new(),
+            audit_logs: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
+            daemon_sessions: Mutex::new(HashMap::new()),
+            next_session_seq: AtomicU64::new(1),
+            in_flight_cancels: std::sync::Mutex::new(HashMap::new()),
+            next_exec_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn hub(&self) -> Option<Arc<DaemonHub>> {
+        self.hub.upgrade()
+    }
+
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        port: u16,
+        token: String,
+        access_mode: Option<String>,
+        remote_code_enabled: Option<bool>,
+    ) -> Result<Value> {
+        let _op = self.op_lock.lock().await;
+        if let Some(mode) = access_mode {
+            let mut rt = self.runtime.write().await;
+            rt.access_mode = normalize_access_mode(&mode);
+        }
+        if let Some(rc) = remote_code_enabled {
+            let mut rt = self.runtime.write().await;
+            rt.remote_code_enabled = rc;
+        }
+        if let Some(hub) = self.hub() {
+            let mut updates = HashMap::new();
+            updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token.clone()));
+            let mut state = hub.state.write().await;
+            state.secrets.apply_updates(updates);
+            state.services.mcp_configured = true;
+            state.services.mcp_port = port;
+        }
+
+        let prev_route = {
+            let mut rt = self.runtime.write().await;
+            rt.status_error = None;
+            rt.route.take()
+        };
+        if let Some(prev) = prev_route {
+            self.invalidate_pending_code_requests();
+            prev.close().await;
+        }
+
+        let delegate = Arc::new(OpsMcpDelegate {
+            manager: self.clone(),
+        });
+        let mgr_weak = Arc::downgrade(self);
+        let on_count = Arc::new(move |count: usize| {
+            if let Some(mgr) = mgr_weak.upgrade() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        mgr.on_active_clients_changed(count).await;
+                    });
+                }
+            }
+        });
+
+        match self
+            .http
+            .register_route(port, token, delegate, on_count)
+            .await
+        {
+            Ok(route) => {
+                let bound = route.port();
+                {
+                    let mut rt = self.runtime.write().await;
+                    rt.port = bound;
+                    rt.active_clients = 0;
+                    rt.status_error = None;
+                    rt.route = Some(route);
+                }
+                self.sync_services_and_emit(true).await;
+                Ok(self.status_snapshot().await)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                {
+                    let mut rt = self.runtime.write().await;
+                    rt.active_clients = 0;
+                    rt.status_error = Some(msg);
+                    rt.route = None;
+                }
+                self.sync_services_and_emit(false).await;
+                bail!("{}", err)
+            }
+        }
+    }
+
+    pub(crate) async fn stop(&self) -> Value {
+        let _op = self.op_lock.lock().await;
+        self.stop_locked().await;
+        self.status_snapshot().await
+    }
+
+    async fn stop_locked(&self) {
+        self.invalidate_pending_code_requests();
+        let route = {
+            let mut rt = self.runtime.write().await;
+            rt.active_clients = 0;
+            rt.status_error = None;
+            rt.route.take()
+        };
+        if let Some(r) = route {
+            r.close().await;
+        }
+        self.close_all_daemon_sessions().await;
+        self.code_cache.clear().await;
+        self.sync_services_and_emit(false).await;
+    }
+
+    pub(crate) async fn change_port(&self, new_port: u16) -> Result<Value> {
+        let _op = self.op_lock.lock().await;
+        match self.http.change_port(new_port).await {
+            Ok(maybe_port) => {
+                let effective = maybe_port.unwrap_or(new_port);
+                {
+                    let mut rt = self.runtime.write().await;
+                    rt.port = effective;
+                    rt.status_error = None;
+                }
+                if let Some(hub) = self.hub() {
+                    hub.state.write().await.services.mcp_port = effective;
+                }
+                let running = self.runtime.read().await.route.is_some();
+                self.sync_services_and_emit(running).await;
+                Ok(self.status_snapshot().await)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                {
+                    let mut rt = self.runtime.write().await;
+                    rt.status_error = Some(msg);
+                }
+                let running = self.runtime.read().await.route.is_some();
+                self.sync_services_and_emit(running).await;
+                bail!("{}", err)
+            }
+        }
+    }
+
+    pub(crate) async fn update_token(&self, token: String) -> Result<Value> {
+        let _op = self.op_lock.lock().await;
+        if let Some(hub) = self.hub() {
+            let mut updates = HashMap::new();
+            updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token.clone()));
+            hub.state.write().await.secrets.apply_updates(updates);
+        }
+        let route = self.runtime.read().await.route.clone();
+        if let Some(r) = route {
+            self.invalidate_pending_code_requests();
+            r.update_token(token).await?;
+        }
+        Ok(self.status_snapshot().await)
+    }
+
+    pub(crate) async fn sync_config(&self, port: u16, access_mode: Option<String>) {
+        let _op = self.op_lock.lock().await;
+        let normalized_mode = access_mode.map(|m| normalize_access_mode(&m));
+        let (effective_port, mode_changed, is_running) = {
+            let mut rt = self.runtime.write().await;
+            let mut mode_changed = false;
+            if let Some(mode) = normalized_mode {
+                if rt.access_mode != mode {
+                    rt.access_mode = mode;
+                    mode_changed = true;
+                }
+            }
+            if rt.route.is_none() && (1024..=65535).contains(&port) {
+                rt.port = port;
+            }
+            (
+                rt.route.as_ref().map_or(rt.port, |r| r.port()),
+                mode_changed,
+                rt.route.is_some(),
+            )
+        };
+        if mode_changed {
+            self.invalidate_pending_code_requests();
+            let route = self.runtime.read().await.route.clone();
+            if let Some(r) = route {
+                r.notify_tools_list_changed().await;
+            }
+        }
+        if let Some(hub) = self.hub() {
+            let mut state = hub.state.write().await;
+            state.services.mcp_configured = true;
+            if !is_running {
+                state.services.mcp_port = effective_port;
+            }
+        }
+    }
+
+    pub(crate) async fn set_access_mode(&self, mode: String) -> Value {
+        let _op = self.op_lock.lock().await;
+        let normalized = normalize_access_mode(&mode);
+        let changed = {
+            let mut rt = self.runtime.write().await;
+            if rt.access_mode == normalized {
+                false
+            } else {
+                rt.access_mode = normalized;
+                true
+            }
+        };
+        if changed {
+            self.invalidate_pending_code_requests();
+            let route = self.runtime.read().await.route.clone();
+            if let Some(r) = route {
+                r.notify_tools_list_changed().await;
+            }
+            let running = self.runtime.read().await.route.is_some();
+            self.sync_services_and_emit(running).await;
+        }
+        self.status_snapshot().await
+    }
+
+    pub(crate) async fn set_remote_code_enabled(&self, enabled: bool) -> Value {
+        let _op = self.op_lock.lock().await;
+        let changed = {
+            let mut rt = self.runtime.write().await;
+            if rt.remote_code_enabled == enabled {
+                false
+            } else {
+                rt.remote_code_enabled = enabled;
+                true
+            }
+        };
+        if changed {
+            self.invalidate_pending_code_requests();
+            self.code_cache.clear().await;
+            let route = self.runtime.read().await.route.clone();
+            if let Some(r) = route {
+                r.notify_tools_list_changed().await;
+            }
+            let running = self.runtime.read().await.route.is_some();
+            self.sync_services_and_emit(running).await;
+        }
+        self.status_snapshot().await
+    }
+
+    pub(crate) async fn clear_audit(&self) -> Value {
+        self.audit_logs.lock().await.clear();
+        let snap = self.status_snapshot().await;
+        if let Some(hub) = self.hub() {
+            hub.send_event_to_ui("mcp.state", snap.clone()).await;
+        }
+        snap
+    }
+
+    pub(crate) async fn handle_tray_toggle(self: &Arc<Self>) -> bool {
+        let (is_running, port, token_opt, access_mode, rc_enabled) = {
+            let rt = self.runtime.read().await;
+            let running = rt.route.is_some();
+            let token_opt = if let Some(hub) = self.hub() {
+                hub.state
+                    .read()
+                    .await
+                    .secrets
+                    .get(OPS_TOKEN_SECRET_KEY)
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            (
+                running,
+                rt.port,
+                token_opt,
+                rt.access_mode.clone(),
+                rt.remote_code_enabled,
+            )
+        };
+
+        if is_running {
+            self.stop().await;
+            if let Some(hub) = self.hub() {
+                hub.send_event_to_ui("mcp.persisted_enabled", json!({ "enabled": false }))
+                    .await;
+            }
+            return true;
+        }
+
+        if let Some(token) = token_opt.filter(|t| !t.is_empty()) {
+            let ok = self
+                .start(port, token, Some(access_mode), Some(rc_enabled))
+                .await
+                .is_ok();
+            if ok {
+                if let Some(hub) = self.hub() {
+                    hub.send_event_to_ui("mcp.persisted_enabled", json!({ "enabled": true }))
+                        .await;
+                }
+            }
+            return true;
+        }
+
+        // Token not yet synced into RAM: caller should launch/focus UI to load from Vault.
+        false
+    }
+
+    pub(crate) async fn status_snapshot(&self) -> Value {
+        let rt = self.runtime.read().await;
+        let running = rt.route.is_some();
+        let port = rt.route.as_ref().map_or(rt.port, |r| r.port());
+        let audits: Vec<McpAuditEntry> = self.audit_logs.lock().await.iter().cloned().collect();
+        json!({
+            "running": running,
+            "port": port,
+            "accessMode": rt.access_mode,
+            "remoteCodeEnabled": rt.remote_code_enabled,
+            "activeClients": rt.active_clients,
+            "statusError": rt.status_error,
+            "auditLogs": audits,
+        })
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let _op = self.op_lock.lock().await;
+        self.stop_locked().await;
+    }
+
+    fn invalidate_pending_code_requests(&self) {
+        self.code_generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self
+            .in_flight_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, tok) in guard.drain() {
+            tok.cancel();
+        }
+    }
+
+    async fn register_cancel(&self) -> (u64, CancellationToken) {
+        let id = self.next_exec_seq.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        self.in_flight_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, token.clone());
+        (id, token)
+    }
+
+    async fn unregister_cancel(&self, id: u64) {
+        self.in_flight_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    async fn on_active_clients_changed(&self, count: usize) {
+        {
+            self.runtime.write().await.active_clients = count;
+        }
+        let running = self.runtime.read().await.route.is_some();
+        self.sync_services_and_emit(running).await;
+    }
+
+    async fn sync_services_and_emit(&self, running: bool) {
+        let (port, active_clients, has_error) = {
+            let rt = self.runtime.read().await;
+            (
+                rt.route.as_ref().map_or(rt.port, |r| r.port()),
+                rt.active_clients,
+                rt.status_error.is_some(),
+            )
+        };
+        if let Some(hub) = self.hub() {
+            {
+                let mut state = hub.state.write().await;
+                state.services.mcp_running = running;
+                state.services.mcp_port = port;
+                state.services.mcp_clients = active_clients;
+                state.services.mcp_has_error = has_error;
+                if running || has_error {
+                    state.services.mcp_configured = true;
+                }
+            }
+            hub.refresh_tray().await;
+            let snap = self.status_snapshot().await;
+            hub.send_event_to_ui("mcp.state", snap).await;
+        }
+    }
+
+    async fn record_audit(
+        &self,
+        tool_name: String,
+        target: Option<String>,
+        status: &str,
+        duration_ms: u64,
+        summary: String,
+    ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let entry = McpAuditEntry {
+            timestamp_ms: now_ms,
+            tool_name,
+            target: target.map(|t| scrub_agent_output(&t)),
+            status: status.to_owned(),
+            duration_ms,
+            summary: scrub_agent_output(&truncate_tool_output(&summary, 160)),
+        };
+        {
+            let mut logs = self.audit_logs.lock().await;
+            logs.push_front(entry.clone());
+            while logs.len() > MAX_AUDIT_ENTRIES {
+                logs.pop_back();
+            }
+        }
+        if let Some(hub) = self.hub() {
+            hub.send_event_to_ui("mcp.audit", serde_json::to_value(entry).unwrap_or_default())
+                .await;
+        }
+    }
+
+    async fn close_all_daemon_sessions(&self) {
+        let drained: Vec<DaemonSshSession> = {
+            let mut guard = self.daemon_sessions.lock().await;
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for sess in drained {
+            let _ = ssh_disconnect(sess.ssh_session_id).await;
+        }
+    }
+
+    async fn live_daemon_sessions(&self) -> Vec<DaemonSshSession> {
+        let snapshot: Vec<DaemonSshSession> = {
+            self.daemon_sessions
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect()
+        };
+        let mut live = Vec::with_capacity(snapshot.len());
+        let mut dead_ids = Vec::new();
+        for s in snapshot {
+            if ssh_session_is_alive(s.ssh_session_id).await {
+                live.push(s);
+            } else {
+                dead_ids.push(s.session_id);
+            }
+        }
+        if !dead_ids.is_empty() {
+            let mut guard = self.daemon_sessions.lock().await;
+            for id in dead_ids {
+                guard.remove(&id);
+            }
+        }
+        live
+    }
+
+    async fn session_summaries(&self) -> Vec<Value> {
+        let rc_enabled = self.runtime.read().await.remote_code_enabled;
+        let ui_sessions = if let Some(hub) = self.hub() {
+            hub.state.read().await.ui_sessions.clone()
+        } else {
+            Vec::new()
+        };
+        let daemon_sessions = self.live_daemon_sessions().await;
+
+        let mut out = Vec::new();
+        for s in ui_sessions {
+            let ready_ops = is_ready_ui_ssh(&s);
+            let mut obj = Map::new();
+            obj.insert("session_id".into(), json!(s.id));
+            obj.insert("host_id".into(), json!(s.host_id));
+            obj.insert("name".into(), json!(s.title));
+            obj.insert("hostname".into(), json!(s.hostname));
+            obj.insert("port".into(), json!(s.port));
+            obj.insert("username".into(), json!(s.username));
+            obj.insert(
+                "protocol".into(),
+                json!(if s.protocol.is_empty() {
+                    if s.is_vnc {
+                        "vnc"
+                    } else {
+                        "ssh"
+                    }
+                } else {
+                    s.protocol.as_str()
+                }),
+            );
+            obj.insert("tab".into(), json!(s.kind));
+            obj.insert("phase".into(), json!(s.phase));
+            obj.insert("viaGateway".into(), json!(s.via_gateway));
+            obj.insert("active".into(), json!(s.active));
+            obj.insert("supportsOps".into(), json!(ready_ops));
+            if rc_enabled {
+                obj.insert(
+                    "supportsRemoteCode".into(),
+                    json!(ready_ops && s.supports_remote_code),
+                );
+            }
+            obj.insert("supportsExec".into(), json!(ready_ops && s.supports_exec));
+            obj.insert(
+                "supportsFileOps".into(),
+                json!(ready_ops && s.supports_file_ops),
+            );
+            out.push(Value::Object(obj));
+        }
+
+        for d in daemon_sessions {
+            let mut obj = Map::new();
+            obj.insert("session_id".into(), json!(d.session_id));
+            obj.insert("host_id".into(), json!(d.host_id));
+            obj.insert("name".into(), json!(d.name));
+            obj.insert("hostname".into(), json!(d.hostname));
+            obj.insert("port".into(), json!(d.port));
+            obj.insert("username".into(), json!(d.username));
+            obj.insert("protocol".into(), json!("ssh"));
+            obj.insert("tab".into(), json!("terminal"));
+            obj.insert("phase".into(), json!("ready"));
+            obj.insert("viaGateway".into(), json!(d.via_gateway));
+            obj.insert("active".into(), json!(false));
+            obj.insert("supportsOps".into(), json!(true));
+            if rc_enabled {
+                obj.insert("supportsRemoteCode".into(), json!(true));
+            }
+            obj.insert("supportsExec".into(), json!(true));
+            obj.insert("supportsFileOps".into(), json!(true));
+            out.push(Value::Object(obj));
+        }
+
+        out
+    }
+
+    async fn host_summaries(&self, query: Option<&str>) -> Vec<Value> {
+        let Some(hub) = self.hub() else {
+            return Vec::new();
+        };
+        let q = query.map(|s| s.trim().to_ascii_lowercase());
+        let daemon_live = self.live_daemon_sessions().await;
+
+        let state = hub.state.read().await;
+        let mut hosts: Vec<&SyncedHost> = state
+            .hosts
+            .values()
+            .filter(|h| h.supports_ssh_channels())
+            .filter(|h| match &q {
+                None => true,
+                Some(term) if term.is_empty() => true,
+                Some(term) => {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        h.name,
+                        h.hostname,
+                        h.username,
+                        h.tags.join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(term)
+                }
+            })
+            .collect();
+        hosts.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut connected: HashMap<String, Vec<String>> = HashMap::new();
+        for s in &state.ui_sessions {
+            if is_ready_ui_ssh(s) {
+                if let Some(hid) = &s.host_id {
+                    connected.entry(hid.clone()).or_default().push(s.id.clone());
+                }
+            }
+        }
+        for d in &daemon_live {
+            connected
+                .entry(d.host_id.clone())
+                .or_default()
+                .push(d.session_id.clone());
+        }
+
+        hosts
+            .into_iter()
+            .map(|h| {
+                let has_creds = h
+                    .has_saved_credentials
+                    .unwrap_or_else(|| has_credentials_in_state(&state, h));
+                let trusted = state.find_known_host("ssh", &h.hostname, h.port).is_some();
+                let conn_ids = connected.get(&h.id).cloned().unwrap_or_default();
+                json!({
+                    "host_id": h.id,
+                    "name": h.name,
+                    "hostname": h.hostname,
+                    "port": h.port,
+                    "username": h.username,
+                    "tags": h.tags,
+                    "viaGateway": h.gateway_id.is_some(),
+                    "hasSavedCredentials": has_creds,
+                    "hostKeyTrusted": trusted,
+                    "connectedSessionIds": conn_ids,
+                })
+            })
+            .collect()
+    }
+
+    async fn resolve_session_target(
+        &self,
+        raw_id: Option<&Value>,
+    ) -> std::result::Result<ResolvedSessionTarget, String> {
+        let daemon_live = self.live_daemon_sessions().await;
+        let ui_sessions = if let Some(hub) = self.hub() {
+            hub.state.read().await.ui_sessions.clone()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(id_str) = raw_id
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ui) = ui_sessions
+                .into_iter()
+                .find(|s| s.id == id_str && is_ready_ui_ssh(s))
+            {
+                let label = format!("{} · {}", ui.title, format_ui_address(&ui));
+                return Ok(ResolvedSessionTarget::Ui {
+                    session_id: ui.id,
+                    label,
+                });
+            }
+            if let Some(d) = daemon_live.into_iter().find(|s| s.session_id == id_str) {
+                let label = format!("{} · {}", d.name, format_daemon_address(&d));
+                return Ok(ResolvedSessionTarget::Daemon { label, session: d });
+            }
+            return Err(format!(
+                "No ready SSH terminal session with session_id \"{id_str}\". Call list_sessions or connect_host first."
+            ));
+        }
+
+        let mut candidates: Vec<ResolvedSessionTarget> = Vec::new();
+        for ui in ui_sessions.into_iter().filter(is_ready_ui_ssh) {
+            let label = format!("{} · {}", ui.title, format_ui_address(&ui));
+            candidates.push(ResolvedSessionTarget::Ui {
+                session_id: ui.id,
+                label,
+            });
+        }
+        for d in daemon_live {
+            let label = format!("{} · {}", d.name, format_daemon_address(&d));
+            candidates.push(ResolvedSessionTarget::Daemon { label, session: d });
+        }
+
+        match candidates.len() {
+            0 => Err("No ready SSH session is currently open. Call list_hosts and connect_host, or open an SSH session in PagaShell first.".into()),
+            1 => Ok(candidates.into_iter().next().unwrap()),
+            _ => {
+                let avail: Vec<String> = candidates
+                    .into_iter()
+                    .map(|c| match c {
+                        ResolvedSessionTarget::Ui { session_id, label } => {
+                            format!("{session_id} ({label})")
+                        }
+                        ResolvedSessionTarget::Daemon { session, .. } => {
+                            format!("{} ({})", session.session_id, session.name)
+                        }
+                    })
+                    .collect();
+                Err(format!(
+                    "Multiple ready SSH sessions are open ({}). Specify session_id explicitly.",
+                    avail.join(", ")
+                ))
+            }
+        }
+    }
+
+    async fn call_tool_inner(
+        self: &Arc<Self>,
+        name: String,
+        arguments: Value,
+        client_session: Option<Arc<McpSessionHandle>>,
+    ) -> McpToolResult {
+        let started = Instant::now();
+
+        let args_map = match arguments {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+
+        let finish = |mgr: Arc<Self>,
+                      tool: String,
+                      target: Option<String>,
+                      res: McpToolResult,
+                      override_status: Option<&'static str>,
+                      note: Option<String>| async move {
+            let status = override_status.unwrap_or(if res.is_error { "error" } else { "success" });
+            let summary = note.unwrap_or_else(|| {
+                if res.is_error {
+                    res.text.clone()
+                } else {
+                    "ok".into()
+                }
+            });
+            mgr.record_audit(
+                tool,
+                target,
+                status,
+                started.elapsed().as_millis() as u64,
+                summary,
+            )
+            .await;
+            res
+        };
+
+        let access_mode = self.runtime.read().await.access_mode.clone();
+        let read_only = access_mode == "readOnly";
+        let rc_enabled = self.runtime.read().await.remote_code_enabled;
+
+        if is_remote_code_tool(&name) {
+            let generation = self.code_generation.load(Ordering::Acquire);
+            let allowed = rc_enabled
+                && client_session.as_ref().is_none_or(|s| s.is_active())
+                && (!remote_code_tool_writes(&name) || !read_only);
+            if !allowed {
+                let reason = if !rc_enabled {
+                    "Remote code development is disabled."
+                } else {
+                    "MCP server is in read-only mode."
+                };
+                return finish(
+                    self.clone(),
+                    name,
+                    None,
+                    McpToolResult {
+                        text: reason.into(),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some("denied"),
+                    Some(reason.into()),
+                )
+                .await;
+            }
+
+            let target = match self
+                .resolve_session_target(args_map.get("session_id"))
+                .await
+            {
+                Ok(t) => t,
+                Err(msg) => {
+                    return finish(
+                        self.clone(),
+                        name,
+                        None,
+                        McpToolResult {
+                            text: msg,
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        None,
+                        Some("SSH session unavailable".into()),
+                    )
+                    .await;
+                }
+            };
+
+            match target {
+                ResolvedSessionTarget::Ui { session_id, label } => {
+                    let target_label = Some(label);
+                    let res = self
+                        .forward_to_ui(
+                            &name,
+                            Value::Object(args_map),
+                            Some(session_id),
+                            client_session,
+                        )
+                        .await;
+                    let note = Some(if res.is_error {
+                        "remote code operation failed".into()
+                    } else {
+                        "ok".into()
+                    });
+                    return finish(self.clone(), name, target_label, res, None, note).await;
+                }
+                ResolvedSessionTarget::Daemon { session, label } => {
+                    let target_label = Some(label);
+                    let (exec_id, exec_cancel) = self.register_cancel().await;
+                    let combined_cancel = if let Some(cs) = &client_session {
+                        let c = exec_cancel.child_token();
+                        let cs_tok = cs.cancelled();
+                        let c_watch = c.clone();
+                        tokio::spawn(async move {
+                            cs_tok.cancelled().await;
+                            c_watch.cancel();
+                        });
+                        c
+                    } else {
+                        exec_cancel.clone()
+                    };
+
+                    let data = execute_remote_code_tool(
+                        &name,
+                        &args_map,
+                        &session.session_id,
+                        session.ssh_session_id,
+                        &self.code_cache,
+                        &combined_cancel,
+                    )
+                    .await;
+                    self.unregister_cancel(exec_id).await;
+
+                    if generation != self.code_generation.load(Ordering::Acquire)
+                        || !self.runtime.read().await.remote_code_enabled
+                        || (remote_code_tool_writes(&name)
+                            && self.runtime.read().await.access_mode == "readOnly")
+                        || client_session.as_ref().is_some_and(|s| !s.is_active())
+                    {
+                        let denied_data = json!({
+                            "session_id": session.session_id,
+                            "error": "disabled_or_disconnected",
+                        });
+                        return finish(
+                            self.clone(),
+                            name,
+                            target_label,
+                            McpToolResult {
+                                text: denied_data.to_string(),
+                                is_error: true,
+                                structured_content: Some(denied_data),
+                            },
+                            Some("denied"),
+                            Some("remote code operation failed".into()),
+                        )
+                        .await;
+                    }
+
+                    let val = Value::Object(data);
+                    let failed = val.get("error").is_some()
+                        || val.get("completionKnown") == Some(&Value::Bool(false));
+                    let override_st = if val.get("error").and_then(Value::as_str)
+                        == Some("disabled_or_disconnected")
+                    {
+                        Some("denied")
+                    } else {
+                        None
+                    };
+                    let res = McpToolResult {
+                        text: val.to_string(),
+                        is_error: failed,
+                        structured_content: Some(val),
+                    };
+                    let note = Some(if failed {
+                        "remote code operation failed".into()
+                    } else {
+                        "ok".into()
+                    });
+                    return finish(self.clone(), name, target_label, res, override_st, note).await;
+                }
+            }
+        }
+
+        // Standard 16 Ops tools
+        match name.as_str() {
+            "list_sessions" => {
+                let list = self.session_summaries().await;
+                let count = list.len();
+                return finish(
+                    self.clone(),
+                    name,
+                    None,
+                    McpToolResult {
+                        text: json!({ "sessions": list }).to_string(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    None,
+                    Some(format!("{count} session(s)")),
+                )
+                .await;
+            }
+            "list_hosts" => {
+                let q = args_map.get("query").and_then(Value::as_str);
+                let list = self.host_summaries(q).await;
+                let count = list.len();
+                return finish(
+                    self.clone(),
+                    name,
+                    None,
+                    McpToolResult {
+                        text: json!({ "hosts": list }).to_string(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    None,
+                    Some(format!("{count} SSH host(s)")),
+                )
+                .await;
+            }
+            "connect_host" => {
+                let (res, tgt, note, denied) = self.connect_host(&args_map, client_session).await;
+                return finish(
+                    self.clone(),
+                    name,
+                    tgt,
+                    res,
+                    if denied { Some("denied") } else { None },
+                    Some(note),
+                )
+                .await;
+            }
+            "read_skill" => {
+                let id = args_map.get("id").and_then(Value::as_str).unwrap_or("");
+                let Some(skill) = find_skill(id) else {
+                    return finish(
+                        self.clone(),
+                        name,
+                        None,
+                        McpToolResult {
+                            text: "Unknown skill.".into(),
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                };
+                return finish(
+                    self.clone(),
+                    name,
+                    Some(skill.id.to_owned()),
+                    McpToolResult {
+                        text: skill.instructions.to_owned(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    None,
+                    Some(skill.title.to_owned()),
+                )
+                .await;
+            }
+            "edit_remote_file" | "rollback_remote_file" | "send_terminal_command" => {
+                if read_only {
+                    return finish(
+                        self.clone(),
+                        name.clone(),
+                        None,
+                        McpToolResult {
+                            text: format!("MCP server is in read-only mode. {name} is disabled."),
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        Some("denied"),
+                        Some("blocked by read-only mode".into()),
+                    )
+                    .await;
+                }
+            }
+            "get_server_status"
+            | "inspect_server_profile"
+            | "get_processes"
+            | "get_network_ports"
+            | "get_docker_resources"
+            | "list_remote_dir"
+            | "read_remote_file"
+            | "read_terminal_output"
+            | "exec_ssh_command" => {}
+            _ => {
+                return finish(
+                    self.clone(),
+                    name.clone(),
+                    None,
+                    McpToolResult {
+                        text: format!("Unknown tool: {name}"),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            }
+        }
+
+        let target = match self
+            .resolve_session_target(args_map.get("session_id"))
+            .await
+        {
+            Ok(t) => t,
+            Err(msg) => {
+                return finish(
+                    self.clone(),
+                    name,
+                    None,
+                    McpToolResult {
+                        text: msg,
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            }
+        };
+
+        let is_mutating_invalidate = matches!(
+            name.as_str(),
+            "exec_ssh_command"
+                | "edit_remote_file"
+                | "rollback_remote_file"
+                | "send_terminal_command"
+        );
+
+        let (target_label, res, note, override_st) = match target {
+            ResolvedSessionTarget::Ui { session_id, label } => {
+                let mut forwarded_args = args_map;
+                forwarded_args.insert("session_id".into(), Value::String(session_id.clone()));
+                let r = self
+                    .forward_to_ui(
+                        &name,
+                        Value::Object(forwarded_args),
+                        Some(session_id),
+                        client_session,
+                    )
+                    .await;
+                (Some(label), r, None, None)
+            }
+            ResolvedSessionTarget::Daemon { session, label } => {
+                let (exec_id, exec_cancel) = self.register_cancel().await;
+                let (r, note, st) = self
+                    .execute_ops_on_daemon_session(&name, &args_map, &session, &exec_cancel)
+                    .await;
+                self.unregister_cancel(exec_id).await;
+                (Some(label), r, note, st)
+            }
+        };
+
+        if is_mutating_invalidate {
+            self.code_cache.invalidate().await;
+        }
+
+        finish(self.clone(), name, target_label, res, override_st, note).await
+    }
+
+    async fn connect_host(
+        &self,
+        args: &Map<String, Value>,
+        _client_session: Option<Arc<McpSessionHandle>>,
+    ) -> (McpToolResult, Option<String>, String, bool) {
+        let host_id = args
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let reuse_existing = args.get("reuse_existing") != Some(&Value::Bool(false));
+
+        if host_id.is_empty() && name.is_empty() {
+            return (
+                McpToolResult {
+                    text: "Provide host_id or name from list_hosts.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                None,
+                "missing host_id/name".into(),
+                false,
+            );
+        }
+
+        let Some(hub) = self.hub() else {
+            return (
+                McpToolResult {
+                    text: "Daemon unavailable.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                None,
+                "daemon unavailable".into(),
+                false,
+            );
+        };
+
+        let host_opt = {
+            let state = hub.state.read().await;
+            if !host_id.is_empty() {
+                state.hosts.get(host_id).cloned()
+            } else {
+                let matches: Vec<SyncedHost> = state
+                    .hosts
+                    .values()
+                    .filter(|h| h.supports_ssh_channels() && h.name == name)
+                    .cloned()
+                    .collect();
+                if matches.len() > 1 {
+                    let ids: Vec<&str> = matches.iter().map(|h| h.id.as_str()).collect();
+                    return (
+                        McpToolResult {
+                            text: format!(
+                                "Multiple saved SSH hosts share the name \"{name}\" (host_ids: {}). Specify host_id explicitly.",
+                                ids.join(", ")
+                            ),
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        Some(name.to_owned()),
+                        "ambiguous host name".into(),
+                        false,
+                    );
+                }
+                matches.into_iter().next()
+            }
+        };
+
+        let Some(host) = host_opt else {
+            return (
+                McpToolResult {
+                    text: "Saved host not found. Call list_hosts first.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some(if !host_id.is_empty() {
+                    host_id.to_owned()
+                } else {
+                    name.to_owned()
+                }),
+                "host not found".into(),
+                false,
+            );
+        };
+
+        let target = format!(
+            "{} · {}",
+            host.name,
+            host.display_address_with_user(&host.username)
+        );
+        if !host.supports_ssh_channels() {
+            let msg = if host.mosh_enabled {
+                "MCP SSH tools require a regular SSH connection. Mosh is enabled for this service."
+            } else {
+                "RDP and VNC desktop services are not supported by MCP SSH tools."
+            };
+            return (
+                McpToolResult {
+                    text: msg.into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some(target),
+                if host.mosh_enabled {
+                    "Mosh enabled".into()
+                } else {
+                    "unsupported desktop protocol".into()
+                },
+                true,
+            );
+        }
+
+        if reuse_existing {
+            // Check ready UI sessions first
+            let existing_ui = {
+                let state = hub.state.read().await;
+                state
+                    .ui_sessions
+                    .iter()
+                    .find(|s| s.host_id.as_deref() == Some(host.id.as_str()) && is_ready_ui_ssh(s))
+                    .cloned()
+            };
+            if let Some(ui) = existing_ui {
+                let sid = ui.id.clone();
+                return (
+                    McpToolResult {
+                        text: json!({
+                            "session_id": sid,
+                            "host_id": host.id,
+                            "name": host.name,
+                            "hostname": host.hostname,
+                            "port": host.port,
+                            "username": if ui.username.is_empty() { host.username } else { ui.username },
+                            "reused": true,
+                            "phase": "ready",
+                        })
+                        .to_string(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    Some(target),
+                    format!("reused {sid}"),
+                    false,
+                );
+            }
+            // Check ready daemon headless SSH sessions
+            let live_daemon = self.live_daemon_sessions().await;
+            if let Some(d) = live_daemon.into_iter().find(|s| s.host_id == host.id) {
+                let sid = d.session_id.clone();
+                return (
+                    McpToolResult {
+                        text: json!({
+                            "session_id": sid,
+                            "host_id": d.host_id,
+                            "name": d.name,
+                            "hostname": d.hostname,
+                            "port": d.port,
+                            "username": d.username,
+                            "reused": true,
+                            "phase": "ready",
+                        })
+                        .to_string(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    Some(target),
+                    format!("reused {sid}"),
+                    false,
+                );
+            }
+        }
+
+        // Resolve chain + credentials, refreshing from UI if attached & not yet cached in daemon RAM
+        let mut chain_res = {
+            let state = hub.state.read().await;
+            build_connect_chain_from_state(&state, &host.id, false)
+        };
+        if let Err(ConnectError::Other {
+            code: "ssh_credentials_unavailable" | "ssh_gateway_unavailable",
+            ..
+        }) = &chain_res
+        {
+            let ui_attached = hub.state.read().await.ui_attached;
+            if ui_attached {
+                let _ = hub
+                    .call_ui_callback(
+                        "ui.resolve_host_secrets",
+                        json!({ "hostId": host.id }),
+                        false,
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                let state = hub.state.read().await;
+                chain_res = build_connect_chain_from_state(&state, &host.id, false);
+            }
+        }
+
+        let (chain, _addr) = match chain_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                return (
+                    McpToolResult {
+                        text: format!("{}: {}", err.code(), err.message()),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some(target),
+                    "missing saved credentials".into(),
+                    true,
+                );
+            }
+        };
+
+        let effective_username = chain.target.username.clone();
+        let via_gateway = !chain.gateway_chain.is_empty();
+        let cancel = CancellationToken::new();
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_chain(chain, HostKeyPolicy::StrictTrustedOnly, &cancel),
+        )
+        .await;
+
+        let connected = match connect_res {
+            Err(_) => {
+                cancel.cancel();
+                return (
+                    McpToolResult {
+                        text: "SSH connection timed out after 30 seconds.".into(),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some(target),
+                    "connection timeout".into(),
+                    false,
+                );
+            }
+            Ok(Err(err)) => {
+                let host_key_rejected = matches!(
+                    err,
+                    ConnectError::HostKeyUntrusted(_) | ConnectError::HostKeyChanged { .. }
+                );
+                let msg = err.message();
+                let mut body = json!({
+                    "connected": false,
+                    "host_id": host.id,
+                    "error": msg,
+                });
+                if host_key_rejected {
+                    body["code"] = json!("host_key_verification_failed");
+                }
+                return (
+                    McpToolResult {
+                        text: body.to_string(),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some(target),
+                    if host_key_rejected {
+                        "host key rejected".into()
+                    } else {
+                        "connection failed".into()
+                    },
+                    host_key_rejected,
+                );
+            }
+            Ok(Ok(c)) => c,
+        };
+
+        let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("daemon-ssh-{seq}");
+        let entry = DaemonSshSession {
+            session_id: session_id.clone(),
+            ssh_session_id: connected.session_id,
+            host_id: host.id.clone(),
+            name: host.name.clone(),
+            hostname: host.hostname.clone(),
+            port: host.port,
+            username: effective_username.clone(),
+            via_gateway,
+        };
+        self.daemon_sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), entry);
+
+        (
+            McpToolResult {
+                text: json!({
+                    "session_id": session_id,
+                    "host_id": host.id,
+                    "name": host.name,
+                    "hostname": host.hostname,
+                    "port": host.port,
+                    "username": effective_username,
+                    "reused": false,
+                    "phase": "ready",
+                })
+                .to_string(),
+                is_error: false,
+                structured_content: None,
+            },
+            Some(target),
+            format!("connected {session_id}"),
+            false,
+        )
+    }
+
+    async fn forward_to_ui(
+        &self,
+        tool: &str,
+        arguments: Value,
+        _session_id: Option<String>,
+        _client_session: Option<Arc<McpSessionHandle>>,
+    ) -> McpToolResult {
+        let Some(hub) = self.hub() else {
+            return McpToolResult {
+                text: "Daemon unavailable.".into(),
+                is_error: true,
+                structured_content: None,
+            };
+        };
+        let timeout_secs = arguments
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .map_or(35, |t| t.saturating_add(15).clamp(20, 620));
+        match hub
+            .call_ui_callback(
+                "ui.mcp_ops_call",
+                json!({
+                    "tool": tool,
+                    "arguments": arguments,
+                }),
+                false,
+                Duration::from_secs(timeout_secs),
+            )
+            .await
+        {
+            Ok(val) => McpToolResult {
+                text: val
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                is_error: val.get("isError") == Some(&Value::Bool(true)),
+                structured_content: val.get("structuredContent").cloned(),
+            },
+            Err(err) => McpToolResult {
+                text: format!(
+                    "Interactive UI session is unavailable ({}). Call connect_host to open a daemon SSH session instead.",
+                    err.message
+                ),
+                is_error: true,
+                structured_content: None,
+            },
+        }
+    }
+
+    async fn execute_ops_on_daemon_session(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        session: &DaemonSshSession,
+        cancel: &CancellationToken,
+    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+        let sid = &session.session_id;
+        let ssh_id = session.ssh_session_id;
+        match name {
+            "read_terminal_output" | "send_terminal_command" => (
+                McpToolResult {
+                    text: "Daemon background SSH sessions do not have an interactive terminal PTY. Use exec_ssh_command instead.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("terminal unavailable".into()),
+                None,
+            ),
+            "get_server_status" => {
+                match tokio::time::timeout(Duration::from_secs(20), ssh_read_server_status(ssh_id))
+                    .await
+                {
+                    Ok(Ok(raw)) => match parse_server_status_snapshot(sid, &raw) {
+                        Ok(snap) => {
+                            let note = snap
+                                .get("system")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ok")
+                                .to_owned();
+                            (
+                                McpToolResult {
+                                    text: snap.to_string(),
+                                    is_error: false,
+                                    structured_content: None,
+                                },
+                                Some(note),
+                                None,
+                            )
+                        }
+                        Err(e) => tool_err(e),
+                    },
+                    Ok(Err(_)) => tool_err("Failed to read server status.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "inspect_server_profile" => {
+                match tokio::time::timeout(Duration::from_secs(20), ssh_read_server_profile(ssh_id))
+                    .await
+                {
+                    Ok(Ok(raw)) => {
+                        let profile = parse_server_profile(&raw);
+                        (
+                            McpToolResult {
+                                text: json!({ "session_id": sid, "result": profile }).to_string(),
+                                is_error: false,
+                                structured_content: None,
+                            },
+                            Some("ok".into()),
+                            None,
+                        )
+                    }
+                    Ok(Err(_)) => tool_err("Failed to inspect server profile.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "get_processes" => {
+                let by_mem = args.get("sort").and_then(Value::as_str) == Some("memory");
+                let limit = bounded_usize(args.get("limit"), 20, 1, 100);
+                match tokio::time::timeout(Duration::from_secs(20), ssh_read_processes(ssh_id))
+                    .await
+                {
+                    Ok(Ok(raw)) => match parse_processes(&raw, by_mem, limit) {
+                        Ok(res) => (
+                            McpToolResult {
+                                text: json!({ "session_id": sid, "result": res }).to_string(),
+                                is_error: false,
+                                structured_content: None,
+                            },
+                            Some("ok".into()),
+                            None,
+                        ),
+                        Err(e) => tool_err(e),
+                    },
+                    Ok(Err(_)) => tool_err("Failed to read processes.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "get_network_ports" => {
+                match tokio::time::timeout(Duration::from_secs(20), ssh_read_network_ports(ssh_id))
+                    .await
+                {
+                    Ok(Ok(raw)) => match parse_network_ports(&raw) {
+                        Ok(res) => (
+                            McpToolResult {
+                                text: json!({ "session_id": sid, "result": res }).to_string(),
+                                is_error: false,
+                                structured_content: None,
+                            },
+                            Some("ok".into()),
+                            None,
+                        ),
+                        Err(e) => tool_err(e),
+                    },
+                    Ok(Err(_)) => tool_err("Failed to read network ports.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "get_docker_resources" => {
+                let kind_str = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("container");
+                let Some(kind) = parse_docker_kind(kind_str) else {
+                    return tool_err("Unknown Docker resource kind.".into());
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    ssh_read_docker_resources(ssh_id, kind),
+                )
+                .await
+                {
+                    Ok(Ok(raw)) => match parse_docker_resources(&raw, kind) {
+                        Ok(resources) => {
+                            if let Some(id_val) = args.get("resource_id") {
+                                let Some(rid) = id_val.as_str() else {
+                                    return tool_err("No such resource in the selected session. Get its exact ID first.".into());
+                                };
+                                let Some(found) = resources.iter().find(|r| r.id == rid) else {
+                                    return tool_err("No such resource in the selected session. Get its exact ID first.".into());
+                                };
+                                match tokio::time::timeout(
+                                    Duration::from_secs(20),
+                                    ssh_read_docker_details(ssh_id, kind, rid.to_owned()),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(det_raw)) => match parse_docker_details(&det_raw, found, kind) {
+                                        Ok(detail) => (
+                                            McpToolResult {
+                                                text: json!({ "session_id": sid, "result": docker_resource_summary(&detail) }).to_string(),
+                                                is_error: false,
+                                                structured_content: None,
+                                            },
+                                            Some("ok".into()),
+                                            None,
+                                        ),
+                                        Err(e) => tool_err(e),
+                                    },
+                                    Ok(Err(_)) => tool_err("Failed to inspect Docker resource.".into()),
+                                    Err(_) => tool_timeout(),
+                                }
+                            } else {
+                                let total = resources.len();
+                                let list: Vec<Value> = resources
+                                    .iter()
+                                    .take(50)
+                                    .map(docker_resource_summary)
+                                    .collect();
+                                (
+                                    McpToolResult {
+                                        text: json!({
+                                            "session_id": sid,
+                                            "result": { "total": total, "resources": list }
+                                        })
+                                        .to_string(),
+                                        is_error: false,
+                                        structured_content: None,
+                                    },
+                                    Some("ok".into()),
+                                    None,
+                                )
+                            }
+                        }
+                        Err(e) => tool_err(e),
+                    },
+                    Ok(Err(_)) => tool_err("Failed to read Docker resources.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "list_remote_dir" => {
+                let path_opt = args.get("path").and_then(Value::as_str);
+                let Some(path) = path_opt.filter(|p| is_valid_agent_path(p, true)) else {
+                    return tool_err("An absolute directory path is required.".into());
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    sftp_list_dir(ssh_id, path.to_owned()),
+                )
+                .await
+                {
+                    Ok(Ok(entries)) => {
+                        let filtered: Vec<_> = entries
+                            .into_iter()
+                            .filter(|e| e.name != "." && e.name != "..")
+                            .collect();
+                        let total = filtered.len();
+                        let rows: Vec<Value> = filtered
+                            .into_iter()
+                            .take(120)
+                            .map(|e| {
+                                let modified = if e.modified_unix == 0 {
+                                    Value::Null
+                                } else {
+                                    Value::String(format_unix_iso8601(e.modified_unix))
+                                };
+                                json!({
+                                    "name": e.name,
+                                    "directory": e.is_dir,
+                                    "sizeBytes": e.size,
+                                    "modified": modified,
+                                })
+                            })
+                            .collect();
+                        (
+                            McpToolResult {
+                                text: json!({
+                                    "session_id": sid,
+                                    "result": {
+                                        "path": path,
+                                        "total": total,
+                                        "entries": rows,
+                                    }
+                                })
+                                .to_string(),
+                                is_error: false,
+                                structured_content: None,
+                            },
+                            Some(path.to_owned()),
+                            None,
+                        )
+                    }
+                    Ok(Err(_)) => tool_err("Failed to list remote directory.".into()),
+                    Err(_) => tool_timeout(),
+                }
+            }
+            "read_remote_file" => self.daemon_read_remote_file(args, sid, ssh_id).await,
+            "exec_ssh_command" => self.daemon_exec_ssh_command(args, sid, ssh_id, cancel).await,
+            "edit_remote_file" => self.daemon_edit_remote_file(args, sid, ssh_id, cancel).await,
+            "rollback_remote_file" => self.daemon_rollback_remote_file(args, sid, ssh_id).await,
+            _ => tool_err(format!("Unknown tool: {name}")),
+        }
+    }
+
+    async fn daemon_read_remote_file(
+        &self,
+        args: &Map<String, Value>,
+        sid: &str,
+        ssh_id: u32,
+    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+        let Some(path) = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| is_valid_agent_path(p, false))
+        else {
+            return (
+                McpToolResult {
+                    text: "An absolute file path is required.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("invalid path".into()),
+                None,
+            );
+        };
+        let use_sudo = args.get("use_sudo") == Some(&Value::Bool(true));
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            ssh_read_remote_text(ssh_id, path.to_owned(), use_sudo, None, None),
+        )
+        .await
+        {
+            Ok(Ok(file)) => {
+                let page = format_remote_file_page(
+                    sid,
+                    path,
+                    &file,
+                    args.get("start_line"),
+                    args.get("max_lines"),
+                );
+                (
+                    McpToolResult {
+                        text: page.to_string(),
+                        is_error: false,
+                        structured_content: None,
+                    },
+                    Some(path.to_owned()),
+                    None,
+                )
+            }
+            Ok(Err(e)) => file_error_result(&e, path),
+            Err(_) => tool_timeout(),
+        }
+    }
+
+    async fn daemon_exec_ssh_command(
+        &self,
+        args: &Map<String, Value>,
+        sid: &str,
+        ssh_id: u32,
+        cancel: &CancellationToken,
+    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+        let command_val = args.get("command").and_then(Value::as_str);
+        let purpose_ok = match args.get("purpose") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(p)) => utf16_len(p) <= 2000,
+            _ => false,
+        };
+        let Some(command) = command_val.filter(|c| is_valid_agent_command(c) && purpose_ok) else {
+            return (
+                McpToolResult {
+                    text: "Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("invalid command".into()),
+                Some("denied"),
+            );
+        };
+        let risk = classify_shell_command(command);
+        let read_only = self.runtime.read().await.access_mode == "readOnly";
+        if read_only && risk != AgentCommandRisk::ReadOnly {
+            return (
+                McpToolResult {
+                    text: "MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some(format!(
+                    "blocked ({}): {}",
+                    risk.as_str(),
+                    truncate_tool_output(command, 80)
+                )),
+                Some("denied"),
+            );
+        }
+
+        let timeout_secs = bounded_usize(args.get("timeout_secs"), 60, 1, 600) as u32;
+        let started = Instant::now();
+        let res = run_exec_capture(ssh_id, command.to_owned(), timeout_secs, cancel).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let err_lower = res.stderr.to_ascii_lowercase();
+        let sudo_req = (command.contains("sudo") && command.contains("-n"))
+            && (res.exit_code == Some(77)
+                || (res.exit_code.is_some_and(|c| c != 0)
+                    && err_lower.contains("sudo:")
+                    && (err_lower.contains("password is required")
+                        || err_lower.contains("a terminal is required")
+                        || err_lower.contains("需要密码")
+                        || err_lower.contains("需要终端"))));
+        let stdout = clean_ssh_output_text(&res.stdout);
+        let stderr = clean_ssh_output_text(&res.stderr);
+        let truncated = res.truncated || utf16_len(&stdout) > 12000 || utf16_len(&stderr) > 12000;
+        let mut payload = Map::new();
+        payload.insert("session_id".into(), Value::String(sid.to_owned()));
+        payload.insert("risk".into(), Value::String(risk.as_str().into()));
+        payload.insert(
+            "exitCode".into(),
+            res.exit_code.map_or(Value::Null, |c| json!(c)),
+        );
+        payload.insert(
+            "stdout".into(),
+            Value::String(truncate_tool_output(&stdout, 12000)),
+        );
+        payload.insert(
+            "stderr".into(),
+            Value::String(truncate_tool_output(&stderr, 12000)),
+        );
+        payload.insert("durationMs".into(), json!(duration_ms));
+        payload.insert("timedOut".into(), json!(res.timed_out));
+        payload.insert("cancelled".into(), json!(res.cancelled));
+        payload.insert("truncated".into(), json!(truncated));
+        payload.insert("sudoPasswordRequired".into(), json!(sudo_req));
+        payload.insert(
+            "completionKnown".into(),
+            json!(res.exit_code.is_some() && !res.timed_out && !res.cancelled),
+        );
+        if sudo_req {
+            payload.insert(
+                "note".into(),
+                Value::String("Noninteractive sudo requires a password. Ask the user to run this step directly in PagaShell terminal.".into()),
+            );
+        } else if res.timed_out || res.cancelled {
+            payload.insert(
+                "note".into(),
+                Value::String("The exec channel was interrupted. A remote service or child process may still have changed state; verify before retrying.".into()),
+            );
+        }
+        let exit_label = res
+            .exit_code
+            .map_or_else(|| "unknown".into(), |c| c.to_string());
+        (
+            McpToolResult {
+                text: Value::Object(payload).to_string(),
+                is_error: res.exit_code.is_none(),
+                structured_content: None,
+            },
+            Some(format!(
+                "exit={exit_label} · {}",
+                truncate_tool_output(command, 80)
+            )),
+            None,
+        )
+    }
+
+    async fn daemon_edit_remote_file(
+        &self,
+        args: &Map<String, Value>,
+        sid: &str,
+        ssh_id: u32,
+        cancel: &CancellationToken,
+    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+        let Some(path) = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| is_valid_agent_path(p, false))
+        else {
+            return invalid_edit_params();
+        };
+        let Some(purpose) = args
+            .get("purpose")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty() && utf16_len(p) <= 2000)
+        else {
+            return invalid_edit_params();
+        };
+        let _ = purpose;
+        let content_str = args.get("content").and_then(Value::as_str);
+        let edits_arr = args.get("edits").and_then(Value::as_array);
+        if content_str.is_some() == edits_arr.is_some() {
+            return invalid_edit_params();
+        }
+        let validation = match args.get("validation_command") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if is_agent_validation_command(v) => Some(v.as_str()),
+            _ => return invalid_edit_params(),
+        };
+        let expected_sha = match args.get("expected_sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return invalid_edit_params(),
+        };
+        let create = args.get("create_if_missing") == Some(&Value::Bool(true));
+        let parents = args.get("create_parent_dirs") == Some(&Value::Bool(true));
+        let explicit_sudo = args.get("use_sudo") == Some(&Value::Bool(true));
+        let sudo = explicit_sudo || is_protected_config(path);
+        if parents && !create {
+            return (
+                McpToolResult {
+                    text: "create_parent_dirs can only be used with create_if_missing.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("invalid parent dir flag".into()),
+                None,
+            );
+        }
+
+        // Read original with fallback sudo elevation for protected configs
+        let mut elevated = explicit_sudo;
+        let original = loop {
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                ssh_read_remote_text(ssh_id, path.to_owned(), elevated, None, None),
+            )
+            .await
+            {
+                Ok(Ok(snap)) => break Some(snap),
+                Ok(Err(e)) => {
+                    let code = map_remote_file_err(&e);
+                    if !elevated && sudo && (code == "failed" || code == "notFound") {
+                        elevated = true;
+                        continue;
+                    }
+                    if create && code == "notFound" {
+                        break None;
+                    }
+                    return file_error_result(&e, path);
+                }
+                Err(_) => return tool_timeout(),
+            }
+        };
+
+        let orig_sha = original.as_ref().map(|o| o.sha256.clone());
+        if let Some(exp) = expected_sha {
+            if !exp.is_empty() && orig_sha.as_deref() != Some(exp) {
+                return (
+                    McpToolResult {
+                        text: json!({
+                            "error": "conflict",
+                            "path": path,
+                            "note": "Read the current file and inspect any backups before proposing another change."
+                        })
+                        .to_string(),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some(format!("sha256 conflict: {path}")),
+                    None,
+                );
+            }
+        }
+
+        let orig_text = original.as_ref().map(|o| o.text.as_str());
+        let updated = if let Some(c) = content_str {
+            c.to_owned()
+        } else {
+            let edits_list = edits_arr.unwrap();
+            if edits_list.is_empty() || edits_list.len() > 32 || orig_text.is_none() {
+                return (
+                    McpToolResult {
+                        text:
+                            "Use 1–32 exact edits for an existing file, or content for a new file."
+                                .into(),
+                        is_error: true,
+                        structured_content: None,
+                    },
+                    Some("invalid edits".into()),
+                    None,
+                );
+            }
+            let mut pairs = Vec::with_capacity(edits_list.len());
+            for item in edits_list {
+                let Some(obj) = item.as_object() else {
+                    return invalid_edit_entry();
+                };
+                let (Some(old_t), Some(new_t)) = (
+                    obj.get("oldText").and_then(Value::as_str),
+                    obj.get("newText").and_then(Value::as_str),
+                ) else {
+                    return invalid_edit_entry();
+                };
+                if obj.keys().any(|k| k != "oldText" && k != "newText") {
+                    return invalid_edit_entry();
+                }
+                pairs.push((old_t.to_owned(), new_t.to_owned()));
+            }
+            match apply_text_file_edits(orig_text.unwrap(), &pairs) {
+                Ok(u) => u,
+                Err(msg) => {
+                    return (
+                        McpToolResult {
+                            text: msg,
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        Some("edit match failed".into()),
+                        None,
+                    );
+                }
+            }
+        };
+
+        if updated.len() > 2 * 1024 * 1024 {
+            return (
+                McpToolResult {
+                    text: "Configuration exceeds the 2 MiB limit. Nothing written.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("too large".into()),
+                None,
+            );
+        }
+
+        if orig_text == Some(updated.as_str()) {
+            return (
+                McpToolResult {
+                    text: json!({
+                        "session_id": sid,
+                        "path": path,
+                        "applied": false,
+                        "unchanged": true,
+                        "sha256": orig_sha,
+                    })
+                    .to_string(),
+                    is_error: false,
+                    structured_content: None,
+                },
+                Some(format!("unchanged: {path}")),
+                None,
+            );
+        }
+
+        if contains_sensitive_output(&updated)
+            || orig_text.is_some_and(contains_sensitive_output)
+            || has_ssh_control_characters(&updated)
+        {
+            return (
+                McpToolResult {
+                    text: "Possible credentials, private key, or nontext content detected. Nothing written.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some("sensitive content blocked".into()),
+                None,
+            );
+        }
+
+        let (diff_text, added, removed) =
+            unified_diff_between(orig_text.unwrap_or(""), &updated, path, 12000);
+        let written = match tokio::time::timeout(
+            Duration::from_secs(30),
+            ssh_write_remote_text(
+                ssh_id,
+                RemoteWriteRequest {
+                    path: path.to_owned(),
+                    content: updated,
+                    expected_sha256: orig_sha.clone(),
+                    create_if_missing: create,
+                    create_parent_dirs: parents,
+                    backup_suffix: generate_remote_backup_suffix(),
+                    use_sudo: sudo,
+                    encoding: None,
+                },
+            ),
+        )
+        .await
+        {
+            Ok(Ok(w)) => w,
+            Ok(Err(e)) => return file_error_result(&e, path),
+            Err(_) => return tool_timeout(),
+        };
+
+        let mut validation_passed: Option<bool> = None;
+        let mut validation_output: Option<String> = None;
+        if let Some(val_cmd) = validation {
+            let vres = run_exec_capture(ssh_id, val_cmd.to_owned(), 30, cancel).await;
+            validation_passed =
+                Some(vres.exit_code == Some(0) && !vres.timed_out && !vres.cancelled);
+            let combined = [
+                clean_ssh_output_text(&vres.stdout),
+                clean_ssh_output_text(&vres.stderr),
+                vres.error_message.unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+            validation_output = Some(truncate_tool_output(&combined, 8000));
+        }
+
+        let mut out = Map::new();
+        out.insert("session_id".into(), Value::String(sid.to_owned()));
+        out.insert("path".into(), Value::String(path.to_owned()));
+        out.insert("applied".into(), Value::Bool(true));
+        out.insert(
+            "backupPath".into(),
+            written.backup_path.map_or(Value::Null, Value::String),
+        );
+        out.insert("sha256".into(), Value::String(written.new_sha256));
+        out.insert(
+            "previousSha256".into(),
+            orig_sha.map_or(Value::Null, Value::String),
+        );
+        out.insert("createdNew".into(), Value::Bool(written.created_new));
+        out.insert("usedSudo".into(), Value::Bool(sudo));
+        out.insert("addedLines".into(), json!(added));
+        out.insert("removedLines".into(), json!(removed));
+        out.insert("diff".into(), Value::String(scrub_agent_output(&diff_text)));
+        out.insert(
+            "validationPassed".into(),
+            validation_passed.map_or(Value::Null, Value::Bool),
+        );
+        out.insert(
+            "validationOutput".into(),
+            validation_output.map_or(Value::Null, Value::String),
+        );
+        if validation_passed == Some(false) {
+            out.insert(
+                "note".into(),
+                Value::String("Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.".into()),
+            );
+        }
+
+        (
+            McpToolResult {
+                text: Value::Object(out).to_string(),
+                is_error: false,
+                structured_content: None,
+            },
+            Some(format!("{path} (+{added}/-{removed})")),
+            None,
+        )
+    }
+
+    async fn daemon_rollback_remote_file(
+        &self,
+        args: &Map<String, Value>,
+        sid: &str,
+        ssh_id: u32,
+    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+        let Some(path) = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| is_valid_agent_path(p, false))
+        else {
+            return invalid_rollback_params();
+        };
+        let Some(current_sha) = args
+            .get("current_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return invalid_rollback_params();
+        };
+        let backup_path = match args.get("backup_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if is_valid_agent_path(s, false) => Some(s.to_owned()),
+            Some(_) => return invalid_rollback_params(),
+        };
+        let backup_sha = match args.get("backup_sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.to_owned()),
+            Some(_) => return invalid_rollback_params(),
+        };
+        let sudo = args.get("use_sudo") == Some(&Value::Bool(true)) || is_protected_config(path);
+
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            ssh_restore_remote_backup(
+                ssh_id,
+                path.to_owned(),
+                backup_path.clone(),
+                current_sha.to_owned(),
+                backup_sha,
+                sudo,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => (
+                McpToolResult {
+                    text: json!({
+                        "session_id": sid,
+                        "path": path,
+                        "rolledBack": true,
+                        "backupPath": backup_path,
+                    })
+                    .to_string(),
+                    is_error: false,
+                    structured_content: None,
+                },
+                Some(format!("rolled back {path}")),
+                None,
+            ),
+            Ok(Err(e)) => file_error_result(&e, path),
+            Err(_) => tool_timeout(),
+        }
+    }
+}
+
+enum ResolvedSessionTarget {
+    Ui {
+        session_id: String,
+        label: String,
+    },
+    Daemon {
+        session: DaemonSshSession,
+        label: String,
+    },
+}
+
+struct OpsMcpDelegate {
+    manager: Arc<OpsMcpManager>,
+}
+
+impl McpDelegate for OpsMcpDelegate {
+    fn server_name(&self) -> String {
+        "pagashell".into()
+    }
+
+    fn server_version(&self) -> String {
+        "1.0.0".into()
+    }
+
+    fn instructions(&self) -> String {
+        let rc = self
+            .manager
+            .runtime
+            .try_read()
+            .is_ok_and(|r| r.remote_code_enabled);
+        ops_instructions(rc)
+    }
+
+    fn invalidate_pending_code_requests(&self) {
+        self.manager.invalidate_pending_code_requests();
+    }
+
+    fn list_tools(&self) -> Vec<McpToolDefinition> {
+        let (read_only, rc) = self
+            .manager
+            .runtime
+            .try_read()
+            .map(|r| (r.access_mode == "readOnly", r.remote_code_enabled))
+            .unwrap_or((false, false));
+        ops_list_tools(read_only, rc)
+    }
+
+    fn call_tool(
+        &self,
+        name: String,
+        arguments: Value,
+        client_session: Option<Arc<McpSessionHandle>>,
+    ) -> BoxFuture<'static, McpToolResult> {
+        let mgr = self.manager.clone();
+        Box::pin(async move { mgr.call_tool_inner(name, arguments, client_session).await })
+    }
+
+    fn list_resources(&self) -> Vec<McpResourceDefinition> {
+        ops_list_resources()
+    }
+
+    fn read_resource(&self, uri: String) -> BoxFuture<'static, Option<McpResourceContent>> {
+        let mgr = self.manager.clone();
+        Box::pin(async move {
+            if uri == "pagashell://sessions" {
+                let sessions = mgr.session_summaries().await;
+                return Some(McpResourceContent {
+                    uri,
+                    mime_type: "application/json".into(),
+                    text: json!({ "sessions": sessions }).to_string(),
+                });
+            }
+            if uri == "pagashell://hosts" {
+                let hosts = mgr.host_summaries(None).await;
+                return Some(McpResourceContent {
+                    uri,
+                    mime_type: "application/json".into(),
+                    text: json!({ "hosts": hosts }).to_string(),
+                });
+            }
+            if let Some(id) = uri.strip_prefix("pagashell://skills/") {
+                let skill = find_skill(id)?;
+                return Some(McpResourceContent {
+                    uri,
+                    mime_type: "text/markdown".into(),
+                    text: skill.instructions.to_owned(),
+                });
+            }
+            None
+        })
+    }
+
+    fn list_prompts(&self) -> Vec<McpPromptDefinition> {
+        ops_list_prompts()
+    }
+
+    fn get_prompt(
+        &self,
+        name: String,
+        arguments: HashMap<String, String>,
+    ) -> BoxFuture<'static, Option<McpPromptResult>> {
+        Box::pin(async move {
+            let id = name.strip_prefix("ops_")?;
+            let skill = find_skill(id)?;
+            let target = arguments
+                .get("target")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let target_line = match target {
+                Some(t) => format!("\n\nTarget host or session: {}", scrub_agent_output(t)),
+                None => String::new(),
+            };
+            Some(McpPromptResult {
+                description: skill.description.to_owned(),
+                messages: vec![McpPromptMessage {
+                    role: "user".into(),
+                    text: format!(
+                        "Follow this PagaShell operations playbook using the available PagaShell MCP tools.\n\n{}{target_line}",
+                        skill.instructions
+                    ),
+                }],
+            })
+        })
+    }
+}
+
+fn normalize_access_mode(mode: &str) -> String {
+    if mode == "readOnly" {
+        "readOnly".into()
+    } else {
+        "fullAccess".into()
+    }
+}
+
+fn is_ready_ui_ssh(s: &SyncedUiSession) -> bool {
+    s.kind == "terminal"
+        && s.phase == "ready"
+        && !s.mosh_enabled
+        && (s.protocol.is_empty() || s.protocol == "ssh")
+        && s.supports_ops
+}
+
+fn format_ui_address(s: &SyncedUiSession) -> String {
+    let user = if s.username.is_empty() {
+        String::new()
+    } else {
+        format!("{}@", s.username)
+    };
+    if s.port == 22 || s.port == 0 {
+        format!("{user}{}", s.hostname)
+    } else {
+        format!("{user}{}:{}", s.hostname, s.port)
+    }
+}
+
+fn format_daemon_address(d: &DaemonSshSession) -> String {
+    let user = if d.username.is_empty() {
+        String::new()
+    } else {
+        format!("{}@", d.username)
+    };
+    if d.port == 22 {
+        format!("{user}{}", d.hostname)
+    } else {
+        format!("{user}{}:{}", d.hostname, d.port)
+    }
+}
+
+fn has_credentials_in_state(state: &DaemonState, host: &SyncedHost) -> bool {
+    if let Some(id) = &host.identity_id {
+        if let Some(ident) = state.identities.get(id) {
+            if ident.auth_type == 3 {
+                return true;
+            }
+            if let Some(r) = &ident.secret_ref {
+                if state.secrets.contains(r) {
+                    return true;
+                }
+            }
+        }
+    }
+    match host.ssh_auth.as_deref() {
+        Some("agent") => true,
+        Some("privateKey") => state
+            .secrets
+            .contains(&format!("sec-service-key-{}", host.id)),
+        None => state.secrets.contains(&format!("sec-host-{}", host.id)),
+        Some(_) => false,
+    }
+}
+
+fn parse_docker_kind(kind: &str) -> Option<DockerResourceKind> {
+    match kind {
+        "container" => Some(DockerResourceKind::Container),
+        "image" => Some(DockerResourceKind::Image),
+        "network" => Some(DockerResourceKind::Network),
+        "volume" => Some(DockerResourceKind::Volume),
+        "compose" => Some(DockerResourceKind::Compose),
+        _ => None,
+    }
+}
+
+fn bounded_usize(val: Option<&Value>, fallback: usize, min: usize, max: usize) -> usize {
+    val.and_then(Value::as_i64).map_or(fallback, |n| {
+        (n as isize).clamp(min as isize, max as isize) as usize
+    })
+}
+
+fn format_remote_file_page(
+    sid: &str,
+    path: &str,
+    file: &crate::api::agent_ops::RemoteTextFile,
+    start_line_arg: Option<&Value>,
+    max_lines_arg: Option<&Value>,
+) -> Value {
+    let normalized = file.text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let total = lines.len();
+    let start = bounded_usize(start_line_arg, 1, 1, total + 1);
+    let limit = bounded_usize(max_lines_arg, 150, 1, 500);
+    let mut result = String::new();
+    let mut end = start - 1;
+    let mut long_line = false;
+    for line in lines.iter().skip(start - 1).take(limit) {
+        let numbered = format!("{}: {line}", end + 1);
+        if !result.is_empty() && utf16_len(&result) + utf16_len(&numbered) > 14000 {
+            break;
+        }
+        result.push_str(&truncate_tool_output(&numbered, 14000));
+        result.push('\n');
+        long_line |= utf16_len(&numbered) > 14000;
+        end += 1;
+    }
+
+    let mut map = Map::new();
+    map.insert("session_id".into(), Value::String(sid.to_owned()));
+    map.insert("path".into(), Value::String(path.to_owned()));
+    map.insert("sha256".into(), Value::String(file.sha256.clone()));
+    map.insert("sizeBytes".into(), json!(file.size_bytes));
+    map.insert(
+        "modifiedUnix".into(),
+        file.modified_unix.map_or(Value::Null, |m| json!(m)),
+    );
+    map.insert("usedSudo".into(), json!(file.used_sudo));
+    map.insert("totalLines".into(), json!(total));
+    map.insert("startLine".into(), json!(start));
+    map.insert("endLine".into(), json!(end));
+    if end < total {
+        map.insert("nextStartLine".into(), json!(end + 1));
+    }
+    map.insert("lineTruncated".into(), json!(long_line));
+    map.insert("content".into(), Value::String(scrub_agent_output(&result)));
+    Value::Object(map)
+}
+
+fn map_remote_file_err(err: &anyhow::Error) -> &'static str {
+    match err.to_string().lines().next().unwrap_or("") {
+        "FILE_CONFLICT" => "conflict",
+        "FILE_NOT_FOUND" => "notFound",
+        "SUDO_PASSWORD_REQUIRED" => "sudoPasswordRequired",
+        "INVALID_TARGET" => "invalidTarget",
+        "INVALID_ENCODING" => "invalidEncoding",
+        "SENSITIVE_FILE" => "sensitive",
+        "FILE_TOO_LARGE" => "tooLarge",
+        "REMOTE_FILE_OUTCOME_UNKNOWN" => "outcomeUnknown",
+        _ => "failed",
+    }
+}
+
+fn file_error_result(
+    err: &anyhow::Error,
+    path: &str,
+) -> (McpToolResult, Option<String>, Option<&'static str>) {
+    let code = map_remote_file_err(err);
+    let mut map = Map::new();
+    map.insert("error".into(), Value::String(code.into()));
+    map.insert("path".into(), Value::String(path.to_owned()));
+    if code == "sudoPasswordRequired" {
+        map.insert(
+            "note".into(),
+            Value::String("This account needs interactive sudo. Ask the user to perform the step in their SSH terminal; never ask them to send a password.".into()),
+        );
+    } else if code == "conflict" || code == "outcomeUnknown" {
+        map.insert(
+            "note".into(),
+            Value::String(
+                "Read the current file and inspect any backups before proposing another change."
+                    .into(),
+            ),
+        );
+    }
+    (
+        McpToolResult {
+            text: Value::Object(map).to_string(),
+            is_error: true,
+            structured_content: None,
+        },
+        Some(format!("{code}: {path}")),
+        None,
+    )
+}
+
+fn tool_err(msg: String) -> (McpToolResult, Option<String>, Option<&'static str>) {
+    (
+        McpToolResult {
+            text: msg,
+            is_error: true,
+            structured_content: None,
+        },
+        None,
+        None,
+    )
+}
+
+fn tool_timeout() -> (McpToolResult, Option<String>, Option<&'static str>) {
+    (
+        McpToolResult {
+            text: "Operation timed out. Check connection and remote state before retrying.".into(),
+            is_error: true,
+            structured_content: None,
+        },
+        Some("timeout".into()),
+        None,
+    )
+}
+
+fn invalid_edit_params() -> (McpToolResult, Option<String>, Option<&'static str>) {
+    (
+        McpToolResult {
+            text: "Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation_command. Nothing written.".into(),
+            is_error: true,
+            structured_content: None,
+        },
+        Some("invalid edit params".into()),
+        None,
+    )
+}
+
+fn invalid_edit_entry() -> (McpToolResult, Option<String>, Option<&'static str>) {
+    (
+        McpToolResult {
+            text: "Every edit needs exact oldText and newText strings. Nothing written.".into(),
+            is_error: true,
+            structured_content: None,
+        },
+        Some("invalid edit entry".into()),
+        None,
+    )
+}
+
+fn invalid_rollback_params() -> (McpToolResult, Option<String>, Option<&'static str>) {
+    (
+        McpToolResult {
+            text: "Invalid rollback parameters. Supply absolute path, current_sha256, and optional absolute backup_path/backup_sha256.".into(),
+            is_error: true,
+            structured_content: None,
+        },
+        Some("invalid rollback params".into()),
+        None,
+    )
+}
+
+fn format_unix_iso8601(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::ipc_server::NoopHostCallbacks;
+    use std::collections::HashSet;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn lists_tools_respects_read_only_and_remote_code_and_records_audits() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        {
+            let mut state = hub.state.write().await;
+            state.hosts.insert(
+                "h1".into(),
+                SyncedHost {
+                    id: "h1".into(),
+                    name: "prod-api".into(),
+                    hostname: "10.0.0.5".into(),
+                    port: 22,
+                    username: "deploy".into(),
+                    service_type: "ssh".into(),
+                    gateway_type: "ssh".into(),
+                    note: "secret note must never leak".into(),
+                    tags: vec!["api".into()],
+                    has_saved_credentials: Some(true),
+                    ..SyncedHost::default()
+                },
+            );
+            state.ui_sessions.push(SyncedUiSession {
+                id: "s1".into(),
+                title: "prod-api".into(),
+                kind: "terminal".into(),
+                phase: "ready".into(),
+                host_id: Some("h1".into()),
+                hostname: "10.0.0.5".into(),
+                port: 22,
+                username: "deploy".into(),
+                protocol: "ssh".into(),
+                supports_ops: true,
+                supports_exec: true,
+                supports_file_ops: true,
+                ..SyncedUiSession::default()
+            });
+        }
+
+        let http = McpHttpServer::new();
+        let mgr = OpsMcpManager::new(Arc::downgrade(&hub), http.clone());
+        let snap = mgr
+            .start(0, "tok-1".into(), Some("readOnly".into()), Some(false))
+            .await
+            .unwrap();
+        assert_eq!(snap["running"], true);
+
+        let delegate = OpsMcpDelegate {
+            manager: mgr.clone(),
+        };
+        let ro_names: HashSet<String> = delegate.list_tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(ro_names.len(), 13);
+        assert!(!ro_names.contains("edit_remote_file"));
+        assert!(!ro_names.contains("read_remote_code"));
+
+        mgr.set_remote_code_enabled(true).await;
+        let ro_rc_names: HashSet<String> =
+            delegate.list_tools().into_iter().map(|t| t.name).collect();
+        assert!(ro_rc_names.contains("read_remote_code"));
+        assert!(!ro_rc_names.contains("replace_remote_code"));
+
+        mgr.set_access_mode("fullAccess".into()).await;
+        let full_names: HashSet<String> =
+            delegate.list_tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(full_names.len(), 21);
+
+        // Verify list_hosts never leaks note/secrets
+        let res = delegate
+            .call_tool("list_hosts".into(), json!({}), None)
+            .await;
+        assert!(!res.is_error);
+        assert!(!res.text.contains("secret note"));
+        assert!(res.text.contains("prod-api"));
+
+        // Verify list_sessions returns UI session
+        let res = delegate
+            .call_tool("list_sessions".into(), json!({}), None)
+            .await;
+        assert!(!res.is_error);
+        assert!(res.text.contains("\"session_id\":\"s1\""));
+
+        // Verify read_skill + resource + prompt
+        let skill = delegate
+            .call_tool("read_skill".into(), json!({ "id": "ssh" }), None)
+            .await;
+        assert!(!skill.is_error);
+        assert!(delegate
+            .read_resource("pagashell://hosts".into())
+            .await
+            .is_some());
+        assert!(delegate
+            .get_prompt("ops_ssh".into(), HashMap::new())
+            .await
+            .is_some());
+
+        // ReadOnly blocks edit_remote_file
+        mgr.set_access_mode("readOnly".into()).await;
+        let denied = delegate
+            .call_tool(
+                "edit_remote_file".into(),
+                json!({ "path": "/etc/test", "purpose": "p", "content": "a" }),
+                None,
+            )
+            .await;
+        assert!(denied.is_error);
+
+        let snap2 = mgr.status_snapshot().await;
+        assert_eq!(snap2["auditLogs"].as_array().unwrap().len(), 4);
+        assert_eq!(snap2["auditLogs"][0]["status"], "denied");
+
+        mgr.shutdown().await;
+    }
+}

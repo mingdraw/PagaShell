@@ -1,27 +1,26 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:get/get.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'application/app_binding.dart';
+import 'domain/daemon/daemon_client.dart';
+import 'infrastructure/daemon/rust_daemon_client.dart';
+import 'infrastructure/storage/application_directories.dart';
 import 'presentation/settings/app_password.dart';
 import 'presentation/theme/app_theme.dart';
 import 'src/rust/frb_generated.dart';
 
 Future<void> main() async {
   final widgets = WidgetsFlutterBinding.ensureInitialized();
-  // 启动初始化互不依赖，并行执行以缩短首帧前的等待。
-  final (_, homeDirectory) = await (
-    // 加载 Rust 引擎动态库并初始化 FFI 桥。
-    RustLib.init(),
-    // 沙盒内 HOME 是容器目录；由系统账号记录取得真实用户目录。
-    Platform.isMacOS
-        ? const MethodChannel('pagashell/files')
-              .invokeMethod<String>('getUserHomeDirectory')
-        : Future<String?>.value(),
-  ).wait;
+  if (Platform.isWindows) {
+    widgets.deferFirstFrame();
+  }
 
   final window = WindowManager.instance.getCurrent();
   if (window != null) {
@@ -35,21 +34,88 @@ Future<void> main() async {
     window.minimumSize = const Size(860, 540).toNative();
     window.title = 'PagaShell';
   }
-  if (Platform.isMacOS) {
-    await const MethodChannel('pagashell/window')
-        .invokeMethod<void>('setTitleBarHeight', {
-          'height': AppTheme.windowHeaderHeight,
-          'buttonCenterFromTop': AppTheme.windowHeaderHeight / 2,
-        });
+
+  final passwordController = Get.put(
+    AppBinding.createAppPasswordController(),
+    permanent: true,
+  );
+  bool? resolvedRequiresUnlock;
+  var unlockCheckFailed = false;
+  final unlockCheck = passwordController.requiresUnlock();
+  unawaited(
+    unlockCheck.then<void>(
+      (requiresUnlock) => resolvedRequiresUnlock = requiresUnlock,
+      onError: (Object _) => unlockCheckFailed = true,
+    ),
+  );
+
+  final isDesktop = Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+  // 启动初始化互不依赖，并行执行以缩短首帧前的等待。
+  final (_, homeDirectory, documentsDirectory, supportDirectory, _) = await (
+    // 加载 Rust 引擎动态库并初始化 FFI 桥。
+    RustLib.init(),
+    // 沙盒内 HOME 是容器目录；由系统账号记录取得真实用户目录。
+    Platform.isMacOS
+        ? const MethodChannel('pagashell/files')
+              .invokeMethod<String>('getUserHomeDirectory')
+        : Future<String?>.value(),
+    isDesktop
+        ? getApplicationDocumentsDirectory().then<Directory?>(
+            (dir) => dir,
+            onError: (Object _) => null,
+          )
+        : Future<Directory?>.value(),
+    Platform.isMacOS || Platform.isWindows
+        ? getApplicationSupportDirectory().then<Directory?>(
+            (dir) => dir,
+            onError: (Object _) => null,
+          )
+        : Future<Directory?>.value(),
+    Platform.isMacOS
+        ? const MethodChannel('pagashell/window')
+              .invokeMethod<void>('setTitleBarHeight', {
+                'height': AppTheme.windowHeaderHeight,
+                'buttonCenterFromTop': AppTheme.windowHeaderHeight / 2,
+              })
+        : Future<void>.value(),
+  ).wait;
+
+  ApplicationDirectories.seedStartupDirectories(
+    userHomeDirectory: homeDirectory,
+    documentsDirectory: documentsDirectory,
+    supportDirectory: supportDirectory,
+  );
+
+  DaemonClient? daemonClient;
+  if (isDesktop) {
+    final client = RustDaemonClient();
+    final info = await client.tryConnectExisting();
+    if (info != null) {
+      if (info.uiAlreadyAttached) {
+        await client.dispose();
+        exit(0);
+      }
+      daemonClient = client;
+    } else {
+      client.startAndConnectInBackground(
+        onAlreadyAttached: () async {
+          await client.dispose();
+          exit(0);
+        },
+      );
+      daemonClient = client;
+    }
   }
-  if (Platform.isWindows) {
-    widgets.deferFirstFrame();
-  } else {
+
+  if (!Platform.isWindows) {
     window?.show();
     window?.focus();
   }
 
-  final binding = AppBinding(localHomeDirectory: homeDirectory);
+  final binding = AppBinding(
+    localHomeDirectory: homeDirectory,
+    daemonClient: daemonClient,
+  );
   var deferred = Platform.isWindows;
   void showWindow() {
     if (!deferred) return;
@@ -59,8 +125,11 @@ Future<void> main() async {
 
   runApp(
     AppPasswordGate(
-      controller: binding.bindAppPassword(),
+      controller: passwordController,
       showWindow: showWindow,
+      initialRequiresUnlock: unlockCheck,
+      preResolvedUnlocked:
+          resolvedRequiresUnlock == false && !unlockCheckFailed,
       child: PagaShellApp(
         binding: binding,
         onWindowsWindowReady: Platform.isWindows ? showWindow : null,

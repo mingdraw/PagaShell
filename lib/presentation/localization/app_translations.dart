@@ -69,9 +69,20 @@ class AppTranslations extends Translations {
     });
   }
 
-  /// Load only the requested catalog. On a Simplified Chinese launch the
-  /// worker returns just the source keys, without retaining English strings.
+  /// Load only the requested catalog. Simplified Chinese (`zh_CN`) uses
+  /// source keys directly, so initial startup skips reading translation JSON.
   static Future<void> prepareLocale(Locale locale) {
+    if (locale == defaultLocale) {
+      final key = defaultLocale.toString();
+      final current = _catalogs;
+      if (current == null || !current.containsKey(key)) {
+        _catalogs = Map.unmodifiable({
+          ...?current,
+          key: const <String, String>{},
+        });
+      }
+      return Future<void>.value();
+    }
     if (_catalogs?.containsKey(locale.toString()) ?? false) {
       return Future<void>.value();
     }
@@ -99,15 +110,18 @@ class AppTranslations extends Translations {
     final messages = await compute(_decodeBundle, (bytes, path, keysOnly));
     final current = _catalogs ?? const <String, Map<String, String>>{};
     final defaultKey = defaultLocale.toString();
+    final existingDefault = current[defaultKey];
     _catalogs = Map.unmodifiable({
       for (final MapEntry(:key, :value) in current.entries)
         if (key != defaultKey) key: value,
       if (!keysOnly) locale.toString(): messages,
-      defaultKey:
-          current[defaultKey] ??
-          (keysOnly
-              ? messages
-              : Map.unmodifiable({for (final key in messages.keys) key: key})),
+      defaultKey: existingDefault != null && existingDefault.isNotEmpty
+          ? existingDefault
+          : (keysOnly
+                ? messages
+                : Map<String, String>.unmodifiable({
+                    for (final key in messages.keys) key: key,
+                  })),
     });
   }
 

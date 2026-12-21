@@ -53,9 +53,12 @@ impl SshExecEvent {
     }
 }
 
+static NEXT_DAEMON_EXEC: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum OperationId {
     Exec(u32),
+    DaemonExec(u64),
     File(u64),
 }
 
@@ -71,10 +74,17 @@ impl ExecRegistration {
     }
 
     fn register_operation(session_id: u32, id: OperationId) -> Result<(Self, CancellationToken)> {
+        Self::register_operation_with_token(session_id, id, CancellationToken::new())
+    }
+
+    fn register_operation_with_token(
+        session_id: u32,
+        id: OperationId,
+        cancellation: CancellationToken,
+    ) -> Result<(Self, CancellationToken)> {
         let mut active = ACTIVE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(active.len() < 32, "SSH 后台命令过多");
         ensure!(!active.contains_key(&id), "SSH 后台任务编号重复");
-        let cancellation = CancellationToken::new();
         active.insert(id, (session_id, cancellation.clone()));
         Ok((Self(id), cancellation))
     }
@@ -431,6 +441,148 @@ async fn stream_operation(
         ChannelExit::Error(_) => terminal.data = "SSH 后台命令未完成，请检查连接".into(),
     }
     let _ = sink.add(terminal);
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub error_message: Option<String>,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn run_exec_capture(
+    session_id: u32,
+    command: String,
+    timeout_secs: u32,
+    cancel: &CancellationToken,
+) -> CapturedExecOutput {
+    capture_operation(session_id, command, &[], timeout_secs, EXEC_LIMIT, cancel).await
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn run_code_query_capture(
+    session_id: u32,
+    query: String,
+    cancel: &CancellationToken,
+) -> CapturedExecOutput {
+    if query.len() > 32_768 {
+        return CapturedExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: false,
+            cancelled: false,
+            truncated: false,
+            error_message: Some("查询参数过长".into()),
+        };
+    }
+    capture_operation(
+        session_id,
+        code_query_command(),
+        query.as_bytes(),
+        25,
+        320 * 1024,
+        cancel,
+    )
+    .await
+}
+
+async fn capture_operation(
+    session_id: u32,
+    command: String,
+    input: &[u8],
+    timeout_secs: u32,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> CapturedExecOutput {
+    let mut out = CapturedExecOutput {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: None,
+        timed_out: false,
+        cancelled: false,
+        truncated: false,
+        error_message: None,
+    };
+    if command.trim().is_empty()
+        || command.len() > 32_000
+        || command
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        out.error_message = Some("SSH 后台命令无效".into());
+        return out;
+    }
+    let op_id = OperationId::DaemonExec(NEXT_DAEMON_EXEC.fetch_add(1, Ordering::Relaxed));
+    let (_registration, cancellation) = match ExecRegistration::register_operation_with_token(
+        session_id,
+        op_id,
+        cancel.child_token(),
+    ) {
+        Ok(pair) => pair,
+        Err(error) => {
+            out.error_message = Some(error.to_string());
+            return out;
+        }
+    };
+
+    let mut decoders = [Utf8Chunks(Vec::new()), Utf8Chunks(Vec::new())];
+    let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
+    let mut remaining = max_bytes;
+    let mut truncated = false;
+    let result = run_channel(
+        session_id,
+        command,
+        input,
+        Duration::from_secs(timeout_secs.clamp(1, 600).into()),
+        &cancellation,
+        ChannelOutput::Capture(&mut |stderr, data| {
+            if remaining == 0 {
+                truncated |= !data.is_empty();
+                return true;
+            }
+            let take = data.len().min(remaining);
+            remaining -= take;
+            truncated |= take < data.len();
+            if take == 0 {
+                return true;
+            }
+            if stderr {
+                decoders[1].push_into(&data[..take], &mut stderr_buf);
+            } else {
+                decoders[0].push_into(&data[..take], &mut stdout_buf);
+            }
+            true
+        }),
+    )
+    .await;
+
+    if !truncated {
+        if !decoders[0].0.is_empty() {
+            stdout_buf.push_str(&String::from_utf8_lossy(&decoders[0].0));
+        }
+        if !decoders[1].0.is_empty() {
+            stderr_buf.push_str(&String::from_utf8_lossy(&decoders[1].0));
+        }
+    }
+
+    out.stdout = stdout_buf;
+    out.stderr = stderr_buf;
+    out.truncated = truncated;
+    match result {
+        ChannelExit::Status(code) => out.exit_code = i32::try_from(code).ok(),
+        ChannelExit::Timeout => out.timed_out = true,
+        ChannelExit::Cancelled => out.cancelled = true,
+        ChannelExit::Error(_) => out.error_message = Some("SSH 后台命令未完成，请检查连接".into()),
+    }
+    out
 }
 
 pub async fn ssh_read_server_profile(session_id: u32) -> Result<String> {

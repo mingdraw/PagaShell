@@ -204,6 +204,8 @@ class SystemTrayController extends GetxController {
     final services = <BackgroundService>{
       if (_globalProxy?.isRunning == true) BackgroundService.dynamicProxy,
       if ((forwards?.running ?? 0) > 0) BackgroundService.portForward,
+      if (_x11?.daemonRuntimes.values.any((rt) => rt.isForwarding) == true)
+        BackgroundService.x11,
       if (_mcp?.running.value == true) BackgroundService.mcp,
       if (_codeProjects?.serving.isNotEmpty == true)
         BackgroundService.projectMcp,

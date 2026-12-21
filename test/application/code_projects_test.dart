@@ -536,4 +536,215 @@ void main() {
     expect(fx.workspace.clients, isEmpty);
     expect(fx.workspace.serving, isEmpty);
   });
+
+  test('Agent attaches an unconnected project, narrows tools on demand, and reconnects after connection_lost', () async {
+    final p = fx.project();
+    await fx.workspace.save(p);
+    final client = await fx.workspace.forAgent(p);
+    expect(client.connected, isFalse);
+    expect(fx.opens, 0);
+
+    final history = InMemoryAgentConversationRepository();
+    final settings = AiSettingsController(
+      repository: InMemoryAiSettingsRepository(),
+      secretStore: fx.secrets,
+    );
+    await settings.saveModel(
+      name: 'test',
+      format: AiApiFormat.openai,
+      baseUrl: 'https://fixture.invalid/v1',
+      model: 'custom-model',
+      apiKey: 'test-key',
+    );
+    var step = 0;
+    final connect = FakeAiConnect((_) {
+      step++;
+      if (step == 1 || step == 3 || step == 5) {
+        return openAiReply(
+          '',
+          calls: [
+            {
+              'id': 'status-$step',
+              'type': 'function',
+              'function': {'name': 'project_status', 'arguments': '{}'},
+            },
+          ],
+        );
+      }
+      return openAiReply('step-$step');
+    });
+    final agent = AgentController(
+      connect: connect,
+      settings: settings,
+      secretStore: fx.secrets,
+      sessions: fx.sessions,
+      conversations: history,
+      projects: fx.workspace,
+    )..onInit();
+    addTearDown(() {
+      agent.onClose();
+      connect.dispose();
+      settings.onClose();
+    });
+
+    expect(agent.selectProject(client), isTrue);
+    await agent.send('inspect');
+    expect(agent.error.value, isNull);
+    expect(fx.opens, 1);
+    expect(client.connected, isTrue);
+    expect(fx.stub.ops, ['hello', 'status']);
+
+    Map<String, dynamic> taskStartSchema(int requestIndex) {
+      final tools =
+          (connect.requests[requestIndex].body['tools'] as List<dynamic>)
+              .cast<Map<String, dynamic>>();
+      final taskStart = tools.singleWhere(
+        (t) =>
+            (t['function'] as Map<String, dynamic>)['name'] ==
+            'project_task_start',
+      );
+      final params =
+          (taskStart['function'] as Map<String, dynamic>)['parameters']
+              as Map<String, dynamic>;
+      return (params['properties'] as Map<String, dynamic>)['name']
+          as Map<String, dynamic>;
+    }
+
+    expect(taskStartSchema(0).containsKey('enum'), isFalse);
+    expect(taskStartSchema(1)['enum'], ['check']);
+
+    fx.stub.drop = true;
+    await agent.send('check again');
+    expect(agent.error.value, isNull);
+    expect(client.connected, isFalse);
+    expect(client.active, isTrue);
+    expect(agent.project, same(client));
+    expect(
+      jsonEncode(connect.requests[3].body['messages']),
+      contains('connection_lost'),
+    );
+
+    fx.stub.drop = false;
+    await agent.send('reconnect');
+    expect(agent.error.value, isNull);
+    expect(fx.opens, 2);
+    expect(client.connected, isTrue);
+    expect(fx.stub.ops, ['hello', 'status', 'status', 'hello', 'status']);
+  });
+
+  test(
+    'queued call revoked while waiting does not dial a new SSH connection',
+    () async {
+      final stub = ProjectStub();
+      final statusEntered = Completer<void>();
+      final statusGate = Completer<void>();
+      final closing = Completer<void>();
+      final closeGate = Completer<void>();
+      final channel = _ClosingGateChannel(
+        stub,
+        statusEntered,
+        statusGate,
+        closing,
+        closeGate,
+      );
+      final gateFx = ProjectFixture(channel: channel);
+      addTearDown(gateFx.dispose);
+
+      final p = gateFx.project();
+      await gateFx.workspace.save(p);
+      final client = await gateFx.workspace.forAgent(p);
+
+      final call1 = client.call(
+        'project_status',
+        {},
+        caller: ProjectCaller.agent,
+      );
+      await statusEntered.future.timeout(const Duration(seconds: 3));
+
+      final call3 = client.call(
+        'project_status',
+        {},
+        caller: ProjectCaller.mcp,
+      );
+      statusGate.complete();
+      await closing.future.timeout(const Duration(seconds: 3));
+
+      var allowSecond = true;
+      final call2 = client.call(
+        'project_status',
+        {},
+        caller: ProjectCaller.mcp,
+        authorized: () => allowSecond,
+      );
+      allowSecond = false;
+      final assertions = Future.wait<void>([
+        expectLater(
+          call1,
+          throwsA(
+            isA<ProjectException>().having(
+              (e) => e.code,
+              'code',
+              'connection_lost',
+            ),
+          ),
+        ),
+        expectLater(
+          call2,
+          throwsA(
+            isA<ProjectException>().having(
+              (e) => e.code,
+              'code',
+              'disconnected',
+            ),
+          ),
+        ),
+        expectLater(
+          call3,
+          throwsA(
+            isA<ProjectException>().having(
+              (e) => e.code,
+              'code',
+              'connection_lost',
+            ),
+          ),
+        ),
+      ]);
+      closeGate.complete();
+      await assertions;
+      expect(gateFx.opens, 1);
+    },
+  );
+}
+
+class _ClosingGateChannel implements PagaCodeChannel {
+  _ClosingGateChannel(
+    this._stub,
+    this._statusEntered,
+    this._statusGate,
+    this._closing,
+    this._closeGate,
+  );
+  final ProjectStub _stub;
+  final Completer<void> _statusEntered;
+  final Completer<void> _statusGate;
+  final Completer<void> _closing;
+  final Completer<void> _closeGate;
+
+  @override
+  Future<String> exchange(String frame) async {
+    final decoded = jsonDecode(frame) as ProjectJson;
+    if (decoded['op'] == 'status') {
+      if (!_statusEntered.isCompleted) _statusEntered.complete();
+      await _statusGate.future;
+      _stub.drop = true;
+    }
+    return _stub.exchange(frame);
+  }
+
+  @override
+  Future<void> close() async {
+    if (!_closing.isCompleted) _closing.complete();
+    await _closeGate.future;
+    await _stub.close();
+  }
 }

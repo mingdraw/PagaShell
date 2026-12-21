@@ -5,6 +5,7 @@ import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
+import 'package:pagashell/application/daemon/daemon_sync_service.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/forward/x11_forwarding_controller.dart';
@@ -25,6 +26,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
+import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
@@ -50,6 +52,7 @@ import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/domain/vnc/vnc_engine.dart';
 import 'package:pagashell/domain/window/app_window.dart';
+import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
@@ -85,13 +88,17 @@ class InMemoryBinding extends Bindings {
     SystemTray? systemTray,
     LocalFileRepository? localFiles,
     SecretStore? secretStore,
+    this.daemon,
   }) : settingsRepository = settingsRepository ?? InMemorySettingsRepository(),
        appWindow = appWindow ?? FakeAppWindow(),
-       systemTray = systemTray ?? FakeSystemTray(),
+       systemTray =
+           systemTray ??
+           (daemon != null ? DaemonSystemTray(daemon) : FakeSystemTray()),
        secretStore = secretStore ?? InMemorySecretStore(),
        localFiles = localFiles ?? InMemoryLocalFileRepository();
 
   final SettingsRepository settingsRepository;
+  final DaemonClient? daemon;
   final SshEngine sshEngine;
   final SshKeyGenerator? sshKeyGenerator;
   final LocalTerminalEngine? localTerminalEngine;
@@ -123,6 +130,19 @@ class InMemoryBinding extends Bindings {
       services: hostRepository,
       gateways: gatewayRepository,
     );
+    final daemonClient = daemon;
+    if (daemonClient != null) {
+      Get.put<DaemonClient>(daemonClient);
+    }
+    final secretSync = daemonClient == null
+        ? null
+        : DaemonSecretSync(
+            daemon: daemonClient,
+            hostRepository: hostRepository,
+            gatewayRepository: gatewayRepository,
+            identityRepository: identityRepository,
+            secretStore: secretStore,
+          );
     final gatewayFolders = InMemoryFolderRepository();
     final gatewayTree = InMemoryHostTreeRepository(
       folders: gatewayFolders,
@@ -175,6 +195,8 @@ class InMemoryBinding extends Bindings {
         knownHosts: knownHosts,
         systemProxy: systemProxy,
         proxyTun: proxyTun,
+        daemon: daemonClient,
+        syncGatewaySecrets: secretSync?.syncGatewaySecrets,
       ),
     );
     gateways.onGatewayRemoving = globalProxy.handleGatewayRemoving;
@@ -259,6 +281,8 @@ class InMemoryBinding extends Bindings {
         settingsRepository: settingsRepository,
         hosts: hosts,
         knownHosts: knownHosts,
+        daemon: daemonClient,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
     );
     final x11 = Get.put(
@@ -267,6 +291,9 @@ class InMemoryBinding extends Bindings {
         settingsRepository: settingsRepository,
         sessions: sessions,
         hosts: hosts,
+        daemon: daemonClient,
+        knownHosts: knownHosts,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
     );
     sessions.savedMoshEnabled = (id) => hosts.byId(id)?.moshEnabled == true;
@@ -352,6 +379,7 @@ class InMemoryBinding extends Bindings {
         identities: identities,
         knownHosts: knownHosts,
         serverFactory: const _InMemoryMcpServerFactory(),
+        daemon: daemonClient,
       ),
     );
     final projects = Get.put(
@@ -368,10 +396,13 @@ class InMemoryBinding extends Bindings {
         repository: MemoryProjects(),
         secrets: secretStore,
         mcp: mcp,
+        daemon: daemonClient,
+        knownHosts: knownHosts,
+        syncHostSecrets: secretSync?.syncHostSecrets,
       ),
     );
     Get.put<SystemTray>(systemTray);
-    Get.put(
+    final trayController = Get.put(
       SystemTrayController(
         tray: systemTray,
         settings: settings,
@@ -383,6 +414,31 @@ class InMemoryBinding extends Bindings {
         x11: x11,
       ),
     );
+    if (daemonClient != null && secretSync != null) {
+      Get.put<DaemonSyncService>(
+        DaemonSyncService(
+          daemon: daemonClient,
+          hostRepository: hostRepository,
+          gatewayRepository: gatewayRepository,
+          identityRepository: identityRepository,
+          knownHosts: knownHosts ?? _EmptyKnownHostRepository(),
+          settingsRepository: settingsRepository,
+          secretSync: secretSync,
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          settings: settings,
+          aiSettings: aiSettings,
+          sessions: sessions,
+          globalForward: globalForward,
+          globalProxy: globalProxy,
+          x11: x11,
+          codeProjects: projects,
+          mcp: mcp,
+          tray: trayController,
+        ),
+      );
+    }
   }
 }
 
@@ -454,4 +510,22 @@ class _StubEngine implements SshEngine, GlobalDynamicProxyEngine {
     bool tunActive = false,
     Map<String, List<String>> tunControlAddresses = const {},
   }) => throw const SshEngineException('测试桩不建立真实连接');
+}
+
+class _EmptyKnownHostRepository implements KnownHostRepository {
+  @override
+  Future<List<SshHostKey>> listAll() async => const [];
+
+  @override
+  Future<SshHostKey?> find(
+    String hostname,
+    int port, {
+    ServerIdentityProtocol protocol = ServerIdentityProtocol.ssh,
+  }) async => null;
+
+  @override
+  Future<bool> trustIfAbsent(SshHostKey key) async => false;
+
+  @override
+  Future<bool> removeIfMatches(SshHostKey key) async => false;
 }

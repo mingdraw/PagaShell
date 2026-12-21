@@ -8,10 +8,12 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
+import '../../application/daemon/daemon_sync_service.dart';
 import '../../application/forward/global_port_forward_controller.dart';
 import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
+import '../../application/identities/public_key_deploy_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
 import '../../application/projects/code_projects_controller.dart';
 import '../../application/projects/project_client.dart';
@@ -19,6 +21,7 @@ import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/settings/settings_controller.dart';
+import '../../application/transfer/transfer_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../application/updates/app_update_controller.dart';
 import '../../domain/entities/host.dart';
@@ -51,7 +54,7 @@ import 'widgets/workspace.dart';
 import 'window_close_confirmation.dart';
 import 'workspace_visibility.dart';
 
-enum _ExitCleanup { agent, mcp, projects, forward, tray }
+enum _ExitCleanup { agent, mcp, projects, forward, x11, tray }
 
 typedef _ExitIssue = ({String? reason, String consequence});
 
@@ -82,7 +85,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   bool _windowMinimized = false;
   bool _hiddenInTray = false;
   bool _hidingToTray = false;
+  bool _detachingFromIdle = false;
   bool _promptingForTray = false;
+  Timer? _trayIdleDetachTimer;
+  Worker? _trayIdleSettingWorker;
   AppLifecycleState? _lifecycleState;
   final _exitCleanups = <_ExitCleanup, Future<void>>{};
   bool _allowExit = false;
@@ -98,6 +104,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   final _sidebar = GlobalKey<SidebarStateView>();
   SessionController get _sessions => Get.find<SessionController>();
   late final AppWindow _window = Get.find<AppWindow>();
+
+  int get _trayIdleExitMinutes => Get.isRegistered<SettingsController>()
+      ? Get.find<SettingsController>().trayIdleExitMinutes.value
+      : SettingsController.defaultTrayIdleExitMinutes;
 
   @override
   void initState() {
@@ -178,6 +188,15 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       tray.onNoticeSuccess = AppNotice.success;
       tray.onNoticeError = AppNotice.error;
       tray.setWindowHiddenInTray(false);
+    }
+    if (Get.isRegistered<SettingsController>()) {
+      _trayIdleSettingWorker = ever<int>(
+        Get.find<SettingsController>().trayIdleExitMinutes,
+        (_) => _onTrayIdleExitSettingChanged(),
+      );
+    }
+    if (Get.isRegistered<DaemonSyncService>()) {
+      unawaited(Get.find<DaemonSyncService>().markUiReady());
     }
     if (Get.isRegistered<AppUpdateController>()) {
       final updates = _updates = Get.find<AppUpdateController>();
@@ -387,9 +406,72 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
+  static const _statelessCenterSessionIds = <String>{
+    SessionController.globalDynamicProxySessionId,
+    SessionController.globalPortForwardSessionId,
+    SessionController.globalX11SessionId,
+    SessionController.settingsSessionId,
+    SessionController.remoteCodeSessionId,
+    SessionController.recordingsSessionId,
+  };
+
+  bool _canDetachUiToTray() {
+    if (!Get.isRegistered<DaemonSyncService>()) return false;
+    if (_promptingForTray || _destroying || Get.isDialogOpen == true) {
+      return false;
+    }
+    if (Get.isRegistered<PublicKeyDeployController>() &&
+        Get.find<PublicKeyDeployController>().isDeploying.value) {
+      return false;
+    }
+    for (final session in _sessions.sessions) {
+      if (_statelessCenterSessionIds.contains(session.id) ||
+          session.kind.isToolPage ||
+          session.id == SessionController.globalPublicKeyDeploySessionId) {
+        continue;
+      }
+      if (session.phase.isAlive || _sessions.proxyNeedsCleanup(session.id)) {
+        return false;
+      }
+    }
+    if (Get.isRegistered<TransferController>() &&
+        Get.find<TransferController>().tasks.any(
+          (t) => t.status.value.active,
+        )) {
+      return false;
+    }
+    if (Get.isRegistered<AgentController>() &&
+        !Get.isPrepared<AgentController>() &&
+        Get.find<AgentController>().busy.value) {
+      return false;
+    }
+    if (Get.isRegistered<AppUpdateController>()) {
+      final updatePhase = Get.find<AppUpdateController>().phase.value;
+      if (updatePhase != UpdatePhase.idle &&
+          updatePhase != UpdatePhase.checking) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _flushPendingConfigSaves() async {
+    try {
+      await Future.wait([
+        if (Get.isRegistered<GlobalDynamicProxyController>())
+          Get.find<GlobalDynamicProxyController>().configSaved,
+        if (Get.isRegistered<GlobalPortForwardController>())
+          Get.find<GlobalPortForwardController>().configSaved,
+      ]).timeout(const Duration(seconds: 2));
+    } on Object {
+      // Best-effort save flush before UI detach.
+    }
+  }
+
   Future<void> _hideToTray() async {
     if (_destroying || _trayDisposing || _hiddenInTray || _hidingToTray) return;
     _hidingToTray = true;
+    _cancelTrayIdleDetachTimer();
     try {
       if (_fullscreenId != null) {
         await _exitFullscreen();
@@ -398,18 +480,128 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       }
       if (!mounted || _destroying) return;
       _shortcutKeys.clear();
+      if (_trayIdleExitMinutes == 0 && _canDetachUiToTray()) {
+        if (await _detachUiToTrayNow()) return;
+      }
       _hiddenInTray = true;
       _updateMonitoringVisibility();
       _tray?.setWindowHiddenInTray(true);
       await _window.hide();
+      if (mounted && !_destroying && _hiddenInTray) {
+        _scheduleTrayIdleDetach();
+      }
     } on Object {
       if (mounted && !_destroying) {
+        _cancelTrayIdleDetachTimer();
         _hiddenInTray = false;
         _updateMonitoringVisibility();
         _tray?.setWindowHiddenInTray(false);
       }
     } finally {
       _hidingToTray = false;
+    }
+  }
+
+  void _cancelTrayIdleDetachTimer() {
+    _trayIdleDetachTimer?.cancel();
+    _trayIdleDetachTimer = null;
+  }
+
+  void _onTrayIdleExitSettingChanged() {
+    if (!mounted ||
+        _destroying ||
+        _trayDisposing ||
+        _hidingToTray ||
+        _detachingFromIdle ||
+        !_hiddenInTray) {
+      return;
+    }
+    _cancelTrayIdleDetachTimer();
+    if (_trayIdleExitMinutes == 0) {
+      unawaited(_attemptIdleDetachToTray());
+      return;
+    }
+    _scheduleTrayIdleDetach();
+  }
+
+  void _scheduleTrayIdleDetach({Duration? overrideDelay}) {
+    _cancelTrayIdleDetachTimer();
+    if (!mounted || _destroying || _trayDisposing || !_hiddenInTray) return;
+    final minutes = _trayIdleExitMinutes;
+    if (overrideDelay == null && minutes < 0) return;
+    final delay =
+        overrideDelay ?? Duration(minutes: minutes <= 0 ? 1 : minutes);
+    _trayIdleDetachTimer = Timer(delay, () {
+      _trayIdleDetachTimer = null;
+      unawaited(_attemptIdleDetachToTray());
+    });
+  }
+
+  Future<void> _attemptIdleDetachToTray() async {
+    if (!mounted ||
+        _destroying ||
+        _trayDisposing ||
+        !_hiddenInTray ||
+        _hidingToTray ||
+        _detachingFromIdle) {
+      return;
+    }
+    if (_trayIdleExitMinutes < 0) return;
+    if (!_canDetachUiToTray()) {
+      _scheduleTrayIdleDetach(overrideDelay: const Duration(minutes: 1));
+      return;
+    }
+    _detachingFromIdle = true;
+    try {
+      final detached = await _detachUiToTrayNow();
+      if (!detached && mounted && !_destroying && _hiddenInTray) {
+        _scheduleTrayIdleDetach(overrideDelay: const Duration(minutes: 1));
+      }
+    } on Object {
+      if (mounted && !_destroying && _hiddenInTray) {
+        _scheduleTrayIdleDetach(overrideDelay: const Duration(minutes: 1));
+      }
+    } finally {
+      _detachingFromIdle = false;
+    }
+  }
+
+  Future<bool> _detachUiToTrayNow() async {
+    if (!_canDetachUiToTray()) return false;
+    if (Get.isRegistered<AgentController>() &&
+        !Get.isPrepared<AgentController>()) {
+      try {
+        await Get.find<AgentController>().prepareForExit().timeout(
+          const Duration(seconds: 2),
+        );
+      } on Object {
+        // Best-effort save before detaching UI.
+      }
+    }
+    await _flushPendingConfigSaves();
+    if (!mounted || _destroying) return false;
+    if (!_canDetachUiToTray() || (_detachingFromIdle && !_hiddenInTray)) {
+      return false;
+    }
+    final detached = await Get.find<DaemonSyncService>().detachToTray();
+    if (!mounted || _destroying || !detached) return false;
+    _trayDisposing = true;
+    try {
+      await _tray?.disposeTray().timeout(const Duration(seconds: 1));
+    } on Object {
+      // Daemon already owns the tray; proxy cleanup must not block UI exit.
+    }
+    _destroying = true;
+    _allowExit = true;
+    try {
+      await _saveWindowPlacement();
+      await _window.exitToTray();
+      return true;
+    } on Object {
+      _allowExit = false;
+      _destroying = false;
+      _trayDisposing = false;
+      rethrow;
     }
   }
 
@@ -421,6 +613,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   Future<void> _showFromTray() async {
     if (_destroying) return;
+    _cancelTrayIdleDetachTimer();
     _hiddenInTray = false;
     _windowMinimized = false;
     _updateMonitoringVisibility();
@@ -430,6 +623,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   void _onWindowReopenedFromNative() {
     if (_destroying) return;
+    _cancelTrayIdleDetachTimer();
     _hiddenInTray = false;
     _windowMinimized = false;
     _updateMonitoringVisibility();
@@ -528,10 +722,14 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     bool fromSystem = false,
   }) async {
     if (_destroying) return false;
+    _cancelTrayIdleDetachTimer();
     _destroying = true;
     try {
       if (!await _prepareExit()) return false;
       await _saveWindowPlacement();
+      if (Get.isRegistered<DaemonSyncService>()) {
+        await Get.find<DaemonSyncService>().shutdownDaemonForExit();
+      }
       await beforeDestroy?.call();
       _allowExit = true;
       if (fromSystem) return true;
@@ -630,6 +828,19 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         if (failure != null &&
             !await _confirmExit([
               _cleanupIssue('停止端口转发', '通过端口转发的连接会中断。', failure),
+            ])) {
+          return false;
+        }
+      }
+    }
+
+    if (Get.isRegistered<X11ForwardingController>()) {
+      final x11 = Get.find<X11ForwardingController>();
+      if (x11.hasActiveDaemonTunnels || x11.hasPending) {
+        final failure = await _runExitCleanup(_ExitCleanup.x11, x11.stopAll);
+        if (failure != null &&
+            !await _confirmExit([
+              _cleanupIssue('停止 X11 转发', '通过 X11 转发的图形窗口将会关闭。', failure),
             ])) {
           return false;
         }
@@ -812,6 +1023,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 
   Future<void> _revealForExitPrompt() async {
+    _cancelTrayIdleDetachTimer();
     _hiddenInTray = false;
     _windowMinimized = false;
     _updateMonitoringVisibility();
@@ -836,6 +1048,8 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void dispose() {
+    _cancelTrayIdleDetachTimer();
+    _trayIdleSettingWorker?.dispose();
     if (_projects?.onReview == _reviewProject) _projects?.onReview = null;
     if (_globalForward case final globalForward?) {
       if (globalForward.onOpenForwardCenter == _openGlobalForwardCenter) {
@@ -933,6 +1147,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void onWindowRestored() {
+    _cancelTrayIdleDetachTimer();
     _windowMinimized = false;
     if (_hiddenInTray) {
       _hiddenInTray = false;

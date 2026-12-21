@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:get/get.dart';
 
+import '../../domain/daemon/daemon_client.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/projects/code_project.dart';
 import 'project_connector.dart';
@@ -27,6 +28,8 @@ class ProjectReview {
     _expired.value = true;
     _cancelled.complete(false);
   }
+
+  void expire() => _expire();
 }
 
 typedef ReviewProjectAction = Future<bool> Function(ProjectReview review);
@@ -36,14 +39,31 @@ typedef ReviewProjectAction = Future<bool> Function(ProjectReview review);
 class ProjectClient {
   ProjectClient({
     required this.target,
-    required this._connector,
+    required ProjectConnector this._connector,
     required this._bound,
     required this._review,
     required this._lost,
     required this._onCapabilitiesChanged,
-  }) : _caps = ProjectCapabilities.pending(target).obs;
+  }) : _daemon = null,
+       _caps = ProjectCapabilities.pending(target).obs;
+
+  ProjectClient.daemon({
+    required this.target,
+    required DaemonClient this._daemon,
+    required this._bound,
+    ProjectCapabilities? initialCapabilities,
+  }) : _connector = null,
+       _review = _denyDaemonReview,
+       _lost = _noop,
+       _onCapabilitiesChanged = _noop,
+       _caps = (initialCapabilities ?? ProjectCapabilities.pending(target)).obs;
+
+  static Future<bool> _denyDaemonReview(ProjectReview _) async => false;
+  static void _noop() {}
+
   final CodeProject target;
-  final ProjectConnector _connector;
+  final ProjectConnector? _connector;
+  final DaemonClient? _daemon;
   final void Function() _onCapabilitiesChanged;
   PagaCodeChannel? _channel;
   Future<void>? _opening;
@@ -61,16 +81,67 @@ class ProjectClient {
   ProjectReview? _activeReview;
   Future<void> _tail = Future.value();
 
+  void updateDaemonCapabilities(ProjectCapabilities caps) {
+    if (_daemon == null || _closed.value) return;
+    _caps.value = caps;
+  }
+
+  void markDaemonDisconnected() {
+    if (_daemon == null || _closed.value) return;
+    _closed.value = true;
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
+
   Future<void> ensureConnected({ProjectTrust? trust}) async {
     _check();
     if (connected) return;
+    if (_daemon case final daemon?) {
+      await (_opening ??= _openDaemon(
+        daemon,
+        allowTrustPrompt: trust != null,
+      ).whenComplete(() => _opening = null));
+      _check();
+      return;
+    }
     await (_opening ??= _open(trust).whenComplete(() => _opening = null));
     _check();
   }
 
+  Future<void> _openDaemon(
+    DaemonClient daemon, {
+    required bool allowTrustPrompt,
+  }) async {
+    target.validate();
+    try {
+      final snap = await daemon.request('projects.connect', {
+        'projectId': target.id,
+        'allowTrustPrompt': allowTrustPrompt,
+      });
+      _check();
+      final clientsList = snap['clients'];
+      if (clientsList is List<dynamic>) {
+        for (final raw in clientsList) {
+          if (raw is Map<String, dynamic> && raw['projectId'] == target.id) {
+            final capsRaw = raw['capabilities'];
+            if (capsRaw is Map<String, dynamic>) {
+              _caps.value = ProjectCapabilities.fromDaemonJson(target, capsRaw);
+            }
+            break;
+          }
+        }
+      }
+    } on DaemonException catch (e) {
+      throw ProjectException(e.code);
+    } on ProjectException {
+      rethrow;
+    } on Object {
+      throw const ProjectException('helper_unavailable');
+    }
+  }
+
   Future<void> _open(ProjectTrust? trust) async {
     target.validate();
-    final channel = await _connector.open(
+    final channel = await _connector!.open(
       target,
       cancelled: _cancelled.future,
       trust: trust,
@@ -185,6 +256,20 @@ class ProjectClient {
     if (!capabilities.tools.any((t) => t.toolName == name)) {
       throw const ProjectException('access_denied');
     }
+    if (_daemon case final daemon?) {
+      try {
+        final result = await daemon.request('projects.call', {
+          'projectId': target.id,
+          'tool': name,
+          'arguments': arguments,
+          'caller': _callerName(caller),
+        });
+        _check(authorized);
+        return result;
+      } on DaemonException catch (e) {
+        throw ProjectException(e.code);
+      }
+    }
     if (_pending >= 8) throw const ProjectException('project_busy');
     // Snapshot arguments before crossing an asynchronous approval boundary.
     final body = jsonEncode(arguments);
@@ -198,8 +283,12 @@ class ProjectClient {
     _tail = done.future;
     _pending++;
     try {
-      await ensureConnected();
       await old;
+      _check(authorized);
+      if (generation != _connectionGeneration) {
+        throw const ProjectException('connection_lost');
+      }
+      await ensureConnected();
       _check(authorized);
       if (generation != _connectionGeneration) {
         throw const ProjectException('connection_lost');
@@ -360,7 +449,24 @@ class ProjectClient {
     return result;
   }
 
+  static String _callerName(ProjectCaller caller) => switch (caller) {
+    ProjectCaller.desktop => 'desktop',
+    ProjectCaller.agent => 'agent',
+    ProjectCaller.mcp => 'mcp',
+  };
+
   void cancelApproval(ProjectCaller caller) {
+    if (_daemon case final daemon?) {
+      unawaited(
+        daemon
+            .request('projects.cancel_approval', {
+              'projectId': target.id,
+              'caller': _callerName(caller),
+            })
+            .catchError((Object _) => const <String, dynamic>{}),
+      );
+      return;
+    }
     final review = _activeReview;
     if (review != null && review.caller == caller) review._expire();
   }
@@ -368,10 +474,10 @@ class ProjectClient {
   Future<void> close() async {
     if (_closed.value) return;
     _closed.value = true;
-    _cancelled.complete();
+    if (!_cancelled.isCompleted) _cancelled.complete();
     _activeReview?._expire();
     _cache.clear();
-    await _closeChannel();
+    if (_daemon == null) await _closeChannel();
   }
 
   Future<void> _closeChannel() async {

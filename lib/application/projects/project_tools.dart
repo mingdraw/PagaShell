@@ -260,6 +260,52 @@ class ProjectCapabilities {
       throw const ProjectException('protocol_mismatch');
     }
   }
+  ProjectCapabilities._({
+    required this.os,
+    required this.arch,
+    required this.version,
+    required this.index,
+    required this.remoteId,
+    required this.tasks,
+    required this.languages,
+    required this.code,
+    required this.view,
+    required this.writable,
+    required this.git,
+    required this.run,
+    required this.graph,
+    required this.pending,
+  });
+
+  factory ProjectCapabilities.fromDaemonJson(
+    CodeProject target,
+    Map<String, dynamic> data,
+  ) {
+    if (data['pending'] == true) {
+      return ProjectCapabilities.pending(target);
+    }
+    return ProjectCapabilities._(
+      pending: false,
+      os: data['os'] as String? ?? '',
+      arch: data['arch'] as String? ?? '',
+      version: data['version'] as String? ?? '',
+      remoteId: data['remoteId'] as String? ?? '',
+      index: data['index'] as String? ?? '',
+      tasks: List.unmodifiable(
+        (data['tasks'] as List<dynamic>? ?? const []).whereType<String>(),
+      ),
+      languages: List.unmodifiable(
+        (data['languages'] as List<dynamic>? ?? const []).whereType<String>(),
+      ),
+      code: data['code'] == true && target.access == ProjectAccess.code,
+      view: data['view'] == true && target.access != ProjectAccess.status,
+      writable: data['writable'] == true && target.writable,
+      git: data['git'] == true && target.access != ProjectAccess.status,
+      run: data['run'] == true && target.run,
+      graph: data['graph'] == true && target.access != ProjectAccess.status,
+    );
+  }
+
   static final _id = RegExp(r'^[a-zA-Z0-9_-]{1,64}$');
   static List<String> _names(Object? value) {
     final names = List<String>.from(value as List<dynamic>);

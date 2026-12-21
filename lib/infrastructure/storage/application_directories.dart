@@ -10,14 +10,33 @@ import '../files/io_local_file_repository.dart';
 /// unsandboxed for Authorization Services. Never copy an open SQLite database.
 abstract final class ApplicationDirectories {
   static const _bundle = 'io.github.zhongxuming.pagashell';
+  static String? _seededHomeDirectory;
+  static Directory? _seededDocumentsDirectory;
+  static Directory? _seededSupportDirectory;
+
+  static void seedStartupDirectories({
+    String? userHomeDirectory,
+    Directory? documentsDirectory,
+    Directory? supportDirectory,
+  }) {
+    if (userHomeDirectory != null) _seededHomeDirectory = userHomeDirectory;
+    if (documentsDirectory != null) {
+      _seededDocumentsDirectory = documentsDirectory;
+    }
+    if (supportDirectory != null) {
+      _seededSupportDirectory = supportDirectory;
+    }
+  }
 
   static Future<String> recordings({String? userHomeDirectory}) async =>
       path.join(await _home(userHomeDirectory), 'PagaShell', 'Recordings');
 
   static Future<Directory> database() async {
-    final documents = await getApplicationDocumentsDirectory();
+    final documents =
+        _seededDocumentsDirectory ?? await getApplicationDocumentsDirectory();
     if (Platform.isWindows) {
-      final support = await getApplicationSupportDirectory();
+      final support =
+          _seededSupportDirectory ?? await getApplicationSupportDirectory();
       return preferExisting(documents, support, 'pagashell.sqlite');
     }
     if (!Platform.isMacOS) return documents;
@@ -29,7 +48,8 @@ abstract final class ApplicationDirectories {
   }
 
   static Future<Directory> vault() async {
-    final current = await getApplicationSupportDirectory();
+    final current =
+        _seededSupportDirectory ?? await getApplicationSupportDirectory();
     if (!Platform.isMacOS) return current;
     final home = await _home();
     final legacy = Directory(
@@ -50,6 +70,7 @@ abstract final class ApplicationDirectories {
   static Future<String> _home([String? userHomeDirectory]) async {
     final home =
         userHomeDirectory ??
+        _seededHomeDirectory ??
         (Platform.isMacOS
             ? await const MethodChannel('pagashell/files')
                   .invokeMethod<String>('getUserHomeDirectory')

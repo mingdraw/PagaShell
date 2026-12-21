@@ -11,6 +11,7 @@ import 'application/settings/settings_controller.dart';
 import 'application/tray/system_tray_controller.dart';
 import 'domain/entities/app_theme_mode.dart';
 import 'domain/repositories/settings_repository.dart';
+import 'presentation/components/app_launch_splash.dart';
 import 'presentation/localization/app_translations.dart';
 import 'presentation/navigation/app_notice.dart';
 import 'presentation/navigation/app_routes.dart';
@@ -42,6 +43,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
   late final SettingsController _settings;
   Worker? _themeSync;
   bool _localeReady = false;
+  bool _contentRevealed = false;
 
   @override
   void initState() {
@@ -50,6 +52,14 @@ class _PagaShellAppState extends State<PagaShellApp> {
       WidgetsBinding.instance.platformDispatcher.locale,
     );
     Get.fallbackLocale = AppTranslations.defaultLocale;
+    final initialLocale = Get.locale;
+    if (initialLocale != null &&
+        initialLocale != AppTranslations.defaultLocale &&
+        !AppTranslations.hasLocale(initialLocale)) {
+      unawaited(
+        AppTranslations.prepareLocale(initialLocale).catchError((Object _) {}),
+      );
+    }
     AppTranslations.registerLoaded();
     Get.addPages(AppRoutes.pages);
     (widget.binding ?? AppBinding()).dependencies();
@@ -129,12 +139,22 @@ class _PagaShellAppState extends State<PagaShellApp> {
     super.dispose();
   }
 
+  void _scheduleContentReveal(TargetPlatform platform) {
+    if (_contentRevealed) return;
+    _contentRevealed = true;
+    AppLaunchSplash.scheduleRevealContent(platform: platform);
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (!_localeReady) return const SizedBox.shrink();
+    if (!_localeReady) {
+      return Obx(() => AppLaunchSplash(themeMode: _settings.themeMode.value));
+    }
     return Obx(() {
       // 首帧使用已保存的模式，避免启动时先显示系统主题再跳变。
-      if (!_settings.isLoaded.value) return const SizedBox.shrink();
+      if (!_settings.isLoaded.value) {
+        return AppLaunchSplash(themeMode: _settings.themeMode.value);
+      }
       final savedLocale = AppTranslations.localeForLanguageCode(
         _settings.languageCode.value,
       );
@@ -147,6 +167,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
         }
       }
       final targetPlatform = widget.platform ?? defaultTargetPlatform;
+      _scheduleContentReveal(targetPlatform);
       return shadcn.ShadcnApp(
         title: 'PagaShell',
         debugShowCheckedModeBanner: false,

@@ -1037,6 +1037,115 @@ pub async fn ssh_stop_x11(session_id: u32) {
     }
 }
 
+/// 打开无 PTY 的保活会话通道以承载后台 X11 转发，并返回远端自动分配的 DISPLAY。
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn ssh_start_daemon_x11(
+    session_id: u32,
+    on_status: impl Fn(SshX11Status) + Send + Sync + 'static,
+    on_closed: impl FnOnce() + Send + 'static,
+) -> Result<Option<Option<String>>> {
+    let (handle, x11) = {
+        let sessions = SESSIONS.lock().await;
+        let entry = sessions
+            .get(&session_id)
+            .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
+        (entry.handle.clone(), entry.x11.clone())
+    };
+
+    let mut channel = {
+        let guard = handle.read().await;
+        guard.channel_open_session().await?
+    };
+
+    let Some(mut x11_lease) = x11
+        .request(&mut channel, ssh_x11::Request::new(on_status))
+        .await
+    else {
+        return Ok(None);
+    };
+
+    channel
+        .exec(
+            true,
+            "printf 'PAGASHELL_X11_DISPLAY=%s\\n' \"${DISPLAY:-}\"; trap 'exit 0' TERM INT HUP; while :; do sleep 3600; done",
+        )
+        .await?;
+
+    let mut display: Option<String> = None;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut channel_closed = false;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    if line_buf.len() < 4096 {
+                        let take = data.len().min(4096 - line_buf.len());
+                        line_buf.extend_from_slice(&data[..take]);
+                    }
+                    let text = String::from_utf8_lossy(&line_buf);
+                    if let Some(pos) = text.find("PAGASHELL_X11_DISPLAY=") {
+                        let rest = &text[pos + "PAGASHELL_X11_DISPLAY=".len()..];
+                        if let Some(nl) = rest.find('\n') {
+                            let val = rest[..nl].trim_matches(['\r', ' ', '\t']);
+                            if !val.is_empty() {
+                                display = Some(val.to_owned());
+                            }
+                            break;
+                        }
+                    }
+                    if line_buf.len() >= 4096 {
+                        break;
+                    }
+                }
+                Some(ChannelMsg::Close) | Some(ChannelMsg::ExitStatus { .. }) | None => {
+                    channel_closed = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    })
+    .await;
+
+    if channel_closed {
+        drop(x11_lease);
+        on_closed();
+        return Ok(None);
+    }
+
+    struct X11CloseGuard(Option<Box<dyn FnOnce() + Send>>);
+    impl Drop for X11CloseGuard {
+        fn drop(&mut self) {
+            if let Some(cb) = self.0.take() {
+                cb();
+            }
+        }
+    }
+
+    let mut sessions = SESSIONS.lock().await;
+    let Some(entry) = sessions.get_mut(&session_id) else {
+        drop(sessions);
+        drop(x11_lease);
+        on_closed();
+        return Err(anyhow!("会话已关闭"));
+    };
+    if let Some(prev) = entry.shell_task.take() {
+        prev.abort();
+    }
+    let guard = X11CloseGuard(Some(Box::new(on_closed)));
+    entry.shell_task = Some(tokio::spawn(async move {
+        let _closed_guard = guard;
+        let lease = &mut x11_lease;
+        while let Some(msg) = channel.wait().await {
+            if matches!(msg, ChannelMsg::Close | ChannelMsg::ExitStatus { .. }) {
+                break;
+            }
+        }
+        let _ = lease;
+    }));
+    Ok(Some(display))
+}
+
 pub async fn ssh_start_x11_terminal(
     session_id: u32,
     cols: u32,
@@ -1852,6 +1961,19 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
     Ok(())
 }
 
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn ssh_session_is_alive(session_id: u32) -> bool {
+    let handle = {
+        let guard = SESSIONS.lock().await;
+        guard.get(&session_id).map(|entry| entry.handle.clone())
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    let guard = handle.read().await;
+    !guard.is_closed()
+}
+
 const FORWARD_BUFFER: usize = 64 * 1024;
 const MAX_FORWARD_CONNECTIONS: usize = 256;
 const FORWARD_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1898,7 +2020,8 @@ pub async fn ssh_start_port_forwards(
     }
 }
 
-async fn start_port_forwards(
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn start_port_forwards(
     session_id: u32,
     ports: Vec<ForwardPortSpec>,
     emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,

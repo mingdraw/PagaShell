@@ -54,7 +54,7 @@ extension _AgentQueueOperations on AgentController {
     final text = input.trim();
     if (text.isEmpty || isClosed) return Future<void>.value();
     if (project != null &&
-        (!project!.connected ||
+        (!project!.active ||
             (referencedSessions ?? selectedSessions).isNotEmpty)) {
       error.value = '远端项目不可用，请重新引用';
       return Future<void>.value();

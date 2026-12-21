@@ -68,6 +68,10 @@ abstract interface class SettingsRepository {
 
   Future<void> saveMinimizeToTrayOnClose(bool enabled);
 
+  Future<int> readTrayIdleExitMinutes();
+
+  Future<void> saveTrayIdleExitMinutes(int minutes);
+
   Future<bool?> readRdpPerformanceMode();
 
   Future<void> saveRdpPerformanceMode(bool enabled);

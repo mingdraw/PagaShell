@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 
+import '../../domain/daemon/daemon_client.dart';
 import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/global_port_forward_config.dart';
 import '../../domain/entities/host.dart';
@@ -10,6 +11,7 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../daemon/daemon_connect_override.dart';
 import '../hosts/host_controller.dart';
 
 /// 单个 SSH 服务在全局端口转发中心中的实时运行状态。
@@ -114,12 +116,16 @@ class GlobalPortForwardController extends GetxController {
     required this._settingsRepository,
     required this._hosts,
     this._knownHosts,
+    this._daemon,
+    this._syncHostSecrets,
   });
 
   final SshEngine _engine;
   final SettingsRepository _settingsRepository;
   final HostController _hosts;
   final KnownHostRepository? _knownHosts;
+  final DaemonClient? _daemon;
+  final Future<void> Function(String hostId)? _syncHostSecrets;
 
   final config = const GlobalPortForwardConfig().obs;
   final isLoaded = false.obs;
@@ -142,8 +148,11 @@ class GlobalPortForwardController extends GetxController {
   final _startings = <String, Completer<void>>{};
   final _cleanups = <String, Future<void>>{};
   final _hostKeyDecisions = <String, Completer<bool>>{};
+  final _reviewHostKeyHandlers = <String, PortForwardHostKeyReviewer>{};
   final _portWrites = <String, Future<void>>{};
   final _configQueue = _SerialQueue();
+  StreamSubscription<DaemonEvent>? _daemonEventsSub;
+  StreamSubscription<DaemonCallback>? _daemonCallbacksSub;
 
   bool _disposed = false;
   Worker? _hostWorker;
@@ -265,6 +274,12 @@ class GlobalPortForwardController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    if (_daemon case final daemon?) {
+      _daemonEventsSub = daemon.events.listen(_handleDaemonEvent);
+      _daemonCallbacksSub = daemon.callbacks.listen(
+        (cb) => unawaited(_handleDaemonCallback(daemon, cb)),
+      );
+    }
     unawaited(ready);
     _hostWorker = ever(_hosts.hosts, (_) => _onHostsChanged());
   }
@@ -273,6 +288,13 @@ class GlobalPortForwardController extends GetxController {
   void onClose() {
     _disposed = true;
     _hostWorker?.dispose();
+    final eventsCancel = _daemonEventsSub?.cancel();
+    final callbacksCancel = _daemonCallbacksSub?.cancel();
+    _daemonEventsSub = null;
+    _daemonCallbacksSub = null;
+    if (eventsCancel != null) unawaited(eventsCancel);
+    if (callbacksCancel != null) unawaited(callbacksCancel);
+    _reviewHostKeyHandlers.clear();
     for (final completer in _hostKeyDecisions.values) {
       if (!completer.isCompleted) completer.complete(false);
     }
@@ -290,6 +312,15 @@ class GlobalPortForwardController extends GetxController {
       if (_disposed) return;
       if (saved != null) {
         config.value = saved;
+      }
+      if (_daemon case final daemon?) {
+        try {
+          await daemon.request('forward.sync_config', config.value.toJson());
+          final status = await daemon.request('forward.status');
+          if (!_disposed) _applyDaemonState(status);
+        } on Object {
+          // Daemon may not be attached in standalone mode or during early startup.
+        }
       }
     } on Object {
       // Fall back to defaults so startup is never blocked.
@@ -317,6 +348,13 @@ class GlobalPortForwardController extends GetxController {
     } on Object {
       if (!_disposed && identical(config.value, next)) config.value = previous;
       rethrow;
+    }
+    if (_daemon case final daemon?) {
+      try {
+        await daemon.request('forward.sync_config', next.toJson());
+      } on Object {
+        // 守护进程暂未连接时不阻断本地配置持久化。
+      }
     }
   }
 
@@ -518,10 +556,12 @@ class GlobalPortForwardController extends GetxController {
     while (_portWrites.containsKey(hostId)) {
       await _portWrites[hostId];
     }
-    if (_disposed || target == null || isServiceAlive(hostId)) return;
+    final abortedWithoutTarget =
+        target == null && (_daemon == null || resolver != null);
+    if (_disposed || abortedWithoutTarget || isServiceAlive(hostId)) return;
     // The SSH service may have switched to Mosh while prompting for credentials.
-    if (target.host.id != hostId ||
-        !target.host.supportsSshChannels ||
+    if ((target != null &&
+            (target.host.id != hostId || !target.host.supportsSshChannels)) ||
         !canAddService(hostId)) {
       throw const SshEngineException('服务配置已变更，请重新连接');
     }
@@ -537,6 +577,60 @@ class GlobalPortForwardController extends GetxController {
     final enabledPorts = List<ForwardPort>.unmodifiable(
       ports.where((p) => p.enabled),
     );
+    if (_daemon case final daemon?) {
+      final overrideChain = target == null
+          ? null
+          : encodeDaemonConnectOverride(
+              target.host,
+              target.credentials,
+              target.gateway,
+            );
+      if (overrideChain == null) {
+        await _syncHostSecrets?.call(hostId);
+      }
+      if (_disposed || isServiceAlive(hostId)) return;
+      if (reviewHostKey != null) {
+        _reviewHostKeyHandlers[hostId] = reviewHostKey;
+      }
+      _setRuntime(
+        hostId,
+        PortForwardServiceRuntime(
+          hostId: hostId,
+          phase: PortForwardServicePhase.connecting,
+          activePorts: enabledPorts,
+        ),
+      );
+      try {
+        final status = await daemon.request('forward.start', {
+          'hostId': hostId,
+          'ports': [for (final p in ports) p.toJson()],
+          'allowHostKeyPrompt': true,
+          'overrideChain': ?overrideChain,
+        });
+        if (!_disposed) _applyDaemonState(status);
+      } on DaemonException catch (err) {
+        if (!_disposed) {
+          if (err.code == 'ssh_host_key_changed') {
+            try {
+              final latest = await daemon.request('forward.status');
+              if (!_disposed) _applyDaemonState(latest);
+            } on Object {
+              // 忽略补拉状态错误。
+            }
+            if (runtimeOf(hostId).hostKeyFailure case final review?) {
+              throw HostKeyChangedException(review, err.message);
+            }
+          }
+          throw SshEngineException(err.message);
+        }
+      } finally {
+        if (reviewHostKey != null &&
+            identical(_reviewHostKeyHandlers[hostId], reviewHostKey)) {
+          _reviewHostKeyHandlers.remove(hostId);
+        }
+      }
+      return;
+    }
     final cancel = Completer<void>();
     final starting = Completer<void>();
     _cancels[hostId] = cancel;
@@ -550,19 +644,20 @@ class GlobalPortForwardController extends GetxController {
       ),
     );
 
+    final resolved = target!;
     try {
       final session = await _engine.connect(
-        target.host,
-        target.credentials,
+        resolved.host,
+        resolved.credentials,
         verifyHostKey: (key) => _verifyHostKey(
           hostId,
-          target.host,
+          resolved.host,
           key,
           cancelled: () => cancel.isCompleted,
           reviewHostKey: reviewHostKey ?? onReviewHostKey,
         ),
         cancelled: cancel.future,
-        gateway: target.gateway,
+        gateway: resolved.gateway,
       );
       if (session is! PortForwardSession) {
         await session.close();
@@ -667,6 +762,25 @@ class GlobalPortForwardController extends GetxController {
 
   /// 停止单个 SSH 服务的端口转发（含连接中取消与迟到句柄回收）。
   Future<void> stopService(String hostId) async {
+    if (_daemon case final daemon?) {
+      final decision = _hostKeyDecisions.remove(hostId);
+      if (decision != null && !decision.isCompleted) decision.complete(false);
+      final runtime = runtimeOf(hostId);
+      if (runtime.phase.isAlive &&
+          runtime.phase != PortForwardServicePhase.stopping) {
+        _setRuntime(
+          hostId,
+          PortForwardServiceRuntime(
+            hostId: hostId,
+            phase: PortForwardServicePhase.stopping,
+            activePorts: runtime.activePorts,
+          ),
+        );
+      }
+      final status = await daemon.request('forward.stop', {'hostId': hostId});
+      if (!_disposed) _applyDaemonState(status);
+      return;
+    }
     final runtime = runtimeOf(hostId);
     if (!runtime.phase.isAlive && _sessions[hostId] == null) {
       final pending = _cleanups[hostId];
@@ -692,6 +806,15 @@ class GlobalPortForwardController extends GetxController {
 
   /// 停止全部活跃的端口转发。
   Future<void> stopAll() async {
+    if (_daemon case final daemon?) {
+      for (final completer in _hostKeyDecisions.values) {
+        if (!completer.isCompleted) completer.complete(false);
+      }
+      _hostKeyDecisions.clear();
+      final status = await daemon.request('forward.stop_all');
+      if (!_disposed) _applyDaemonState(status);
+      return;
+    }
     final ids = <String>{
       for (final entry in serviceRuntimes.entries)
         if (entry.value.phase.isAlive) entry.key,
@@ -726,10 +849,24 @@ class GlobalPortForwardController extends GetxController {
     final trusted = failure?.trusted;
     if (failure == null || trusted == null) return;
     await _knownHosts?.removeIfMatches(trusted);
-    _setRuntime(
-      hostId,
-      runtimeOf(hostId).copyWith(clearHostKeyFailure: true, clearError: true),
-    );
+    if (_daemon case final daemon?) {
+      final status = await daemon.request('forward.clear_host_key_failure', {
+        'hostId': hostId,
+        'trusted': {
+          'protocol': trusted.protocol.name,
+          'hostname': trusted.hostname,
+          'port': trusted.port,
+          'keyType': trusted.keyType,
+          'fingerprint': trusted.fingerprint,
+        },
+      });
+      if (!_disposed) _applyDaemonState(status);
+    } else {
+      _setRuntime(
+        hostId,
+        runtimeOf(hostId).copyWith(clearHostKeyFailure: true, clearError: true),
+      );
+    }
     await startService(
       hostId,
       resolveTarget: resolveTarget,
@@ -856,6 +993,212 @@ class GlobalPortForwardController extends GetxController {
     StateError e => e.message,
     _ => fallback,
   };
+
+  void _handleDaemonEvent(DaemonEvent event) {
+    if (_disposed || event.event != 'forward.state') return;
+    _applyDaemonState(event.data);
+  }
+
+  void _applyDaemonState(Map<String, dynamic> data) {
+    if (_disposed) return;
+    final rawRuntimes = data['runtimes'];
+    if (rawRuntimes is! Map) return;
+    final next = <String, PortForwardServiceRuntime>{};
+    for (final entry in rawRuntimes.entries) {
+      final hostId = entry.key;
+      final val = entry.value;
+      if (hostId is! String || val is! Map<String, dynamic>) continue;
+      final phaseName = val['phase'] as String? ?? 'stopped';
+      final phase =
+          PortForwardServicePhase.values
+              .where((p) => p.name == phaseName)
+              .firstOrNull ??
+          PortForwardServicePhase.stopped;
+      final portErrors = <(ForwardPortDirection, int), String>{};
+      if (val['portErrors'] case final List<dynamic> errs) {
+        for (final item in errs) {
+          if (item is! Map<String, dynamic>) continue;
+          final port = item['listenPort'];
+          final msg = item['message'];
+          if (port is num && msg is String) {
+            final dir = ForwardPortDirection.fromWire(
+              item['direction'] as String?,
+            );
+            portErrors[(dir, port.toInt())] = msg;
+          }
+        }
+      }
+      final activePorts = <ForwardPort>[
+        if (val['activePorts'] case final List<dynamic> rawPorts)
+          for (final item in rawPorts)
+            if (item is Map<String, dynamic>) ForwardPort.fromJson(item),
+      ];
+      final existingReview = _hostKeyDecisions.containsKey(hostId)
+          ? serviceRuntimes[hostId]?.hostKeyReview
+          : null;
+      next[hostId] = PortForwardServiceRuntime(
+        hostId: hostId,
+        phase: phase,
+        error: val['error'] as String?,
+        portErrors: Map.unmodifiable(portErrors),
+        hostKeyReview: existingReview,
+        hostKeyFailure: _parseHostKeyFailure(val['hostKeyFailure']),
+        activePorts: List.unmodifiable(activePorts),
+      );
+    }
+    serviceRuntimes.assignAll(next);
+  }
+
+  static HostKeyReview? _parseHostKeyFailure(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final presented = _parseHostKeyRecord(raw['presented']);
+    if (presented == null) return null;
+    final trusted = _parseHostKeyRecord(raw['trusted']);
+    return HostKeyReview(presented: presented, trusted: trusted);
+  }
+
+  static SshHostKey? _parseHostKeyRecord(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final hostname = raw['hostname'];
+    final port = raw['port'];
+    final keyType = raw['keyType'];
+    final fingerprint = raw['fingerprint'];
+    if (hostname is! String ||
+        port is! num ||
+        keyType is! String ||
+        fingerprint is! String) {
+      return null;
+    }
+    return SshHostKey(
+      hostname: hostname,
+      port: port.toInt(),
+      keyType: keyType,
+      fingerprint: fingerprint,
+    );
+  }
+
+  Future<void> _handleDaemonCallback(
+    DaemonClient daemon,
+    DaemonCallback callback,
+  ) async {
+    switch (callback.method) {
+      case 'ui.forward_host_key_review':
+        final hostId = callback.params['hostId'];
+        final hostname = callback.params['hostname'];
+        final port = callback.params['port'];
+        final keyType = callback.params['keyType'];
+        final fingerprint = callback.params['fingerprint'];
+        if (hostId is! String ||
+            hostname is! String ||
+            port is! num ||
+            keyType is! String ||
+            fingerprint is! String) {
+          await daemon.replyCallback(
+            callback.id,
+            result: const {'approved': false},
+          );
+          return;
+        }
+        final presented = SshHostKey(
+          hostname: hostname,
+          port: port.toInt(),
+          keyType: keyType,
+          fingerprint: fingerprint,
+        );
+        final stored = await _knownHosts?.find(
+          presented.hostname,
+          presented.port,
+          protocol: presented.protocol,
+        );
+        if (_disposed) {
+          await daemon.replyCallback(
+            callback.id,
+            result: const {'approved': false},
+          );
+          return;
+        }
+        if (stored != null && stored.matches(presented)) {
+          await daemon.replyCallback(
+            callback.id,
+            result: const {'approved': true},
+          );
+          return;
+        }
+        final review = HostKeyReview(presented: presented, trusted: stored);
+        if (review.hasChanged) {
+          await daemon.replyCallback(
+            callback.id,
+            result: const {'approved': false},
+          );
+          return;
+        }
+        final bool trusted;
+        final reviewer = _reviewHostKeyHandlers[hostId] ?? onReviewHostKey;
+        final targetHost = _hosts.byId(hostId);
+        if (reviewer != null && targetHost != null) {
+          trusted = await reviewer(targetHost, review);
+        } else {
+          final completer = Completer<bool>();
+          _hostKeyDecisions[hostId] = completer;
+          _setRuntime(
+            hostId,
+            runtimeOf(hostId).copyWith(hostKeyReview: review),
+          );
+          trusted = await completer.future;
+        }
+        if (!trusted || _disposed) {
+          await daemon.replyCallback(
+            callback.id,
+            result: const {'approved': false},
+          );
+          return;
+        }
+        final repository = _knownHosts;
+        if (repository != null) {
+          final saved = await repository.trustIfAbsent(presented);
+          if (!saved) {
+            final latest = await repository.find(
+              presented.hostname,
+              presented.port,
+              protocol: presented.protocol,
+            );
+            if (latest != null && !latest.matches(presented)) {
+              await daemon.replyCallback(
+                callback.id,
+                result: const {'approved': false},
+              );
+              return;
+            }
+          }
+        }
+        await daemon.replyCallback(
+          callback.id,
+          result: const {'approved': true},
+        );
+      case 'ui.resolve_host_secrets':
+        final syncFn = _syncHostSecrets;
+        if (syncFn == null) return;
+        final hostId = callback.params['hostId'];
+        if (hostId is! String || hostId.isEmpty) {
+          await daemon.replyCallback(
+            callback.id,
+            errorCode: 'invalid_params',
+            errorMessage: '缺少 hostId',
+          );
+          return;
+        }
+        try {
+          await syncFn(hostId);
+          await daemon.replyCallback(callback.id, result: const {'ok': true});
+        } on Object catch (error) {
+          await daemon.replyCallback(
+            callback.id,
+            errorCode: 'resolve_secrets_failed',
+            errorMessage: error.toString(),
+          );
+        }
+    }
+  }
 }
 
 class _SerialQueue {

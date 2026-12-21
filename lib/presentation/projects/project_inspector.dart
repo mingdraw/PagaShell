@@ -195,6 +195,10 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
       unawaited(_load(ProjectTool.graph, {'symbol': name, 'limit': 24}));
       return;
     }
+    if (_kind == 'text' && _input.text.isEmpty) {
+      setState(() => _errorText = '输入搜索文本'.tr);
+      return;
+    }
     unawaited(
       _load(ProjectTool.search, {
         'kind': _kind,
@@ -382,6 +386,7 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
                 if (_errorText case final message?)
                   Text(
                     message,
+                    key: const ValueKey('project-inspector-error'),
                     style: TextStyle(
                       color: shadcn.Theme.of(context).colorScheme.destructive,
                     ),
@@ -431,7 +436,7 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
             '符号 @count · 引用 @refs · 语言 @langs'.trParams({
               'count': '${graph["symbols"]}',
               'refs': '${graph["references"]}',
-              'langs': languages.keys.join(', '),
+              'langs': languages.isEmpty ? '-' : languages.keys.join(', '),
             }),
           );
         }

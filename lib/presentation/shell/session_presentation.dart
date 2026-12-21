@@ -190,13 +190,26 @@ enum WorkspaceCenter {
     var running = 0;
     var failed = 0;
     var pending = controller.hasPending;
+    final seen = <String>{};
     for (final s in controller.terminals.values) {
+      seen.add(s.host.id);
       if (!s.x11Active || s.x11Status == X11Status.interrupted) {
         failed++;
       } else if (s.x11Status == X11Status.ready) {
         running++;
       } else {
         pending = true;
+      }
+    }
+    for (final entry in controller.daemonRuntimes.entries) {
+      if (seen.contains(entry.key)) continue;
+      final rt = entry.value;
+      if (rt.active && rt.status == X11Status.ready) {
+        running++;
+      } else if (rt.active && rt.status == X11Status.requesting) {
+        pending = true;
+      } else {
+        failed++;
       }
     }
     final dot = switch (running) {

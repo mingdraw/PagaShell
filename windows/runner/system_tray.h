@@ -7,6 +7,7 @@
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -14,9 +15,22 @@
 
 class WindowsSystemTray {
  public:
+  struct MenuItem {
+    std::string id;
+    std::string label;
+    std::string kind;
+    bool enabled = true;
+    bool checked = false;
+    std::vector<MenuItem> children;
+  };
+
   WindowsSystemTray(
       HWND hwnd,
       flutter::MethodChannel<flutter::EncodableValue>* channel);
+  WindowsSystemTray(
+      HWND hwnd,
+      std::function<void()> on_icon_activated,
+      std::function<void(const std::string&)> on_menu_item_selected);
   ~WindowsSystemTray();
 
   WindowsSystemTray(const WindowsSystemTray&) = delete;
@@ -29,19 +43,13 @@ class WindowsSystemTray {
   std::optional<LRESULT> HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
                                        LPARAM lparam);
 
+  void ApplyState(const std::string& tooltip,
+                  bool has_active_services,
+                  std::vector<MenuItem> items);
   void Dispose();
   void SetDarkModeOverride(std::optional<bool> dark_mode);
 
  private:
-  struct MenuItem {
-    std::string id;
-    std::string label;
-    std::string kind;
-    bool enabled = true;
-    bool checked = false;
-    std::vector<MenuItem> children;
-  };
-
   bool Initialize();
   bool AddIcon();
   void UpdateTooltip(const std::string& tooltip);
@@ -54,6 +62,8 @@ class WindowsSystemTray {
 
   HWND hwnd_ = nullptr;
   flutter::MethodChannel<flutter::EncodableValue>* channel_ = nullptr;
+  std::function<void()> on_icon_activated_;
+  std::function<void(const std::string&)> on_menu_item_selected_;
   NOTIFYICONDATAW nid_{};
   HICON icon_ = nullptr;
   bool owns_icon_ = false;

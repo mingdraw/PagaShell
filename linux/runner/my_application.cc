@@ -47,7 +47,8 @@ static void window_channel_call_cb(FlMethodChannel*, FlMethodCall* call,
     fl_method_call_respond_success(call, nullptr, nullptr);
     return;
   }
-  if (g_strcmp0(method, "destroyWindow") == 0) {
+  if (g_strcmp0(method, "destroyWindow") == 0 ||
+      g_strcmp0(method, "exitUiToTray") == 0) {
     fl_method_call_respond_success(call, nullptr, nullptr);
     g_idle_add(destroy_window_idle_cb, g_object_ref(window));
     return;
@@ -116,10 +117,21 @@ static void my_application_activate(GApplication* application) {
       project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+  gboolean prefer_dark = FALSE;
+  g_autofree gchar* theme_name = nullptr;
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark,
+                 "gtk-theme-name", &theme_name, nullptr);
+  }
+  const gboolean is_dark =
+      prefer_dark ||
+      (theme_name != nullptr &&
+       (g_str_has_suffix(theme_name, "-dark") ||
+        g_str_has_suffix(theme_name, "-Dark") ||
+        g_str_has_suffix(theme_name, ":dark")));
   GdkRGBA background_color;
-  // Background defaults to black, override it here if necessary, e.g. #00000000
-  // for transparent.
-  gdk_rgba_parse(&background_color, "#000000");
+  // Match AppTheme.launchCanvas light/dark backgrounds instead of raw black.
+  gdk_rgba_parse(&background_color, is_dark ? "#0E1013" : "#F7F9FB");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));

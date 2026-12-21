@@ -233,6 +233,18 @@ class NativeAppWindow implements AppWindow {
   }
 
   @override
+  Future<void> exitToTray() async {
+    _isDestroying = true;
+    try {
+      await _windowChannel.invokeMethod<void>('exitUiToTray');
+      return;
+    } on MissingPluginException {
+      // Fall back to destroying when no custom runner handler is mounted.
+    }
+    await destroy();
+  }
+
+  @override
   Future<void> destroy() async {
     _isDestroying = true;
     try {

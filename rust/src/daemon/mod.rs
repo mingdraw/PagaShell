@@ -1,0 +1,22 @@
+//! Standalone Rust background daemon modules and native tray C ABI exports.
+pub(crate) mod forward;
+pub(crate) mod ipc_client;
+pub(crate) mod ipc_server;
+pub(crate) mod mcp_http;
+pub(crate) mod mcp_ops;
+pub(crate) mod mcp_ops_remote_code;
+pub(crate) mod mcp_ops_schema;
+pub(crate) mod ops_collectors;
+pub(crate) mod ops_parsers;
+pub(crate) mod paths;
+pub(crate) mod project_protocol;
+pub(crate) mod projects;
+pub(crate) mod protocol;
+pub(crate) mod proxy;
+pub(crate) mod proxy_os;
+pub(crate) mod proxy_tun;
+pub(crate) mod ssh_connect;
+pub(crate) mod state;
+pub(crate) mod tray_bridge;
+pub(crate) mod tray_menu;
+pub(crate) mod x11;

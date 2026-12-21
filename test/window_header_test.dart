@@ -83,6 +83,7 @@ void main() {
         ),
       );
       await pumpApp(tester, platform, appWindow: appWindow);
+      calls.remove('revealContent'); // Startup reveal, before user interaction.
       final sidebarToggle = find.byKey(const ValueKey('sidebar-toggle'));
       final settingsButton = find.byKey(const ValueKey('app-settings-button'));
       expect(find.byKey(const ValueKey('import-configuration')), findsNothing);
@@ -906,6 +907,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      calls.remove('revealContent');
       appWindow.calls.remove('isMaximized');
       addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
 

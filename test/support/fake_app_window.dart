@@ -22,6 +22,7 @@ class FakeAppWindow implements AppWindow {
   bool maximized = false;
   bool fullscreen = false;
   bool visible = true;
+  bool exitedToTray = false;
   bool emitFullscreenEvents = true;
   bool failEnterFullScreen = false;
   bool failExitFullScreen = false;
@@ -168,6 +169,13 @@ class FakeAppWindow implements AppWindow {
   @override
   Future<void> close() async {
     calls.add('close');
+  }
+
+  @override
+  Future<void> exitToTray() async {
+    calls.add('exitToTray');
+    exitedToTray = true;
+    visible = false;
   }
 
   @override

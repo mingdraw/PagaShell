@@ -1,0 +1,355 @@
+//! Local IPC client shared by FRB bindings and unit tests.
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+};
+
+use super::{
+    paths::DaemonPaths,
+    protocol::{read_frame, write_frame, ClientRole, IpcError, IpcMessage, IPC_PROTOCOL_VERSION},
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>>>;
+
+pub(crate) struct IpcClient {
+    tx: mpsc::Sender<IpcMessage>,
+    pending: PendingReplies,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    writer_abort: AbortHandle,
+    reader_abort: AbortHandle,
+    pub hello_ok: HelloMetadata,
+}
+
+impl Drop for IpcClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn drain_pending_with_disconnect(pending: &PendingReplies) {
+    let waiters: Vec<_> = {
+        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(IpcError::new(
+            "daemon_disconnected",
+            "守护进程连接已断开",
+        )));
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HelloMetadata {
+    pub pid: u32,
+    pub version: u32,
+    pub ui_already_attached: bool,
+}
+
+impl IpcClient {
+    pub(crate) async fn connect_default(
+        role: ClientRole,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)> {
+        let paths = DaemonPaths::resolve()?;
+        let token = paths.read_auth_token()?;
+        Self::connect_with(&paths.endpoint, &token, role).await
+    }
+
+    pub(crate) async fn connect_with(
+        endpoint: &str,
+        token: &str,
+        role: ClientRole,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)> {
+        #[cfg(unix)]
+        {
+            let stream =
+                tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(endpoint))
+                    .await
+                    .context("连接守护进程超时")?
+                    .context("无法连接守护进程套接字")?;
+            Self::handshake_stream(stream, token, role).await
+        }
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ClientOptions;
+
+            let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+            let client = loop {
+                match ClientOptions::new().open(endpoint) {
+                    Ok(client) => break client,
+                    Err(err)
+                        if err.raw_os_error() == Some(231) // ERROR_PIPE_BUSY
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => {
+                        return Err(anyhow::Error::new(err).context("无法连接守护进程命名管道"));
+                    }
+                }
+            };
+            Self::handshake_stream(client, token, role).await
+        }
+    }
+
+    async fn handshake_stream<S>(
+        stream: S,
+        token: &str,
+        role: ClientRole,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_frame(
+            &mut writer,
+            &IpcMessage::Hello {
+                token: token.to_owned(),
+                role,
+                version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await?;
+
+        let hello_ok = match tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut reader))
+            .await
+            .context("等待守护进程握手超时")?
+            .context("读取守护进程握手失败")?
+        {
+            Some(IpcMessage::HelloOk {
+                pid,
+                version,
+                ui_already_attached,
+            }) => HelloMetadata {
+                pid,
+                version,
+                ui_already_attached,
+            },
+            _ => bail!("守护进程拒绝了连接或令牌无效"),
+        };
+
+        let (tx, mut rx) = mpsc::channel::<IpcMessage>(128);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<IpcMessage>(128);
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
+
+        let writer_handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if write_frame(&mut writer, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = pending.clone();
+        let reader_handle = tokio::spawn(async move {
+            while let Ok(Some(msg)) = read_frame(&mut reader).await {
+                match msg {
+                    IpcMessage::Response { id, result, error } => {
+                        let waiter = {
+                            pending_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id)
+                        };
+                        if let Some(waiter) = waiter {
+                            let res = match error {
+                                Some(err) => Err(err),
+                                None => Ok(result.unwrap_or(Value::Null)),
+                            };
+                            let _ = waiter.send(res);
+                        }
+                    }
+                    other @ (IpcMessage::Event { .. } | IpcMessage::Callback { .. }) => {
+                        let _ = incoming_tx.send(other).await;
+                    }
+                    _ => {}
+                }
+            }
+            drain_pending_with_disconnect(&pending_reader);
+        });
+
+        Ok((
+            Arc::new(Self {
+                tx,
+                pending,
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                writer_abort: writer_handle.abort_handle(),
+                reader_abort: reader_handle.abort_handle(),
+                hello_ok,
+            }),
+            incoming_rx,
+        ))
+    }
+
+    /// 主动中止读写任务并拒绝所有在途请求，确保接收端立刻感知断开。
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.writer_abort.abort();
+        self.reader_abort.abort();
+        drain_pending_with_disconnect(&self.pending);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        if self.closed.load(Ordering::SeqCst) {
+            bail!("daemon_disconnected:守护进程连接已关闭");
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (wait_tx, wait_rx) = oneshot::channel();
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, wait_tx);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            bail!("daemon_disconnected:守护进程连接已关闭");
+        }
+        if self
+            .tx
+            .send(IpcMessage::Request {
+                id,
+                method: method.to_owned(),
+                params,
+            })
+            .await
+            .is_err()
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            bail!("daemon_disconnected:守护进程连接已关闭");
+        }
+        match tokio::time::timeout(timeout, wait_rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(err))) => Err(anyhow!("{}:{}", err.code, err.message)),
+            Ok(Err(_)) => Err(anyhow!("daemon_disconnected:守护进程连接已断开")),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(anyhow!("daemon_timeout:请求守护进程超时"))
+            }
+        }
+    }
+
+    pub(crate) async fn reply_callback(
+        &self,
+        id: u64,
+        result: Option<Value>,
+        error: Option<IpcError>,
+    ) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            bail!("daemon_disconnected:守护进程连接已关闭");
+        }
+        self.tx
+            .send(IpcMessage::CallbackReply { id, result, error })
+            .await
+            .map_err(|_| anyhow!("daemon_disconnected:守护进程连接已关闭"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn connect_open_duplex() -> (
+        Arc<IpcClient>,
+        mpsc::Receiver<IpcMessage>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_stream);
+            let hello = read_frame(&mut reader).await.unwrap();
+            assert!(matches!(hello, Some(IpcMessage::Hello { .. })));
+            write_frame(
+                &mut writer,
+                &IpcMessage::HelloOk {
+                    pid: 4242,
+                    version: IPC_PROTOCOL_VERSION,
+                    ui_already_attached: false,
+                },
+            )
+            .await
+            .unwrap();
+            // 保持连接与写入端开启，模拟 ui.detach_to_tray 后守护进程不主动关停套接字的场景。
+            while let Ok(Some(_)) = read_frame(&mut reader).await {}
+            drop(writer);
+        });
+        let (client, incoming) = IpcClient::handshake_stream(client_stream, "tok", ClientRole::Ui)
+            .await
+            .unwrap();
+        (client, incoming, server_task)
+    }
+
+    #[tokio::test]
+    async fn close_aborts_io_and_fails_pending_requests_on_open_stream() {
+        let (client, mut incoming, _server_task) = connect_open_duplex().await;
+        let pending_req = {
+            let client = client.clone();
+            tokio::spawn(async move { client.request("daemon.ping", json!({})).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        client.close();
+
+        let closed_ev = tokio::time::timeout(Duration::from_millis(200), incoming.recv())
+            .await
+            .expect("incoming channel should close promptly after IpcClient::close()");
+        assert!(closed_ev.is_none());
+
+        let err = tokio::time::timeout(Duration::from_millis(200), pending_req)
+            .await
+            .expect("pending request should finish promptly after IpcClient::close()")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("daemon_disconnected"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn drop_aborts_io_and_closes_incoming_on_open_stream() {
+        let (client, mut incoming, _server_task) = connect_open_duplex().await;
+        drop(client);
+
+        let closed_ev = tokio::time::timeout(Duration::from_millis(200), incoming.recv())
+            .await
+            .expect("incoming channel should close promptly after dropping IpcClient");
+        assert!(closed_ev.is_none());
+    }
+}

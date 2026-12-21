@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -12,6 +13,7 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
+import 'package:pagashell/presentation/components/app_launch_splash.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/settings/settings_page.dart';
@@ -190,6 +192,21 @@ void main() {
 
   testWidgets('读取已保存模式后再显示首帧，覆盖系统亮度', (tester) async {
     final repository = _DelayedSettingsRepository();
+    final windowCalls = <String>[];
+    const windowChannel = MethodChannel('pagashell/window');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      windowChannel,
+      (call) async {
+        windowCalls.add(call.method);
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowChannel,
+        null,
+      ),
+    );
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     await tester.pumpWidget(
@@ -199,9 +216,12 @@ void main() {
       ),
     );
     expect(find.byType(shadcn.ShadcnApp), findsNothing);
+    expect(find.byType(AppLaunchSplash), findsOneWidget);
     repository.saved.complete(AppThemeMode.dark);
     await tester.pumpAndSettle();
+    expect(find.byType(AppLaunchSplash), findsNothing);
     expect(colors(tester).brightness, Brightness.dark);
+    expect(windowCalls, contains('revealContent'));
   });
 
   testWidgets('切换主题保留主机数据、控制器和打开表单的输入', (tester) async {
