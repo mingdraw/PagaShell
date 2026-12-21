@@ -1,10 +1,6 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -33,8 +29,7 @@ import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_local_file_repository.dart';
 import 'support/shadcn_test_app.dart';
-
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+import 'support/widget_capture.dart';
 
 class _Engine implements SshEngine {
   _Engine(this.localFiles);
@@ -76,47 +71,8 @@ class _TransferSession extends FakeSftpSession {
   }
 }
 
-Future<void> _capture(
-  WidgetTester tester,
-  GlobalKey key, [
-  String name = 'sftp-workspace',
-]) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      Directory(_captureDir).createSync(recursive: true);
-      File('$_captureDir/$name.png')
-          .writeAsBytesSync(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(loadCaptureFonts);
   tearDown(Get.reset);
 
   Future<(_Engine, GlobalKey)> pumpApp(
@@ -259,7 +215,7 @@ void main() {
     expect(find.byType(TerminalView), findsNothing);
     expect(find.text('本地文件'), findsOneWidget);
     expect(find.text('远程文件'), findsOneWidget);
-    await _capture(tester, key);
+    await captureWidget(tester, key, 'sftp-workspace');
     final transferState = tester.state(find.byType(SftpPanel));
     tester.view.physicalSize = const Size(800, 600);
     await tester.pumpAndSettle();
@@ -275,7 +231,7 @@ void main() {
       lessThan(tester.getRect(find.byKey(const ValueKey('agent-panel'))).left),
     );
     expect(tester.takeException(), isNull);
-    await _capture(tester, key, 'sftp-independent-agent-small');
+    await captureWidget(tester, key, 'sftp-independent-agent-small');
     await tester.tap(findAppIconButton('收起 Agent'));
     await tester.pumpAndSettle();
     tester.view.physicalSize = const Size(1280, 800);
@@ -304,7 +260,7 @@ void main() {
           .focused,
       1,
     );
-    await _capture(tester, key, 'ssh-sftp-tab-pane');
+    await captureWidget(tester, key, 'ssh-sftp-tab-pane');
     expect(find.byType(TerminalView), findsOneWidget);
     expect(find.byType(SftpPanel), findsNothing);
     expect(find.byType(SftpPanel, skipOffstage: false), findsOneWidget);
@@ -497,7 +453,7 @@ void main() {
       find.byKey(const ValueKey('sftp-path-/local/downloads')),
       findsOneWidget,
     );
-    await _capture(tester, key, 'reordered-session-tabs');
+    await captureWidget(tester, key, 'reordered-session-tabs');
     await dragTab(tester, second, first, after: false);
     expectOrder([second, first, transfer], second);
 
@@ -722,7 +678,7 @@ void main() {
       );
     }
     await tester.pumpAndSettle();
-    await _capture(tester, key, 'narrow-tab-pane');
+    await captureWidget(tester, key, 'narrow-tab-pane');
     expect(tester.takeException(), isNull);
     final dashboard = find.byKey(const ValueKey('open-dashboard'));
     final pinned = tester.getRect(dashboard);

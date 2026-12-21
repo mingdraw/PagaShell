@@ -1,10 +1,7 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,48 +26,26 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_vnc_engine.dart';
 import 'support/in_memory_binding.dart';
+import 'support/widget_capture.dart';
 
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
 final _captureKey = GlobalKey();
 
 Future<void> _capture(WidgetTester tester, String name) async {
-  if (_captureDir.isEmpty) return;
+  if (widgetCaptureDir.isEmpty) return;
   final locale = Get.locale;
   // Widget-test fonts have no CJK fallback; English keeps captures readable.
   unawaited(Get.updateLocale(const Locale('en', 'US')));
   await tester.pumpAndSettle();
-  await tester.runAsync(() async {
-    final boundary =
-        _captureKey.currentContext!.findRenderObject()!
-            as RenderRepaintBoundary;
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-  unawaited(Get.updateLocale(locale ?? const Locale('zh', 'CN')));
-  await tester.pumpAndSettle();
+  try {
+    await captureWidget(tester, _captureKey, name);
+  } finally {
+    unawaited(Get.updateLocale(locale ?? const Locale('zh', 'CN')));
+    await tester.pumpAndSettle();
+  }
 }
 
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-  });
+  setUpAll(() => loadCaptureFonts(cjk: false));
   tearDown(() {
     Get.reset();
     Get.locale = null;

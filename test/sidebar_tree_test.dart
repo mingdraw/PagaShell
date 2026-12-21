@@ -1,9 +1,6 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -16,51 +13,15 @@ import 'package:pagashell/domain/entities/host_tree_item.dart';
 
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
-
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+import 'support/widget_capture.dart';
 
 Finder _row(String name) => find.ancestor(
   of: find.text(name),
   matching: find.byType(Draggable<HostTreeItem>),
 );
 
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(loadCaptureFonts);
   tearDown(Get.reset);
 
   Future<GlobalKey> pumpApp(WidgetTester tester) async {
@@ -203,7 +164,7 @@ void main() {
     folders.expanded.add(child.id);
     await tester.pumpAndSettle();
     expect(find.text('db'), findsOneWidget);
-    await _capture(tester, key, 'host-tree-nested');
+    await captureWidget(tester, key, 'host-tree-nested');
 
     final group = tester.getCenter(find.text('服务'));
     final gesture = await tester.startGesture(
@@ -271,7 +232,7 @@ void main() {
     await tester.pump();
     await gesture.moveTo(Offset(rect.left + 90, rect.bottom - 2));
     await tester.pump();
-    await _capture(tester, key, 'host-tree-reorder-guide');
+    await captureWidget(tester, key, 'host-tree-reorder-guide');
     await gesture.up();
     await tester.pumpAndSettle();
     expect(rootIds(), [target.id, 'db', 'last']);
@@ -309,7 +270,7 @@ void main() {
     await addHost('web-01', folder: folder.id);
     folders.expanded.add(folder.id);
     await tester.pumpAndSettle();
-    await _capture(tester, key, 'custom-host-tree');
+    await captureWidget(tester, key, 'custom-host-tree');
     await tester.tap(find.text('生产环境'));
     await tester.pumpAndSettle();
     expect(find.text('web-01'), findsNothing);

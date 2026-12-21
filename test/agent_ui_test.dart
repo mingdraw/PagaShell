@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,8 +38,7 @@ import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
-
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+import 'support/widget_capture.dart';
 
 class _Binding extends InMemoryBinding {
   _Binding(this.connect);
@@ -104,23 +102,6 @@ void _streamText(StreamController<List<int>> response, String text) {
     ],
   });
   response.add(utf8.encode('data: $delta\n\n'));
-}
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
 }
 
 void main() {
@@ -451,7 +432,7 @@ void main() {
     expect(find.byKey(const ValueKey('ai-model-name')), findsNothing);
     await tester.enterText(url, 'https://provider.test/custom/v1/responses');
     await tester.enterText(key, 'draft-key');
-    await _capture(tester, capture, 'ai-model-form-responses');
+    await captureWidget(tester, capture, 'ai-model-form-responses');
     await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
     await pumpModelOptions(tester);
     expect(connect.requests.single.method, 'GET');
@@ -461,7 +442,7 @@ void main() {
       'Bearer draft-key',
     );
     expect(find.text('provider-beta').hitTestable(), findsOneWidget);
-    await _capture(tester, capture, 'ai-model-dropdown');
+    await captureWidget(tester, capture, 'ai-model-dropdown');
     await tester.tap(find.text('provider-beta').hitTestable());
     await tester.pumpAndSettle();
     expect(
@@ -608,7 +589,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('AI 模型连接成功').hitTestable(), findsOneWidget);
     expect(Get.find<AgentController>().entries, isEmpty);
-    await _capture(tester, capture, 'ai-model-connection-success');
+    await captureWidget(tester, capture, 'ai-model-connection-success');
     await tester.enterText(
       find.byKey(const ValueKey('ai-model-id')),
       'another-model',
@@ -751,7 +732,7 @@ ss -lntp
             )
             .first,
       );
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'agent-markdown-bottom-${dark ? 'dark' : 'light'}',
@@ -759,7 +740,7 @@ ss -lntp
       scrollable.position.jumpTo(0);
       await tester.pumpAndSettle();
       expect(find.text('**保留我的原文**'), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'agent-markdown-top-${dark ? 'dark' : 'light'}',
@@ -811,14 +792,14 @@ ss -lntp
       Get.find<AiSettingsController>().state.value.panelWidth,
       greaterThan(width),
     );
-    await _capture(tester, key, 'agent-workspace');
+    await captureWidget(tester, key, 'agent-workspace');
     await tester.tap(findAppIconButton('收起 Agent'));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('agent-panel')).hitTestable(),
       findsNothing,
     );
-    await _capture(tester, key, 'agent-collapsed');
+    await captureWidget(tester, key, 'agent-collapsed');
     await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
     await tester.pumpAndSettle();
     expect(
@@ -1002,7 +983,7 @@ ss -lntp
     await tester.tap(reasoning);
     await pumpModelOptions(tester);
     expect(find.text('最高').hitTestable(), findsOneWidget);
-    await _capture(tester, capture, 'agent-reasoning-options');
+    await captureWidget(tester, capture, 'agent-reasoning-options');
     await tester.tap(find.text('高').hitTestable());
     await tester.pumpAndSettle();
     expect(find.text('高').hitTestable(), findsOneWidget);
@@ -1015,7 +996,7 @@ ss -lntp
     await tester.pumpAndSettle();
     expect(connect.requests.last.body['model'], 'api-gamma');
     expect(connect.requests.last.body['reasoning_effort'], 'high');
-    await _capture(tester, capture, 'agent-model-reasoning');
+    await captureWidget(tester, capture, 'agent-model-reasoning');
     // 窄窗口 + 超长模型名称时仍单行展示不换行，由模型名称省略号截断。
     await agent.selectActiveModel(
       'deepseek-v4.1-flash-ultra-long-preview-edition-20261124',
@@ -1094,7 +1075,11 @@ ss -lntp
       expect(find.text('Second saved chat').hitTestable(), findsOneWidget);
       final back = find.byKey(const ValueKey('agent-history-back'));
       expect(back.hitTestable(), findsOneWidget);
-      await _capture(tester, capture, 'agent-history-${english ? 'en' : 'zh'}');
+      await captureWidget(
+        tester,
+        capture,
+        'agent-history-${english ? 'en' : 'zh'}',
+      );
       await tester.tap(find.byKey(ValueKey('agent-history-open-$first')));
       await tester.pumpAndSettle();
       expect(agent.currentConversationId.value, first);
@@ -1287,7 +1272,7 @@ ss -lntp
             .hitTestable(),
         findsOneWidget,
       );
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'agent-mention-scroll-${english ? 'en' : 'zh'}',
@@ -1326,7 +1311,7 @@ ss -lntp
       await pumpModelOptions(tester);
       expect(popover, findsOneWidget);
       expect(tester.getSize(popover).width, 300);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'agent-mention-group-${english ? 'en' : 'zh'}',
@@ -1380,7 +1365,7 @@ ss -lntp
       expect(openingWidth, lessThan(panelWidth));
       expect(tester.getSize(panel).width, panelWidth);
       expect(tester.getRect(workspace).right, lessThan(closedBounds.right));
-      await _capture(tester, key, 'agent-slide-opening-${platform.name}');
+      await captureWidget(tester, key, 'agent-slide-opening-${platform.name}');
       await tester.pumpAndSettle();
 
       final openedBounds = tester.getRect(workspace);
@@ -1407,7 +1392,7 @@ ss -lntp
       if (windowButtons != null) {
         expect(tester.getRect(find.byType(WindowButtons)), windowButtons);
       }
-      await _capture(tester, key, 'agent-independent-${platform.name}');
+      await captureWidget(tester, key, 'agent-independent-${platform.name}');
 
       await tester.tap(findAppIconButton('收起 Agent'));
       await tester.pump();
@@ -1430,7 +1415,11 @@ ss -lntp
         tester.getRect(find.byKey(const ValueKey('sidebar-toggle'))).left,
         platform == TargetPlatform.macOS ? AppTheme.macWindowControlsWidth : 0,
       );
-      await _capture(tester, key, 'header-both-collapsed-${platform.name}');
+      await captureWidget(
+        tester,
+        key,
+        'header-both-collapsed-${platform.name}',
+      );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -1473,10 +1462,10 @@ ss -lntp
         0,
       );
       expect(Get.find<SettingsController>().sidebarState.value.visible, isTrue);
-      await _capture(tester, key, 'agent-small-${platform.name}');
+      await captureWidget(tester, key, 'agent-small-${platform.name}');
       await tester.tap(findAppIconButton('AI 设置'));
       await tester.pumpAndSettle();
-      await _capture(tester, key, 'agent-settings-${platform.name}');
+      await captureWidget(tester, key, 'agent-settings-${platform.name}');
       await tester.ensureVisible(find.byKey(const ValueKey('ai-model-save')));
       await tester.pumpAndSettle();
       expect(
@@ -1487,7 +1476,7 @@ ss -lntp
         find.byKey(const ValueKey('ai-model-test')).hitTestable(),
         findsOneWidget,
       );
-      await _capture(tester, key, 'agent-model-form-${platform.name}');
+      await captureWidget(tester, key, 'agent-model-form-${platform.name}');
       await tapSettingsNav(tester, SettingsTab.general);
       await tester.tap(find.byType(shadcn.Select<Locale>));
       await tester.pump();
@@ -1520,7 +1509,7 @@ ss -lntp
       await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
       await pumpModelOptions(tester);
       expect(find.text('model-alpha').hitTestable(), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         key,
         'ai-model-dropdown-small-en-${platform.name}',
@@ -1547,7 +1536,11 @@ ss -lntp
         find.byKey(const ValueKey('ai-model-test')).hitTestable(),
         findsOneWidget,
       );
-      await _capture(tester, key, 'ai-model-test-small-en-${platform.name}');
+      await captureWidget(
+        tester,
+        key,
+        'ai-model-test-small-en-${platform.name}',
+      );
       await tester.tap(find.byKey(const ValueKey('ai-model-save')));
       await tester.pumpAndSettle();
       expect(
@@ -1562,7 +1555,11 @@ ss -lntp
       await tester.tap(find.text('Extra high').hitTestable());
       await tester.pumpAndSettle();
       expect(find.text('Extra high').hitTestable(), findsOneWidget);
-      await _capture(tester, key, 'agent-reasoning-small-en-${platform.name}');
+      await captureWidget(
+        tester,
+        key,
+        'agent-reasoning-small-en-${platform.name}',
+      );
       await tester.tap(find.byKey(const ValueKey('agent-toggle')));
       await tester.pumpAndSettle();
       expect(
@@ -1900,7 +1897,7 @@ ss -lntp
     sessions.sessions.add(ssh);
     await tester.pumpAndSettle();
     expect(picker.hitTestable(), findsOneWidget);
-    await _capture(tester, capture, 'agent-remote-code-welcome');
+    await captureWidget(tester, capture, 'agent-remote-code-welcome');
     await tester.tap(picker);
     await pumpModelOptions(tester);
     expect(find.text('SSH 终端'), findsOneWidget);
@@ -1921,7 +1918,7 @@ ss -lntp
     expect(controller.text, '@Project 梳理项目结构和测试入口');
     expect(agent.selectedSessions.single, same(ssh));
     expect(agent.entries, isEmpty);
-    await _capture(tester, capture, 'agent-remote-code-selected');
+    await captureWidget(tester, capture, 'agent-remote-code-selected');
 
     await tester.tap(find.byKey(const ValueKey('agent-add-context')));
     await pumpModelOptions(tester);
@@ -1966,7 +1963,7 @@ ss -lntp
     await tester.enterText(url, 'https://api.test/v1');
     await settings.setExperimentalRemoteCode(true);
     await tester.pumpAndSettle();
-    await _capture(tester, capture, 'agent-remote-code-settings');
+    await captureWidget(tester, capture, 'agent-remote-code-settings');
     final manage = find.byKey(const ValueKey('ai-remote-code-manage'));
     await tester.ensureVisible(manage);
     await tester.tap(manage);
@@ -1987,7 +1984,7 @@ ss -lntp
     await tester.tap(findAppIconButton('Settings'));
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
-    await _capture(tester, capture, 'agent-remote-code-settings-en');
+    await captureWidget(tester, capture, 'agent-remote-code-settings-en');
     await closeSettingsTab(tester);
     final sessions = Get.find<SessionController>();
     sessions.sessions.add(
@@ -2002,7 +1999,7 @@ ss -lntp
     sessions.activeSessionId.value = 'ssh';
     await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
     await tester.pumpAndSettle();
-    await _capture(tester, capture, 'agent-remote-code-en');
+    await captureWidget(tester, capture, 'agent-remote-code-en');
     expect(find.text('Select SSH terminal').hitTestable(), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('agent-pick-ssh')));
     await pumpModelOptions(tester);
@@ -2072,7 +2069,7 @@ ss -lntp
     expect(find.text('Server alpha · 终端').hitTestable(), findsOneWidget);
     expect(find.text('Server beta · 终端').hitTestable(), findsOneWidget);
     expect(controller.text, isEmpty);
-    await _capture(tester, capture, 'agent-context-plus-small');
+    await captureWidget(tester, capture, 'agent-context-plus-small');
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('agent-mention-popover')), findsNothing);
@@ -2105,7 +2102,7 @@ ss -lntp
       find.byKey(const ValueKey('agent-mention-connecting')),
       findsNothing,
     );
-    await _capture(tester, capture, 'agent-session-mentions-small');
+    await captureWidget(tester, capture, 'agent-session-mentions-small');
     sessions.sessions.remove(first);
     await pumpModelOptions(tester);
     expect(find.text('Server alpha · 终端').hitTestable(), findsNothing);
@@ -2134,7 +2131,7 @@ ss -lntp
     await tester.tap(find.byKey(const ValueKey('agent-confirm-full-access')));
     await tester.pumpAndSettle();
     expect(agent.accessMode.value, AgentAccessMode.fullAccess);
-    await _capture(tester, capture, 'agent-session-access-small');
+    await captureWidget(tester, capture, 'agent-session-access-small');
     await tester.enterText(input, '${controller.text}@beta');
     await pumpModelOptions(tester);
     await tester.tap(find.text('Server beta · 终端').hitTestable());
@@ -2155,7 +2152,11 @@ ss -lntp
     );
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await _capture(tester, capture, 'agent-inline-multiple-mentions-small');
+    await captureWidget(
+      tester,
+      capture,
+      'agent-inline-multiple-mentions-small',
+    );
     await tester.enterText(input, 'Keep @beta');
     await pumpModelOptions(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
@@ -2322,10 +2323,10 @@ ss -lntp
     expect(find.byKey(const ValueKey('agent-selected-session')), findsNothing);
     await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
     await tester.pumpAndSettle();
-    await _capture(tester, capture, 'agent-inline-mentions-dark');
+    await captureWidget(tester, capture, 'agent-inline-mentions-dark');
     await Get.find<SettingsController>().setThemeMode(AppThemeMode.light);
     await tester.pumpAndSettle();
-    await _capture(tester, capture, 'agent-inline-mentions-light');
+    await captureWidget(tester, capture, 'agent-inline-mentions-light');
     expect(controller.sessions.map((s) => s.id), ['alpha', 'beta']);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
@@ -2564,7 +2565,7 @@ ss -lntp
     expect(find.text('排队中'), findsNWidgets(2));
     expect(find.text('正在思考 · 2 条消息排队中'), findsOneWidget);
     expect(tester.takeException(), isNull);
-    await _capture(tester, capture, 'agent-message-queue');
+    await captureWidget(tester, capture, 'agent-message-queue');
     first.complete(openAiReply('first-reply'));
     await tester.pumpAndSettle();
     expect(count, 3);
@@ -2822,7 +2823,7 @@ ss -lntp
         findsOneWidget,
       );
       expect(ssh.files[path], 'workers=2\n');
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'agent-file-diff-${english ? 'en' : 'zh'}',

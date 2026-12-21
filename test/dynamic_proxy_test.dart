@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -34,6 +33,7 @@ import 'package:pagashell/presentation/proxy/v2ray_extension_dialog.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
+import 'support/widget_capture.dart';
 
 class _SharedHelper extends _Tun implements SharedNetworkHelper {}
 
@@ -271,24 +271,13 @@ class _SystemBackend implements SystemProxyBackend {
 }
 
 void main() {
-  setUpAll(() async {
-    if (Platform.environment['PAGASHELL_PROXY_CAPTURE_DIR'] == null) return;
-    for (final f in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
-    }.entries) {
-      await (FontLoader(f.key)..addFont(rootBundle.load(f.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  final captureDir = Platform.environment['PAGASHELL_PROXY_CAPTURE_DIR'] ?? '';
+  setUpAll(
+    () => loadCaptureFonts(
+      directory: captureDir,
+      fonts: const [geistSans, lucideIcons, cascadiaMono],
+    ),
+  );
   tearDown(() {
     Get.reset();
     Get.locale = null;
@@ -333,21 +322,12 @@ void main() {
     return (engine, secrets, Get.find<SessionController>());
   }
 
-  Future<void> capture(WidgetTester tester, String name) async {
-    final directory = Platform.environment['PAGASHELL_PROXY_CAPTURE_DIR'];
-    if (directory == null) return;
-    final boundary = tester.renderObject<RenderRepaintBoundary>(
-      find.byKey(const ValueKey('proxy-capture')),
-    );
-    await tester.runAsync(() async {
-      final image = await boundary.toImage();
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(directory).create(recursive: true);
-      await File('$directory/$name.png')
-          .writeAsBytes(data!.buffer.asUint8List());
-      image.dispose();
-    });
-  }
+  Future<void> capture(WidgetTester tester, String name) => captureWidget(
+    tester,
+    const ValueKey('proxy-capture'),
+    name,
+    directory: captureDir,
+  );
 
   testWidgets('侧栏网关无动态代理入口，顶栏按钮直接打开全局动态代理中心页签且不读取凭据', (tester) async {
     final (engine, secrets, sessions) = await pump(tester);

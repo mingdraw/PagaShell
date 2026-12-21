@@ -1,9 +1,6 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,8 +24,8 @@ import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
 import 'support/settings_page_driver.dart';
 import 'support/update_fixtures.dart';
+import 'support/widget_capture.dart';
 
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
 const _markdownNotes = '''
 ## 更新亮点
 
@@ -54,23 +51,6 @@ uname -a
 
 [版本详情](https://github.com/mingdraw/PagaShell/releases)
 ''';
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
 
 class _UiUpdates extends AppUpdateController {
   _UiUpdates({required super.connect, required super.settings})
@@ -143,24 +123,7 @@ class _ExitSessions extends SessionController {
 }
 
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(() => loadCaptureFonts(fonts: const [geistSans, cascadiaMono]));
 
   setUp(() => Get.locale = AppTranslations.defaultLocale);
   tearDown(() {
@@ -290,7 +253,7 @@ void main() {
       final install = find.byKey(const ValueKey('install-app-update'));
       expect(install.hitTestable(), findsOneWidget);
       expect(find.text('暂不更新').hitTestable(), findsOneWidget);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'update-markdown-${dark ? 'dark' : 'light'}-top',
@@ -314,7 +277,7 @@ void main() {
       expect(install.hitTestable(), findsOneWidget);
       expect(find.text('暂不更新').hitTestable(), findsOneWidget);
       expect(binding.updates.installCalls, 0);
-      await _capture(
+      await captureWidget(
         tester,
         capture,
         'update-markdown-${dark ? 'dark' : 'light'}-bottom',
@@ -394,7 +357,7 @@ void main() {
           );
           expect(find.byKey(const ValueKey('ai-model-save')), findsNothing);
           expect(find.byKey(const ValueKey('ai-model-test')), findsNothing);
-          await _capture(
+          await captureWidget(
             tester,
             capture,
             'about-${locale.languageCode}-${dark ? 'dark' : 'light'}-top',
@@ -417,7 +380,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(check.hitTestable(), findsOneWidget);
           expect(Get.isDialogOpen, isFalse);
-          await _capture(
+          await captureWidget(
             tester,
             capture,
             'about-${locale.languageCode}-${dark ? 'dark' : 'light'}-updates',

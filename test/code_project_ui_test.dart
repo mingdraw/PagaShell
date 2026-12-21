@@ -1,7 +1,5 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -34,8 +32,7 @@ import 'support/in_memory_agent_conversation_repository.dart';
 import 'support/in_memory_ai_settings_repository.dart';
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
-
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
+import 'support/widget_capture.dart';
 
 class _KnownHost extends Fake implements KnownHostRepository {
   @override
@@ -76,22 +73,8 @@ void main() {
   });
 
   final captureKey = GlobalKey();
-  Future<void> capture(WidgetTester tester, String name) async {
-    if (_captureDir.isEmpty) return;
-    final boundary =
-        captureKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-    await tester.runAsync(() async {
-      final image = await boundary.toImage();
-      try {
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory(_captureDir).create(recursive: true);
-        await File('$_captureDir/project-$name.png')
-            .writeAsBytes(data!.buffer.asUint8List());
-      } finally {
-        image.dispose();
-      }
-    });
-  }
+  Future<void> capture(WidgetTester tester, String name) =>
+      captureWidget(tester, captureKey, 'project-$name');
 
   tearDown(() {
     Get.reset();

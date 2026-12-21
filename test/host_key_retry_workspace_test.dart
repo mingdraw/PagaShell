@@ -1,9 +1,5 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -17,6 +13,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 
 import 'support/fake_sftp_session.dart';
 import 'support/in_memory_binding.dart';
+import 'support/widget_capture.dart';
 
 const _host = Host(id: 'server', name: 'SSH server', hostname: 'example.test');
 const _oldKey = SshHostKey(
@@ -89,45 +86,8 @@ class _Engine implements SshEngine {
   }
 }
 
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(loadCaptureFonts);
 
   tearDown(() {
     Get.reset();
@@ -184,7 +144,7 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(clear.hitTestable(), findsOneWidget);
         expect(find.text('重试'.tr).hitTestable(), findsOneWidget);
-        await _capture(
+        await captureWidget(
           tester,
           key,
           'host-key-retry-${locale.languageCode}-${size.width.toInt()}',

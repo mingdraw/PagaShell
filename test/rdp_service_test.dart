@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,40 +27,17 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/fake_rdp_engine.dart';
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 void main() {
-  setUpAll(() async {
-    if (Platform.environment['PAGASHELL_RDP_CAPTURE_DIR'] == null) return;
-    for (final font in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(rootBundle.load(font.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
-  Future<void> capture(WidgetTester tester, String name) async {
-    final directory = Platform.environment['PAGASHELL_RDP_CAPTURE_DIR'];
-    if (directory == null) return;
-    final boundary = tester.renderObject<RenderRepaintBoundary>(
-      find.byKey(const ValueKey('rdp-preview')),
-    );
-    await tester.runAsync(() async {
-      final image = await boundary.toImage();
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(directory).create(recursive: true);
-      await File('$directory/$name.png')
-          .writeAsBytes(data!.buffer.asUint8List());
-      image.dispose();
-    });
-  }
+  final captureDir = Platform.environment['PAGASHELL_RDP_CAPTURE_DIR'] ?? '';
+  setUpAll(() => loadCaptureFonts(directory: captureDir));
+  Future<void> capture(WidgetTester tester, String name) => captureWidget(
+    tester,
+    const ValueKey('rdp-preview'),
+    name,
+    directory: captureDir,
+  );
 
   tearDown(() {
     Get.reset();

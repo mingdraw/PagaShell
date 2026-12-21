@@ -1,5 +1,7 @@
 # 性能验证记录
 
+独立守护进程、进程与端口面板、服务器状态的新一轮实测见 [Rust 核心与跨进程同步性能](daemon-performance.md)，基线为 `5601e78`。
+
 基线为 `f8cbd91`（v0.5.2），对照在同一台 Apple Silicon Mac 上使用 Flutter Release 构建。测试实例使用独立的应用标识和临时数据库，自动更新关闭，没有连接任何远端服务。
 
 ## 空载内存
@@ -2063,4 +2065,4 @@ VNC 拉取一次只发一个在途刷新请求，每次响应后才会发下一�
 
 以 16 毫秒为一帧模拟展开，工具栏、已打开的侧板和底部抽屉的内容构建回调分别从 15 次降至 1 次。在 Windows 默认键位下连续匹配 10,000 个无修饰键的 `X` 按下事件，原工作区逐项检查耗时 17.516 毫秒，当前工作区和终端共用的匹配函数耗时 0.753 毫秒，均命中 0 次。
 
-运行 `flutter test --no-pub --dart-define=PAGASHELL_BENCH_SSH_TOOLS=true test/terminal_tool_performance_test.dart` 可复测当前版本。这份测试在常规运行时只断言动画构建次数。以上结果受 JIT 和机器负载影响，未测量实际显示帧率、网络吞吐或远端命令耗时。
+运行 `flutter test --no-pub --dart-define=PAGASHELL_BENCH_SSH_TOOLS=true test/terminal_tool_performance_test.dart` 可复测定时任务、防火墙和按键匹配。这份测试在常规运行时只断言动画构建次数。上表进程一列记录的是迁移前的 Dart 筛选结果，当前进程表通过 [Rust 运维面板基准](daemon-performance.md#运维面板) 复测。以上结果受 JIT 和机器负载影响，未测量实际显示帧率、网络吞吐或远端命令耗时。

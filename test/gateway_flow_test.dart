@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +23,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 class _RecordingEngine implements SshEngine {
   SshGateway? gateway;
@@ -47,23 +46,9 @@ class _RecordingEngine implements SshEngine {
 }
 
 void main() {
-  setUpAll(() async {
-    if (Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'] == null) return;
-    for (final font in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(rootBundle.load(font.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  final captureDir =
+      Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'] ?? '';
+  setUpAll(() => loadCaptureFonts(directory: captureDir));
   tearDown(() {
     Get.reset();
     Get.locale = null;
@@ -458,20 +443,12 @@ void main() {
     await expandServiceOptions(tester);
     expect(find.byType(AppSelectField<String>), findsOneWidget);
     await tester.ensureVisible(find.byType(shadcn.Select<String>));
-    final capture = Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'];
-    if (capture != null) {
-      final boundary = tester.renderObject<RenderRepaintBoundary>(
-        find.byKey(const ValueKey('gateway-preview')),
-      );
-      await tester.runAsync(() async {
-        final image = await boundary.toImage();
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory(capture).create(recursive: true);
-        await File('$capture/gateway-service-options.png')
-            .writeAsBytes(bytes!.buffer.asUint8List());
-        image.dispose();
-      });
-    }
+    await captureWidget(
+      tester,
+      const ValueKey('gateway-preview'),
+      'gateway-service-options',
+      directory: captureDir,
+    );
     await tester.tap(find.byType(shadcn.Select<String>));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -752,20 +729,12 @@ void main() {
     expect(find.text('Save').hitTestable(), findsOneWidget);
     expect(find.text('Cancel').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
-    final capture = Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'];
-    if (capture != null) {
-      final boundary = tester.renderObject<RenderRepaintBoundary>(
-        find.byKey(const ValueKey('gateway-preview')),
-      );
-      await tester.runAsync(() async {
-        final image = await boundary.toImage();
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory(capture).create(recursive: true);
-        await File('$capture/page-gateway-english-small.png')
-            .writeAsBytes(bytes!.buffer.asUint8List());
-        image.dispose();
-      });
-    }
+    await captureWidget(
+      tester,
+      const ValueKey('gateway-preview'),
+      'page-gateway-english-small',
+      directory: captureDir,
+    );
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     await dialog;
@@ -791,20 +760,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Save').hitTestable(), findsOneWidget);
     expect(find.text('Cancel').hitTestable(), findsOneWidget);
-    final capture = Platform.environment['PAGASHELL_GATEWAY_CAPTURE_DIR'];
-    if (capture != null) {
-      final boundary = tester.renderObject<RenderRepaintBoundary>(
-        find.byKey(const ValueKey('gateway-preview')),
-      );
-      await tester.runAsync(() async {
-        final image = await boundary.toImage();
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory(capture).create(recursive: true);
-        await File('$capture/ssh-gateway-english-small.png')
-            .writeAsBytes(bytes!.buffer.asUint8List());
-        image.dispose();
-      });
-    }
+    await captureWidget(
+      tester,
+      const ValueKey('gateway-preview'),
+      'ssh-gateway-english-small',
+      directory: captureDir,
+    );
     await tester.ensureVisible(find.byKey(const ValueKey('host-note')));
     await tester.pumpAndSettle();
     expect(find.text('Save').hitTestable(), findsOneWidget);

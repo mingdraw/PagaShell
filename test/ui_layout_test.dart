@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
@@ -41,33 +40,9 @@ import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 class _LayoutTerminalEngine extends Fake implements LocalTerminalEngine {}
-
-// 可选截图用于人工布局检查，不依赖平台截图或 golden 基线。
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(
-  WidgetTester tester,
-  GlobalKey key,
-  String name, {
-  double pixelRatio = 1,
-}) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage(pixelRatio: pixelRatio);
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
 
 Future<void> _checkPasswordFieldSize(
   WidgetTester tester,
@@ -103,27 +78,9 @@ Future<void> _checkPasswordFieldSize(
 }
 
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    for (final entry in {
-      'packages/shadcn_flutter/GeistSans':
-          'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      'packages/shadcn_flutter/GeistMono':
-          'packages/shadcn_flutter/lib/fonts/GeistMono-Regular.otf',
-      'packages/shadcn_flutter/LucideIcons':
-          'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(rootBundle.load(entry.value))).load();
-    }
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(
+    () => loadCaptureFonts(fonts: const [geistSans, geistMono, lucideIcons]),
+  );
   tearDown(() {
     Get.reset();
     Get.locale = null;
@@ -213,7 +170,7 @@ void main() {
       });
       expect(counts!.$1, greaterThan(0));
       expect(counts.$2, 0, reason: '滚动行只能绘制在终端视口内部');
-      await _capture(tester, key, 'terminal-bounds-${size.width.toInt()}');
+      await captureWidget(tester, key, 'terminal-bounds-${size.width.toInt()}');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -329,7 +286,7 @@ void main() {
     await mouse.up();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    await _capture(tester, key, 'zh-1280-host-menu');
+    await captureWidget(tester, key, 'zh-1280-host-menu');
 
     bool highlighted(String label) => tester
         .widgetList<shadcn.OverflowDecoratedBox>(
@@ -347,7 +304,7 @@ void main() {
     await mouse.moveTo(tester.getCenter(find.text('编辑')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
-    await _capture(tester, key, 'zh-1280-host-menu-hover');
+    await captureWidget(tester, key, 'zh-1280-host-menu-hover');
     expect(highlighted('新建会话'), isFalse);
     expect(highlighted('编辑'), isTrue);
     expect(highlighted('删除'), isFalse);
@@ -679,7 +636,7 @@ void main() {
       final prefix = locale.toLanguageTag();
       final hosts = Get.find<HostController>();
       final settings = Get.find<SettingsController>();
-      await _capture(tester, key, '$prefix-dashboard-empty');
+      await captureWidget(tester, key, '$prefix-dashboard-empty');
       Get.find<IdentityController>().identities.assignAll([
         for (var i = 0; i < 7; i++)
           Identity(
@@ -733,13 +690,13 @@ void main() {
               .hitTestable(),
           findsOneWidget,
         );
-        await _capture(
+        await captureWidget(
           tester,
           key,
           '$prefix-welcome-${mode.name}',
           pixelRatio: 2,
         );
-        if (_captureDir.isNotEmpty && mode == AppThemeMode.dark) {
+        if (widgetCaptureDir.isNotEmpty && mode == AppThemeMode.dark) {
           final pointer = await tester.createGesture(
             kind: PointerDeviceKind.mouse,
           );
@@ -748,11 +705,16 @@ void main() {
             tester.getTopLeft(row(preview.first)) + const Offset(26, 24),
           );
           await tester.pumpAndSettle();
-          await _capture(tester, key, '$prefix-welcome-hover', pixelRatio: 2);
+          await captureWidget(
+            tester,
+            key,
+            '$prefix-welcome-hover',
+            pixelRatio: 2,
+          );
           await pointer.removePointer();
           await tester.tap(find.byKey(const ValueKey('welcome-filter-rdp')));
           await tester.pumpAndSettle();
-          await _capture(tester, key, '$prefix-welcome-filtered');
+          await captureWidget(tester, key, '$prefix-welcome-filtered');
           await tester.tap(find.byKey(const ValueKey('welcome-filter-all')));
           await tester.pumpAndSettle();
         }
@@ -764,7 +726,7 @@ void main() {
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);
-        await _capture(
+        await captureWidget(
           tester,
           key,
           '$prefix-welcome-search-${mode.name}',
@@ -795,15 +757,20 @@ void main() {
         tester.getTopLeft(find.byKey(const ValueKey('dashboard-main'))).dy,
         tester.getTopLeft(find.byKey(const ValueKey('dashboard-tools'))).dy,
       );
-      await _capture(tester, key, '$prefix-dashboard-desktop', pixelRatio: 2);
-      if (_captureDir.isNotEmpty) {
+      await captureWidget(
+        tester,
+        key,
+        '$prefix-dashboard-desktop',
+        pixelRatio: 2,
+      );
+      if (widgetCaptureDir.isNotEmpty) {
         final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
         await mouse.addPointer(location: Offset.zero);
         await mouse.moveTo(
           tester.getTopLeft(row(preview[2])) + const Offset(28, 24),
         );
         await tester.pumpAndSettle();
-        await _capture(
+        await captureWidget(
           tester,
           key,
           '$prefix-dashboard-desktop-hover',
@@ -819,7 +786,7 @@ void main() {
         for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
           settings.themeMode.value = mode;
           await tester.pumpAndSettle();
-          await _capture(
+          await captureWidget(
             tester,
             key,
             '$prefix-dashboard-background-${mode.name}',
@@ -868,13 +835,13 @@ void main() {
         find.byKey(const ValueKey('dashboard-state-ready')).hitTestable(),
         findsOneWidget,
       );
-      await _capture(tester, key, '$prefix-dashboard-sessions');
+      await captureWidget(tester, key, '$prefix-dashboard-sessions');
       await tester.tap(find.byKey(const ValueKey('dashboard-tab-labels')));
       await tester.pumpAndSettle();
-      await _capture(tester, key, '$prefix-dashboard-labels');
+      await captureWidget(tester, key, '$prefix-dashboard-labels');
       await tester.tap(find.byKey(const ValueKey('dashboard-tab-recent')));
       await tester.pumpAndSettle();
-      await _capture(tester, key, '$prefix-dashboard-active');
+      await captureWidget(tester, key, '$prefix-dashboard-active');
       await settings.setSidebarVisible(true);
       tester.view.physicalSize = const Size(1280, 800);
       await tester.pumpAndSettle();
@@ -883,16 +850,16 @@ void main() {
         find.byKey(const ValueKey('dashboard-playback')).hitTestable(),
         findsOneWidget,
       );
-      await _capture(tester, key, '$prefix-dashboard-sidebar');
-      if (_captureDir.isNotEmpty) {
+      await captureWidget(tester, key, '$prefix-dashboard-sidebar');
+      if (widgetCaptureDir.isNotEmpty) {
         settings.themeMode.value = AppThemeMode.dark;
         await tester.pumpAndSettle();
-        await _capture(tester, key, '$prefix-dashboard-sidebar-dark');
+        await captureWidget(tester, key, '$prefix-dashboard-sidebar-dark');
         settings.themeMode.value = AppThemeMode.light;
       }
       tester.view.physicalSize = const Size(800, 600);
       await tester.pumpAndSettle();
-      await _capture(tester, key, '$prefix-dashboard-compact');
+      await captureWidget(tester, key, '$prefix-dashboard-compact');
       hosts.hosts[0] = preview.first.copyWith(
         name:
             'a-very-long-service-name-for-the-edge-network-with-multiple-tags',
@@ -907,7 +874,7 @@ void main() {
         find.byKey(const ValueKey('dashboard-status-rail')),
         findsOneWidget,
       );
-      await _capture(tester, key, '$prefix-welcome-compact');
+      await captureWidget(tester, key, '$prefix-welcome-compact');
       expect(palette.hitTestable(), findsOneWidget);
       expect(
         find.descendant(of: palette, matching: findAppIcon(AppIcons.keyboard)),
@@ -955,7 +922,7 @@ void main() {
           find.widgetWithText(shadcn.PrimaryButton, '快速连接'.tr).hitTestable(),
           findsOneWidget,
         );
-        await _capture(tester, key, '$prefix-workspace');
+        await captureWidget(tester, key, '$prefix-workspace');
 
         final hosts = Get.find<HostController>();
         const previewHosts = [
@@ -992,7 +959,7 @@ void main() {
           );
           expect(feedbackSize, sourceSize);
           expect(tester.takeException(), isNull);
-          await _capture(tester, key, '$prefix-drag-${host.id}');
+          await captureWidget(tester, key, '$prefix-drag-${host.id}');
           await drag.cancel();
           await tester.pumpAndSettle();
         }
@@ -1013,7 +980,7 @@ void main() {
           );
         }
         expect(tester.takeException(), isNull);
-        await _capture(tester, key, '$prefix-quick-connect');
+        await captureWidget(tester, key, '$prefix-quick-connect');
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(popover, findsNothing);
@@ -1032,7 +999,7 @@ void main() {
         expect(save.hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         await _checkPasswordFieldSize(tester, '密码'.tr);
-        await _capture(tester, key, '$prefix-host');
+        await captureWidget(tester, key, '$prefix-host');
         await tester.tap(find.text('取消'.tr));
         await tester.pumpAndSettle();
 
@@ -1043,7 +1010,7 @@ void main() {
         await _checkPasswordFieldSize(tester, '密码'.tr);
         expect(save.hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
-        await _capture(tester, key, '$prefix-password-identity');
+        await captureWidget(tester, key, '$prefix-password-identity');
         await tester.tap(find.text('取消'.tr));
         await tester.pumpAndSettle();
 
@@ -1066,7 +1033,7 @@ void main() {
         await _checkPasswordFieldSize(tester, '私钥口令（可选）'.tr);
         expect(save.hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
-        await _capture(tester, key, '$prefix-private-key');
+        await captureWidget(tester, key, '$prefix-private-key');
         await tester.tap(find.text('取消'.tr));
         await tester.pumpAndSettle();
 
@@ -1084,7 +1051,7 @@ void main() {
         expect(folderDialogSize.height, lessThan(260));
         final confirm = find.widgetWithText(shadcn.PrimaryButton, '确定'.tr);
         expect(confirm.hitTestable(), findsOneWidget);
-        await _capture(tester, key, '$prefix-folder');
+        await captureWidget(tester, key, '$prefix-folder');
         await tester.tap(confirm);
         await tester.pumpAndSettle();
         expect(find.text('必填'.tr), findsOneWidget);

@@ -1,10 +1,6 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -31,6 +27,7 @@ import '../support/fake_system_tray.dart';
 import '../support/fixture_terminal.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_settings_repository.dart';
+import '../support/widget_capture.dart';
 
 class _XSession extends FakeSftpSession implements X11TerminalSource {
   _XSession(this.firstStatus);
@@ -127,41 +124,8 @@ const _rdp = Host(
   serviceType: ServiceType.rdp,
 );
 const _credentials = SshCredentials.password('fixture');
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    await (FontLoader('packages/shadcn_flutter/GeistSans')..addFont(
-          rootBundle.load(
-            'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-          ),
-        ))
-        .load();
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(() => loadCaptureFonts(fonts: const [geistSans]));
   tearDown(() {
     Get.reset();
     Get.locale = null;
@@ -264,7 +228,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(x('remove-b'), findsNothing);
     expect(x('header-dot'), findsOneWidget);
-    await _capture(tester, capture, 'x11-center');
+    await captureWidget(tester, capture, 'x11-center');
     await tester.tap(x('locate-b'));
     await tester.pumpAndSettle();
     expect(sessions.activeSessionId.value, terminal.id);
@@ -467,7 +431,7 @@ void main() {
     await tester.tap(x('header-button'));
     await tester.pumpAndSettle();
     expect(find.textContaining('X11Forwarding'), findsOneWidget);
-    await _capture(tester, capture, 'x11-narrow');
+    await captureWidget(tester, capture, 'x11-narrow');
     engine.initial = X11Status.ready;
     await tester.tap(x('start-a'));
     await tester.pumpAndSettle();

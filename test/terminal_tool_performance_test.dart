@@ -3,18 +3,15 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/session/crontab_controller.dart';
 import 'package:pagashell/application/session/firewall_controller.dart';
-import 'package:pagashell/application/session/process_manager_controller.dart';
 import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/domain/ssh/crontab.dart';
 import 'package:pagashell/domain/ssh/firewall.dart';
-import 'package:pagashell/domain/ssh/process_manager.dart';
 import 'package:pagashell/presentation/terminal/terminal_bottom_panel.dart';
 import 'package:pagashell/presentation/terminal/terminal_side_panel.dart';
 
 import 'support/shadcn_test_app.dart';
 
-class _Source extends Fake
-    implements CrontabSource, FirewallSource, ProcessManagerSource {}
+class _Source extends Fake implements CrontabSource, FirewallSource {}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -24,7 +21,6 @@ void main() {
       final source = _Source();
       final cron = CrontabController(source, endpoint: 'test');
       final fw = FirewallController(source: source);
-      final proc = ProcessManagerController(source: source);
       const n = 10000;
       cron.snapshot.value = CrontabSnapshot(
         content: List.generate(
@@ -50,22 +46,6 @@ void main() {
             family: FirewallAddressFamily.ipv6,
             comment: 'Backup${i % 10} Archive-$i',
           ),
-        ),
-      );
-      proc.processes.value = List.generate(
-        n,
-        (i) => ProcessUsage(
-          process: RemoteProcess(
-            pid: i + 2,
-            user: 'root',
-            name: 'Backup${i % 10} Worker-$i',
-            startedAt: 'mock',
-            cpuSeconds: 0,
-            cpuPercent: 0,
-            memoryBytes: (i * 7819) % 9991,
-          ),
-          cpuPercent: 0,
-          memoryPercent: 0,
         ),
       );
       void measure(String name, int expected, int Function() work) {
@@ -133,11 +113,6 @@ void main() {
         (v) => fw.query.value = v,
         () => fw.visibleRules.length,
       );
-      filters(
-        'process',
-        (v) => proc.query.value = v,
-        () => proc.visibleProcesses.length,
-      );
       const bindings = AppShortcutBindings(TargetPlatform.windows);
       const key = KeyDownEvent(
         physicalKey: PhysicalKeyboardKey.keyX,
@@ -160,7 +135,6 @@ void main() {
       });
       cron.onClose();
       fw.onClose();
-      proc.onClose();
     });
   }
   testWidgets('SSH 侧板和常用指令展开或收起时，工具栏和面板内容不随动画逐帧构建', (tester) async {

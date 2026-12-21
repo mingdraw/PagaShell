@@ -1,9 +1,5 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -14,6 +10,7 @@ import 'package:pagashell/presentation/terminal/docker_manager_panel.dart';
 
 import 'support/docker_fixture.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 class _Source implements DockerManagerSource, DockerComposeActions {
   DockerResource? project = dockerResource(kind: DockerResourceKind.compose);
@@ -62,25 +59,6 @@ class _Source implements DockerManagerSource, DockerComposeActions {
   }
 }
 
-const _captureDir = String.fromEnvironment('PAGASHELL_CAPTURE_DIR');
-
-Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
-  if (_captureDir.isEmpty) return;
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  await tester.runAsync(() async {
-    final image = await boundary.toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      await Directory(_captureDir).create(recursive: true);
-      await File('$_captureDir/$name.png')
-          .writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
-  });
-}
-
 Future<GlobalKey> _open(
   WidgetTester tester,
   _Source source,
@@ -116,28 +94,14 @@ Future<void> _menu(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(() async {
-    if (_captureDir.isEmpty) return;
-    await (FontLoader('packages/shadcn_flutter/GeistSans')..addFont(
-          rootBundle.load(
-            'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-          ),
-        ))
-        .load();
-    final cjk = File('/System/Library/Fonts/STHeiti Light.ttc');
-    if (cjk.existsSync()) {
-      await (FontLoader(
-        'PingFang SC',
-      )..addFont(cjk.readAsBytes().then(ByteData.sublistView))).load();
-    }
-  });
+  setUpAll(() => loadCaptureFonts(fonts: const [geistSans]));
   tearDown(Get.reset);
 
   for (final locale in [const Locale('zh', 'CN'), const Locale('en', 'US')]) {
     testWidgets('编排位于容器之前，支持信息、单个启停按钮和更多菜单 $locale', (tester) async {
       final source = _Source();
       final capture = await _open(tester, source, locale);
-      await _capture(tester, capture, 'compose-${locale.languageCode}');
+      await captureWidget(tester, capture, 'compose-${locale.languageCode}');
       expect(
         tester.getTopLeft(find.byKey(const ValueKey('docker-tab-compose'))).dx,
         lessThan(
@@ -159,7 +123,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(source.details.single.id, 'app');
-      await _capture(tester, capture, 'compose-details-${locale.languageCode}');
+      await captureWidget(
+        tester,
+        capture,
+        'compose-details-${locale.languageCode}',
+      );
       expect(find.text('/srv/app/compose.yaml'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('docker-details-close')));
       await tester.pumpAndSettle();
@@ -192,13 +160,13 @@ void main() {
       const Locale('zh', 'CN'),
       width: 260,
     );
-    await _capture(tester, capture, 'compose-narrow');
+    await captureWidget(tester, capture, 'compose-narrow');
     expect(tester.takeException(), isNull);
     await _menu(tester);
     await tester.tap(find.text('重建'));
     await tester.pumpAndSettle();
     expect(find.textContaining('无缓存构建'), findsOneWidget);
-    await _capture(tester, capture, 'compose-rebuild');
+    await captureWidget(tester, capture, 'compose-rebuild');
     expect(source.actions, isEmpty);
     await tester.tap(
       find.byKey(const ValueKey('docker-compose-confirm-rebuild')),
