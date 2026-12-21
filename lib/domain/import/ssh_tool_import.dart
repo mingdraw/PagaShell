@@ -332,9 +332,6 @@ class SshToolImportPreview {
         entry.plaintextPassword != null &&
         entry.plaintextPassword!.isNotEmpty,
   );
-
-  int get selectableCount =>
-      entries.where((entry) => entry.issue == null).length;
 }
 
 class EncryptedImportException implements Exception {

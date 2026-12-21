@@ -49,46 +49,70 @@ pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
 }
 
 #[derive(Deserialize)]
+struct IpNextHop {
+    #[serde(default)]
+    dev: String,
+}
+
+#[derive(Deserialize)]
 struct IpRouteRow {
     #[serde(default)]
     dst: String,
     #[serde(default)]
     dev: String,
+    #[serde(default, rename = "type")]
+    route_type: Option<String>,
     #[serde(default)]
     table: Option<serde_json::Value>,
+    #[serde(default)]
+    nexthops: Vec<IpNextHop>,
+}
+
+fn parse_ip_routes(family: &str, output: &[u8]) -> Result<Vec<HostRoute>> {
+    let mut routes = Vec::new();
+    let rows: Vec<IpRouteRow> = serde_json::from_slice(output)?;
+    for row in rows {
+        let is_main = match &row.table {
+            None => true,
+            Some(serde_json::Value::String(s)) => s == "main" || s == "254",
+            Some(serde_json::Value::Number(n)) => n.as_i64() == Some(254),
+            Some(_) => false,
+        };
+        if !is_main || row.route_type.as_deref().is_some_and(|t| t != "unicast") {
+            continue;
+        }
+        let iface = if !row.dev.is_empty() {
+            row.dev
+        } else {
+            row.nexthops
+                .into_iter()
+                .find(|hop| !hop.dev.is_empty())
+                .map(|hop| hop.dev)
+                .unwrap_or_default()
+        };
+        if iface.is_empty() {
+            continue;
+        }
+        if row.dst == "default" {
+            let block = if family == "-6" { "::/0" } else { "0.0.0.0/0" };
+            routes.push(HostRoute {
+                block: IpNet::from_str(block)?,
+                iface,
+            });
+            continue;
+        }
+        if let Some(p) = route_prefix(&row.dst) {
+            routes.push(HostRoute { block: p, iface });
+        }
+    }
+    Ok(routes)
 }
 
 pub async fn read_routes(limit: Duration) -> Result<Vec<HostRoute>> {
     let mut routes = Vec::new();
     for family in ["-4", "-6"] {
         let output = linux_ip(limit, &["-j", family, "route", "show", "table", "all"]).await?;
-        let rows: Vec<IpRouteRow> = serde_json::from_slice(&output)?;
-        for row in rows {
-            if row.dst == "default" {
-                if let Some(table) = &row.table {
-                    let is_main = match table {
-                        serde_json::Value::String(s) => s == "main" || s == "254",
-                        serde_json::Value::Number(n) => n.as_i64() == Some(254),
-                        _ => false,
-                    };
-                    if !is_main {
-                        continue;
-                    }
-                }
-                let block = if family == "-6" { "::/0" } else { "0.0.0.0/0" };
-                routes.push(HostRoute {
-                    block: IpNet::from_str(block)?,
-                    iface: row.dev,
-                });
-                continue;
-            }
-            if let Some(p) = route_prefix(&row.dst) {
-                routes.push(HostRoute {
-                    block: p,
-                    iface: row.dev,
-                });
-            }
-        }
+        routes.extend(parse_ip_routes(family, &output)?);
     }
     Ok(routes)
 }
@@ -184,35 +208,32 @@ pub async fn configure_routes(
     iface: &str,
     routes: &[String],
     limit: Duration,
-) -> (RouteUndo, Result<()>) {
+    undo_out: &mut Option<RouteUndo>,
+) -> Result<()> {
     let deadline = Instant::now() + limit;
-    let mut added = Vec::new();
+    *undo_out = Some(RouteUndo {
+        iface: iface.to_string(),
+        added: Vec::new(),
+    });
     for cidr in routes {
         let family = if cidr.contains(':') { "-6" } else { "-4" };
         let rem = deadline.saturating_duration_since(Instant::now());
+        if let Some(undo) = undo_out.as_mut() {
+            undo.added.push(cidr.clone());
+        }
         if let Err(err) = linux_ip(
             rem,
             &[family, "route", "add", cidr, "dev", iface, "table", "main"],
         )
         .await
         {
-            return (
-                RouteUndo {
-                    iface: iface.to_string(),
-                    added,
-                },
-                Err(err),
-            );
+            if let Some(undo) = undo_out.as_mut() {
+                undo.added.pop();
+            }
+            return Err(err);
         }
-        added.push(cidr.clone());
     }
-    (
-        RouteUndo {
-            iface: iface.to_string(),
-            added,
-        },
-        Ok(()),
-    )
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -279,8 +300,9 @@ pub async fn configure_dns(
     iface: &str,
     dns: &str,
     limit: Duration,
-) -> (Option<DnsUndo>, Result<()>) {
-    let undo = Some(DnsUndo {
+    undo_out: &mut Option<DnsUndo>,
+) -> Result<()> {
+    *undo_out = Some(DnsUndo {
         iface: iface.to_string(),
     });
     let mut domains: Vec<String> = vec!["domain".to_string(), iface.to_string()];
@@ -295,11 +317,9 @@ pub async fn configure_dns(
         vec!["dns", iface, dns],
     ];
     for args in steps {
-        if let Err(err) = run_unix_command(limit, RESOLVED, &args).await {
-            return (undo, Err(err));
-        }
+        run_unix_command(limit, RESOLVED, &args).await?;
     }
-    (undo, Ok(()))
+    Ok(())
 }
 
 pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
@@ -307,5 +327,41 @@ pub async fn verify_dns(probe: &str, fake: IpNet, limit: Duration) -> bool {
     match run_unix_command(limit, "/usr/bin/getent", &["ahostsv4", probe]).await {
         Ok(output) => contains_address(&String::from_utf8_lossy(&output), fake),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_routes_filters_non_main_tables_and_non_unicast_routes() {
+        let json = br#"[
+            {"dst":"default","dev":"eth0"},
+            {"dst":"10.0.0.0/8","dev":"eth0","table":"main","type":"unicast"},
+            {"dst":"198.19.0.0/16","table":"main","type":"blackhole"},
+            {"dst":"198.18.0.0/16","table":254,"type":"unreachable"},
+            {"dst":"198.19.252.1","dev":"lo","table":"local","type":"local"},
+            {"dst":"10.99.0.0/16","dev":"wg0","table":"51820"},
+            {"dst":"192.168.1.0/24","dev":"wlan0","table":254}
+        ]"#;
+        let parsed = parse_ip_routes("-4", json).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                HostRoute {
+                    block: IpNet::from_str("0.0.0.0/0").unwrap(),
+                    iface: "eth0".into(),
+                },
+                HostRoute {
+                    block: IpNet::from_str("10.0.0.0/8").unwrap(),
+                    iface: "eth0".into(),
+                },
+                HostRoute {
+                    block: IpNet::from_str("192.168.1.0/24").unwrap(),
+                    iface: "wlan0".into(),
+                },
+            ]
+        );
     }
 }

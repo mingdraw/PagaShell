@@ -9,6 +9,7 @@ import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_mcp_delegate.dart';
+import 'package:pagashell/application/projects/project_response.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
@@ -714,6 +715,132 @@ void main() {
       expect(gateFx.opens, 1);
     },
   );
+
+  test('ProjectClient validates lsp arguments pre-approval and resets on new fatal config codes', () async {
+    final p = await fx.bind();
+    final client = fx.workspace.clients[p.id]!;
+    var reviewCalls = 0;
+    fx.workspace.onReview = (review) async {
+      reviewCalls++;
+      return true;
+    };
+
+    for (final badArgs in [
+      <String, Object?>{'method': 'hover', 'path': 'demo.rs'},
+      <String, Object?>{
+        'method': 'definition',
+        'path': 'demo.rs',
+        'line': 0,
+        'column': 1,
+      },
+      <String, Object?>{
+        'method': 'references',
+        'path': 'demo.rs',
+        'line': 1,
+        'column': '2',
+      },
+    ]) {
+      await expectLater(
+        client.call('project_lsp', badArgs, caller: ProjectCaller.agent),
+        throwsA(
+          isA<ProjectException>().having(
+            (e) => e.code,
+            'code',
+            'invalid_arguments',
+          ),
+        ),
+      );
+    }
+    expect(reviewCalls, 0);
+    expect(fx.stub.ops, ['hello']);
+
+    fx.stub.responses['lsp'] = {
+      'rows': [
+        {'line': 1, 'column': 2, 'message': 'unused', 'severity': 2},
+        {'line': 2, 'column': 1, 'message': 'note', 'severity': null},
+      ],
+      'omitted': 0,
+    };
+    final diag = await client.call('project_lsp', {
+      'method': 'diagnostic',
+      'path': 'demo.rs',
+    }, caller: ProjectCaller.agent);
+    expect(reviewCalls, 1);
+    expect(diag['rows'] as List<dynamic>, hasLength(2));
+
+    for (final code in ['absolute_config_required', 'home_unavailable']) {
+      final localFx = ProjectFixture();
+      addTearDown(localFx.dispose);
+      final proj = await localFx.bind();
+      final c = localFx.workspace.clients[proj.id]!;
+      localFx.stub.errors['read'] = code;
+      await expectLater(
+        c.call('project_read', {
+          'files': [
+            {'path': 'demo.rs'},
+          ],
+        }, caller: ProjectCaller.mcp),
+        throwsA(isA<ProjectException>().having((e) => e.code, 'code', code)),
+      );
+      expect(localFx.workspace.clients, isEmpty);
+      expect(localFx.stub.closed, isTrue);
+    }
+  });
+
+  test('ProjectResponse validates lsp diagnostic severity and non-diagnostic row fields', () async {
+    final p = await fx.bind();
+    final caps = fx.workspace.clients[p.id]!.capabilities;
+    ProjectResponse.validate(
+      'lsp',
+      {'method': 'diagnostic', 'path': 'demo.rs'},
+      {
+        'rows': [
+          {'line': 1, 'column': 1, 'message': 'warn', 'severity': 2},
+          {'line': 2, 'column': 1, 'message': 'info', 'severity': null},
+        ],
+        'omitted': 0,
+      },
+      p,
+      caps,
+    );
+    for (final badSeverity in ['error', -1, true]) {
+      expect(
+        () => ProjectResponse.validate(
+          'lsp',
+          {'method': 'diagnostic', 'path': 'demo.rs'},
+          {
+            'rows': [
+              {
+                'line': 1,
+                'column': 1,
+                'message': 'warn',
+                'severity': badSeverity,
+              },
+            ],
+            'omitted': 0,
+          },
+          p,
+          caps,
+        ),
+        throwsFormatException,
+      );
+    }
+    expect(
+      () => ProjectResponse.validate(
+        'lsp',
+        {'method': 'definition', 'path': 'demo.rs', 'line': 1, 'column': 1},
+        {
+          'rows': [
+            {'line': 1, 'column': 1, 'path': 'demo.rs', 'severity': 1},
+          ],
+          'omitted': 0,
+        },
+        p,
+        caps,
+      ),
+      throwsFormatException,
+    );
+  });
 }
 
 class _ClosingGateChannel implements PagaCodeChannel {

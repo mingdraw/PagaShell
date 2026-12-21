@@ -815,3 +815,22 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
     ssh_disconnect(session).await.unwrap();
     server.abort();
 }
+
+#[test]
+fn sudo_file_command_distinguishes_script_exit_1_from_sudo_rejection() {
+    // Exercise the same non-root branch even on CI running as root.
+    let run = |sudo: &str, script: &str| {
+        let cmd = file_command(script, &[], true).replace("/usr/bin/id -u", "printf 1000");
+        Command::new("/bin/sh")
+            .args(["-c", &format!("sudo() {{ {sudo}; }}\n{cmd}")])
+            .env("PATH", "")
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    let allow = r#"shift 2; "$@""#;
+    assert_eq!(run(allow, "exit 1"), Some(74));
+    assert_eq!(run(allow, "exit 66"), Some(66));
+    assert_eq!(run("return 1", "exit 0"), Some(77));
+}

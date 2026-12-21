@@ -64,9 +64,6 @@ class GlobalPortForwardConfig {
   /// 已加入端口转发中心的有序 SSH 服务条目，默认为空。
   final List<GlobalPortForwardServiceEntry> services;
 
-  List<String> get serviceOrder =>
-      List.unmodifiable([for (final entry in services) entry.hostId]);
-
   bool hasService(String hostId) =>
       services.any((entry) => entry.hostId == hostId);
 

@@ -317,7 +317,8 @@ void RenderClipboardOffer(HWND window, UINT format,
     MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
                                QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     MSG pending{};
-    if (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+    while (copy->valid && !copy->finished && GetTickCount64() < deadline &&
+           PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
       if (pending.message == WM_QUIT) {
         PostQuitMessage(static_cast<int>(pending.wParam));
         return;

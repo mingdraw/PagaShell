@@ -64,6 +64,7 @@ impl Drop for Consumer {
 
 static CONSUMERS: LazyLock<Mutex<HashMap<u32, Arc<Consumer>>>> = LazyLock::new(Default::default);
 
+#[derive(Clone)]
 pub(crate) struct Presenter(Arc<Consumer>);
 
 impl Presenter {
@@ -229,7 +230,7 @@ pub(crate) async fn present(session: u32, frame: DesktopFrame) -> Result<Desktop
     let Some(presenter) = Presenter::for_session(session) else {
         return Ok(frame);
     };
-    run_upload(session, false, move || {
+    run_upload(session, presenter, false, move |presenter| {
         let mut frame = frame;
         let pixels = std::mem::take(&mut frame.rgba);
         presenter.submit(&mut frame, &pixels)?;
@@ -293,9 +294,8 @@ pub(crate) async fn present_source(
 ) -> Result<DesktopFrame, ()> {
     use crate::desktop_frame::OpaquePixels;
     let stride = u32::from(frame.bitmap_width) * 4;
-    let target = Arc::clone(&presenter.0);
     let vnc = matches!(source, Source::Vnc { .. });
-    let result = run_upload_inner(session, false, vnc, move || {
+    run_upload_inner(session, presenter, true, vnc, move |presenter| {
         let (pixels, layout, first_row) = match &source {
             Source::Rdp { image, .. } => (image.data(), OpaquePixels::Rgba, 0),
             Source::Vnc {
@@ -320,21 +320,7 @@ pub(crate) async fn present_source(
         presenter.submit_pixels(&mut frame, pixels, stride, format)?;
         Ok(frame)
     })
-    .await;
-    // A callback can finish after detach and even a new registration with
-    // the same numeric ID. Never publish or remove a replacement's texture.
-    let mut consumers = CONSUMERS.lock().map_err(|_| ())?;
-    if !consumers
-        .get(&session)
-        .is_some_and(|c| Arc::ptr_eq(c, &target))
-    {
-        return Err(());
-    }
-    if result.is_err() {
-        consumers.remove(&session);
-    }
-    drop(consumers);
-    result
+    .await
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -365,7 +351,7 @@ pub(crate) async fn present_gpu(
     let Some((kind, handle, generation)) = info else {
         return Err(());
     };
-    run_gpu_upload(session, move || {
+    run_gpu_upload(session, presenter, move |presenter| {
         if !gpu.wait_ready() {
             return Err(());
         }
@@ -378,45 +364,61 @@ pub(crate) async fn present_gpu(
 
 pub(crate) async fn run_upload<T: Send + 'static>(
     session: u32,
+    presenter: Presenter,
     is_vnc: bool,
-    submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
+    submit: impl FnOnce(&Presenter) -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    run_upload_inner(session, true, is_vnc, submit).await
+    run_upload_inner(session, presenter, true, is_vnc, submit).await
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn run_gpu_upload<T: Send + 'static>(
     session: u32,
-    submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
+    presenter: Presenter,
+    submit: impl FnOnce(&Presenter) -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    run_upload_inner(session, false, false, submit).await
+    run_upload_inner(session, presenter, false, false, submit).await
 }
 
 async fn run_upload_inner<T: Send + 'static>(
     session: u32,
+    presenter: Presenter,
     detach_on_failure: bool,
     is_vnc: bool,
-    submit: impl FnOnce() -> Result<T, ()> + Send + 'static,
+    submit: impl FnOnce(&Presenter) -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
+    let target = Arc::clone(&presenter.0);
     let upload = tokio::task::spawn_blocking(move || {
         let start =
             crate::desktop_diagnostics::frame_metrics_enabled().then(std::time::Instant::now);
-        let result = submit();
+        let result = submit(&presenter);
         if let Some(start) = start {
             let protocol = if is_vnc { "VNC" } else { "RDP" };
             crate::desktop_diagnostics::protocol_timing(protocol, "upload_ms", start.elapsed());
         }
         result
     });
-    match tokio::time::timeout(Duration::from_millis(500), upload).await {
+    let result = match tokio::time::timeout(Duration::from_millis(500), upload).await {
         Ok(Ok(Ok(frame))) => Ok(frame),
-        _ => {
-            if detach_on_failure {
-                pagashell_rdp_texture_detach(session);
-            }
-            Err(())
-        }
+        _ => Err(()),
+    };
+    // A callback can finish after detach and even a new registration with
+    // the same numeric ID. Never publish or remove a replacement's texture.
+    let Ok(mut consumers) = CONSUMERS.lock() else {
+        return Err(());
+    };
+    if !consumers
+        .get(&session)
+        .is_some_and(|c| Arc::ptr_eq(c, &target))
+    {
+        return Err(());
     }
+    let detached = (result.is_err() && detach_on_failure)
+        .then(|| consumers.remove(&session))
+        .flatten();
+    drop(consumers);
+    drop(detached);
+    result
 }
 
 #[cfg(test)]
@@ -854,6 +856,106 @@ mod tests {
         pagashell_rdp_texture_detach(session);
         drop(presenter);
         assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn failing_or_late_upload_never_detaches_replacement_consumer_or_returns_stale_frame() {
+        struct Gate {
+            entered: tokio::sync::Notify,
+            resume: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
+            released: tokio::sync::Notify,
+        }
+        unsafe extern "C" fn gated_submit(context: *mut c_void, _view: *const FrameView) -> bool {
+            let gate = unsafe { &*context.cast::<Gate>() };
+            gate.entered.notify_one();
+            gate.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or(false)
+        }
+        unsafe extern "C" fn release_gate(context: *mut c_void) {
+            let gate = unsafe { Arc::from_raw(context.cast::<Gate>()) };
+            gate.released.notify_one();
+        }
+
+        let make_frame = || DesktopFrame {
+            sequence: 7,
+            width: 2,
+            height: 1,
+            bitmap_width: 2,
+            bitmap_height: 1,
+            rgba: vec![0, 0, 0, 255, 42, 0, 0, 255],
+            tiles: vec![],
+            cursor: None,
+            texture_id: None,
+        };
+
+        // 1) Failing upload after detach+reattach must NOT detach the replacement texture.
+        // 2) Succeeding upload after detach+reattach must NOT return Ok(frame) with stale ID.
+        // 3) Timed-out upload after detach+reattach must NOT detach the replacement texture.
+        for (offset, callback_ok) in [(10, Some(false)), (11, Some(true)), (12, None)] {
+            let session = u32::MAX - offset;
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let old = Arc::new(Gate {
+                entered: tokio::sync::Notify::new(),
+                resume: std::sync::Mutex::new(resume_rx),
+                released: tokio::sync::Notify::new(),
+            });
+            let old_ctx = Arc::into_raw(Arc::clone(&old)).cast_mut().cast::<c_void>();
+            assert!(pagashell_rdp_texture_attach(
+                session,
+                100 + i64::from(offset),
+                old_ctx,
+                Some(gated_submit),
+                Some(release_gate)
+            ));
+
+            let upload = tokio::spawn(present(session, make_frame()));
+            tokio::time::timeout(Duration::from_secs(2), old.entered.notified())
+                .await
+                .expect("upload callback did not start");
+
+            pagashell_rdp_texture_detach(session);
+            let replacement = Arc::new(Probe::default());
+            let new_ctx = Arc::into_raw(Arc::clone(&replacement))
+                .cast_mut()
+                .cast::<c_void>();
+            let replacement_id = 200 + i64::from(offset);
+            assert!(pagashell_rdp_texture_attach(
+                session,
+                replacement_id,
+                new_ctx,
+                Some(submit),
+                Some(release)
+            ));
+
+            if let Some(ok) = callback_ok {
+                resume_tx.send(ok).unwrap();
+            }
+            assert!(
+                upload.await.unwrap().is_err(),
+                "detached/replaced upload must never return Ok(frame)"
+            );
+            if callback_ok.is_none() {
+                resume_tx.send(false).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2), old.released.notified())
+                .await
+                .expect("old texture was not released after the callback finished");
+
+            assert!(
+                Presenter::for_session(session).is_some(),
+                "replacement consumer must remain attached"
+            );
+            assert_eq!(replacement.releases.load(Ordering::Relaxed), 0);
+            let next = present(session, make_frame()).await.unwrap();
+            assert_eq!(next.texture_id, Some(replacement_id));
+            assert_eq!(replacement.calls.load(Ordering::Relaxed), 1);
+
+            pagashell_rdp_texture_detach(session);
+            assert_eq!(replacement.releases.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -712,3 +712,82 @@ esac
     assert!(text3.contains("BACKEND nftables\nSTATE inactive\n"));
     enabled_host.assert_clean();
 }
+
+#[test]
+fn iptables_probe_failures_stop_reads_and_mutations() {
+    for (first, code) in [
+        ("echo 'permission denied' >&2; exit 3", 77),
+        ("echo 'unknown option' >&2; exit 2", 75),
+    ] {
+        let host = Fixture::new();
+        host.linux_root();
+        host.install(
+            "iptables",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >>"$PAGA_FW_TRACE"
+case "$*" in
+  '-w 5 -S INPUT') {first} ;;
+  '-w -S INPUT') echo 'table unavailable' >&2; exit 3 ;;
+  *) exit 0 ;;
+esac
+"#
+            ),
+        );
+        let read = host.run_script(include_str!("firewall_read.sh"), &[]);
+        assert_eq!(read.status.code(), Some(code), "{read:?}");
+        let add = host.run_script(
+            include_str!("firewall_mutate.sh"),
+            &[
+                "add", "iptables", "1", "allow", "tcp", "443", "", "any", "", "",
+            ],
+        );
+        assert_eq!(add.status.code(), Some(code), "{add:?}");
+        assert!(!host.trace().contains("-C INPUT"));
+        host.assert_clean();
+    }
+}
+
+#[test]
+fn fw_ipt_run_caches_w5_fast_path_and_preserves_nonzero_exit() {
+    let host = Fixture::new();
+    host.linux_root();
+    host.install(
+        "nft",
+        "#!/bin/sh\nprintf 'table ip filter {\\n\\tchain INPUT {\\n\\t\\ttype filter hook input priority filter; policy accept;\\n\\t}\\n}\\n'\n",
+    );
+    host.install(
+        "iptables",
+        r#"#!/bin/sh
+printf 'IPT:%s\n' "$*" >>"$PAGA_FW_TRACE"
+case "$*" in
+  '--version') printf 'iptables v1.8.10\n' ;;
+  '-w 5 -S INPUT') printf '%s\n' '-P INPUT ACCEPT' ;;
+  '-w 5 '*) exit 3 ;;
+  *) exit 9 ;;
+esac
+"#,
+    );
+    host.install(
+        "ip6tables",
+        r#"#!/bin/sh
+printf 'IP6:%s\n' "$*" >>"$PAGA_FW_TRACE"
+case "$*" in
+  '-w 5 -S INPUT') exit 3 ;;
+  *) exit 9 ;;
+esac
+"#,
+    );
+    let out = host.run_script(include_str!("firewall_read.sh"), &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("IPTABLES_V6"));
+    let trace = host.trace();
+    // After iptables -w 5 succeeds once, subsequent iptables & ip6tables calls must use -w 5 directly without retrying -w/bare.
+    assert!(trace.contains("IPT:-w 5 -S INPUT\n"));
+    assert!(trace.contains("IP6:-w 5 -S INPUT\n"));
+    assert!(!trace.contains("IP6:-w -S INPUT\n"));
+    assert!(!trace.contains("IP6:-S INPUT\n"));
+    host.assert_clean();
+}

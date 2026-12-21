@@ -105,3 +105,52 @@ fn real_macos_lsof_observes_owned_tcp_udp_and_ipv6_sockets() {
     assert!(text.contains(&format!("n[::1]:{}", ipv6.local_addr().unwrap().port())));
     assert!(text.contains(&format!("p{}\n", std::process::id())));
 }
+
+#[test]
+fn ss_tolerates_disabled_ipv6_and_maps_non_permission_error_away_from_77() {
+    let dir = tempfile::tempdir().unwrap();
+    executable(dir.path(), "uname", "#!/bin/sh\nprintf 'Linux\\n'\n");
+    executable(dir.path(), "id", "#!/bin/sh\nprintf '0\\n'\n");
+    executable(
+        dir.path(),
+        "ss",
+        r#"#!/bin/sh
+case " $* " in
+  *' -4 '*) printf 'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n';;
+  *' -6 '*) echo 'RTNETLINK answers: Address family not supported by protocol' >&2; exit 2;;
+  *) exit 2;;
+esac
+"#,
+    );
+    let ok = Command::new("sh")
+        .arg("-c")
+        .arg(include_str!("network_ports.sh"))
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("TMPDIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let text = String::from_utf8(ok.stdout).unwrap();
+    assert!(text.contains("SS4\ntcp LISTEN 0 128 0.0.0.0:22"));
+    assert!(text.contains("SS6\nEND_PORTS\n"));
+
+    let fail_dir = tempfile::tempdir().unwrap();
+    executable(fail_dir.path(), "uname", "#!/bin/sh\nprintf 'Linux\\n'\n");
+    executable(fail_dir.path(), "id", "#!/bin/sh\nprintf '0\\n'\n");
+    executable(
+        fail_dir.path(),
+        "ss",
+        "#!/bin/sh\necho 'ss: unexpected netlink error' >&2\nexit 2\n",
+    );
+    let fail = Command::new("sh")
+        .arg("-c")
+        .arg(include_str!("network_ports.sh"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", fail_dir.path().display()),
+        )
+        .env("TMPDIR", fail_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(75));
+}

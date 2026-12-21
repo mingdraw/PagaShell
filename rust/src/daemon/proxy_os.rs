@@ -465,10 +465,11 @@ mod macos_impl {
                 if conn.applied {
                     return Ok(self.upstream.clone());
                 }
-                if tokio::time::timeout(IO_LIMIT, conn.reader.get_mut().write_all(b"apply\n"))
-                    .await
-                    .is_err_and(|_| true)
-                {
+                if !matches!(
+                    tokio::time::timeout(IO_LIMIT, conn.reader.get_mut().write_all(b"apply\n"))
+                        .await,
+                    Ok(Ok(()))
+                ) {
                     *guard = None;
                     return Err(map_proxy_error_code("proxy_failed"));
                 }

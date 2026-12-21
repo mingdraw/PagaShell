@@ -11,7 +11,10 @@
 #include <gdk/gdkx.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -559,7 +562,11 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
 
     GDBusNodeInfo* menu_node =
         g_dbus_node_info_new_for_xml(kDbusMenuIntrospectionXml, nullptr);
-    if (!menu_node) return false;
+    if (!menu_node) {
+      g_dbus_connection_unregister_object(connection_, sni_registration_id_);
+      sni_registration_id_ = 0;
+      return false;
+    }
     GDBusInterfaceInfo* menu_iface =
         g_dbus_node_info_lookup_interface(menu_node, kMenuInterface);
     static const GDBusInterfaceVTable menu_vtable = []() {
@@ -572,7 +579,11 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
         connection_, kMenuPath, menu_iface, &menu_vtable, this, nullptr,
         nullptr);
     g_dbus_node_info_unref(menu_node);
-    if (menu_registration_id_ == 0) return false;
+    if (menu_registration_id_ == 0) {
+      g_dbus_connection_unregister_object(connection_, sni_registration_id_);
+      sni_registration_id_ = 0;
+      return false;
+    }
 
     name_owner_id_ = g_bus_own_name_on_connection(
         connection_, service_name_.c_str(), G_BUS_NAME_OWNER_FLAGS_NONE,
@@ -1362,6 +1373,34 @@ struct PendingLinuxTrayUpdate {
   std::vector<MenuItem> items;
 };
 
+struct PendingCopyRequest {
+  explicit PendingCopyRequest(const char* value) : text(value) {}
+
+  void Complete(bool copied) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (done) return;
+      done = true;
+      ok = copied;
+    }
+    cv.notify_one();
+  }
+
+  bool Wait() {
+    std::unique_lock<std::mutex> lock(mu);
+    if (!cv.wait_for(lock, std::chrono::seconds(2), [this] { return done; })) {
+      done = true;
+    }
+    return ok;
+  }
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  bool ok = false;
+  const std::string text;
+};
+
 struct LinuxDaemonHost : public std::enable_shared_from_this<LinuxDaemonHost> {
   GMainLoop* loop = nullptr;
   void* daemon = nullptr;
@@ -1370,8 +1409,19 @@ struct LinuxDaemonHost : public std::enable_shared_from_this<LinuxDaemonHost> {
   bool has_pending = false;
   PendingLinuxTrayUpdate pending;
   bool update_scheduled = false;
+  std::vector<std::shared_ptr<PendingCopyRequest>> pending_copies;
   bool alive = true;
 };
+
+bool CopyTextOnMainThread(const char* text) {
+  if (!text) return false;
+  if (!gtk_init_check(nullptr, nullptr)) return false;
+  if (!gdk_display_get_default()) return false;
+  GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+  if (!clipboard) return false;
+  gtk_clipboard_set_text(clipboard, text, -1);
+  return true;
+}
 
 std::vector<MenuItem> ConvertLinuxTrayItems(const PagaTrayItemC* items,
                                             size_t count) {
@@ -1500,7 +1550,43 @@ int RunLinuxDaemonTray() {
     }
   };
   callbacks.set_background_mode = nullptr;
-  callbacks.copy_text = nullptr;
+  callbacks.copy_text = [](void* raw, const char* text) -> bool {
+    auto* h = static_cast<LinuxDaemonHost*>(raw);
+    if (!h || !text) return false;
+    if (g_main_context_is_owner(g_main_context_default())) {
+      return CopyTextOnMainThread(text);
+    }
+    auto req = std::make_shared<PendingCopyRequest>(text);
+    {
+      std::lock_guard<std::mutex> lock(h->mu);
+      if (!h->alive) return false;
+      h->pending_copies.push_back(req);
+    }
+    // Always queue GTK work on the main loop. An idle source must not keep
+    // clipboard contents alive after a timeout or a daemon shutdown.
+    using WeakRequest = std::weak_ptr<PendingCopyRequest>;
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT,
+        +[](gpointer data) -> gboolean {
+          auto pending = static_cast<WeakRequest*>(data)->lock();
+          if (!pending) return G_SOURCE_REMOVE;
+          {
+            std::lock_guard<std::mutex> lock(pending->mu);
+            if (pending->done) return G_SOURCE_REMOVE;
+          }
+          pending->Complete(CopyTextOnMainThread(pending->text.c_str()));
+          return G_SOURCE_REMOVE;
+        },
+        new WeakRequest(req),
+        +[](gpointer data) { delete static_cast<WeakRequest*>(data); });
+    const bool result = req->Wait();
+    {
+      std::lock_guard<std::mutex> lock(h->mu);
+      auto& copies = h->pending_copies;
+      copies.erase(std::remove(copies.begin(), copies.end(), req), copies.end());
+    }
+    return result;
+  };
   callbacks.exit_loop = [](void* raw) {
     auto* h = static_cast<LinuxDaemonHost*>(raw);
     if (!h || !h->loop) return;
@@ -1541,11 +1627,16 @@ int RunLinuxDaemonTray() {
 
   g_source_remove(sigint_id);
   g_source_remove(sigterm_id);
+  std::vector<std::shared_ptr<PendingCopyRequest>> cancelled_copies;
   {
     std::lock_guard<std::mutex> lock(host->mu);
     host->alive = false;
     host->has_pending = false;
     host->pending = PendingLinuxTrayUpdate{};
+    cancelled_copies.swap(host->pending_copies);
+  }
+  for (const auto& req : cancelled_copies) {
+    req->Complete(false);
   }
   void* daemon_ptr = host->daemon;
   host->daemon = nullptr;

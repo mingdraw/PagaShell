@@ -35,30 +35,6 @@ Future<void> vncWorkerConnect({
   pageGateway: pageGateway,
 );
 
-Future<int> vncConnect({
-  required String host,
-  required int port,
-  required String username,
-  required String password,
-  int? sshGatewayId,
-  PageGateway? pageGateway,
-}) => RustLib.instance.api.crateApiVncVncConnect(
-  host: host,
-  port: port,
-  username: username,
-  password: password,
-  sshGatewayId: sshGatewayId,
-  pageGateway: pageGateway,
-);
-
-Future<Stream<DesktopFrame?>> vncFrame({
-  required int sessionId,
-  required int afterSequence,
-}) => RustLib.instance.api.crateApiVncVncFrame(
-  sessionId: sessionId,
-  afterSequence: afterSequence,
-);
-
 /// kind: 0 X11 keysym, 1 pointer with desktop pointer flags, 2 Unicode text.
 Future<void> vncInput({
   required int sessionId,

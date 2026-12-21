@@ -1,5 +1,7 @@
 //! The service serializes proxy leases independently of the adapter lifetime.
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
@@ -43,21 +45,47 @@ unsafe extern "C" {
     fn pagashell_proxy_watch(callback: extern "C" fn()) -> i32;
 }
 
-static PROXY_CHANGE: Notify = Notify::const_new();
+static PROXY_NOTIFY: StdMutex<Option<Arc<Notify>>> = StdMutex::new(None);
 
 extern "C" fn proxy_changed() {
-    PROXY_CHANGE.notify_one();
+    let target = PROXY_NOTIFY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(notify) = target {
+        notify.notify_one();
+    }
+}
+
+fn install_proxy_notify() -> Arc<Notify> {
+    let notify = Arc::new(Notify::new());
+    *PROXY_NOTIFY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notify.clone());
+    notify
+}
+
+fn clear_proxy_notify(notify: &Arc<Notify>) {
+    let mut slot = PROXY_NOTIFY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, notify)) {
+        *slot = None;
+    }
 }
 
 pub fn watch_proxy(tx: mpsc::Sender<crate::ControlCmd>, stop: CancellationToken) {
-    // SAFETY: the callback and Notify both live for the process lifetime.
+    let notify = install_proxy_notify();
+    // SAFETY: the callback and PROXY_NOTIFY both live for the process lifetime.
     if unsafe { pagashell_proxy_watch(proxy_changed) } != 0 {
+        clear_proxy_notify(&notify);
         eprintln!("proxy changes cannot be observed");
         return;
     }
     tokio::spawn(async move {
-        stop.run_until_cancelled(forward_changes(&PROXY_CHANGE, &tx))
+        stop.run_until_cancelled(forward_changes(&notify, &tx))
             .await;
+        clear_proxy_notify(&notify);
     });
 }
 
@@ -159,8 +187,32 @@ async fn set_exceptions(entries: &[String]) -> Result<()> {
     bail!("proxy exceptions unavailable")
 }
 
-struct ProxyLease;
+struct ProxyLease {
+    restored: AtomicBool,
+}
+
+// Keep synchronous preferences calls inside the lifetime of mac_service's
+// PROXY lock. A detached spawn_blocking could restore a later session on abort.
+fn proxy_call<T>(call: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+        matches!(
+            h.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    }) {
+        tokio::task::block_in_place(call)
+    } else {
+        call()
+    }
+}
+
 impl ProxyLease {
+    fn new() -> Self {
+        Self {
+            restored: AtomicBool::new(false),
+        }
+    }
+
     fn prepare(&self, options: ProxyOptions, adapter_active: bool) -> Result<String> {
         if !adapter_active {
             let Ok(lock) = crate::platform::lock_network() else {
@@ -189,15 +241,22 @@ impl ProxyLease {
     async fn activate(&self) -> &'static str {
         // SAFETY: the control task serializes these calls with prepare and restore.
         apply_and_verify(
-            |retry| unsafe { pagashell_proxy_apply(u8::from(retry)) },
-            || unsafe { pagashell_proxy_effective() == 1 },
+            |retry| proxy_call(|| unsafe { pagashell_proxy_apply(u8::from(retry)) }),
+            || proxy_call(|| unsafe { pagashell_proxy_effective() == 1 }),
         )
         .await
     }
 
     fn restore(&self) -> bool {
+        if self.restored.load(Ordering::Acquire) {
+            return true;
+        }
         // SAFETY: serialized with activate, idempotent for unowned settings.
-        unsafe { pagashell_proxy_restore() == 0 }
+        let ok = proxy_call(|| unsafe { pagashell_proxy_restore() == 0 });
+        if ok {
+            self.restored.store(true, Ordering::Release);
+        }
+        ok
     }
 }
 
@@ -227,9 +286,9 @@ async fn apply_and_verify(
 
 impl Drop for ProxyLease {
     fn drop(&mut self) {
-        // Covers an interrupted startup, a failed reply or a lost owner.
+        // Covers cancellation during startup, a failed reply and lost owners.
         if !self.restore() {
-            std::thread::sleep(Duration::from_millis(200));
+            proxy_call(|| std::thread::sleep(Duration::from_millis(200)));
             self.restore();
         }
     }
@@ -282,8 +341,8 @@ pub async fn run_session(
     adapter_active: bool,
     signal: CancellationToken,
 ) -> Result<()> {
-    let lease = ProxyLease;
-    let response = lease.prepare(options, adapter_active)?;
+    let lease = ProxyLease::new();
+    let response = proxy_call(|| lease.prepare(options, adapter_active))?;
     tokio::select! {
         _ = signal.cancelled() => Ok(()),
         result = serve(stream, response, || lease.activate(), || lease.restore()) => result,
@@ -462,5 +521,27 @@ mod tests {
         assert_eq!(calls, [false, true]);
         let changed = apply_and_verify(|retry| if retry { 2 } else { 0 }, || false).await;
         assert_eq!(changed, "proxy_changed");
+    }
+
+    #[tokio::test]
+    async fn proxy_notify_does_not_leak_permits_across_sessions() {
+        let first = install_proxy_notify();
+        clear_proxy_notify(&first);
+        // Notification between sessions must not buffer a permit for the next session.
+        proxy_changed();
+
+        let second = install_proxy_notify();
+        assert!(
+            timeout(Duration::from_millis(20), second.notified())
+                .await
+                .is_err(),
+            "stale notification leaked into new session"
+        );
+
+        proxy_changed();
+        assert!(timeout(Duration::from_millis(20), second.notified())
+            .await
+            .is_ok());
+        clear_proxy_notify(&second);
     }
 }

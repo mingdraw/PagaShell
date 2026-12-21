@@ -406,6 +406,112 @@ void main() {
       );
       await daemon.dispose();
     });
+
+    test('setAccessMode rolls back on failure and stop failure preserves running state', () async {
+      await setUpDeps(
+        initial: const AiSettings(
+          mcp: McpServerConfig(
+            enabled: true,
+            port: 48888,
+            accessMode: McpAccessMode.readOnly,
+            tokenSecretRef: 'mcp-token-saved',
+          ),
+        ),
+      );
+      await secretStore.put('mcp-token-saved', 'saved-bearer-token');
+
+      var failAccessMode = false;
+      var failStop = false;
+      final daemon = InMemoryDaemonClient(
+        onRequest: (method, params) async {
+          switch (method) {
+            case 'mcp.status':
+              return {
+                'running': true,
+                'port': 48888,
+                'activeClients': 2,
+                'statusError': null,
+              };
+            case 'mcp.set_access_mode':
+              if (failAccessMode) {
+                throw const DaemonException('invalid_mode', 'mode rejected');
+              }
+              return {'running': true, 'port': 48888, 'statusError': null};
+            case 'mcp.stop':
+              if (failStop) {
+                throw const DaemonException('busy', 'stop rejected');
+              }
+              return {'running': false, 'port': null, 'activeClients': 0};
+            default:
+              return const {'ok': true};
+          }
+        },
+      );
+      await daemon.ensureStarted();
+      await daemon.connect();
+
+      final controller = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        serverFactory: _ThrowingMcpFactory(),
+        remoteCode: remoteCode,
+        knownHosts: knownHosts,
+        daemon: daemon,
+      )..onInit();
+      await controller.ready;
+
+      failAccessMode = true;
+      await expectLater(
+        controller.setAccessMode(McpAccessMode.fullAccess),
+        throwsA(
+          isA<McpServerException>().having(
+            (e) => e.message,
+            'message',
+            'mode rejected',
+          ),
+        ),
+      );
+      expect(controller.statusError.value, 'mode rejected');
+      expect(aiSettings.state.value.mcp.accessMode, McpAccessMode.readOnly);
+
+      failAccessMode = false;
+      aiRepo.failSave = true;
+      await expectLater(
+        controller.setAccessMode(McpAccessMode.fullAccess),
+        throwsA(isA<AiSettingsException>()),
+      );
+      expect(
+        daemon.requests
+            .where((r) => r.method == 'mcp.set_access_mode')
+            .skip(1)
+            .map((r) => r.params['accessMode'])
+            .toList(),
+        ['fullAccess', 'readOnly'],
+      );
+      aiRepo.failSave = false;
+
+      failStop = true;
+      await expectLater(
+        controller.setEnabled(false),
+        throwsA(
+          isA<McpServerException>().having(
+            (e) => e.message,
+            'message',
+            'stop rejected',
+          ),
+        ),
+      );
+      expect(controller.running.value, isTrue);
+      expect(controller.boundPort.value, 48888);
+      expect(controller.activeClients.value, 2);
+      expect(controller.statusError.value, 'stop rejected');
+      expect(aiSettings.state.value.mcp.enabled, isTrue);
+
+      await daemon.dispose();
+    });
   });
 
   group('CodeProjectsController daemon adapter', () {

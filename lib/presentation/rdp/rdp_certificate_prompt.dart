@@ -103,12 +103,14 @@ class _RdpCertificatePromptsState extends State<RdpCertificatePrompts> {
           if (request != null) {
             return RdpPasswordDialog(
               request: request,
-              onDecision: (value) => Navigator.of(context).pop(value),
+              onDecision: (value) =>
+                  AppNavigation.closeDialog<Object>(result: value),
             );
           }
           return RdpCertificateDialog(
             review: session.hostKeyReview!,
-            onDecision: (value) => Navigator.of(context).pop(value),
+            onDecision: (value) =>
+                AppNavigation.closeDialog<Object>(result: value),
           );
         },
       ),

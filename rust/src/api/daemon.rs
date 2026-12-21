@@ -51,22 +51,23 @@ pub async fn daemon_ensure_started() -> Result<u32> {
 }
 
 pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
+    // Reserve the generation before dialing. A slow handshake must never
+    // replace a connection established after disconnect or a newer attempt.
+    let seq = CLIENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let (client, mut incoming) = IpcClient::connect_default(ClientRole::Ui).await?;
-    let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
     let hello_json = serde_json::to_string(&IpcMessage::HelloOk {
         pid: client.hello_ok.pid,
         version: client.hello_ok.version,
         ui_already_attached: client.hello_ok.ui_already_attached,
     })?;
     let mut guard = ACTIVE_CLIENT.lock().await;
+    if CLIENT_SEQ.load(Ordering::Acquire) != seq || events.add(hello_json).is_err() {
+        client.close();
+        return Ok(());
+    }
     if let Some(old) = guard.take() {
         old.client.close();
         old.forward_abort.abort();
-    }
-
-    if events.add(hello_json).is_err() {
-        client.close();
-        return Ok(());
     }
 
     let forward_handle = tokio::spawn(async move {
@@ -163,7 +164,9 @@ pub async fn daemon_reply_callback(
 }
 
 pub async fn daemon_disconnect() -> Result<()> {
-    if let Some(entry) = ACTIVE_CLIENT.lock().await.take() {
+    let mut guard = ACTIVE_CLIENT.lock().await;
+    CLIENT_SEQ.fetch_add(1, Ordering::AcqRel);
+    if let Some(entry) = guard.take() {
         entry.client.close();
         entry.forward_abort.abort();
     }

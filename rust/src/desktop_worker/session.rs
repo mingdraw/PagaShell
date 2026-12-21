@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use super::{
-    handles::{FrameReader, TunnelPipe},
+    handles::{FrameReader, PendingTunnel, TunnelPipe},
     rpc::{Client, Messages, RDP_MESSAGES, VNC_MESSAGES},
     wire::{Reply, Request, MAX_FRAME_BYTES, VERSION},
 };
@@ -128,6 +128,18 @@ impl Worker {
         self.client.call(request, timeout).await
     }
 
+    async fn call_prepared(
+        &self,
+        request: Request,
+        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
+        timeout: Duration,
+    ) -> Result<Reply> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(anyhow!(self.messages.closed));
+        }
+        self.client.call_prepared(request, prepare, timeout).await
+    }
+
     fn protocol_error(&self) -> anyhow::Error {
         self.client.stop(self.messages.invalid_reply);
         anyhow!(self.messages.invalid_reply)
@@ -156,19 +168,42 @@ impl Worker {
         });
     }
 
-    async fn open_ssh_tunnel(&self, ssh_gateway_id: u32, host: String, port: u16) -> Result<u64> {
+    async fn open_ssh_tunnel(
+        &self,
+        ssh_gateway_id: u32,
+        host: String,
+        port: u16,
+    ) -> Result<PendingTunnel> {
         let upstream = crate::api::ssh::desktop_tunnel(ssh_gateway_id, host, port).await?;
         let pipe = TunnelPipe::create().context("无法创建网关隧道管道")?;
-        let (remote_handle, task) = pipe.bridge(&self.job, upstream).await?;
+        let (tunnel, task) = pipe.bridge(&self.job, upstream).await?;
         let mut bridge = self.tunnel_bridge.lock().await;
         if let Some(previous) = bridge.replace(task) {
             previous.abort();
         }
-        Ok(remote_handle)
+        Ok(tunnel)
     }
 
     async fn finish_handshake(&self, id: u32, request: Request) -> Result<DesktopHandshake> {
         match self.call(request, HANDSHAKE_TIMEOUT).await? {
+            Reply::Handshake(mut handshake) => {
+                handshake.session_id = id;
+                Ok(handshake)
+            }
+            _ => Err(self.protocol_error()),
+        }
+    }
+
+    async fn finish_handshake_prepared(
+        &self,
+        id: u32,
+        request: Request,
+        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
+    ) -> Result<DesktopHandshake> {
+        match self
+            .call_prepared(request, prepare, HANDSHAKE_TIMEOUT)
+            .await?
+        {
             Reply::Handshake(mut handshake) => {
                 handshake.session_id = id;
                 Ok(handshake)
@@ -220,16 +255,23 @@ impl Worker {
         port: u16,
         ssh_gateway_id: u32,
     ) -> Result<DesktopHandshake> {
-        let tunnel_handle = self
+        let tunnel = self
             .open_ssh_tunnel(ssh_gateway_id, host.clone(), port)
             .await?;
-        self.finish_handshake(
+        self.finish_handshake_prepared(
             id,
             Request::PrepareTunnel {
                 version: VERSION,
                 host,
                 port,
-                tunnel_handle,
+                tunnel_handle: 0,
+            },
+            move |request| {
+                let Request::PrepareTunnel { tunnel_handle, .. } = request else {
+                    unreachable!();
+                };
+                *tunnel_handle = tunnel.share()?;
+                Ok(())
             },
         )
         .await
@@ -244,26 +286,42 @@ impl Worker {
         ssh_gateway_id: Option<u32>,
         page_gateway: Option<PageGateway>,
     ) -> Result<()> {
-        let request = if let Some(gateway_id) = ssh_gateway_id {
-            let tunnel_handle = self.open_ssh_tunnel(gateway_id, host, port).await?;
-            Request::VncConnectTunnel {
-                version: VERSION,
-                username,
-                password,
-                tunnel_handle,
-            }
+        let reply = if let Some(gateway_id) = ssh_gateway_id {
+            let tunnel = self.open_ssh_tunnel(gateway_id, host, port).await?;
+            let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
+            let reply = self
+                .call_prepared(
+                    Request::VncConnectTunnel {
+                        version: VERSION,
+                        username,
+                        password,
+                        tunnel_handle: 0,
+                    },
+                    move |request| {
+                        let Request::VncConnectTunnel { tunnel_handle, .. } = request else {
+                            unreachable!();
+                        };
+                        *tunnel_handle = tunnel.share()?;
+                        Ok(())
+                    },
+                    HANDSHAKE_TIMEOUT,
+                )
+                .await?;
+            (reply, start_watchdog)
         } else {
-            Request::VncConnect {
+            let request = Request::VncConnect {
                 version: VERSION,
                 host,
                 port,
                 username,
                 password,
                 page_gateway,
-            }
+            };
+            let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
+            (self.call(request, HANDSHAKE_TIMEOUT).await?, start_watchdog)
         };
-        let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
-        match self.call(request, HANDSHAKE_TIMEOUT).await? {
+        let (reply, start_watchdog) = reply;
+        match reply {
             Reply::Done => {}
             _ => return Err(self.protocol_error()),
         }
@@ -307,7 +365,7 @@ impl Worker {
     }
 
     pub(crate) async fn vnc_frame(&self, session: u32, after: u32) -> Result<Option<DesktopFrame>> {
-        self.frame_inner(Some(session), true, after).await
+        self.frame_inner(session, true, after).await
     }
 
     pub(crate) fn forward_vnc_visibility(&self, session: u32) {
@@ -341,7 +399,7 @@ impl Worker {
     }
 
     pub(crate) async fn frame(&self, session: u32, after: u32) -> Result<Option<DesktopFrame>> {
-        self.frame_inner(Some(session), false, after).await
+        self.frame_inner(session, false, after).await
     }
 
     pub(crate) async fn frame_stream_end(&self) -> anyhow::Error {
@@ -352,7 +410,7 @@ impl Worker {
 
     async fn frame_inner(
         &self,
-        texture_session: Option<u32>,
+        texture_session: u32,
         is_vnc: bool,
         mut after: u32,
     ) -> Result<Option<DesktopFrame>> {
@@ -362,28 +420,37 @@ impl Worker {
         let mut buffer = slot.take();
         let mut desired = INITIAL_FRAME_BYTES;
         for _ in 0..5 {
-            let (current, mapping) = match buffer.take() {
+            let (current, pending_offer) = match buffer.take() {
                 Some(current) => (current, None),
                 None => {
                     let current = FrameReader::new(desired)?;
-                    let offer = current.offer(&self.job)?;
-                    (current, Some(offer))
+                    let pending = current.pending_offer(&self.job);
+                    (current, Some(pending))
                 }
             };
-            let native = texture_session
-                .and_then(crate::desktop_texture::Presenter::for_session)
-                .is_some();
-            match self
-                .call(
-                    Request::Frame {
-                        after,
-                        native,
-                        mapping,
+            let native = crate::desktop_texture::Presenter::for_session(texture_session).is_some();
+            let request = Request::Frame {
+                after,
+                native,
+                mapping: None,
+            };
+            let reply = if let Some(pending) = pending_offer {
+                self.call_prepared(
+                    request,
+                    move |request| {
+                        let Request::Frame { mapping, .. } = request else {
+                            unreachable!();
+                        };
+                        *mapping = Some(pending.share()?);
+                        Ok(())
                     },
                     POLL_TIMEOUT,
                 )
                 .await?
-            {
+            } else {
+                self.call(request, POLL_TIMEOUT).await?
+            };
+            match reply {
                 reply @ (Reply::Frame(Some(_)) | Reply::BgraFrame(_)) => {
                     let is_bgra = matches!(reply, Reply::BgraFrame(_));
                     let (Reply::Frame(Some(mut frame)) | Reply::BgraFrame(mut frame)) = reply
@@ -403,36 +470,37 @@ impl Worker {
                     let pixels = current
                         .pixels(len, frame.sequence)
                         .map_err(|_| self.protocol_error())?;
-                    if let Some(session) = texture_session {
-                        if let Some(presenter) =
-                            crate::desktop_texture::Presenter::for_session(session)
-                        {
-                            desired = current.capacity();
-                            let result =
-                                crate::desktop_texture::run_upload(session, is_vnc, move || {
-                                    // Keep this mapping alive until the upload returns.
-                                    // A failed/abandoned upload will never recycle it.
-                                    let pixels =
-                                        current.pixels(len, frame.sequence).map_err(|_| ())?;
-                                    if is_bgra {
-                                        presenter.submit_bgra(&mut frame, pixels)?;
-                                    } else {
-                                        presenter.submit(&mut frame, pixels)?;
-                                    }
-                                    Ok((frame, current))
-                                })
-                                .await;
-                            match result {
-                                Ok((frame, current)) => {
-                                    *slot = Some(current);
-                                    return Ok(Some(frame));
+                    if let Some(presenter) =
+                        crate::desktop_texture::Presenter::for_session(texture_session)
+                    {
+                        desired = current.capacity();
+                        let result = crate::desktop_texture::run_upload(
+                            texture_session,
+                            presenter,
+                            is_vnc,
+                            move |presenter| {
+                                // Keep this mapping alive until the upload returns.
+                                // A failed/abandoned upload will never recycle it.
+                                let pixels = current.pixels(len, frame.sequence).map_err(|_| ())?;
+                                if is_bgra {
+                                    presenter.submit_bgra(&mut frame, pixels)?;
+                                } else {
+                                    presenter.submit(&mut frame, pixels)?;
                                 }
-                                Err(()) => {
-                                    // Dart skipped the GPU updates; its CPU atlas
-                                    // needs a full base from a different mapping.
-                                    after = 0;
-                                    continue;
-                                }
+                                Ok((frame, current))
+                            },
+                        )
+                        .await;
+                        match result {
+                            Ok((frame, current)) => {
+                                *slot = Some(current);
+                                return Ok(Some(frame));
+                            }
+                            Err(()) => {
+                                // Dart skipped the GPU updates; its CPU atlas
+                                // needs a full base from a different mapping.
+                                after = 0;
+                                continue;
                             }
                         }
                     }
@@ -466,11 +534,13 @@ impl Worker {
                 Reply::GpuFrame { mut frame, surface } => {
                     crate::rdp::validate_desktop_size(frame.width, frame.height)
                         .map_err(|_| self.protocol_error())?;
-                    let submitted = if let Some(session) = texture_session {
-                        if let Some(presenter) =
-                            crate::desktop_texture::Presenter::for_session(session)
-                        {
-                            crate::desktop_texture::run_gpu_upload(session, move || {
+                    let submitted = if let Some(presenter) =
+                        crate::desktop_texture::Presenter::for_session(texture_session)
+                    {
+                        crate::desktop_texture::run_gpu_upload(
+                            texture_session,
+                            presenter,
+                            move |presenter| {
                                 presenter.submit_gpu(
                                     &mut frame,
                                     crate::desktop_texture::GPU_SURFACE_DXGI_SHARED_HANDLE,
@@ -478,11 +548,9 @@ impl Worker {
                                     surface.generation,
                                 )?;
                                 Ok(frame)
-                            })
-                            .await
-                        } else {
-                            Err(())
-                        }
+                            },
+                        )
+                        .await
                     } else {
                         Err(())
                     };

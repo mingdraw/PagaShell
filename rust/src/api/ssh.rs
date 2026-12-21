@@ -1132,6 +1132,7 @@ pub(crate) async fn ssh_start_daemon_x11(
     if let Some(prev) = entry.shell_task.take() {
         prev.abort();
     }
+    entry.shell_tx = None;
     let guard = X11CloseGuard(Some(Box::new(on_closed)));
     entry.shell_task = Some(tokio::spawn(async move {
         let _closed_guard = guard;
@@ -1325,6 +1326,10 @@ async fn start_shell_program(
     let ack_registration = FrameAckRegistration::new(session_id, acks);
     output.core.recorder = Some(entry.recorder.clone());
     let (mut channel, writer) = channel.split();
+    if let Some(prev) = entry.shell_task.take() {
+        prev.abort();
+    }
+    entry.shell_tx = Some(tx);
     entry.shell_task = Some(tokio::spawn(async move {
         let _ack_registration = ack_registration;
         let mut channel_closed = false;
@@ -1417,7 +1422,6 @@ async fn start_shell_program(
             report(code, startup_diagnostic);
         }
     }));
-    entry.shell_tx = Some(tx);
     Ok(())
 }
 

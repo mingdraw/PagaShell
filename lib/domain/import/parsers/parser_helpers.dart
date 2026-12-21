@@ -68,20 +68,6 @@ int? readJsonPort(Map<String, Object?> map, List<String> keys) {
   return null;
 }
 
-bool readJsonBool(Map<String, Object?> map, List<String> keys) {
-  for (final key in keys) {
-    final value = map[key];
-    if (value is bool) return value;
-    if (value is num) return value != 0;
-    if (value is String) {
-      final lower = value.trim().toLowerCase();
-      if (lower == 'true' || lower == '1' || lower == 'yes') return true;
-      if (lower == 'false' || lower == '0' || lower == 'no') return false;
-    }
-  }
-  return false;
-}
-
 List<String> readJsonStringList(Map<String, Object?> map, List<String> keys) {
   for (final key in keys) {
     final value = map[key];

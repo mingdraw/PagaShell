@@ -8,8 +8,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
+import 'package:pagashell/domain/rdp/rdp_network_stats.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
+import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 
 import 'support/fake_rdp_engine.dart';
 import 'support/fake_vnc_engine.dart';
@@ -34,6 +36,60 @@ class _TrackedSession extends FakeVncSession
   @override
   Future<void> close() async {
     unawaited(updates.close());
+    await super.close();
+  }
+}
+
+class _PresentationLifecycleSession extends FakeVncSession
+    implements RdpPresentationSession {
+  _PresentationLifecycleSession() {
+    updates = StreamController<RdpFrame>.broadcast(
+      onListen: () => frameListeners++,
+      onCancel: () async {
+        frameListeners--;
+        stopCalls++;
+        await onStopFrames?.call();
+      },
+    );
+    stats = StreamController<RdpNetworkStats>.broadcast(
+      onListen: () => networkListeners++,
+      onCancel: () => networkListeners--,
+    );
+  }
+
+  late final StreamController<RdpFrame> updates;
+  late final StreamController<RdpNetworkStats> stats;
+  int frameListeners = 0;
+  int networkListeners = 0;
+  int stopCalls = 0;
+  int suspendCalls = 0;
+  int resumeCalls = 0;
+  Future<void> Function()? onStopFrames;
+  Future<void> Function()? onSuspend;
+  Future<void> Function()? onResume;
+
+  @override
+  Stream<RdpFrame> get frames => updates.stream;
+
+  @override
+  Stream<RdpNetworkStats> get networkStats => stats.stream;
+
+  @override
+  Future<void> suspendPresentation() {
+    suspendCalls++;
+    return onSuspend?.call() ?? Future<void>.value();
+  }
+
+  @override
+  Future<void> resumePresentation() {
+    resumeCalls++;
+    return onResume?.call() ?? Future<void>.value();
+  }
+
+  @override
+  Future<void> close() async {
+    unawaited(updates.close());
+    unawaited(stats.close());
     await super.close();
   }
 }
@@ -485,4 +541,119 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();
   }, skip: !Platform.isWindows);
+
+  testWidgets('释放面板时正在挂起或恢复呈现不崩溃且不泄漏订阅', (tester) async {
+    final visible = ValueNotifier<bool>(true);
+    addTearDown(visible.dispose);
+    final stopCompleter = Completer<void>();
+    final suspendSession = _PresentationLifecycleSession()
+      ..onStopFrames = () => stopCompleter.future;
+    final suspendErrors = <String>[];
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: WorkspaceVisibility(
+          notifier: visible,
+          child: RdpDesktopPanel(
+            session: suspendSession,
+            active: true,
+            onError: suspendErrors.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(suspendSession.frameListeners, 1);
+    expect(suspendSession.networkListeners, 1);
+
+    Future<void> flushAsync() async {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+
+    visible.value = false;
+    await waitForUpdate(tester, () => suspendSession.stopCalls == 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    stopCompleter.complete();
+    await flushAsync();
+    expect(suspendSession.suspendCalls, 0);
+    expect(tester.takeException(), isNull);
+    expect(suspendErrors, isEmpty);
+    await suspendSession.close();
+
+    visible.value = true;
+    final resumeCompleter = Completer<void>();
+    final resumeSession = _PresentationLifecycleSession()
+      ..onResume = () => resumeCompleter.future;
+    final resumeErrors = <String>[];
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: WorkspaceVisibility(
+          notifier: visible,
+          child: RdpDesktopPanel(
+            session: resumeSession,
+            active: true,
+            onError: resumeErrors.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(resumeSession.frameListeners, 1);
+    expect(resumeSession.networkListeners, 1);
+
+    visible.value = false;
+    await waitForUpdate(tester, () => resumeSession.suspendCalls == 1);
+    await flushAsync();
+    expect(resumeSession.frameListeners, 0);
+    expect(resumeSession.networkListeners, 0);
+
+    visible.value = true;
+    await waitForUpdate(tester, () => resumeSession.resumeCalls == 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    resumeCompleter.complete();
+    await flushAsync();
+    expect(resumeSession.frameListeners, 0);
+    expect(resumeSession.networkListeners, 0);
+    expect(tester.takeException(), isNull);
+    expect(resumeErrors, isEmpty);
+    await resumeSession.close();
+  });
+
+  testWidgets('可见性切换挂起呈现异常由错误回调处理，不留下未捕获异常', (tester) async {
+    final visible = ValueNotifier<bool>(true);
+    addTearDown(visible.dispose);
+    final session = _PresentationLifecycleSession()
+      ..onSuspend = () async => throw StateError('suspend failed');
+    final errors = <String>[];
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: WorkspaceVisibility(
+          notifier: visible,
+          child: RdpDesktopPanel(
+            session: session,
+            active: true,
+            onError: errors.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    visible.value = false;
+    await waitForUpdate(tester, () => errors.isNotEmpty);
+    expect(session.suspendCalls, 1);
+    expect(errors, ['远程桌面已断开，请重新连接']);
+    expect(tester.takeException(), isNull);
+
+    visible.value = true;
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+  });
 }

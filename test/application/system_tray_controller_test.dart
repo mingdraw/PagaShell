@@ -960,6 +960,34 @@ void main() {
       globalForward.onClose();
     }
   });
+
+  test('disposeTray 会等待进行中的 initialize 完成且不再同步托盘内容', () async {
+    final initStarted = Completer<void>();
+    final finishInit = Completer<void>();
+    final slowTray = _SlowInitializeTray(
+      initStarted: initStarted,
+      finishInit: finishInit,
+    );
+    final slowController = SystemTrayController(
+      tray: slowTray,
+      settings: settings,
+      sessions: sessions,
+    );
+    slowController.onInit();
+    await initStarted.future;
+
+    final disposeFuture = slowController.disposeTray();
+    await Future<void>.delayed(Duration.zero);
+    expect(slowTray.calls, isEmpty);
+
+    finishInit.complete();
+    await disposeFuture;
+    expect(slowTray.calls, [
+      'initialize',
+      'setBackgroundMode:false',
+      'dispose',
+    ]);
+  });
 }
 
 class _FakeTrayForwardSession implements SshEngineSession, PortForwardSession {
@@ -1017,4 +1045,18 @@ class _FakeTrayForwardEngine implements SshEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
   }) async => _FakeTrayForwardSession();
+}
+
+class _SlowInitializeTray extends FakeSystemTray {
+  _SlowInitializeTray({required this.initStarted, required this.finishInit});
+
+  final Completer<void> initStarted;
+  final Completer<void> finishInit;
+
+  @override
+  Future<void> initialize() async {
+    if (!initStarted.isCompleted) initStarted.complete();
+    await finishInit.future;
+    await super.initialize();
+  }
 }

@@ -44,8 +44,11 @@ pub(super) struct Client {
     stalled: &'static str,
 }
 
+type Prepare = Box<dyn FnOnce(&mut Request) -> Result<()> + Send>;
+
 struct Call {
     request: Request,
+    prepare: Option<Prepare>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -119,13 +122,36 @@ impl Client {
     }
 
     pub(super) async fn call(&self, request: Request, timeout: Duration) -> Result<Reply> {
+        self.call_inner(request, None, timeout).await
+    }
+
+    pub(super) async fn call_prepared(
+        &self,
+        request: Request,
+        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
+        timeout: Duration,
+    ) -> Result<Reply> {
+        self.call_inner(request, Some(Box::new(prepare)), timeout)
+            .await
+    }
+
+    async fn call_inner(
+        &self,
+        request: Request,
+        prepare: Option<Prepare>,
+        timeout: Duration,
+    ) -> Result<Reply> {
         if let Some(reason) = *self.terminal.borrow() {
             return Err(anyhow!(reason));
         }
         let (reply, response) = oneshot::channel();
         match time::timeout(timeout, async {
             self.tx
-                .send(Call { request, reply })
+                .send(Call {
+                    request,
+                    prepare,
+                    reply,
+                })
                 .await
                 .map_err(|_| ())?;
             response.await.map_err(|_| ())
@@ -179,6 +205,7 @@ async fn drive(
     let mut next_id = 1u32;
     let reason = loop {
         tokio::select! {
+            biased;
             _ = wait_stopped(&terminal) => break closed,
             response = responses.recv() => {
                 let response = match response {
@@ -192,14 +219,21 @@ async fn drive(
                 let _ = reply.send(response.body);
             }
             call = calls.recv(), if pending.len() < MAX_IN_FLIGHT => {
-                let Some(call) = call else { break closed };
+                let Some(mut call) = call else { break closed };
                 if call.reply.is_closed() {
                     continue;
+                }
+                if let Some(prepare) = call.prepare.take() {
+                    if let Err(error) = prepare(&mut call.request) {
+                        let _ = call.reply.send(Reply::Error(format!("{error:#}")));
+                        continue;
+                    }
                 }
                 let id = next_id;
                 next_id = next_id.wrapping_add(1);
                 pending.insert(id, call.reply);
                 let result = tokio::select! {
+                    biased;
                     _ = wait_stopped(&terminal) => break closed,
                     result = wire::write_request(&mut writer, Packet { id, body: call.request }) => result,
                 };
@@ -324,6 +358,60 @@ mod tests {
         let _ = wire::read_request(&mut child).await.unwrap();
         drop(child);
         assert!(matches!(waiting.await.unwrap(), Err(error) if error.to_string() == EXITED));
+        client.stopped().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_never_executes_handle_sharing_prepare_hook() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let (app, mut child) = duplex(4096);
+        let (read, write) = split(app);
+        let client = Client::start(read, write);
+
+        let shared = Arc::new(AtomicUsize::new(0));
+        let shared_clone = Arc::clone(&shared);
+        // Poll once on the current-thread runtime to enqueue the request.
+        // Drop its reply receiver before the driver is allowed to run.
+        {
+            let cancelled = client.call_prepared(
+                Request::Frame {
+                    after: 0,
+                    native: false,
+                    mapping: None,
+                },
+                move |_| {
+                    shared_clone.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                Duration::from_secs(2),
+            );
+            tokio::pin!(cancelled);
+            assert!(futures_util::poll!(cancelled).is_pending());
+            assert_eq!(client.tx.capacity(), MAX_IN_FLIGHT - 1);
+        }
+
+        // The next live request must be the first one on the wire.
+        let c = client.clone();
+        let probe =
+            tokio::spawn(async move { c.call(Request::Probe, Duration::from_secs(2)).await });
+        let req = wire::read_request(&mut child).await.unwrap();
+        assert!(matches!(req.body, Request::Probe));
+        wire::write(
+            &mut child,
+            Packet {
+                id: req.id,
+                body: Reply::Done,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(probe.await.unwrap().unwrap(), Reply::Done));
+        assert_eq!(shared.load(Ordering::Relaxed), 0);
+        client.stop(CLOSED);
         client.stopped().await;
     }
 }

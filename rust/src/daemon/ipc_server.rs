@@ -3,18 +3,19 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex, Weak,
     },
     time::Duration,
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot, Mutex, Notify, RwLock},
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     forward::{
@@ -29,7 +30,7 @@ use super::{
         map_proxy_ipc_error, DynamicProxyManager, SyncedGlobalDynamicProxyConfig, SyncedProxyRule,
     },
     ssh_connect::OverrideConnectChain,
-    state::{DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedSettings, SyncedUiSession},
+    state::{DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedUiSession},
     tray_menu::{self, TrayMenuState},
     x11::X11Manager,
 };
@@ -58,6 +59,28 @@ impl DaemonHostCallbacks for NoopHostCallbacks {
 struct ActiveUiConnection {
     conn_id: u64,
     tx: mpsc::Sender<IpcMessage>,
+    callbacks: Arc<UiCallbacks>,
+}
+
+type UiReply = oneshot::Sender<Result<Value, IpcError>>;
+type UiCallbacks = StdMutex<HashMap<u64, UiReply>>;
+
+// Only the attached UI owns the reply senders. Replacing or detaching it
+// wakes every waiter, while cancelling an individual call removes just its ID.
+struct PendingUiCallback {
+    id: u64,
+    callbacks: Weak<UiCallbacks>,
+}
+
+impl Drop for PendingUiCallback {
+    fn drop(&mut self) {
+        if let Some(callbacks) = self.callbacks.upgrade() {
+            callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
+    }
 }
 
 pub(crate) struct DaemonHub {
@@ -72,7 +95,6 @@ pub(crate) struct DaemonHub {
     next_conn_id: AtomicU64,
     next_callback_id: AtomicU64,
     ui_conn: Mutex<Option<ActiveUiConnection>>,
-    pending_callbacks: Mutex<HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>>,
     pending_ui_commands: Mutex<VecDeque<Value>>,
     ui_attached_notify: Notify,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -102,7 +124,6 @@ impl DaemonHub {
                 next_conn_id: AtomicU64::new(1),
                 next_callback_id: AtomicU64::new(1),
                 ui_conn: Mutex::new(None),
-                pending_callbacks: Mutex::new(HashMap::new()),
                 pending_ui_commands: Mutex::new(VecDeque::new()),
                 ui_attached_notify: Notify::new(),
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
@@ -161,54 +182,59 @@ impl DaemonHub {
         wake_ui: bool,
         timeout: Duration,
     ) -> Result<Value, IpcError> {
-        let tx = self.ensure_ui_sender(wake_ui).await?;
         let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.pending_callbacks.lock().await.insert(id, reply_tx);
-
-        if tx
-            .send(IpcMessage::Callback {
-                id,
-                method: method.to_owned(),
-                params,
-            })
-            .await
-            .is_err()
-        {
-            self.pending_callbacks.lock().await.remove(&id);
-            return Err(IpcError::new("ui_unavailable", "UI 连接已断开"));
-        }
-
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(IpcError::new("ui_unavailable", "UI 连接已断开")),
-            Err(_) => {
-                self.pending_callbacks.lock().await.remove(&id);
-                Err(IpcError::new("callback_timeout", "等待 UI 确认超时"))
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (tx, _pending) = self.register_ui_callback(wake_ui, id, reply_tx).await?;
+        let unavailable = || IpcError::new("ui_unavailable", "UI 连接已断开");
+        tokio::time::timeout(timeout, async {
+            // A full outbound queue must not keep a detached UI alive.
+            tokio::select! {
+                biased;
+                reply = &mut reply_rx => return reply.unwrap_or_else(|_| Err(unavailable())),
+                permit = tx.reserve() => permit.map_err(|_| unavailable())?.send(IpcMessage::Callback {
+                    id,
+                    method: method.to_owned(),
+                    params,
+                }),
             }
-        }
+            reply_rx.await.unwrap_or_else(|_| Err(unavailable()))
+        })
+        .await
+        .map_err(|_| IpcError::new("callback_timeout", "等待 UI 确认超时"))?
     }
 
-    async fn ensure_ui_sender(&self, wake_ui: bool) -> Result<mpsc::Sender<IpcMessage>, IpcError> {
-        if let Some(tx) = self.ui_conn.lock().await.as_ref().map(|c| c.tx.clone()) {
-            return Ok(tx);
-        }
-        if !wake_ui {
-            return Err(IpcError::new("ui_unavailable", "UI 未连接"));
-        }
-        super::paths::spawn_detached_self("--pagashell-ui", "PagaShell 界面")
-            .map_err(|e| IpcError::new("ui_launch_failed", e.to_string()))?;
-
+    async fn register_ui_callback(
+        &self,
+        wake_ui: bool,
+        id: u64,
+        reply: UiReply,
+    ) -> Result<(mpsc::Sender<IpcMessage>, PendingUiCallback), IpcError> {
+        let mut launched = false;
         let deadline = tokio::time::Instant::now() + UI_WAKE_TIMEOUT;
         loop {
-            if let Some(tx) = self.ui_conn.lock().await.as_ref().map(|c| c.tx.clone()) {
-                return Ok(tx);
+            let attached = self.ui_attached_notify.notified();
+            if let Some(ui) = self.ui_conn.lock().await.as_ref() {
+                ui.callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, reply);
+                let pending = PendingUiCallback {
+                    id,
+                    callbacks: Arc::downgrade(&ui.callbacks),
+                };
+                return Ok((ui.tx.clone(), pending));
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if !wake_ui {
+                return Err(IpcError::new("ui_unavailable", "UI 未连接"));
+            }
+            if !launched {
+                super::paths::spawn_detached_self("--pagashell-ui", "PagaShell 界面")
+                    .map_err(|e| IpcError::new("ui_launch_failed", e.to_string()))?;
+                launched = true;
+            }
+            if tokio::time::timeout_at(deadline, attached).await.is_err() {
                 return Err(IpcError::new("ui_unavailable", "等待 UI 启动超时"));
             }
-            let _ = tokio::time::timeout(deadline - now, self.ui_attached_notify.notified()).await;
         }
     }
 
@@ -402,22 +428,31 @@ impl DaemonHub {
         &self,
         conn_id: u64,
         tx: mpsc::Sender<IpcMessage>,
+        conn_cancel: &CancellationToken,
     ) -> Result<Value, IpcError> {
         {
             let mut ui_guard = self.ui_conn.lock().await;
-            *ui_guard = Some(ActiveUiConnection {
-                conn_id,
-                tx: tx.clone(),
-            });
-        }
-        {
+            if conn_cancel.is_cancelled() {
+                return Err(IpcError::new("ui_unavailable", "UI 连接已关闭"));
+            }
             let mut guard = self.state.write().await;
+            if ui_guard.as_ref().is_none_or(|ui| ui.conn_id != conn_id) {
+                if ui_guard.is_some() {
+                    guard.ui_sessions.clear();
+                }
+                *ui_guard = Some(ActiveUiConnection {
+                    conn_id,
+                    tx: tx.clone(),
+                    callbacks: Arc::default(),
+                });
+            }
             guard.ui_attached = true;
             guard.ui_visible = true;
+            drop(guard);
+            self.callbacks.set_background_mode(false);
         }
-        self.callbacks.set_background_mode(false);
-        self.refresh_tray().await;
         self.ui_attached_notify.notify_waiters();
+        self.refresh_tray().await;
 
         let queued: Vec<Value> = self.pending_ui_commands.lock().await.drain(..).collect();
         for cmd in &queued {
@@ -431,39 +466,37 @@ impl DaemonHub {
         Ok(json!({ "attached": true, "queuedCommands": queued }))
     }
 
-    async fn on_connection_closed(&self, conn_id: u64) {
-        let was_active_ui = {
-            let mut ui_guard = self.ui_conn.lock().await;
-            if ui_guard.as_ref().is_some_and(|c| c.conn_id == conn_id) {
-                *ui_guard = None;
-                true
-            } else {
-                false
-            }
-        };
-        if !was_active_ui {
-            return;
-        }
-        let pending: Vec<_> = self
-            .pending_callbacks
-            .lock()
-            .await
-            .drain()
-            .map(|(_, tx)| tx)
-            .collect();
-        for tx in pending {
-            let _ = tx.send(Err(IpcError::new("ui_unavailable", "UI 连接已断开")));
-        }
+    async fn detach_ui(&self, conn_id: u64) {
         {
+            let mut ui_guard = self.ui_conn.lock().await;
+            if ui_guard.as_ref().is_none_or(|c| c.conn_id != conn_id) {
+                return;
+            }
+            *ui_guard = None;
             let mut guard = self.state.write().await;
             guard.ui_attached = false;
             guard.ui_visible = false;
             guard.ui_sessions.clear();
+            drop(guard);
+            self.callbacks.set_background_mode(true);
         }
-        self.callbacks.set_background_mode(true);
         self.proxy.on_snapshot_updated().await;
         self.x11.refresh_tray_summary().await;
         self.refresh_tray().await;
+    }
+
+    // Startup sends the initial snapshot and secrets before ui.attach. Once
+    // attached, only that connection may replace the synchronized state.
+    async fn sync_state(
+        &self,
+        conn_id: u64,
+        conn_cancel: &CancellationToken,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, DaemonState>, IpcError> {
+        let ui = self.ui_conn.lock().await;
+        if ui.as_ref().is_some_and(|c| c.conn_id != conn_id) || conn_cancel.is_cancelled() {
+            return Err(IpcError::new("ui_unavailable", "UI 连接已失效"));
+        }
+        Ok(self.state.write().await)
     }
 
     async fn handle_request(
@@ -471,6 +504,7 @@ impl DaemonHub {
         conn_id: u64,
         role: ClientRole,
         tx: &mpsc::Sender<IpcMessage>,
+        conn_cancel: &CancellationToken,
         method: &str,
         params: Value,
     ) -> Result<Value, IpcError> {
@@ -509,48 +543,42 @@ impl DaemonHub {
                 if role != ClientRole::Ui {
                     return Err(IpcError::new("forbidden", "仅 UI 客户端可执行 ui.attach"));
                 }
-                self.attach_ui(conn_id, tx.clone()).await
+                self.attach_ui(conn_id, tx.clone(), conn_cancel).await
             }
             "ui.set_visible" => {
+                if role != ClientRole::Ui {
+                    return Err(IpcError::new(
+                        "forbidden",
+                        "仅 UI 客户端可执行 ui.set_visible",
+                    ));
+                }
                 let visible = params
                     .get("visible")
                     .and_then(Value::as_bool)
                     .ok_or_else(|| IpcError::new("invalid_params", "缺少 visible 布尔值"))?;
-                {
-                    let mut guard = self.state.write().await;
-                    guard.ui_visible = visible;
+                let is_active_ui = {
+                    let ui_guard = self.ui_conn.lock().await;
+                    if ui_guard.as_ref().is_some_and(|c| c.conn_id == conn_id) {
+                        self.state.write().await.ui_visible = visible;
+                        self.callbacks.set_background_mode(!visible);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_active_ui {
+                    self.refresh_tray().await;
                 }
-                self.callbacks.set_background_mode(!visible);
-                self.refresh_tray().await;
                 Ok(json!({ "visible": visible }))
             }
             "ui.detach_to_tray" => {
-                {
-                    let mut ui_guard = self.ui_conn.lock().await;
-                    if ui_guard.as_ref().is_some_and(|c| c.conn_id == conn_id) {
-                        *ui_guard = None;
-                    }
+                if role != ClientRole::Ui {
+                    return Err(IpcError::new(
+                        "forbidden",
+                        "仅 UI 客户端可执行 ui.detach_to_tray",
+                    ));
                 }
-                let pending: Vec<_> = self
-                    .pending_callbacks
-                    .lock()
-                    .await
-                    .drain()
-                    .map(|(_, tx)| tx)
-                    .collect();
-                for cb in pending {
-                    let _ = cb.send(Err(IpcError::new("ui_unavailable", "UI 已退入托盘")));
-                }
-                {
-                    let mut guard = self.state.write().await;
-                    guard.ui_attached = false;
-                    guard.ui_visible = false;
-                    guard.ui_sessions.clear();
-                }
-                self.callbacks.set_background_mode(true);
-                self.proxy.on_snapshot_updated().await;
-                self.x11.refresh_tray_summary().await;
-                self.refresh_tray().await;
+                self.detach_ui(conn_id).await;
                 Ok(json!({ "detached": true }))
             }
             "sync.snapshot" => {
@@ -561,10 +589,9 @@ impl DaemonHub {
                 let forward_cfg_val = snapshot.settings.port_forward_config.clone();
                 let x11_ids = snapshot.settings.x11_service_ids.clone();
                 let mcp_cfg = snapshot.settings.mcp_config.clone();
-                {
-                    let mut guard = self.state.write().await;
-                    guard.apply_snapshot(snapshot);
-                }
+                self.sync_state(conn_id, conn_cancel)
+                    .await?
+                    .apply_snapshot(snapshot);
                 self.ops_mcp.set_remote_code_enabled(rc_enabled).await;
                 self.apply_mcp_config(mcp_cfg).await;
                 if let Some(Value::Array(items)) = code_projects_val {
@@ -602,25 +629,14 @@ impl DaemonHub {
                 )
                 .map_err(|e| IpcError::new("invalid_params", format!("无效会话列表: {e}")))?;
                 {
+                    let ui = self.ui_conn.lock().await;
+                    if ui.as_ref().is_none_or(|c| c.conn_id != conn_id) {
+                        return Ok(json!({ "ok": false }));
+                    }
                     let mut guard = self.state.write().await;
                     guard.ui_sessions = sessions;
                 }
                 self.x11.refresh_tray_summary().await;
-                self.refresh_tray().await;
-                Ok(json!({ "ok": true }))
-            }
-            "sync.settings" => {
-                let settings: SyncedSettings = serde_json::from_value(params)
-                    .map_err(|e| IpcError::new("invalid_params", format!("无效设置: {e}")))?;
-                let rc_enabled = settings.experimental_remote_code;
-                let mcp_cfg = settings.mcp_config.clone();
-                {
-                    let mut guard = self.state.write().await;
-                    guard.settings = settings;
-                }
-                self.ops_mcp.set_remote_code_enabled(rc_enabled).await;
-                self.apply_mcp_config(mcp_cfg).await;
-                self.proxy.on_snapshot_updated().await;
                 self.refresh_tray().await;
                 Ok(json!({ "ok": true }))
             }
@@ -633,7 +649,7 @@ impl DaemonHub {
                 )
                 .map_err(|_e| IpcError::new("invalid_params", "无效凭据更新参数"))?;
                 let count = {
-                    let mut guard = self.state.write().await;
+                    let mut guard = self.sync_state(conn_id, conn_cancel).await?;
                     guard.secrets.apply_updates(updates);
                     guard.secrets.len()
                 };
@@ -1175,8 +1191,25 @@ impl DaemonHub {
         self.ops_mcp.sync_config(port, access_mode).await;
     }
 
-    async fn handle_callback_reply(&self, id: u64, result: Option<Value>, error: Option<IpcError>) {
-        let waiter = self.pending_callbacks.lock().await.remove(&id);
+    async fn handle_callback_reply(
+        &self,
+        conn_id: u64,
+        id: u64,
+        result: Option<Value>,
+        error: Option<IpcError>,
+    ) {
+        let waiter = self
+            .ui_conn
+            .lock()
+            .await
+            .as_ref()
+            .filter(|ui| ui.conn_id == conn_id)
+            .and_then(|ui| {
+                ui.callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+            });
         if let Some(tx) = waiter {
             let payload = match error {
                 Some(err) => Err(err),
@@ -1452,23 +1485,46 @@ where
         hub.send_event_to_ui("ui.focus", json!({})).await;
     }
 
+    let conn_cancel = CancellationToken::new();
+    let conn_ui_lock = Arc::new(Mutex::new(()));
     let (tx, mut rx) = mpsc::channel::<IpcMessage>(128);
+    let writer_cancel = conn_cancel.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if write_frame(&mut writer, &msg).await.is_err() {
                 break;
             }
         }
+        writer_cancel.cancel();
     });
 
-    while let Ok(Some(frame)) = read_frame(&mut reader).await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = conn_cancel.cancelled() => break,
+            result = read_frame(&mut reader) => match result {
+                Ok(Some(frame)) => frame,
+                _ => break,
+            }
+        };
         match frame {
             IpcMessage::Request { id, method, params } => {
                 let hub_req = hub.clone();
                 let tx_req = tx.clone();
+                let cancel_req = conn_cancel.clone();
+                let ui_lock_req = conn_ui_lock.clone();
                 tokio::spawn(async move {
+                    let is_ui_lifecycle = matches!(
+                        method.as_str(),
+                        "ui.attach" | "ui.set_visible" | "ui.detach_to_tray"
+                    );
+                    let _ui_lifecycle = if is_ui_lifecycle {
+                        Some(ui_lock_req.lock().await)
+                    } else {
+                        None
+                    };
                     let reply = match hub_req
-                        .handle_request(conn_id, role, &tx_req, &method, params)
+                        .handle_request(conn_id, role, &tx_req, &cancel_req, &method, params)
                         .await
                     {
                         Ok(result) => IpcMessage::Response {
@@ -1486,15 +1542,20 @@ where
                 });
             }
             IpcMessage::CallbackReply { id, result, error } => {
-                hub.handle_callback_reply(id, result, error).await;
+                hub.handle_callback_reply(conn_id, id, result, error).await;
             }
             _ => {}
         }
     }
 
+    conn_cancel.cancel();
+    // The active UI and outstanding requests can still own senders. Waiting
+    // for rx to close before detaching would leave a dead UI attached forever.
+    writer_task.abort();
+    let _ui_lifecycle = conn_ui_lock.lock().await;
+    hub.detach_ui(conn_id).await;
     drop(tx);
     let _ = writer_task.await;
-    hub.on_connection_closed(conn_id).await;
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -1529,15 +1590,90 @@ fn map_x11_ipc_error(err: String) -> IpcError {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn _unused_anyhow(e: anyhow::Error) -> anyhow::Error {
-    anyhow!("{e}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::ipc_client::IpcClient;
+
+    #[tokio::test(start_paused = true)]
+    async fn ui_callback_cleanup_covers_cancel_timeout_and_replacement() {
+        let (shutdown, _) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), shutdown);
+        let (tx, mut rx) = mpsc::channel(1);
+        hub.attach_ui(1, tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        let callback =
+            || hub.call_ui_callback("ui.mcp_ops_call", json!({}), false, Duration::from_secs(30));
+        let mut cancelled = Box::pin(callback());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        {
+            let ui = hub.ui_conn.lock().await;
+            assert!(ui.as_ref().unwrap().callbacks.lock().unwrap().is_empty());
+        }
+
+        // The cancelled callback still occupies the only outbound queue slot.
+        assert_eq!(callback().await.unwrap_err().code, "callback_timeout");
+        assert!(matches!(rx.recv().await, Some(IpcMessage::Callback { .. })));
+        let mut pending = Box::pin(callback());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let (tx2, _rx2) = mpsc::channel(1);
+        hub.attach_ui(2, tx2, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(pending.await.unwrap_err().code, "ui_unavailable");
+    }
+
+    #[tokio::test]
+    async fn broken_writer_detaches_ui_even_if_client_keeps_sending() {
+        let (shutdown, _) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), shutdown);
+        let (mut client_tx, server_rx) = tokio::io::duplex(4096);
+        let (server_tx, mut client_rx) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle_client_stream(
+            hub.clone(),
+            "test-token".into(),
+            tokio::io::join(server_rx, server_tx),
+        ));
+        write_frame(
+            &mut client_tx,
+            &IpcMessage::Hello {
+                token: "test-token".into(),
+                role: ClientRole::Ui,
+                version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut client_rx).await.unwrap(),
+            Some(IpcMessage::HelloOk { .. })
+        ));
+        write_frame(
+            &mut client_tx,
+            &IpcMessage::Request {
+                id: 1,
+                method: "ui.attach".into(),
+                params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut client_rx).await.unwrap(),
+            Some(IpcMessage::Response { id: 1, .. })
+        ));
+        assert!(hub.state.read().await.ui_attached);
+        drop(client_rx);
+        hub.send_event_to_ui("ui.focus", json!({})).await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("broken writer did not close the UI")
+            .unwrap();
+        assert!(!hub.state.read().await.ui_attached);
+        drop(client_tx);
+    }
 
     #[tokio::test]
     async fn authenticated_ipc_serves_ping_snapshot_attach_detach_and_callbacks() {
@@ -1875,6 +2011,136 @@ mod tests {
         assert!(menu.to_string().contains(tray_menu::ACTION_TOGGLE_MCP));
 
         let _ = client.request("daemon.shutdown", json!({})).await;
+        let _ = server_task.await;
+        paths.cleanup_runtime_files();
+    }
+
+    #[tokio::test]
+    async fn ui_detach_and_set_visible_guard_against_stale_or_non_ui_conns() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ipc_stale_ui");
+        let paths = DaemonPaths {
+            runtime_dir: dir.clone(),
+            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
+            token_file: dir.join("daemon.token"),
+            lock_file: dir.join("daemon.lock"),
+        };
+        let _lock = paths.acquire_lock().unwrap();
+        let token = paths.write_auth_token().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let server_task = tokio::spawn({
+            let hub = hub.clone();
+            let paths = paths.clone();
+            let token = token.clone();
+            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let (ui1, _rx1) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+            .await
+            .unwrap();
+        ui1.request("sync.secrets", json!({ "entries": { "startup": "ready" } }))
+            .await
+            .unwrap();
+        ui1.request(
+            "sync.snapshot",
+            json!({ "uiSessions": [{
+            "id": "s-old", "title": "old", "kind": "terminal", "phase": "ready"
+        }] }),
+        )
+        .await
+        .unwrap();
+        ui1.request("ui.attach", json!({})).await.unwrap();
+        assert!(hub.state.read().await.secrets.contains("startup"));
+        assert_eq!(hub.state.read().await.ui_sessions[0].id, "s-old");
+
+        let (ctl, _rx_ctl) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Control)
+            .await
+            .unwrap();
+        assert!(ctl
+            .request("ui.set_visible", json!({ "visible": false }))
+            .await
+            .is_err());
+        assert!(ctl.request("ui.detach_to_tray", json!({})).await.is_err());
+
+        let (ui2, mut rx2) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+            .await
+            .unwrap();
+        ui2.request("ui.attach", json!({})).await.unwrap();
+        assert!(hub.state.read().await.ui_sessions.is_empty());
+        ui2.request(
+            "sync.ui_sessions",
+            json!({ "sessions": [{ "id": "s-new", "title": "srv", "kind": "terminal", "phase": "ready" }] }),
+        )
+        .await
+        .unwrap();
+
+        // Start a pending callback targeting ui2, then have stale ui1 call ui.detach_to_tray and ui.set_visible.
+        let hub_cb = hub.clone();
+        let cb_task = tokio::spawn(async move {
+            hub_cb
+                .call_ui_callback("ui.mcp_ops_call", json!({}), false, Duration::from_secs(5))
+                .await
+        });
+        let cb_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx2.recv().await {
+                    Some(IpcMessage::Callback { id, .. }) => break id,
+                    Some(_) => continue,
+                    None => panic!("ui2 closed unexpectedly"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        ui1.reply_callback(cb_msg, Some(json!({ "ok": false })), None)
+            .await
+            .unwrap();
+        assert!(ui1
+            .request("sync.snapshot", json!({"uiSessions": []}))
+            .await
+            .is_err());
+        assert!(ui1
+            .request("sync.secrets", json!({"entries": {"old-ref": "stale"}}))
+            .await
+            .is_err());
+        assert!(!hub.state.read().await.secrets.contains("old-ref"));
+        ui1.request("sync.ui_sessions", json!({ "sessions": [] }))
+            .await
+            .unwrap();
+        ui1.request("ui.set_visible", json!({ "visible": false }))
+            .await
+            .unwrap();
+        ui1.request("ui.detach_to_tray", json!({})).await.unwrap();
+        drop(ui1);
+        assert!(!cb_task.is_finished());
+
+        {
+            let st = hub.state.read().await;
+            assert!(st.ui_attached);
+            assert!(st.ui_visible);
+            assert_eq!(st.ui_sessions.len(), 1);
+            assert_eq!(st.ui_sessions[0].id, "s-new");
+        }
+
+        ui2.reply_callback(cb_msg, Some(json!({ "ok": true })), None)
+            .await
+            .unwrap();
+        assert_eq!(cb_task.await.unwrap().unwrap()["ok"], true);
+
+        // An unexpected EOF must detach even if the hub still owns the UI sender.
+        ui2.close();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.state.read().await.ui_attached {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("UI remained attached after disconnect");
+        assert!(hub.state.read().await.ui_sessions.is_empty());
+        let _ = ctl.request("daemon.shutdown", json!({})).await;
         let _ = server_task.await;
         paths.cleanup_runtime_files();
     }

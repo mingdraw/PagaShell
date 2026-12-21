@@ -187,23 +187,6 @@ pub async fn desktop_worker_handshake_via_ssh(
     anyhow::bail!("RDP 会话进程已关闭");
 }
 
-/// An SSH gateway ID must refer to an already authenticated/verified session.
-pub async fn desktop_handshake(
-    host: String,
-    port: u16,
-    ssh_gateway_id: Option<u32>,
-) -> Result<DesktopHandshake> {
-    crate::desktop::prepare(host, port, ssh_gateway_id).await
-}
-
-pub async fn desktop_handshake_via_page(
-    host: String,
-    port: u16,
-    gateway: crate::api::page::PageGateway,
-) -> Result<DesktopHandshake> {
-    crate::desktop::prepare_with_page(host, port, None, Some(gateway)).await
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopDriveMapping {
     pub name: String,

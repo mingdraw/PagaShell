@@ -1,11 +1,9 @@
 //! Embedded RFB desktop connections; passwords never leave the protocol engine.
 use anyhow::Result;
-use flutter_rust_bridge::{for_generated::DcoCodec, frb};
 
 use crate::api::desktop::{
     DesktopClipboardEvent, DesktopFrame, DesktopNetworkStats, DesktopWorkerStarted,
 };
-use crate::frb_generated::StreamSink;
 
 /// Starts a VNC worker and returns its cancellable session before any
 /// network operation starts. No target or credentials are passed on argv.
@@ -41,17 +39,6 @@ pub async fn vnc_worker_connect(
     anyhow::bail!("VNC 会话进程已关闭");
 }
 
-pub async fn vnc_connect(
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-    ssh_gateway_id: Option<u32>,
-    page_gateway: Option<crate::api::page::PageGateway>,
-) -> Result<u32> {
-    crate::vnc::connect(host, port, username, password, ssh_gateway_id, page_gateway).await
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct VncInputEvent {
     pub pointer: bool,
@@ -59,20 +46,6 @@ pub struct VncInputEvent {
     pub flags: u16,
     pub x: u16,
     pub y: u16,
-}
-
-#[frb(stream_dart_await)]
-pub async fn vnc_frame(
-    session_id: u32,
-    after_sequence: u32,
-    sink: StreamSink<Option<DesktopFrame>, DcoCodec>,
-) -> Result<()> {
-    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
-        let _ = sink.add(worker.vnc_frame(session_id, after_sequence).await?);
-        return Ok(());
-    }
-    let _ = sink.add(frame_once(session_id, after_sequence).await?);
-    Ok(())
 }
 
 pub(crate) async fn frame_once(

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
+import 'package:pagashell/application/daemon/host_secret_callback.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
@@ -15,6 +16,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
+import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/forward_port.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
@@ -131,6 +133,7 @@ void main() {
               lastSnapshot = params;
               return const {'ok': true};
             case 'sync.ui_sessions':
+              if (!methods.contains('ui.attach')) return const {'ok': false};
               lastUiSessions = params['sessions'] as List<dynamic>;
               return const {'ok': true};
             case 'proxy.status':
@@ -267,12 +270,29 @@ void main() {
       await sync.ready;
       await proxy.ready;
       await forward.ready;
+      // The daemon only accepts session deltas after ui.attach.
+      sessions.sessions.add(
+        Session(
+          id: 'opened-during-startup',
+          host: fwdWithIdent,
+          kind: SessionKind.localTerminal,
+          phase: SessionPhase.ready,
+        ),
+      );
+      await sync.syncUiSessionsNow();
+      expect(lastUiSessions, isNull);
       await sync.markUiReady();
 
       final attachIdx = methods.lastIndexOf('ui.attach');
       final snapshotIdx = methods.indexOf('sync.snapshot');
       expect(snapshotIdx, greaterThanOrEqualTo(0));
       expect(attachIdx, greaterThan(snapshotIdx));
+      expect(methods.lastIndexOf('sync.ui_sessions'), greaterThan(attachIdx));
+      expect(
+        (lastUiSessions!.single as Map<String, dynamic>)['id'],
+        'opened-during-startup',
+      );
+      sessions.sessions.clear();
 
       await sync.syncSnapshotNow();
       expect(lastSnapshot, isNotNull);
@@ -366,6 +386,102 @@ void main() {
       expect(daemon.requests.any((r) => r.method == 'daemon.shutdown'), isTrue);
       expect(daemon.connected, isFalse);
 
+      await daemon.dispose();
+    });
+
+    test(
+      'host secret callbacks validate IDs and redact storage errors',
+      () async {
+        final daemon = InMemoryDaemonClient();
+        addTearDown(daemon.dispose);
+        final hosts = <String>[];
+        for (final (id, hostId) in [(1, '  '), (2, 'host')]) {
+          await replyHostSecrets(
+            daemon,
+            DaemonCallback(
+              id: id,
+              method: 'ui.resolve_host_secrets',
+              params: {'hostId': hostId},
+            ),
+            (id) async {
+              hosts.add(id);
+              throw StateError('sensitive-vault-detail');
+            },
+          );
+        }
+        expect(hosts, ['host']);
+        expect(daemon.callbackReplies.map((r) => r.errorCode), [
+          'invalid_params',
+          'resolve_secrets_failed',
+        ]);
+        expect(
+          daemon.callbackReplies.map((r) => r.result),
+          everyElement(isNull),
+        );
+        expect(
+          daemon.callbackReplies.last.errorMessage,
+          isNot(contains('sensitive-vault-detail')),
+        );
+      },
+    );
+
+    test('InMemoryBinding centralizes ui.resolve_host_secrets once in DaemonSyncService', () async {
+      Get.reset();
+      final daemon = InMemoryDaemonClient(
+        onRequest: (method, params) async => switch (method) {
+          'mcp.status' => {
+            'running': false,
+            'port': 47321,
+            'activeClients': 0,
+            'statusError': null,
+          },
+          'forward.state' => {'tunnels': <String, dynamic>{}},
+          'proxy.state' => {'running': false, 'phase': 'idle'},
+          'x11.state' => {'tunnels': <String, dynamic>{}},
+          'projects.state' => {'projects': <Object?>[], 'serving': <String>[]},
+          _ => const {'ok': true},
+        },
+      );
+      await daemon.ensureStarted();
+      await daemon.connect();
+
+      InMemoryBinding(
+        settingsRepository: InMemorySettingsRepository(),
+        daemon: daemon,
+      ).dependencies();
+      final sync = Get.find<DaemonSyncService>();
+      final hosts = Get.find<HostController>();
+      await sync.ready;
+
+      const host = Host(
+        id: 'h-central',
+        name: 'Central Host',
+        hostname: 'central.invalid',
+        username: 'ops',
+      );
+      await hosts.save(host);
+      await hosts.savePassword(host.id, 'central-secret');
+      await Future<void>.delayed(Duration.zero);
+
+      final requestCountBefore = daemon.requests.length;
+      await daemon.sendCallback(99, 'ui.resolve_host_secrets', {
+        'hostId': host.id,
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      final newSyncs = daemon.requests
+          .skip(requestCountBefore)
+          .where((r) => r.method == 'sync.secrets')
+          .toList();
+      expect(newSyncs, hasLength(1));
+      expect(
+        (newSyncs.single.params['entries']
+            as Map<String, dynamic>)[hostPasswordSecretRef(host.id)],
+        'central-secret',
+      );
+      final replies = daemon.callbackReplies.where((r) => r.id == 99).toList();
+      expect(replies, hasLength(1));
+      expect(replies.single.result, {'ok': true});
       await daemon.dispose();
     });
 

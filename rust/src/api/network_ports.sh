@@ -47,14 +47,37 @@ ports_lsof() {
   return 77
 }
 
+ports_is_perm_err() {
+  grep -qiE 'sudo:|password|permission denied|operation not permitted|not allowed|authentication|must be root' "$ports_temp/error" 2>/dev/null
+}
+
+ports_ss() {
+  ports_family=$1
+  shift
+  ports_exec "$@"
+  ports_code=$?
+  if [ "$ports_code" -eq 0 ]; then
+    cat "$ports_temp/part"
+    return 0
+  fi
+  if ports_is_perm_err; then
+    return 77
+  fi
+  if [ "$ports_family" = 6 ] && grep -qiE 'address family not supported|protocol not supported|cannot open.*netlink|cannot open.*tcp6|no such file' "$ports_temp/error" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$ports_sudo" = 1 ]; then
+    return 77
+  fi
+  return 75
+}
+
 ports_collect() {
   if [ "$ports_format" = SS ]; then
     printf 'SS4\n'
-    ports_exec -H -4 -l -n -t -u -p || return 77
-    cat "$ports_temp/part"
+    ports_ss 4 -H -4 -l -n -t -u -p || return $?
     printf 'SS6\n'
-    ports_exec -H -6 -l -n -t -u -p || return 77
-    cat "$ports_temp/part"
+    ports_ss 6 -H -6 -l -n -t -u -p || return $?
   else
     printf 'LSOF\n'
     ports_lsof -nP -a -iTCP -sTCP:LISTEN -FpcftPnT || return $?

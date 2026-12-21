@@ -148,8 +148,6 @@ pub(crate) struct McpPromptResult {
 /// tools or pending interactive approvals abort immediately when the client disconnects.
 pub(crate) struct McpSessionHandle {
     pub id: String,
-    #[allow(dead_code)]
-    pub protocol_version: String,
     active: AtomicBool,
     cancel: CancellationToken,
     state: Mutex<SessionInner>,
@@ -157,14 +155,14 @@ pub(crate) struct McpSessionHandle {
 
 struct SessionInner {
     last_active_at: Instant,
+    // Sole senders. Removing a listener wakes its HTTP body even when idle.
     sse_listeners: HashMap<u64, mpsc::Sender<Bytes>>,
 }
 
 impl McpSessionHandle {
-    fn new(id: String, protocol_version: String) -> Arc<Self> {
+    fn new(id: String) -> Arc<Self> {
         Arc::new(Self {
             id,
-            protocol_version,
             active: AtomicBool::new(true),
             cancel: CancellationToken::new(),
             state: Mutex::new(SessionInner {
@@ -197,8 +195,7 @@ impl McpSessionHandle {
     }
 
     async fn close_sse_listeners(&self) {
-        let mut guard = self.state.lock().await;
-        guard.sse_listeners.clear();
+        self.state.lock().await.sse_listeners.clear();
     }
 
     async fn end(&self) {
@@ -253,12 +250,14 @@ impl RouteState {
         self.closed.load(Ordering::Acquire)
     }
 
-    async fn matches_token(&self, candidate: &str) -> bool {
-        if self.is_closed() {
-            return false;
-        }
+    async fn authorized_generation(&self, candidate: &str) -> Option<u64> {
         let expected = self.token.read().await;
-        constant_time_eq(candidate.as_bytes(), expected.as_bytes())
+        (!self.is_closed() && constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+            .then(|| self.generation())
+    }
+
+    fn revoked(&self, generation: u64) -> bool {
+        self.is_closed() || self.generation() != generation
     }
 
     async fn evict_expired_sessions(&self) {
@@ -305,10 +304,10 @@ impl RouteState {
         (self.on_session_count)(0);
     }
 
-    async fn create_session(&self, protocol_version: String) -> Arc<McpSessionHandle> {
+    async fn create_session(&self) -> Arc<McpSessionHandle> {
         let mut evicted: Option<Arc<McpSessionHandle>> = None;
         let id = random_session_id();
-        let session = McpSessionHandle::new(id.clone(), protocol_version);
+        let session = McpSessionHandle::new(id.clone());
 
         // Snapshot outside or check timestamps carefully.
         loop {
@@ -375,25 +374,15 @@ impl RouteState {
             if !session.is_active() {
                 continue;
             }
-            let listeners: Vec<(u64, mpsc::Sender<Bytes>)> = {
-                let guard = session.state.lock().await;
-                guard
-                    .sse_listeners
-                    .iter()
-                    .map(|(id, tx)| (*id, tx.clone()))
-                    .collect()
-            };
-            for (lid, tx) in listeners {
-                if tx.send(payload.clone()).await.is_err() {
-                    let mut guard = session.state.lock().await;
-                    guard.sse_listeners.remove(&lid);
-                }
-            }
+            // A stalled client must reconnect instead of blocking other clients
+            // or delaying a permission change while its queue is full.
+            session
+                .state
+                .lock()
+                .await
+                .sse_listeners
+                .retain(|_, tx| tx.try_send(payload.clone()).is_ok());
         }
-    }
-
-    async fn active_session_count(&self) -> usize {
-        self.sessions.lock().await.len()
     }
 }
 
@@ -412,11 +401,6 @@ impl McpRouteHandle {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn active_session_count(&self) -> usize {
-        self.state.active_session_count().await
-    }
-
     pub(crate) async fn update_token(&self, token: String) -> Result<()> {
         let _op = self.state.owner.op_lock.lock().await;
         if self.state.is_closed() {
@@ -432,10 +416,9 @@ impl McpRouteHandle {
             .owner
             .check_token(&token, Some(&self.state))
             .await?;
-        {
-            let mut guard = self.state.token.write().await;
-            *guard = token;
-        }
+        // Publish the new token only after old listeners are gone.
+        let mut guard = self.state.token.write().await;
+        *guard = token;
         self.state.generation.fetch_add(1, Ordering::AcqRel);
         self.state.delegate.invalidate_pending_code_requests();
         let sessions: Vec<Arc<McpSessionHandle>> = {
@@ -445,6 +428,7 @@ impl McpRouteHandle {
         for session in sessions {
             session.close_sse_listeners().await;
         }
+        drop(guard);
         Ok(())
     }
 
@@ -723,7 +707,7 @@ impl McpHttpServer {
             );
         }
 
-        let Some(route) = self
+        let Some((route, generation)) = self
             .authorize(header_str(req.headers(), AUTHORIZATION))
             .await
         else {
@@ -750,9 +734,9 @@ impl McpHttpServer {
         route.evict_expired_sessions().await;
 
         match *req.method() {
-            Method::POST => handle_post(route, req).await,
-            Method::GET => handle_get_sse(route, req).await,
-            Method::DELETE => handle_delete(route, req).await,
+            Method::POST => handle_post(route, generation, req).await,
+            Method::GET => handle_get_sse(route, generation, req).await,
+            Method::DELETE => handle_delete(route, generation, req).await,
             _ => {
                 drain_small_body(req.into_body()).await;
                 let mut resp = json_response(
@@ -769,7 +753,7 @@ impl McpHttpServer {
         }
     }
 
-    async fn authorize(&self, auth_header: Option<&str>) -> Option<Arc<RouteState>> {
+    async fn authorize(&self, auth_header: Option<&str>) -> Option<(Arc<RouteState>, u64)> {
         let header = auth_header?;
         let mut parts = header.split_whitespace();
         let scheme = parts.next()?;
@@ -781,10 +765,10 @@ impl McpHttpServer {
             let inner = self.inner.read().await;
             inner.routes.clone()
         };
-        let mut matched: Option<Arc<RouteState>> = None;
+        let mut matched = None;
         for route in routes {
-            if route.matches_token(token).await {
-                matched = Some(route);
+            if let Some(generation) = route.authorized_generation(token).await {
+                matched = Some((route, generation));
             }
         }
         matched
@@ -818,23 +802,27 @@ async fn bind_loopback(port: u16) -> Result<TcpListener> {
     }
 }
 
-async fn handle_post(route: Arc<RouteState>, req: Request<Incoming>) -> Response<HttpBody> {
-    let generation = route.generation();
-    let revoked = || {
-        json_response(
-            StatusCode::UNAUTHORIZED,
-            &json!({ "error": "MCP authorization changed." }),
-            true,
-        )
-    };
+fn revoked_response() -> Response<HttpBody> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        &json!({ "error": "MCP authorization changed." }),
+        true,
+    )
+}
+
+async fn handle_post(
+    route: Arc<RouteState>,
+    generation: u64,
+    req: Request<Incoming>,
+) -> Response<HttpBody> {
     let session_id_header = header_str(req.headers(), HEADER_MCP_SESSION_ID)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
     let Some(bytes) = read_body_bounded(req.into_body()).await else {
-        if route.is_closed() || route.generation() != generation {
-            return revoked();
+        if route.revoked(generation) {
+            return revoked_response();
         }
         return json_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -846,8 +834,8 @@ async fn handle_post(route: Arc<RouteState>, req: Request<Incoming>) -> Response
             true,
         );
     };
-    if route.is_closed() || route.generation() != generation {
-        return revoked();
+    if route.revoked(generation) {
+        return revoked_response();
     }
 
     let decoded: Value = match serde_json::from_slice(&bytes) {
@@ -913,9 +901,12 @@ async fn handle_post(route: Arc<RouteState>, req: Request<Incoming>) -> Response
             responses.push(rpc_error(&Value::Null, -32600, "Invalid Request."));
             continue;
         };
+        if route.revoked(generation) {
+            return revoked_response();
+        }
         let (payload, created) = dispatch_json_rpc(&route, obj, active_session.clone()).await;
-        if route.is_closed() || route.generation() != generation {
-            return revoked();
+        if route.revoked(generation) {
+            return revoked_response();
         }
         if active_session.as_ref().is_some_and(|s| !s.is_active()) {
             return json_response(
@@ -965,7 +956,11 @@ async fn handle_post(route: Arc<RouteState>, req: Request<Incoming>) -> Response
     resp
 }
 
-async fn handle_get_sse(route: Arc<RouteState>, req: Request<Incoming>) -> Response<HttpBody> {
+async fn handle_get_sse(
+    route: Arc<RouteState>,
+    generation: u64,
+    req: Request<Incoming>,
+) -> Response<HttpBody> {
     let accept = header_str(req.headers(), ACCEPT).unwrap_or("");
     if !accept.to_ascii_lowercase().contains("text/event-stream") {
         let mut resp = json_response(
@@ -990,9 +985,13 @@ async fn handle_get_sse(route: Arc<RouteState>, req: Request<Incoming>) -> Respo
             false,
         );
     };
+    open_sse(&route, generation, &sid).await
+}
+
+async fn open_sse(route: &RouteState, generation: u64, sid: &str) -> Response<HttpBody> {
     let session = {
         let guard = route.sessions.lock().await;
-        guard.get(&sid).cloned()
+        guard.get(sid).cloned()
     };
     let Some(session) = session else {
         return json_response(
@@ -1001,43 +1000,35 @@ async fn handle_get_sse(route: Arc<RouteState>, req: Request<Incoming>) -> Respo
             false,
         );
     };
-    session.touch().await;
-
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
     let listener_id = route.next_listener_id.fetch_add(1, Ordering::Relaxed);
     {
         let mut guard = session.state.lock().await;
-        guard.sse_listeners.insert(listener_id, tx.clone());
+        if route.revoked(generation) {
+            return revoked_response();
+        }
+        if !session.is_active() {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "Unknown or expired MCP session." }),
+                false,
+            );
+        }
+        guard.last_active_at = Instant::now();
+        guard.sse_listeners.insert(listener_id, tx);
     }
 
-    let route_ka = route.clone();
-    let session_ka = session.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = tx.closed() => break,
-                _ = interval.tick() => {
-                    if route_ka.is_closed() || !session_ka.is_active() {
-                        break;
-                    }
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let mut guard = session_ka.state.lock().await;
-        guard.sse_listeners.remove(&listener_id);
-    });
-
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
+        SSE_KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let body: HttpBody = Box::pin(SseStreamBody {
         rx,
         listener_id,
         session: session.clone(),
-        cleaned: false,
+        keepalive,
     });
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -1057,7 +1048,7 @@ struct SseStreamBody {
     rx: mpsc::Receiver<Bytes>,
     listener_id: u64,
     session: Arc<McpSessionHandle>,
-    cleaned: bool,
+    keepalive: tokio::time::Interval,
 }
 
 impl Body for SseStreamBody {
@@ -1068,9 +1059,16 @@ impl Body for SseStreamBody {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        match Pin::new(&mut self.rx).poll_recv(cx) {
+        // Never drain stale notifications after a token rotation or disconnect.
+        if self.rx.is_closed() {
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
             Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
             Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending if self.keepalive.poll_tick(cx).is_ready() => Poll::Ready(Some(Ok(
+                Frame::data(Bytes::from_static(b": keepalive\n\n")),
+            ))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1078,10 +1076,6 @@ impl Body for SseStreamBody {
 
 impl Drop for SseStreamBody {
     fn drop(&mut self) {
-        if self.cleaned {
-            return;
-        }
-        self.cleaned = true;
         let session = self.session.clone();
         let lid = self.listener_id;
         let removed_sync = match session.state.try_lock() {
@@ -1101,7 +1095,11 @@ impl Drop for SseStreamBody {
     }
 }
 
-async fn handle_delete(route: Arc<RouteState>, req: Request<Incoming>) -> Response<HttpBody> {
+async fn handle_delete(
+    route: Arc<RouteState>,
+    generation: u64,
+    req: Request<Incoming>,
+) -> Response<HttpBody> {
     let Some(sid) = header_str(req.headers(), HEADER_MCP_SESSION_ID)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1115,6 +1113,9 @@ async fn handle_delete(route: Arc<RouteState>, req: Request<Incoming>) -> Respon
     };
     let (removed, remaining) = {
         let mut guard = route.sessions.lock().await;
+        if route.revoked(generation) {
+            return revoked_response();
+        }
         (guard.remove(&sid), guard.len())
     };
     let Some(session) = removed else {
@@ -1184,7 +1185,7 @@ async fn dispatch_json_rpc(
                 .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
                 .to_owned();
-            let session = route.create_session(negotiated.clone()).await;
+            let session = route.create_session().await;
             let result = json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
@@ -1669,6 +1670,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_sse_listener_cannot_block_notifications_or_survive_rotation() {
+        let server = McpHttpServer::new();
+        let route = server
+            .register_route(
+                0,
+                "token-1".into(),
+                DummyDelegate::new("test", "test"),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let session = route.state.create_session().await;
+        let (state, generation) = server.authorize(Some("Bearer token-1")).await.unwrap();
+        let mut stalled = open_sse(&state, generation, &session.id).await.into_body();
+        let mut live = open_sse(&state, generation, &session.id).await.into_body();
+        let connected = live.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(connected, ": connected\n\n");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..40 {
+                route.notify_tools_list_changed().await;
+                let chunk = live.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert!(String::from_utf8_lossy(&chunk).contains("tools/list_changed"));
+            }
+            assert!(stalled.frame().await.is_none());
+            assert_eq!(session.state.lock().await.sse_listeners.len(), 1);
+            // Queue one more event. A revoked stream must not deliver it.
+            route.notify_tools_list_changed().await;
+            route.update_token("token-2".into()).await.unwrap();
+            assert!(live.frame().await.is_none());
+            assert_eq!(
+                open_sse(&state, generation, &session.id).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let (_, current) = server.authorize(Some("Bearer token-2")).await.unwrap();
+            let reconnected = open_sse(&state, current, &session.id).await;
+            assert_eq!(reconnected.status(), StatusCode::OK);
+            drop(reconnected);
+            assert!(session.state.lock().await.sse_listeners.is_empty());
+        })
+        .await
+        .expect("an idle listener stalled other clients");
+        route.close().await;
+    }
+
+    #[tokio::test]
     async fn multiplexes_tokens_enforces_security_sse_and_port_change() {
         let server = McpHttpServer::new();
         let ops = DummyDelegate::new("pagashell", "list_sessions");
@@ -1846,6 +1893,13 @@ mod tests {
 
         route_ops.update_token("token-ops-2".into()).await.unwrap();
         assert_eq!(ops.invalidated.load(Ordering::Relaxed), 1);
+
+        // Chunked HTTP ends the event stream with a zero-length chunk. The
+        // underlying keep-alive connection can remain open for other requests.
+        let last_chunk = tokio::time::timeout(Duration::from_secs(2), read_http_chunk(&mut reader))
+            .await
+            .expect("SSE stream did not close promptly after update_token");
+        assert!(last_chunk.is_empty());
 
         // Old token now returns 401; new token works on DELETE.
         let (status, _, _) = raw_http(

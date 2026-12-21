@@ -1195,7 +1195,8 @@ pub(crate) fn apply_text_file_edits(
         let Some(index) = result.find(old_text) else {
             return Err("未找到待替换文本，请重新读取文件".into());
         };
-        if result[index + 1..].contains(old_text) {
+        let next = index + result[index..].chars().next().map_or(0, char::len_utf8);
+        if result[next..].contains(old_text) {
             return Err("待替换文本出现多次，请提供更具体的片段".into());
         }
         result.replace_range(index..index + old_text.len(), new_text);
@@ -1536,5 +1537,22 @@ mod tests {
         assert!(diff.contains("--- /etc/test.conf"));
         assert!(diff.contains("-b"));
         assert!(diff.contains("+x"));
+    }
+
+    #[test]
+    fn apply_text_file_edits_handles_multibyte_utf8_boundaries() {
+        let orig = "配置：中文关键字=旧值\n下一行\n";
+        let updated = apply_text_file_edits(
+            orig,
+            &[("中文关键字=旧值".into(), "中文关键字=新值".into())],
+        )
+        .unwrap();
+        assert_eq!(updated, "配置：中文关键字=新值\n下一行\n");
+
+        let dup = apply_text_file_edits("甲甲\n", &[("甲".into(), "乙".into())]);
+        assert!(dup.is_err());
+
+        let overlap = apply_text_file_edits("中中中\n", &[("中中".into(), "乙".into())]);
+        assert!(overlap.is_err());
     }
 }

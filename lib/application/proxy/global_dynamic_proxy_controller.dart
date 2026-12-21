@@ -281,7 +281,6 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   int get connectedGatewayCount => gatewayCounts.connected;
-  int get failedGatewayCount => gatewayCounts.failed;
 
   ProxyGatewayRuntime runtimeOf(
     String gatewayId, {

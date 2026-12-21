@@ -38,6 +38,7 @@ pub struct NetworkLock {
 impl Drop for NetworkLock {
     fn drop(&mut self) {
         unsafe {
+            let _ = libc::flock(self.fd, libc::LOCK_UN);
             libc::close(self.fd);
         }
     }
@@ -47,11 +48,15 @@ pub fn lock_network() -> Result<NetworkLock> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("TUN helper requires administrative privileges");
     }
-    let path = CString::new("/var/run/pagashell-tun.lock")?;
+    lock_network_at(Path::new("/var/run/pagashell-tun.lock"))
+}
+
+fn lock_network_at(path: &Path) -> Result<NetworkLock> {
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes())?;
     let fd = unsafe {
         libc::open(
-            path.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
@@ -260,4 +265,49 @@ pub fn installation_environment() -> Vec<(&'static str, String)> {
         ("PATH", "/usr/sbin:/usr/bin:/sbin:/bin".to_string()),
         ("LC_ALL", "C".to_string()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn network_lock_sets_cloexec_and_unlocks_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("pagashell-tun.lock");
+
+        let lock = lock_network_at(&lock_path).unwrap();
+        let fd_flags = unsafe { libc::fcntl(lock.fd, libc::F_GETFD) };
+        assert_ne!(fd_flags, -1);
+        assert_ne!(
+            fd_flags & libc::FD_CLOEXEC,
+            0,
+            "lock fd must set FD_CLOEXEC"
+        );
+
+        assert!(
+            lock_network_at(&lock_path).is_err(),
+            "second lock attempt should fail while lock is held"
+        );
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        // Dropping the lock while the child process is still running must release
+        // the flock immediately because O_CLOEXEC closed it across exec and Drop calls LOCK_UN.
+        drop(lock);
+        let reacquired = lock_network_at(&lock_path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            reacquired.is_ok(),
+            "lock should be acquirable after Drop even while child spawned earlier is alive"
+        );
+    }
 }

@@ -71,7 +71,10 @@ fw_ipt_wait_mode=
 fw_ipt_run() {
   fw_ipt_bin=$1
   shift
-  if [ "$fw_ipt_wait_mode" = w ]; then
+  if [ "$fw_ipt_wait_mode" = w5 ]; then
+    fw_run "$fw_ipt_bin" -w 5 "$@"
+    return $?
+  elif [ "$fw_ipt_wait_mode" = w ]; then
     fw_run "$fw_ipt_bin" -w "$@"
     return $?
   elif [ "$fw_ipt_wait_mode" = none ]; then
@@ -81,20 +84,23 @@ fw_ipt_run() {
   if fw_run "$fw_ipt_bin" -w 5 "$@"; then
     fw_ipt_wait_mode=w5
     return 0
+  else
+    fw_ipt_code=$?
   fi
   if grep -qiE 'bad argument|unknown option|unrecognized option|invalid option' "$fw_temp/err" 2>/dev/null; then
     if fw_run "$fw_ipt_bin" -w "$@"; then
       fw_ipt_wait_mode=w
       return 0
+    else
+      fw_ipt_code=$?
     fi
     if grep -qiE 'bad argument|unknown option|unrecognized option|invalid option' "$fw_temp/err" 2>/dev/null; then
       fw_ipt_wait_mode=none
       fw_run "$fw_ipt_bin" "$@"
       return $?
     fi
-    return 1
   fi
-  return 1
+  return "$fw_ipt_code"
 }
 
 fw_bin_firewalld=$(fw_find_bin firewall-cmd || true)

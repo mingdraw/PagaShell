@@ -535,35 +535,39 @@ pub async fn configure_routes(
     iface: &str,
     routes: &[String],
     _limit: Duration,
-) -> (RouteUndo, Result<()>) {
-    let undo = RouteUndo {
+    undo_out: &mut Option<RouteUndo>,
+) -> Result<()> {
+    *undo_out = Some(RouteUndo {
         iface: iface.to_string(),
-        routes: routes.to_vec(),
-    };
-    let res = (|| -> Result<()> {
-        let luid = alias_to_luid(iface)?;
-        for route in routes {
-            let net = IpNet::from_str(route)?.trunc();
-            let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
-            unsafe { InitializeIpForwardEntry(&mut row) };
-            row.InterfaceLuid = luid;
-            row.DestinationPrefix.Prefix = ip_to_sockaddr_inet(net.network());
-            row.DestinationPrefix.PrefixLength = net.prefix_len();
-            row.NextHop = ip_to_sockaddr_inet(match net {
-                IpNet::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                IpNet::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            });
-            row.Metric = 0;
-            row.Protocol = MIB_IPPROTO_NETMGMT;
-            row.Origin = NlroManual;
-            let rc = unsafe { CreateIpForwardEntry2(&row) };
-            if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
-                return Err(io::Error::from_raw_os_error(rc as i32).into());
-            }
+        routes: Vec::new(),
+    });
+    let luid = alias_to_luid(iface)?;
+    for route in routes {
+        let net = IpNet::from_str(route)?.trunc();
+        let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceLuid = luid;
+        row.DestinationPrefix.Prefix = ip_to_sockaddr_inet(net.network());
+        row.DestinationPrefix.PrefixLength = net.prefix_len();
+        row.NextHop = ip_to_sockaddr_inet(match net {
+            IpNet::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpNet::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        });
+        row.Metric = 0;
+        row.Protocol = MIB_IPPROTO_NETMGMT;
+        row.Origin = NlroManual;
+        if let Some(undo) = undo_out.as_mut() {
+            undo.routes.push(route.clone());
         }
-        Ok(())
-    })();
-    (undo, res)
+        let rc = unsafe { CreateIpForwardEntry2(&row) };
+        if rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS {
+            if let Some(undo) = undo_out.as_mut() {
+                undo.routes.pop();
+            }
+            return Err(io::Error::from_raw_os_error(rc as i32).into());
+        }
+    }
+    Ok(())
 }
 
 fn remove_windows_routes(iface: &str, routes: Option<&[String]>) -> Result<()> {
@@ -974,53 +978,82 @@ pub async fn configure_dns(
     _iface: &str,
     dns: &str,
     _limit: Duration,
-) -> (Option<DnsUndo>, Result<()>) {
+    undo_out: &mut Option<DnsUndo>,
+) -> Result<()> {
     let marker = format!("PagaShell TUN {probe}");
     let mut names = plan.exact.clone();
     names.extend(plan.resolver_domains(probe));
     for suffix in &plan.suffix {
         names.push(format!(".{suffix}"));
     }
-    let undo = Some(DnsUndo {
+    *undo_out = Some(DnsUndo {
         marker: marker.clone(),
         dns: dns.to_string(),
     });
-    let res = (|| -> Result<()> {
-        let subkey = format!(r"{NRPT_LOCAL_ROOT}\{}", nrpt_rule_guid(&plan.id));
-        let wide_subkey = to_wide_null(&subkey);
-        let mut hkey: HKEY = ptr::null_mut();
-        let rc = unsafe {
-            RegCreateKeyExW(
-                HKEY_LOCAL_MACHINE,
-                wide_subkey.as_ptr(),
-                0,
-                ptr::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_WRITE,
-                ptr::null(),
-                &mut hkey,
-                ptr::null_mut(),
-            )
-        };
-        if rc != NO_ERROR {
-            return Err(io::Error::from_raw_os_error(rc as i32).into());
-        }
-        let guard = RegKeyGuard(hkey);
-        reg_set_dword(guard.0, "Version", 2)?;
-        reg_set_multi_sz(guard.0, "Name", &names)?;
-        reg_set_sz(guard.0, "GenericDNSServers", dns)?;
-        reg_set_dword(
-            guard.0,
-            "ConfigOptions",
-            NRPT_CONFIG_OPTION_GENERIC_DNS_SERVER,
-        )?;
-        reg_set_sz(guard.0, "DisplayName", &marker)?;
-        reg_set_sz(guard.0, "Comment", "")?;
+    let subkey = format!(r"{NRPT_LOCAL_ROOT}\{}", nrpt_rule_guid(&plan.id));
+    let wide_subkey = to_wide_null(&subkey);
+    let mut hkey: HKEY = ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_subkey.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    let guard = RegKeyGuard(hkey);
+    if let Err(err) = reg_set_sz(guard.0, "DisplayName", &marker) {
         drop(guard);
-        flush_dns_cache();
-        Ok(())
-    })();
-    (undo, res)
+        let _ = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide_subkey.as_ptr()) };
+        return Err(err);
+    }
+    reg_set_dword(guard.0, "Version", 2)?;
+    reg_set_sz(guard.0, "GenericDNSServers", dns)?;
+    reg_set_dword(
+        guard.0,
+        "ConfigOptions",
+        NRPT_CONFIG_OPTION_GENERIC_DNS_SERVER,
+    )?;
+    reg_set_multi_sz(guard.0, "Name", &names)?;
+    reg_set_sz(guard.0, "Comment", "")?;
+    drop(guard);
+    flush_dns_cache();
+    Ok(())
+}
+
+fn should_remove_nrpt_rule(
+    display_name: Option<&str>,
+    marker: &str,
+    servers_raw: Option<&str>,
+    name_entries: &[String],
+    dns: &[&str],
+) -> Result<bool> {
+    if display_name != Some(marker) {
+        return Ok(false);
+    }
+    let servers: Vec<&str> = servers_raw
+        .map(|s| {
+            s.split(';')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if servers.is_empty() && name_entries.is_empty() {
+        return Ok(true);
+    }
+    if servers.len() != 1 || !dns.contains(&servers[0]) {
+        bail!("DNS rule changed");
+    }
+    Ok(true)
 }
 
 async fn remove_windows_dns(_limit: Duration, marker: &str, dns: &[&str]) -> Result<()> {
@@ -1038,21 +1071,16 @@ async fn remove_windows_dns(_limit: Duration, marker: &str, dns: &[&str]) -> Res
         }
         let child_guard = RegKeyGuard(child);
         let display = reg_read_strings(child_guard.0, "DisplayName")?;
-        if display.first().map(String::as_str) != Some(marker) {
-            continue;
-        }
         let servers_raw = reg_read_strings(child_guard.0, "GenericDNSServers")?;
-        let servers: Vec<&str> = servers_raw
-            .first()
-            .map(|s| {
-                s.split(';')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if servers.len() != 1 || !dns.contains(&servers[0]) {
-            bail!("DNS rule changed");
+        let name_entries = reg_read_strings(child_guard.0, "Name")?;
+        if !should_remove_nrpt_rule(
+            display.first().map(String::as_str),
+            marker,
+            servers_raw.first().map(String::as_str),
+            &name_entries,
+            dns,
+        )? {
+            continue;
         }
         drop(child_guard);
         let rc = unsafe { RegDeleteTreeW(root.0, wide.as_ptr()) };
@@ -1725,5 +1753,30 @@ mod tests {
     fn read_nrpt_namespaces_reads_registry_cleanly() {
         let _ = read_nrpt_namespaces(NRPT_POLICY_ROOT).expect("policy root read should succeed");
         let _ = read_nrpt_namespaces(NRPT_LOCAL_ROOT).expect("local root read should succeed");
+    }
+
+    #[test]
+    fn should_remove_nrpt_rule_handles_partial_and_modified_rules() {
+        let marker = "PagaShell TUN ps-0123456789ab.corp.test";
+        let dns = ["198.19.252.2"];
+        assert!(should_remove_nrpt_rule(Some(marker), marker, None, &[], &dns).unwrap());
+        assert!(
+            should_remove_nrpt_rule(Some(marker), marker, Some("198.19.252.2"), &[], &dns).unwrap()
+        );
+        assert!(should_remove_nrpt_rule(
+            Some(marker),
+            marker,
+            Some("1.1.1.1"),
+            &["corp.test".into()],
+            &dns
+        )
+        .is_err());
+        assert!(
+            should_remove_nrpt_rule(Some(marker), marker, None, &["corp.test".into()], &dns)
+                .is_err()
+        );
+        assert!(
+            !should_remove_nrpt_rule(Some("other"), marker, Some("1.1.1.1"), &[], &dns).unwrap()
+        );
     }
 }

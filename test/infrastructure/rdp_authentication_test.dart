@@ -27,13 +27,6 @@ class _RdpApi extends RustLibApi {
   final firstCredit = Completer<void>();
 
   @override
-  Future<DesktopHandshake> crateApiDesktopDesktopHandshake({
-    required String host,
-    required int port,
-    int? sshGatewayId,
-  }) async => const DesktopHandshake(sessionId: 1, fingerprint: 'test-cert');
-
-  @override
   Future<DesktopWorkerStarted> crateApiDesktopDesktopWorkerOpen() async =>
       const DesktopWorkerStarted(sessionId: 1, processId: 1);
 

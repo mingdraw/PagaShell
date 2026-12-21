@@ -55,9 +55,12 @@ void main() {
     final stillAlivePid = await client.ensureStarted();
     expect(stillAlivePid, daemonPid);
 
-    final secondInfo = await client.connect();
-    expect(secondInfo.pid, daemonPid);
-    expect(secondInfo.uiAlreadyAttached, isFalse);
+    // 两个入口同时唤醒 UI 时都应完成握手，并保留可用的同一条连接。
+    final reconnects = await Future.wait([client.connect(), client.connect()]);
+    for (final info in reconnects) {
+      expect(info.pid, daemonPid);
+      expect(info.uiAlreadyAttached, isFalse);
+    }
 
     final shutdown = await client.request('daemon.shutdown');
     expect(shutdown['shuttingDown'], isTrue);

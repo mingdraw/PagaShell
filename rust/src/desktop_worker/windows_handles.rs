@@ -6,7 +6,10 @@ use std::{
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -104,6 +107,9 @@ impl WorkerJob {
         {
             return Err(io::Error::last_os_error());
         }
+        if remote.is_null() || remote == INVALID_HANDLE_VALUE {
+            return Err(io::Error::other("DuplicateHandle returned invalid handle"));
+        }
         // The handle is valid only in the child. It owns and closes the copy.
         Ok(remote as usize as u64)
     }
@@ -114,6 +120,33 @@ impl WorkerJob {
             handle,
             capacity: capacity as u32,
         })
+    }
+}
+
+pub(super) struct PendingTunnel {
+    job: Arc<WorkerJob>,
+    client: OwnedHandle,
+}
+
+impl PendingTunnel {
+    pub(super) fn share(self) -> Result<u64> {
+        self.job
+            .share_handle(&self.client)
+            .context("无法共享网关隧道句柄")
+    }
+}
+
+pub(super) struct PendingMapOffer {
+    job: Arc<WorkerJob>,
+    mapping: Arc<OwnedHandle>,
+    capacity: usize,
+}
+
+impl PendingMapOffer {
+    pub(super) fn share(self) -> Result<MapOffer> {
+        self.job
+            .share(&self.mapping, self.capacity)
+            .context("无法共享 RDP 会话进程帧缓冲")
     }
 }
 
@@ -166,19 +199,21 @@ impl TunnelPipe {
 
     pub(super) async fn bridge(
         self,
-        job: &WorkerJob,
+        job: &Arc<WorkerJob>,
         mut upstream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    ) -> Result<(u64, tokio::task::JoinHandle<()>)> {
+    ) -> Result<(PendingTunnel, tokio::task::JoinHandle<()>)> {
         let Self { mut server, client } = self;
         server.connect().await.context("无法连接网关隧道管道")?;
-        let remote = job.share_handle(&client).context("无法共享网关隧道句柄")?;
-        // Release the parent's client reference immediately so closing the
-        // worker triggers EOF on the server end.
-        drop(client);
         let task = tokio::spawn(async move {
             let _ = tokio::io::copy_bidirectional(&mut upstream, &mut server).await;
         });
-        Ok((remote, task))
+        Ok((
+            PendingTunnel {
+                job: Arc::clone(job),
+                client,
+            },
+            task,
+        ))
     }
 }
 
@@ -240,7 +275,7 @@ impl Drop for View {
 
 pub(super) struct FrameReader {
     view: View,
-    mapping: OwnedHandle,
+    mapping: Arc<OwnedHandle>,
 }
 
 impl FrameReader {
@@ -249,17 +284,19 @@ impl FrameReader {
             (1..=MAX_FRAME_BYTES).contains(&capacity),
             "RDP 会话进程帧缓冲超限"
         );
-        let mapping = owned(unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                ptr::null(),
-                PAGE_READWRITE,
-                0,
-                (HEADER + capacity) as u32,
-                ptr::null(),
-            )
-        })
-        .context("无法创建 RDP 会话进程帧缓冲")?;
+        let mapping = Arc::new(
+            owned(unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    (HEADER + capacity) as u32,
+                    ptr::null(),
+                )
+            })
+            .context("无法创建 RDP 会话进程帧缓冲")?,
+        );
         // AtomicU32::from_ptr requires a view valid for both reads and writes.
         // FrameReader exposes no writes.
         let view = View::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)
@@ -271,9 +308,12 @@ impl FrameReader {
         self.view.capacity
     }
 
-    pub(super) fn offer(&self, job: &WorkerJob) -> Result<MapOffer> {
-        job.share(&self.mapping, self.view.capacity)
-            .context("无法共享 RDP 会话进程帧缓冲")
+    pub(super) fn pending_offer(&self, job: &Arc<WorkerJob>) -> PendingMapOffer {
+        PendingMapOffer {
+            job: Arc::clone(job),
+            mapping: Arc::clone(&self.mapping),
+            capacity: self.view.capacity,
+        }
     }
 
     pub(super) fn pixels(&self, len: usize, sequence: u32) -> Result<&[u8]> {
@@ -298,15 +338,15 @@ pub(super) struct FrameWriter(View);
 impl FrameWriter {
     pub(super) fn accept(offer: MapOffer) -> Result<Self> {
         let handle = usize::try_from(offer.handle).context("RDP 帧缓冲句柄无效")? as RawHandle;
+        // Take ownership of the duplicated handle immediately so capacity or
+        // MapViewOfFile validation errors cannot leak the kernel handle.
+        let mapping = owned(handle).context("RDP 帧缓冲句柄无效")?;
         let capacity = offer.capacity as usize;
         ensure!(
             (1..=MAX_FRAME_BYTES).contains(&capacity),
             "RDP 会话进程帧缓冲超限"
         );
-        let view = View::new(handle, FILE_MAP_WRITE, capacity)?;
-        // MapViewOfFile proved that this is a live mapping handle before we
-        // take ownership of the duplicate received over the private pipe.
-        let _mapping = owned(handle)?;
+        let view = View::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)?;
         // A view owns a mapping reference independently of the transferred handle.
         Ok(Self(view))
     }
@@ -372,5 +412,59 @@ mod tests {
         drop(child_pipe);
         drop(peer);
         let _ = bridge.await;
+    }
+
+    #[test]
+    fn frame_writer_accept_closes_duplicated_handle_on_validation_failure() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+
+        let read = FrameReader::new(4096).unwrap();
+        let current = unsafe { GetCurrentProcess() };
+        let mut dup = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateHandle(
+                    current,
+                    read.mapping.as_raw_handle(),
+                    current,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            },
+            0
+        );
+        let mut flags = 0u32;
+        assert_ne!(unsafe { GetHandleInformation(dup, &mut flags) }, 0);
+        assert!(FrameWriter::accept(MapOffer {
+            handle: dup as usize as u64,
+            capacity: 0,
+        })
+        .is_err());
+        assert_eq!(unsafe { GetHandleInformation(dup, &mut flags) }, 0);
+
+        let pipe = TunnelPipe::create().unwrap();
+        let mut pipe_dup = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateHandle(
+                    current,
+                    pipe.client.as_raw_handle(),
+                    current,
+                    &mut pipe_dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            },
+            0
+        );
+        assert!(FrameWriter::accept(MapOffer {
+            handle: pipe_dup as usize as u64,
+            capacity: 4096,
+        })
+        .is_err());
+        assert_eq!(unsafe { GetHandleInformation(pipe_dup, &mut flags) }, 0);
     }
 }

@@ -175,13 +175,23 @@ pub async fn configure_routes(
     iface: &str,
     routes: &[String],
     limit: Duration,
-) -> (RouteUndo, Result<()>) {
+    undo_out: &mut Option<RouteUndo>,
+) -> Result<()> {
     let deadline = Instant::now() + limit;
-    let mut added = Vec::new();
+    *undo_out = Some(RouteUndo {
+        iface: iface.to_string(),
+        added: Vec::new(),
+    });
     for block in prefixes(routes) {
         let rem = deadline.saturating_duration_since(Instant::now());
+        if let Some(undo) = undo_out.as_mut() {
+            undo.added.push(block);
+        }
         // Use add; never replace an existing route on another interface.
         if let Err(err) = run_route_action(rem, "add", block, iface).await {
+            if let Some(undo) = undo_out.as_mut() {
+                undo.added.pop();
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             let owned = read_routes(rem)
                 .await
@@ -192,25 +202,12 @@ pub async fn configure_routes(
                 })
                 .unwrap_or(false);
             if !owned {
-                return (
-                    RouteUndo {
-                        iface: iface.to_string(),
-                        added,
-                    },
-                    Err(err),
-                );
+                return Err(err);
             }
             continue; // point-to-point peer routes are added by ifconfig
         }
-        added.push(block);
     }
-    (
-        RouteUndo {
-            iface: iface.to_string(),
-            added,
-        },
-        Ok(()),
-    )
+    Ok(())
 }
 
 pub async fn route_interface(address: &str, limit: Duration) -> Result<String> {
@@ -343,50 +340,38 @@ pub async fn configure_dns(
     _iface: &str,
     dns: &str,
     _limit: Duration,
-) -> (Option<DnsUndo>, Result<()>) {
+    undo_out: &mut Option<DnsUndo>,
+) -> Result<()> {
     let dir = Path::new(RESOLVER_DIR);
     if let Err(err) = fs::create_dir(dir) {
         if err.kind() != io::ErrorKind::AlreadyExists {
-            return (None, Err(err.into()));
+            return Err(err.into());
         }
     }
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) => return (None, Err(err.into())),
-    };
+    let meta = fs::symlink_metadata(dir)?;
     if !meta.file_type().is_dir() || (meta.mode() & 0o022) != 0 {
-        return (None, Err(anyhow::anyhow!("unsafe resolver directory")));
+        bail!("unsafe resolver directory");
     }
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
 
     let content = resolver_content(probe, dns);
-    let mut files = Vec::new();
+    *undo_out = Some(DnsUndo {
+        files: Vec::new(),
+        content: content.clone(),
+        dns: dns.to_string(),
+    });
     let mut seen = HashSet::new();
     for domain in plan.resolver_domains(probe) {
         if !seen.insert(domain.clone()) {
             continue;
         }
         let path = dir.join(&domain);
-        if let Err(err) = create_resolver(&path, &content) {
-            return (
-                Some(DnsUndo {
-                    files,
-                    content,
-                    dns: dns.to_string(),
-                }),
-                Err(err.into()),
-            );
+        create_resolver(&path, &content)?;
+        if let Some(undo) = undo_out.as_mut() {
+            undo.files.push(path);
         }
-        files.push(path);
     }
-    (
-        Some(DnsUndo {
-            files,
-            content,
-            dns: dns.to_string(),
-        }),
-        Ok(()),
-    )
+    Ok(())
 }
 
 fn create_resolver(path: &Path, content: &str) -> io::Result<()> {
@@ -404,37 +389,50 @@ fn resolver_content(probe: &str, dns: &str) -> String {
     format!("# PagaShell TUN {probe}\nnameserver {dns}\n")
 }
 
-pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
-    let deadline = Instant::now() + limit;
-    crate::mac_proxy::clear_exceptions().await?;
-    if plan.has_dns() {
-        let probe = plan.probe_domain();
-        for domain in plan.resolver_domains(&probe) {
-            let file = Path::new(RESOLVER_DIR).join(&domain);
-            let body = match fs::read_to_string(&file) {
-                Ok(b) => b,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
-            };
-            for a in ADDRESS_SETS {
-                if body == resolver_content(&probe, a.dns) {
-                    if let Err(err) = fs::remove_file(&file) {
-                        if err.kind() != io::ErrorKind::NotFound {
-                            return Err(err.into());
-                        }
+fn recover_dns_files(resolver_dir: &Path, plan: &Plan) -> Result<()> {
+    if !plan.has_dns() {
+        return Ok(());
+    }
+    let probe = plan.probe_domain();
+    let mut first_err: Option<anyhow::Error> = None;
+    for domain in plan.resolver_domains(&probe) {
+        let file = resolver_dir.join(&domain);
+        let body = match fs::read_to_string(&file) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err.into());
+                }
+                continue;
+            }
+        };
+        for a in ADDRESS_SETS {
+            if body == resolver_content(&probe, a.dns) {
+                if let Err(err) = fs::remove_file(&file) {
+                    if err.kind() != io::ErrorKind::NotFound && first_err.is_none() {
+                        first_err = Some(err.into());
                     }
-                    break;
                 }
-                if body.starts_with(&format!("# PagaShell TUN {probe}\n")) && body.contains(a.dns) {
-                    bail!("resolver changed");
+                break;
+            }
+            if body.starts_with(&format!("# PagaShell TUN {probe}\n")) && body.contains(a.dns) {
+                if first_err.is_none() {
+                    first_err = Some(anyhow::anyhow!("resolver changed"));
                 }
+                break;
             }
         }
     }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
 
+async fn wait_and_remove_owner_file(owner_path: &str, deadline: Instant) -> Result<()> {
     // The kernel closes the original worker's utun on process exit.
-    let owner_path = plan.darwin_owner_file();
-    let owner_body = match fs::read_to_string(&owner_path) {
+    let owner_body = match fs::read_to_string(owner_path) {
         Ok(b) => b,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let _ = fs::remove_file(format!("{owner_path}.pending"));
@@ -467,8 +465,48 @@ pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    fs::remove_file(&owner_path)?;
+    if let Err(err) = fs::remove_file(owner_path) {
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+    let _ = fs::remove_file(format!("{owner_path}.pending"));
     Ok(())
+}
+
+async fn recover_network_with_paths(
+    plan: &Plan,
+    resolver_dir: &Path,
+    owner_path: &str,
+    limit: Duration,
+    clear_proxy: bool,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    let mut first_err: Option<anyhow::Error> = None;
+    if clear_proxy {
+        if let Err(err) = crate::mac_proxy::clear_exceptions().await {
+            first_err = Some(err);
+        }
+    }
+    if let Err(err) = recover_dns_files(resolver_dir, plan) {
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    }
+    if let Err(err) = wait_and_remove_owner_file(owner_path, deadline).await {
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub async fn recover_network(plan: &Plan, limit: Duration) -> Result<()> {
+    let owner_path = plan.darwin_owner_file();
+    recover_network_with_paths(plan, Path::new(RESOLVER_DIR), &owner_path, limit, true).await
 }
 
 fn resolvers_ready(text: &str, domains: &[String], dns: &str) -> bool {
@@ -536,5 +574,50 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
         fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recover_network_cleans_owner_file_even_if_resolver_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver_dir = dir.path().join("resolver");
+        fs::create_dir(&resolver_dir).unwrap();
+        let plan = Plan {
+            id: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            port: 18080,
+            suffix: vec!["alpha.test".into(), "beta.test".into()],
+            ..Default::default()
+        };
+        let probe = plan.probe_domain();
+        fs::write(
+            resolver_dir.join("alpha.test"),
+            format!(
+                "# PagaShell TUN {probe}\nnameserver {}\nextra\n",
+                ADDRESS_SETS[0].dns
+            ),
+        )
+        .unwrap();
+        fs::write(
+            resolver_dir.join("beta.test"),
+            resolver_content(&probe, ADDRESS_SETS[0].dns),
+        )
+        .unwrap();
+
+        let owner_path = dir.path().join("tun.owner");
+        let pending_path = dir.path().join("tun.owner.pending");
+        fs::write(&owner_path, "utun254\n198.19.252.1 fdac:198:19:ffff::1").unwrap();
+        fs::write(&pending_path, "pending").unwrap();
+
+        let res = recover_network_with_paths(
+            &plan,
+            &resolver_dir,
+            owner_path.to_str().unwrap(),
+            Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!resolver_dir.join("beta.test").exists());
+        assert!(!owner_path.exists());
+        assert!(!pending_path.exists());
     }
 }

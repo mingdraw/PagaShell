@@ -217,6 +217,8 @@ class ProjectClient {
           'config_unavailable',
           'unsafe_config',
           'invalid_config',
+          'absolute_config_required',
+          'home_unavailable',
         }.contains(code)) {
           _lost();
           await close();
@@ -374,22 +376,23 @@ class ProjectClient {
           '${status["name"]} · ${args["task_id"]}',
         );
       case ProjectTool.lsp:
+        final method = args['method'];
+        final path = args['path'];
+        final line = args['line'];
+        final column = args['column'];
         if (!const {
               'diagnostic',
               'hover',
               'definition',
               'references',
-            }.contains(args['method']) ||
-            args['path'] is! String ||
-            !CodeProject.validText(args['path'] as String, 2048)) {
+            }.contains(method) ||
+            path is! String ||
+            !CodeProject.validText(path, 2048) ||
+            (method != 'diagnostic' &&
+                (line is! int || line < 1 || column is! int || column < 1))) {
           throw const ProjectException('invalid_arguments');
         }
-        return ProjectReview(
-          target,
-          tool,
-          caller,
-          '${args["method"]} · ${args["path"]}',
-        );
+        return ProjectReview(target, tool, caller, '$method · $path');
       default:
         throw const ProjectException('access_denied');
     }

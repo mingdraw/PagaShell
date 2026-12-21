@@ -1,8 +1,6 @@
 //! Process lifecycle shared by the desktop and SSH transports.
 //! A child gets private pipes and a fixed mode switch. Connection details,
 //! credentials and local file paths are never put in the command line.
-#[cfg(windows)]
-use std::os::windows::process::ChildExt;
 use std::{future::Future, process::Stdio, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -17,7 +15,6 @@ pub(crate) use crate::desktop_worker::unix_handles::WorkerJob;
 pub(crate) use crate::desktop_worker::windows_handles::WorkerJob;
 
 pub(crate) struct WorkerProcess {
-    #[allow(dead_code)]
     pub process_id: u32,
     pub input: ChildStdin,
     pub output: ChildStdout,

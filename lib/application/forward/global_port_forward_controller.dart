@@ -12,6 +12,7 @@ import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../daemon/daemon_connect_override.dart';
+import '../daemon/host_secret_callback.dart';
 import '../hosts/host_controller.dart';
 
 /// 单个 SSH 服务在全局端口转发中心中的实时运行状态。
@@ -118,6 +119,7 @@ class GlobalPortForwardController extends GetxController {
     this._knownHosts,
     this._daemon,
     this._syncHostSecrets,
+    this.handleResolveHostSecrets = true,
   });
 
   final SshEngine _engine;
@@ -126,6 +128,7 @@ class GlobalPortForwardController extends GetxController {
   final KnownHostRepository? _knownHosts;
   final DaemonClient? _daemon;
   final Future<void> Function(String hostId)? _syncHostSecrets;
+  final bool handleResolveHostSecrets;
 
   final config = const GlobalPortForwardConfig().obs;
   final isLoaded = false.obs;
@@ -201,11 +204,6 @@ class GlobalPortForwardController extends GetxController {
 
   bool isServiceAlive(String hostId) => runtimeOf(hostId).phase.isAlive;
 
-  List<Host> get activeServices => [
-    for (final host in orderedServices)
-      if (runtimeOf(host.id).phase.isAlive) host,
-  ];
-
   Iterable<PortForwardServiceRuntime> get _configuredRuntimes sync* {
     if (serviceRuntimes.isEmpty) return;
     final hosts = _hosts.entriesById;
@@ -242,8 +240,6 @@ class GlobalPortForwardController extends GetxController {
   }
 
   int get runningServiceCount => summary.running;
-  int get busyServiceCount => summary.busy;
-  int get failedServiceCount => summary.failed;
   int get errorPortServiceCount => summary.withErrors;
   int get runningMappingCount => summary.mappings;
   Iterable<ForwardPort> get _runningPorts => _configuredRuntimes
@@ -1176,27 +1172,10 @@ class GlobalPortForwardController extends GetxController {
           result: const {'approved': true},
         );
       case 'ui.resolve_host_secrets':
+        if (!handleResolveHostSecrets) return;
         final syncFn = _syncHostSecrets;
         if (syncFn == null) return;
-        final hostId = callback.params['hostId'];
-        if (hostId is! String || hostId.isEmpty) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'invalid_params',
-            errorMessage: '缺少 hostId',
-          );
-          return;
-        }
-        try {
-          await syncFn(hostId);
-          await daemon.replyCallback(callback.id, result: const {'ok': true});
-        } on Object catch (error) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'resolve_secrets_failed',
-            errorMessage: error.toString(),
-          );
-        }
+        await replyHostSecrets(daemon, callback, syncFn);
     }
   }
 }

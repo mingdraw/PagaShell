@@ -13,6 +13,7 @@ class NativeSystemTray implements SystemTray {
   bool _handlerWired = false;
   bool _initialized = false;
   bool _disposed = false;
+  Future<void>? _initializing;
   bool? _backgroundMode;
   SystemTrayState? _lastState;
 
@@ -45,17 +46,36 @@ class NativeSystemTray implements SystemTray {
   }
 
   @override
-  Future<void> initialize() async {
-    if (_disposed || _initialized) return;
+  Future<void> initialize() {
+    if (_disposed || _initialized) return Future<void>.value();
+    return _initializing ??= _performInitialize();
+  }
+
+  Future<void> _performInitialize() async {
     _ensureHandler();
+    var initializedPlatform = false;
     try {
       await _channel.invokeMethod<void>('initialize');
-      _initialized = true;
+      initializedPlatform = true;
     } on MissingPluginException {
       // 无托盘宿主实现（如测试或受限环境）时静默降级。
     } on PlatformException {
       // 系统托盘不可用时不阻塞应用启动。
+    } finally {
+      _initializing = null;
     }
+    if (!initializedPlatform) return;
+    if (_disposed) {
+      try {
+        await _channel.invokeMethod<void>('dispose');
+      } on MissingPluginException {
+        // 忽略缺失通道。
+      } on PlatformException {
+        // 退出前清理失败不阻断关闭。
+      }
+      return;
+    }
+    _initialized = true;
   }
 
   @override
@@ -102,6 +122,9 @@ class NativeSystemTray implements SystemTray {
     if (_handlerWired) {
       _channel.setMethodCallHandler(null);
       _handlerWired = false;
+    }
+    if (_initializing case final initializing?) {
+      await initializing;
     }
     if (!_initialized) return;
     _initialized = false;

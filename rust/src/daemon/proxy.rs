@@ -309,8 +309,6 @@ impl TakeoverPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyGatewayPhase {
-    #[allow(dead_code)]
-    Idle,
     Connecting,
     HostKeyPending,
     Authenticating,
@@ -321,7 +319,6 @@ pub(crate) enum ProxyGatewayPhase {
 impl ProxyGatewayPhase {
     pub(crate) fn as_wire(self) -> &'static str {
         match self {
-            Self::Idle => "idle",
             Self::Connecting => "connecting",
             Self::HostKeyPending => "hostKeyPending",
             Self::Authenticating => "authenticating",
@@ -828,19 +825,18 @@ impl DynamicProxyManager {
                 let status = if !running || !checked {
                     None
                 } else {
-                    gw_phase.and_then(|p| match p {
+                    gw_phase.map(|p| match p {
                         ProxyGatewayPhase::Connected => {
-                            Some(tr_lang(lang, "已连接", "已連線", "Connected"))
+                            tr_lang(lang, "已连接", "已連線", "Connected")
                         }
                         ProxyGatewayPhase::Failed => {
-                            Some(tr_lang(lang, "已断开", "已中斷", "Disconnected"))
+                            tr_lang(lang, "已断开", "已中斷", "Disconnected")
                         }
                         ProxyGatewayPhase::Connecting
                         | ProxyGatewayPhase::HostKeyPending
                         | ProxyGatewayPhase::Authenticating => {
-                            Some(tr_lang(lang, "连接中", "連線中", "Connecting"))
+                            tr_lang(lang, "连接中", "連線中", "Connecting")
                         }
-                        ProxyGatewayPhase::Idle => None,
                     })
                 };
                 let label = match status {

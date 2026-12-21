@@ -10,6 +10,10 @@ private var prepared: (ports: [String: Int], chain: Bool, upstream: [String: Any
 func proxyPrepare(_ http: UInt16, _ https: UInt16, _ socks: UInt16, _ chain: UInt8) -> UnsafeMutablePointer<CChar>? {
   autoreleasepool {
     do {
+      prepared = nil
+      // A transient preferences lock failure must not discard the last
+      // snapshot. Retry it before inspecting any new upstream.
+      try settings.restore(owner)
       guard geteuid() == 0, http > 0 || https > 0 || socks > 0 else {
         throw MacProxyPreferences.Failure.permission
       }

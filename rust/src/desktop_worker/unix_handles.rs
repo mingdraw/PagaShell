@@ -11,7 +11,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        OnceLock,
+        Arc, OnceLock,
     },
 };
 
@@ -121,11 +121,16 @@ fn receive(socket: &UnixDatagram, tag: u64) -> Result<OwnedFd> {
             &mut control,
             RecvFlags::empty(),
         )?;
+        let mut fd = None;
+        for item in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(mut fds) = item {
+                if fd.is_none() {
+                    fd = fds.next();
+                }
+            }
+        }
         ensure!(msg.bytes == 8, "会话进程句柄无效");
-        let Some(RecvAncillaryMessage::ScmRights(mut fds)) = control.drain().next() else {
-            anyhow::bail!("会话进程句柄无效");
-        };
-        let fd = fds.next().context("会话进程句柄无效")?;
+        let fd = fd.context("会话进程句柄无效")?;
         let received = u64::from_le_bytes(bytes);
         ensure!(received <= tag, "会话进程句柄不匹配");
         if received == tag {
@@ -137,6 +142,32 @@ fn receive(socket: &UnixDatagram, tag: u64) -> Result<OwnedFd> {
 
 fn take(tag: u64) -> Result<OwnedFd> {
     receive(RECEIVER.get().context("会话进程未连接")?, tag)
+}
+
+pub(super) struct PendingTunnel {
+    job: Arc<WorkerJob>,
+    remote: UnixStream,
+}
+
+impl PendingTunnel {
+    pub(super) fn share(self) -> Result<u64> {
+        self.job.share(&self.remote)
+    }
+}
+
+pub(super) struct PendingMapOffer {
+    job: Arc<WorkerJob>,
+    fd: Arc<OwnedFd>,
+    capacity: usize,
+}
+
+impl PendingMapOffer {
+    pub(super) fn share(self) -> Result<MapOffer> {
+        Ok(MapOffer {
+            handle: self.job.share(&*self.fd)?,
+            capacity: self.capacity as u32,
+        })
+    }
 }
 
 pub(super) struct TunnelPipe(UnixStream, UnixStream);
@@ -151,15 +182,20 @@ impl TunnelPipe {
 
     pub(super) async fn bridge(
         self,
-        job: &WorkerJob,
+        job: &Arc<WorkerJob>,
         mut upstream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    ) -> Result<(u64, tokio::task::JoinHandle<()>)> {
+    ) -> Result<(PendingTunnel, tokio::task::JoinHandle<()>)> {
         let mut local = tokio::net::UnixStream::from_std(self.0)?;
-        let tag = job.share(&self.1)?;
         let task = tokio::spawn(async move {
             let _ = tokio::io::copy_bidirectional(&mut upstream, &mut local).await;
         });
-        Ok((tag, task))
+        Ok((
+            PendingTunnel {
+                job: Arc::clone(job),
+                remote: self.1,
+            },
+            task,
+        ))
     }
 }
 
@@ -222,7 +258,7 @@ impl Drop for Mapping {
 }
 
 pub(super) struct FrameReader {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     view: Mapping,
 }
 
@@ -246,16 +282,28 @@ impl FrameReader {
         shm::unlink(name.as_str())?;
         fs::ftruncate(&fd, (HEADER + capacity) as u64)?;
         let view = Mapping::map(&fd, capacity)?;
-        Ok(Self { fd, view })
+        Ok(Self {
+            fd: Arc::new(fd),
+            view,
+        })
     }
 
     pub(super) fn capacity(&self) -> usize {
         self.view.capacity
     }
 
+    pub(super) fn pending_offer(&self, job: &Arc<WorkerJob>) -> PendingMapOffer {
+        PendingMapOffer {
+            job: Arc::clone(job),
+            fd: Arc::clone(&self.fd),
+            capacity: self.capacity(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn offer(&self, job: &WorkerJob) -> Result<MapOffer> {
         Ok(MapOffer {
-            handle: job.share(&self.fd)?,
+            handle: job.share(&*self.fd)?,
             capacity: self.capacity() as u32,
         })
     }
@@ -327,8 +375,10 @@ mod tests {
     #[tokio::test]
     async fn tunnel_is_private_full_duplex_and_closes_on_peer_exit() -> Result<()> {
         let (job, socket) = WorkerJob::prepare(&mut Command::new("unused"), true)?;
+        let job = Arc::new(job);
         let (mut peer, upstream) = tokio::io::duplex(64);
-        let (id, bridge) = TunnelPipe::create()?.bridge(&job, upstream).await?;
+        let (pending, bridge) = TunnelPipe::create()?.bridge(&job, upstream).await?;
+        let id = pending.share()?;
         let mut remote =
             tokio::net::UnixStream::from_std(UnixStream::from(receive(&socket.unwrap(), id)?))?;
         peer.write_all(b"ping").await?;

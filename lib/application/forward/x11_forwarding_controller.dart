@@ -11,6 +11,7 @@ import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/x11_forwarding.dart';
 import '../daemon/daemon_connect_override.dart';
+import '../daemon/host_secret_callback.dart';
 import '../hosts/host_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
@@ -46,6 +47,7 @@ class X11ForwardingController extends GetxController {
     this._daemon,
     this._knownHosts,
     this._syncHostSecrets,
+    this.handleResolveHostSecrets = true,
     this.onReviewHostKey,
   }) : _settings = settingsRepository,
        _probe = engine is X11DisplayProbe ? engine as X11DisplayProbe : null;
@@ -57,6 +59,7 @@ class X11ForwardingController extends GetxController {
   final DaemonClient? _daemon;
   final KnownHostRepository? _knownHosts;
   final Future<void> Function(String hostId)? _syncHostSecrets;
+  final bool handleResolveHostSecrets;
   Future<bool> Function(Host host, HostKeyReview review)? onReviewHostKey;
   final _ids = <String>[].obs;
   final _preparing = <String, Object>{}.obs;
@@ -536,27 +539,10 @@ class X11ForwardingController extends GetxController {
           result: const {'approved': true},
         );
       case 'ui.resolve_host_secrets':
+        if (!handleResolveHostSecrets) return;
         final syncFn = _syncHostSecrets;
         if (syncFn == null) return;
-        final hostId = callback.params['hostId'];
-        if (hostId is! String || hostId.isEmpty) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'invalid_params',
-            errorMessage: '缺少 hostId',
-          );
-          return;
-        }
-        try {
-          await syncFn(hostId);
-          await daemon.replyCallback(callback.id, result: const {'ok': true});
-        } on Object catch (error) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'resolve_secrets_failed',
-            errorMessage: error.toString(),
-          );
-        }
+        await replyHostSecrets(daemon, callback, syncFn);
     }
   }
 }

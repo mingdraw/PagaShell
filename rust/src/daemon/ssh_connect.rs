@@ -1,7 +1,7 @@
 //! Multi-hop SSH and Page connector shared by daemon background services.
 use std::{collections::HashSet, sync::Arc};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -453,11 +453,6 @@ fn first_line(err: &anyhow::Error) -> String {
         .next()
         .unwrap_or("SSH 连接失败")
         .to_owned()
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn _check_anyhow_unused() -> Result<()> {
-    Err(anyhow!("unused"))
 }
 
 #[derive(Clone)]

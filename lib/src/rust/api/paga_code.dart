@@ -7,8 +7,9 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `append_frame`, `close_session`, `exchange`, `register`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ProjectChannel`
+// These functions are ignored because they are not marked as `pub`: `append_frame`, `close_session`, `exchange_with_timeout`, `paga_code_request_with_timeout`, `register`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `DiscardOnDrop`, `ProjectChannel`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
 /// Start exactly one PagaCode helper on this existing authenticated session.
 Future<int> pagaCodeOpen({required int sessionId}) =>

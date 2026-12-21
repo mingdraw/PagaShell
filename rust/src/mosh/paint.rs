@@ -51,8 +51,16 @@ pub(super) fn redraw(image: &Image) -> Option<Vec<u8>> {
 }
 
 fn paint(term: &Term<VoidListener>) -> Option<Vec<u8>> {
+    let mode = term.mode();
+    // Switch screen buffer BEFORE clearing or painting cells/cursor so ?1049h
+    // never wipes the just-painted alternate screen or writes to the wrong buffer.
+    let mut out = String::from(if mode.contains(TermMode::ALT_SCREEN) {
+        "\x1b[?1049h"
+    } else {
+        "\x1b[?1049l"
+    });
     // Clear from home to the end of the viewport, preserving scrollback.
-    let mut out = String::from("\x1b[?25l\x1b[?6l\x1b[4l\x1b[?7h\x1b[r\x1b[0m\x1b[H\x1b[J");
+    out.push_str("\x1b[?25l\x1b[?6l\x1b[4l\x1b[?7h\x1b[r\x1b[0m\x1b[H\x1b[J");
     let grid = term.grid();
     let blank = Cell::default();
     let mut previous = &blank;
@@ -78,10 +86,10 @@ fn paint(term: &Term<VoidListener>) -> Option<Vec<u8>> {
         }
     }
 
-    let mode = term.mode();
     out.push_str("\x1b[?1000;1002;1003;1005;1006l");
     for (flag, code) in [
         (TermMode::APP_CURSOR, 1),
+        (TermMode::ORIGIN, 6),
         (TermMode::LINE_WRAP, 7),
         (TermMode::MOUSE_REPORT_CLICK, 1000),
         (TermMode::MOUSE_DRAG, 1002),
@@ -111,6 +119,9 @@ fn paint(term: &Term<VoidListener>) -> Option<Vec<u8>> {
         let last = &grid[y][Column(x)];
         style(&mut out, last);
         glyph(&mut out, last);
+    }
+    if mode.contains(TermMode::INSERT) {
+        out.push_str("\x1b[4h");
     }
     style(&mut out, &cursor.template);
     Some(out.into_bytes())
@@ -202,5 +213,43 @@ mod tests {
         let restored = render(&paint(&source).unwrap());
         assert_eq!(restored.grid().cursor.point, source.grid().cursor.point);
         assert!(restored.grid().cursor.input_needs_wrap);
+    }
+
+    #[test]
+    fn repaint_preserves_alt_screen_origin_and_insert_modes_without_clobbering_cells() {
+        let source = render(
+            concat!(
+                "\x1b[?1049h",
+                "\x1b[2;4r\x1b[?6h\x1b[4h",
+                "\x1b[2;3Halt-cell",
+            )
+            .as_bytes(),
+        );
+        assert!(source.mode().contains(TermMode::ALT_SCREEN));
+        assert!(source.mode().contains(TermMode::ORIGIN));
+        assert!(source.mode().contains(TermMode::INSERT));
+
+        let snapshot = paint(&source).unwrap();
+        let restored = render(&snapshot);
+        assert_eq!(restored.mode(), source.mode());
+        assert_eq!(restored.grid().cursor.point, source.grid().cursor.point);
+        for y in 0..4 {
+            for x in 0..20 {
+                assert_eq!(
+                    restored.grid()[Line(y)][Column(x)],
+                    source.grid()[Line(y)][Column(x)]
+                );
+            }
+        }
+
+        // Branch recovery from alt screen back to primary screen must exit ?1049
+        // before painting primary cells.
+        let primary = render(b"main-prompt");
+        let back_to_primary = paint(&primary).unwrap();
+        let mut live = source;
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut live, &back_to_primary);
+        assert!(!live.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(live.grid()[Line(0)][Column(0)].c, 'm');
     }
 }

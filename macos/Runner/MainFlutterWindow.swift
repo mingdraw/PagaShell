@@ -129,6 +129,12 @@ class MainFlutterWindow: NSWindow {
   private(set) var isHiddenInTray = false
   private(set) var exitingToDaemon = false
 
+  deinit {
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didResizeNotification, object: self
+    )
+  }
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let launchColor = MacLaunchOverlayView.canvasColor

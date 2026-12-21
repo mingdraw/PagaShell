@@ -1106,14 +1106,20 @@ pub(crate) fn validate_project_response(
                     && check_list(result.get("rows"), 80).is_some_and(|rows| {
                         rows.iter().all(|rv| {
                             rv.as_object().is_some_and(|row| {
-                                check_only(row, &["line", "column", "path", "severity", "message"])
-                                    && check_num(row.get("line"), 1).is_some()
-                                    && check_num(row.get("column"), 1).is_some()
-                                    && if method == "diagnostic" {
-                                        row.get("message").is_some_and(Value::is_string)
-                                    } else {
-                                        check_rel_path(row.get("path"))
-                                    }
+                                if method == "diagnostic" {
+                                    check_only(row, &["line", "column", "severity", "message"])
+                                        && check_num(row.get("line"), 1).is_some()
+                                        && check_num(row.get("column"), 1).is_some()
+                                        && row.get("message").is_some_and(Value::is_string)
+                                        && row.get("severity").is_none_or(|v| {
+                                            v.is_null() || check_num(Some(v), 0).is_some()
+                                        })
+                                } else {
+                                    check_only(row, &["line", "column", "path"])
+                                        && check_num(row.get("line"), 1).is_some()
+                                        && check_num(row.get("column"), 1).is_some()
+                                        && check_rel_path(row.get("path"))
+                                }
                             })
                         })
                     })
@@ -1125,5 +1131,75 @@ pub(crate) fn validate_project_response(
         Ok(())
     } else {
         Err("protocol_mismatch")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_paths_follow_client_label_rules_for_unicode_whitespace() {
+        for name in [
+            "api-key\u{a0}=value.txt",
+            "secret\u{3000}=file",
+            "Token =.txt",
+        ] {
+            assert!(!check_rel_path(Some(&json!(name))), "{name}");
+        }
+        assert!(check_rel_path(Some(&json!("目录/token_store.rs"))));
+    }
+
+    #[test]
+    fn validate_lsp_rejects_cross_method_fields_and_invalid_severity() {
+        let target = SyncedCodeProject {
+            access: "code".into(),
+            ..Default::default()
+        };
+        let caps = ProjectCapabilities::pending(&target);
+        let diag_ok = json!({
+            "rows": [{ "line": 1, "column": 2, "severity": 1, "message": "warn" }],
+            "omitted": 0
+        });
+        let diag_args: Map<String, Value> =
+            serde_json::from_value(json!({ "method": "diagnostic", "path": "a.rs" })).unwrap();
+        assert!(validate_project_response(
+            "lsp",
+            &diag_args,
+            diag_ok.as_object().unwrap(),
+            &target,
+            Some(&caps)
+        )
+        .is_ok());
+
+        let diag_bad_sev = json!({
+            "rows": [{ "line": 1, "column": 2, "severity": "error", "message": "warn" }],
+            "omitted": 0
+        });
+        assert!(validate_project_response(
+            "lsp",
+            &diag_args,
+            diag_bad_sev.as_object().unwrap(),
+            &target,
+            Some(&caps)
+        )
+        .is_err());
+
+        let def_args: Map<String, Value> = serde_json::from_value(
+            json!({ "method": "definition", "path": "a.rs", "line": 1, "column": 1 }),
+        )
+        .unwrap();
+        let def_extra = json!({
+            "rows": [{ "line": 1, "column": 2, "path": "b.rs", "severity": 1 }],
+            "omitted": 0
+        });
+        assert!(validate_project_response(
+            "lsp",
+            &def_args,
+            def_extra.as_object().unwrap(),
+            &target,
+            Some(&caps)
+        )
+        .is_err());
     }
 }

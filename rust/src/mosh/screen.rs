@@ -200,4 +200,64 @@ mod tests {
         assert!(recovered.windows(3).any(|part| part == b"old"));
         assert!(recovered.ends_with(b"latest"));
     }
+
+    #[test]
+    fn alt_screen_mode_survives_branch_recovery_and_history_checkpoint() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::{Config, Term, TermMode};
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let mut s = Screen::new(80, 24);
+        let mut live = Term::new(Config::default(), &Dimensions::new(80, 24), VoidListener);
+        let mut parser: Processor = Processor::new();
+
+        // State 1 enters alternate screen with origin & insert modes enabled;
+        // state 2 exits alternate screen on an unconfirmed branch;
+        // state 3 branches from state 1 and must re-enter ?1049h BEFORE painting.
+        let s1 = s
+            .accept(patch(0, 1, b"\x1b[?1049h\x1b[?6h\x1b[4halt-base"))
+            .unwrap();
+        parser.advance(&mut live, &s1);
+        let s2 = s.accept(patch(1, 2, b"\x1b[?1049lleft-alt")).unwrap();
+        parser.advance(&mut live, &s2);
+        assert!(!live.mode().contains(TermMode::ALT_SCREEN));
+
+        let recovered = s.accept(patch(1, 3, b"!")).unwrap();
+        parser.advance(&mut live, &recovered);
+        assert!(live.mode().contains(TermMode::ALT_SCREEN));
+        assert!(live.mode().contains(TermMode::ORIGIN));
+        assert!(live.mode().contains(TermMode::INSERT));
+        let rendered: String = (0..9).map(|c| live.grid()[Line(0)][Column(c)].c).collect();
+        assert_eq!(rendered, "alt-base!");
+
+        // Trigger a checkpoint (depth >= MAX_EDITS) while in ALT_SCREEN, then
+        // diverge from the checkpointed state and verify ALT_SCREEN survives.
+        let mut current = 3u64;
+        for _ in s.states[&current].depth..MAX_EDITS {
+            let next = current + 1;
+            let bytes = s.accept(patch(current, next, b".")).unwrap();
+            parser.advance(&mut live, &bytes);
+            current = next;
+        }
+        assert_eq!(s.states[&current].depth, 0);
+        assert!(s.states[&current].parent.is_none());
+        let checkpoint_id = current;
+
+        let wrong_branch = s
+            .accept(patch(checkpoint_id, checkpoint_id + 1, b"\x1b[?1049lbye"))
+            .unwrap();
+        parser.advance(&mut live, &wrong_branch);
+        assert!(!live.mode().contains(TermMode::ALT_SCREEN));
+
+        let after_checkpoint_branch = s
+            .accept(patch(checkpoint_id, checkpoint_id + 2, b"ok"))
+            .unwrap();
+        parser.advance(&mut live, &after_checkpoint_branch);
+        assert!(live.mode().contains(TermMode::ALT_SCREEN));
+        assert!(live.mode().contains(TermMode::ORIGIN));
+        assert!(live.mode().contains(TermMode::INSERT));
+        let rendered: String = (0..9).map(|c| live.grid()[Line(0)][Column(c)].c).collect();
+        assert_eq!(rendered, "alt-base!");
+    }
 }

@@ -116,6 +116,35 @@ pub(crate) struct OpsMcpManager {
     next_exec_seq: AtomicU64,
 }
 
+struct CancelWatchGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CancelWatchGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn link_client_cancel(
+    base: &CancellationToken,
+    client_session: Option<&McpSessionHandle>,
+) -> (CancellationToken, Option<CancelWatchGuard>) {
+    let Some(cs) = client_session else {
+        return (base.clone(), None);
+    };
+    let c = base.child_token();
+    let cs_tok = cs.cancelled();
+    let c_watch = c.clone();
+    let guard = CancelWatchGuard(Some(tokio::spawn(async move {
+        tokio::select! {
+            _ = cs_tok.cancelled() => c_watch.cancel(),
+            _ = c_watch.cancelled() => {}
+        }
+    })));
+    (c, Some(guard))
+}
+
 impl OpsMcpManager {
     pub(crate) fn new(hub: Weak<DaemonHub>, http: Arc<McpHttpServer>) -> Arc<Self> {
         Arc::new(Self {
@@ -145,23 +174,7 @@ impl OpsMcpManager {
         remote_code_enabled: Option<bool>,
     ) -> Result<Value> {
         let _op = self.op_lock.lock().await;
-        if let Some(mode) = access_mode {
-            let mut rt = self.runtime.write().await;
-            rt.access_mode = normalize_access_mode(&mode);
-        }
-        if let Some(rc) = remote_code_enabled {
-            let mut rt = self.runtime.write().await;
-            rt.remote_code_enabled = rc;
-        }
-        if let Some(hub) = self.hub() {
-            let mut updates = HashMap::new();
-            updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token.clone()));
-            let mut state = hub.state.write().await;
-            state.secrets.apply_updates(updates);
-            state.services.mcp_configured = true;
-            state.services.mcp_port = port;
-        }
-
+        let next_mode = access_mode.map(|m| normalize_access_mode(&m));
         let prev_route = {
             let mut rt = self.runtime.write().await;
             rt.status_error = None;
@@ -188,17 +201,31 @@ impl OpsMcpManager {
 
         match self
             .http
-            .register_route(port, token, delegate, on_count)
+            .register_route(port, token.clone(), delegate, on_count)
             .await
         {
             Ok(route) => {
                 let bound = route.port();
                 {
                     let mut rt = self.runtime.write().await;
+                    if let Some(mode) = next_mode {
+                        rt.access_mode = mode;
+                    }
+                    if let Some(rc) = remote_code_enabled {
+                        rt.remote_code_enabled = rc;
+                    }
                     rt.port = bound;
                     rt.active_clients = 0;
                     rt.status_error = None;
                     rt.route = Some(route);
+                }
+                if let Some(hub) = self.hub() {
+                    let mut updates = HashMap::new();
+                    updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token));
+                    let mut state = hub.state.write().await;
+                    state.secrets.apply_updates(updates);
+                    state.services.mcp_configured = true;
+                    state.services.mcp_port = bound;
                 }
                 self.sync_services_and_emit(true).await;
                 Ok(self.status_snapshot().await)
@@ -907,18 +934,8 @@ impl OpsMcpManager {
                 ResolvedSessionTarget::Daemon { session, label } => {
                     let target_label = Some(label);
                     let (exec_id, exec_cancel) = self.register_cancel().await;
-                    let combined_cancel = if let Some(cs) = &client_session {
-                        let c = exec_cancel.child_token();
-                        let cs_tok = cs.cancelled();
-                        let c_watch = c.clone();
-                        tokio::spawn(async move {
-                            cs_tok.cancelled().await;
-                            c_watch.cancel();
-                        });
-                        c
-                    } else {
-                        exec_cancel.clone()
-                    };
+                    let (combined_cancel, _watch_guard) =
+                        link_client_cancel(&exec_cancel, client_session.as_deref());
 
                     let data = execute_remote_code_tool(
                         &name,
@@ -1150,8 +1167,10 @@ impl OpsMcpManager {
             }
             ResolvedSessionTarget::Daemon { session, label } => {
                 let (exec_id, exec_cancel) = self.register_cancel().await;
+                let (combined_cancel, _watch_guard) =
+                    link_client_cancel(&exec_cancel, client_session.as_deref());
                 let (r, note, st) = self
-                    .execute_ops_on_daemon_session(&name, &args_map, &session, &exec_cancel)
+                    .execute_ops_on_daemon_session(&name, &args_map, &session, &combined_cancel)
                     .await;
                 self.unregister_cancel(exec_id).await;
                 (Some(label), r, note, st)
@@ -1481,10 +1500,26 @@ impl OpsMcpManager {
     async fn forward_to_ui(
         &self,
         tool: &str,
-        arguments: Value,
-        _session_id: Option<String>,
-        _client_session: Option<Arc<McpSessionHandle>>,
+        mut arguments: Value,
+        session_id: Option<String>,
+        client_session: Option<Arc<McpSessionHandle>>,
     ) -> McpToolResult {
+        if client_session.as_ref().is_some_and(|s| !s.is_active()) {
+            return McpToolResult {
+                text: "MCP session closed.".into(),
+                is_error: true,
+                structured_content: None,
+            };
+        }
+        if let (Some(sid), Some(obj)) = (session_id, arguments.as_object_mut()) {
+            let has_sid = obj
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_sid {
+                obj.insert("session_id".into(), Value::String(sid));
+            }
+        }
         let Some(hub) = self.hub() else {
             return McpToolResult {
                 text: "Daemon unavailable.".into(),
@@ -1496,18 +1531,32 @@ impl OpsMcpManager {
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .map_or(35, |t| t.saturating_add(15).clamp(20, 620));
-        match hub
-            .call_ui_callback(
-                "ui.mcp_ops_call",
-                json!({
-                    "tool": tool,
-                    "arguments": arguments,
-                }),
-                false,
-                Duration::from_secs(timeout_secs),
-            )
-            .await
-        {
+        let call_fut = hub.call_ui_callback(
+            "ui.mcp_ops_call",
+            json!({
+                "tool": tool,
+                "arguments": arguments,
+            }),
+            false,
+            Duration::from_secs(timeout_secs),
+        );
+        let outcome = if let Some(cs) = client_session {
+            let cs_tok = cs.cancelled();
+            tokio::select! {
+                biased;
+                _ = cs_tok.cancelled() => {
+                    return McpToolResult {
+                        text: "MCP session closed.".into(),
+                        is_error: true,
+                        structured_content: None,
+                    };
+                }
+                res = call_fut => res,
+            }
+        } else {
+            call_fut.await
+        };
+        match outcome {
             Ok(val) => McpToolResult {
                 text: val
                     .get("text")
@@ -2784,6 +2833,104 @@ mod tests {
         assert_eq!(snap2["auditLogs"].as_array().unwrap().len(), 4);
         assert_eq!(snap2["auditLogs"][0]["status"], "denied");
 
+        // Failed start on an invalid/zero-len token must not persist token/settings or overwrite port.
+        let before_port = snap2["port"].as_u64().unwrap() as u16;
+        assert!(mgr
+            .start(0, "".into(), Some("fullAccess".into()), Some(false))
+            .await
+            .is_err());
+        let snap3 = mgr.status_snapshot().await;
+        assert_eq!(snap3["accessMode"], "readOnly");
+        assert_eq!(snap3["remoteCodeEnabled"], true);
+        assert_eq!(snap3["port"].as_u64().unwrap() as u16, before_port);
+        assert_eq!(
+            hub.state.read().await.secrets.get(OPS_TOKEN_SECRET_KEY),
+            Some("tok-1")
+        );
+
+        // forward_to_ui injects resolved UI session_id even when caller omits it on remote code tools.
+        let fwd = mgr
+            .forward_to_ui(
+                "read_remote_code",
+                json!({ "path": "Cargo.toml" }),
+                Some("s1".into()),
+                None,
+            )
+            .await;
+        assert!(fwd.is_error);
+
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forward_to_ui_injects_session_id_into_callback_arguments() {
+        use crate::daemon::ipc_client::IpcClient;
+        use crate::daemon::ipc_server::serve_ipc;
+        use crate::daemon::paths::DaemonPaths;
+        use crate::daemon::protocol::{ClientRole, IpcMessage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ops_fwd");
+        let paths = DaemonPaths {
+            runtime_dir: dir.clone(),
+            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
+            token_file: dir.join("daemon.token"),
+            lock_file: dir.join("daemon.lock"),
+        };
+        let _lock = paths.acquire_lock().unwrap();
+        let token = paths.write_auth_token().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let server_task = tokio::spawn({
+            let hub = hub.clone();
+            let paths = paths.clone();
+            let token = token.clone();
+            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let (ui, mut rx_ui) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+            .await
+            .unwrap();
+        ui.request("ui.attach", json!({})).await.unwrap();
+
+        let mgr = hub.ops_mcp.clone();
+        let call_task = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                mgr.forward_to_ui(
+                    "read_remote_code",
+                    json!({ "path": "Cargo.toml" }),
+                    Some("s-ui-1".into()),
+                    None,
+                )
+                .await
+            }
+        });
+
+        let (cb_id, cb_params) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_ui.recv().await {
+                    Some(IpcMessage::Callback { id, params, .. }) => break (id, params),
+                    Some(_) => continue,
+                    None => panic!("ui disconnected"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cb_params["tool"], "read_remote_code");
+        assert_eq!(cb_params["arguments"]["session_id"], "s-ui-1");
+
+        ui.reply_callback(cb_id, Some(json!({ "text": "ok", "isError": false })), None)
+            .await
+            .unwrap();
+        let res = call_task.await.unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.text, "ok");
+
+        let _ = ui.request("daemon.shutdown", json!({})).await;
+        let _ = server_task.await;
+        paths.cleanup_runtime_files();
     }
 }

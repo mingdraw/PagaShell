@@ -105,21 +105,31 @@ fn main() -> ExitCode {
     }
 }
 
-struct ActiveResources {
-    #[cfg(target_os = "macos")]
+struct ActiveResources<D = DnsUndo, R = RouteUndo> {
     proxy_exceptions: bool,
-    undo_dns: Option<DnsUndo>,
-    undo_routes: Option<RouteUndo>,
+    undo_dns: Option<D>,
+    undo_routes: Option<R>,
     stack: Option<StackHandle>,
     device: Option<std::sync::Arc<tun_rs::AsyncDevice>>,
     darwin_owner_file: Option<String>,
     _lock: Option<NetworkLock>,
 }
 
-impl ActiveResources {
+struct CancelOnDrop {
+    run: CancellationToken,
+    reader: CancellationToken,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.run.cancel();
+        self.reader.cancel();
+    }
+}
+
+impl<D, R> ActiveResources<D, R> {
     fn new() -> Self {
         Self {
-            #[cfg(target_os = "macos")]
             proxy_exceptions: false,
             undo_dns: None,
             undo_routes: None,
@@ -130,34 +140,75 @@ impl ActiveResources {
         }
     }
 
+    async fn rollback_with<FE, FutE>(
+        &mut self,
+        clear_exceptions: FE,
+        mut run_dns_undo: impl for<'a> FnMut(&'a D) -> futures_util::future::BoxFuture<'a, Result<()>>,
+        mut run_route_undo: impl for<'a> FnMut(&'a R) -> futures_util::future::BoxFuture<'a, Result<()>>,
+    ) -> Result<()>
+    where
+        FE: FnOnce() -> FutE,
+        FutE: std::future::Future<Output = Result<()>>,
+    {
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut record = |err: anyhow::Error| {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        };
+
+        if self.proxy_exceptions {
+            match clear_exceptions().await {
+                Ok(()) => self.proxy_exceptions = false,
+                Err(err) => record(err),
+            }
+        }
+        if let Some(dns) = self.undo_dns.as_ref() {
+            match run_dns_undo(dns).await {
+                Ok(()) => self.undo_dns = None,
+                Err(err) => record(err),
+            }
+        }
+        if let Some(routes) = self.undo_routes.as_ref() {
+            match run_route_undo(routes).await {
+                Ok(()) => self.undo_routes = None,
+                Err(err) => record(err),
+            }
+        }
+        if let Some(handle) = self.stack.take() {
+            handle.shutdown().await;
+        }
+        self.device = None;
+        if let Some(owner_file) = self.darwin_owner_file.as_ref() {
+            match fs::remove_file(owner_file) {
+                Ok(()) => self.darwin_owner_file = None,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.darwin_owner_file = None
+                }
+                Err(err) => record(err.into()),
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl ActiveResources {
     async fn rollback(&mut self) -> Result<()> {
         let limit = Duration::from_secs(10);
         #[cfg(target_os = "macos")]
-        if self.proxy_exceptions {
-            mac_proxy::clear_exceptions().await?;
-            self.proxy_exceptions = false;
-        }
-        if let Some(undo_dns) = &self.undo_dns {
-            undo_dns.undo(limit).await?;
-            self.undo_dns = None;
-        }
-        if let Some(undo_routes) = &self.undo_routes {
-            undo_routes.undo(limit).await?;
-            self.undo_routes = None;
-        }
-        if let Some(stack) = self.stack.take() {
-            stack.shutdown().await;
-        }
-        self.device = None;
-        if let Some(owner_file) = &self.darwin_owner_file {
-            if let Err(err) = fs::remove_file(owner_file) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(err.into());
-                }
-            }
-            self.darwin_owner_file = None;
-        }
-        Ok(())
+        let clear_exceptions = || mac_proxy::clear_exceptions();
+        #[cfg(not(target_os = "macos"))]
+        let clear_exceptions = || async { Ok(()) };
+
+        self.rollback_with(
+            clear_exceptions,
+            |undo_dns| Box::pin(undo_dns.undo(limit)),
+            |undo_routes| Box::pin(undo_routes.undo(limit)),
+        )
+        .await
     }
 }
 
@@ -244,6 +295,11 @@ async fn run_connection(
     }
 
     let run_cancel = signal_cancel.child_token();
+    let reader_cancel = CancellationToken::new();
+    let _cancel_on_exit = CancelOnDrop {
+        run: run_cancel.clone(),
+        reader: reader_cancel.clone(),
+    };
 
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCmd>(8);
@@ -254,12 +310,18 @@ async fn run_connection(
     let disconnected = CancellationToken::new();
     {
         let run_cancel = run_cancel.clone();
+        let reader_cancel = reader_cancel.clone();
         let disconnected = disconnected.clone();
         tokio::spawn(async move {
             let mut line = String::new();
             loop {
                 line.clear();
-                match read_bounded_line(&mut reader, &mut line, 1 << 20).await {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    res = read_bounded_line(&mut reader, &mut line, 1 << 20) => res,
+                };
+                match read_res {
                     Ok(true) => {
                         let trimmed = line.trim_end_matches(['\r', '\n']);
                         if trimmed == "stop" {
@@ -301,10 +363,17 @@ async fn run_connection(
         return Ok(());
     }
     if result == "ready" {
+        let plane_cancel = active.as_ref().map(|s| s.plane.cancel.clone());
         while !run_cancel.is_cancelled() {
             tokio::select! {
                 biased;
                 _ = run_cancel.cancelled() => break,
+                _ = async {
+                    match plane_cancel.as_ref() {
+                        Some(c) => c.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => break,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(ControlCmd::Reconfigure(raw)) => {
                         let reply = if let Some(state) = active.as_mut() {
@@ -548,8 +617,8 @@ async fn start_adapter(
     };
     resources.stack = Some(stack);
 
-    let (route_undo, route_res) = platform::configure_routes(&iface, &routes, rem()).await;
-    resources.undo_routes = Some(route_undo);
+    let route_res =
+        platform::configure_routes(&iface, &routes, rem(), &mut resources.undo_routes).await;
     if let Err(err) = route_res {
         eprintln!("start_adapter: configure_routes conflict: {err}");
         return "conflict";
@@ -571,9 +640,15 @@ async fn start_adapter(
     }
 
     if plan.has_dns() {
-        let (dns_undo, dns_res) =
-            platform::configure_dns(plan, &probe, &iface, addresses.dns, rem()).await;
-        resources.undo_dns = dns_undo;
+        let dns_res = platform::configure_dns(
+            plan,
+            &probe,
+            &iface,
+            addresses.dns,
+            rem(),
+            &mut resources.undo_dns,
+        )
+        .await;
         if let Err(err) = dns_res {
             eprintln!("start_adapter: configure_dns failed: {err}");
             return "dns";
@@ -628,9 +703,10 @@ async fn restore_route_delta(
     limit: Duration,
 ) {
     if !removed.is_empty() {
-        let (restored_undo, _) = platform::configure_routes(iface, removed, limit).await;
-        if let Some(undo) = undo_routes.as_mut() {
-            undo.merge(restored_undo);
+        let mut restored_undo = None;
+        let _ = platform::configure_routes(iface, removed, limit, &mut restored_undo).await;
+        if let (Some(undo), Some(restored)) = (undo_routes.as_mut(), restored_undo) {
+            undo.merge(restored);
         }
     }
     if !added.is_empty() {
@@ -673,15 +749,20 @@ async fn reconfigure_adapter(
 
     let (to_add, to_remove) = route_delta(&active.applied_routes, &next_routes);
     if !to_add.is_empty() {
-        let (added_undo, res) = platform::configure_routes(&active.iface, &to_add, rem()).await;
+        let mut added_undo = None;
+        let res = platform::configure_routes(&active.iface, &to_add, rem(), &mut added_undo).await;
         if res.is_err() && !stop.is_cancelled() {
-            let _ = added_undo.undo(Duration::from_secs(8)).await;
+            if let Some(added) = added_undo {
+                let _ = added.undo(Duration::from_secs(8)).await;
+            }
             return Some("reconfigure-failed:conflict");
         }
-        if let Some(undo) = resources.undo_routes.as_mut() {
-            undo.merge(added_undo);
-        } else {
-            resources.undo_routes = Some(added_undo);
+        if let Some(added) = added_undo {
+            if let Some(undo) = resources.undo_routes.as_mut() {
+                undo.merge(added);
+            } else {
+                resources.undo_routes = Some(added);
+            }
         }
     }
     if stop.is_cancelled() {
@@ -765,15 +846,15 @@ async fn reconfigure_adapter(
             {
                 Some("reconfigure-failed:conflict")
             } else {
-                let (dns_undo, dns_res) = platform::configure_dns(
+                let dns_res = platform::configure_dns(
                     &next_plan,
                     &probe,
                     &active.iface,
                     active.addresses.dns,
                     rem(),
+                    &mut resources.undo_dns,
                 )
                 .await;
-                resources.undo_dns = dns_undo;
                 if stop.is_cancelled() {
                     return None;
                 }
@@ -808,15 +889,15 @@ async fn reconfigure_adapter(
             }
             if active.plan.has_dns() {
                 let old_probe = active.plan.probe_domain();
-                let (restored_dns, _) = platform::configure_dns(
+                let _ = platform::configure_dns(
                     &active.plan,
                     &old_probe,
                     &active.iface,
                     active.addresses.dns,
                     Duration::from_secs(8),
+                    &mut resources.undo_dns,
                 )
                 .await;
-                resources.undo_dns = restored_dns;
             }
         }
         restore_route_delta(
@@ -1094,5 +1175,130 @@ mod tests {
             },
         };
         assert!(dns.answer_query(&query, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn rollback_runs_all_cleanup_steps_after_errors_and_returns_first_error() {
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct NoopDirect;
+        impl crate::packet::DirectTransport for NoopDirect {
+            fn dial_tcp(
+                &self,
+                _target: SocketAddr,
+            ) -> futures_util::future::BoxFuture<'static, Result<crate::packet::BoxStream>>
+            {
+                Box::pin(async { bail!("unused") })
+            }
+
+            fn dial_udp(
+                &self,
+                _target: SocketAddr,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                Result<Arc<dyn crate::packet::DatagramConn>>,
+            > {
+                Box::pin(async { bail!("unused") })
+            }
+        }
+
+        let plane = PacketPlane::new(Plan::default(), ADDRESS_SETS[0], Arc::new(NoopDirect));
+        let (_to_plane_tx, to_plane_rx) = mpsc::channel(4);
+        let (from_plane_tx, _from_plane_rx) = mpsc::channel(4);
+        let stack = Some(
+            plane
+                .clone()
+                .attach_channels(to_plane_rx, from_plane_tx)
+                .unwrap(),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner_path = dir.path().join("tun.owner");
+        fs::write(&owner_path, "utun99\n198.19.252.1").unwrap();
+
+        let mut resources = ActiveResources::<(), ()> {
+            proxy_exceptions: true,
+            undo_dns: Some(()),
+            undo_routes: Some(()),
+            stack,
+            device: None,
+            darwin_owner_file: Some(owner_path.to_string_lossy().into_owned()),
+            _lock: None,
+        };
+
+        let dns_calls = AtomicUsize::new(0);
+        let route_calls = AtomicUsize::new(0);
+        let cleared_proxy = AtomicBool::new(false);
+
+        let first_err = resources
+            .rollback_with(
+                || async {
+                    cleared_proxy.store(true, Ordering::SeqCst);
+                    bail!("proxy clear failed")
+                },
+                |()| {
+                    let n = dns_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if n == 0 {
+                            bail!("dns undo failed")
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                |()| {
+                    route_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(first_err.to_string(), "proxy clear failed");
+        assert!(cleared_proxy.load(Ordering::SeqCst));
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(route_calls.load(Ordering::SeqCst), 1);
+        assert!(plane.cancel.is_cancelled(), "stack must still shut down");
+        assert!(resources.stack.is_none());
+        assert!(
+            !owner_path.exists(),
+            "darwin_owner_file must still be removed"
+        );
+        assert!(resources.darwin_owner_file.is_none());
+        assert!(
+            resources.proxy_exceptions,
+            "failed proxy clear remains armed for retry"
+        );
+        assert!(
+            resources.undo_dns.is_some(),
+            "failed dns undo remains armed for retry"
+        );
+        assert!(
+            resources.undo_routes.is_none(),
+            "succeeded route undo is cleared"
+        );
+
+        // Retry only re-runs the steps that previously failed.
+        resources
+            .rollback_with(
+                || async { Ok(()) },
+                |()| {
+                    dns_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+                |()| {
+                    route_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!resources.proxy_exceptions);
+        assert!(resources.undo_dns.is_none());
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(route_calls.load(Ordering::SeqCst), 1);
     }
 }

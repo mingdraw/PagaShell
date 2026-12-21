@@ -818,17 +818,16 @@ fn file_command(script: &str, arguments: &[&str], sudo: bool) -> String {
         .map(|s| shell_word(s))
         .collect::<Vec<_>>()
         .join(" ");
-    let command = format!(
-        "/bin/sh -c {} pagashell {} {args}",
-        shell_word(&script),
-        u8::from(sudo)
-    );
     if sudo {
+        // Isolate inner script exit status 1 from sudo -n's own exit 1 (auth required).
+        let wrapped =
+            format!("( {script}\n); _rc=$?; [ \"$_rc\" -ne 1 ] || exit 74; exit \"$_rc\"");
+        let command = format!("/bin/sh -c {} pagashell 1 {args}", shell_word(&wrapped));
         format!(
             "if [ \"$(/usr/bin/id -u)\" = 0 ]; then {command}; else sudo -n -- {command}; rc=$?; [ \"$rc\" -ne 1 ] || exit 77; exit \"$rc\"; fi"
         )
     } else {
-        command
+        format!("/bin/sh -c {} pagashell 0 {args}", shell_word(&script))
     }
 }
 

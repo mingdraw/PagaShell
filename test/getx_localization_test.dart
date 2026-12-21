@@ -43,9 +43,13 @@ void main() {
     Get.addTranslations(AppTranslations().keys);
     Get.locale = AppTranslations.englishLocale;
     expect('新建服务'.tr, 'New service');
+    expect('返回'.tr, 'Back');
+    expect('复制失败，请手动复制'.tr, 'Could not copy. Copy manually.');
     expect('未提供英文译文的词条'.tr, '未提供英文译文的词条');
     Get.locale = AppTranslations.traditionalChineseLocale;
     expect('新建服务'.tr, '新增服務');
+    expect('返回'.tr, '返回');
+    expect('复制失败，请手动复制'.tr, '複製失敗，請手動複製');
     expect(
       AppTranslations.error('无法监听本地代理端口 1080'),
       '無法監聽本機代理連接埠 1080，請確認連接埠是否已被占用，或檢查權限',

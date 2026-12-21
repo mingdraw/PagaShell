@@ -130,9 +130,6 @@ class SettingsController extends GetxController {
   /// 当前已排队的显示偏好写入，用于退出或测试时等待落盘。
   Future<void> get sidebarSaved => _pendingSidebarSave;
 
-  /// 当前已排队的标签与色标配置写入，用于测试或退出时等待落盘。
-  Future<void> get hostLabelCatalogSaved => _pendingHostLabelCatalogSave;
-
   Future<List<String>> listSystemMonospaceFonts() =>
       _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
 

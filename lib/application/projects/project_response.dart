@@ -406,8 +406,13 @@ abstract final class ProjectResponse {
             _number(row['line'], 1) &&
                 _number(row['column'], 1) &&
                 (args['method'] == 'diagnostic'
-                    ? row['message'] is String
-                    : _path(row['path'])),
+                    ? row['message'] is String &&
+                          (row['severity'] == null ||
+                              _number(row['severity'])) &&
+                          row['path'] == null
+                    : _path(row['path']) &&
+                          row['message'] == null &&
+                          row['severity'] == null),
           );
         }
       default:

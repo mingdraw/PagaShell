@@ -62,7 +62,6 @@ class ForwardPort {
 
   static const loopbackBindHost = '127.0.0.1';
   static const anyBindHost = '0.0.0.0';
-  static const allowedBindHosts = [loopbackBindHost, anyBindHost];
 
   final ForwardPortDirection direction;
   final int listenPort;
@@ -74,7 +73,6 @@ class ForwardPort {
 
   bool get isLocal => direction.isLocal;
   bool get isRemote => direction.isRemote;
-  bool get isWildcardBind => bindHost == anyBindHost;
 
   ForwardPort copyWith({
     ForwardPortDirection? direction,

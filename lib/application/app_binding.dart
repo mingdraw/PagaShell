@@ -107,11 +107,6 @@ class AppBinding extends Bindings {
         verify: password.verifyAppPassword,
       );
 
-  AppPasswordController bindAppPassword() =>
-      Get.isRegistered<AppPasswordController>()
-      ? Get.find<AppPasswordController>()
-      : Get.put(createAppPasswordController(), permanent: true);
-
   AppDatabase createDatabase() => AppDatabase();
 
   SecretStore createSecretStore() => (Platform.isMacOS || Platform.isWindows)
@@ -194,10 +189,13 @@ class AppBinding extends Bindings {
         rdpEngine: RustRdpEngine(
           preferences: settings.readRdpPreferences,
           bitmapCache: RdpBitmapCache(secretStore),
+          readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
         ),
         savedServices: hostRepository,
         moshAllowed: settings.experimentalMosh,
-        vncEngine: const RustVncEngine(),
+        vncEngine: RustVncEngine(
+          readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
+        ),
         knownHosts: knownHosts,
         transfers: transfers,
         systemProxy: systemProxy,
@@ -360,6 +358,7 @@ class AppBinding extends Bindings {
         knownHosts: knownHosts,
         daemon: daemon,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );
@@ -372,6 +371,7 @@ class AppBinding extends Bindings {
         daemon: daemon,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );
@@ -449,6 +449,7 @@ class AppBinding extends Bindings {
         knownHosts: knownHosts,
         serverFactory: LocalMcpServerFactory(),
         daemon: daemon,
+        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );
@@ -469,6 +470,7 @@ class AppBinding extends Bindings {
         daemon: daemon,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );

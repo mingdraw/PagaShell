@@ -133,7 +133,7 @@ impl SplitDns {
 
     /// A `None` reply means this is an ordinary DNS request for the selected original
     /// resolver. Domain matches never require that resolver to know the private name.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn answer(&self, packet: &[u8], synthetic: bool) -> Option<Vec<u8>> {
         let query = parse_dns_query(packet)?;
         self.answer_query(&query, synthetic)
@@ -146,16 +146,14 @@ impl SplitDns {
             .to_ascii_lowercase()
             .trim_end_matches('.')
             .to_string();
-        let (control, matched) = {
+        let matched = {
             let plan = self.plan.read().expect("dns plan lock");
             let control = plan
                 .control_hosts
                 .iter()
                 .any(|value| value.trim_end_matches('.').eq_ignore_ascii_case(&host));
-            let matched = !control && (host == plan.probe_domain() || plan.matches_name(&host));
-            (control, matched)
+            !control && (host == plan.probe_domain() || plan.matches_name(&host))
         };
-        let _ = control;
         if !synthetic && !matched {
             return None;
         }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
@@ -121,5 +123,31 @@ void main() {
     ];
     expect(badgeStates, [false, true, false]);
     await tray.dispose();
+  });
+
+  test('initialize 与 dispose 并发时等待初始化完成再执行原生销毁', () async {
+    final initStarted = Completer<void>();
+    final finishInit = Completer<void>();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          if (call.method == 'initialize') {
+            if (!initStarted.isCompleted) initStarted.complete();
+            await finishInit.future;
+          }
+          return null;
+        });
+
+    final tray = NativeSystemTray(channel: channel);
+    final initFuture = tray.initialize();
+    await initStarted.future;
+
+    final disposeFuture = tray.dispose();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.map((c) => c.method), ['initialize']);
+
+    finishInit.complete();
+    await [initFuture, disposeFuture].wait;
+    expect(calls.map((c) => c.method), ['initialize', 'dispose']);
   });
 }

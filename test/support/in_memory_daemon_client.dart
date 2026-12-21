@@ -113,9 +113,13 @@ class InMemoryDaemonClient implements DaemonClient {
     connected = false;
   }
 
+  @override
   Future<void> dispose() async {
-    await disconnect();
-    await _events.close();
-    await _callbacks.close();
+    try {
+      await disconnect();
+    } finally {
+      await _events.close();
+      await _callbacks.close();
+    }
   }
 }

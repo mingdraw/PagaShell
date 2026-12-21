@@ -1232,6 +1232,86 @@ async fn exec_replace(
     }))
 }
 
+fn apply_remote_code_edits(
+    before: &str,
+    content: Option<&str>,
+    edits: Option<&[Value]>,
+) -> Result<(String, usize), String> {
+    let crlf = before.contains("\r\n") && !has_bare_lf(before);
+    let eol = |v: &str| -> String {
+        if crlf {
+            v.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            v.to_owned()
+        }
+    };
+    let bom = before.starts_with('\u{feff}');
+    let mut updated = match content {
+        None => before.strip_prefix('\u{feff}').unwrap_or(before).to_owned(),
+        Some(c) => eol(c),
+    };
+    let mut replacements = 0usize;
+    if let Some(edits_arr) = edits {
+        for edit in edits_arr {
+            let e = edit.as_object().ok_or_else(|| "invalid_edit".to_owned())?;
+            let from = eol(e
+                .get("oldText")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_edit".to_owned())?);
+            if from.is_empty() {
+                return Err("invalid_edit".into());
+            }
+            let to = eol(e
+                .get("newText")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_edit".to_owned())?);
+            let all = e.get("replace_all") == Some(&Value::Bool(true));
+            let Some(first) = updated.find(&from) else {
+                return Err("no_match".into());
+            };
+            let next = updated[first..]
+                .chars()
+                .next()
+                .map_or(updated.len(), |c| first + c.len_utf8());
+            let count = if all {
+                updated.matches(&from).take(10001).count()
+            } else if updated[next..].contains(&from) {
+                2
+            } else {
+                1
+            };
+            let expected_count = e
+                .get("expected_count")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            if count > 10000 || (!all && count != 1) || expected_count.is_some_and(|ec| ec != count)
+            {
+                return Err("unexpected_match_count".into());
+            }
+            if updated.len() as isize + (count as isize) * (to.len() as isize - from.len() as isize)
+                > MAX_FILE_BYTES as isize
+            {
+                return Err("tooLarge".into());
+            }
+            updated = if all {
+                updated.replace(&from, &to)
+            } else {
+                let mut s = updated;
+                s.replace_range(first..first + from.len(), &to);
+                s
+            };
+            replacements += count;
+        }
+    }
+    if bom && !updated.starts_with('\u{feff}') {
+        updated.insert(0, '\u{feff}');
+    }
+    if updated.len() > MAX_FILE_BYTES {
+        return Err("tooLarge".into());
+    }
+    Ok((updated, replacements))
+}
+
 async fn prepare_code_change(
     args: &Map<String, Value>,
     item: &Map<String, Value>,
@@ -1313,71 +1393,8 @@ async fn prepare_code_change(
     }
 
     let before = original.as_ref().map(|f| f.text.as_str()).unwrap_or("");
-    let crlf = before.contains("\r\n") && !has_bare_lf(before);
-    let eol = |v: &str| -> String {
-        if crlf {
-            v.replace("\r\n", "\n").replace('\n', "\r\n")
-        } else {
-            v.to_owned()
-        }
-    };
-    let bom = before.starts_with('\u{feff}');
-    let mut updated = match content {
-        None => before.strip_prefix('\u{feff}').unwrap_or(before).to_owned(),
-        Some(c) => eol(c),
-    };
-    let mut replacements = 0usize;
-    if let Some(edits_arr) = edits {
-        for edit in edits_arr {
-            let e = edit.as_object().ok_or_else(|| "invalid_edit".to_owned())?;
-            let from = eol(e
-                .get("oldText")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "invalid_edit".to_owned())?);
-            let to = eol(e
-                .get("newText")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "invalid_edit".to_owned())?);
-            let all = e.get("replace_all") == Some(&Value::Bool(true));
-            let Some(first) = updated.find(&from) else {
-                return Err("no_match".into());
-            };
-            let count = if all {
-                updated.matches(&from).take(10001).count()
-            } else if updated[first + 1..].contains(&from) {
-                2
-            } else {
-                1
-            };
-            let expected_count = e
-                .get("expected_count")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            if count > 10000 || (!all && count != 1) || expected_count.is_some_and(|ec| ec != count)
-            {
-                return Err("unexpected_match_count".into());
-            }
-            if updated.len() as isize + (count as isize) * (to.len() as isize - from.len() as isize)
-                > MAX_FILE_BYTES as isize
-            {
-                return Err("tooLarge".into());
-            }
-            updated = if all {
-                updated.replace(&from, &to)
-            } else {
-                let mut s = updated;
-                s.replace_range(first..first + from.len(), &to);
-                s
-            };
-            replacements += count;
-        }
-    }
-    if bom && !updated.starts_with('\u{feff}') {
-        updated.insert(0, '\u{feff}');
-    }
-    if updated.len() > MAX_FILE_BYTES {
-        return Err("tooLarge".into());
-    }
+    let (updated, replacements) =
+        apply_remote_code_edits(before, content, edits.map(Vec::as_slice))?;
     if has_ssh_control_characters(&updated.replace("\r\n", "\n"))
         || contains_sensitive_output(&updated)
     {
@@ -1702,5 +1719,32 @@ fn validate_remote_code_arguments(tool: &str, args: &Map<String, Value>) -> bool
                 })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn apply_remote_code_edits_handles_multibyte_utf8_boundaries() {
+        let before = "标题：旧内容\n结尾\n";
+        let edits = vec![json!({
+            "oldText": "旧内容",
+            "newText": "新内容",
+        })];
+        let (updated, count) = apply_remote_code_edits(before, None, Some(&edits)).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(updated, "标题：新内容\n结尾\n");
+
+        let dup_edits = vec![json!({
+            "oldText": "中中",
+            "newText": "甲",
+        })];
+        assert_eq!(
+            apply_remote_code_edits("中中中", None, Some(&dup_edits)).unwrap_err(),
+            "unexpected_match_count"
+        );
     }
 }

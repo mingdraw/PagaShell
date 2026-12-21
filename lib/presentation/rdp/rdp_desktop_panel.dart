@@ -90,6 +90,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   double _wheelDeltaY = 0;
   Offset _position = Offset.zero;
   bool _failed = false;
+  bool _disposed = false;
   AppLifecycleState _lifecycle =
       WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
   bool _framesPaused = false;
@@ -318,21 +319,24 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   );
 
   void _syncFrames() {
+    if (_disposed || !mounted) return;
     final paused = !widget.active || !_appResumed || !workspaceVisible;
     final release = !_appResumed || !workspaceVisible;
     if (paused == _framesPaused && release == _releaseRequested) return;
     _framesPaused = paused;
     _releaseRequested = release;
-    _visibilityWork = _visibilityWork.then(
-      (_) => _applyFrameVisibility(paused, release: release),
-    );
+    _visibilityWork = _visibilityWork
+        .then((_) => _applyFrameVisibility(paused, release: release))
+        .catchError((Object error, StackTrace _) {
+          if (!_disposed && mounted) _fail(error);
+        });
   }
 
   Future<void> _applyFrameVisibility(
     bool paused, {
     required bool release,
   }) async {
-    if (!mounted) return;
+    if (_disposed || !mounted) return;
     final session = widget.session;
     if (paused) {
       if (session case final RdpFrameVisibilitySession visibleSession) {
@@ -340,6 +344,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       }
       if (release && !_presentationReleased) {
         await _stopFrames();
+        if (_disposed || !mounted) return;
         _surface.suspend();
         final previous = _cursorState.value;
         _cursorState.value = const _CursorState();
@@ -347,6 +352,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         previous.nativeCursor?.release();
         if (session case final RdpPresentationSession presentation) {
           await presentation.suspendPresentation();
+          if (_disposed || !mounted) return;
         }
         _presentationReleased = true;
       } else if (!release && !_presentationReleased) {
@@ -356,6 +362,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       if (_presentationReleased) {
         if (session case final RdpPresentationSession presentation) {
           await presentation.resumePresentation();
+          if (_disposed || !mounted) return;
         }
         _presentationReleased = false;
         _bindFrames();
@@ -366,6 +373,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         visibleSession.setFramesVisible(true);
       }
     }
+    if (_disposed || !mounted) return;
     _syncNetworkStats();
     _syncClipboard();
   }
@@ -1253,6 +1261,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   @override
   void dispose() {
+    _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _windowsKeyboard.setEnabled(false);
     _resizeDebounce?.cancel();

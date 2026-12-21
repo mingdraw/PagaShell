@@ -180,20 +180,42 @@ impl AsyncWrite for BufferedStream {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct StackHandle {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl StackHandle {
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
         let wait_all = async {
-            for task in self.tasks {
+            for task in &mut self.tasks {
                 let _ = task.await;
             }
         };
-        let _ = timeout(Duration::from_secs(3), wait_all).await;
+        if timeout(Duration::from_secs(3), wait_all).await.is_err() {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+        self.tasks.clear();
+    }
+}
+
+impl Drop for StackHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -297,6 +319,7 @@ impl PacketPlane {
         let cancel_rx = self.cancel.clone();
         let dev_rx = device.clone();
         let tun_to_stack = tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_rx.clone());
             let mut buf = vec![0u8; 65536];
             loop {
                 let n = tokio::select! {
@@ -313,7 +336,12 @@ impl PacketPlane {
                         Err(_) => break,
                     }
                 };
-                match stack_sink.send(buf[..n].to_vec()).await {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.cancelled() => break,
+                    res = stack_sink.send(buf[..n].to_vec()) => res,
+                };
+                match send_res {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
                     Err(_) => break,
@@ -324,6 +352,7 @@ impl PacketPlane {
         let cancel_tx = self.cancel.clone();
         let dev_tx = device;
         let stack_to_tun = tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_tx.clone());
             loop {
                 let pkt = tokio::select! {
                     biased;
@@ -333,7 +362,12 @@ impl PacketPlane {
                         _ => break,
                     }
                 };
-                match send_packet(|| dev_tx.send(&pkt)).await {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = cancel_tx.cancelled() => break,
+                    res = send_packet(|| dev_tx.send(&pkt)) => res,
+                };
+                match send_res {
                     Ok(_) => {}
                     // Drop a single bad packet, never the entire device pump.
                     Err(err)
@@ -375,6 +409,7 @@ impl PacketPlane {
         let (mut stack_sink, mut stack_stream) = stack.split();
         let cancel_rx = self.cancel.clone();
         let chan_to_stack = tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_rx.clone());
             loop {
                 let pkt = tokio::select! {
                     biased;
@@ -384,7 +419,12 @@ impl PacketPlane {
                         None => break,
                     }
                 };
-                match stack_sink.send(pkt).await {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.cancelled() => break,
+                    res = stack_sink.send(pkt) => res,
+                };
+                match send_res {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => continue,
                     Err(_) => break,
@@ -394,6 +434,7 @@ impl PacketPlane {
 
         let cancel_tx = self.cancel.clone();
         let stack_to_chan = tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_tx.clone());
             loop {
                 let pkt = tokio::select! {
                     biased;
@@ -403,7 +444,12 @@ impl PacketPlane {
                         _ => break,
                     }
                 };
-                if tx.send(pkt).await.is_err() {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = cancel_tx.cancelled() => break,
+                    res = tx.send(pkt) => res,
+                };
+                if send_res.is_err() {
                     break;
                 }
             }
@@ -426,6 +472,7 @@ impl PacketPlane {
     ) -> StackHandle {
         let cancel_runner = self.cancel.clone();
         tasks.push(tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_runner.clone());
             tokio::select! {
                 biased;
                 _ = cancel_runner.cancelled() => {}
@@ -435,6 +482,7 @@ impl PacketPlane {
 
         let plane_tcp = self.clone();
         tasks.push(tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(plane_tcp.cancel.clone());
             loop {
                 let item = tokio::select! {
                     biased;
@@ -461,6 +509,7 @@ impl PacketPlane {
         let (udp_out_tx, mut udp_out_rx) = mpsc::channel::<UdpMsg>(512);
         let cancel_udp_tx = self.cancel.clone();
         tasks.push(tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(cancel_udp_tx.clone());
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -470,7 +519,12 @@ impl PacketPlane {
                         None => break,
                     }
                 };
-                match udp_sink.send(msg).await {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = cancel_udp_tx.cancelled() => break,
+                    res = udp_sink.send(msg) => res,
+                };
+                match send_res {
                     Ok(()) => {}
                     Err(err)
                         if matches!(
@@ -487,6 +541,7 @@ impl PacketPlane {
 
         let plane_udp = self.clone();
         tasks.push(tokio::spawn(async move {
+            let _cancel_on_exit = CancelOnDrop(plane_udp.cancel.clone());
             loop {
                 let item = tokio::select! {
                     biased;
@@ -2252,5 +2307,41 @@ mod tests {
         assert!(fake4.contains(&answer_ip));
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fatal_data_plane_exit_and_stack_drop_cancel_packet_plane() {
+        let direct = Arc::new(MockDirect {
+            tcp: None,
+            udp: None,
+        });
+
+        let plane1 = PacketPlane::new(Plan::default(), ADDRESS_SETS[0], direct.clone());
+        let (to_plane_tx, to_plane_rx) = mpsc::channel(8);
+        let (from_plane_tx, _from_plane_rx) = mpsc::channel(8);
+        let handle1 = plane1
+            .clone()
+            .attach_channels(to_plane_rx, from_plane_tx)
+            .unwrap();
+        assert!(!plane1.cancel.is_cancelled());
+        drop(to_plane_tx);
+        timeout(Duration::from_secs(1), plane1.cancel.cancelled())
+            .await
+            .expect("fatal channel close should cancel packet plane");
+        handle1.shutdown().await;
+
+        let plane2 = PacketPlane::new(Plan::default(), ADDRESS_SETS[0], direct);
+        let (_to_plane_tx, to_plane_rx2) = mpsc::channel(8);
+        let (from_plane_tx2, _from_plane_rx2) = mpsc::channel(8);
+        let handle2 = plane2
+            .clone()
+            .attach_channels(to_plane_rx2, from_plane_tx2)
+            .unwrap();
+        assert!(!plane2.cancel.is_cancelled());
+        drop(handle2);
+        assert!(
+            plane2.cancel.is_cancelled(),
+            "dropping StackHandle must cancel packet plane"
+        );
     }
 }

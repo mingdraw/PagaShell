@@ -251,7 +251,7 @@ fn contains_unsafe_project_text(value: &str) -> bool {
         let mut search_from = 0usize;
         while let Some(pos) = lower[search_from..].find(kw) {
             let after = &lower[search_from + pos + kw.len()..];
-            let trimmed = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let trimmed = after.trim_start();
             if trimmed.starts_with(':') || trimmed.starts_with('=') {
                 return true;
             }
@@ -414,12 +414,10 @@ impl SecretVault {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).map(|v| v.as_str())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }
@@ -475,7 +473,6 @@ impl DaemonState {
         self.ui_sessions = snapshot.ui_sessions;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn find_known_host(
         &self,
         protocol: &str,
@@ -490,7 +487,6 @@ impl DaemonState {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn record_known_host(&mut self, record: SyncedKnownHost) {
         let target = record.hostname.trim().to_ascii_lowercase();
         if !self.known_hosts.iter().any(|existing| {

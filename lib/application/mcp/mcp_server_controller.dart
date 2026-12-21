@@ -13,6 +13,7 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/vault/secret_store.dart';
 import '../ai/ai_settings_controller.dart';
 import '../ai/remote_code_tools.dart';
+import '../daemon/host_secret_callback.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
@@ -35,6 +36,7 @@ class McpServerController extends GetxController implements ProjectMcpHost {
     KnownHostRepository? knownHosts,
     this.autoStart = true,
     this._daemon,
+    this.handleResolveHostSecrets = true,
   }) : _hosts = hosts,
        _gateways = gateways,
        _identities = identities {
@@ -61,6 +63,7 @@ class McpServerController extends GetxController implements ProjectMcpHost {
   final McpServerFactory _serverFactory;
   final RemoteCodeTools? _remoteCode;
   final DaemonClient? _daemon;
+  final bool handleResolveHostSecrets;
   Worker? _codeWorker;
   final bool autoStart;
   late final McpToolExecutor _executor;
@@ -317,15 +320,37 @@ class McpServerController extends GetxController implements ProjectMcpHost {
 
   Future<void> setAccessMode(McpAccessMode mode) => _queue(() async {
     await _aiSettings.ready;
-    if (config.accessMode == mode) return;
-    await _aiSettings.saveMcpConfig(accessMode: mode);
+    final previousMode = config.accessMode;
+    if (previousMode == mode) return;
     if (_daemon case final daemon?) {
-      final status = await daemon.request('mcp.set_access_mode', {
-        'accessMode': mode.name,
-      });
-      if (!isClosed) _applyDaemonState(status);
+      try {
+        final status = await daemon.request('mcp.set_access_mode', {
+          'accessMode': mode.name,
+        });
+        try {
+          await _aiSettings.saveMcpConfig(accessMode: mode);
+        } on Object {
+          try {
+            final rolled = await daemon.request('mcp.set_access_mode', {
+              'accessMode': previousMode.name,
+            });
+            if (!isClosed) _applyDaemonState(rolled);
+          } on Object {
+            // Ignore rollback errors if daemon is already unavailable.
+          }
+          rethrow;
+        }
+        if (!isClosed) {
+          _applyDaemonState(status);
+          statusError.value = null;
+        }
+      } on DaemonException catch (error) {
+        if (!isClosed) statusError.value = error.message;
+        throw McpServerException(error.message);
+      }
       return;
     }
+    await _aiSettings.saveMcpConfig(accessMode: mode);
     _executor.invalidatePendingCodeRequests();
     _handle?.notifyToolsListChanged();
   });
@@ -437,15 +462,25 @@ class McpServerController extends GetxController implements ProjectMcpHost {
   Future<void> _shutdownHandle() async {
     if (_daemon case final daemon?) {
       final wasRunning = running.value;
-      if (!isClosed) {
-        running.value = false;
-        boundPort.value = null;
-        activeClients.value = 0;
-      }
       try {
         await daemon.request('mcp.stop');
+        if (!isClosed) {
+          running.value = false;
+          boundPort.value = null;
+          activeClients.value = 0;
+          statusError.value = null;
+        }
       } on DaemonException catch (error) {
-        if (wasRunning || error.code != 'daemon_disconnected') rethrow;
+        if (!wasRunning && error.code == 'daemon_disconnected') {
+          if (!isClosed) {
+            running.value = false;
+            boundPort.value = null;
+            activeClients.value = 0;
+          }
+          return;
+        }
+        if (!isClosed) statusError.value = error.message;
+        throw McpServerException(error.message);
       }
       return;
     }
@@ -520,25 +555,8 @@ class McpServerController extends GetxController implements ProjectMcpHost {
           );
         }
       case 'ui.resolve_host_secrets':
-        final hostId = callback.params['hostId'];
-        if (hostId is! String || hostId.isEmpty) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'invalid_params',
-            errorMessage: '缺少 hostId',
-          );
-          return;
-        }
-        try {
-          await resolveAndSyncHostSecrets(hostId);
-          await daemon.replyCallback(callback.id, result: const {'ok': true});
-        } on Object catch (error) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'resolve_secrets_failed',
-            errorMessage: error.toString(),
-          );
-        }
+        if (!handleResolveHostSecrets) return;
+        await replyHostSecrets(daemon, callback, resolveAndSyncHostSecrets);
     }
   }
 
@@ -564,7 +582,9 @@ class McpServerController extends GetxController implements ProjectMcpHost {
         }
       }
     }
-    await daemon.request('sync.secrets', {'entries': entries});
+    if (entries.isNotEmpty) {
+      await daemon.request('sync.secrets', {'entries': entries});
+    }
   }
 
   Future<void> _collectHostSecretEntries(

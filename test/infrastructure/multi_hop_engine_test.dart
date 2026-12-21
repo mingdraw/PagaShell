@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
+import 'package:pagashell/src/rust/api/agent_ops.dart' as agent_ops;
 import 'package:pagashell/src/rust/api/desktop.dart';
 import 'package:pagashell/src/rust/api/page.dart';
 import 'package:pagashell/src/rust/api/ssh.dart';
@@ -18,6 +20,7 @@ class _MultiHopRustApi extends RustLibApi {
   final disconnectedVnc = <int>[];
   final stoppedProxies = <int>[];
   Completer<void>? stallNextViaGateway;
+  Stream<agent_ops.SshExecEvent>? nextExecStream;
 
   @override
   Future<SshHandshake> crateApiSshSshHandshake({
@@ -82,6 +85,37 @@ class _MultiHopRustApi extends RustLibApi {
   }
 
   @override
+  Future<int> crateApiSshSshAuthenticateAgent({
+    required int sessionId,
+    required String expectedFingerprint,
+    required String username,
+    String? endpoint,
+    String? keyFingerprint,
+  }) async {
+    events.add('agentAuth($sessionId:$username:$endpoint)');
+    return sessionId;
+  }
+
+  @override
+  Stream<agent_ops.SshExecEvent> crateApiAgentOpsSshExecStream({
+    required int sessionId,
+    required int execId,
+    required String command,
+    required int timeoutSecs,
+  }) {
+    events.add('execStream($sessionId:$execId:$command)');
+    return nextExecStream ?? const Stream<agent_ops.SshExecEvent>.empty();
+  }
+
+  @override
+  Future<void> crateApiAgentOpsSshExecCancel({
+    required int sessionId,
+    required int execId,
+  }) async {
+    events.add('execCancel($sessionId:$execId)');
+  }
+
+  @override
   Future<void> crateApiSshSshDisconnect({required int sessionId}) async {
     disconnectedSsh.add(sessionId);
     events.add('sshDisconnect($sessionId)');
@@ -112,26 +146,6 @@ class _MultiHopRustApi extends RustLibApi {
       Completer<void>().future;
 
   @override
-  Future<DesktopHandshake> crateApiDesktopDesktopHandshake({
-    required String host,
-    required int port,
-    int? sshGatewayId,
-  }) async {
-    events.add('rdpHandshake(ssh=$sshGatewayId):$host:$port');
-    return const DesktopHandshake(sessionId: 800, fingerprint: 'rdp-fp');
-  }
-
-  @override
-  Future<DesktopHandshake> crateApiDesktopDesktopHandshakeViaPage({
-    required String host,
-    required int port,
-    required PageGateway gateway,
-  }) async {
-    events.add('rdpHandshakeViaPage(${gateway.clientId}):$host:$port');
-    return const DesktopHandshake(sessionId: 801, fingerprint: 'rdp-fp');
-  }
-
-  @override
   Future<DesktopWorkerStarted> crateApiDesktopDesktopWorkerOpen() async =>
       const DesktopWorkerStarted(sessionId: 800, processId: 1);
 
@@ -140,7 +154,10 @@ class _MultiHopRustApi extends RustLibApi {
     required int sessionId,
     required String host,
     required int port,
-  }) => crateApiDesktopDesktopHandshake(host: host, port: port);
+  }) async {
+    events.add('rdpHandshake(ssh=null):$host:$port');
+    return DesktopHandshake(sessionId: sessionId, fingerprint: 'rdp-fp');
+  }
 
   @override
   Future<DesktopHandshake> crateApiDesktopDesktopWorkerHandshakeViaPage({
@@ -148,11 +165,10 @@ class _MultiHopRustApi extends RustLibApi {
     required String host,
     required int port,
     required PageGateway gateway,
-  }) => crateApiDesktopDesktopHandshakeViaPage(
-    host: host,
-    port: port,
-    gateway: gateway,
-  );
+  }) async {
+    events.add('rdpHandshakeViaPage(${gateway.clientId}):$host:$port');
+    return DesktopHandshake(sessionId: sessionId, fingerprint: 'rdp-fp');
+  }
 
   @override
   Future<DesktopHandshake> crateApiDesktopDesktopWorkerHandshakeViaSsh({
@@ -160,11 +176,10 @@ class _MultiHopRustApi extends RustLibApi {
     required String host,
     required int port,
     required int sshGatewayId,
-  }) => crateApiDesktopDesktopHandshake(
-    host: host,
-    port: port,
-    sshGatewayId: sshGatewayId,
-  );
+  }) async {
+    events.add('rdpHandshake(ssh=$sshGatewayId):$host:$port');
+    return DesktopHandshake(sessionId: sessionId, fingerprint: 'rdp-fp');
+  }
 
   @override
   Future<void> crateApiDesktopDesktopAuthenticate({
@@ -189,21 +204,6 @@ class _MultiHopRustApi extends RustLibApi {
   }) async {
     disconnectedDesktop.add(sessionId);
     events.add('rdpDisconnect($sessionId)');
-  }
-
-  @override
-  Future<int> crateApiVncVncConnect({
-    required String host,
-    required int port,
-    required String username,
-    required String password,
-    int? sshGatewayId,
-    PageGateway? pageGateway,
-  }) async {
-    events.add(
-      'vncConnect(ssh=$sshGatewayId,page=${pageGateway?.clientId}):$host:$port',
-    );
-    return 900;
   }
 
   @override
@@ -691,6 +691,147 @@ void main() {
       await vnc.close();
       expect(api.disconnectedVnc, [900]);
       expect(api.disconnectedSsh, [104]);
+    });
+
+    test(
+      'RustRdpEngine 与 RustVncEngine 将 readAgentEndpoint 传入多跳 SSH 网关',
+      () async {
+        const jumpHost = Host(
+          id: 'jump-agent',
+          name: 'Agent Jump',
+          hostname: 'jump.agent.internal',
+          port: 2222,
+          username: 'jump-user',
+        );
+        const jump = SshGateway(
+          host: jumpHost,
+          credentials: SshCredentials.agent(),
+        );
+        const rdpHost = Host(
+          id: 'rdp-agent',
+          name: 'Win Agent',
+          hostname: 'win.internal',
+          port: 3389,
+          username: 'administrator',
+          serviceType: ServiceType.rdp,
+          gatewayId: 'jump-agent',
+        );
+        const vncHost = Host(
+          id: 'vnc-agent',
+          name: 'Mac Agent',
+          hostname: 'mac.internal',
+          port: 5900,
+          username: 'admin',
+          serviceType: ServiceType.vnc,
+          gatewayId: 'jump-agent',
+        );
+
+        final rdp =
+            await RustRdpEngine(readAgentEndpoint: () async => 'rdp-agent-sock')
+                .connectDesktop(
+                  rdpHost,
+                  _creds,
+                  gateway: jump,
+                  verifyHostKey: (_) async => true,
+                );
+        await rdp.close();
+
+        final vnc =
+            await RustVncEngine(readAgentEndpoint: () async => 'vnc-agent-sock')
+                .connectDesktop(
+                  vncHost,
+                  _creds,
+                  gateway: jump,
+                  verifyHostKey: (_) async => true,
+                );
+        await vnc.close();
+
+        expect(api.events, contains('agentAuth(101:jump-user:rdp-agent-sock)'));
+        expect(api.events, contains('agentAuth(102:jump-user:vnc-agent-sock)'));
+      },
+    );
+  });
+
+  group('RustSshEngine startExec', () {
+    late StreamController<agent_ops.SshExecEvent> execStream;
+    late SshEngineSession session;
+    late SshExecHandle handle;
+
+    Future<void> start() async {
+      execStream = StreamController<agent_ops.SshExecEvent>();
+      api.nextExecStream = execStream.stream;
+
+      const target = Host(
+        id: 'exec-host',
+        name: 'Exec',
+        hostname: 'exec.internal',
+        port: 22,
+        username: 'ops',
+      );
+      session = await const RustSshEngine().connect(
+        target,
+        _creds,
+        verifyHostKey: (_) async => true,
+      );
+      handle = (session as SshExecSource).startExec(
+        'sleep 30',
+        timeoutSecs: 30,
+      );
+    }
+
+    const started = agent_ops.SshExecEvent(
+      kind: 'started',
+      data: '',
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+    );
+
+    tearDown(() async {
+      await execStream.close();
+      await session.close();
+    });
+
+    test('提前取消等待注册，重复启动信号和取消请求只触发一次原生取消', () async {
+      await start();
+      final cancelled = handle.cancel();
+      expect(handle.cancel(), same(cancelled));
+      await Future<void>.delayed(Duration.zero);
+      expect(api.events.where((e) => e.startsWith('execCancel(')), isEmpty);
+      execStream.add(started);
+      execStream.add(started);
+      await cancelled.timeout(const Duration(milliseconds: 500));
+      await handle.events.drain<void>();
+
+      final command = api.events.singleWhere(
+        (e) => e.startsWith('execStream('),
+      );
+      final id = command.split(':')[1];
+      expect(api.events.where((e) => e.startsWith('execCancel(')), [
+        'execCancel(101:$id)',
+      ]);
+      expect(execStream.hasListener, isFalse);
+    });
+
+    testWidgets('原生启动信号丢失后取消仍会释放订阅', (tester) async {
+      await start();
+      final cancelled = handle.cancel();
+      await tester.pump(const Duration(seconds: 3));
+      await cancelled;
+      await handle.events.drain<void>();
+      expect(
+        api.events.where((e) => e.startsWith('execCancel(')),
+        hasLength(1),
+      );
+      expect(execStream.hasListener, isFalse);
+    });
+
+    test('未能注册就结束的命令无需发送原生取消', () async {
+      await start();
+      await execStream.close();
+      await handle.events.drain<void>();
+      await handle.cancel();
+      expect(api.events.where((e) => e.startsWith('execCancel(')), isEmpty);
     });
   });
 }

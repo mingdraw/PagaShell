@@ -314,5 +314,158 @@ void main() {
         expect(connectCalls, 0);
       },
     );
+
+    test('concurrent connect shares a handshake and waits for the previous disconnect', () async {
+      final streams = <StreamController<String>>[];
+      final closing = Completer<void>();
+      final client = RustDaemonClient(
+        connectStreamFn: () {
+          final frames = StreamController<String>();
+          streams.add(frames);
+          return frames.stream;
+        },
+        disconnectFn: () => closing.future,
+      );
+      addTearDown(() async {
+        if (!closing.isCompleted) closing.complete();
+        await client.dispose();
+        for (final frames in streams) {
+          await frames.close();
+        }
+      });
+      const hello =
+          '{"type":"hello_ok","pid":123,"version":1,"ui_already_attached":false}';
+      final first = client.connect();
+      final second = client.connect();
+      streams.single.add(hello);
+      final infos = await Future.wait([first, second])
+          .timeout(const Duration(seconds: 1));
+      expect(infos.map((h) => h.pid), [123, 123]);
+      final disconnect = client.disconnect();
+      final next = client.connect();
+      await Future<void>.delayed(Duration.zero);
+      expect(streams, hasLength(1));
+      closing.complete();
+      await disconnect;
+      await Future<void>.delayed(Duration.zero);
+      expect(streams, hasLength(2));
+      streams.last.add(hello);
+      expect((await next).pid, 123);
+    });
+
+    test(
+      'a failed synchronous stream open leaves no orphan handshake',
+      () async {
+        var attempts = 0;
+        final client = RustDaemonClient(
+          connectStreamFn: () {
+            attempts++;
+            throw StateError('stream open failed');
+          },
+          disconnectFn: () async {},
+        );
+        expect(await client.tryConnectExisting(), isNull);
+        expect(await client.tryConnectExisting(), isNull);
+        expect(attempts, 2);
+        await client.dispose();
+      },
+    );
+
+    test(
+      'disconnect during in-flight connect aborts handshake immediately',
+      () async {
+        const closeSentinel = Object();
+        final receivePort = ReceivePort();
+        addTearDown(receivePort.close);
+        final client = RustDaemonClient(
+          connectStreamFn: () => buildFrbLikeStream(receivePort, closeSentinel),
+          disconnectFn: () async {
+            receivePort.sendPort.send(closeSentinel);
+          },
+        );
+        addTearDown(client.dispose);
+
+        final connectFuture = expectLater(
+          client.connect().timeout(const Duration(milliseconds: 500)),
+          throwsA(
+            isA<DaemonException>().having(
+              (e) => e.code,
+              'code',
+              'daemon_disconnected',
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await client.disconnect().timeout(const Duration(milliseconds: 500));
+
+        await connectFuture;
+      },
+    );
+
+    test('dispose during onAlreadyAttached does not deadlock and rejects subsequent calls', () async {
+      const closeSentinel = Object();
+      final receivePort = ReceivePort();
+      addTearDown(receivePort.close);
+      final callbackDone = Completer<void>();
+
+      final client = RustDaemonClient(
+        ensureStartedFn: () async => 9004,
+        connectStreamFn: () {
+          receivePort.sendPort.send(
+            jsonEncode({
+              'type': 'hello_ok',
+              'pid': 9004,
+              'version': 1,
+              'ui_already_attached': true,
+            }),
+          );
+          return buildFrbLikeStream(receivePort, closeSentinel);
+        },
+        disconnectFn: () async {
+          receivePort.sendPort.send(closeSentinel);
+        },
+      );
+      addTearDown(client.dispose);
+
+      client.startAndConnectInBackground(
+        onAlreadyAttached: () async {
+          await client.dispose();
+          if (!callbackDone.isCompleted) callbackDone.complete();
+        },
+      );
+      await callbackDone.future.timeout(const Duration(milliseconds: 500));
+
+      expect(await client.tryConnectExisting(), isNull);
+      await expectLater(
+        client.connect(),
+        throwsA(
+          isA<DaemonException>().having(
+            (e) => e.code,
+            'code',
+            'daemon_disconnected',
+          ),
+        ),
+      );
+      await expectLater(
+        client.request('ui.attach'),
+        throwsA(
+          isA<DaemonException>().having(
+            (e) => e.code,
+            'code',
+            'daemon_disconnected',
+          ),
+        ),
+      );
+      await expectLater(
+        client.replyCallback(1, result: const {'ok': true}),
+        throwsA(
+          isA<DaemonException>().having(
+            (e) => e.code,
+            'code',
+            'daemon_disconnected',
+          ),
+        ),
+      );
+    });
   });
 }

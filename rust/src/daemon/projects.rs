@@ -38,6 +38,16 @@ const MAX_READ_CACHE_ENTRIES: usize = 12;
 const MAX_FRAME_BYTES: usize = 512 * 1024;
 const PROJECT_REVIEW_TIMEOUT: Duration = Duration::from_secs(120);
 
+struct CancelWatchGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CancelWatchGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub(crate) trait ProjectChannel: Send + Sync {
     fn exchange(&self, frame: String) -> BoxFuture<'static, Result<String, String>>;
     fn close(&self) -> BoxFuture<'static, ()>;
@@ -456,23 +466,22 @@ impl DaemonProjectClient {
         };
 
         self.check(None).await?;
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|_| "protocol_mismatch".to_owned())?;
-        let obj = parsed
-            .as_object()
-            .ok_or_else(|| "protocol_mismatch".to_owned())?;
+        let Ok(Value::Object(obj)) = serde_json::from_str(&raw) else {
+            self.disconnect_invalid_session().await;
+            return Err("protocol_mismatch".into());
+        };
         if obj.len() != 2 || obj.get("id").and_then(Value::as_u64) != Some(id) {
-            self.on_protocol_mismatch().await;
+            self.disconnect_invalid_session().await;
             return Err("protocol_mismatch".into());
         }
 
         if let Some(err_val) = obj.get("error") {
             let Some(code) = err_val.as_str() else {
-                self.on_protocol_mismatch().await;
+                self.disconnect_invalid_session().await;
                 return Err("protocol_mismatch".into());
             };
             if !is_safe_error_code(code) {
-                self.on_protocol_mismatch().await;
+                self.disconnect_invalid_session().await;
                 return Err("protocol_mismatch".into());
             }
             if matches!(
@@ -483,14 +492,16 @@ impl DaemonProjectClient {
                     | "config_unavailable"
                     | "unsafe_config"
                     | "invalid_config"
+                    | "absolute_config_required"
+                    | "home_unavailable"
             ) {
-                self.schedule_disconnect().await;
+                self.disconnect_invalid_session().await;
             }
             return Err(code.to_owned());
         }
 
         let Some(result_obj) = obj.get("result").and_then(Value::as_object) else {
-            self.on_protocol_mismatch().await;
+            self.disconnect_invalid_session().await;
             return Err("protocol_mismatch".into());
         };
         let grant_guard = self.caps.read().await;
@@ -501,26 +512,17 @@ impl DaemonProjectClient {
         };
         if validate_project_response(op, args, result_obj, &self.target, grant).is_err() {
             drop(grant_guard);
-            self.on_protocol_mismatch().await;
+            self.disconnect_invalid_session().await;
             return Err("protocol_mismatch".into());
         }
         Ok(result_obj.clone())
     }
 
-    async fn on_protocol_mismatch(&self) {
-        self.schedule_disconnect().await;
-    }
-
-    async fn schedule_disconnect(&self) {
-        self.close().await;
+    async fn disconnect_invalid_session(&self) {
         if let Some(mgr) = self.manager.upgrade() {
-            let pid = self.target.id.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    mgr.disconnect(&pid).await;
-                });
-            }
+            mgr.disconnect_matching(&self.target.id, Some(self)).await;
         }
+        self.close().await;
     }
 
     pub(crate) async fn call(
@@ -666,6 +668,22 @@ impl DaemonProjectClient {
                 {
                     return Err("invalid_arguments".into());
                 }
+                if method != "diagnostic" {
+                    if !args
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n >= 1)
+                    {
+                        return Err("invalid_line".into());
+                    }
+                    if !args
+                        .get("column")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n >= 1)
+                    {
+                        return Err("invalid_column".into());
+                    }
+                }
                 Ok((format!("{method} · {path}"), None))
             }
             _ => Err("access_denied".into()),
@@ -689,14 +707,16 @@ impl DaemonProjectClient {
         let seq = self.review_seq.fetch_add(1, Ordering::Relaxed);
         let review_id = format!("{}-{seq}", self.target.id);
         let cancel = self.cancelled.child_token();
-        if let Some(cs) = &client_session {
+        let _cs_watch = client_session.as_ref().map(|cs| {
             let cs_tok = cs.cancelled();
             let c_watch = cancel.clone();
-            tokio::spawn(async move {
-                cs_tok.cancelled().await;
-                c_watch.cancel();
-            });
-        }
+            CancelWatchGuard(Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = cs_tok.cancelled() => c_watch.cancel(),
+                    _ = c_watch.cancelled() => {}
+                }
+            })))
+        });
 
         {
             let mut guard = self.active_review.lock().await;
@@ -1039,6 +1059,7 @@ pub(crate) struct ProjectsManager {
     http: Arc<McpHttpServer>,
     transport: Arc<dyn ProjectTransport>,
     review_gate: Arc<Mutex<()>>,
+    mcp_op_lock: Mutex<()>,
     inner: RwLock<ProjectsInner>,
     state_notify: Notify,
 }
@@ -1058,6 +1079,7 @@ impl ProjectsManager {
             http,
             transport,
             review_gate: Arc::new(Mutex::new(())),
+            mcp_op_lock: Mutex::new(()),
             inner: RwLock::new(ProjectsInner {
                 enabled: false,
                 generation: 0,
@@ -1221,8 +1243,24 @@ impl ProjectsManager {
     }
 
     pub(crate) async fn disconnect(&self, project_id: &str) {
+        self.disconnect_matching(project_id, None).await;
+    }
+
+    async fn disconnect_matching(&self, project_id: &str, expected: Option<&DaemonProjectClient>) {
+        let _mcp_op = self.mcp_op_lock.lock().await;
         let (client, listener) = {
             let mut guard = self.inner.write().await;
+            // A late reply from a closed channel must never tear down a new
+            // connection registered under the same project ID.
+            if let Some(expected) = expected {
+                if !guard
+                    .clients
+                    .get(project_id)
+                    .is_some_and(|c| std::ptr::eq(c.as_ref(), expected))
+                {
+                    return;
+                }
+            }
             (
                 guard.clients.remove(project_id),
                 guard.listeners.remove(project_id),
@@ -1256,6 +1294,7 @@ impl ProjectsManager {
         port: u16,
         token: String,
     ) -> Result<Value, String> {
+        let _mcp_op = self.mcp_op_lock.lock().await;
         let (client, _) = self.get_or_create_client(project_id).await?;
         if self.inner.read().await.listeners.contains_key(project_id) {
             return Ok(self.status_snapshot().await);
@@ -1266,26 +1305,47 @@ impl ProjectsManager {
             .register_route(port, token, delegate.clone(), Arc::new(|_| {}))
             .await
             .map_err(|e| e.to_string())?;
-        if !client.active().await {
+        let active_client = !client.closed.load(Ordering::Acquire);
+        let inserted = if active_client {
+            let mut guard = self.inner.write().await;
+            let bound = guard.enabled
+                && guard
+                    .clients
+                    .get(project_id)
+                    .is_some_and(|c| Arc::ptr_eq(c, &client));
+            if bound && !guard.listeners.contains_key(project_id) {
+                guard.listeners.insert(
+                    project_id.to_owned(),
+                    McpListenerEntry {
+                        route: route.clone(),
+                        delegate: delegate.clone(),
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !inserted {
             delegate.revoke();
             route.close().await;
+            if self.inner.read().await.listeners.contains_key(project_id) {
+                return Ok(self.status_snapshot().await);
+            }
             return Err("disconnected".into());
         }
         {
             let mut mcp_guard = client.mcp_route.write().await;
-            *mcp_guard = Some(route.clone());
-        }
-        {
-            let mut guard = self.inner.write().await;
-            guard
-                .listeners
-                .insert(project_id.to_owned(), McpListenerEntry { route, delegate });
+            *mcp_guard = Some(route);
         }
         self.sync_service_summary_and_emit().await;
         Ok(self.status_snapshot().await)
     }
 
     pub(crate) async fn stop_mcp(&self, project_id: &str) -> Value {
+        let _mcp_op = self.mcp_op_lock.lock().await;
         let listener = {
             let mut guard = self.inner.write().await;
             guard.listeners.remove(project_id)
@@ -1434,6 +1494,9 @@ mod tests {
                 }
                 if reply.get("__fail").is_some() {
                     return Err("lost".into());
+                }
+                if let Some(error) = reply.get("__error") {
+                    return Ok(json!({ "id": id, "error": error }).to_string());
                 }
                 Ok(json!({ "id": id, "result": reply }).to_string())
             })
@@ -1793,5 +1856,100 @@ mod tests {
         assert_eq!(r1.unwrap_err(), "connection_lost");
         assert_eq!(r2.unwrap_err(), "connection_lost");
         assert_eq!(calls.load(Ordering::Acquire), 1);
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lsp_validates_positions_before_review_and_concurrent_starts_share_one_route() {
+        let http = McpHttpServer::new();
+        let transport = Arc::new(FakeTransport {
+            handler: Arc::new(|op, _args| match op {
+                "hello" => hello_reply("code", true),
+                _ => panic!("invalid LSP call reached the helper"),
+            }),
+        });
+        let p_code = sample_project();
+        let mgr = ProjectsManager::with_transport(Weak::new(), http.clone(), transport);
+        mgr.sync(true, vec![p_code.clone()]).await;
+        mgr.connect(&p_code.id, false).await.unwrap();
+        assert_eq!(
+            mgr.call(
+                &p_code.id,
+                "project_lsp",
+                serde_json::from_value(json!({ "method": "definition", "path": "src/main.rs" }))
+                    .unwrap(),
+                "desktop",
+            )
+            .await
+            .unwrap_err(),
+            "invalid_line"
+        );
+        assert_eq!(
+            mgr.call(
+                &p_code.id,
+                "project_lsp",
+                serde_json::from_value(
+                    json!({ "method": "definition", "path": "src/main.rs", "line": 1 })
+                )
+                .unwrap(),
+                "desktop",
+            )
+            .await
+            .unwrap_err(),
+            "invalid_column"
+        );
+        // Concurrent start_mcp calls register only one listener and do not leak.
+        let (s1, s2) = tokio::join!(
+            mgr.start_mcp(&p_code.id, 0, "tok-proj-a".into()),
+            mgr.start_mcp(&p_code.id, 0, "tok-proj-a".into()),
+        );
+        assert!(s1.is_ok());
+        assert!(s2.is_ok());
+        assert_eq!(mgr.inner.read().await.listeners.len(), 1);
+        mgr.stop_mcp(&p_code.id).await;
+        assert_eq!(http.bound_port().await, None);
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fatal_replies_close_only_the_affected_connection_and_route() {
+        for (reply, expected) in [
+            (json!({"__error": "home_unavailable"}), "home_unavailable"),
+            (
+                json!({"__error": "absolute_config_required"}),
+                "absolute_config_required",
+            ),
+            (json!({"__raw": "{"}), "protocol_mismatch"),
+            (json!({"__raw": "[]"}), "protocol_mismatch"),
+        ] {
+            let http = McpHttpServer::new();
+            let transport = Arc::new(FakeTransport {
+                handler: Arc::new(move |op, _| match op {
+                    "hello" => hello_reply("code", true),
+                    "status" => reply.clone(),
+                    _ => panic!("unexpected request {op}"),
+                }),
+            });
+            let project = sample_project();
+            let mgr = ProjectsManager::with_transport(Weak::new(), http.clone(), transport);
+            mgr.sync(true, vec![project.clone()]).await;
+            mgr.start_mcp(&project.id, 0, "tok-proj-a".into())
+                .await
+                .unwrap();
+            let old = mgr.inner.read().await.clients[&project.id].clone();
+            let error = mgr
+                .call(&project.id, "project_status", Map::new(), "desktop")
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!mgr.inner.read().await.clients.contains_key(&project.id));
+            assert_eq!(http.bound_port().await, None);
+
+            mgr.connect(&project.id, false).await.unwrap();
+            old.disconnect_invalid_session().await;
+            let replacement = mgr.inner.read().await.clients[&project.id].clone();
+            assert!(replacement.connected().await);
+            mgr.shutdown().await;
+        }
     }
 }

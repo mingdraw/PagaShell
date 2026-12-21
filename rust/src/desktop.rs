@@ -323,6 +323,39 @@ impl RedrawRecovery {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuDeliveryAction {
+    PresentGpu,
+    CursorOnly,
+    RequestGpuRedraw,
+    FallbackToCpu,
+    Wait,
+}
+
+fn gpu_delivery_action(
+    gpu_base_delivered: bool,
+    has_pending_gpu_frame: bool,
+    request_after: u32,
+    request_native: bool,
+    encoder_ready: bool,
+) -> GpuDeliveryAction {
+    if !request_native {
+        return GpuDeliveryAction::FallbackToCpu;
+    }
+    if has_pending_gpu_frame {
+        return GpuDeliveryAction::PresentGpu;
+    }
+    if gpu_base_delivered && encoder_ready {
+        if request_after == 0 {
+            GpuDeliveryAction::RequestGpuRedraw
+        } else {
+            GpuDeliveryAction::CursorOnly
+        }
+    } else {
+        GpuDeliveryAction::Wait
+    }
+}
+
 fn graphics_pipeline(
     graphics: GraphicsEvents,
     h264_hardware_decoding: bool,
@@ -1523,6 +1556,7 @@ async fn run_stage(
     // bitmap updates must still be deliverable before/without that channel.
     let mut gpu_compositing = false;
     let mut gpu_base_delivered = false;
+    let mut gpu_redraw_requested = false;
     let mut reactivation_pending = false;
     let mut graphics_resetting = false;
     let mut flow_channel = None;
@@ -1576,16 +1610,34 @@ async fn run_stage(
             }
         }
         waiting.retain(|request| !request.reply.is_closed());
-        let waiting_for_gpu_fallback = !gpu_disabled && *gpu_disable.borrow();
+        let gpu_action = gpu_compositing.then(|| {
+            waiting.front().map_or(GpuDeliveryAction::Wait, |request| {
+                gpu_delivery_action(
+                    gpu_base_delivered,
+                    pending_gpu_frame.is_some(),
+                    request.after,
+                    request.native,
+                    encoder.ready(request.after),
+                )
+            })
+        });
+        let need_cpu_fallback = matches!(gpu_action, Some(GpuDeliveryAction::FallbackToCpu));
+        let waiting_for_gpu_fallback =
+            !gpu_disabled && (*gpu_disable.borrow() || need_cpu_fallback);
         let leased = lease.active();
         let can_render = !leased
             && availability.ready
             && !graphics_resetting
             && !reactivation_pending
             && !waiting_for_gpu_fallback
-            && waiting.front().is_some_and(|request| {
-                pending_gpu_frame.is_some()
-                    || ((!gpu_compositing || gpu_base_delivered) && encoder.ready(request.after))
+            && waiting.front().is_some_and(|request| match gpu_action {
+                Some(GpuDeliveryAction::PresentGpu | GpuDeliveryAction::CursorOnly) => true,
+                Some(
+                    GpuDeliveryAction::RequestGpuRedraw
+                    | GpuDeliveryAction::FallbackToCpu
+                    | GpuDeliveryAction::Wait,
+                ) => false,
+                None => encoder.ready(request.after),
             });
         let mut transitions = 0;
         let mut gpu_failed = false;
@@ -1600,6 +1652,33 @@ async fn run_stage(
         );
         let decoding = decode.start_next();
         let decoder_idle = !decoding && decode.idle();
+        if matches!(gpu_action, Some(GpuDeliveryAction::RequestGpuRedraw))
+            && !gpu_redraw_requested
+            && !graphics_resetting
+            && !reactivation_pending
+        {
+            if recovery.method.is_some() {
+                recovery.schedule();
+                gpu_redraw_requested = true;
+            } else if decoder_idle {
+                if let Some(id) = graphics_channel_id(&stage) {
+                    flush_egfx_acks(&mut stage, writer, &udp, &mut flow).await?;
+                    if let Some(pdu) = decode.client_mut().request_protocol_reset() {
+                        let batch = graphics_batch(id, vec![Box::new(pdu)])?;
+                        send_dvc(&mut stage, writer, &udp, batch, false)
+                            .await
+                            .context("RDP GPU 画面重绘重置发送失败")?;
+                        graphics_timeline.client_reset = Some(("gpu_redraw", Instant::now()));
+                        graphics_resetting = true;
+                        pending_gpu_frame = None;
+                        gpu_base_delivered = false;
+                        availability.ready = false;
+                        encoder.invalidate(image.width(), image.height());
+                    }
+                }
+                gpu_redraw_requested = true;
+            }
+        }
         let can_read =
             !leased && !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
         let outputs = tokio::select! {
@@ -1619,12 +1698,19 @@ async fn run_stage(
                     }
                     continue;
                 }
-                disable = async { gpu_disable.wait_for(|disable| *disable).await.is_ok() }, if !gpu_disabled && decoder_idle => {
+                disable = async {
+                    if *gpu_disable.borrow() || need_cpu_fallback {
+                        true
+                    } else {
+                        gpu_disable.wait_for(|disable| *disable).await.is_ok()
+                    }
+                }, if !gpu_disabled && decoder_idle => {
                     if disable {
                         gpu_disabled = true;
                         gpu_compositing = false;
                         pending_gpu_frame = None;
                         availability.ready = false;
+                        gpu_redraw_requested = false;
                         if request_gpu_fallback(&mut stage, decode.client_mut(), writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
                             graphics_timeline.client_reset = Some(("gpu", Instant::now()));
                             graphics_resetting = true;
@@ -1706,9 +1792,9 @@ async fn run_stage(
                                 source: None,
                             }
                         } else if gpu_compositing {
-                            // A cursor-only frame or a restarted viewer can still
-                            // use the texture's last completed GPU snapshot.
-                            // The CPU image does not contain those pixels.
+                            // A cursor-only frame can still use the already-populated
+                            // native texture. Restarted (`after == 0`) or non-native
+                            // requests are routed through redraw or CPU fallback above.
                             FrameDelivery {
                                 frame: encoder.snapshot_gpu(image.width(), image.height(), request.after),
                                 gpu: None,
@@ -1722,6 +1808,9 @@ async fn run_stage(
                         let delivered_gpu = delivery.gpu.is_some();
                         if request.reply.send(delivery).is_ok() {
                             gpu_base_delivered |= delivered_gpu;
+                            if delivered_gpu {
+                                gpu_redraw_requested = false;
+                            }
                             flow.delivered(sequence);
                             tracker.record_frame_delivered();
                             if !published_first_frame {
@@ -1773,6 +1862,7 @@ async fn run_stage(
                         frame_decode_time = Duration::ZERO;
                         pending_gpu_frame = None;
                         gpu_base_delivered = false;
+                        gpu_redraw_requested = false;
                         if was_gpu {
                             availability.ready = false;
                             encoder.invalidate(image.width(), image.height());
@@ -1852,15 +1942,18 @@ async fn run_stage(
             graphics_timeline.server_reset_at = Some(Instant::now());
             pending_gpu_frame = None;
             gpu_base_delivered = false;
+            gpu_redraw_requested = false;
             encoder.invalidate(image.width(), image.height());
         }
         if let Some(frame) = decoded_gpu_frame {
             pending_gpu_frame = Some(frame);
+            gpu_redraw_requested = false;
         }
         if gpu_failed {
             gpu_disabled = true;
             gpu_compositing = false;
             pending_gpu_frame = None;
+            gpu_redraw_requested = false;
             if request_gpu_fallback(
                 &mut stage,
                 decode.client_mut(),
@@ -2029,6 +2122,7 @@ async fn run_stage(
                                 encoder.invalidate(image.width(), image.height());
                                 pending_gpu_frame = None;
                                 gpu_base_delivered = false;
+                                gpu_redraw_requested = false;
                                 availability = FrameAvailability::default();
                                 recovery.method = RedrawMethod::select(
                                     refresh_rect_support,
@@ -4046,5 +4140,70 @@ mod tests {
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn gpu_delivery_never_emits_empty_snapshot_for_restarted_or_cpu_fallback_requests() {
+        let mut encoder = FrameEncoder::new(1280, 800);
+        let initial = encoder.snapshot_gpu(1280, 800, 0);
+        assert_eq!((initial.bitmap_width, initial.bitmap_height), (0, 0));
+
+        // 1) Restarted native viewer (after == 0) with no pending GPU frame must request redraw,
+        //    never deliver a 0x0 snapshot_gpu with gpu: None.
+        assert_eq!(
+            gpu_delivery_action(true, false, 0, true, encoder.ready(0)),
+            GpuDeliveryAction::RequestGpuRedraw
+        );
+        // Once a fresh GPU frame arrives, even after == 0 presents it.
+        assert_eq!(
+            gpu_delivery_action(true, true, 0, true, encoder.ready(0)),
+            GpuDeliveryAction::PresentGpu
+        );
+
+        // 2) Non-native / CPU fallback (!native) must always switch to CPU compositing,
+        //    never deliver a 0x0 snapshot_gpu or a GPU surface handle.
+        for (base_delivered, has_gpu, after) in [
+            (false, false, 0),
+            (true, false, 0),
+            (true, false, initial.sequence),
+            (true, true, 0),
+            (true, true, initial.sequence),
+        ] {
+            assert_eq!(
+                gpu_delivery_action(base_delivered, has_gpu, after, false, encoder.ready(after)),
+                GpuDeliveryAction::FallbackToCpu
+            );
+        }
+
+        // 3) Live native viewer (after != 0) with cursor-only damage gets CursorOnly;
+        //    with no damage at all waits for the next GPU frame.
+        assert_eq!(
+            gpu_delivery_action(
+                true,
+                false,
+                initial.sequence,
+                true,
+                encoder.ready(initial.sequence),
+            ),
+            GpuDeliveryAction::Wait
+        );
+        encoder.cursor(DesktopCursor {
+            kind: 1,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+        assert_eq!(
+            gpu_delivery_action(
+                true,
+                false,
+                initial.sequence,
+                true,
+                encoder.ready(initial.sequence),
+            ),
+            GpuDeliveryAction::CursorOnly
+        );
     }
 }

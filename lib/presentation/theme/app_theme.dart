@@ -368,13 +368,11 @@ abstract final class AppTheme {
   static const double sidebarMinWidth = 200;
   static const double sidebarMaxWidth = 420;
   static const double sidebarResizeWidth = 10;
-  static const double sidebarFooterHeight = 40;
   static const double settingsNavWidth = 176;
   static const double settingsCompactBreakpoint = 640;
   static const double settingsContentMaxWidth = 720;
   static const double settingsWideContentMaxWidth = 840;
   static const double settingsAboutHeaderMinWidth = 400;
-  static const double proxyModeCardWidth = 320;
   static const double proxyExportDialogMaxWidth = 840;
   static const double agentMinWidth = 300;
   static const double agentMaxWidth = 640;
@@ -414,7 +412,6 @@ abstract final class AppTheme {
 
   static const double fileConflictDialogMaxWidth = 400;
   static const double folderDialogMaxWidth = 320;
-  static const double processDetailsDialogMaxWidth = 560;
   static const double crontabDialogMaxWidth = 520;
   static const double inputIconSize = 16;
   static const double inputFontSize = 13;

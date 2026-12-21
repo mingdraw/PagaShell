@@ -268,12 +268,24 @@ final class MacProxyPreferences {
       clear()
       throw Failure.upstreamChanged
     }
+    for (proto, snapshot) in changes {
+      guard SCNetworkProtocolSetConfiguration(proto, snapshot.installed as CFDictionary) else {
+        clear()
+        throw Failure.unavailable
+      }
+    }
+    guard SCPreferencesCommitChanges(prefs) else {
+      clear()
+      throw Failure.unavailable
+    }
     owner = id
     snapshots = changes.map { $0.1 }
-    for (proto, snapshot) in changes {
-      guard SCNetworkProtocolSetConfiguration(proto, snapshot.installed as CFDictionary) else { throw Failure.unavailable }
+    guard SCPreferencesApplyChanges(prefs) else {
+      // The commit already changed the stored preferences. Only release the
+      // snapshot after rollback succeeds so the lease can retry a failed undo.
+      try restoreLocked(prefs)
+      throw Failure.unavailable
     }
-    guard SCPreferencesCommitChanges(prefs), SCPreferencesApplyChanges(prefs) else { throw Failure.unavailable }
     return captured
   }
 
@@ -341,6 +353,10 @@ final class MacProxyPreferences {
     guard SCPreferencesLock(prefs, false) else { throw Failure.unavailable }
     defer { SCPreferencesUnlock(prefs) }
     SCPreferencesSynchronize(prefs)
+    try restoreLocked(prefs)
+  }
+
+  private func restoreLocked(_ prefs: SCPreferences) throws {
     var apply = false
     for snapshot in snapshots {
       // Deleted services need no restoration; switched networks retain their own settings.

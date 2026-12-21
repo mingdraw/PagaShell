@@ -92,6 +92,7 @@ class SystemTrayController extends GetxController {
   void Function(String message)? onNoticeError;
 
   final _workers = <Worker>[];
+  Future<void>? _startup;
   Future<void> _syncQueue = Future<void>.value();
   bool _syncScheduled = false;
   bool _disposed = false;
@@ -136,7 +137,9 @@ class SystemTrayController extends GetxController {
     ];
     _workers.add(everAll(observables, (_) => refreshMenu()));
     if (_x11 case final x11?) _workers.add(x11.watchServices(refreshMenu));
-    unawaited(_start());
+    final startup = _start();
+    _startup = startup;
+    unawaited(startup);
   }
 
   Future<void> _start() async {
@@ -176,6 +179,9 @@ class SystemTrayController extends GetxController {
       worker.dispose();
     }
     _workers.clear();
+    if (_startup case final startup?) {
+      await startup;
+    }
     await _syncQueue;
     await _tray.setBackgroundMode(false);
     await _tray.dispose();

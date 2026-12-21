@@ -594,10 +594,15 @@ bool get _startupHardwareAccelerationEnabled =>
 bool _allowsDesktopFeature(String? value) => value != '0' && value != 'false';
 
 class RustRdpEngine implements RdpEngine {
-  const RustRdpEngine({this.preferences, this.bitmapCache});
+  const RustRdpEngine({
+    this.preferences,
+    this.bitmapCache,
+    this.readAgentEndpoint,
+  });
 
   final Future<RdpPreferences> Function()? preferences;
   final RdpBitmapCache? bitmapCache;
+  final Future<String?> Function()? readAgentEndpoint;
 
   static RdpPreferences get startupPreferences => RdpPreferences(
     performanceMode: const bool.fromEnvironment('PAGASHELL_RDP_PERFORMANCE'),
@@ -666,13 +671,14 @@ class RustRdpEngine implements RdpEngine {
     try {
       checkCancelled();
       if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
-        sshGateway = await const RustSshEngine().connect(
-          gateway.host,
-          gateway.credentials,
-          gateway: gateway.gateway,
-          verifyHostKey: verifyHostKey,
-          cancelled: cancelled,
-        ) as _RustEngineSession;
+        sshGateway =
+            await RustSshEngine(readAgentEndpoint: readAgentEndpoint).connect(
+              gateway.host,
+              gateway.credentials,
+              gateway: gateway.gateway,
+              verifyHostKey: verifyHostKey,
+              cancelled: cancelled,
+            ) as _RustEngineSession;
       }
       checkCancelled();
       final desktop.DesktopHandshake prepared;
@@ -767,7 +773,9 @@ class RustRdpEngine implements RdpEngine {
 }
 
 class RustVncEngine implements VncEngine {
-  const RustVncEngine();
+  const RustVncEngine({this.readAgentEndpoint});
+
+  final Future<String?> Function()? readAgentEndpoint;
 
   @override
   Future<RdpEngineSession> connectDesktop(
@@ -829,13 +837,14 @@ class RustVncEngine implements VncEngine {
     try {
       checkCancelled();
       if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
-        sshGateway = await const RustSshEngine().connect(
-          gateway.host,
-          gateway.credentials,
-          gateway: gateway.gateway,
-          verifyHostKey: verifyHostKey,
-          cancelled: cancelled,
-        ) as _RustEngineSession;
+        sshGateway =
+            await RustSshEngine(readAgentEndpoint: readAgentEndpoint).connect(
+              gateway.host,
+              gateway.credentials,
+              gateway: gateway.gateway,
+              verifyHostKey: verifyHostKey,
+              cancelled: cancelled,
+            ) as _RustEngineSession;
       }
       checkCancelled();
       final username = (credentials.username ?? host.username).trim();
@@ -1529,12 +1538,13 @@ class _RustSshExecHandle implements SshExecHandle {
     Stream<agent.SshExecEvent> events,
   ) {
     _events = StreamController<SshExecEvent>(onCancel: cancel);
-    events.listen(
+    _subscription = events.listen(
       (event) {
         if (event.kind == 'started') {
-          _registered.complete(true);
+          if (!_registered.isCompleted) _registered.complete(true);
           return;
         }
+        if (_events.isClosed) return;
         final kind = switch (event.kind) {
           'stdout' => SshExecEventKind.stdout,
           'stderr' => SshExecEventKind.stderr,
@@ -1555,19 +1565,29 @@ class _RustSshExecHandle implements SshExecHandle {
         }
       },
       onError: (Object error, StackTrace stack) {
-        _events.addError(const SshEngineException('SSH 后台命令未完成，请检查连接'), stack);
+        if (!_registered.isCompleted) _registered.complete(false);
+        if (!_events.isClosed) {
+          _events.addError(
+            const SshEngineException('SSH 后台命令未完成，请检查连接'),
+            stack,
+          );
+        }
       },
       onDone: () {
         if (!_registered.isCompleted) _registered.complete(false);
         _finished = true;
-        unawaited(_events.close());
+        if (!_events.isClosed) {
+          unawaited(_events.close());
+        }
       },
     );
   }
 
   final int _sessionId, _id;
+  static const _cancelTimeout = Duration(seconds: 2);
   final _registered = Completer<bool>();
   late final StreamController<SshExecEvent> _events;
+  late final StreamSubscription<agent.SshExecEvent> _subscription;
   Future<void>? _cancelling;
   bool _finished = false;
 
@@ -1576,9 +1596,21 @@ class _RustSshExecHandle implements SshExecHandle {
 
   @override
   Future<void> cancel() => _cancelling ??= () async {
-    // Dart may see Stop before the FRB stream has registered on the Rust side.
-    if (await _registered.future && !_finished) {
-      await agent.sshExecCancel(sessionId: _sessionId, execId: _id);
+    if (!_events.isClosed) unawaited(_events.close());
+    try {
+      // Stop can precede Rust registration. If the bridge loses the first
+      // event, still attempt cancellation by session and operation ID.
+      final registered = await _registered.future.timeout(
+        _cancelTimeout,
+        onTimeout: () => true,
+      );
+      if (registered && !_finished) {
+        await agent
+            .sshExecCancel(sessionId: _sessionId, execId: _id)
+            .timeout(_cancelTimeout, onTimeout: () {});
+      }
+    } finally {
+      await _subscription.cancel().timeout(_cancelTimeout, onTimeout: () {});
     }
   }();
 }

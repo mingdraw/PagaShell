@@ -74,7 +74,12 @@ class RustDaemonClient implements DaemonClient {
   // disconnect 先通知 Rust 释放 StreamSink 再限时取消，不直接对字段调用 cancel()。
   // ignore: cancel_subscriptions
   StreamSubscription<String>? _subscription;
+  Completer<DaemonConnectInfo>? _pendingHello;
+  Future<DaemonConnectInfo>? _connecting;
+  Future<void>? _closing;
   Future<void>? _pendingStartup;
+  Future<void>? _disposeFuture;
+  int _disconnectEpoch = 0;
   bool _disconnected = false;
   bool _disposed = false;
 
@@ -146,59 +151,93 @@ class RustDaemonClient implements DaemonClient {
   }
 
   @override
-  Future<DaemonConnectInfo> connect() async {
-    if (_subscription != null) {
-      await disconnect();
+  Future<DaemonConnectInfo> connect() {
+    if (_disposed) {
+      return Future.error(
+        const DaemonException('daemon_disconnected', '守护进程连接已释放'),
+      );
+    }
+    if (_connecting case final pending?) return pending;
+    late final Future<DaemonConnectInfo> opening;
+    opening = _openConnection(_disconnectEpoch).whenComplete(() {
+      if (identical(_connecting, opening)) _connecting = null;
+    });
+    return _connecting = opening;
+  }
+
+  Future<DaemonConnectInfo> _openConnection(int entryEpoch) async {
+    if (_subscription != null || _closing != null) {
+      await _closeConnection();
+    }
+    if (_disposed || _disconnectEpoch != entryEpoch) {
+      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
     }
     _disconnected = false;
     final hello = Completer<DaemonConnectInfo>();
-    _subscription = _connectStreamFn().listen(
-      (raw) {
-        try {
-          final frame = parseIncomingFrame(raw);
-          switch (frame) {
-            case DaemonHelloFrame(:final info):
-              if (!hello.isCompleted) hello.complete(info);
-            case DaemonEventFrame(:final event):
-              if (!_events.isClosed) _events.add(event);
-            case DaemonCallbackFrame(:final callback):
-              if (!_callbacks.isClosed) _callbacks.add(callback);
-            case null:
-              break;
-          }
-        } on Object catch (error, stackTrace) {
-          if (!hello.isCompleted) {
-            hello.completeError(error, stackTrace);
-          }
-        }
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        final mapped = error is AnyhowException
-            ? DaemonException.fromErrorMessage(error.message)
-            : error;
-        if (!hello.isCompleted) {
-          hello.completeError(mapped, stackTrace);
-        }
-      },
-      onDone: () {
-        if (!hello.isCompleted) {
-          hello.completeError(
-            const DaemonException('daemon_disconnected', '守护进程连接已断开'),
-          );
-        }
-      },
-    );
     try {
-      return await hello.future.timeout(const Duration(seconds: 5));
+      _subscription = _connectStreamFn().listen(
+        (raw) {
+          if (_disposed || _disconnected || entryEpoch != _disconnectEpoch) {
+            return;
+          }
+          try {
+            final frame = parseIncomingFrame(raw);
+            switch (frame) {
+              case DaemonHelloFrame(:final info):
+                if (!hello.isCompleted) hello.complete(info);
+              case DaemonEventFrame(:final event):
+                if (!_events.isClosed) _events.add(event);
+              case DaemonCallbackFrame(:final callback):
+                if (!_callbacks.isClosed) _callbacks.add(callback);
+              case null:
+                break;
+            }
+          } on Object catch (error, stackTrace) {
+            if (!hello.isCompleted) {
+              hello.completeError(error, stackTrace);
+            }
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          final mapped = error is AnyhowException
+              ? DaemonException.fromErrorMessage(error.message)
+              : error;
+          if (!hello.isCompleted) {
+            hello.completeError(mapped, stackTrace);
+          }
+        },
+        onDone: () {
+          if (entryEpoch == _disconnectEpoch) _disconnected = true;
+          if (!hello.isCompleted) {
+            hello.completeError(
+              const DaemonException('daemon_disconnected', '守护进程连接已断开'),
+            );
+          }
+        },
+      );
+      // Only publish a cancellable handshake once listen() succeeded.
+      _pendingHello = hello;
+      final info = await hello.future.timeout(const Duration(seconds: 5));
+      if (_disposed || _disconnected || _disconnectEpoch != entryEpoch) {
+        throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
+      }
+      return info;
     } on Object {
-      await disconnect();
+      if (_disconnectEpoch == entryEpoch && !_disposed) {
+        await disconnect();
+      }
       rethrow;
+    } finally {
+      if (identical(_pendingHello, hello)) {
+        _pendingHello = null;
+      }
     }
   }
 
   /// Attempts to connect to an already-running daemon without spawning one.
   /// Returns `null` when no daemon is listening yet.
   Future<DaemonConnectInfo?> tryConnectExisting() async {
+    if (_disposed) return null;
     try {
       return await connect();
     } on Object {
@@ -219,25 +258,23 @@ class RustDaemonClient implements DaemonClient {
   Future<void> _bootAndConnect({
     Future<void> Function()? onAlreadyAttached,
   }) async {
+    final epoch = _disconnectEpoch;
+    var alreadyAttached = false;
     try {
       if (_disconnected || _disposed) return;
       await ensureStarted();
-      if (_disconnected || _disposed) {
-        await disconnect();
-        return;
-      }
+      if (_disconnected || _disposed || _disconnectEpoch != epoch) return;
       final info = await connect();
-      if (_disconnected || _disposed) {
-        await disconnect();
-        return;
-      }
-      if (info.uiAlreadyAttached) {
-        await onAlreadyAttached?.call();
-      }
+      if (_disconnected || _disposed || _disconnectEpoch != epoch) return;
+      alreadyAttached = info.uiAlreadyAttached;
     } on Object {
       // Background startup failures keep the UI running in degraded mode.
+      if (_disconnectEpoch == epoch) _disconnected = true;
     } finally {
       _pendingStartup = null;
+    }
+    if (alreadyAttached && !_disposed && !_disconnected) {
+      await onAlreadyAttached?.call();
     }
   }
 
@@ -246,8 +283,14 @@ class RustDaemonClient implements DaemonClient {
     String method, [
     Map<String, dynamic> params = const {},
   ]) async {
+    if (_disposed) {
+      throw const DaemonException('daemon_disconnected', '守护进程连接已释放');
+    }
     if (_pendingStartup case final pending?) {
       await pending;
+    }
+    if (_disposed || _disconnected) {
+      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
     }
     try {
       final raw = await _requestFn(
@@ -268,8 +311,14 @@ class RustDaemonClient implements DaemonClient {
     String? errorCode,
     String? errorMessage,
   }) async {
+    if (_disposed) {
+      throw const DaemonException('daemon_disconnected', '守护进程连接已释放');
+    }
     if (_pendingStartup case final pending?) {
       await pending;
+    }
+    if (_disposed || _disconnected) {
+      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
     }
     try {
       await _replyCallbackFn(
@@ -283,9 +332,18 @@ class RustDaemonClient implements DaemonClient {
     }
   }
 
-  @override
-  Future<void> disconnect() async {
+  Future<void> _closeConnection() =>
+      _closing ??= _performClose().whenComplete(() => _closing = null);
+
+  Future<void> _performClose() async {
     _disconnected = true;
+    final pendingHello = _pendingHello;
+    _pendingHello = null;
+    if (pendingHello != null && !pendingHello.isCompleted) {
+      pendingHello.completeError(
+        const DaemonException('daemon_disconnected', '守护进程连接已断开'),
+      );
+    }
     final sub = _subscription;
     _subscription = null;
     try {
@@ -302,13 +360,29 @@ class RustDaemonClient implements DaemonClient {
     }
   }
 
-  Future<void> dispose() async {
+  @override
+  Future<void> disconnect() async {
+    _disconnectEpoch++;
+    _connecting = null;
+    _disconnected = true;
+    await _closeConnection();
+  }
+
+  @override
+  Future<void> dispose() => _disposeFuture ??= _performDispose();
+
+  Future<void> _performDispose() async {
+    _disconnectEpoch++;
+    _connecting = null;
     _disposed = true;
     _disconnected = true;
+    await _closeConnection();
     if (_pendingStartup case final pending?) {
       await pending;
     }
-    await disconnect();
+    if (_subscription != null || _pendingHello != null) {
+      await _closeConnection();
+    }
     await _events.close();
     await _callbacks.close();
   }

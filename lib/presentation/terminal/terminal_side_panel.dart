@@ -75,8 +75,6 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
       widget.availableWidth >= 520 && widget.availableHeight >= 160;
   bool get _visible => _expanded && canExpand;
   TerminalSidePanelKind? get visiblePanel => _visible ? _selected : null;
-  bool get isHistoryVisible =>
-      _visible && _selected == TerminalSidePanelKind.history;
 
   bool toggle(TerminalSidePanelKind kind) {
     if (!canExpand) return false;

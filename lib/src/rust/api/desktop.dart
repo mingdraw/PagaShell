@@ -94,27 +94,6 @@ Future<DesktopHandshake> desktopWorkerHandshakeViaSsh({
   sshGatewayId: sshGatewayId,
 );
 
-/// An SSH gateway ID must refer to an already authenticated/verified session.
-Future<DesktopHandshake> desktopHandshake({
-  required String host,
-  required int port,
-  int? sshGatewayId,
-}) => RustLib.instance.api.crateApiDesktopDesktopHandshake(
-  host: host,
-  port: port,
-  sshGatewayId: sshGatewayId,
-);
-
-Future<DesktopHandshake> desktopHandshakeViaPage({
-  required String host,
-  required int port,
-  required PageGateway gateway,
-}) => RustLib.instance.api.crateApiDesktopDesktopHandshakeViaPage(
-  host: host,
-  port: port,
-  gateway: gateway,
-);
-
 Future<void> desktopAuthenticate({
   required int sessionId,
   required String expectedFingerprint,

@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `build_deploy_command`, `build_list_command`, `build_remote_keygen_command`, `default_file_name`, `extract_error_code`, `format_public_key_algorithm`, `new`, `parse_deploy_output`, `parse_list_output`, `parse_remote_keygen_output`, `parse`, `posix_single_quote`, `public_key_to_info`, `ssh_keygen_args`, `validate_comment`, `validate_remote_file_name`, `validate_single_line_public_key`, `wrap_posix_sh`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `KeyGenAlgorithm`, `OsCryptoRng`, `OsRngError`, `ValidatedPublicKey`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `try_fill_bytes`, `try_next_u32`, `try_next_u64`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `try_fill_bytes`, `try_next_u32`, `try_next_u64`
 
 /// 在本机生成 SSH 密钥对（可选口令加密），私钥仅在内存返回。
 Future<RustGeneratedSshKeyPair> sshGenerateKeyPair({

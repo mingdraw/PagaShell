@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::{oneshot, watch, Mutex},
 };
@@ -25,6 +25,7 @@ pub(crate) const MAC_NETWORK_SOCKET_PATH: &str =
 const TUN_RESTORE_ERROR: &str = "恢复虚拟网卡路由或 DNS 失败，请重试停止代理";
 const MAX_TUN_RULES: usize = 256;
 const MAX_CONTROL_IPS: usize = 256;
+const MAX_CONTROL_HOSTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,7 +286,13 @@ fn validate_proxy_rule(rule: &TunRule) -> Result<(), String> {
                     return Err("请填写有效的域名".into());
                 }
                 let labels: Vec<&str> = domain.split('.').collect();
-                if labels.iter().any(|l| l.is_empty() || l.len() > 63) {
+                if labels.iter().any(|l| {
+                    l.is_empty()
+                        || l.len() > 63
+                        || !l.bytes().all(
+                            |b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'),
+                        )
+                }) {
                     return Err("请填写有效的域名".into());
                 }
             }
@@ -296,7 +303,16 @@ fn validate_proxy_rule(rule: &TunRule) -> Result<(), String> {
 
 fn valid_dns_namespace(name: &str) -> bool {
     let labels: Vec<&str> = name.split('.').collect();
-    if name.len() > 253 || labels.len() < 2 || labels.iter().any(|l| l.is_empty() || l.len() > 63) {
+    if name.len() > 253
+        || labels.len() < 2
+        || labels.iter().any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || !l
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        })
+    {
         return false;
     }
     !["invalid", "localhost", "local", "in-addr.arpa", "ip6.arpa"]
@@ -354,8 +370,11 @@ pub(crate) fn bundled_helper_path() -> Option<PathBuf> {
     if !candidate.is_file() {
         return None;
     }
-    if cfg!(target_os = "windows") && !candidate.parent()?.join("wintun.dll").is_file() {
-        return None;
+    if cfg!(target_os = "windows") {
+        let dir = candidate.parent()?;
+        if !dir.join("wintun.dll").is_file() || !dir.join("wintun.LICENSE.txt").is_file() {
+            return None;
+        }
     }
     Some(candidate)
 }
@@ -371,13 +390,14 @@ async fn inspect_installation_detail() -> (TunInstallation, Option<PathBuf>) {
     let Some(bundled) = bundled_helper_path() else {
         return (TunInstallation::Unavailable, None);
     };
-    let res = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(&bundled)
-            .arg("installation-status")
-            .output(),
-    )
-    .await;
+    let mut cmd = tokio::process::Command::new(&bundled);
+    cmd.arg("installation-status");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let res = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
     let Ok(Ok(out)) = res else {
         return (TunInstallation::Unavailable, None);
     };
@@ -536,15 +556,26 @@ pub(crate) async fn run_mac_helper_install_action_with_lang(
 async fn launch_elevated_helper(
     helper: &Path,
     args: &[String],
+    pipe_output: bool,
 ) -> Result<tokio::process::Child, SystemProxyError> {
     #[cfg(target_os = "windows")]
     {
         use std::process::Stdio;
-        let mut child = tokio::process::Command::new(helper)
-            .arg("request-elevation")
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out_io = || {
+            if pipe_output {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        let mut cmd = tokio::process::Command::new(helper);
+        cmd.arg("request-elevation")
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(out_io())
+            .stderr(out_io());
+        let mut child = cmd
             .spawn()
             .map_err(|_| super::proxy_os::map_proxy_error_code("proxy_failed"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -557,19 +588,26 @@ async fn launch_elevated_helper(
     #[cfg(target_os = "linux")]
     {
         use std::process::Stdio;
+        let out_io = || {
+            if pipe_output {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
         let child = tokio::process::Command::new("/usr/bin/pkexec")
             .arg(helper)
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(out_io())
+            .stderr(out_io())
             .spawn()
             .map_err(|_| super::proxy_os::map_proxy_error_code("proxy_failed"))?;
         Ok(child)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (helper, args);
+        let _ = (helper, args, pipe_output);
         Err(super::proxy_os::map_proxy_error_code("proxy_unsupported"))
     }
 }
@@ -578,6 +616,7 @@ async fn launch_elevated_helper(
 async fn launch_elevated_helper(
     _helper: &Path,
     _args: &[String],
+    _pipe_output: bool,
 ) -> Result<tokio::process::Child, SystemProxyError> {
     Err(super::proxy_os::map_proxy_error_code("proxy_permission"))
 }
@@ -653,6 +692,10 @@ pub(crate) async fn resolve_control_hosts(
         if !host.is_empty() && seen.insert(host.clone()) {
             hosts.push(host);
         }
+    }
+
+    if hosts.len() > MAX_CONTROL_HOSTS {
+        return Err(SystemProxyError::new("tun_control", tun_message("control")));
     }
 
     if hosts.iter().any(|h| plan.captures(h)) {
@@ -819,22 +862,27 @@ impl ProxyTunBackend for DesktopProxyTunBackend {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = &language_code;
-                let Some(helper) = executable else {
-                    let msg = match state {
-                        TunInstallation::Unavailable => "当前构建缺少虚拟网卡组件",
-                        TunInstallation::UpdateRequired => "请先更新虚拟网卡组件",
-                        _ => "请先安装虚拟网卡组件",
-                    };
-                    return Err(SystemProxyError::new("tun_not_installed", msg));
+                let helper = match (state, executable) {
+                    (TunInstallation::Installed, Some(helper)) => helper,
+                    (TunInstallation::Unavailable, _) => {
+                        return Err(SystemProxyError::new(
+                            "tun_unavailable",
+                            "当前构建缺少虚拟网卡组件",
+                        ));
+                    }
+                    (TunInstallation::UpdateRequired, _) => {
+                        return Err(SystemProxyError::new(
+                            "tun_not_installed",
+                            "请先更新虚拟网卡组件",
+                        ));
+                    }
+                    _ => {
+                        return Err(SystemProxyError::new(
+                            "tun_not_installed",
+                            "请先安装虚拟网卡组件",
+                        ));
+                    }
                 };
-                if state != TunInstallation::Installed {
-                    let msg = match state {
-                        TunInstallation::Unavailable => "当前构建缺少虚拟网卡组件",
-                        TunInstallation::UpdateRequired => "请先更新虚拟网卡组件",
-                        _ => "请先安装虚拟网卡组件",
-                    };
-                    return Err(SystemProxyError::new("tun_not_installed", msg));
-                }
                 let lease = DesktopTunLeaseImpl::elevated(plan, helper, self.exact_dns());
                 Ok(lease as Arc<dyn ProxyTunLeaseHandle>)
             }
@@ -867,7 +915,7 @@ async fn change_installation(
                 "当前构建缺少虚拟网卡组件",
             ));
         };
-        let Ok(child) = launch_elevated_helper(&bundled, &[action.to_owned()]).await else {
+        let Ok(child) = launch_elevated_helper(&bundled, &[action.to_owned()], true).await else {
             return Err(SystemProxyError::new(
                 "tun_install_failed",
                 installation_failure_message(action, None, ""),
@@ -1096,9 +1144,10 @@ impl DesktopTunLeaseImpl {
                     attempt_id,
                     recovery,
                     true,
+                    false,
                     worker_token,
                     writer_slot,
-                    Box::new(read_half),
+                    Box::new(BufReader::new(read_half)),
                     boxed_write,
                 )
                 .await;
@@ -1120,35 +1169,37 @@ impl DesktopTunLeaseImpl {
                     worker_token.clone(),
                     app_token.clone(),
                 ];
-                let Ok(mut child) = launch_elevated_helper(&helper_path, &args).await else {
+                let Ok(mut child) = launch_elevated_helper(&helper_path, &args, false).await else {
                     self.complete_attempt_result(attempt_id, "failed").await;
                     return;
                 };
                 let this_wait = self.clone();
                 let bootstrap_task = tokio::spawn(async move {
-                    let accept_fut = listener.accept();
-                    tokio::select! {
-                        accepted = accept_fut => {
-                            if let Ok((stream, _)) = accepted {
-                                let (read_half, write_half) = stream.into_split();
-                                this_wait.attach_worker_io(
+                    let child_wait = async move { child.wait().await.ok().and_then(|s| s.code()) };
+                    match bootstrap_elevated_connection(
+                        listener,
+                        child_wait,
+                        worker_token.clone(),
+                        cfg!(target_os = "windows"),
+                    )
+                    .await
+                    {
+                        BootstrapOutcome::Authenticated { reader, writer } => {
+                            this_wait
+                                .attach_worker_io(
                                     attempt_id,
                                     recovery,
                                     false,
+                                    true,
                                     worker_token,
                                     writer_slot,
-                                    Box::new(read_half),
-                                    Box::new(write_half),
-                                ).await;
-                            } else {
-                                this_wait.complete_attempt_result(attempt_id, "failed").await;
-                            }
+                                    reader,
+                                    writer,
+                                )
+                                .await;
                         }
-                        status = child.wait() => {
-                            let code = status.ok().and_then(|s| s.code());
-                            if code != Some(0) {
-                                this_wait.complete_attempt_result(attempt_id, "permission").await;
-                            }
+                        BootstrapOutcome::Failed(code) => {
+                            this_wait.complete_attempt_result(attempt_id, code).await;
                         }
                     }
                 });
@@ -1177,15 +1228,51 @@ impl DesktopTunLeaseImpl {
         }
     }
 
+    async fn send_authenticated_payload(
+        &self,
+        attempt_id: u64,
+        recovery: bool,
+        writer_slot: &WriterHandle,
+    ) -> bool {
+        let payload_line = {
+            let mut guard = self.inner.lock().await;
+            let (app_token, is_recovery) = {
+                let Some(att) = guard.attempt.as_mut().filter(|a| a.id == attempt_id) else {
+                    return false;
+                };
+                att.authenticated = true;
+                (att.app_token.clone(), att.recovery)
+            };
+            if !is_recovery {
+                guard.activation_sent = true;
+            }
+            let payload = Self::build_payload(
+                &self.lease_id,
+                &app_token,
+                &guard.plan,
+                &guard.pinned,
+                recovery,
+            );
+            format!("{payload}\n")
+        };
+        let mut wg = writer_slot.lock().await;
+        if let Some(w) = wg.as_mut() {
+            w.write_all(payload_line.as_bytes()).await.is_ok()
+        } else {
+            false
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn attach_worker_io(
         self: &Arc<Self>,
         attempt_id: u64,
         recovery: bool,
         is_mac_socket: bool,
+        pre_authenticated: bool,
         worker_token: String,
         writer_slot: WriterHandle,
-        read_half: Box<dyn AsyncRead + Unpin + Send>,
+        mut reader: Box<dyn tokio::io::AsyncBufRead + Unpin + Send>,
         write_half: Box<dyn AsyncWrite + Unpin + Send>,
     ) {
         {
@@ -1197,62 +1284,55 @@ impl DesktopTunLeaseImpl {
 
         let this = self.clone();
         let reader_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(read_half);
             let mut line = String::new();
             let mut authenticated = false;
 
-            loop {
-                line.clear();
-                let n = match reader.read_line(&mut line).await {
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
-                if n == 0 {
-                    break;
-                }
-                let text = line.trim_end_matches(['\r', '\n']);
-                if !authenticated {
-                    if !this.accepts_attempt(attempt_id).await || text != worker_token {
-                        break;
-                    }
-                    let payload_line = {
-                        let mut guard = this.inner.lock().await;
-                        let (app_token, is_recovery) = {
-                            let Some(att) = guard.attempt.as_mut().filter(|a| a.id == attempt_id)
-                            else {
-                                break;
-                            };
-                            att.authenticated = true;
-                            authenticated = true;
-                            (att.app_token.clone(), att.recovery)
+            if pre_authenticated {
+                authenticated = true;
+                if this
+                    .send_authenticated_payload(attempt_id, recovery, &writer_slot)
+                    .await
+                {
+                    loop {
+                        line.clear();
+                        let n = match reader.read_line(&mut line).await {
+                            Ok(n) => n,
+                            Err(_) => break,
                         };
-                        if !is_recovery {
-                            guard.activation_sent = true;
+                        if n == 0 {
+                            break;
                         }
-                        let payload = Self::build_payload(
-                            &this.lease_id,
-                            &app_token,
-                            &guard.plan,
-                            &guard.pinned,
-                            recovery,
-                        );
-                        format!("{payload}\n")
+                        let text = line.trim_end_matches(['\r', '\n']);
+                        this.handle_line(attempt_id, recovery, text).await;
+                    }
+                }
+            } else {
+                loop {
+                    line.clear();
+                    let n = match reader.read_line(&mut line).await {
+                        Ok(n) => n,
+                        Err(_) => break,
                     };
-                    let write_ok = {
-                        let mut wg = writer_slot.lock().await;
-                        if let Some(w) = wg.as_mut() {
-                            w.write_all(payload_line.as_bytes()).await.is_ok()
-                        } else {
-                            false
-                        }
-                    };
-                    if !write_ok {
+                    if n == 0 {
                         break;
                     }
-                    continue;
-                }
+                    let text = line.trim_end_matches(['\r', '\n']);
+                    if !authenticated {
+                        if !this.accepts_attempt(attempt_id).await || text != worker_token {
+                            break;
+                        }
+                        authenticated = true;
+                        if !this
+                            .send_authenticated_payload(attempt_id, recovery, &writer_slot)
+                            .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
 
-                this.handle_line(attempt_id, recovery, text).await;
+                    this.handle_line(attempt_id, recovery, text).await;
+                }
             }
 
             // Disconnected
@@ -1512,7 +1592,7 @@ impl ProxyTunLeaseHandle for DesktopTunLeaseImpl {
                 let _ = self.inner.lock().await.reconfigure_tx.take();
                 return Err(SystemProxyError::new(
                     "tun_reconfigure_failed",
-                    tun_message("failed"),
+                    tun_message("reconfigure-failed:failed"),
                 ));
             }
             let status = tokio::time::timeout(Duration::from_secs(50), rx)
@@ -1522,9 +1602,11 @@ impl ProxyTunLeaseHandle for DesktopTunLeaseImpl {
                     |r| r.unwrap_or_else(|_| "reconfigure-failed:failed".to_owned()),
                 );
             if status != "reconfigured" {
-                let code = status
-                    .strip_prefix("reconfigure-failed:")
-                    .unwrap_or(&status);
+                let code = match status.strip_prefix("reconfigure-failed:") {
+                    Some("invalid" | "failed") => status.as_str(),
+                    Some(rest) => rest,
+                    None => status.as_str(),
+                };
                 return Err(SystemProxyError::new(
                     "tun_reconfigure_failed",
                     tun_message(code),
@@ -1631,6 +1713,145 @@ fn random_hex_48() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+enum BootstrapOutcome {
+    Authenticated {
+        reader: Box<dyn tokio::io::AsyncBufRead + Unpin + Send>,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+    },
+    Failed(&'static str),
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    limit: usize,
+) -> std::io::Result<bool> {
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if bytes.len() + pos + 1 > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control line too large",
+                ));
+            }
+            bytes.extend_from_slice(&buf[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if bytes.len() + buf.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control line too large",
+            ));
+        }
+        let len = buf.len();
+        bytes.extend_from_slice(buf);
+        reader.consume(len);
+    }
+    *out = String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(true)
+}
+
+async fn authenticate_worker_stream(
+    stream: tokio::net::TcpStream,
+    worker_token: &str,
+) -> Option<(
+    Box<dyn tokio::io::AsyncBufRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+)> {
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let ok = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_bounded_line(&mut reader, &mut line, 256),
+    )
+    .await;
+    if !matches!(ok, Ok(Ok(true))) {
+        return None;
+    }
+    let token = line.trim_end_matches(['\r', '\n']);
+    if token.len() != worker_token.len()
+        || !bool::from(subtle::ConstantTimeEq::ct_eq(
+            token.as_bytes(),
+            worker_token.as_bytes(),
+        ))
+    {
+        return None;
+    }
+    Some((Box::new(reader), Box::new(write_half)))
+}
+
+fn map_elevated_exit_code(code: Option<i32>, handoff_exits_zero: bool) -> &'static str {
+    if handoff_exits_zero {
+        match code {
+            Some(1223 | 1224) => "permission",
+            _ => "failed",
+        }
+    } else {
+        match code {
+            Some(126 | 127) => "permission",
+            _ => "failed",
+        }
+    }
+}
+
+async fn bootstrap_elevated_connection<F>(
+    listener: TcpListener,
+    child_wait: F,
+    worker_token: String,
+    handoff_exits_zero: bool,
+) -> BootstrapOutcome
+where
+    F: std::future::Future<Output = Option<i32>> + Send,
+{
+    let mut pending_auth = tokio::task::JoinSet::new();
+    let mut child_running = true;
+    tokio::pin!(child_wait);
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if pending_auth.len() < 32 => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let expected = worker_token.clone();
+                        pending_auth.spawn(async move {
+                            authenticate_worker_stream(stream, &expected).await
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            res = pending_auth.join_next(), if !pending_auth.is_empty() => {
+                if let Some(Ok(Some((reader, writer)))) = res {
+                    pending_auth.abort_all();
+                    return BootstrapOutcome::Authenticated { reader, writer };
+                }
+            }
+            code = &mut child_wait, if child_running => {
+                child_running = false;
+                if code == Some(0) && handoff_exits_zero {
+                    continue;
+                }
+                return BootstrapOutcome::Failed(
+                    map_elevated_exit_code(code, handoff_exits_zero),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn tun_message(code: &str) -> &'static str {
     match code {
         "driver" => "无法加载虚拟网卡驱动，请检查安装包",
@@ -1641,6 +1862,8 @@ pub(crate) fn tun_message(code: &str) -> &'static str {
         "loop" => "虚拟网卡规则覆盖了网关或上游代理地址，请缩小范围",
         "permission" => "虚拟网卡需要管理员授权，授权后请重试",
         "network-helper" => "无法连接网络助手，请检查系统后台项目权限或重新安装网络助手",
+        "invalid" | "reconfigure-failed:invalid" => "虚拟网卡配置无效，未能更新规则",
+        "reconfigure-failed:failed" => "更新虚拟网卡规则失败",
         "cancelled" => "连接已取消",
         "timeout" => "等待虚拟网卡就绪超时",
         _ => "无法启动虚拟网卡",
@@ -1823,5 +2046,149 @@ mod tests {
 
         lease.restore().await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn elevated_bootstrap_keeps_accepting_after_windows_handoff_exit_zero_and_validates_token(
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_token = "ab".repeat(24);
+        let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
+
+        let expected = worker_token.clone();
+        let boot = tokio::spawn(async move {
+            bootstrap_elevated_connection(
+                listener,
+                async move { exit_rx.await.unwrap_or(None) },
+                expected,
+                true,
+            )
+            .await
+        });
+
+        // Simulate Windows ShellExecuteExW trampoline exiting 0 immediately after spawn.
+        exit_tx.send(Some(0)).unwrap();
+        tokio::task::yield_now().await;
+
+        // Random local traffic sending an invalid token or disconnecting must not consume accept().
+        let mut rogue = tokio::net::TcpStream::connect(addr).await.unwrap();
+        rogue.write_all(b"wrong-token\n").await.unwrap();
+        drop(rogue);
+
+        let silent_close = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(silent_close);
+
+        // Now the real elevated helper connects with the valid worker_token.
+        let mut worker = tokio::net::TcpStream::connect(addr).await.unwrap();
+        worker
+            .write_all(format!("{worker_token}\n").as_bytes())
+            .await
+            .unwrap();
+
+        match boot.await.unwrap() {
+            BootstrapOutcome::Authenticated { mut writer, .. } => {
+                writer.write_all(b"ok\n").await.unwrap();
+                let mut reader = BufReader::new(worker);
+                let mut ack = String::new();
+                reader.read_line(&mut ack).await.unwrap();
+                assert_eq!(ack, "ok\n");
+            }
+            BootstrapOutcome::Failed(code) => panic!("unexpected failure: {code}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn elevated_bootstrap_maps_pkexec_and_connect_errors_cleanly() {
+        for (exit_code, handoff_exits_zero, expected) in [
+            (Some(126), false, "permission"),
+            (Some(127), false, "permission"),
+            (Some(1), false, "failed"),
+            (None, false, "failed"),
+            (Some(0), false, "failed"),
+            (Some(1223), true, "permission"),
+            (Some(1224), true, "permission"),
+            (Some(1), true, "failed"),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let outcome = bootstrap_elevated_connection(
+                listener,
+                async move { exit_code },
+                "cd".repeat(24),
+                handoff_exits_zero,
+            )
+            .await;
+            match outcome {
+                BootstrapOutcome::Failed(code) => assert_eq!(code, expected),
+                BootstrapOutcome::Authenticated { .. } => panic!("expected failure"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_plan_validates_ascii_domains_control_host_limit_and_tun_messages() {
+        let bad_unicode = TunRoutingSpec {
+            port: 18080,
+            global: false,
+            gateways: vec![TunGatewayRules {
+                gateway_id: "gw1".into(),
+                gateway_name: "HK".into(),
+                rules: vec![rule(TunRuleType::DomainSuffix, "例子.example")],
+            }],
+            keep_control_addresses: false,
+            system_proxy_enabled: false,
+        };
+        assert_eq!(
+            TunPlan::from_spec(&bad_unicode, false).unwrap_err().code,
+            "tun_invalid_config"
+        );
+
+        let bad_symbol = TunRoutingSpec {
+            port: 18080,
+            global: false,
+            gateways: vec![TunGatewayRules {
+                gateway_id: "gw1".into(),
+                gateway_name: "HK".into(),
+                rules: vec![rule(TunRuleType::DomainSuffix, "a+b.example")],
+            }],
+            keep_control_addresses: false,
+            system_proxy_enabled: false,
+        };
+        assert_eq!(
+            TunPlan::from_spec(&bad_symbol, false).unwrap_err().code,
+            "tun_invalid_config"
+        );
+
+        let plan = TunPlan::from_spec(
+            &TunRoutingSpec {
+                port: 18080,
+                global: false,
+                gateways: vec![],
+                keep_control_addresses: false,
+                system_proxy_enabled: false,
+            },
+            false,
+        )
+        .unwrap();
+        let too_many_hosts: Vec<String> = (0..=MAX_CONTROL_HOSTS)
+            .map(|i| format!("h{i}.example"))
+            .collect();
+        let err = resolve_control_hosts(&plan, &too_many_hosts, &HashMap::new(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "tun_control");
+
+        assert_ne!(
+            tun_message("reconfigure-failed:invalid"),
+            tun_message("failed")
+        );
+        assert_ne!(
+            tun_message("reconfigure-failed:failed"),
+            tun_message("failed")
+        );
+        assert_eq!(
+            tun_message("invalid"),
+            tun_message("reconfigure-failed:invalid")
+        );
     }
 }

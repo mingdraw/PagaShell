@@ -283,6 +283,7 @@ class InMemoryBinding extends Bindings {
         knownHosts: knownHosts,
         daemon: daemonClient,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: secretSync == null,
       ),
     );
     final x11 = Get.put(
@@ -294,6 +295,7 @@ class InMemoryBinding extends Bindings {
         daemon: daemonClient,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: secretSync == null,
       ),
     );
     sessions.savedMoshEnabled = (id) => hosts.byId(id)?.moshEnabled == true;
@@ -380,6 +382,7 @@ class InMemoryBinding extends Bindings {
         knownHosts: knownHosts,
         serverFactory: const _InMemoryMcpServerFactory(),
         daemon: daemonClient,
+        handleResolveHostSecrets: secretSync == null,
       ),
     );
     final projects = Get.put(
@@ -399,6 +402,7 @@ class InMemoryBinding extends Bindings {
         daemon: daemonClient,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        handleResolveHostSecrets: secretSync == null,
       ),
     );
     Get.put<SystemTray>(systemTray);

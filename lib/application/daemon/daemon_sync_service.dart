@@ -27,6 +27,7 @@ import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 import '../tray/system_tray_controller.dart';
+import 'host_secret_callback.dart';
 
 /// 将本地凭据保险库中的后台服务密文增量同步到守护进程内存（禁止落盘）。
 class DaemonSecretSync {
@@ -197,6 +198,7 @@ class DaemonSyncService extends GetxController {
   final _knownPresentSecretRefs = <String>{};
 
   StreamSubscription<DaemonEvent>? _eventsSub;
+  StreamSubscription<DaemonCallback>? _callbacksSub;
   Timer? _snapshotTimer;
   Timer? _sessionsTimer;
   Future<void> _syncChain = Future<void>.value();
@@ -208,6 +210,9 @@ class DaemonSyncService extends GetxController {
   void onInit() {
     super.onInit();
     _eventsSub = _daemon.events.listen(_handleDaemonEvent);
+    _callbacksSub = _daemon.callbacks.listen(
+      (callback) => unawaited(_handleDaemonCallback(callback)),
+    );
     _workers.addAll([
       ever(_hosts.hosts, (_) => _scheduleSnapshotSync()),
       ever(_gateways.hosts, (_) => _scheduleSnapshotSync()),
@@ -247,7 +252,25 @@ class DaemonSyncService extends GetxController {
       unawaited(cancel);
     }
     _eventsSub = null;
+    if (_callbacksSub?.cancel() case final Future<void> cancel) {
+      unawaited(cancel);
+    }
+    _callbacksSub = null;
+    unawaited(_disposeDaemonQuietly());
     super.onClose();
+  }
+
+  Future<void> _disposeDaemonQuietly() async {
+    try {
+      await _daemon.dispose();
+    } on Object {
+      // 退出或重建清理失败不阻断释放流程。
+    }
+  }
+
+  Future<void> _handleDaemonCallback(DaemonCallback callback) async {
+    if (_disposed || callback.method != 'ui.resolve_host_secrets') return;
+    await replyHostSecrets(_daemon, callback, _secretSync.syncHostSecrets);
   }
 
   Future<void> _initialize() async {
@@ -278,6 +301,8 @@ class DaemonSyncService extends GetxController {
     if (_disposed) return;
     try {
       await _daemon.request('ui.attach');
+      // 首次快照和附着之间的会话变更可能被守护进程忽略，附着后补发最新列表。
+      await syncUiSessionsNow();
     } on Object {
       // 守护进程不可达时保持降级运行。
     }
@@ -350,9 +375,9 @@ class DaemonSyncService extends GetxController {
       // 守护进程可能已先行响应并断开连接。
     } finally {
       try {
-        await _daemon.disconnect().timeout(const Duration(seconds: 1));
+        await _daemon.dispose().timeout(const Duration(seconds: 1));
       } on Object {
-        // 断开连接是尽力清理操作。
+        // 断开与释放是尽力清理操作。
       }
     }
   }

@@ -10,6 +10,7 @@ import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/vault/secret_store.dart';
+import '../daemon/host_secret_callback.dart';
 import '../session/session_controller.dart';
 import 'project_client.dart';
 import 'project_connector.dart';
@@ -29,6 +30,7 @@ class CodeProjectsController extends GetxController {
     this._daemon,
     this._knownHosts,
     this._syncHostSecrets,
+    this.handleResolveHostSecrets = true,
   });
 
   final RxBool enabled;
@@ -40,6 +42,7 @@ class CodeProjectsController extends GetxController {
   final DaemonClient? _daemon;
   final KnownHostRepository? _knownHosts;
   final Future<void> Function(String hostId)? _syncHostSecrets;
+  final bool handleResolveHostSecrets;
   String get endpointUrl => _mcp.endpointUrl;
   final projects = <CodeProject>[].obs;
   final clients = <String, ProjectClient>{}.obs;
@@ -609,27 +612,10 @@ class CodeProjectsController extends GetxController {
         final recorded = await repository.trustIfAbsent(presented);
         await daemon.replyCallback(callback.id, result: {'approved': recorded});
       case 'ui.resolve_host_secrets':
+        if (!handleResolveHostSecrets) return;
         final syncFn = _syncHostSecrets;
         if (syncFn == null) return;
-        final hostId = callback.params['hostId'];
-        if (hostId is! String || hostId.isEmpty) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'invalid_params',
-            errorMessage: '缺少 hostId',
-          );
-          return;
-        }
-        try {
-          await syncFn(hostId);
-          await daemon.replyCallback(callback.id, result: const {'ok': true});
-        } on Object catch (error) {
-          await daemon.replyCallback(
-            callback.id,
-            errorCode: 'resolve_secrets_failed',
-            errorMessage: error.toString(),
-          );
-        }
+        await replyHostSecrets(daemon, callback, syncFn);
     }
   }
 }

@@ -163,11 +163,15 @@ impl Plan {
     }
 
     pub fn probe_domain(&self) -> String {
-        let label = format!("ps-{}", &self.id[..12]);
-        if let Some(first) = self.suffix.first() {
-            if first.len() + label.len() < 253 {
-                return format!("{label}.{first}");
-            }
+        let id_prefix = &self.id[..self.id.len().min(12)];
+        let label = format!("ps-{id_prefix}");
+        if let Some(first) = self
+            .suffix
+            .iter()
+            .filter(|suffix| suffix.len() + label.len() < 253)
+            .min()
+        {
+            return format!("{label}.{first}");
         }
         format!("{label}.pagashell.example")
     }
@@ -176,15 +180,11 @@ impl Plan {
         &self.id[..8]
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     pub fn darwin_owner_file(&self) -> String {
         format!("/var/run/pagashell-tun-{}.owner", self.id)
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", windows)),
-        allow(dead_code)
-    )]
     pub fn resolver_domains(&self, probe: &str) -> Vec<String> {
         for domain in &self.suffix {
             if probe == domain
@@ -682,6 +682,50 @@ mod tests {
         assert_eq!(
             route_prefix("fe80::1%en0/64"),
             Some(IpNet::from_str("fe80::/64").unwrap())
+        );
+    }
+
+    #[test]
+    fn probe_domain_and_dns_signature_are_invariant_to_suffix_reordering() {
+        let first = Plan {
+            id: TEST_ID.to_string(),
+            port: 18080,
+            suffix: vec!["zeta.example".to_string(), "alpha.example".to_string()],
+            ..Default::default()
+        };
+        let reordered = Plan {
+            suffix: vec![
+                "alpha.example".to_string(),
+                "zeta.example".to_string(),
+                "alpha.example".to_string(),
+            ],
+            ..first.clone()
+        };
+        assert_eq!(first.dns_signature(), reordered.dns_signature());
+        assert_eq!(first.probe_domain(), reordered.probe_domain());
+        assert_eq!(first.probe_domain(), "ps-1234567890ab.alpha.example");
+        assert_eq!(first.resolver_domains(&first.probe_domain()), first.suffix);
+
+        let long_suffix = format!("{}.example", "a".repeat(240));
+        let with_long_first = Plan {
+            suffix: vec![long_suffix.clone(), "beta.example".to_string()],
+            ..first.clone()
+        };
+        let with_long_second = Plan {
+            suffix: vec!["beta.example".to_string(), long_suffix],
+            ..first
+        };
+        assert_eq!(
+            with_long_first.dns_signature(),
+            with_long_second.dns_signature()
+        );
+        assert_eq!(
+            with_long_first.probe_domain(),
+            with_long_second.probe_domain()
+        );
+        assert_eq!(
+            with_long_first.probe_domain(),
+            "ps-1234567890ab.beta.example"
         );
     }
 }

@@ -82,4 +82,6 @@ abstract interface class DaemonClient {
   });
 
   Future<void> disconnect();
+
+  Future<void> dispose();
 }
