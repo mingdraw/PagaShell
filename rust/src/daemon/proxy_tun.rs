@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::proxy_os::SystemProxyError;
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(crate) const MAC_NETWORK_SOCKET_PATH: &str =
     "/Library/Application Support/PagaShell Virtual Adapter/network.sock";
 const TUN_RESTORE_ERROR: &str = "恢复虚拟网卡路由或 DNS 失败，请重试停止代理";
@@ -892,6 +893,7 @@ async fn change_installation(
 
 #[derive(Clone)]
 enum TunTransport {
+    #[cfg(any(target_os = "macos", all(unix, test)))]
     MacSocket(PathBuf),
     ElevatedHelper(PathBuf),
 }
@@ -936,6 +938,7 @@ pub(crate) struct DesktopTunLeaseImpl {
 }
 
 impl DesktopTunLeaseImpl {
+    #[cfg(any(target_os = "macos", all(unix, test)))]
     pub(crate) fn mac_os(plan: TunPlan, socket_override: Option<PathBuf>) -> Arc<Self> {
         let path = socket_override.unwrap_or_else(|| PathBuf::from(MAC_NETWORK_SOCKET_PATH));
         Self::new_with_transport(plan, false, TunTransport::MacSocket(path))
@@ -1063,6 +1066,7 @@ impl DesktopTunLeaseImpl {
             return;
         }
         match transport {
+            #[cfg(any(target_os = "macos", all(unix, test)))]
             TunTransport::MacSocket(sock_path) => {
                 let Ok(Ok(stream)) = tokio::time::timeout(
                     Duration::from_secs(5),

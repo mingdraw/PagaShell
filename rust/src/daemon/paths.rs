@@ -1,7 +1,7 @@
 //! Runtime paths, single-instance locking, and per-user auth token storage for the daemon.
 use std::{
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
 };
@@ -10,6 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -17,6 +19,7 @@ use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
+#[cfg(unix)]
 const UNIX_SUN_PATH_SAFE_LEN: usize = 100;
 
 #[derive(Clone, Debug)]
@@ -24,6 +27,7 @@ pub(crate) struct DaemonPaths {
     pub runtime_dir: PathBuf,
     pub endpoint: String,
     pub token_file: PathBuf,
+    #[cfg_attr(windows, allow(dead_code))]
     pub lock_file: PathBuf,
 }
 

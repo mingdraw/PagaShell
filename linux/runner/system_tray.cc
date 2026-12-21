@@ -17,7 +17,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1368,7 +1367,8 @@ struct LinuxDaemonHost : public std::enable_shared_from_this<LinuxDaemonHost> {
   void* daemon = nullptr;
   std::shared_ptr<LinuxSystemTray> tray;
   std::mutex mu;
-  std::optional<PendingLinuxTrayUpdate> pending;
+  bool has_pending = false;
+  PendingLinuxTrayUpdate pending;
   bool update_scheduled = false;
   bool alive = true;
 };
@@ -1433,12 +1433,14 @@ int RunLinuxDaemonTray() {
 
   host->tray = std::make_shared<LinuxSystemTray>(
       [weak_host]() {
-        if (auto h = weak_host.lock(); h && h->daemon) {
+        auto h = weak_host.lock();
+        if (h && h->daemon) {
           pagashell_daemon_tray_activated(h->daemon);
         }
       },
       [weak_host](const std::string& id) {
-        if (auto h = weak_host.lock(); h && h->daemon) {
+        auto h = weak_host.lock();
+        if (h && h->daemon) {
           pagashell_daemon_tray_menu_selected(h->daemon, id.c_str());
         }
       });
@@ -1457,6 +1459,7 @@ int RunLinuxDaemonTray() {
       std::lock_guard<std::mutex> lock(h->mu);
       if (!h->alive) return;
       h->pending = std::move(next);
+      h->has_pending = true;
       if (!h->update_scheduled) {
         h->update_scheduled = true;
         schedule = true;
@@ -1467,19 +1470,25 @@ int RunLinuxDaemonTray() {
           G_PRIORITY_DEFAULT_IDLE,
           +[](gpointer data) -> gboolean {
             auto* ptr = static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-            if (auto locked = ptr->lock()) {
-              std::optional<PendingLinuxTrayUpdate> update;
+            auto locked = ptr->lock();
+            if (locked) {
+              bool has_update = false;
+              PendingLinuxTrayUpdate update;
               {
                 std::lock_guard<std::mutex> lock(locked->mu);
                 locked->update_scheduled = false;
                 if (!locked->alive) return G_SOURCE_REMOVE;
-                update = std::move(locked->pending);
-                locked->pending.reset();
+                if (locked->has_pending) {
+                  update = std::move(locked->pending);
+                  locked->pending = PendingLinuxTrayUpdate{};
+                  locked->has_pending = false;
+                  has_update = true;
+                }
               }
-              if (update && locked->tray) {
-                locked->tray->ApplyState(update->tooltip,
-                                         update->has_active_services,
-                                         std::move(update->items));
+              if (has_update && locked->tray) {
+                locked->tray->ApplyState(update.tooltip,
+                                         update.has_active_services,
+                                         std::move(update.items));
               }
             }
             return G_SOURCE_REMOVE;
@@ -1499,7 +1508,8 @@ int RunLinuxDaemonTray() {
         G_PRIORITY_DEFAULT_IDLE,
         +[](gpointer data) -> gboolean {
           auto* ptr = static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-          if (auto locked = ptr->lock(); locked && locked->loop) {
+          auto locked = ptr->lock();
+          if (locked && locked->loop) {
             g_main_loop_quit(locked->loop);
           }
           return G_SOURCE_REMOVE;
@@ -1534,7 +1544,8 @@ int RunLinuxDaemonTray() {
   {
     std::lock_guard<std::mutex> lock(host->mu);
     host->alive = false;
-    host->pending.reset();
+    host->has_pending = false;
+    host->pending = PendingLinuxTrayUpdate{};
   }
   void* daemon_ptr = host->daemon;
   host->daemon = nullptr;

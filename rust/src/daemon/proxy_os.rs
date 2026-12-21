@@ -893,7 +893,7 @@ pub(crate) mod win_settings {
 mod windows_impl {
     use tokio::sync::Mutex;
     use windows_sys::Win32::Foundation::{
-        GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD,
+        GetLastError, GlobalFree, SetLastError, ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD,
     };
     use windows_sys::Win32::Networking::WinInet::{
         InternetQueryOptionW, InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION,
@@ -901,12 +901,10 @@ mod windows_impl {
         INTERNET_PER_CONN_FLAGS_UI, INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTION_LISTW,
         INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_PROXY_SERVER,
     };
-    use windows_sys::Win32::System::Memory::GlobalFree;
 
     use super::win_settings::{
-        self, is_empty_manual_leftover, local_settings, manual_owner, matches_installed,
-        parse_upstream, restore_manual, should_restore, ManualProxyOwner, WinSettings, K_ACTIVE,
-        K_MANUAL, K_PAC,
+        is_empty_manual_leftover, local_settings, manual_owner, matches_installed, parse_upstream,
+        restore_manual, should_restore, ManualProxyOwner, WinSettings, K_ACTIVE, K_MANUAL, K_PAC,
     };
     use super::*;
 
@@ -955,7 +953,7 @@ mod windows_impl {
             let mut size = list.dwSize;
             SetLastError(0);
             if InternetQueryOptionW(
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 INTERNET_OPTION_PER_CONNECTION_OPTION,
                 (&raw mut list).cast(),
                 &mut size,
@@ -967,7 +965,7 @@ mod windows_impl {
                 size = list.dwSize;
                 SetLastError(0);
                 if InternetQueryOptionW(
-                    std::ptr::null_mut(),
+                    std::ptr::null(),
                     INTERNET_OPTION_PER_CONNECTION_OPTION,
                     (&raw mut list).cast(),
                     &mut size,
@@ -1005,9 +1003,9 @@ mod windows_impl {
             list.pOptions = options.as_mut_ptr();
             SetLastError(0);
             if InternetSetOptionW(
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 INTERNET_OPTION_PER_CONNECTION_OPTION,
-                (&raw mut list).cast(),
+                (&raw const list).cast(),
                 list.dwSize,
             ) == 0
             {
@@ -1015,9 +1013,9 @@ mod windows_impl {
             }
             SetLastError(0);
             if InternetSetOptionW(
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 INTERNET_OPTION_SETTINGS_CHANGED,
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 0,
             ) == 0
             {
@@ -1025,9 +1023,9 @@ mod windows_impl {
             }
             SetLastError(0);
             if InternetSetOptionW(
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 INTERNET_OPTION_REFRESH,
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 0,
             ) == 0
             {
