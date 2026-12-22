@@ -5,8 +5,12 @@
 #include <cstring>
 
 extern "C" intptr_t pagashell_rdp_worker_main();
+extern "C" intptr_t pagashell_mcp_stdio_main();
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--mcp-stdio") == 0) {
+    return static_cast<int>(pagashell_mcp_stdio_main());
+  }
   if (argc == 2 && std::strcmp(argv[1], "--pagashell-rdp-worker") == 0) {
     return static_cast<int>(pagashell_rdp_worker_main());
   }

@@ -36,13 +36,13 @@ void main() {
 
     await tray.initialize();
     const state = SystemTrayState(
-      tooltip: 'PagaShell · MCP :47321',
+      tooltip: 'PagaShell · 动态代理 1',
       hasActiveServices: true,
       items: [
         SystemTrayMenuItem.action(id: 'window.show', label: '显示 PagaShell'),
         SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.submenu(
-          label: '本地 MCP 服务',
+          label: '动态代理 1',
           children: [
             SystemTrayMenuItem.info('状态：运行中'),
             SystemTrayMenuItem.checkbox(
@@ -67,7 +67,7 @@ void main() {
       'setBackgroundMode',
     ]);
     final payload = calls[1].arguments as Map<Object?, Object?>;
-    expect(payload['tooltip'], 'PagaShell · MCP :47321');
+    expect(payload['tooltip'], 'PagaShell · 动态代理 1');
     expect(payload['hasActiveServices'], isTrue);
     final items = payload['items'] as List<Object?>;
     expect(items, hasLength(3));

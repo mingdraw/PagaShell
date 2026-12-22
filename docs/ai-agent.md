@@ -46,30 +46,31 @@ Agent 位于主窗口右侧，可以巡检已连接的 SSH 服务器、后台执
 - 每轮最多执行 24 批工具调用。到达上限可点「继续执行」，在原模型和会话仍有效时保留已完成步骤并接着处理。先发送新消息则使用已有记录开始下一轮。已执行过工具的中断请求请查看记录后再提交指令，避免重复执行。
 - 标题栏可新建对话。点击历史按钮可在 Agent 栏内搜索、打开或删除历史对话。历史在本机加密保存；重新打开历史后，需要重新选择会话引用。
 
-## 本地 MCP 服务（供 Codex 等外部工具调用）
+## 本机 MCP 命令（供 Codex 等外部工具调用）
 
-PagaShell 内置纯本地 **MCP Streamable HTTP** 服务，允许本机的 **OpenAI Codex CLI**、**Claude Code**、**Cursor** 等外部工具直接复用 PagaShell 已建立的 SSH 会话和已保存的 SSH 服务进行巡检、命令执行、配置修改与回滚。
+运维工具和项目工具都通过 [MCP 标准输入输出](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) 接入。外部客户端按需启动一个本机子进程，通过 `stdin` 发送请求并从 `stdout` 读取 JSON 响应，错误提示写入 `stderr`。无需 MCP 端口、令牌、启停开关或托盘菜单。
 
-### 启用与接入
+### 接入运维工具
 
-1. 打开「设置 → AI」，下滑至 **本地 MCP 服务** 区域（无需先配置第三方模型 API Key）。
-2. 开启「启用运维 MCP」（默认关闭）。服务仅监听 `http://127.0.0.1:<端口>/mcp`（默认端口 `47321`），并自动生成高熵 Bearer 令牌存入本机凭据保险库/钥匙串。只需要项目工具时，请直接在[远端代码开发标签](remote-code-projects.md)中启用项目 MCP。
-3. 点击「复制 Codex 配置」，粘贴到 `~/.codex/config.toml`：
+1. 打开并解锁 PagaShell，进入「设置 → AI → 运维 MCP」。无需预先填写模型 API Key。只需要项目工具时，直接从[项目卡片](remote-code-projects.md)复制配置。
+2. 点击「复制 Codex 配置」，粘贴到 `~/.codex/config.toml`。其他支持 stdio 的客户端可使用「复制 MCP JSON」。升级时替换原来的整个服务器条目，移除旧 URL、认证头或令牌环境变量配置。
+3. 在客户端重新连接。PagaShell 会根据当前安装位置生成 `command`，路径和参数分开填写。移动应用后请重新复制配置。以下是 macOS 的 [Codex 配置](https://developers.openai.com/codex/config-reference/)示例。
 
 ```toml
 [mcp_servers.pagashell]
-url = "http://127.0.0.1:47321/mcp"
-http_headers = { "Authorization" = "Bearer <token>" }
+command = "/Applications/pagashell.app/Contents/MacOS/pagashell"
+args = ["--mcp-stdio"]
 ```
 
-也可点击「复制 MCP JSON」用于 Claude Code、Cursor 等标准 MCP HTTP 客户端。
+每个客户端独立连接。最后一个运维客户端退出时，守护进程释放为运维工具建立的后台 SSH 连接，保留用户打开的终端。完全退出 PagaShell 会结束所有命令进程的连接。若提示工作区不可用，请先打开并解锁更新后的 PagaShell，再重新连接客户端。
+
+在 Codex 中可用 `codex mcp list --json` 核对配置，确认传输方式为 `stdio`。要验证实际连接，请在客户端查看工具列表。运维入口应包含 `list_hosts`，仅状态项目应只列出 `project_status`。如果配置存在但清单为空，请完全退出旧版 PagaShell（包括托盘中的后台进程），打开新版并解锁，然后重新连接客户端。
 
 ### 安全与访问策略
 
-- **回环绑定与防重绑定**：仅绑定 `127.0.0.1`，严格校验 `Host` 与 `Origin` 请求头，强制 `Authorization: Bearer` 常量时间校验；支持随时在设置中重置令牌，旧令牌立即失效。
-- **权限模式**：
-  - **完全放行（默认）**：暴露巡检、按需连接、后台命令、配置编辑、回滚与交互终端发送工具，由 Codex 等外部工具自身流程审批。
-  - **只读模式**：隐藏并拒绝 `edit_remote_file`、`rollback_remote_file`、`send_terminal_command`，`exec_ssh_command` 仅允许白名单只读命令。切换模式后会通过 SSE 推送 `notifications/tools/list_changed`。
+- **本机访问范围**　工作区解锁后，同一系统账号下的程序都可调用命令。隐藏到托盘后，工作区可继续在守护进程中运行。命令通过本机套接字或命名管道连接守护进程，进程间身份校验由 PagaShell 自动完成。
+- **只读模式（默认）**　首次使用和从旧 HTTP 配置迁移时均采用只读模式。隐藏并拒绝 `edit_remote_file`、`rollback_remote_file`、`send_terminal_command`，`exec_ssh_command` 仅允许白名单只读命令。
+- **完全放行**　仅在信任同一账号下的程序时选择。外部工具自行审批后台命令、配置编辑、回滚与交互终端发送。选择会被保存。切换模式时，已初始化的客户端会收到 `notifications/tools/list_changed`，未自动更新工具列表时可重新连接。
 - **凭据与主机指纹保护**：所有工具、资源与审计日志均不返回密码、私钥、口令、API Key 或主机备注，并自动脱敏敏感赋值与私钥块；`connect_host` 仅支持已保存凭据且**主机指纹已在 PagaShell 中确认信任**的 SSH 服务，拒绝未信任或已变更指纹的主机；`edit_remote_file` 始终执行 SHA-256 核对、自动创建时间戳备份并拦截凭据类敏感文件。
 - **能力清单**：
   - **Tools**：`list_sessions`、`list_hosts`、`connect_host`、`inspect_server_profile`、`get_server_status`、`get_processes`、`get_network_ports`、`get_docker_resources`、`list_remote_dir`、`read_remote_file`、`read_terminal_output`、`read_skill`、`exec_ssh_command`，以及完全放行模式下的 `edit_remote_file`、`rollback_remote_file`、`send_terminal_command`。
@@ -78,19 +79,19 @@ http_headers = { "Authorization" = "Bearer <token>" }
 
 ## 远端代码开发
 
-「设置 → 实验性 → 远端代码开发」统一控制 PagaCode 项目和普通 SSH 终端的开发工具。没有保存过选择时默认开启，升级保留原开关状态。启用时不自动连接项目、启动 MCP 或改变访问权限。
+「设置 → 实验性 → 远端代码开发」统一控制 PagaCode 项目和普通 SSH 终端的开发工具。没有保存过选择时默认开启，升级保留原开关状态。启用时不自动连接项目或改变访问权限。
 
 ### 引用 PagaCode 项目
 
 在 Windows、macOS 或 Linux 远端安装 [PagaCode](https://github.com/mingdraw/PagaCode) 并登记目录。Windows 可使用 OpenSSH Server 与 `pagacode.exe`，项目工具无需 Bash 或 Python。从顶栏或 Agent 输入框的代码图标打开「远端代码开发」标签。连接后点击「在 Agent 中引用」，工具和返回内容仅限当前项目的授权范围。项目对话临时保存在内存中，退出项目时清空。
 
-外部 harness 可在项目卡片中独立启用「项目 MCP」。项目和运维共用同一个 `/mcp` 地址，默认 `http://127.0.0.1:47321/mcp`。每个令牌只对应一份授权。仅启用项目时，客户端无法调用运维工具。请参阅[部署、授权与调用示例](remote-code-projects.md)。
+从项目卡片的「项目 MCP」复制配置，参数中会附带该项目的本机 ID。这个命令只提供目标项目的工具，运维权限不会扩大项目权限。请参阅[部署、授权与调用示例](remote-code-projects.md)。
 
 ### 普通 SSH 终端工具
 
 在具备 POSIX 环境的主机上，也可直接引用终端使用下面五项工具。文件操作使用远端 POSIX 命令，搜索与查找通过 SSH 临时运行 Python 3.7+ 标准库脚本，命令执行使用远端 `/bin/bash`。无需安装常驻进程。
 
-在「设置 → AI」可查看本地 MCP 服务是否运行，以及外部工具的代码访问权限。内置 Agent 可点击输入框里的「引用 SSH 终端」，也可通过 `@` 引用普通 SSH 终端。输入框显示当前草稿已引用的 SSH 终端数量。
+在「设置 → AI → 运维 MCP」可查看和修改外部工具的访问权限。内置 Agent 可点击输入框里的「引用 SSH 终端」，也可通过 `@` 引用普通 SSH 终端。输入框显示当前草稿已引用的 SSH 终端数量。
 
 外部 Agent 通过 MCP 调用 `list_sessions`，选择 `supportsRemoteCode` 为真的会话。也可以通过 `connect_host` 打开已信任的普通 SSH 服务。下面以 `ssn-1` 为例，请换成实际的 `session_id`。Mosh、Telnet、本地终端、SFTP 和远程桌面均不能用作目标。
 
@@ -144,7 +145,7 @@ http_headers = { "Authorization" = "Bearer <token>" }
 - 搜索默认跳过常见构建目录，可用 `include_generated: true` 纳入。跳过符号链接、已知凭据路径和无法解码的文本。出现 `skipped` 或 `incomplete` 时，请检查编码或缩小目录范围，不能据此断定全项目没有匹配。
 - 内置 Agent 与 MCP 复用按连接隔离的本机内存缓存，预算约 12 MiB，最多 96 项。文件可直接复用 5 秒，查询结果可复用 30 秒，`refresh: true` 可强制核实。文件快照在 2 分钟内可通过原始字节的 SHA-256 复核。关闭开关或断开连接会清理相应缓存，写入和运行命令时也会使旧快照失效。
 - 先预检整批内容，再逐文件校验当前摘要、备份并写入。批次中途失败时，请查阅 `applied`、`files` 与 `failed_path`，已写入的文件不会自动回退。内置 Agent 可点击变更卡回滚。MCP 可调用 `rollback_remote_file`，传入 `path`，将返回的 `sha256` 填入 `current_sha256`，将 `original_sha256` 填入 `backup_sha256` 并附上 `backup_path`。撤销新文件时省略两个备份参数。
-- 关闭实验开关会断开 PagaCode 项目、撤销项目 MCP 授权，拒绝新的终端开发工具请求，并尝试取消查询与 Bash。已发出的写入或远端子进程仍可能完成。原有 SSH 运维工具仍按各自权限工作。
+- 关闭实验开关会断开 PagaCode 项目、结束项目 MCP 连接，拒绝新的终端开发工具请求，并尝试取消查询与 Bash。已发出的写入或远端子进程仍可能完成。原有 SSH 运维工具仍按各自权限工作。
 - 缓存不写磁盘。所选代码片段、差异和日志会返回给调用方，内置 Agent 的上下文也会按原有机制进入本机加密历史。请只向获准访问项目的模型和客户端开放，避免在参数或命令中写入密钥。
 
 <details>

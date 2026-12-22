@@ -197,35 +197,3 @@ abstract interface class McpServerDelegate {
     Map<String, String> arguments,
   );
 }
-
-/// 同一个回环监听器上的一份授权。会话、通知和工具均按授权隔离。
-abstract interface class McpServerHandle {
-  int get port;
-  int get activeSessionCount;
-  Stream<int> get activeSessionCountStream;
-
-  void updateToken(String token);
-  void notifyToolsListChanged();
-  Future<void> close();
-}
-
-/// 每个实例只管理一个回环监听器。最后一份授权关闭时释放端口。
-abstract interface class McpServerFactory {
-  Future<McpServerHandle> start({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  });
-
-  /// 新端口绑定成功后才保存配置。绑定或保存失败时保留原监听。
-  Future<void> changePort(int port, Future<void> Function() save);
-}
-
-/// 项目只需要共用地址和注册自己的工具，不接触运维令牌或执行器。
-abstract interface class ProjectMcpHost {
-  String get endpointUrl;
-  Future<McpServerHandle> registerProject({
-    required String token,
-    required McpServerDelegate delegate,
-  });
-}

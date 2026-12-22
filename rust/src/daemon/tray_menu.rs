@@ -18,9 +18,6 @@ pub(crate) const ACTION_GLOBAL_PROXY_OPEN_CENTER: &str = "proxy.global.openCente
 pub(crate) const ACTION_GLOBAL_PROXY_TOGGLE_SYSTEM_PROXY: &str = "proxy.global.toggleSystemProxy";
 pub(crate) const ACTION_GLOBAL_PROXY_TOGGLE_TUN: &str = "proxy.global.toggleTun";
 pub(crate) const GLOBAL_PROXY_GATEWAY_PREFIX: &str = "proxy.global.gateway:";
-pub(crate) const ACTION_TOGGLE_MCP: &str = "mcp.toggle";
-pub(crate) const ACTION_COPY_MCP_ENDPOINT: &str = "mcp.copyEndpoint";
-pub(crate) const ACTION_OPEN_MCP_SETTINGS: &str = "mcp.settings";
 pub(crate) const ACTION_QUICK_CONNECT: &str = "action.quickConnect";
 pub(crate) const ACTION_SETTINGS: &str = "action.settings";
 pub(crate) const ACTION_TOGGLE_MINIMIZE_TO_TRAY: &str = "setting.minimizeToTray";
@@ -220,17 +217,6 @@ pub(crate) fn build_tray_menu(state: &DaemonState) -> TrayMenuState {
             active_proxies.len(),
         ));
     }
-    if services.mcp_running || services.project_mcp_count > 0 {
-        tooltip_parts.push(format!("MCP :{}", services.mcp_port));
-    }
-    if services.project_mcp_count > 0 {
-        tooltip_parts.push(lang.count_str(
-            "项目 MCP @count",
-            "專案 MCP @count",
-            "Project MCP @count",
-            services.project_mcp_count,
-        ));
-    }
     if !interactive_sessions.is_empty() {
         tooltip_parts.push(lang.count_str(
             "会话 @count",
@@ -252,12 +238,8 @@ pub(crate) fn build_tray_menu(state: &DaemonState) -> TrayMenuState {
         "PagaShell".to_owned()
     };
 
-    let has_active_services = forward_running > 0
-        || x11_count > 0
-        || global_proxy_running
-        || !active_proxies.is_empty()
-        || services.mcp_running
-        || services.project_mcp_count > 0;
+    let has_active_services =
+        forward_running > 0 || x11_count > 0 || global_proxy_running || !active_proxies.is_empty();
 
     let mut items = Vec::new();
     if hidden_or_detached {
@@ -299,10 +281,6 @@ pub(crate) fn build_tray_menu(state: &DaemonState) -> TrayMenuState {
         )));
     } else {
         items.push(build_legacy_proxy_menu(lang, &active_proxies));
-    }
-
-    if services.mcp_configured {
-        items.push(build_mcp_menu(lang, services));
     }
 
     if !interactive_sessions.is_empty() {
@@ -773,104 +751,6 @@ fn build_legacy_proxy_menu(
     TrayMenuItem::submenu(header, children)
 }
 
-fn build_mcp_menu(lang: Lang, s: &super::state::RunningServiceSummary) -> TrayMenuItem {
-    let projects = s.project_mcp_count;
-    let header = if s.mcp_running || projects > 0 {
-        lang.tr(
-            "本地 MCP 服务（运行中 :@port）",
-            "本地 MCP 服務（執行中 :@port）",
-            "Local MCP Server (Running :@port)",
-        )
-        .replace("@port", &s.mcp_port.to_string())
-    } else {
-        lang.tr(
-            "本地 MCP 服务（已停止）",
-            "本地 MCP 服務（已停止）",
-            "Local MCP Server (Stopped)",
-        )
-        .to_owned()
-    };
-    let status_line = if projects > 0 && !s.mcp_running {
-        lang.tr(
-            "运维 MCP 已停止",
-            "維運 MCP 已停止",
-            "Operations MCP is off",
-        )
-        .to_owned()
-    } else if s.mcp_running {
-        if s.mcp_clients > 0 {
-            lang.count_str(
-                "状态：运行中 · @count 个客户端",
-                "狀態：執行中 · @count 個客戶端",
-                "Status: Running · @count clients",
-                s.mcp_clients,
-            )
-        } else {
-            lang.tr(
-                "状态：运行中（127.0.0.1:@port）",
-                "狀態：執行中（127.0.0.1:@port）",
-                "Status: Running (127.0.0.1:@port)",
-            )
-            .replace("@port", &s.mcp_port.to_string())
-        }
-    } else if s.mcp_has_error {
-        lang.tr("状态：启动失败", "狀態：啟動失敗", "Status: Start Failed")
-            .to_owned()
-    } else {
-        lang.tr("状态：已停止", "狀態：已停止", "Status: Stopped")
-            .to_owned()
-    };
-
-    let toggle_label = if s.mcp_busy {
-        lang.tr("正在处理…", "正在處理…", "Processing…")
-    } else if projects > 0 {
-        if s.mcp_running {
-            lang.tr("停止运维 MCP", "停止維運 MCP", "Stop operations MCP")
-        } else {
-            lang.tr("启用运维 MCP", "啟用維運 MCP", "Enable operations MCP")
-        }
-    } else if s.mcp_running {
-        lang.tr(
-            "停止本地 MCP 服务",
-            "停止本地 MCP 服務",
-            "Stop Local MCP Server",
-        )
-    } else {
-        lang.tr(
-            "启动本地 MCP 服务",
-            "啟動本地 MCP 服務",
-            "Start Local MCP Server",
-        )
-    };
-
-    let mut children = vec![TrayMenuItem::info(status_line)];
-    if projects > 0 {
-        children.push(TrayMenuItem::info(lang.count_str(
-            "项目 MCP @count",
-            "專案 MCP @count",
-            "Project MCP @count",
-            projects,
-        )));
-    }
-    children.push(TrayMenuItem::separator());
-    children.push(TrayMenuItem::action(
-        ACTION_TOGGLE_MCP,
-        toggle_label,
-        !s.mcp_busy,
-    ));
-    children.push(TrayMenuItem::action(
-        ACTION_COPY_MCP_ENDPOINT,
-        lang.tr("复制 MCP 地址", "複製 MCP 地址", "Copy MCP URL"),
-        true,
-    ));
-    children.push(TrayMenuItem::action(
-        ACTION_OPEN_MCP_SETTINGS,
-        lang.tr("MCP 设置…", "MCP 設定…", "MCP Settings…"),
-        true,
-    ));
-    TrayMenuItem::submenu(header, children)
-}
-
 fn build_sessions_menu(lang: Lang, sessions: &[&super::state::SyncedUiSession]) -> TrayMenuItem {
     let header = lang.count_str(
         "活动会话（@count）",
@@ -948,15 +828,12 @@ mod tests {
     fn tray_menu_reflects_hidden_state_and_translations() {
         let mut state = DaemonState::default();
         state.settings.language_code = "en_US".into();
-        state.services.mcp_configured = true;
-        state.services.mcp_running = true;
-        state.services.mcp_port = 47321;
 
         let hidden_menu = build_tray_menu(&state);
-        assert!(hidden_menu.has_active_services);
+        assert!(!hidden_menu.has_active_services);
         assert_eq!(hidden_menu.items[0].id.as_deref(), Some(ACTION_SHOW_WINDOW));
         assert_eq!(hidden_menu.items[0].label, "Show PagaShell");
-        assert!(hidden_menu.tooltip.contains("MCP :47321"));
+        assert!(!hidden_menu.tooltip.contains("MCP"));
 
         state.ui_attached = true;
         state.ui_visible = true;

@@ -1,45 +1,37 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/proxy_config.dart';
-import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/x11_forwarding.dart';
 import '../../domain/tray/system_tray.dart';
-import '../ai/ai_settings_controller.dart';
 import '../forward/global_port_forward_controller.dart';
 import '../forward/x11_forwarding_controller.dart';
-import '../mcp/mcp_server_controller.dart';
-import '../projects/code_projects_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
 
-enum BackgroundService { dynamicProxy, portForward, x11, mcp, projectMcp }
+enum BackgroundService { dynamicProxy, portForward, x11 }
 
 /// 桌面系统托盘状态与右键菜单控制器。
 ///
-/// 汇总端口转发、X11 转发、动态代理、本地 MCP 服务与活动会话状态，驱动托盘提示和上下文菜单，
+/// 汇总端口转发、X11 转发、动态代理与活动会话状态，驱动托盘提示和上下文菜单，
 /// 并将菜单交互分派到对应业务控制器或主窗口壳层回调。
 class SystemTrayController extends GetxController {
   SystemTrayController({
     required this._tray,
     required this._settings,
     required this._sessions,
-    this._mcp,
-    this._codeProjects,
     this._globalProxy,
     this._globalForward,
     this._x11,
-    Future<bool> Function(String text)? copyText,
-  }) : _copyText = copyText ?? _defaultCopyText;
+  });
 
   static const actionShowWindow = 'window.show';
   static const actionHideWindow = 'window.hide';
@@ -57,9 +49,6 @@ class SystemTrayController extends GetxController {
       'proxy.global.toggleSystemProxy';
   static const actionGlobalProxyToggleTun = 'proxy.global.toggleTun';
   static const globalProxyGatewayPrefix = 'proxy.global.gateway:';
-  static const actionToggleMcp = 'mcp.toggle';
-  static const actionCopyMcpEndpoint = 'mcp.copyEndpoint';
-  static const actionOpenMcpSettings = 'mcp.settings';
   static const actionQuickConnect = 'action.quickConnect';
   static const actionSettings = 'action.settings';
   static const actionToggleMinimizeToTray = 'setting.minimizeToTray';
@@ -72,23 +61,19 @@ class SystemTrayController extends GetxController {
   final SystemTray _tray;
   final SettingsController _settings;
   final SessionController _sessions;
-  final McpServerController? _mcp;
-  final CodeProjectsController? _codeProjects;
   final GlobalDynamicProxyController? _globalProxy;
   final GlobalPortForwardController? _globalForward;
   final X11ForwardingController? _x11;
-  final Future<bool> Function(String text) _copyText;
 
   final windowHiddenInTray = false.obs;
 
   Future<void> Function()? onShowWindow;
   Future<void> Function()? onHideWindow;
   Future<void> Function()? onOpenQuickConnect;
-  Future<void> Function({bool ai})? onOpenSettings;
+  Future<void> Function()? onOpenSettings;
   Future<void> Function({String? startHostId})? onOpenX11;
   Future<void> Function(String sessionId)? onFocusSession;
   Future<void> Function()? onQuitRequested;
-  void Function(String message)? onNoticeSuccess;
   void Function(String message)? onNoticeError;
 
   final _workers = <Worker>[];
@@ -118,14 +103,6 @@ class SystemTrayController extends GetxController {
       _settings.languageCode,
       _settings.isLoaded,
       _sessions.sessions,
-      if (_codeProjects case final projects?) projects.serving,
-      if (_mcp case final mcp?) ...[
-        mcp.running,
-        mcp.busy,
-        mcp.boundPort,
-        mcp.activeClients,
-        mcp.statusError,
-      ],
       if (_globalProxy case final globalProxy?) ...[
         globalProxy.phase,
         globalProxy.config,
@@ -215,9 +192,6 @@ class SystemTrayController extends GetxController {
       if ((forwards?.running ?? 0) > 0) BackgroundService.portForward,
       if (_x11?.daemonRuntimes.values.any((rt) => rt.isForwarding) == true)
         BackgroundService.x11,
-      if (_mcp?.running.value == true) BackgroundService.mcp,
-      if (_codeProjects?.serving.isNotEmpty == true)
-        BackgroundService.projectMcp,
     };
     for (final session in _sessions.sessions) {
       if (session.phase != SessionPhase.ready) continue;
@@ -251,13 +225,6 @@ class SystemTrayController extends GetxController {
           session,
     ];
 
-    final mcp = _mcp;
-    final mcpRunning = mcp?.running.value ?? false;
-    final mcpBusy = mcp?.busy.value ?? false;
-    final mcpClients = mcp?.activeClients.value ?? 0;
-    final mcpPort = mcp == null ? 0 : (mcp.boundPort.value ?? mcp.config.port);
-    final mcpError = mcp?.statusError.value;
-
     final globalProxy = _globalProxy;
     final useGlobalProxy = globalProxy != null && activeProxies.isEmpty;
     final globalProxyRunning = useGlobalProxy && globalProxy.isRunning;
@@ -278,10 +245,6 @@ class SystemTrayController extends GetxController {
             : '动态代理'.tr
       else if (activeProxies.isNotEmpty)
         '动态代理 @count'.trParams({'count': '${activeProxies.length}'}),
-      if (mcpRunning || _codeProjects?.serving.isNotEmpty == true)
-        'MCP :@port'.trParams({'port': '$mcpPort'}),
-      if (_codeProjects?.serving.isNotEmpty == true)
-        '项目 MCP @count'.trParams({'count': '${_codeProjects!.serving.length}'}),
       if (interactiveSessions.isNotEmpty)
         '会话 @count'.trParams({'count': '${interactiveSessions.length}'}),
     ];
@@ -309,14 +272,6 @@ class SystemTrayController extends GetxController {
         _buildGlobalProxyMenuItem(globalProxy, proxyCounts)
       else
         _buildProxyMenuItem(activeProxies),
-      if (mcp != null)
-        _buildMcpMenuItem(
-          running: mcpRunning,
-          busy: mcpBusy,
-          clients: mcpClients,
-          port: mcpPort,
-          hasError: mcpError != null,
-        ),
       if (interactiveSessions.isNotEmpty)
         _buildInteractiveSessionsMenuItem(interactiveSessions),
       const SystemTrayMenuItem.separator(),
@@ -685,60 +640,6 @@ class SystemTrayController extends GetxController {
     return (active ? enabledLabel : enablingLabel).tr;
   }
 
-  SystemTrayMenuItem _buildMcpMenuItem({
-    required bool running,
-    required bool busy,
-    required int clients,
-    required int port,
-    required bool hasError,
-  }) {
-    final projects = _codeProjects?.serving.length ?? 0;
-    final header = running || projects > 0
-        ? '本地 MCP 服务（运行中 :@port）'.trParams({'port': '$port'})
-        : '本地 MCP 服务（已停止）'.tr;
-    final statusLine = projects > 0 && !running
-        ? '运维 MCP 已停止'.tr
-        : running
-        ? clients > 0
-              ? '状态：运行中 · @count 个客户端'.trParams({'count': '$clients'})
-              : '状态：运行中（127.0.0.1:@port）'.trParams({'port': '$port'})
-        : hasError
-        ? '状态：启动失败'.tr
-        : '状态：已停止'.tr;
-    return SystemTrayMenuItem.submenu(
-      label: header,
-      children: [
-        SystemTrayMenuItem.info(statusLine),
-        if (projects > 0)
-          SystemTrayMenuItem.info(
-            '项目 MCP @count'.trParams({'count': '$projects'}),
-          ),
-        const SystemTrayMenuItem.separator(),
-        SystemTrayMenuItem.action(
-          id: actionToggleMcp,
-          label:
-              (busy
-                      ? '正在处理…'
-                      : projects > 0
-                      ? (running ? '停止运维 MCP' : '启用运维 MCP')
-                      : running
-                      ? '停止本地 MCP 服务'
-                      : '启动本地 MCP 服务')
-                  .tr,
-          enabled: !busy,
-        ),
-        SystemTrayMenuItem.action(
-          id: actionCopyMcpEndpoint,
-          label: '复制 MCP 地址'.tr,
-        ),
-        SystemTrayMenuItem.action(
-          id: actionOpenMcpSettings,
-          label: 'MCP 设置…'.tr,
-        ),
-      ],
-    );
-  }
-
   SystemTrayMenuItem _buildInteractiveSessionsMenuItem(List<Session> sessions) {
     final listed = sessions.take(_maxListedInteractiveSessions);
     final overflow = sessions.length - _maxListedInteractiveSessions;
@@ -907,16 +808,10 @@ class SystemTrayController extends GetxController {
         await _toggleGlobalSystemProxy();
       case actionGlobalProxyToggleTun:
         await _toggleGlobalTun();
-      case actionToggleMcp:
-        await _toggleMcp();
-      case actionCopyMcpEndpoint:
-        await _copyMcpEndpoint();
-      case actionOpenMcpSettings:
-        await _invokeAsync(() async => onOpenSettings?.call(ai: true));
       case actionQuickConnect:
         await _invokeAsync(() async => onOpenQuickConnect?.call());
       case actionSettings:
-        await _invokeAsync(() async => onOpenSettings?.call(ai: false));
+        await _invokeAsync(() async => onOpenSettings?.call());
       case actionToggleMinimizeToTray:
         await _toggleMinimizeToTray();
       case actionQuit:
@@ -1042,42 +937,6 @@ class SystemTrayController extends GetxController {
         }
       });
 
-  Future<void> _toggleMcp() async {
-    final mcp = _mcp;
-    if (mcp == null || mcp.busy.value) return;
-    final enable = !mcp.running.value;
-    try {
-      await mcp.setEnabled(enable);
-      if (!windowHiddenInTray.value) {
-        onNoticeSuccess?.call(
-          _codeProjects?.serving.isNotEmpty == true
-              ? (enable ? '运维 MCP 已启动' : '运维 MCP 已停止')
-              : (enable ? '本地 MCP 服务已启动' : '本地 MCP 服务已停止'),
-        );
-      }
-    } on McpServerException catch (error) {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on AiSettingsException catch (error) {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on Object {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call('本地 MCP 服务状态切换失败，请重试');
-    }
-  }
-
-  Future<void> _copyMcpEndpoint() async {
-    final mcp = _mcp;
-    if (mcp == null) return;
-    final copied = await _copyText(mcp.endpointUrl);
-    if (copied && !windowHiddenInTray.value) {
-      onNoticeSuccess?.call('已复制 MCP 地址');
-    } else if (!copied && !windowHiddenInTray.value) {
-      onNoticeError?.call('复制失败，请重试');
-    }
-  }
-
   Future<void> _toggleMinimizeToTray() async {
     try {
       await _settings.setMinimizeToTrayOnClose(
@@ -1095,15 +954,6 @@ class SystemTrayController extends GetxController {
       await action();
     } on Object {
       // 防止未捕获的托盘事件异常中断主事件循环。
-    }
-  }
-
-  static Future<bool> _defaultCopyText(String text) async {
-    try {
-      await Clipboard.setData(ClipboardData(text: text));
-      return true;
-    } on Object {
-      return false;
     }
   }
 }

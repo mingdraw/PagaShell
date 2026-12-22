@@ -1,0 +1,377 @@
+// Opt-in test of the packaged executable, isolated daemon and disposable SSH server.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:drift/native.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show ExternalLibrary;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:pagashell/application/daemon/daemon_sync_service.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/projects/project_client.dart';
+import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/domain/mcp/mcp_models.dart';
+import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
+import 'package:pagashell/infrastructure/db/app_database.dart';
+import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
+import 'package:pagashell/src/rust/frb_generated.dart';
+
+import '../support/in_memory_binding.dart';
+import '../support/mcp_stdio_probe.dart';
+import '../support/project_ssh_server.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final env = Platform.environment;
+  final app = env['PAGASHELL_MCP_APP'];
+  final library = env['PAGASHELL_TEST_NATIVE_LIBRARY'];
+  final bin = env['PAGACODE_BIN'];
+  final dir = env['PAGASHELL_DAEMON_DIR'];
+  test(
+    'packaged commands isolate projects and operations, enforce access and close on revocation',
+    () async {
+      final runtime = Directory(dir!);
+      expect(runtime.isAbsolute && runtime.listSync().isEmpty, isTrue);
+      final tmp = await Directory.systemTemp.createTemp('mcp-project-');
+      addTearDown(() => tmp.delete(recursive: true));
+      final root = await Directory('${tmp.path}/示例 项目').create();
+      final file = File('${root.path}/demo.txt');
+      await file.writeAsString('first line\n');
+      final projectEnv = {'PAGACODE_CONFIG': '${tmp.path}/state/projects.json'};
+      final registered = await Process.run(bin!, [
+        'register',
+        'demo',
+        root.path,
+        '--code',
+        '--write',
+      ], environment: projectEnv);
+      expect(registered.exitCode, 0, reason: '${registered.stderr}');
+      final (:host, :secret, :fingerprint) = await startProjectSshServer(
+        bin,
+        projectEnv,
+      );
+      await RustLib.init(externalLibrary: ExternalLibrary.open(library!));
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final trust = DriftKnownHostRepository(db);
+      final child = await Process.start(app!, ['--pagashell-daemon']);
+      unawaited(child.stdout.drain<void>());
+      unawaited(child.stderr.drain<void>());
+      final daemon = RustDaemonClient();
+      var isolated = false;
+      addTearDown(() async {
+        if (isolated) {
+          try {
+            await daemon
+                .request('daemon.shutdown')
+                .timeout(const Duration(seconds: 2));
+          } on Object {
+            // The process may have shut down already.
+          }
+        }
+        Get.reset();
+        await daemon.dispose();
+        await child.exitCode.timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {
+            child.kill();
+            return child.exitCode;
+          },
+        );
+        await db.close();
+        RustLib.dispose();
+      });
+
+      final timer = Stopwatch()..start();
+      while (!File('$dir/d.sock').existsSync() &&
+          timer.elapsed < const Duration(seconds: 8)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect((await daemon.connect()).pid, child.pid);
+      isolated = true;
+
+      Future<void> rejected(List<String> args) async {
+        final result = await Process.run(
+          app,
+          args,
+        ).timeout(const Duration(seconds: 6));
+        expect(result.exitCode, isNonZero);
+        expect(result.stdout, isEmpty);
+        expect(result.stderr, contains('PagaShell MCP'));
+      }
+
+      await rejected(['--mcp-stdio']); // Wait for an unlocked workspace.
+      await trust.trustIfAbsent(
+        SshHostKey(
+          hostname: host.hostname,
+          port: host.port,
+          keyType: 'ssh-ed25519',
+          fingerprint: fingerprint,
+        ),
+      );
+      InMemoryBinding(daemon: daemon, knownHosts: trust).dependencies();
+      final sync = Get.find<DaemonSyncService>();
+      final projects = Get.find<CodeProjectsController>();
+      final hosts = Get.find<HostController>();
+      await sync.markUiReady();
+      await hosts.save(host);
+      await hosts.savePassword(host.id, secret);
+      final project = CodeProject(
+        id: CodeProject.randomId(),
+        name: 'Demo',
+        hostId: host.id,
+        address: host.address,
+        selector: 'demo',
+        access: ProjectAccess.code,
+        writable: true,
+      );
+      await projects.save(project);
+      final statusOnly = CodeProject(
+        id: CodeProject.randomId(),
+        name: 'Status only',
+        hostId: host.id,
+        address: host.address,
+        selector: 'demo',
+      );
+      await projects.save(statusOnly);
+      await sync.syncSnapshotNow();
+      await rejected(['--mcp-stdio', 'invalid']);
+      await rejected(['--mcp-stdio', CodeProject.randomId()]);
+      await rejected(['--mcp-stdio', project.id, 'extra']);
+
+      // Codex discovers modern servers without a legacy initialize exchange.
+      // A missing cache hint makes it discard the whole server's tool list.
+      for (final command in [
+        McpCommand.operations(app),
+        McpCommand.project(app, statusOnly),
+      ]) {
+        final modern = await StdioProbe.start(command);
+        addTearDown(modern.close);
+        const meta = {'io.modelcontextprotocol/protocolVersion': '2026-07-28'};
+        for (final method in [
+          'server/discover',
+          'tools/list',
+          'resources/list',
+          'resources/templates/list',
+          'prompts/list',
+          if (command.projectId == null) 'resources/read',
+        ]) {
+          final result = await modern.call(method, {
+            '_meta': meta,
+            if (method == 'resources/read') 'uri': 'pagashell://hosts',
+          });
+          expect(result['resultType'], 'complete', reason: method);
+          expect(result['ttlMs'], 0, reason: method);
+          expect(result['cacheScope'], 'private', reason: method);
+          final metadata = result['_meta'] as ProjectJson;
+          expect(
+            metadata['io.modelcontextprotocol/serverInfo'],
+            containsPair('name', command.name),
+          );
+          if (method == 'tools/list') expect(result['tools'], isNotEmpty);
+        }
+        await modern.close();
+      }
+
+      final ops = await StdioProbe.start(McpCommand.operations(app));
+      addTearDown(ops.close);
+      final code = await StdioProbe.start(McpCommand.project(app, project));
+      addTearDown(code.close);
+      final status = await StdioProbe.start(
+        McpCommand.project(app, statusOnly),
+      );
+      addTearDown(status.close);
+      await status.initialize();
+      expect(await status.tools(), {'project_status'});
+      expect(
+        (await status.call('tools/call', {'name': 'project_read'}))['isError'],
+        isTrue,
+      );
+      expect(
+        (await ops.initialize())['serverInfo'],
+        containsPair('name', 'pagashell'),
+      );
+      expect(
+        (await code.initialize())['serverInfo'],
+        containsPair('name', project.clientName),
+      );
+      final opsTools = await ops.tools();
+      expect(opsTools, contains('list_hosts'));
+      expect(opsTools, isNot(contains('edit_remote_file')));
+      expect(opsTools, isNot(contains('project_status')));
+      final projectTools = await code.tools();
+      expect(projectTools, contains('project_status'));
+      expect(projectTools, isNot(contains('list_hosts')));
+      expect(
+        (await code.call('tools/call', {'name': 'list_hosts'}))['isError'],
+        isTrue,
+      );
+      expect(
+        (await ops.call('tools/call', {'name': 'project_status'}))['isError'],
+        isTrue,
+      );
+      final hostsResult = await ops.call('tools/call', {'name': 'list_hosts'});
+      expect(jsonEncode(hostsResult), contains(host.id));
+      expect(jsonEncode(hostsResult), isNot(contains(secret)));
+      expect((await code.call('resources/list'))['resources'], isEmpty);
+      final resources =
+          (await ops.call('resources/list'))['resources'] as List<dynamic>;
+      expect(resources, contains(containsPair('uri', 'pagashell://hosts')));
+      final prompts =
+          (await ops.call('prompts/list'))['prompts'] as List<dynamic>;
+      final prompt = await ops.call('prompts/get', {
+        'name': (prompts.first as ProjectJson)['name'],
+      });
+      expect(prompt['messages'], isNotEmpty);
+      final controller = Get.find<McpServerController>();
+      await controller.setAccessMode(McpAccessMode.fullAccess);
+      expect(await ops.tools(), contains('edit_remote_file'));
+      expect(ops.notifications, contains('notifications/tools/list_changed'));
+      await controller.setAccessMode(McpAccessMode.readOnly);
+      expect(
+        (await ops.call('tools/call', {'name': 'edit_remote_file'}))['isError'],
+        isTrue,
+      );
+      final menu = await daemon.request('tray.menu_state');
+      expect(jsonEncode(menu).toLowerCase(), isNot(contains('mcp')));
+
+      Future<ProjectJson> call(String op, [ProjectJson args = const {}]) async {
+        final response = await code.call('tools/call', {
+          'name': 'project_$op',
+          'arguments': args,
+        });
+        expect(response['isError'], isNot(true), reason: '$response');
+        final content =
+            (response['content'] as List<dynamic>).single as ProjectJson;
+        return jsonDecode(content['text'] as String) as ProjectJson;
+      }
+
+      expect((await call('status'))['project'], 'demo');
+      final read = await call('read', {
+        'files': [
+          {'path': 'demo.txt'},
+        ],
+      });
+      final row = (read['files'] as List<dynamic>).single as ProjectJson;
+      expect(row['content'], 'first line\n');
+      final preview = await call('preview', {
+        'files': [
+          {
+            'path': 'demo.txt',
+            'expected_sha256': row['sha256'],
+            'edits': [
+              {'old_text': 'first line', 'new_text': 'second line'},
+            ],
+          },
+        ],
+      });
+      final change = {'change_id': preview['change_id']};
+      final reviewing = Completer<ProjectReview>();
+      final lateDecision = Completer<bool>();
+      projects.onReview = (review) {
+        reviewing.complete(review);
+        return lateDecision.future;
+      };
+      await code.send('tools/call', {
+        'name': 'project_apply',
+        'arguments': change,
+      }, id: 'pending');
+      final review = await reviewing.future.timeout(const Duration(seconds: 8));
+      expect(review.expired, isFalse);
+      final expired = daemon.events.firstWhere(
+        (e) => e.event == 'project.review_expired',
+      );
+      await code.send('notifications/cancelled', {'requestId': 'pending'});
+      await expired.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(Duration.zero);
+      expect(review.expired, isTrue);
+      lateDecision.complete(true);
+      expect(await code.call('ping'), isEmpty);
+      expect(await file.readAsString(), 'first line\n');
+
+      final reviews = <ProjectTool>[];
+      projects.onReview = (review) async {
+        expect(review.caller, ProjectCaller.mcp);
+        reviews.add(review.tool);
+        return true;
+      };
+      await call('apply', change);
+      expect(await file.readAsString(), 'second line\n');
+      await call('rollback', change);
+      expect(await file.readAsString(), 'first line\n');
+      expect(reviews, [ProjectTool.apply, ProjectTool.rollback]);
+      await projects.remove(project);
+      expect(
+        await code.process.exitCode.timeout(const Duration(seconds: 3)),
+        0,
+      );
+      await rejected(['--mcp-stdio', project.id]);
+      expect(await status.tools(), {'project_status'});
+      expect(await ops.call('ping'), isEmpty);
+
+      // With no project or forwarding rule for this host, credentials should
+      // be requested from the UI only when connect_host is invoked.
+      await projects.remove(statusOnly);
+      final target = await startProjectSshServer(bin, projectEnv);
+      await trust.trustIfAbsent(
+        SshHostKey(
+          hostname: target.host.hostname,
+          port: target.host.port,
+          keyType: 'ssh-ed25519',
+          fingerprint: target.fingerprint,
+        ),
+      );
+      await hosts.save(target.host);
+      await hosts.savePassword(target.host.id, target.secret);
+      await sync.syncSnapshotNow();
+      final resolved = daemon.callbacks.firstWhere(
+        (e) =>
+            e.method == 'ui.resolve_host_secrets' &&
+            e.params['hostId'] == target.host.id,
+      );
+      final connection = await ops.call('tools/call', {
+        'name': 'connect_host',
+        'arguments': {'host_id': target.host.id},
+      });
+      expect(connection['isError'], isNot(true), reason: '$connection');
+      expect(jsonEncode(connection), isNot(contains(target.secret)));
+      await resolved.timeout(const Duration(seconds: 3));
+      final item =
+          (connection['content'] as List<dynamic>).single as ProjectJson;
+      final sessionId =
+          (jsonDecode(item['text'] as String) as ProjectJson)['session_id']
+              as String;
+      expect(sessionId, startsWith('daemon-ssh-'));
+      final sibling = await StdioProbe.start(McpCommand.operations(app));
+      addTearDown(sibling.close);
+      await sibling.initialize();
+      await ops.close();
+      final sessions = await sibling.call('tools/call', {
+        'name': 'list_sessions',
+      });
+      expect(jsonEncode(sessions), contains(sessionId));
+      await sibling.close();
+      final reopened = await StdioProbe.start(McpCommand.operations(app));
+      addTearDown(reopened.close);
+      await reopened.initialize();
+      final cleared = await reopened.call('tools/call', {
+        'name': 'list_sessions',
+      });
+      expect(jsonEncode(cleared), isNot(contains(sessionId)));
+    },
+    timeout: const Timeout(Duration(minutes: 4)),
+    skip:
+        Platform.isWindows ||
+            app == null ||
+            library == null ||
+            bin == null ||
+            dir == null
+        ? 'Requires an isolated Unix runtime, PagaShell release runner and PagaCode'
+        : false,
+  );
+}

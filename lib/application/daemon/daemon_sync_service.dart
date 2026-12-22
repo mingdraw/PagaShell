@@ -18,13 +18,11 @@ import '../forward/x11_forwarding_controller.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
-import '../mcp/mcp_server_controller.dart';
 import '../projects/code_projects_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import '../settings/settings_controller.dart';
-import '../tray/system_tray_controller.dart';
 import 'daemon_secret_sync.dart';
 import 'host_secret_callback.dart';
 
@@ -50,8 +48,6 @@ class DaemonSyncService extends GetxController {
     required this._globalProxy,
     required this._x11,
     required this._codeProjects,
-    required this._mcp,
-    this._tray,
   });
 
   final DaemonClient _daemon;
@@ -71,8 +67,6 @@ class DaemonSyncService extends GetxController {
   final GlobalDynamicProxyController _globalProxy;
   final X11ForwardingController _x11;
   final CodeProjectsController _codeProjects;
-  final McpServerController _mcp;
-  final SystemTrayController? _tray;
 
   static const _syncDebounce = Duration(milliseconds: 50);
 
@@ -126,7 +120,6 @@ class DaemonSyncService extends GetxController {
         lastMcp = value.mcp;
         _scheduleSnapshotSync();
       }),
-      ever(_mcp.running, (_) => _scheduleSnapshotSync()),
       ever(_globalForward.config, (_) => _scheduleSnapshotSync()),
       ever(_globalProxy.config, (_) => _scheduleSnapshotSync()),
       ever(_codeProjects.projects, (_) => _scheduleSnapshotSync()),
@@ -373,7 +366,6 @@ class DaemonSyncService extends GetxController {
         ? await _settingsRepository.readX11ServiceIds()
         : _x11.serviceIds;
     final mcp = _aiSettings.state.value.mcp;
-    final mcpEnabled = _mcp.running.value || mcp.enabled;
     final remoteCode = _settings.experimentalRemoteCode.value;
     final projectsJson = [for (final p in _codeProjects.projects) p.toJson()];
     await _secretSync.syncConfigured(
@@ -391,8 +383,6 @@ class DaemonSyncService extends GetxController {
         if (proxyCfg != null)
           for (final entry in proxyCfg.gateways) entry.gatewayId,
       ],
-      includeSshHosts: mcpEnabled,
-      tokenRef: mcpEnabled ? mcp.tokenSecretRef : null,
     );
     if (_disposed) return;
 
@@ -542,14 +532,6 @@ class DaemonSyncService extends GetxController {
         final next = event.data['minimizeToTrayOnClose'];
         if (next is bool) {
           unawaited(_applyMinimizeToTrayFromDaemon(next));
-        }
-      case 'tray.notice':
-        if (event.data['kind'] == 'mcp_copy') {
-          if (event.data['ok'] == true) {
-            _tray?.onNoticeSuccess?.call('已复制 MCP 地址'.tr);
-          } else {
-            _tray?.onNoticeError?.call('复制失败，请手动复制'.tr);
-          }
         }
     }
   }

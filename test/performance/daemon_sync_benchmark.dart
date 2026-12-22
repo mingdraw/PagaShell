@@ -2,8 +2,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' show Random;
-import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
@@ -14,6 +12,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
@@ -21,6 +20,7 @@ import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 import '../support/in_memory_binding.dart';
+import '../support/mcp_stdio_probe.dart';
 
 class _Hosts extends InMemoryHostRepository {
   _Hosts(List<Host> records) {
@@ -136,71 +136,15 @@ void _report(String name, List<int> samples) {
   );
 }
 
-// Construct a real client for this one local connection; the widget test
-// binding otherwise returns a stub 400 for every HttpClient request.
-class _LoopbackHttp extends HttpOverrides {}
-
-// Optional loopback-only test against the process whose PID we just verified.
-// No saved MCP settings, credentials or external SSH connections are used.
-Future<void> _measureMcp(_Client daemon, int count) async {
-  final random = Random.secure();
-  final token = base64UrlEncode(List.generate(32, (_) => random.nextInt(256)));
-  final server = await daemon.request('mcp.start', {
-    'port': 0,
-    'token': token,
-    'accessMode': 'readOnly',
-    'remoteCodeEnabled': false,
-  });
-  expect(server['running'], isTrue);
-  final endpoint = Uri.http('127.0.0.1:${server['port']}', '/mcp');
-  final http = _LoopbackHttp().createHttpClient(null)
-    ..findProxy = (_) => 'DIRECT';
-  String? session;
-  var id = 0;
-  Future<Map<String, dynamic>> call(
-    String method,
-    Map<String, dynamic> params, [
-    List<int>? times,
-  ]) async {
-    final raw = utf8.encode(
-      jsonEncode({
-        'jsonrpc': '2.0',
-        'method': method,
-        'id': ++id,
-        'params': params,
-      }),
-    );
-    final timer = Stopwatch()..start();
-    final req = await http.postUrl(endpoint);
-    req.headers
-      ..set('Content-Type', 'application/json')
-      ..set('Authorization', 'Bearer $token');
-    if (session != null) req.headers.set('MCP-Session-Id', session!);
-    req.contentLength = raw.length;
-    req.add(raw);
-    final response = await req.close();
-    final result = await response.fold<BytesBuilder>(
-      BytesBuilder(copy: false),
-      (buffer, next) => buffer..add(next),
-    );
-    timer.stop();
-    times?.add(timer.elapsedMicroseconds);
-    expect(response.statusCode, HttpStatus.ok);
-    session ??= response.headers.value('MCP-Session-Id');
-    final packet =
-        jsonDecode(utf8.decode(result.takeBytes())) as Map<String, dynamic>;
-    expect(packet['id'], id);
-    expect(packet['error'], isNull);
-    return packet['result'] as Map<String, dynamic>;
-  }
-
+// Keep one command process open for warm round trips. The host catalog is synthetic.
+Future<void> _measureMcp(String app, int count) async {
+  final client = await StdioProbe.start(McpCommand.operations(app));
   try {
-    await call('initialize', {'protocolVersion': '2025-06-18'});
-    expect(session, isNotNull);
+    await client.initialize();
     for (final tool in [true, false]) {
       final times = <int>[];
       for (var i = 0; i < 23; i++) {
-        final result = await call(
+        final result = await client.call(
           tool ? 'tools/call' : 'resources/read',
           tool
               ? {'name': 'list_hosts', 'arguments': <String, dynamic>{}}
@@ -220,11 +164,10 @@ Future<void> _measureMcp(_Client daemon, int count) async {
           isTrue,
         );
       }
-      _report(tool ? 'http_list_hosts' : 'http_hosts_resource', times);
+      _report(tool ? 'stdio_list_hosts' : 'stdio_hosts_resource', times);
     }
   } finally {
-    http.close(force: true);
-    await daemon.request('mcp.stop');
+    await client.close();
   }
 }
 
@@ -360,8 +303,8 @@ void main() {
     print(
       'BENCH interact reads=${repo.reads - initialReads} bytes=${client.bytes}',
     );
-    if (env['PAGASHELL_PERF_HTTP'] == '1') {
-      await _measureMcp(client, count);
+    if (env['PAGASHELL_PERF_MCP'] == '1') {
+      await _measureMcp(app, count);
     }
     await sync.shutdownDaemonForExit();
     connected = false;

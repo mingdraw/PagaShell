@@ -7,7 +7,6 @@ import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
-import 'package:pagashell/application/projects/project_mcp_delegate.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
@@ -63,7 +62,7 @@ void main() {
 
   test('unattended tools cannot trust new or changed keys and never expose the engine error', () async {
     final client = await workspace.forAgent(target);
-    final delegate = ProjectMcpDelegate(client);
+    final delegate = ProjectToolSession(client);
     expect(engine.attempts, isEmpty);
     expect(
       (await delegate.callTool('project_status', {})).text,

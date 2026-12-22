@@ -17,8 +17,6 @@ class DaemonSecretSync {
     required this._secretStore,
   });
 
-  static const mcpTokenSecretKey = '__daemon.mcp.ops.token';
-
   final DaemonClient _daemon;
   final HostRepository _hostRepository;
   final HostRepository _gatewayRepository;
@@ -26,7 +24,6 @@ class DaemonSecretSync {
   final SecretStore _secretStore;
   final _watched = <String>{};
   final _changed = <String>{};
-  String? _tokenRef;
   bool _queued = false;
   bool _closed = false;
   Future<void> _pending = Future<void>.value();
@@ -40,7 +37,6 @@ class DaemonSecretSync {
     _closed = true;
     _watched.clear();
     _changed.clear();
-    _tokenRef = null;
   }
 
   Future<void> _enqueue(Future<void> Function() task) {
@@ -73,11 +69,9 @@ class DaemonSecretSync {
     required List<Identity> identities,
     required Set<String> hostIds,
     required Iterable<String> gatewayIds,
-    required bool includeSshHosts,
-    required String? tokenRef,
   }) => _enqueue(() async {
     final refs = <String>{};
-    if (includeSshHosts || hostIds.isNotEmpty || gatewayIds.isNotEmpty) {
+    if (hostIds.isNotEmpty || gatewayIds.isNotEmpty) {
       final identityById = {
         for (final identity in identities) identity.id: identity,
       };
@@ -98,8 +92,7 @@ class DaemonSecretSync {
       }
 
       for (final host in hosts) {
-        if (hostIds.contains(host.id) ||
-            (includeSshHosts && host.supportsSshChannels)) {
+        if (hostIds.contains(host.id)) {
           collect(host);
           collectGateways(host.gatewayId);
         }
@@ -108,14 +101,7 @@ class DaemonSecretSync {
         collectGateways(id);
       }
     }
-    final previousToken = _tokenRef;
-    _tokenRef = tokenRef?.isNotEmpty == true ? tokenRef : null;
-    if (_tokenRef case final ref?) refs.add(ref);
     final removed = _watched.difference(refs);
-    if (previousToken != null) {
-      removed.remove(previousToken);
-      if (_tokenRef == null) removed.add(mcpTokenSecretKey);
-    }
     _watched
       ..clear()
       ..addAll(refs);
@@ -169,20 +155,11 @@ class DaemonSecretSync {
   Future<void> _push(Set<String> refs, {Set<String> removed = const {}}) async {
     if (_closed) return;
     final updates = <String, String?>{for (final ref in removed) ref: null};
-    void add(String ref, String? value) {
-      if (ref == _tokenRef) {
-        final token = value?.trim();
-        updates[mcpTokenSecretKey] = token?.isNotEmpty == true ? token : null;
-      } else {
-        updates[ref] = value;
-      }
-    }
-
     if (_secretStore case final BatchSecretStore vault when refs.isNotEmpty) {
       try {
         final values = await vault.readMany(refs);
         for (final ref in refs) {
-          if (values.containsKey(ref)) add(ref, values[ref]);
+          if (values.containsKey(ref)) updates[ref] = values[ref];
         }
       } on Object {
         // 整个保险库被锁定时保留已有值，避免为每个引用重复打开保险库。
@@ -190,7 +167,7 @@ class DaemonSecretSync {
     } else {
       for (final ref in refs) {
         try {
-          add(ref, await _secretStore.read(ref));
+          updates[ref] = await _secretStore.read(ref);
         } on Object {
           // 读取失败与明确删除要分开处理。
         }

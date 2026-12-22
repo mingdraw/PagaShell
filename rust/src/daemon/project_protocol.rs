@@ -2,7 +2,7 @@
 use serde_json::{json, Map, Value};
 
 use super::{
-    mcp_http::{McpToolAnnotations, McpToolDefinition},
+    mcp::{McpToolAnnotations, McpToolDefinition},
     state::SyncedCodeProject,
 };
 

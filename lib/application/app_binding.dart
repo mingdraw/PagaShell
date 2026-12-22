@@ -36,7 +36,6 @@ import '../infrastructure/db/drift_known_host_repository.dart';
 import '../infrastructure/db/drift_settings_repository.dart';
 import '../infrastructure/files/io_local_file_repository.dart';
 import '../infrastructure/files/system_clipboard.dart';
-import '../infrastructure/mcp/local_mcp_http_server.dart';
 import '../infrastructure/proxy/desktop_proxy_tun.dart';
 import '../infrastructure/proxy/desktop_system_proxy.dart';
 import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
@@ -439,7 +438,7 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
-    final mcpServer = Get.put<McpServerController>(
+    Get.put<McpServerController>(
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
@@ -448,9 +447,7 @@ class AppBinding extends Bindings {
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: LocalMcpServerFactory(),
         daemon: daemon,
-        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );
@@ -466,12 +463,9 @@ class AppBinding extends Bindings {
         ),
         sessions: sessions,
         repository: DriftCodeProjectRepository(db),
-        secrets: secretStore,
-        mcp: mcpServer,
         daemon: daemon,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
-        handleResolveHostSecrets: false,
       ),
       permanent: true,
     );
@@ -491,13 +485,11 @@ class AppBinding extends Bindings {
         ? DaemonSystemTray(daemon)
         : NativeSystemTray();
     Get.put<SystemTray>(systemTray, permanent: true);
-    final systemTrayController = Get.put<SystemTrayController>(
+    Get.put<SystemTrayController>(
       SystemTrayController(
         tray: systemTray,
         settings: settings,
         sessions: sessions,
-        mcp: mcpServer,
-        codeProjects: codeProjects,
         globalProxy: globalProxy,
         globalForward: globalForward,
         x11: x11,
@@ -524,8 +516,6 @@ class AppBinding extends Bindings {
           globalProxy: globalProxy,
           x11: x11,
           codeProjects: codeProjects,
-          mcp: mcpServer,
-          tray: systemTrayController,
         ),
         permanent: true,
       );

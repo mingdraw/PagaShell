@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
+import 'package:pagashell/application/daemon/daemon_secret_sync.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
@@ -14,7 +15,6 @@ import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/application/session/session_controller.dart';
-import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/identity.dart';
@@ -66,19 +66,6 @@ class _MemoryKnownHosts implements KnownHostRepository {
   }
 }
 
-class _ThrowingMcpFactory implements McpServerFactory {
-  @override
-  Future<void> changePort(int port, Future<void> Function() save) =>
-      throw StateError('local factory must not be used in daemon mode');
-
-  @override
-  Future<McpServerHandle> start({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  }) => throw StateError('local factory must not be used in daemon mode');
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -98,10 +85,7 @@ void main() {
     late RemoteCodeTools remoteCode;
     late _MemoryKnownHosts knownHosts;
 
-    Future<void> setUpDeps({
-      AiSettings initial = const AiSettings(),
-      bool remoteCodeEnabled = false,
-    }) async {
+    Future<void> setUpDeps({bool remoteCodeEnabled = false}) async {
       Get.reset();
       secretStore = InMemorySecretStore();
       knownHosts = _MemoryKnownHosts();
@@ -109,7 +93,7 @@ void main() {
         knownHosts: knownHosts,
         secretStore: secretStore,
       ).dependencies();
-      aiRepo = InMemoryAiSettingsRepository()..value = initial;
+      aiRepo = InMemoryAiSettingsRepository();
       aiSettings = AiSettingsController(
         repository: aiRepo,
         secretStore: secretStore,
@@ -147,32 +131,15 @@ void main() {
       remoteCode = RemoteCodeTools(remoteCodeEnabled.obs, sessions)..onInit();
     }
 
-    test('hydrates running state, syncs mutations and rollback, and handles events/callbacks without double auditing', () async {
-      await setUpDeps(
-        initial: const AiSettings(
-          mcp: McpServerConfig(
-            enabled: true,
-            port: 48888,
-            accessMode: McpAccessMode.readOnly,
-            tokenSecretRef: 'mcp-token-saved',
-          ),
-        ),
-        remoteCodeEnabled: true,
-      );
-      await secretStore.put('mcp-token-saved', 'saved-bearer-token');
-
-      var activeDaemonPort = 48888;
+    test('syncs permissions and handles events and callbacks without double auditing', () async {
+      await setUpDeps(remoteCodeEnabled: true);
       final daemon = InMemoryDaemonClient(
         onRequest: (method, params) async {
           switch (method) {
             case 'mcp.status':
               return {
-                'running': true,
-                'port': activeDaemonPort,
                 'accessMode': 'readOnly',
                 'remoteCodeEnabled': true,
-                'activeClients': 2,
-                'statusError': null,
                 'auditLogs': [
                   {
                     'timestampMs': 1700000000000,
@@ -184,35 +151,6 @@ void main() {
                   },
                 ],
               };
-            case 'mcp.change_port':
-              activeDaemonPort = (params['port'] as num).toInt();
-              return {
-                'running': true,
-                'port': activeDaemonPort,
-                'activeClients': 2,
-                'statusError': null,
-              };
-            case 'mcp.start':
-              activeDaemonPort = (params['port'] as num).toInt();
-              return {
-                'running': true,
-                'port': activeDaemonPort,
-                'activeClients': 0,
-                'statusError': null,
-              };
-            case 'mcp.stop':
-              return {
-                'running': false,
-                'port': activeDaemonPort,
-                'activeClients': 0,
-                'statusError': null,
-              };
-            case 'mcp.set_access_mode':
-            case 'mcp.update_token':
-            case 'mcp.set_remote_code_enabled':
-            case 'mcp.clear_audit':
-            case 'sync.secrets':
-              return {'ok': true};
           }
           return {'ok': true};
         },
@@ -226,44 +164,15 @@ void main() {
         hosts: hosts,
         gateways: gateways,
         identities: identities,
-        serverFactory: _ThrowingMcpFactory(),
         remoteCode: remoteCode,
         knownHosts: knownHosts,
         daemon: daemon,
       )..onInit();
       await controller.ready;
 
-      expect(controller.running.value, isTrue);
-      expect(controller.boundPort.value, 48888);
-      expect(controller.activeClients.value, 2);
-      expect(controller.token.value, 'saved-bearer-token');
       expect(controller.auditLogs, hasLength(1));
       expect(controller.auditLogs.single.toolName, 'list_hosts');
-      expect(
-        daemon.requests.any((r) => r.method == 'mcp.set_remote_code_enabled'),
-        isTrue,
-      );
-
-      // Failed config save rolls back daemon port.
-      aiRepo.failSave = true;
-      await expectLater(
-        controller.updatePort(49001),
-        throwsA(isA<AiSettingsException>()),
-      );
-      expect(
-        daemon.requests
-            .where((r) => r.method == 'mcp.change_port')
-            .map((r) => r.params['port'])
-            .toList(),
-        [49001, 48888],
-      );
-      expect(controller.boundPort.value, 48888);
-
-      // Successful port, accessMode, remoteCode toggle, token rotation, audit clear.
-      aiRepo.failSave = false;
-      await controller.updatePort(49002);
-      expect(controller.boundPort.value, 49002);
-      expect(aiSettings.state.value.mcp.port, 49002);
+      expect(daemon.requests.map((r) => r.method), ['mcp.status']);
 
       await controller.setAccessMode(McpAccessMode.fullAccess);
       expect(daemon.requests.last.method, 'mcp.set_access_mode');
@@ -280,23 +189,10 @@ void main() {
         isTrue,
       );
 
-      final rotated = await controller.rotateToken();
-      expect(rotated, isNot('saved-bearer-token'));
-      expect(controller.token.value, rotated);
-      expect(daemon.requests.last.method, 'mcp.update_token');
-      expect(daemon.requests.last.params['token'], rotated);
-
       controller.clearAuditLogs();
       expect(controller.auditLogs, isEmpty);
       expect(daemon.requests.last.method, 'mcp.clear_audit');
 
-      // Incoming daemon events update UI state, audits, and persisted enabled flag.
-      daemon.emitEvent('mcp.state', {
-        'running': true,
-        'port': 49002,
-        'activeClients': 3,
-        'statusError': null,
-      });
       daemon.emitEvent('mcp.audit', {
         'timestampMs': 1700000001000,
         'toolName': 'get_server_status',
@@ -305,12 +201,10 @@ void main() {
         'durationMs': 12,
         'summary': 'ok',
       });
-      daemon.emitEvent('mcp.persisted_enabled', {'enabled': false});
       await Future<void>.delayed(Duration.zero);
-      expect(controller.activeClients.value, 3);
       expect(controller.auditLogs, hasLength(1));
       expect(controller.auditLogs.single.toolName, 'get_server_status');
-      expect(aiSettings.state.value.mcp.enabled, isFalse);
+      expect(aiSettings.state.value.mcp.toJson(), {'accessMode': 'fullAccess'});
 
       // Callback ui.mcp_ops_call runs locally without double-recording audits.
       await daemon.sendCallback(10, 'ui.mcp_ops_call', {
@@ -323,195 +217,144 @@ void main() {
       expect(opsReply.result?['isError'], isFalse);
       expect(controller.auditLogs, hasLength(1));
 
-      // Callback ui.resolve_host_secrets pushes host & gateway secrets to daemon RAM.
-      const pageGw = Host(
-        id: 'gw-page',
-        name: 'Page GW',
-        hostname: 'page.invalid',
-        username: 'pg',
-        gatewayType: GatewayType.page,
-        pageClientId: 'cid-1',
-      );
-      const identity = Identity(
-        id: 'id-1',
-        name: 'Deploy Key',
-        username: 'deploy',
-        authType: AuthType.privateKey,
-        secretRef: 'sec-id-1',
-      );
-      final encodedKey = jsonEncode({
-        'version': 1,
-        'privateKey': '---PRIVATE KEY---',
-        'passphrase': 'pass',
-      });
-      await secretStore.put('sec-id-1', encodedKey);
-      await identityRepo.upsert(identity);
-      await gateways.save(pageGw);
-      await gateways.savePassword(pageGw.id, 'page-secret-tok');
-      await hosts.save(
-        const Host(
-          id: 'h-1',
-          name: 'App Server',
-          hostname: 'app.invalid',
-          username: 'ubuntu',
-          identityId: 'id-1',
-          gatewayId: 'gw-page',
-        ),
-      );
-
+      // DaemonSyncService owns this callback even when MCP is in full access.
       await daemon.sendCallback(11, 'ui.resolve_host_secrets', {
         'hostId': 'h-1',
       });
       await Future<void>.delayed(Duration.zero);
-      final syncReq = daemon.requests.lastWhere(
-        (r) => r.method == 'sync.secrets',
-      );
-      final entries = syncReq.params['entries'] as Map<String, dynamic>;
-      expect(entries['sec-id-1'], encodedKey);
-      expect(entries[hostPasswordSecretRef('gw-page')], 'page-secret-tok');
-      final resolveReply = daemon.callbackReplies.singleWhere(
-        (r) => r.id == 11,
-      );
-      expect(resolveReply.result, {'ok': true});
-
-      // onClose() detaches UI without stopping the background daemon.
-      final stopCountBeforeClose = daemon.requests
-          .where((r) => r.method == 'mcp.stop')
-          .length;
+      expect(daemon.callbackReplies.where((r) => r.id == 11), isEmpty);
+      final requestCount = daemon.requests.length;
       controller.onClose();
       await Future<void>.delayed(Duration.zero);
-      expect(
-        daemon.requests.where((r) => r.method == 'mcp.stop').length,
-        stopCountBeforeClose,
-      );
-      expect(controller.token.value, isNull);
-
-      // Fresh controller can explicitly stop daemon on full quit via stopForExit().
-      final controller2 = McpServerController(
-        aiSettings: aiSettings,
-        sessions: sessions,
-        hosts: hosts,
-        gateways: gateways,
-        identities: identities,
-        serverFactory: _ThrowingMcpFactory(),
-        remoteCode: remoteCode,
-        daemon: daemon,
-        autoStart: false,
-      )..onInit();
-      await controller2.ready;
-      await controller2.stopForExit();
-      expect(
-        daemon.requests.where((r) => r.method == 'mcp.stop').length,
-        stopCountBeforeClose + 1,
-      );
+      expect(daemon.requests, hasLength(requestCount));
       await daemon.dispose();
     });
 
-    test('setAccessMode rolls back on failure and stop failure preserves running state', () async {
-      await setUpDeps(
-        initial: const AiSettings(
-          mcp: McpServerConfig(
-            enabled: true,
-            port: 48888,
-            accessMode: McpAccessMode.readOnly,
-            tokenSecretRef: 'mcp-token-saved',
+    test(
+      'on-demand sync resolves only the host identity and its Page gateway',
+      () async {
+        await setUpDeps();
+        final daemon = InMemoryDaemonClient();
+        addTearDown(daemon.dispose);
+        await daemon.ensureStarted();
+        await daemon.connect();
+        final sync = DaemonSecretSync(
+          daemon: daemon,
+          hostRepository: hostRepo,
+          gatewayRepository: gatewayRepo,
+          identityRepository: identityRepo,
+          secretStore: secretStore,
+        );
+        addTearDown(sync.dispose);
+        const pageGw = Host(
+          id: 'gw-page',
+          name: 'Page GW',
+          hostname: 'page.invalid',
+          username: 'pg',
+          gatewayType: GatewayType.page,
+          pageClientId: 'cid-1',
+        );
+        const identity = Identity(
+          id: 'id-1',
+          name: 'Deploy Key',
+          username: 'deploy',
+          authType: AuthType.privateKey,
+          secretRef: 'sec-id-1',
+        );
+        final encodedKey = jsonEncode({
+          'version': 1,
+          'privateKey': '---PRIVATE KEY---',
+          'passphrase': 'pass',
+        });
+        await secretStore.put('sec-id-1', encodedKey);
+        await identityRepo.upsert(identity);
+        await gateways.save(pageGw);
+        await gateways.savePassword(pageGw.id, 'page-secret-tok');
+        await hosts.save(
+          const Host(
+            id: 'h-1',
+            name: 'App Server',
+            hostname: 'app.invalid',
+            username: 'ubuntu',
+            identityId: 'id-1',
+            gatewayId: 'gw-page',
           ),
-        ),
-      );
-      await secretStore.put('mcp-token-saved', 'saved-bearer-token');
+        );
 
-      var failAccessMode = false;
-      var failStop = false;
-      final daemon = InMemoryDaemonClient(
-        onRequest: (method, params) async {
-          switch (method) {
-            case 'mcp.status':
-              return {
-                'running': true,
-                'port': 48888,
-                'activeClients': 2,
-                'statusError': null,
-              };
-            case 'mcp.set_access_mode':
-              if (failAccessMode) {
-                throw const DaemonException('invalid_mode', 'mode rejected');
-              }
-              return {'running': true, 'port': 48888, 'statusError': null};
-            case 'mcp.stop':
-              if (failStop) {
-                throw const DaemonException('busy', 'stop rejected');
-              }
-              return {'running': false, 'port': null, 'activeClients': 0};
-            default:
-              return const {'ok': true};
-          }
-        },
-      );
-      await daemon.ensureStarted();
-      await daemon.connect();
+        await sync.syncHostSecrets('h-1');
+        final syncReq = daemon.requests.lastWhere(
+          (r) => r.method == 'sync.secrets',
+        );
+        final entries = syncReq.params['entries'] as Map<String, dynamic>;
+        expect(entries, {
+          'sec-id-1': encodedKey,
+          hostPasswordSecretRef('gw-page'): 'page-secret-tok',
+        });
+      },
+    );
 
-      final controller = McpServerController(
-        aiSettings: aiSettings,
-        sessions: sessions,
-        hosts: hosts,
-        gateways: gateways,
-        identities: identities,
-        serverFactory: _ThrowingMcpFactory(),
-        remoteCode: remoteCode,
-        knownHosts: knownHosts,
-        daemon: daemon,
-      )..onInit();
-      await controller.ready;
+    test(
+      'setAccessMode handles rejection and rolls back on persistence failure',
+      () async {
+        await setUpDeps();
+        var failAccessMode = false;
+        final daemon = InMemoryDaemonClient(
+          onRequest: (method, params) async {
+            if (method == 'mcp.set_access_mode' && failAccessMode) {
+              throw const DaemonException('invalid_mode', 'mode rejected');
+            }
+            return {'accessMode': params['accessMode'] ?? 'readOnly'};
+          },
+        );
+        await daemon.ensureStarted();
+        await daemon.connect();
 
-      failAccessMode = true;
-      await expectLater(
-        controller.setAccessMode(McpAccessMode.fullAccess),
-        throwsA(
-          isA<McpServerException>().having(
-            (e) => e.message,
-            'message',
-            'mode rejected',
+        final controller = McpServerController(
+          aiSettings: aiSettings,
+          sessions: sessions,
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          remoteCode: remoteCode,
+          knownHosts: knownHosts,
+          daemon: daemon,
+        )..onInit();
+        await controller.ready;
+
+        failAccessMode = true;
+        await expectLater(
+          controller.setAccessMode(McpAccessMode.fullAccess),
+          throwsA(
+            isA<McpServerException>().having(
+              (e) => e.message,
+              'message',
+              'mode rejected',
+            ),
           ),
-        ),
-      );
-      expect(controller.statusError.value, 'mode rejected');
-      expect(aiSettings.state.value.mcp.accessMode, McpAccessMode.readOnly);
+        );
+        expect(aiSettings.state.value.mcp.accessMode, McpAccessMode.readOnly);
 
-      failAccessMode = false;
-      aiRepo.failSave = true;
-      await expectLater(
-        controller.setAccessMode(McpAccessMode.fullAccess),
-        throwsA(isA<AiSettingsException>()),
-      );
-      expect(
-        daemon.requests
-            .where((r) => r.method == 'mcp.set_access_mode')
-            .skip(1)
-            .map((r) => r.params['accessMode'])
-            .toList(),
-        ['fullAccess', 'readOnly'],
-      );
-      aiRepo.failSave = false;
+        failAccessMode = false;
+        aiRepo.failSave = true;
+        await expectLater(
+          controller.setAccessMode(McpAccessMode.fullAccess),
+          throwsA(isA<AiSettingsException>()),
+        );
+        expect(
+          daemon.requests
+              .where((r) => r.method == 'mcp.set_access_mode')
+              .skip(1)
+              .map((r) => r.params['accessMode'])
+              .toList(),
+          ['fullAccess', 'readOnly'],
+        );
+        expect(controller.config.accessMode, McpAccessMode.readOnly);
+        expect(controller.busy.value, isFalse);
+        controller.onClose();
 
-      failStop = true;
-      await expectLater(
-        controller.setEnabled(false),
-        throwsA(
-          isA<McpServerException>().having(
-            (e) => e.message,
-            'message',
-            'stop rejected',
-          ),
-        ),
-      );
-      expect(controller.running.value, isTrue);
-      expect(controller.boundPort.value, 48888);
-      expect(controller.activeClients.value, 2);
-      expect(controller.statusError.value, 'stop rejected');
-      expect(aiSettings.state.value.mcp.enabled, isTrue);
-
-      await daemon.dispose();
-    });
+        await daemon.dispose();
+      },
+    );
   });
 
   group('CodeProjectsController daemon adapter', () {
@@ -526,7 +369,6 @@ void main() {
       final sessions = Get.find<SessionController>();
       final repo = MemoryProjects();
       final enabled = true.obs;
-      final mcp = Get.find<McpServerController>();
 
       final project = CodeProject(
         id: 'proj_0123456789abcdefg',
@@ -541,13 +383,11 @@ void main() {
       await repo.save([project]);
 
       var daemonConnected = false;
-      var daemonServing = false;
       final syncedHosts = <String>[];
       late InMemoryDaemonClient daemon;
       Future<void> Function()? onConnectHook;
       Map<String, dynamic> daemonSnapshot() => {
         'enabled': enabled.value,
-        'serving': [if (daemonServing) project.id],
         'clients': [
           if (daemonConnected)
             {
@@ -584,13 +424,6 @@ void main() {
               return daemonSnapshot();
             case 'projects.disconnect':
               daemonConnected = false;
-              daemonServing = false;
-              return daemonSnapshot();
-            case 'projects.start_mcp':
-              daemonServing = true;
-              return daemonSnapshot();
-            case 'projects.stop_mcp':
-              daemonServing = false;
               return daemonSnapshot();
             case 'projects.call':
               if (params['tool'] == 'project_refresh') {
@@ -618,8 +451,6 @@ void main() {
           knownHosts: knownHosts,
         ),
         repository: repo,
-        secrets: secretStore,
-        mcp: mcp,
         daemon: daemon,
         knownHosts: knownHosts,
         syncHostSecrets: (hostId) async => syncedHosts.add(hostId),
@@ -758,30 +589,14 @@ void main() {
         'approved': false,
       });
 
-      // startMcp / stopMcp / resetToken + projects.state event updates.
-      await controller.startMcp(project);
-      expect(controller.serving, contains(project.id));
-      await controller.resetToken(project);
-      expect(controller.serving, isEmpty);
-      await controller.startMcp(project);
-      expect(controller.serving, contains(project.id));
-
-      // onClose() must leave daemon projects & MCP routes untouched.
       final disconnectsBeforeClose = daemon.requests
           .where((r) => r.method == 'projects.disconnect')
-          .length;
-      final stopMcpBeforeClose = daemon.requests
-          .where((r) => r.method == 'projects.stop_mcp')
           .length;
       controller.onClose();
       await Future<void>.delayed(Duration.zero);
       expect(
         daemon.requests.where((r) => r.method == 'projects.disconnect').length,
         disconnectsBeforeClose,
-      );
-      expect(
-        daemon.requests.where((r) => r.method == 'projects.stop_mcp').length,
-        stopMcpBeforeClose,
       );
 
       // New UI attach hydrates from projects.state and stopForExit() disconnects all.
@@ -796,13 +611,10 @@ void main() {
           knownHosts: knownHosts,
         ),
         repository: repo,
-        secrets: secretStore,
-        mcp: mcp,
         daemon: daemon,
         knownHosts: knownHosts,
       )..onInit();
       await controller2.ready;
-      expect(controller2.serving, contains(project.id));
       expect(controller2.clients[project.id]?.connected, isTrue);
 
       await controller2.stopForExit();
@@ -810,7 +622,7 @@ void main() {
         daemon.requests.where((r) => r.method == 'projects.disconnect').length,
         disconnectsBeforeClose + 1,
       );
-      expect(controller2.serving, isEmpty);
+      expect(controller2.clients, isEmpty);
       await daemon.dispose();
     });
   });

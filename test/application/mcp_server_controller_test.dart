@@ -1,17 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' show RxBool;
-import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
-import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/mcp/mcp_tool_executor.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -19,7 +16,6 @@ import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
-import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -31,26 +27,14 @@ import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
-import 'package:pagashell/infrastructure/mcp/local_mcp_http_server.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
-import '../support/code_project_fixture.dart';
 import '../support/fixture_terminal.dart';
-import '../support/in_memory_ai_settings_repository.dart';
 
 Map<String, dynamic> _asMap(Object? value) => value! as Map<String, dynamic>;
 
 List<dynamic> _asList(Object? value) => value! as List<dynamic>;
-
-String _toolText(Map<String, dynamic> response) {
-  final result = _asMap(response['result']);
-  final content = _asList(result['content']);
-  return _asMap(content.first)['text'] as String;
-}
-
-bool _isToolError(Map<String, dynamic> response) =>
-    _asMap(response['result'])['isError'] == true;
 
 class _InMemoryKnownHosts implements KnownHostRepository {
   final _store = <(String, int, ServerIdentityProtocol), SshHostKey>{};
@@ -171,62 +155,6 @@ class _ScriptedSshEngine implements SshEngine {
   }
 }
 
-class _SlowMcpFactory extends LocalMcpServerFactory {
-  final bound = Completer<void>();
-  final resume = Completer<void>();
-
-  @override
-  Future<McpServerHandle> start({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  }) async {
-    final handle = await super.start(
-      port: port,
-      token: token,
-      delegate: delegate,
-    );
-    bound.complete();
-    await resume.future;
-    return handle;
-  }
-}
-
-Future<int> _reserveFreeLoopbackPort() async {
-  final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  final port = probe.port;
-  await probe.close();
-  return port;
-}
-
-Future<Map<String, dynamic>> _mcpCall(
-  HttpClient client,
-  int port,
-  String token,
-  String method, {
-  Map<String, Object?>? params,
-  String? sessionId,
-}) async {
-  final req = await client.postUrl(Uri.parse('http://127.0.0.1:$port/mcp'));
-  req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-  req.headers.contentType = ContentType.json;
-  if (sessionId != null) req.headers.set('MCP-Session-Id', sessionId);
-  req.add(
-    utf8.encode(
-      jsonEncode({
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': method,
-        'params': ?params,
-      }),
-    ),
-  );
-  final res = await req.close();
-  final body = await utf8.decoder.bind(res).join();
-  expect(res.statusCode, HttpStatus.ok, reason: 'Unexpected body: $body');
-  return _asMap(jsonDecode(body));
-}
-
 void main() {
   test('DriftAiSettingsRepository 正确持久化与向后兼容 MCP 配置', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -242,43 +170,56 @@ void main() {
           ),
         );
     final legacy = await repo.read();
-    expect(legacy.mcp.enabled, isFalse);
-    expect(legacy.mcp.port, McpServerConfig.defaultPort);
-    expect(legacy.mcp.accessMode, McpAccessMode.fullAccess);
-    expect(legacy.mcp.tokenSecretRef, isNull);
-
-    const savedMcp = McpServerConfig(
-      enabled: true,
-      port: 48888,
-      accessMode: McpAccessMode.readOnly,
-      tokenSecretRef: 'mcp-token-ref-1',
-    );
+    expect(legacy.mcp.accessMode, McpAccessMode.readOnly);
+    for (final old in [
+      {
+        'enabled': true,
+        'port': 48888,
+        'tokenSecretRef': 'obsolete',
+        'accessMode': 'fullAccess',
+      },
+      {'accessMode': 'unknown'},
+    ]) {
+      await db
+          .into(db.appSettings)
+          .insertOnConflictUpdate(
+            AppSettingsCompanion.insert(
+              key: DriftAiSettingsRepository.settingsKey,
+              value: jsonEncode({'models': <Object>[], 'mcp': old}),
+            ),
+          );
+      expect((await repo.read()).mcp.toJson(), {'accessMode': 'readOnly'});
+    }
+    const savedMcp = McpServerConfig(accessMode: McpAccessMode.fullAccess);
     await repo.save(const AiSettings(mcp: savedMcp));
     final reloaded = await repo.read();
     expect(reloaded.mcp, savedMcp);
-  });
-
-  test('McpServerConfig 生成合法的 Codex TOML 与通用 MCP JSON 片段', () {
-    const config = McpServerConfig(port: 47321);
-    final toml = config.codexTomlSnippet('tok_abc');
-    expect(toml, contains('[mcp_servers.pagashell]'));
-    expect(toml, contains('url = "http://127.0.0.1:47321/mcp"'));
-    expect(
-      toml,
-      contains('http_headers = { "Authorization" = "Bearer tok_abc" }'),
+    final json = _asMap(
+      jsonDecode((await db.select(db.appSettings).getSingle()).value),
     );
-
-    final decoded = _asMap(jsonDecode(config.mcpJsonSnippet('tok_abc')));
-    final server = _asMap(_asMap(decoded['mcpServers'])['pagashell']);
-    expect(server['type'], 'http');
-    expect(server['url'], 'http://127.0.0.1:47321/mcp');
-    expect(_asMap(server['headers'])['Authorization'], 'Bearer tok_abc');
+    expect(json['mcp'], {'accessMode': 'fullAccess'});
   });
 
-  group('McpServerController 端到端集成测试', () {
+  test('运维命令仅包含应用路径和 stdio 参数，保留空格、引号和非 ASCII 路径', () {
+    const path = '/Applications/部署 "测试"/PagaShell.app/Contents/MacOS/pagashell';
+    const command = McpCommand.operations(path);
+    expect(
+      command.codexToml,
+      '[mcp_servers.pagashell]\ncommand = ${jsonEncode(path)}\nargs = ["--mcp-stdio"]\n',
+    );
+    expect(jsonDecode(command.clientJson), {
+      'mcpServers': {
+        'pagashell': {
+          'type': 'stdio',
+          'command': path,
+          'args': ['--mcp-stdio'],
+        },
+      },
+    });
+  });
+
+  group('MCP 会话工具', () {
     late InMemorySecretStore secretStore;
-    late InMemoryAiSettingsRepository aiSettingsRepo;
-    late AiSettingsController aiSettings;
     late _InMemoryKnownHosts knownHosts;
     late Map<String, SshHostKey> hostKeys;
     late Map<String, _McpSshSession> liveSessions;
@@ -287,9 +228,15 @@ void main() {
     late HostController hosts;
     late GatewayController gateways;
     late IdentityController identities;
-    late McpServerController mcp;
+    late McpToolExecutor executor;
     late RemoteCodeTools code;
-    late HttpClient client;
+    late McpAccessMode mode;
+    final auditLogs = <McpAuditEntry>[];
+
+    void setAccessMode(McpAccessMode next) {
+      mode = next;
+      executor.invalidatePendingCodeRequests();
+    }
 
     const trustedHost = Host(
       id: 'h-prod',
@@ -332,14 +279,6 @@ void main() {
 
     setUp(() async {
       secretStore = InMemorySecretStore();
-      aiSettingsRepo = InMemoryAiSettingsRepository();
-      aiSettings = AiSettingsController(
-        repository: aiSettingsRepo,
-        secretStore: secretStore,
-      );
-      await aiSettings.ready;
-      final port = await _reserveFreeLoopbackPort();
-      await aiSettings.saveMcpConfig(port: port);
 
       knownHosts = _InMemoryKnownHosts();
       knownHosts.trust(
@@ -465,159 +404,24 @@ void main() {
       await hosts.savePassword('h-changed', 'changed-node-password');
 
       code = RemoteCodeTools(RxBool(false), sessions)..onInit();
-      mcp = McpServerController(
+      mode = McpAccessMode.readOnly;
+      auditLogs.clear();
+      executor = McpToolExecutor(
         remoteCode: code,
-        aiSettings: aiSettings,
+        accessMode: () => mode,
+        onAudit: (entry) => auditLogs.insert(0, entry),
         sessions: sessions,
         hosts: hosts,
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: LocalMcpServerFactory(),
       );
-      mcp.onInit();
-      await mcp.ready;
-      client = HttpClient();
     });
 
     tearDown(() async {
-      client.close(force: true);
-      await mcp.stopForExit();
       await sessions.closeAll();
-      mcp.onClose();
       code.onClose();
       sessions.onClose();
-    });
-
-    test('项目与运维使用同一端口，授权隔离，改端口与撤权对所有入口生效', () async {
-      final fx = ProjectFixture(mcp: mcp);
-      addTearDown(fx.dispose);
-      final first = await fx.bind();
-      final second = await fx.bind(access: ProjectAccess.status, run: false);
-      final workspace = fx.workspace;
-      final firstToken = await workspace.token(first);
-      final secondToken = await workspace.token(second);
-      expect(first.tokenEnvironment, isNot(second.tokenEnvironment));
-      await workspace.startMcp(first);
-      await workspace.startMcp(second);
-      expect(mcp.running.value, isFalse);
-      expect(mcp.config.enabled, isFalse);
-      expect(mcp.token.value, isNull);
-      expect(workspace.endpointUrl, mcp.endpointUrl);
-      Future<Set<String>> tools(String token) async {
-        final data = await _mcpCall(
-          client,
-          mcp.config.port,
-          token,
-          'tools/list',
-        );
-        return _asList(_asMap(data['result'])['tools'])
-            .map((tool) => _asMap(tool)['name'] as String)
-            .toSet();
-      }
-
-      expect(await tools(firstToken), contains('project_read'));
-      expect(await tools(secondToken), isNot(contains('project_read')));
-      expect(await tools(secondToken), contains('project_status'));
-      final previous = mcp.config.port;
-      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(reserved.close);
-      await expectLater(
-        mcp.updatePort(reserved.port),
-        throwsA(isA<McpServerException>()),
-      );
-      expect(mcp.config.port, previous);
-      expect(await tools(firstToken), contains('project_read'));
-      final next = await _reserveFreeLoopbackPort();
-      await mcp.updatePort(next);
-      expect(workspace.endpointUrl, 'http://127.0.0.1:$next/mcp');
-      expect(await tools(secondToken), contains('project_status'));
-      final released = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        previous,
-      );
-      await released.close();
-      await mcp.setEnabled(true);
-      final opsToken = mcp.token.value!;
-      expect(await tools(opsToken), contains('exec_ssh_command'));
-      expect(await tools(opsToken), isNot(contains('project_status')));
-      expect(await tools(firstToken), isNot(contains('exec_ssh_command')));
-      expect(
-        _isToolError(
-          await _mcpCall(
-            client,
-            next,
-            firstToken,
-            'tools/call',
-            params: {
-              'name': 'exec_ssh_command',
-              'arguments': {'command': 'pwd'},
-            },
-          ),
-        ),
-        isTrue,
-      );
-      await mcp.updatePort(await _reserveFreeLoopbackPort());
-      expect(workspace.endpointUrl, mcp.endpointUrl);
-      expect(await tools(opsToken), contains('exec_ssh_command'));
-      expect(await tools(secondToken), contains('project_status'));
-      await workspace.resetToken(first);
-      expect(await tools(secondToken), contains('project_status'));
-      expect(await tools(opsToken), contains('exec_ssh_command'));
-      await mcp.setEnabled(false);
-      expect(await tools(secondToken), contains('project_status'));
-      await workspace.stopMcp(second);
-      final free = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        mcp.config.port,
-      );
-      await free.close();
-    });
-
-    test('控制器关闭时回收延迟启动的监听，不保留令牌', () async {
-      final factory = _SlowMcpFactory();
-      final closing = McpServerController(
-        aiSettings: aiSettings,
-        sessions: sessions,
-        hosts: hosts,
-        gateways: gateways,
-        identities: identities,
-        serverFactory: factory,
-      );
-      await closing.ready;
-      final starting = closing.setEnabled(true);
-      await factory.bound.future.timeout(const Duration(seconds: 3));
-      closing.onClose();
-      factory.resume.complete();
-      await expectLater(starting, throwsA(isA<McpServerException>()));
-      expect(closing.token.value, isNull);
-      expect(closing.running.value, isFalse);
-      final probe = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        closing.config.port,
-      );
-      await probe.close();
-    });
-
-    test('关闭的 MCP 服务启动时不载入已保存的令牌，打开设置仍可读取原令牌', () async {
-      final savedToken = await aiSettings.ensureMcpToken();
-      final disabled = McpServerController(
-        aiSettings: aiSettings,
-        sessions: sessions,
-        hosts: hosts,
-        gateways: gateways,
-        identities: identities,
-        knownHosts: knownHosts,
-        serverFactory: LocalMcpServerFactory(),
-      );
-      addTearDown(disabled.onClose);
-      await disabled.ready;
-      expect(disabled.running.value, isFalse);
-      expect(disabled.token.value, isNull);
-
-      await disabled.loadSavedToken();
-      expect(disabled.running.value, isFalse);
-      expect(disabled.token.value, savedToken);
     });
 
     McpToolExecutor readOnlyExecutor({void Function(McpAuditEntry)? audit}) =>
@@ -770,20 +574,8 @@ void main() {
     });
 
     test('按需连接已信任主机、拒绝未信任/已变更指纹和无凭据/RDP主机、且绝不泄漏敏感信息', () async {
-      expect(mcp.running.value, isFalse);
-      await mcp.setEnabled(true);
-      expect(mcp.running.value, isTrue);
-      final token = mcp.token.value!;
-      final port = mcp.boundPort.value!;
-
-      final listHostsRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {'name': 'list_hosts', 'arguments': <String, Object>{}},
-      );
-      final hostsText = _toolText(listHostsRes);
+      final listHostsRes = await executor.callTool('list_hosts', {});
+      final hostsText = listHostsRes.text;
       expect(hostsText, isNot(contains('TOP-SECRET-NOTE')));
       expect(hostsText, isNot(contains('prod-ssh-password')));
       expect(hostsText, isNot(contains('win-box')));
@@ -794,95 +586,50 @@ void main() {
       expect(prodEntry['hostKeyTrusted'], isTrue);
       expect(prodEntry['hasSavedCredentials'], isTrue);
 
-      final untrustedRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-new'},
-        },
-      );
-      expect(_isToolError(untrustedRes), isTrue);
-      expect(_toolText(untrustedRes), contains('host_key_verification_failed'));
+      final untrustedRes = await executor.callTool('connect_host', {
+        'host_id': 'h-new',
+      });
+      expect(untrustedRes.isError, isTrue);
+      expect(untrustedRes.text, contains('host_key_verification_failed'));
       expect(sessions.sessions, isEmpty);
 
-      final changedRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-changed'},
-        },
-      );
-      expect(_isToolError(changedRes), isTrue);
-      expect(_toolText(changedRes), contains('host_key_verification_failed'));
+      final changedRes = await executor.callTool('connect_host', {
+        'host_id': 'h-changed',
+      });
+      expect(changedRes.isError, isTrue);
+      expect(changedRes.text, contains('host_key_verification_failed'));
       expect(sessions.sessions, isEmpty);
 
-      final noCredsRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-nocreds'},
-        },
-      );
-      expect(_isToolError(noCredsRes), isTrue);
+      final noCredsRes = await executor.callTool('connect_host', {
+        'host_id': 'h-nocreds',
+      });
+      expect(noCredsRes.isError, isTrue);
 
-      final rdpRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-rdp'},
-        },
-      );
-      expect(_isToolError(rdpRes), isTrue);
+      final rdpRes = await executor.callTool('connect_host', {
+        'host_id': 'h-rdp',
+      });
+      expect(rdpRes.isError, isTrue);
 
-      final connectedRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'name': 'prod-db'},
-        },
-      );
-      expect(_isToolError(connectedRes), isFalse);
-      final connected = _asMap(jsonDecode(_toolText(connectedRes)));
+      final connectedRes = await executor.callTool('connect_host', {
+        'name': 'prod-db',
+      });
+      expect(connectedRes.isError, isFalse);
+      final connected = _asMap(jsonDecode(connectedRes.text));
       expect(connected['reused'], isFalse);
       final sessionId = connected['session_id'] as String;
       expect(sessions.sessions.single.phase, SessionPhase.ready);
 
       final beforeCalls = sshEngine.connectCalls;
-      final reusedRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-prod'},
-        },
-      );
-      final reused = _asMap(jsonDecode(_toolText(reusedRes)));
+      final reusedRes = await executor.callTool('connect_host', {
+        'host_id': 'h-prod',
+      });
+      final reused = _asMap(jsonDecode(reusedRes.text));
       expect(reused['reused'], isTrue);
       expect(reused['session_id'], sessionId);
       expect(sshEngine.connectCalls, beforeCalls);
     });
 
     test('MCP 实验工具实时刷新，按权限发现和调用，返回结构化结果且审计不含代码', () async {
-      await mcp.setEnabled(true);
-      final token = mcp.token.value!;
-      final port = mcp.boundPort.value!;
       const path = "/repo/示例's.dart";
       final shell = _McpSshSession()..files[path] = 'fixture_source = 1;\n';
       sessions.sessions.add(
@@ -893,49 +640,35 @@ void main() {
           engineSession: shell,
         ),
       );
-      Future<Set<String>> names() async {
-        final response = await _mcpCall(client, port, token, 'tools/list');
-        final tools = _asList(_asMap(response['result'])['tools']);
-        return tools.map((t) => _asMap(t)['name'] as String).toSet();
-      }
+      Set<String> names() =>
+          executor.listTools().map((tool) => tool.name).toSet();
 
-      Future<Map<String, dynamic>> call(
-        String name,
-        Map<String, Object?> args,
-      ) => _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': name,
-          'arguments': {'session_id': 'tab', ...args},
-        },
-      );
+      Future<McpToolResult> call(String name, Map<String, Object?> args) =>
+          executor.callTool(name, {'session_id': 'tab', ...args});
       const read = 'read_remote_code',
           replace = 'replace_remote_code',
           bash = 'run_remote_bash';
       const readers = [read, 'find_remote_files', 'search_remote_code'];
-      final original = await names();
+      final original = names();
       expect(original.intersection({...readers, replace, bash}), isEmpty);
-      expect(_isToolError(await call(read, {'path': path})), true);
+      expect((await call(read, {'path': path})).isError, true);
       expect(shell.reads, isEmpty);
-      await mcp.setAccessMode(McpAccessMode.readOnly);
+      setAccessMode(McpAccessMode.readOnly);
       code.enabled.value = true;
-      final limited = await names();
+      final limited = names();
       expect(limited, containsAll(readers));
       expect(limited.intersection({replace, bash}), isEmpty);
       for (final name in [replace, bash]) {
-        expect(_isToolError(await call(name, {})), true);
-        expect(mcp.auditLogs.first.status, McpAuditStatus.denied);
+        expect((await call(name, {})).isError, true);
+        expect(auditLogs.first.status, McpAuditStatus.denied);
       }
       final result = await call(read, {'path': path});
-      final data = _asMap(_asMap(result['result'])['structuredContent']);
-      expect(data, jsonDecode(_toolText(result)));
+      final data = result.structuredContent!;
+      expect(data, jsonDecode(result.text));
       expect(data['content'], shell.files[path]);
       expect(data['session_id'], 'tab');
-      await mcp.setAccessMode(McpAccessMode.fullAccess);
-      expect(await names(), containsAll([...readers, replace, bash]));
+      setAccessMode(McpAccessMode.fullAccess);
+      expect(names(), containsAll([...readers, replace, bash]));
       final preview = {
         'files': [
           {'path': path, 'expected_sha256': data['sha256']},
@@ -945,14 +678,11 @@ void main() {
         ],
       };
       final dry = await call(replace, preview);
-      expect(_toolText(dry), contains('"dry_run":true'));
+      expect(dry.text, contains('"dry_run":true'));
       expect(shell.writes, isEmpty);
       final applied = await call(replace, {...preview, 'dry_run': false});
-      expect(_isToolError(applied), false);
-      final file = _asMap(
-        _asList(_asMap(_asMap(applied['result'])['structuredContent'])['files'])
-            .single,
-      );
+      expect(applied.isError, false);
+      final file = _asMap(_asList(applied.structuredContent!['files']).single);
       expect(shell.files[path], 'fixture_source = 2;\n');
       final rollback = await call('rollback_remote_file', {
         'path': path,
@@ -960,156 +690,94 @@ void main() {
         'current_sha256': file['sha256'],
         'backup_sha256': file['original_sha256'],
       });
-      expect(_isToolError(rollback), false);
+      expect(rollback.isError, false);
       expect(shell.files[path], 'fixture_source = 1;\n');
       expect(
-        mcp.auditLogs.map((log) => log.summary).join(),
+        auditLogs.map((log) => log.summary).join(),
         isNot(contains('fixture_source')),
       );
       final started = Completer<AgentExecFixture>();
       shell.onExec = started.complete;
       final running = call(bash, {'cwd': '/repo', 'command': 'make'});
       final handle = await started.future;
-      await mcp.setAccessMode(McpAccessMode.readOnly);
-      expect(_isToolError(await running), true);
+      setAccessMode(McpAccessMode.readOnly);
+      expect((await running).isError, true);
       expect(handle.cancels, 1);
       code.enabled.value = false;
-      expect(
-        (await names()).intersection({...readers, replace, bash}),
-        isEmpty,
-      );
-      expect(_isToolError(await call(read, {'path': path})), true);
+      expect(names().intersection({...readers, replace, bash}), isEmpty);
+      expect((await call(read, {'path': path})).isError, true);
     });
 
-    test('完全放行与只读模式隔离、配置编辑+备份+校验+回滚、脱敏和令牌轮换', () async {
-      await mcp.setEnabled(true);
-      final token = mcp.token.value!;
-      final port = mcp.boundPort.value!;
+    test('完全放行与只读模式隔离、配置编辑、备份、校验、回滚和脱敏', () async {
+      setAccessMode(McpAccessMode.fullAccess);
 
-      final conn = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-prod'},
-        },
-      );
-      final sessionId =
-          _asMap(jsonDecode(_toolText(conn)))['session_id'] as String;
+      final conn = await executor.callTool('connect_host', {
+        'host_id': 'h-prod',
+      });
+      final sessionId = _asMap(jsonDecode(conn.text))['session_id'] as String;
 
-      final profileRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'inspect_server_profile',
-          'arguments': {'session_id': sessionId},
-        },
-      );
-      expect(_isToolError(profileRes), isFalse);
-      expect(_toolText(profileRes), contains('"cpuCores":8'));
+      final profileRes = await executor.callTool('inspect_server_profile', {
+        'session_id': sessionId,
+      });
+      expect(profileRes.isError, isFalse);
+      expect(profileRes.text, contains('"cpuCores":8'));
 
-      final readRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'read_remote_file',
-          'arguments': {'session_id': sessionId, 'path': '/etc/my.cnf'},
-        },
-      );
-      final readData = _asMap(jsonDecode(_toolText(readRes)));
+      final readRes = await executor.callTool('read_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+      });
+      final readData = _asMap(jsonDecode(readRes.text));
       final originalSha = readData['sha256'] as String;
 
-      final conflictRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'edit_remote_file',
-          'arguments': {
-            'session_id': sessionId,
-            'path': '/etc/my.cnf',
-            'purpose': 'Bump max_connections',
-            'expected_sha256': 'stale-sha',
-            'edits': [
-              {
-                'oldText': 'max_connections = 100',
-                'newText': 'max_connections = 300',
-              },
-            ],
+      final conflictRes = await executor.callTool('edit_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+        'purpose': 'Bump max_connections',
+        'expected_sha256': 'stale-sha',
+        'edits': [
+          {
+            'oldText': 'max_connections = 100',
+            'newText': 'max_connections = 300',
           },
-        },
-      );
-      expect(_isToolError(conflictRes), isTrue);
-      expect(_toolText(conflictRes), contains('conflict'));
+        ],
+      });
+      expect(conflictRes.isError, isTrue);
+      expect(conflictRes.text, contains('conflict'));
 
-      final secretEdit = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'edit_remote_file',
-          'arguments': {
-            'session_id': sessionId,
-            'path': '/etc/my.cnf',
-            'purpose': 'Bad secret write',
-            'edits': [
-              {
-                'oldText': 'max_connections = 100',
-                'newText': 'password = my-db-secret',
-              },
-            ],
+      final secretEdit = await executor.callTool('edit_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+        'purpose': 'Bad secret write',
+        'edits': [
+          {
+            'oldText': 'max_connections = 100',
+            'newText': 'password = my-db-secret',
           },
-        },
-      );
-      expect(_isToolError(secretEdit), isTrue);
+        ],
+      });
+      expect(secretEdit.isError, isTrue);
 
-      final badCmd = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'exec_ssh_command',
-          'arguments': {
-            'session_id': sessionId,
-            'command': 'PGPASSWORD=secret psql -c "select 1"',
-          },
-        },
-      );
-      expect(_isToolError(badCmd), isTrue);
+      final badCmd = await executor.callTool('exec_ssh_command', {
+        'session_id': sessionId,
+        'command': 'PGPASSWORD=secret psql -c "select 1"',
+      });
+      expect(badCmd.isError, isTrue);
 
-      final editRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'edit_remote_file',
-          'arguments': {
-            'session_id': sessionId,
-            'path': '/etc/my.cnf',
-            'purpose': 'Tune MySQL max_connections',
-            'expected_sha256': originalSha,
-            'validation_command': 'nginx -t',
-            'edits': [
-              {
-                'oldText': 'max_connections = 100',
-                'newText': 'max_connections = 300',
-              },
-            ],
+      final editRes = await executor.callTool('edit_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+        'purpose': 'Tune MySQL max_connections',
+        'expected_sha256': originalSha,
+        'validation_command': 'nginx -t',
+        'edits': [
+          {
+            'oldText': 'max_connections = 100',
+            'newText': 'max_connections = 300',
           },
-        },
-      );
-      expect(_isToolError(editRes), isFalse);
-      final editData = _asMap(jsonDecode(_toolText(editRes)));
+        ],
+      });
+      expect(editRes.isError, isFalse);
+      final editData = _asMap(jsonDecode(editRes.text));
       expect(editData['applied'], isTrue);
       expect(editData['backupPath'], isNotNull);
       expect(editData['validationPassed'], isTrue);
@@ -1118,116 +786,59 @@ void main() {
         contains('max_connections = 300'),
       );
 
-      final rollbackRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'rollback_remote_file',
-          'arguments': {
-            'session_id': sessionId,
-            'path': '/etc/my.cnf',
-            'current_sha256': editData['sha256'],
-            'backup_path': editData['backupPath'],
-            'backup_sha256': editData['previousSha256'],
-          },
-        },
-      );
-      expect(_isToolError(rollbackRes), isFalse);
+      final rollbackRes = await executor.callTool('rollback_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+        'current_sha256': editData['sha256'],
+        'backup_path': editData['backupPath'],
+        'backup_sha256': editData['previousSha256'],
+      });
+      expect(rollbackRes.isError, isFalse);
       expect(
         liveSessions['h-prod']!.files['/etc/my.cnf'],
         contains('max_connections = 100'),
       );
 
-      final leakCheck = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'exec_ssh_command',
-          'arguments': {'session_id': sessionId, 'command': 'echo secret-leak'},
-        },
-      );
-      final leakText = _toolText(leakCheck);
+      final leakCheck = await executor.callTool('exec_ssh_command', {
+        'session_id': sessionId,
+        'command': 'echo secret-leak',
+      });
+      final leakText = leakCheck.text;
       expect(leakText, isNot(contains('super-secret-value')));
       expect(leakText, contains('[redacted]'));
 
-      await mcp.setAccessMode(McpAccessMode.readOnly);
-      final roToolsRes = await _mcpCall(client, port, token, 'tools/list');
-      final roNames = _asList(_asMap(roToolsRes['result'])['tools'])
-          .map((t) => _asMap(t)['name'])
-          .toSet();
+      setAccessMode(McpAccessMode.readOnly);
+      final tools = executor.listTools();
+      final roNames = tools.map((t) => t.name).toSet();
       expect(roNames, contains('inspect_server_profile'));
       expect(roNames, contains('exec_ssh_command'));
       expect(roNames, isNot(contains('edit_remote_file')));
       expect(roNames, isNot(contains('rollback_remote_file')));
       expect(roNames, isNot(contains('send_terminal_command')));
-      final exec = _asList(_asMap(roToolsRes['result'])['tools'])
-          .map(_asMap)
-          .singleWhere((tool) => tool['name'] == 'exec_ssh_command');
-      expect(_asMap(exec['inputSchema'])['required'], ['command']);
-      expect(_asMap(exec['annotations'])['readOnlyHint'], isTrue);
+      final exec = tools.singleWhere((tool) => tool.name == 'exec_ssh_command');
+      expect(exec.inputSchema['required'], ['command']);
+      expect(exec.annotations.readOnlyHint, isTrue);
 
-      final blockedEdit = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'edit_remote_file',
-          'arguments': {
-            'session_id': sessionId,
-            'path': '/etc/my.cnf',
-            'purpose': 'Blocked in read-only',
-            'content': 'x',
-          },
-        },
-      );
-      expect(_isToolError(blockedEdit), isTrue);
+      final blockedEdit = await executor.callTool('edit_remote_file', {
+        'session_id': sessionId,
+        'path': '/etc/my.cnf',
+        'purpose': 'Blocked in read-only',
+        'content': 'x',
+      });
+      expect(blockedEdit.isError, isTrue);
 
-      final blockedExec = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'exec_ssh_command',
-          'arguments': {
-            'session_id': sessionId,
-            'command': 'systemctl restart mysql',
-          },
-        },
-      );
-      expect(_isToolError(blockedExec), isTrue);
-      expect(mcp.auditLogs.first.status, McpAuditStatus.denied);
+      final blockedExec = await executor.callTool('exec_ssh_command', {
+        'session_id': sessionId,
+        'command': 'systemctl restart mysql',
+      });
+      expect(blockedExec.isError, isTrue);
+      expect(auditLogs.first.status, McpAuditStatus.denied);
 
-      final allowedExec = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'exec_ssh_command',
-          'arguments': {'session_id': sessionId, 'command': 'uname -a'},
-        },
-      );
-      expect(_isToolError(allowedExec), isFalse);
-
-      final oldRef = aiSettings.state.value.mcp.tokenSecretRef!;
-      final nextToken = await mcp.rotateToken();
-      expect(nextToken, isNot(token));
-      expect(await secretStore.read(oldRef), isNull);
-
-      final pingWithNew = await _mcpCall(client, port, nextToken, 'ping');
-      expect(pingWithNew['result'], isA<Map<String, dynamic>>());
-
-      final newPort = await _reserveFreeLoopbackPort();
-      await mcp.updatePort(newPort);
-      expect(mcp.boundPort.value, newPort);
-      final pingOnNewPort = await _mcpCall(client, newPort, nextToken, 'ping');
-      expect(pingOnNewPort['result'], isA<Map<String, dynamic>>());
+      final allowedExec = await executor.callTool('exec_ssh_command', {
+        'session_id': sessionId,
+        'command': 'uname -a',
+      });
+      expect(allowedExec.isError, isFalse);
     });
 
     test('connect_host 支持多级跳板网关链路（含 Page -> SSH -> SSH -> Target）', () async {
@@ -1300,21 +911,10 @@ void main() {
         ..trust(jump2Key)
         ..trust(targetKey);
 
-      await mcp.setEnabled(true);
-      final port = mcp.boundPort.value!;
-      final token = mcp.token.value!;
-
-      final res = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-chained'},
-        },
-      );
-      expect(_isToolError(res), isFalse, reason: _toolText(res));
+      final res = await executor.callTool('connect_host', {
+        'host_id': 'h-chained',
+      });
+      expect(res.isError, isFalse, reason: res.text);
       final chain = sshEngine.lastGateway!.chain;
       expect(chain.map((hop) => hop.host.id), [
         'gw-page',
@@ -1340,18 +940,11 @@ void main() {
         ),
       );
       await hosts.savePassword('h-chained-2', 'app-pass');
-      final errRes = await _mcpCall(
-        client,
-        port,
-        token,
-        'tools/call',
-        params: {
-          'name': 'connect_host',
-          'arguments': {'host_id': 'h-chained-2'},
-        },
-      );
-      expect(_isToolError(errRes), isTrue);
-      expect(_toolText(errRes), contains('Gateway has no saved credentials'));
+      final errRes = await executor.callTool('connect_host', {
+        'host_id': 'h-chained-2',
+      });
+      expect(errRes.isError, isTrue);
+      expect(errRes.text, contains('Gateway has no saved credentials'));
       expect(sshEngine.connectCalls, callsBefore);
     });
   });

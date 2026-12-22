@@ -15,8 +15,6 @@ Future<WindowCloseAction?> confirmBackgroundServicesOnClose(
     if (services.contains(BackgroundService.dynamicProxy)) '动态代理'.tr,
     if (services.contains(BackgroundService.portForward)) '端口转发'.tr,
     if (services.contains(BackgroundService.x11)) 'X11 转发'.tr,
-    if (services.contains(BackgroundService.mcp)) '本地 MCP 服务'.tr,
-    if (services.contains(BackgroundService.projectMcp)) '项目 MCP 服务'.tr,
   ].join(Get.locale?.languageCode == 'en' ? ', ' : '、');
   return AppNavigation.dialog<WindowCloseAction>(
     AppDialog(

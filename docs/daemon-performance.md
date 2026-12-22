@@ -1,6 +1,6 @@
 # Rust 核心与跨进程同步性能
 
-2026-12-21 在同一台 Apple Silicon Mac 上对比 `5601e78` 和当前工作区。Flutter 3.50.2、Dart 3.14.2、Rust 1.100.1。以下数字仅描述本机合成负载。4,096 台主机、64 个会话下，焦点同步、语言偏好确认和重复读取 MCP 主机目录的中位耗时均缩短到原来的 1% 以下。完整快照仍需读取、编码和重建所有主机信息。
+2026-12-21 在同一台 Apple Silicon Mac 上对比 `5601e78` 和 `f0f7ee2`。Flutter 3.50.2、Dart 3.14.2、Rust 1.100.1。以下数字仅描述本机合成负载。4,096 台主机、64 个会话下，焦点同步、语言偏好确认和当时通过 HTTP 重复读取 MCP 主机目录的中位耗时均缩短到原来的 1% 以下。完整快照仍需读取、编码和重建所有主机信息。当前 MCP 命令的标准输入输出测量单独列出。
 
 Flutter 负责界面渲染、交互状态和引擎接口适配。交互会话通过 FRB 使用应用进程内的 Rust 引擎。独立 Rust 守护进程管理后台服务、托盘和 MCP。两个进程共用 Rust 的进程、端口及服务器状态解析实现。终端输出无需经守护进程中转。
 
@@ -42,14 +42,31 @@ X11 运行状态回传曾触发配置重发，导致空闲时连续读取仓库�
 
 ## 守护进程内的主机目录与连接准备
 
-在同一套新客户端中分别启动两个版本，使用临时令牌和随机端口，仅监听本机回环，按只读模式请求 4,096 台主机。每种操作预热 2 次、采样 21 次。计时从 HTTP POST 发起至读取完响应字节，解码及逐项校验主机数量、标识和信任状态在计时外完成。
+### 当前 MCP 命令（stdio）
 
-| MCP 重复访问 | 基线 p50 / p95（毫秒） | 当前 p50 / p95（毫秒） | p50 加速 |
+在同一台 Apple Silicon Mac 上，使用发布包、独立的临时运行目录、4,096 台合成主机和 64 个会话。客户端启动一次 `--mcp-stdio`，完成初始化后重复读取未过滤的主机目录。每种请求每轮预热 2 次、采样 21 次，独立运行两轮。计时从向标准输入写入已编码的请求开始，直到读到完整的 UTF-8 响应行，包含进程间传输与行解码。进程启动、请求编码、响应 JSON 解析、结果校验和远程 SSH 均不在计时内。
+
+以下数据比较同一套 stdio 实现在复用 JSON 编码前后的表现，表中每格为 p50 / p95，单位毫秒。
+
+| 读取方式 | 优化前第 1 轮 | 优化后第 1 轮 | 优化前第 2 轮 | 优化后第 2 轮 |
+| --- | ---: | ---: | ---: | ---: |
+| `tools/call` 的 `list_hosts` | 2.804 / 3.526 | 2.207 / 2.962 | 2.801 / 3.498 | 2.315 / 2.977 |
+| `resources/read` 的 `pagashell://hosts` | 2.768 / 3.343 | 2.108 / 3.447 | 2.780 / 3.475 | 2.113 / 3.498 |
+
+工具请求的中位耗时降低约 17% 到 21%，资源请求降低约 24%。资源请求的 p95 略有上升。Rust 为大于等于 64 KiB 的公开主机目录额外保留最近一种结果及其 JSON 编码，增加了内存占用。每次仍按现有规则校验主机、凭据状态、主机指纹与会话变化，并核对完整结果。请求 ID 单独编码，不复用客户端标识。下方的历史 HTTP 计时终点不同，不据此计算协议切换的加速比。
+
+### 历史 HTTP 测量
+
+下表保留 `5601e78` 和 `f0f7ee2` 的历史结果。旧基准用同一套客户端分别启动两个版本，按只读模式请求 4,096 台主机。每种操作预热 2 次、采样 21 次。计时从 HTTP POST 发起至读取完响应字节，解码及逐项校验主机数量、标识和信任状态在计时外完成。
+
+| MCP 重复访问 | 基线 p50 / p95（毫秒） | `f0f7ee2` p50 / p95（毫秒） | p50 加速 |
 | --- | ---: | ---: | ---: |
 | `tools/call` 的 `list_hosts` | 247.019 / 263.245 | 1.618 / 3.175 | 152.7× |
 | `resources/read` 的 `pagashell://hosts` | 249.249 / 257.786 | 1.586 / 2.303 | 157.2× |
 
 `list_hosts` 的 p95 提升约 83 倍。守护进程只缓存一份未过滤的公开目录，过滤查询独立计算。目录缓存检查快照、主机信任记录、凭据可用性与可用会话，排除密码、密钥内容、指纹和备注。变更后的首次读取仍需重建目录。
+
+### Rust 引擎测量
 
 在 Release Rust 单元基准中，每轮先重新应用快照，使目录缓存失效，再构造 64 次目标请求并读取完整资源。下表为 21 轮的 p50 / p95，单位为微秒。连接准备只测本地查找和连接链构造，按每批 64 次的平均耗时取分位数，未建立 SSH 连接。
 
@@ -81,7 +98,7 @@ X11 运行状态回传曾触发配置重发，导致空闲时连续读取仓库�
 
 ## macOS 复现
 
-在仓库根目录运行下面的命令。使用独立的空目录和短路径，避免连接到日常运行的守护进程。关闭 HTTP 测量可去掉 `PAGASHELL_PERF_HTTP`。每次运行都要重新创建空目录。基准只使用合成数据，结束时关闭测试守护进程。
+在仓库根目录运行下面的命令。使用独立的空目录和短路径，避免连接到日常运行的守护进程。跳过 MCP 命令测量可去掉 `PAGASHELL_PERF_MCP`。每次运行都要重新创建空目录。基准只使用合成数据，结束时关闭测试守护进程。
 
 ```bash
 flutter build macos --release
@@ -92,7 +109,7 @@ env PAGASHELL_DAEMON_DIR="$dir" \
     PAGASHELL_PERF_APP="$app/Contents/MacOS/pagashell" \
     PAGASHELL_TEST_NATIVE_LIBRARY="$lib" \
     PAGASHELL_PERF_HOSTS=4096 PAGASHELL_PERF_SESSIONS=64 \
-    PAGASHELL_PERF_HTTP=1 \
+    PAGASHELL_PERF_MCP=1 \
     flutter test --no-pub --reporter expanded test/performance/daemon_sync_benchmark.dart
 
 flutter test --no-pub --reporter expanded --concurrency=1 \
@@ -103,7 +120,7 @@ flutter test --no-pub --reporter expanded --concurrency=1 \
     daemon_catalog_cost -- --ignored --nocapture)
 ```
 
-- [守护进程与 MCP](../test/performance/daemon_sync_benchmark.dart) 的完整客户端基线在修改客户端前测得。兼容性与 HTTP 对比只替换 `PAGASHELL_PERF_APP` 指向旧版可执行文件，保留当前的 FRB 原生库。
+- [守护进程与 MCP](../test/performance/daemon_sync_benchmark.dart) 使用发布包内的可执行文件和对应的 FRB 原生库。历史 HTTP 对比使用当时的测试程序，当前命令入口不支持 HTTP。
 - [Rust 目录基准](../rust/src/daemon/mcp_ops/catalog_bench.rs) 可在基线的 `mcp_ops.rs` 测试模块中按相同方式引入。记录包含缓存失效后的目录生成和单独的状态应用。
 - [运维表格](../test/performance/operations_benchmark.dart) 与 [服务器状态](../test/performance/status_benchmark.dart) 使用新版 FRB 接口。旧版在迁移前对相同数据分别执行 `parseProcesses` 加 `ProcessUsage.fromSamples` 和内存降序排序、`parseNetworkPorts`、`parseServerStatus` 加 `ServerStatus.fromSamples`。旧版没有新版的 FRB 表格和状态接口。
 - 手动基准不参与常规单元测试的固定耗时断言。比较版本时保持机器、编译模式和样本规模一致，避开同时编译和运行其他基准。

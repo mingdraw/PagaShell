@@ -39,10 +39,7 @@ class CodeProject {
         .replaceAll('=', '');
   }
 
-  String get tokenRef => 'sec-pagacode-$id';
   String get clientName => 'pagacode_${id.substring(0, 8)}';
-  String get tokenEnvironment =>
-      'PAGACODE_${id.substring(0, 12).replaceAll('-', '_').toUpperCase()}_TOKEN';
 
   static final _unsafe = RegExp(
     r'[\x00-\x1f\x7f]|://|(?:password|secret|api[_-]?key|token|authorization)\s*[:=]|PRIVATE KEY',

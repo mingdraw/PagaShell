@@ -5,7 +5,6 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
-import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/host.dart';
 
 import '../../support/fake_app_window.dart';
@@ -84,19 +83,9 @@ void main() {
             'tunnels': <String, Object?>{},
           };
         case 'mcp.status':
-          return const {
-            'running': false,
-            'port': 47321,
-            'activeClients': 0,
-            'accessMode': 'fullAccess',
-            'auditLogs': <Object>[],
-          };
+          return const {'accessMode': 'readOnly', 'auditLogs': <Object>[]};
         case 'projects.sync':
-          return const {
-            'enabled': true,
-            'serving': <String>[],
-            'runtimes': <String, Object?>{},
-          };
+          return const {'enabled': true, 'runtimes': <String, Object?>{}};
       }
       return const {'ok': true};
     }
@@ -355,32 +344,18 @@ void main() {
   );
 
   testWidgets(
-    'closing with minimizeToTrayOnClose=false destroys window cleanly even if mcp.stop hits daemon_disconnected',
+    'closing without tray mode exits without prompting or managing MCP servers',
     (tester) async {
-      late InMemoryRequestHandler base;
-      final env = await mountApp(
-        tester,
-        minimizeToTrayOnClose: false,
-        createDaemon: (defaultHandler) {
-          base = defaultHandler;
-          return InMemoryDaemonClient(
-            onRequest: (method, params) async {
-              if (method == 'mcp.stop') {
-                throw const DaemonException(
-                  'daemon_disconnected',
-                  '尚未连接后台守护进程',
-                );
-              }
-              return base(method, params);
-            },
-          );
-        },
-      );
+      final env = await mountApp(tester, minimizeToTrayOnClose: false);
 
       expect(env.window.requestClose(), isFalse);
       await settleAsync(tester);
 
       expect(env.window.calls, contains('destroy'));
+      expect(
+        env.daemon.requests.map((r) => r.method),
+        isNot(contains('mcp.stop')),
+      );
       expect(
         find.byKey(const ValueKey('window-close-confirmation')),
         findsNothing,

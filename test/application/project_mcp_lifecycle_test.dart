@@ -6,142 +6,32 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/projects/project_client.dart';
-import 'package:pagashell/application/projects/project_mcp_delegate.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
-import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 import '../support/code_project_fixture.dart';
+import '../support/project_ssh_server.dart';
 
-class _Mcp {
-  _Mcp(this.endpoint, this.token);
-  final Uri endpoint;
-  final String token;
-  final _http = HttpClient()..findProxy = (_) => 'DIRECT';
-  String? _session;
-  int _id = 0;
-
-  static Future<_Mcp> start(
-    ProjectFixture fx, {
-    String selector = 'demo',
-  }) async {
-    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    fx.port = socket.port;
-    await socket.close();
-    final p = fx.project(selector: selector);
-    await fx.workspace.save(p);
-    await fx.workspace.startMcp(p);
-    return connect(
-      Uri.parse(fx.workspace.endpointUrl),
-      await fx.workspace.token(p),
-    );
-  }
-
-  static Future<_Mcp> connect(Uri endpoint, String token) async {
-    final client = _Mcp(endpoint, token);
-    addTearDown(() => client._http.close(force: true));
-    await client.rpc('initialize', {
-      'protocolVersion': '2025-06-18',
-      'capabilities': <String, Object>{},
-      'clientInfo': {'name': 'PagaCode fixture', 'version': '1'},
-    });
-    expect(client._session, isNotNull);
-    return client;
-  }
-
-  Future<void> endSession() async {
-    final request = await _request('DELETE');
-    final response = await request.close();
-    expect(response.statusCode, HttpStatus.noContent);
-    await response.drain<void>();
-  }
-
-  Future<bool> apply(String id) async {
-    try {
-      final reply = await rpc('tools/call', {
-        'name': 'project_apply',
-        'arguments': {'change_id': id},
-      });
-      return reply['isError'] != true;
-    } on IOException {
-      return false;
-    }
-  }
-
-  Future<HttpClientRequest> _request(String method) async {
-    final req = await _http.openUrl(method, endpoint);
-    req.persistentConnection = false;
-    req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-    if (_session != null) req.headers.set('MCP-Session-Id', _session!);
-    return req;
-  }
-
-  Future<ProjectJson> rpc(String method, ProjectJson params) async {
-    final request = await _request('POST');
-    request.headers.contentType = ContentType.json;
-    request.write(
-      jsonEncode({
-        'id': ++_id,
-        'jsonrpc': '2.0',
-        'method': method,
-        'params': params,
-      }),
-    );
-    final res = await request.close();
-    if (res.statusCode == HttpStatus.unauthorized ||
-        res.statusCode == HttpStatus.notFound) {
-      await res.drain<void>();
-      throw const HttpException('MCP authorization revoked');
-    }
-    expect(res.statusCode, 200);
-    _session ??= res.headers.value('mcp-session-id');
-    final body = jsonDecode(await utf8.decoder.bind(res).join()) as ProjectJson;
-    expect(body.containsKey('error'), isFalse, reason: '$body');
-    return body['result'] as ProjectJson;
-  }
-
-  Future<ProjectJson> call(String op, [ProjectJson args = const {}]) async {
-    final reply = await rpc('tools/call', {
-      'name': 'project_$op',
-      'arguments': args,
-    });
-    expect(reply['isError'], isNot(true), reason: '$op returned $reply');
-    final content = (reply['content'] as List<dynamic>).single as ProjectJson;
-    return jsonDecode(content['text'] as String) as ProjectJson;
-  }
-
-  Future<HttpClientResponse> sse() async {
-    final req = await _request('GET');
-    req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-    final res = await req.close();
-    expect(res.statusCode, 200);
-    return res;
-  }
+Future<ProjectToolSession> _startSession(
+  ProjectFixture fx, {
+  String selector = 'demo',
+}) async {
+  final project = fx.project(selector: selector);
+  await fx.workspace.save(project);
+  return ProjectToolSession(await fx.workspace.forAgent(project));
 }
 
-// Signal after the second call has entered the real project queue, so the
-// test never has to guess whether the HTTP request arrived before DELETE.
-class _ObservedDelegate extends ProjectMcpDelegate {
-  _ObservedDelegate(super.client);
-  final queued = Completer<void>();
+extension on ProjectToolSession {
+  Future<bool> apply(String id) async =>
+      !(await callTool('project_apply', {'change_id': id})).isError;
 
-  @override
-  Future<McpToolResult> callTool(
-    String name,
-    Map<String, dynamic> arguments, {
-    McpToolSession? clientSession,
-  }) {
-    final result = super.callTool(
-      name,
-      arguments,
-      clientSession: clientSession,
-    );
-    if (arguments['change_id'] == 'queued') queued.complete();
-    return result;
+  Future<ProjectJson> call(String op, [ProjectJson args = const {}]) async {
+    final reply = await callTool('project_$op', args);
+    expect(reply.isError, false, reason: '$op returned ${reply.text}');
+    return jsonDecode(reply.text) as ProjectJson;
   }
 }
 
@@ -184,57 +74,9 @@ Future<ProjectFixture> _sshFixture(
   String binary,
   Map<String, String> env,
 ) async {
-  final secret = CodeProject.randomId(32);
-  final process = await Process.start(
-    'cargo',
-    [
-      'test',
-      '--manifest-path',
-      'rust/Cargo.toml',
-      '--locked',
-      'flutter_project_ssh_fixture',
-      '--',
-      '--ignored',
-      '--nocapture',
-    ],
-    environment: {
-      ...env,
-      'PAGACODE_BIN': File(binary).absolute.path,
-      'PAGASHELL_PROJECT_FIXTURE_SECRET': secret,
-    },
-  );
-  final errors = utf8.decoder.bind(process.stderr).join();
-  final ready = Completer<RegExpMatch>();
-  final marker = RegExp(r'PROJECT_FIXTURE (\d+) (SHA256:\S+)');
-  final lines = utf8.decoder
-      .bind(process.stdout)
-      .transform(const LineSplitter());
-  final output = lines.forEach((line) {
-    final match = marker.firstMatch(line);
-    if (match != null && !ready.isCompleted) ready.complete(match);
-  });
-  unawaited(
-    output.then((_) async {
-      if (!ready.isCompleted) ready.completeError(StateError(await errors));
-    }),
-  );
-  addTearDown(() async {
-    final code = await process.exitCode.timeout(
-      const Duration(seconds: 5),
-      onTimeout: () {
-        process.kill();
-        return -1;
-      },
-    );
-    expect(code, 0, reason: await errors);
-  });
-  final match = await ready.future.timeout(const Duration(minutes: 2));
-  final host = Host(
-    id: 'loopback',
-    name: 'Fixture',
-    hostname: InternetAddress.loopbackIPv4.address,
-    port: int.parse(match[1]!),
-    username: 'fixture',
+  final (:secret, :host, :fingerprint) = await startProjectSshServer(
+    binary,
+    env,
   );
   SshEngineSession? connection;
   addTearDown(() async => connection?.close());
@@ -244,7 +86,7 @@ Future<ProjectFixture> _sshFixture(
       final ssh = await const RustSshEngine().connect(
         host,
         SshCredentials.password(secret),
-        verifyHostKey: (key) async => key.fingerprint == match[2],
+        verifyHostKey: (key) async => key.fingerprint == fingerprint,
       );
       connection = ssh;
       return (ssh as PagaCodeSource).openPagaCode();
@@ -256,20 +98,16 @@ void main() {
   test('MCP discovery stays offline and a failed SSH dial is visible and retryable', () async {
     final fx = ProjectFixture()..failure = 'ssh_connect_failed';
     addTearDown(fx.dispose);
-    final http = await _Mcp.start(fx);
-    final tools = await http.rpc('tools/list', {});
-    expect(jsonEncode(tools), contains('project_graph'));
+    final session = await _startSession(fx);
+    expect(session.listTools().map((t) => t.name), contains('project_graph'));
     expect(fx.opens, 0);
-    final reply = await http.rpc('tools/call', {
-      'name': 'project_status',
-      'arguments': <String, dynamic>{},
-    });
-    expect(reply['isError'], true);
-    expect(jsonEncode(reply), contains('ssh_connect_failed'));
+    final reply = await session.callTool('project_status', {});
+    expect(reply.isError, true);
+    expect(reply.text, 'ssh_connect_failed');
     expect(fx.opens, 1);
     expect(fx.sessions.sessions, isEmpty);
     fx.failure = null;
-    await Future.wait([http.call('status'), http.call('status')]);
+    await Future.wait([session.call('status'), session.call('status')]);
     expect(fx.opens, 2);
     expect(fx.stub.ops, ['hello', 'status', 'status']);
     expect(fx.sessions.sessions, isEmpty);
@@ -278,20 +116,16 @@ void main() {
   test('SSH transport loss reaches the MCP caller without a replay', () async {
     final fx = ProjectFixture();
     addTearDown(fx.dispose);
-    final http = await _Mcp.start(fx);
-    await http.call('status');
+    final session = await _startSession(fx);
+    await session.call('status');
     fx.stub.drop = true;
-    final result = await http.rpc('tools/call', {
-      'name': 'project_status',
-      'arguments': <String, dynamic>{},
-    });
-    expect(result['isError'], true);
-    expect(jsonEncode(result), contains('connection_lost'));
-    expect(jsonEncode(result), isNot(contains('private endpoint')));
+    final result = await session.callTool('project_status', {});
+    expect(result.isError, true);
+    expect(result.text, 'connection_lost');
     expect(fx.stub.ops, ['hello', 'status', 'status']);
     expect(fx.opens, 1);
     fx.stub.drop = false;
-    await http.call('status');
+    await session.call('status');
     expect(fx.opens, 2);
     expect(fx.stub.ops, ['hello', 'status', 'status', 'hello', 'status']);
   });
@@ -302,8 +136,8 @@ void main() {
       () async {
         final fx = ProjectFixture();
         addTearDown(fx.dispose);
-        final owner = await _Mcp.start(fx);
-        final other = await _Mcp.connect(owner.endpoint, owner.token);
+        final owner = await _startSession(fx);
+        final other = ProjectToolSession(owner.client);
         final reviewing = Completer<ProjectReview>();
         final approval = Completer<bool>();
         fx.workspace.onReview = (review) {
@@ -314,7 +148,7 @@ void main() {
         final review = await reviewing.future.timeout(
           const Duration(seconds: 3),
         );
-        await (closeOwner ? owner : other).endSession();
+        (closeOwner ? owner : other).revoke();
         final expired = review.expired;
         approval.complete(true);
         expect(expired, closeOwner);
@@ -322,7 +156,7 @@ void main() {
         expect(fx.stub.ops.contains('apply'), !closeOwner);
         final survivor = closeOwner ? other : owner;
         expect((await survivor.call('status'))['project'], 'demo');
-        expect(fx.workspace.serving, hasLength(1));
+        expect(fx.workspace.clients, hasLength(1));
       },
     );
   }
@@ -332,18 +166,9 @@ void main() {
     () async {
       final fx = ProjectFixture();
       addTearDown(fx.dispose);
-      final project = await fx.bind();
-      final delegate = _ObservedDelegate(fx.workspace.clients.values.single);
-      final token = await fx.workspace.token(project);
-      final handle = await fx.factory.start(
-        port: 0,
-        token: token,
-        delegate: delegate,
-      );
-      addTearDown(handle.close);
-      fx.port = handle.port;
-      final first = await _Mcp.connect(Uri.parse(fx.endpointUrl), token);
-      final second = await _Mcp.connect(first.endpoint, token);
+      final first = await _startSession(fx);
+      await first.client.ensureConnected();
+      final second = ProjectToolSession(first.client);
       final reviewing = Completer<ProjectReview>();
       final approval = Completer<bool>();
       fx.workspace.onReview = (review) {
@@ -353,8 +178,7 @@ void main() {
       final pending = first.apply('first');
       final review = await reviewing.future.timeout(const Duration(seconds: 3));
       final queued = second.apply('queued');
-      await delegate.queued.future.timeout(const Duration(seconds: 3));
-      await second.endSession();
+      second.revoke();
       expect(review.expired, false);
       approval.complete(true);
       expect(await pending, true);
@@ -368,24 +192,22 @@ void main() {
     'disable',
     'remove saved service',
     'exit',
-    'changePort',
-    'resetToken',
+    'edit project',
+    'delete project',
   ]) {
     test(
-      '$cause closes active project SSE and revokes the pending HTTP approval',
+      '$cause disconnects the project and revokes the pending approval',
       () async {
         final fx = ProjectFixture();
         addTearDown(fx.dispose);
-        final http = await _Mcp.start(fx);
-        final sse = await http.sse();
-        final done = utf8.decoder.bind(sse).join();
+        final session = await _startSession(fx);
         final reviewing = Completer<ProjectReview>();
         final approval = Completer<bool>();
         fx.workspace.onReview = (review) {
           reviewing.complete(review);
           return approval.future;
         };
-        final pending = http.apply('pending');
+        final pending = session.apply('pending');
         final review = await reviewing.future.timeout(
           const Duration(seconds: 3),
         );
@@ -396,47 +218,22 @@ void main() {
             fx.services.clear();
           case 'exit':
             await fx.workspace.stopForExit();
-          case 'resetToken':
-            await fx.workspace.resetToken(fx.workspace.projects.single);
-          case 'changePort':
-            final probe = await ServerSocket.bind(
-              InternetAddress.loopbackIPv4,
-              0,
+          case 'delete project':
+            await fx.workspace.remove(fx.workspace.projects.single);
+          case 'edit project':
+            await fx.workspace.save(
+              fx.project(
+                id: fx.workspace.projects.single.id,
+                access: ProjectAccess.view,
+              ),
             );
-            final next = probe.port;
-            await probe.close();
-            await fx.factory.changePort(next, () async => fx.port = next);
         }
-        expect(
-          await done.timeout(const Duration(seconds: 3)),
-          contains(': connected'),
-        );
         expect(review.expired, true);
         approval.complete(true);
         expect(await pending.timeout(const Duration(seconds: 3)), false);
         expect(fx.stub.ops, isNot(contains('apply')));
-        await expectLater(http.rpc('ping', {}), throwsA(isA<IOException>()));
-        if (cause == 'resetToken') {
-          expect(fx.workspace.serving, isEmpty);
-          expect(fx.workspace.clients.values.single.connected, isTrue);
-          final project = fx.workspace.projects.single;
-          final token = await fx.workspace.token(project);
-          expect(token, isNot(http.token));
-          await fx.workspace.startMcp(project);
-          await expectLater(http.rpc('ping', {}), throwsA(isA<IOException>()));
-          final replacement = await _Mcp.connect(http.endpoint, token);
-          expect((await replacement.call('status'))['project'], 'demo');
-          return;
-        }
-        if (cause == 'changePort') {
-          expect(fx.workspace.serving, hasLength(1));
-          expect(fx.workspace.clients.values.single.connected, isTrue);
-          final moved = _Mcp(Uri.parse(fx.endpointUrl), http.token);
-          addTearDown(() => moved._http.close(force: true));
-          expect((await moved.call('status'))['project'], 'demo');
-          return;
-        }
-        expect(fx.workspace.serving, isEmpty);
+        expect(session.active, false);
+        expect((await session.callTool('project_status', {})).isError, true);
         expect(fx.workspace.clients, isEmpty);
       },
     );
@@ -467,7 +264,7 @@ void main() {
   }
 
   test(
-    'HTTP MCP with a registered Unicode directory preserves CRLF through edits and rollback',
+    'project calls with a registered Unicode directory preserve CRLF through edits and rollback',
     () async {
       final tmp = await Directory.systemTemp.createTemp('pagacode-path-');
       addTearDown(() => tmp.delete(recursive: true));
@@ -499,13 +296,13 @@ void main() {
         approved.add(review.tool);
         return true;
       };
-      final http = await _Mcp.start(fx, selector: selector);
-      final status = await http.call('status');
+      final session = await _startSession(fx, selector: selector);
+      final status = await session.call('status');
       expect(status['project'], 'demo');
       if (RegExp(r'^[A-Za-z]:').hasMatch(selector)) {
         expect(status['os'], 'windows');
       }
-      final search = await http.call('search', {
+      final search = await session.call('search', {
         'kind': 'text',
         'query': '远端读取',
       });
@@ -513,14 +310,14 @@ void main() {
         (search['rows'] as List<dynamic>).single,
         containsPair('path', path),
       );
-      final read = await http.call('read', {
+      final read = await session.call('read', {
         'files': [
           {'path': path},
         ],
       });
       final row = (read['files'] as List<dynamic>).single as ProjectJson;
       expect(row['content'], text);
-      final preview = await http.call('preview', {
+      final preview = await session.call('preview', {
         'files': [
           {
             'path': path,
@@ -532,12 +329,12 @@ void main() {
         ],
       });
       final change = {'change_id': preview['change_id']};
-      expect((await http.call('apply', change))['count'], 1);
+      expect((await session.call('apply', change))['count'], 1);
       expect(
         await file.readAsBytes(),
         utf8.encode(text.replaceFirst('读取', '更新')),
       );
-      expect((await http.call('rollback', change))['count'], 1);
+      expect((await session.call('rollback', change))['count'], 1);
       expect(await file.readAsBytes(), utf8.encode(text));
       expect(approved, [ProjectTool.apply, ProjectTool.rollback]);
     },
@@ -548,7 +345,7 @@ void main() {
   );
 
   test(
-    'HTTP MCP via ${useSsh ? 'FRB + SSH' : 'stdio'} and real PagaCode supports search, review, Git, tasks and revocation',
+    'project client via ${useSsh ? 'FRB + SSH' : 'stdio'} and real PagaCode supports search, review, Git, tasks and revocation',
     () async {
       final tmp = await Directory.systemTemp.createTemp('pagacode-mcp-');
       addTearDown(() => tmp.delete(recursive: true));
@@ -610,11 +407,11 @@ void main() {
         reviewed.add(request.tool);
         return true;
       };
-      final http = await _Mcp.start(fx);
+      final session = await _startSession(fx);
       expect(fx.opens, 0);
-      expect((await http.call('status'))['project'], 'demo');
+      expect((await session.call('status'))['project'], 'demo');
       expect(fx.opens, 1);
-      final graph = await http.call('graph', {
+      final graph = await session.call('graph', {
         'symbol': 'sum',
         'direction': 'in',
         'relation': 'calls',
@@ -622,7 +419,7 @@ void main() {
       expect(jsonEncode(graph['nodes']), contains('main'));
       expect(jsonEncode(graph['edges']), contains('calls'));
       expect(
-        (await http.call('graph', {
+        (await session.call('graph', {
           'symbol': 'sum',
           'direction': 'in',
           'relation': 'calls',
@@ -630,8 +427,8 @@ void main() {
         }))['unchanged'],
         isTrue,
       );
-      expect((await http.call('refresh'))['files'], 1);
-      final search = await http.call('search', {
+      expect((await session.call('refresh'))['files'], 1);
+      final search = await session.call('search', {
         'kind': 'symbol',
         'query': 'sum',
       });
@@ -639,7 +436,7 @@ void main() {
         (search['rows'] as List<dynamic>).single,
         containsPair('path', 'demo.c'),
       );
-      final unchanged = await http.call('search', {
+      final unchanged = await session.call('search', {
         'kind': 'symbol',
         'query': 'sum',
         'if_result_sha256': search['result_sha256'],
@@ -650,10 +447,10 @@ void main() {
           {'path': 'demo.c', 'symbol': 'sum'},
         ],
       };
-      final read = await http.call('read', files);
+      final read = await session.call('read', files);
       expect(jsonEncode(read), contains('a+b'));
-      expect(await http.call('read', files), read);
-      final preview = await http.call('preview', {
+      expect(await session.call('read', files), read);
+      final preview = await session.call('preview', {
         'files': [
           {
             'path': 'demo.c',
@@ -665,28 +462,28 @@ void main() {
       });
       final change = {'change_id': preview['change_id']};
       expect(await file.readAsString(), source);
-      expect((await http.call('apply', change))['count'], 1);
+      expect((await session.call('apply', change))['count'], 1);
       expect(await file.readAsString(), contains('a-b'));
-      expect(jsonEncode(await http.call('git_status')), contains('demo.c'));
+      expect(jsonEncode(await session.call('git_status')), contains('demo.c'));
       expect(
-        (await http.call('git_diff', {'path': 'demo.c'}))['diff'],
+        (await session.call('git_diff', {'path': 'demo.c'}))['diff'],
         contains('a-b'),
       );
-      expect((await http.call('rollback', change))['rolled_back'], true);
+      expect((await session.call('rollback', change))['rolled_back'], true);
       expect(await file.readAsString(), source);
-      final job = await http.call('task_start', {'name': 'check'});
+      final job = await session.call('task_start', {'name': 'check'});
       final start = Stopwatch()..start();
       while (true) {
-        final result = await http.call('task_status', {
+        final result = await session.call('task_status', {
           'task_id': job['task_id'],
         });
         if (result['state'] == 'succeeded') break;
         expect(start.elapsed, lessThan(const Duration(seconds: 5)));
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
-      expect((await http.call('task_list'))['tasks'], hasLength(1));
+      expect((await session.call('task_list'))['tasks'], hasLength(1));
       if (clangd != null) {
-        final hover = await http.call('lsp', {
+        final hover = await session.call('lsp', {
           'method': 'hover',
           'path': 'demo.c',
           'line': 2,
@@ -702,17 +499,10 @@ void main() {
       ]);
       policy['writable'] = false;
       await config.writeAsString(jsonEncode(cfg));
-      try {
-        final failed = await http.rpc('tools/call', {
-          'name': 'project_status',
-          'arguments': <String, dynamic>{},
-        });
-        expect(failed['isError'], true);
-      } on IOException {
-        // Revocation also closes the active listener.
-      }
+      final failed = await session.callTool('project_status', {});
+      expect(failed.isError, true);
       expect(fx.workspace.clients, isEmpty);
-      expect(fx.workspace.serving, isEmpty);
+      expect(session.active, false);
     },
     timeout: const Timeout(Duration(minutes: 3)),
     skip: bin == null

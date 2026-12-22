@@ -5,7 +5,7 @@ enum SettingsTab {
   shortcuts('快捷键', '查看和自定义各工作区的快捷键'),
   quickCommands('常用指令', '管理自定义分组、运维命令与排序'),
   proxy('代理', '配置应用内网络请求的代理方式'),
-  ai('AI', '配置外部大模型 API 与本地 MCP 服务'),
+  ai('AI', '配置外部大模型 API 与本机 MCP 命令'),
   dataMigration('数据与迁移', '备份配置和导入常见 SSH 工具的服务'),
   security('安全', '管理 SSH 主机指纹与 RDP 证书信任'),
   experimental('实验性', '按需试用开发中的功能'),

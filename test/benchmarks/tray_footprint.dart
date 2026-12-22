@@ -5,7 +5,6 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/app_binding.dart';
-import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
@@ -35,15 +34,6 @@ Future<void> main() async {
   runApp(PagaShellApp(binding: _ProbeBinding(root)));
   await Future<void>.delayed(const Duration(seconds: 3));
   final tray = Get.find<SystemTrayController>();
-  final server = Get.find<McpServerController>();
-  final mcp = Platform.environment['PAGA_PROBE_MCP'] == '1';
-  if (mcp) {
-    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final port = socket.port;
-    await socket.close();
-    await server.updatePort(port);
-    await server.setEnabled(true);
-  }
   await Future<void>.delayed(const Duration(seconds: 17));
   stdout.writeln('probe visible');
   await Future<void>.delayed(const Duration(seconds: 3));
@@ -52,19 +42,11 @@ Future<void> main() async {
   if (!tray.windowHiddenInTray.value) throw StateError('not hidden');
   stdout.writeln('probe tray');
   await Future<void>.delayed(const Duration(seconds: 3));
-  if (mcp) {
-    final socket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      server.boundPort.value!,
-    );
-    socket.destroy();
-  }
   await tray.onShowWindow!();
   await Future<void>.delayed(const Duration(seconds: 5));
   if (tray.windowHiddenInTray.value) throw StateError('not restored');
   stdout.writeln('probe restored');
   await Future<void>.delayed(const Duration(seconds: 3));
-  await server.stopForExit();
   await Get.find<AppDatabase>().close();
   await root.delete(recursive: true);
   exit(0);

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,10 +7,10 @@ import 'package:pagashell/application/ai/agent_api_codec.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
-import 'package:pagashell/application/projects/project_mcp_delegate.dart';
 import 'package:pagashell/application/projects/project_response.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
+import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
@@ -63,12 +62,11 @@ void main() {
       p.toJson(),
     );
     expect(p.toJson(), isNot(contains('port')));
-    final token = await fx.workspace.token(p);
     await repo.save([p]);
     final raw = (await db.select(db.appSettings).get())
         .map((row) => row.value)
         .join();
-    expect(raw, isNot(contains(token)));
+    expect(raw, isNot(contains('token')));
     expect(raw, isNot(contains('"${fx.session.id}"')));
     expect(raw, isNot(contains(fx.stub.text)));
     expect((await repo.read()).single.toJson(), p.toJson());
@@ -120,7 +118,7 @@ void main() {
 
   test('limited project cannot call legacy SSH, request text or promote privileges', () async {
     final p = await fx.bind(access: ProjectAccess.view, run: false);
-    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
     expect(
       delegate.listTools().map((tool) => tool.name),
       unorderedEquals([
@@ -161,7 +159,7 @@ void main() {
     () async {
       final p = await fx.bind();
       final client = fx.workspace.clients[p.id]!;
-      final delegate = ProjectMcpDelegate(client);
+      final delegate = ProjectToolSession(client);
       final arg = {'change_id': 'x'};
       expect(
         (await delegate.callTool('project_apply', arg)).text,
@@ -201,8 +199,6 @@ void main() {
   test('terminal changes preserve the dedicated channel, feature and project edits revoke it', () async {
     final p = await fx.bind();
     final client = fx.workspace.clients[p.id]!;
-    final secret = await fx.workspace.token(p);
-    expect(await fx.secrets.read(p.tokenRef), secret);
     expect(fx.sessions.sessions, isEmpty);
     fx.sessions.sessions.add(fx.session);
     fx.sessions.sessions[0] = fx.terminal(ProjectStub());
@@ -223,11 +219,17 @@ void main() {
     fx.workspace.enabled.value = true;
     final edited = fx.project(id: p.id, access: ProjectAccess.view);
     await fx.workspace.save(edited);
-    expect(await fx.secrets.read(p.tokenRef), isNull);
-    expect(await fx.workspace.token(edited), isNot(secret));
+    await expectLater(
+      fx.workspace.forAgent(p),
+      throwsA(isA<ProjectException>()),
+    );
+    expect(
+      (await fx.workspace.forAgent(edited)).target.access,
+      ProjectAccess.view,
+    );
     await fx.workspace.remove(edited);
     expect(fx.workspace.projects, isEmpty);
-    expect(await fx.secrets.read(p.tokenRef), isNull);
+    expect(fx.workspace.clients, isEmpty);
   });
 
   test('changing the saved service account revokes the project', () async {
@@ -248,7 +250,7 @@ void main() {
   test('a queued write cannot cross a broken transport', () async {
     final p = await fx.bind();
     final client = fx.workspace.clients[p.id]!;
-    final delegate = ProjectMcpDelegate(client);
+    final delegate = ProjectToolSession(client);
     fx.stub.drop = true;
     final results = await Future.wait([
       delegate.callTool('project_status', {}),
@@ -264,7 +266,7 @@ void main() {
     () async {
       for (final extraSource in [true, false]) {
         final p = await fx.bind(access: ProjectAccess.view);
-        final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+        final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
         fx.stub.responses['graph'] = {
           'revision': 'b' * 32,
           'result_sha256': 'c' * 64,
@@ -299,7 +301,7 @@ void main() {
 
   test('view rejects source fields in a malformed metadata reply', () async {
     final p = await fx.bind(access: ProjectAccess.view);
-    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
     fx.stub.responses['search'] = {
       'rows': [
         {'path': 'demo.rs', 'bytes': 12, 'text': 'unexpected source'},
@@ -318,7 +320,7 @@ void main() {
 
   test('a helper cannot change platform mid-session', () async {
     final p = await fx.bind();
-    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
     fx.stub.responses['status'] = {...fx.stub.info, 'os': 'windows'};
     final result = await delegate.callTool('project_status', {});
     expect(result.isError, isTrue);
@@ -328,7 +330,7 @@ void main() {
 
   test('an unrequested unchanged reply cannot populate a code range', () async {
     final p = await fx.bind();
-    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
     fx.stub.responses['read'] = {
       'files': [
         {
@@ -350,7 +352,7 @@ void main() {
 
   test('reply ID mismatch closes the transport and never retries', () async {
     final p = await fx.bind();
-    final d = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final d = ProjectToolSession(fx.workspace.clients[p.id]!);
     fx.stub.mismatch = true;
     expect((await d.callTool('project_status', {})).isError, true);
     expect(fx.stub.ops, ['hello', 'status']);
@@ -475,67 +477,27 @@ void main() {
     expect(jsonEncode(connect.requests.last.body), isNot(contains('fn hello')));
   });
 
-  test('authenticated HTTP listener serves just its project and stops on token rotation', () async {
-    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    fx.port = socket.port;
-    await socket.close();
-    final p = await fx.bind();
-    final old = await fx.workspace.token(p);
-    await fx.workspace.startMcp(p);
-    expect(fx.workspace.serving, contains(p.id));
-    final http = HttpClient()..findProxy = (_) => 'DIRECT';
-    addTearDown(() => http.close(force: true));
-    String? session;
-    Future<String> rpc(
-      String token,
-      String method,
-      ProjectJson params, {
-      int status = 200,
-    }) async {
-      final req = await http.postUrl(Uri.parse(fx.workspace.endpointUrl));
-      req.persistentConnection = false;
-      req.headers.contentType = ContentType.json;
-      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      if (session != null) req.headers.set('MCP-Session-Id', session!);
-      req.write(
-        jsonEncode({
-          'jsonrpc': '2.0',
-          'method': method,
-          'id': 1,
-          'params': params,
-        }),
-      );
-      final res = await req.close();
-      expect(res.statusCode, status);
-      session ??= res.headers.value('mcp-session-id');
-      return utf8.decoder.bind(res).join();
-    }
-
-    await rpc('unrelated', 'ping', {}, status: 401);
-    final init = await rpc(old, 'initialize', {
-      'protocolVersion': '2025-06-18',
-      'capabilities': <String, Object>{},
-      'clientInfo': {'name': 'fixture', 'version': '1'},
+  test('project command exposes only the id and preserves the executable path', () async {
+    final project = fx.project(selector: '/private/project');
+    await fx.workspace.save(project);
+    const path = r'C:\Program Files\PagaShell\pagashell.exe';
+    final command = McpCommand.project(path, project);
+    expect(
+      command.codexToml,
+      '[mcp_servers.${project.clientName}]\n'
+      'command = ${jsonEncode(path)}\nargs = ["--mcp-stdio","${project.id}"]\n',
+    );
+    expect(jsonDecode(command.clientJson), {
+      'mcpServers': {
+        project.clientName: {
+          'type': 'stdio',
+          'command': path,
+          'args': ['--mcp-stdio', project.id],
+        },
+      },
     });
-    expect(init, contains(p.clientName));
-    expect(session, isNotNull);
-    final tools = await rpc(old, 'tools/list', {});
-    expect(tools, contains('project_search'));
-    expect(tools, isNot(contains('ssh_command')));
-    final result = await rpc(old, 'tools/call', {
-      'name': 'project_search',
-      'arguments': {'kind': 'file'},
-    });
-    expect(result, contains('demo.rs'));
-    await fx.workspace.resetToken(p);
-    expect(fx.workspace.serving, isEmpty);
-    expect(await fx.workspace.token(p), isNot(old));
-    await fx.workspace.startMcp(p);
-    session = null;
-    await rpc(old, 'ping', {}, status: 401);
-    await fx.workspace.stopForExit();
+    expect(fx.opens, 0);
     expect(fx.workspace.clients, isEmpty);
-    expect(fx.workspace.serving, isEmpty);
   });
 
   test('Agent attaches an unconnected project, narrows tools on demand, and reconnects after connection_lost', () async {

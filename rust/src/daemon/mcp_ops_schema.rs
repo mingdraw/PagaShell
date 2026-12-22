@@ -1,7 +1,7 @@
 //! JSON schemas, tool definitions, resources, and prompts for the Ops MCP route.
 use serde_json::{json, Map, Value};
 
-use super::mcp_http::{
+use super::mcp::{
     McpPromptArgument, McpPromptDefinition, McpResourceDefinition, McpToolAnnotations,
     McpToolDefinition,
 };
@@ -106,7 +106,7 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         },
         McpToolDefinition {
             name: "list_hosts".into(),
-            description: "List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted, and whether saved credentials exist. Never returns passwords, private keys, or notes.".into(),
+            description: "List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted and hasSavedCredentials. False means credentials are unconfirmed. With the app open, connect_host can request them on demand. Never returns passwords, private keys, or notes.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

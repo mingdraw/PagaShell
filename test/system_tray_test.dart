@@ -10,7 +10,6 @@ import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
-import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -231,24 +230,18 @@ void main() {
   const enableTray = ValueKey('window-close-enable-tray');
   const quitNow = ValueKey('window-close-quit');
 
-  Future<void> settleMcpExit(WidgetTester tester) async {
-    // 内存 MCP 监听流的取消和关闭需要让真实事件队列完成。
-    await tester.pump();
-    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-    await tester.pumpAndSettle();
-  }
-
-  testWidgets('仅 MCP 运行时只提示一次，取消不影响服务，确认保存后才隐藏，后续关闭直接最小化', (tester) async {
+  testWidgets('代理运行时只提示一次，取消不影响服务，确认保存后才隐藏，后续关闭直接最小化', (tester) async {
     final repo = _PendingTraySettings();
     await pumpShell(tester, settingsRepository: repo);
-    final mcp = Get.find<McpServerController>();
-    await mcp.setEnabled(true);
+    final proxy = Get.find<GlobalDynamicProxyController>();
+    proxy.phase.value = GlobalProxyPhase.running;
     for (var i = 0; i < 3; i++) {
       expect(appWindow.requestClose(), isFalse);
     }
     await tester.pumpAndSettle();
     expect(find.byKey(closePrompt, skipOffstage: false), findsOneWidget);
-    expect(find.text('直接退出会停止正在运行的本地 MCP 服务。'), findsOneWidget);
+    expect(find.text('直接退出会停止正在运行的动态代理。'), findsOneWidget);
+    expect(find.textContaining('MCP'), findsNothing);
     expect(find.text('直接退出'), findsOneWidget);
     expect(find.text('开启并最小化'), findsOneWidget);
     await tester.tap(find.text('取消'));
@@ -256,7 +249,6 @@ void main() {
     expect(find.byKey(closePrompt), findsNothing);
     expect(repo.minimizeToTrayOnClose, isFalse);
     expect(appWindow.visible, isTrue);
-    expect(mcp.running.value, isTrue);
 
     appWindow.requestClose();
     await tester.pumpAndSettle();
@@ -282,7 +274,6 @@ void main() {
     );
     expect(appWindow.visible, isFalse);
     expect(systemTray.backgroundModes.last, isTrue);
-    expect(mcp.running.value, isTrue);
 
     systemTray.emitIconActivated();
     await tester.pumpAndSettle();
@@ -292,7 +283,7 @@ void main() {
     expect(find.byKey(closePrompt), findsNothing);
     expect(appWindow.visible, isFalse);
     expect(appWindow.calls.where((call) => call == 'hide'), hasLength(2));
-    expect(mcp.running.value, isTrue);
+    expect(proxy.isRunning, isTrue);
     expect(systemTray.disposed, isFalse);
   });
 
@@ -318,12 +309,10 @@ void main() {
 
     final proxy = Get.find<GlobalDynamicProxyController>();
     proxy.phase.value = GlobalProxyPhase.running;
-    final mcp = Get.find<McpServerController>();
-    await mcp.setEnabled(true);
     expect(Get.find<SessionController>().sessions, isEmpty);
     appWindow.requestClose();
     await tester.pumpAndSettle();
-    expect(find.text('直接退出会停止正在运行的动态代理、端口转发、本地 MCP 服务。'), findsOneWidget);
+    expect(find.text('直接退出会停止正在运行的动态代理、端口转发。'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     final sessions = Get.find<SessionController>();
@@ -339,19 +328,14 @@ void main() {
     }
     appWindow.requestClose();
     await tester.pumpAndSettle();
-    expect(
-      find.text('直接退出会停止正在运行的动态代理、端口转发、X11 转发、本地 MCP 服务。'),
-      findsOneWidget,
-    );
+    expect(find.text('直接退出会停止正在运行的动态代理、端口转发、X11 转发。'), findsOneWidget);
     expect(proxy.isRunning, isTrue);
     expect(forward.runningServiceCount, 1);
-    expect(mcp.running.value, isTrue);
     await tester.tap(find.byKey(quitNow));
-    await settleMcpExit(tester);
+    await tester.pumpAndSettle();
     expect(proxy.isRunning, isFalse);
     expect(forward.runningServiceCount, 0);
     expect(sessions.sessions, isEmpty);
-    expect(mcp.running.value, isFalse);
     expect(systemTray.disposed, isTrue);
     expect(nativeWindowCalls, ['destroy']);
     expect(appWindow.calls, isNot(contains('hide')));
@@ -438,22 +422,19 @@ void main() {
 
   testWidgets('未开启关闭最小化时，托盘菜单明确退出不再询问是否开启托盘', (tester) async {
     await pumpShell(tester);
-    final mcp = Get.find<McpServerController>();
-    await mcp.setEnabled(true);
+    Get.find<GlobalDynamicProxyController>().phase.value =
+        GlobalProxyPhase.running;
     systemTray.emitMenuItemSelected(SystemTrayController.actionQuit);
-    await settleMcpExit(tester);
+    await tester.pumpAndSettle();
     expect(find.byKey(closePrompt), findsNothing);
-    expect(mcp.running.value, isFalse);
     expect(appWindow.calls, contains('destroy'));
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets('开启关闭最小化到托盘后，关闭窗口隐藏到托盘且保留会话与 MCP，可通过托盘恢复或真正退出', (tester) async {
+  testWidgets('开启关闭最小化后保留会话，可通过托盘恢复或真正退出', (tester) async {
     final repo = InMemorySettingsRepository(minimizeToTrayOnClose: true);
     await pumpShell(tester, settingsRepository: repo);
 
     final sessions = Get.find<SessionController>();
-    final mcp = Get.find<McpServerController>();
-    await mcp.setEnabled(true);
     sessions.sessions.add(
       Session(
         id: 'fwd-bg',
@@ -473,7 +454,6 @@ void main() {
     expect(appWindow.calls, isNot(contains('destroy')));
     expect(nativeWindowCalls, isNot(contains('destroy')));
     expect(sessions.sessions, hasLength(1));
-    expect(mcp.running.value, isTrue);
     expect(systemTray.backgroundModes.last, isTrue);
     expect(
       systemTray.latestState!.items.first.id,
@@ -498,9 +478,8 @@ void main() {
     expect(appWindow.visible, isFalse);
 
     systemTray.emitMenuItemSelected(SystemTrayController.actionQuit);
-    await settleMcpExit(tester);
+    await tester.pumpAndSettle();
 
-    expect(mcp.running.value, isFalse);
     expect(sessions.sessions, isEmpty);
     expect(systemTray.disposed, isTrue);
     expect(appWindow.calls, contains('destroy'));

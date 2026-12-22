@@ -294,88 +294,11 @@ class AiSettingsController extends GetxController {
     ),
   );
 
-  Future<void> saveMcpConfig({
-    bool? enabled,
-    int? port,
-    McpAccessMode? accessMode,
-  }) => _queue(() async {
-    if (port != null &&
-        (port < McpServerConfig.minPort || port > McpServerConfig.maxPort)) {
-      throw const AiSettingsException('请输入 1024–65535 之间的有效端口号');
-    }
-    await _commit(
-      state.value.copyWith(
-        mcp: state.value.mcp.copyWith(
-          enabled: enabled,
-          port: port,
-          accessMode: accessMode,
-        ),
-      ),
-    );
-  });
-
-  /// 读取当前已保存的 MCP Bearer 令牌；未生成或密文缺失时返回 null。
-  Future<String?> readMcpToken() async {
-    await ready;
-    final ref = state.value.mcp.tokenSecretRef;
-    if (ref == null || ref.isEmpty) return null;
-    final token = await _secretStore.read(ref);
-    if (token == null || token.trim().isEmpty) return null;
-    return token.trim();
-  }
-
-  /// 确保本地 MCP 服务拥有一个高熵 Bearer 令牌；[rotate] 为 true 时轮换并清理旧密文。
-  Future<String> ensureMcpToken({bool rotate = false}) {
-    String? resultToken;
-    return _queue(() async {
-      final oldRef = state.value.mcp.tokenSecretRef;
-      if (!rotate && oldRef != null && oldRef.isNotEmpty) {
-        final existing = await _secretStore.read(oldRef);
-        if (existing != null && existing.trim().isNotEmpty) {
-          resultToken = existing.trim();
-          return;
-        }
-      }
-      final newRef = 'mcp-token-${_id()}';
-      final newToken = base64UrlEncode(
-        List<int>.generate(32, (_) => Random.secure().nextInt(256)),
-      ).replaceAll('=', '');
-      await _commit(
-        state.value.copyWith(
-          pendingSecretDeletes: [...state.value.pendingSecretDeletes, newRef],
-        ),
-      );
-      try {
-        await _secretStore.put(newRef, newToken);
-      } on Object {
-        await _cleanSecrets();
-        rethrow;
-      }
-      final next = state.value.copyWith(
-        mcp: state.value.mcp.copyWith(tokenSecretRef: newRef),
-        pendingSecretDeletes: [
-          ...state.value.pendingSecretDeletes.where(
-            (pending) => pending != newRef,
-          ),
-          if (oldRef != null && oldRef.isNotEmpty && oldRef != newRef) oldRef,
-        ],
-      );
-      try {
-        await _repository.save(next);
-      } on Object {
-        await _cleanSecrets();
-        rethrow;
-      }
-      if (!isClosed) state.value = next;
-      await _cleanSecrets();
-      resultToken = newToken;
-    }).then((_) {
-      if (resultToken == null) {
-        throw const AiSettingsException('AI 设置保存失败，请重试');
-      }
-      return resultToken!;
-    });
-  }
+  Future<void> saveMcpConfig({required McpAccessMode accessMode}) => _queue(
+    () => _commit(
+      state.value.copyWith(mcp: McpServerConfig(accessMode: accessMode)),
+    ),
+  );
 
   Future<void> _commit(AiSettings next) async {
     await _repository.save(next);
@@ -386,8 +309,7 @@ class AiSettingsController extends GetxController {
   Future<void> _cleanSecrets() async {
     final remaining = <String>[];
     for (final ref in state.value.pendingSecretDeletes.toSet()) {
-      if (state.value.models.any((m) => m.secretRef == ref) ||
-          state.value.mcp.tokenSecretRef == ref) {
+      if (state.value.models.any((m) => m.secretRef == ref)) {
         continue;
       }
       try {

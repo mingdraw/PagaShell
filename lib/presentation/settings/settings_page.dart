@@ -422,9 +422,7 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           if (_appSettings.experimentalRemoteCode.value)
             _RemoteCodeSettings(
-              access: mcp != null && mcp.running.value
-                  ? mcp.config.accessMode
-                  : null,
+              access: mcp?.config.accessMode,
               onManage: busy
                   ? null
                   : () => _sessions.selectSettingsTab(SettingsTab.experimental),
@@ -453,7 +451,6 @@ class _SettingsPageState extends State<SettingsPage> {
     return SettingsPageLayout(
       tab: tab,
       onSelected: busy ? null : _sessions.selectSettingsTab,
-      mcpRunning: mcp?.running.value ?? false,
       trailingSliver: switch (tab) {
         SettingsTab.general => const HostLabelsSettingsSection(),
         SettingsTab.security => const TrustedHostsSettingsSection(),
@@ -970,7 +967,7 @@ class _RemoteCodeSettings extends StatelessWidget {
       color: shadcn.Theme.of(context).colorScheme.mutedForeground,
     );
     final mcpHint = switch (access) {
-      null => '运维 MCP 未运行。可在远端代码开发标签页单独授权项目。',
+      null => '项目 MCP 仅提供当前项目权限范围内的工具。',
       McpAccessMode.readOnly => '运维 MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
       McpAccessMode.fullAccess => '运维 MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
     };
@@ -1198,8 +1195,7 @@ class _GeneralSettings extends StatelessWidget {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            '开启后，关闭窗口会将应用隐藏到系统托盘，端口转发、X11 转发、动态代理和本地 MCP 服务将继续运行。'
-                                .tr,
+                            '开启后，关闭窗口会将应用隐藏到系统托盘，端口转发、X11 转发和动态代理将继续运行。'.tr,
                             style: TextStyle(fontSize: 12, color: muted),
                           ),
                         ],

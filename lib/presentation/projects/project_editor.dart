@@ -199,7 +199,7 @@ class _ProjectEditorState extends State<_ProjectEditor> {
               value: _run,
               onChanged: (v) async => setState(() => _run = v),
             ),
-            if (existing != null) _Hint('保存后将断开项目并作废原 MCP 令牌。'.tr),
+            if (existing != null) _Hint('保存后将断开项目，外部客户端需要重新连接。'.tr),
           ],
         ),
       ),

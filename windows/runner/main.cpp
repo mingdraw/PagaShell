@@ -81,13 +81,13 @@ HMODULE LoadRustLibrary() {
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
-int RunRdpWorker() {
+int RunRustCommand(const char* entry_point) {
   const auto library = LoadRustLibrary();
   if (library == nullptr) {
     return EXIT_FAILURE;
   }
   // The Rust entry point returns INT_PTR using the Windows calling convention.
-  const auto run = ::GetProcAddress(library, "pagashell_rdp_worker_main");
+  const auto run = ::GetProcAddress(library, entry_point);
   // Keep the library loaded until process exit, including if Rust has
   // abandoned a stalled pipe thread during shutdown.
   return run && run() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -395,9 +395,14 @@ void EnableProcessDpiAwareness() {
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   auto command_line_arguments = GetCommandLineArguments();
+  // Preserve inherited stdio pipes. Skip the UI mutex and AttachConsole.
+  if (!command_line_arguments.empty() &&
+      command_line_arguments.front() == "--mcp-stdio") {
+    return RunRustCommand("pagashell_mcp_stdio_main");
+  }
   if (command_line_arguments.size() == 1) {
     if (command_line_arguments.front() == "--pagashell-rdp-worker") {
-      return RunRdpWorker();
+      return RunRustCommand("pagashell_rdp_worker_main");
     }
     if (command_line_arguments.front() == "--pagashell-daemon") {
       return RunDaemon();

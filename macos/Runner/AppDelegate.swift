@@ -5,6 +5,9 @@ import FlutterMacOS
 @_silgen_name("pagashell_rdp_worker_main")
 private func runDesktopWorker() -> Int
 
+@_silgen_name("pagashell_mcp_stdio_main")
+private func runMcpStdio() -> Int
+
 private final class MacDaemonAppDelegate: NSObject, NSApplicationDelegate {
   private let tray = MacSystemTray()
   private var daemonHandle: UnsafeMutableRawPointer?
@@ -179,6 +182,9 @@ private func runMacDaemon() -> Int32 {
 @main
 class AppDelegate: FlutterAppDelegate {
   static func main() {
+    if CommandLine.arguments.dropFirst().first == "--mcp-stdio" {
+      _exit(Int32(runMcpStdio()))
+    }
     // Workers and the background daemon do not initialize Flutter or MainMenu.xib.
     if CommandLine.arguments.count == 2 {
       if CommandLine.arguments[1] == "--pagashell-rdp-worker" {

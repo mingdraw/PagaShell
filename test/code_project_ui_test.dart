@@ -10,7 +10,6 @@ import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
-import 'package:pagashell/application/projects/project_mcp_delegate.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -271,15 +270,25 @@ void main() {
       expect(project.access, ProjectAccess.status);
       expect(project.writable, false);
       expect(project.run, false);
-      expect(fx.workspace.serving, isEmpty);
+      expect(fx.workspace.clients, isEmpty);
       await tap(tester, 'project-mcp-${project.id}');
       expect(fx.opens, 0);
       expect(find.byType(AppDialog), findsNothing);
-      expect(find.text(fx.workspace.endpointUrl), findsOneWidget);
-      expect(find.textContaining(project.tokenEnvironment), findsOneWidget);
-      expect(find.textContaining('bearer_token_env_var'), findsOneWidget);
+      expect(key('project-mcp-toggle'), findsNothing);
+      expect(key('mcp-copy-codex'), findsOneWidget);
+      expect(key('mcp-copy-json'), findsOneWidget);
+      expect(
+        find.textContaining('[mcp_servers.${project.clientName}]'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('args = ["--mcp-stdio","${project.id}"]'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('bearer_token_env_var'), findsNothing);
+      expect(find.textContaining('令牌'), findsNothing);
       await capture(tester, 'mcp');
-      expect(await fx.secrets.read(project.tokenRef), isNull);
+      expect(fx.workspace.clients, isEmpty);
       await tap(tester, 'project-back');
       await tap(tester, 'project-edit-${project.id}');
       expect(key('project-editor-dialog'), findsOneWidget);
@@ -408,7 +417,7 @@ void main() {
   ) async {
     final fx = await pump(tester);
     final p = await fx.bind();
-    final delegate = ProjectMcpDelegate(fx.workspace.clients[p.id]!);
+    final delegate = ProjectToolSession(fx.workspace.clients[p.id]!);
     fx.workspace.onReview = showProjectReview;
     final result = delegate.callTool('project_apply', {'change_id': 'pending'});
     await tester.pumpAndSettle();

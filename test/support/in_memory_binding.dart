@@ -30,7 +30,6 @@ import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
-import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
 import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
@@ -375,7 +374,7 @@ class InMemoryBinding extends Bindings {
         hosts: hosts,
       ),
     );
-    final mcp = Get.put(
+    Get.put(
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
@@ -384,9 +383,7 @@ class InMemoryBinding extends Bindings {
         gateways: gateways,
         identities: identities,
         knownHosts: knownHosts,
-        serverFactory: const _InMemoryMcpServerFactory(),
         daemon: daemonClient,
-        handleResolveHostSecrets: secretSync == null,
       ),
     );
     final projects = Get.put(
@@ -401,22 +398,17 @@ class InMemoryBinding extends Bindings {
         ),
         sessions: sessions,
         repository: MemoryProjects(),
-        secrets: secretStore,
-        mcp: mcp,
         daemon: daemonClient,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
-        handleResolveHostSecrets: secretSync == null,
       ),
     );
     Get.put<SystemTray>(systemTray);
-    final trayController = Get.put(
+    Get.put(
       SystemTrayController(
         tray: systemTray,
         settings: settings,
         sessions: sessions,
-        mcp: mcp,
-        codeProjects: projects,
         globalProxy: globalProxy,
         globalForward: globalForward,
         x11: x11,
@@ -442,51 +434,9 @@ class InMemoryBinding extends Bindings {
           globalProxy: globalProxy,
           x11: x11,
           codeProjects: projects,
-          mcp: mcp,
-          tray: trayController,
         ),
       );
     }
-  }
-}
-
-class _InMemoryMcpServerFactory implements McpServerFactory {
-  const _InMemoryMcpServerFactory();
-
-  @override
-  Future<void> changePort(int port, Future<void> Function() save) => save();
-
-  @override
-  Future<McpServerHandle> start({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  }) async => _InMemoryMcpServerHandle(port);
-}
-
-class _InMemoryMcpServerHandle implements McpServerHandle {
-  _InMemoryMcpServerHandle(this.port);
-
-  @override
-  final int port;
-
-  final _counts = StreamController<int>.broadcast();
-
-  @override
-  int get activeSessionCount => 0;
-
-  @override
-  Stream<int> get activeSessionCountStream => _counts.stream;
-
-  @override
-  void notifyToolsListChanged() {}
-
-  @override
-  void updateToken(String token) {}
-
-  @override
-  Future<void> close() async {
-    await _counts.close();
   }
 }
 

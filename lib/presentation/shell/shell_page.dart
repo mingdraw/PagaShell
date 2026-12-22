@@ -14,7 +14,6 @@ import '../../application/forward/x11_forwarding_controller.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/identities/public_key_deploy_controller.dart';
-import '../../application/mcp/mcp_server_controller.dart';
 import '../../application/projects/code_projects_controller.dart';
 import '../../application/projects/project_client.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
@@ -54,7 +53,7 @@ import 'widgets/workspace.dart';
 import 'window_close_confirmation.dart';
 import 'workspace_visibility.dart';
 
-enum _ExitCleanup { agent, mcp, projects, forward, x11, tray }
+enum _ExitCleanup { agent, projects, forward, x11, tray }
 
 typedef _ExitIssue = ({String? reason, String consequence});
 
@@ -185,7 +184,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       tray.onOpenX11 = _openX11FromTray;
       tray.onFocusSession = _focusSessionFromTray;
       tray.onQuitRequested = _exitApplication;
-      tray.onNoticeSuccess = AppNotice.success;
       tray.onNoticeError = AppNotice.error;
       tray.setWindowHiddenInTray(false);
     }
@@ -646,12 +644,12 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     _openQuickConnect();
   }
 
-  Future<void> _openSettingsFromTray({bool ai = false}) async {
+  Future<void> _openSettingsFromTray() async {
     await _showFromTray();
     if (!mounted || _destroying) return;
     if (_fullscreenId != null) await _exitFullscreen();
     if (!mounted || _destroying) return;
-    _openSettings(tab: ai ? SettingsTab.ai : null);
+    _openSettings();
   }
 
   Future<void> _openX11FromTray({String? startHostId}) async {
@@ -800,19 +798,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       );
       if (failure != null &&
           !await _confirmExit([
-            _cleanupIssue('停止项目 MCP 服务', '正在通过 MCP 执行的请求可能被中断。', failure),
-          ])) {
-        return false;
-      }
-    }
-    if (Get.isRegistered<McpServerController>()) {
-      final failure = await _runExitCleanup(
-        _ExitCleanup.mcp,
-        Get.find<McpServerController>().stopForExit,
-      );
-      if (failure != null &&
-          !await _confirmExit([
-            _cleanupIssue('停止本地 MCP 服务', '正在通过 MCP 执行的请求可能被中断。', failure),
+            _cleanupIssue('断开远端项目', '正在执行的项目请求可能被中断。', failure),
           ])) {
         return false;
       }
@@ -1088,9 +1074,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         tray.onFocusSession = null;
       }
       if (tray.onQuitRequested == _exitApplication) tray.onQuitRequested = null;
-      if (tray.onNoticeSuccess == AppNotice.success) {
-        tray.onNoticeSuccess = null;
-      }
       if (tray.onNoticeError == AppNotice.error) tray.onNoticeError = null;
     }
     if (_updates != null && identical(_updates!.exitForUpdate, _updateExit)) {

@@ -34,6 +34,14 @@ impl IpcError {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum IpcMessage {
+    /// First and only framed request on the dedicated MCP connection.
+    /// External stdin is never routed to the daemon control dispatcher.
+    McpHello {
+        version: u32,
+        token: String,
+        project_id: Option<String>,
+    },
+    McpReady,
     Hello {
         token: String,
         role: ClientRole,
@@ -140,6 +148,12 @@ mod tests {
     #[tokio::test]
     async fn roundtrips_all_ipc_message_variants() {
         let messages = vec![
+            IpcMessage::McpHello {
+                version: IPC_PROTOCOL_VERSION,
+                token: "local".into(),
+                project_id: None,
+            },
+            IpcMessage::McpReady,
             IpcMessage::Hello {
                 token: "abc".into(),
                 role: ClientRole::Ui,

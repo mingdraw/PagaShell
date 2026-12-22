@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:pagashell/app.dart';
-import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
@@ -22,7 +21,7 @@ void main() {
 
   tearDown(Get.reset);
 
-  testWidgets('MCP 和 X11 各自运行时，原生关闭可开启托盘、隐藏和恢复窗口', (tester) async {
+  testWidgets('无后台服务或 X11 运行时，原生关闭可隐藏和恢复窗口', (tester) async {
     final appWindow = NativeAppWindow();
     final systemTray = NativeSystemTray();
     await tester.pumpWidget(
@@ -34,7 +33,6 @@ void main() {
 
     final settings = Get.find<SettingsController>();
     final tray = Get.find<SystemTrayController>();
-    final mcp = Get.find<McpServerController>();
     addTearDown(tray.disposeTray);
 
     Future<void> checkHiddenAndRestore() async {
@@ -51,21 +49,9 @@ void main() {
       expect(await appWindow.isVisible(), isTrue);
     }
 
-    await mcp.setEnabled(true);
-    expect(settings.minimizeToTrayOnClose.value, isFalse);
-    await appWindow.close();
-    await tester.pumpAndSettle();
-    expect(await appWindow.isVisible(), isTrue);
-    expect(
-      find.byKey(const ValueKey('window-close-confirmation')),
-      findsOneWidget,
-    );
-    await tester.tap(find.byKey(const ValueKey('window-close-enable-tray')));
-    await checkHiddenAndRestore();
-    expect(settings.minimizeToTrayOnClose.value, isTrue);
-    expect(mcp.running.value, isTrue);
-
-    await mcp.setEnabled(false);
+    expect(tray.runningServices, isEmpty);
+    expect(tray.buildTrayState().hasActiveServices, isFalse);
+    await settings.setMinimizeToTrayOnClose(true);
     await appWindow.close();
     await checkHiddenAndRestore();
 

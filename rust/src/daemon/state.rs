@@ -396,14 +396,6 @@ pub(crate) struct RunningServiceSummary {
     pub proxy_gateways_failed: usize,
     pub proxy_gateways: Vec<ProxyGatewayTrayEntry>,
     pub proxy_gateways_overflow: usize,
-
-    pub mcp_configured: bool,
-    pub mcp_running: bool,
-    pub mcp_busy: bool,
-    pub mcp_port: u16,
-    pub mcp_clients: usize,
-    pub mcp_has_error: bool,
-    pub project_mcp_count: usize,
 }
 
 #[derive(Default)]

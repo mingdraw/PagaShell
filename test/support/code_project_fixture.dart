@@ -3,17 +3,16 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
+import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
-import 'package:pagashell/infrastructure/mcp/local_mcp_http_server.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import 'fixture_terminal.dart';
@@ -29,16 +28,14 @@ class MemoryProjects implements CodeProjectRepository {
       list = List.of(projects);
 }
 
-class ProjectFixture implements ProjectMcpHost, ProjectConnector {
-  ProjectFixture({ProjectMcpHost? mcp, this.channel, this.dial, Host? host})
+class ProjectFixture implements ProjectConnector {
+  ProjectFixture({this.channel, this.dial, Host? host})
     : assert(dial == null || channel == null) {
     workspace = CodeProjectsController(
       enabled: true.obs,
       sessions: sessions,
       connector: this,
       repository: repo,
-      secrets: secrets,
-      mcp: mcp ?? this,
     )..onStart();
     session = terminal(ProjectStub(), host: host);
     services.add(session.host);
@@ -71,15 +68,6 @@ class ProjectFixture implements ProjectMcpHost, ProjectConnector {
   final repo = MemoryProjects();
   final secrets = InMemorySecretStore();
   final stub = ProjectStub();
-  final factory = LocalMcpServerFactory();
-  int port = McpServerConfig.defaultPort;
-  @override
-  String get endpointUrl => McpServerConfig(port: port).endpointUrl;
-  @override
-  Future<McpServerHandle> registerProject({
-    required String token,
-    required McpServerDelegate delegate,
-  }) => factory.start(port: port, token: token, delegate: delegate);
   late final CodeProjectsController workspace;
   late final Session session;
 
@@ -132,6 +120,58 @@ class ProjectFixture implements ProjectMcpHost, ProjectConnector {
     await workspace.stopForExit();
     workspace.onClose();
     sessions.onClose();
+  }
+}
+
+/// Exercise the local project client and review UI with a cancellable caller.
+/// The actual MCP transport and command routing are tested in Rust.
+class ProjectToolSession implements McpToolSession {
+  ProjectToolSession(this.client);
+
+  final ProjectClient client;
+  final _listeners = <void Function()>{};
+  bool _closed = false;
+
+  @override
+  bool get active => !_closed && client.active;
+
+  @override
+  void Function() onClose(void Function() listener) {
+    if (!active) {
+      listener();
+    } else {
+      _listeners.add(listener);
+    }
+    return () => _listeners.remove(listener);
+  }
+
+  void revoke() {
+    _closed = true;
+    for (final listener in _listeners.toList()) {
+      listener();
+    }
+    _listeners.clear();
+  }
+
+  List<McpToolDefinition> listTools() =>
+      active ? client.capabilities.definitions : const [];
+
+  Future<McpToolResult> callTool(String name, ProjectJson args) async {
+    try {
+      final value = await client.call(
+        name,
+        args,
+        caller: ProjectCaller.mcp,
+        clientSession: this,
+        authorized: () => active,
+      );
+      return McpToolResult(
+        text: jsonEncode(value),
+        isError: value['error'] != null,
+      );
+    } on ProjectException catch (error) {
+      return McpToolResult(text: error.code, isError: true);
+    }
   }
 }
 

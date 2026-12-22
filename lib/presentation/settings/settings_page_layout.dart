@@ -13,7 +13,6 @@ class SettingsPageLayout extends StatefulWidget {
   const SettingsPageLayout({
     required this.tab,
     required this.onSelected,
-    required this.mcpRunning,
     required this.sliver,
     this.trailingSliver,
     super.key,
@@ -21,7 +20,6 @@ class SettingsPageLayout extends StatefulWidget {
 
   final SettingsTab tab;
   final ValueChanged<SettingsTab>? onSelected;
-  final bool mcpRunning;
   final Widget sliver;
   final Widget? trailingSliver;
 
@@ -106,17 +104,6 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
                         ),
                       ),
                     ),
-                    if (tab == SettingsTab.ai && widget.mcpRunning)
-                      Semantics(
-                        label: '运行中'.tr,
-                        child: const DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: StatusColors.ready,
-                            shape: BoxShape.circle,
-                          ),
-                          child: SizedBox.square(dimension: 6),
-                        ),
-                      ),
                   ],
                 ),
               ),

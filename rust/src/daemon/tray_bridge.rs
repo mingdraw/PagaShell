@@ -79,16 +79,6 @@ impl DaemonHostCallbacks for NativeHostCallbacks {
         }
     }
 
-    fn copy_text(&self, text: &str) -> bool {
-        let Some(callback) = self.raw.copy_text else {
-            return false;
-        };
-        let Ok(cstr) = CString::new(sanitize_c_string(text)) else {
-            return false;
-        };
-        callback(self.raw.ctx, cstr.as_ptr())
-    }
-
     fn exit_loop(&self) {
         if let Some(callback) = self.raw.exit_loop {
             callback(self.raw.ctx);
@@ -314,9 +304,6 @@ pub extern "system" fn pagashell_daemon_main() -> isize {
     impl DaemonHostCallbacks for HeadlessCallbacks {
         fn update_tray(&self, _state: &TrayMenuState) {}
         fn set_background_mode(&self, _active: bool) {}
-        fn copy_text(&self, _text: &str) -> bool {
-            false
-        }
         fn exit_loop(&self) {
             if let Ok(mut guard) = self.0.lock() {
                 if let Some(tx) = guard.take() {

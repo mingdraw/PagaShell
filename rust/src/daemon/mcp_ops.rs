@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Result};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -30,10 +30,10 @@ use crate::api::{
 
 use super::{
     ipc_server::DaemonHub,
-    mcp_http::{
-        McpDelegate, McpHttpServer, McpPromptDefinition, McpPromptMessage, McpPromptResult,
-        McpResourceContent, McpResourceDefinition, McpRouteHandle, McpSessionHandle,
-        McpToolDefinition, McpToolResult, DEFAULT_MCP_PORT,
+    mcp::{
+        McpConnection, McpDelegate, McpPromptDefinition, McpPromptMessage, McpPromptResult,
+        McpResourceContent, McpResourceDefinition, McpScope, McpSessionHandle, McpToolDefinition,
+        McpToolResult,
     },
     mcp_ops_remote_code::{
         execute_remote_code_tool, is_remote_code_tool, remote_code_tool_writes, RemoteCodeCache,
@@ -55,7 +55,6 @@ use super::{
 };
 
 const MAX_AUDIT_ENTRIES: usize = 50;
-pub(crate) const OPS_TOKEN_SECRET_KEY: &str = "__daemon.mcp.ops.token";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,23 +80,16 @@ struct DaemonSshSession {
 }
 
 struct OpsRuntime {
-    port: u16,
     access_mode: String, // "fullAccess" | "readOnly"
     remote_code_enabled: bool,
-    status_error: Option<String>,
-    active_clients: usize,
-    route: Option<Arc<McpRouteHandle>>,
 }
 
 impl Default for OpsRuntime {
     fn default() -> Self {
         Self {
-            port: DEFAULT_MCP_PORT,
-            access_mode: "fullAccess".into(),
+            // Do not expose writes until the settings snapshot has arrived.
+            access_mode: "readOnly".into(),
             remote_code_enabled: false,
-            status_error: None,
-            active_clients: 0,
-            route: None,
         }
     }
 }
@@ -109,6 +101,7 @@ struct CachedHostCatalog {
     sessions: Vec<(String, String)>,
     count: usize,
     text: String,
+    encoded: Option<(Value, Arc<RawValue>)>,
 }
 
 impl CachedHostCatalog {
@@ -122,7 +115,7 @@ impl CachedHostCatalog {
 
 pub(crate) struct OpsMcpManager {
     hub: Weak<DaemonHub>,
-    http: Arc<McpHttpServer>,
+    scope: McpScope,
     op_lock: Mutex<()>,
     runtime: RwLock<OpsRuntime>,
     code_generation: AtomicU64,
@@ -153,7 +146,7 @@ fn link_client_cancel(
         return (base.clone(), None);
     };
     let c = base.child_token();
-    let cs_tok = cs.cancelled();
+    let cs_tok = cs.cancellation_token();
     let c_watch = c.clone();
     let guard = CancelWatchGuard(Some(tokio::spawn(async move {
         tokio::select! {
@@ -165,10 +158,10 @@ fn link_client_cancel(
 }
 
 impl OpsMcpManager {
-    pub(crate) fn new(hub: Weak<DaemonHub>, http: Arc<McpHttpServer>) -> Arc<Self> {
+    pub(crate) fn new(hub: Weak<DaemonHub>) -> Arc<Self> {
         Arc::new(Self {
             hub,
-            http,
+            scope: McpScope::default(),
             op_lock: Mutex::new(()),
             runtime: RwLock::new(OpsRuntime::default()),
             code_generation: AtomicU64::new(0),
@@ -186,190 +179,10 @@ impl OpsMcpManager {
         self.hub.upgrade()
     }
 
-    pub(crate) async fn start(
-        self: &Arc<Self>,
-        port: u16,
-        token: String,
-        access_mode: Option<String>,
-        remote_code_enabled: Option<bool>,
-    ) -> Result<Value> {
-        let _op = self.op_lock.lock().await;
-        let next_mode = access_mode.map(|m| normalize_access_mode(&m));
-        let prev_route = {
-            let mut rt = self.runtime.write().await;
-            rt.status_error = None;
-            rt.route.take()
-        };
-        if let Some(prev) = prev_route {
-            self.invalidate_pending_code_requests();
-            prev.close().await;
-        }
-
-        let delegate = Arc::new(OpsMcpDelegate {
+    pub(crate) fn connect_mcp(self: &Arc<Self>) -> Option<McpConnection> {
+        self.scope.connect(Arc::new(OpsMcpDelegate {
             manager: self.clone(),
-        });
-        let mgr_weak = Arc::downgrade(self);
-        let on_count = Arc::new(move |count: usize| {
-            if let Some(mgr) = mgr_weak.upgrade() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        mgr.on_active_clients_changed(count).await;
-                    });
-                }
-            }
-        });
-
-        match self
-            .http
-            .register_route(port, token.clone(), delegate, on_count)
-            .await
-        {
-            Ok(route) => {
-                let bound = route.port();
-                {
-                    let mut rt = self.runtime.write().await;
-                    if let Some(mode) = next_mode {
-                        rt.access_mode = mode;
-                    }
-                    if let Some(rc) = remote_code_enabled {
-                        rt.remote_code_enabled = rc;
-                    }
-                    rt.port = bound;
-                    rt.active_clients = 0;
-                    rt.status_error = None;
-                    rt.route = Some(route);
-                }
-                if let Some(hub) = self.hub() {
-                    let mut updates = HashMap::new();
-                    updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token));
-                    let mut state = hub.state.write().await;
-                    state.secrets.apply_updates(updates);
-                    state.services.mcp_configured = true;
-                    state.services.mcp_port = bound;
-                }
-                self.sync_services_and_emit(true).await;
-                Ok(self.status_snapshot().await)
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                {
-                    let mut rt = self.runtime.write().await;
-                    rt.active_clients = 0;
-                    rt.status_error = Some(msg);
-                    rt.route = None;
-                }
-                self.sync_services_and_emit(false).await;
-                bail!("{}", err)
-            }
-        }
-    }
-
-    pub(crate) async fn stop(&self) -> Value {
-        let _op = self.op_lock.lock().await;
-        self.stop_locked().await;
-        self.status_snapshot().await
-    }
-
-    async fn stop_locked(&self) {
-        self.invalidate_pending_code_requests();
-        let route = {
-            let mut rt = self.runtime.write().await;
-            rt.active_clients = 0;
-            rt.status_error = None;
-            rt.route.take()
-        };
-        if let Some(r) = route {
-            r.close().await;
-        }
-        self.close_all_daemon_sessions().await;
-        self.host_catalog
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        self.code_cache.clear().await;
-        self.sync_services_and_emit(false).await;
-    }
-
-    pub(crate) async fn change_port(&self, new_port: u16) -> Result<Value> {
-        let _op = self.op_lock.lock().await;
-        match self.http.change_port(new_port).await {
-            Ok(maybe_port) => {
-                let effective = maybe_port.unwrap_or(new_port);
-                {
-                    let mut rt = self.runtime.write().await;
-                    rt.port = effective;
-                    rt.status_error = None;
-                }
-                if let Some(hub) = self.hub() {
-                    hub.state.write().await.services.mcp_port = effective;
-                }
-                let running = self.runtime.read().await.route.is_some();
-                self.sync_services_and_emit(running).await;
-                Ok(self.status_snapshot().await)
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                {
-                    let mut rt = self.runtime.write().await;
-                    rt.status_error = Some(msg);
-                }
-                let running = self.runtime.read().await.route.is_some();
-                self.sync_services_and_emit(running).await;
-                bail!("{}", err)
-            }
-        }
-    }
-
-    pub(crate) async fn update_token(&self, token: String) -> Result<Value> {
-        let _op = self.op_lock.lock().await;
-        if let Some(hub) = self.hub() {
-            let mut updates = HashMap::new();
-            updates.insert(OPS_TOKEN_SECRET_KEY.to_owned(), Some(token.clone()));
-            hub.state.write().await.secrets.apply_updates(updates);
-        }
-        let route = self.runtime.read().await.route.clone();
-        if let Some(r) = route {
-            self.invalidate_pending_code_requests();
-            r.update_token(token).await?;
-        }
-        Ok(self.status_snapshot().await)
-    }
-
-    pub(crate) async fn sync_config(&self, port: u16, access_mode: Option<String>) {
-        let _op = self.op_lock.lock().await;
-        let normalized_mode = access_mode.map(|m| normalize_access_mode(&m));
-        let (effective_port, mode_changed, is_running) = {
-            let mut rt = self.runtime.write().await;
-            let mut mode_changed = false;
-            if let Some(mode) = normalized_mode {
-                if rt.access_mode != mode {
-                    rt.access_mode = mode;
-                    mode_changed = true;
-                }
-            }
-            if rt.route.is_none() && (1024..=65535).contains(&port) {
-                rt.port = port;
-            }
-            (
-                rt.route.as_ref().map_or(rt.port, |r| r.port()),
-                mode_changed,
-                rt.route.is_some(),
-            )
-        };
-        if mode_changed {
-            self.invalidate_pending_code_requests();
-            let route = self.runtime.read().await.route.clone();
-            if let Some(r) = route {
-                r.notify_tools_list_changed().await;
-            }
-        }
-        if let Some(hub) = self.hub() {
-            let mut state = hub.state.write().await;
-            state.services.mcp_configured = true;
-            if !is_running {
-                state.services.mcp_port = effective_port;
-            }
-        }
+        }))
     }
 
     pub(crate) async fn set_access_mode(&self, mode: String) -> Value {
@@ -386,12 +199,7 @@ impl OpsMcpManager {
         };
         if changed {
             self.invalidate_pending_code_requests();
-            let route = self.runtime.read().await.route.clone();
-            if let Some(r) = route {
-                r.notify_tools_list_changed().await;
-            }
-            let running = self.runtime.read().await.route.is_some();
-            self.sync_services_and_emit(running).await;
+            self.scope.notify_changed();
         }
         self.status_snapshot().await
     }
@@ -410,12 +218,7 @@ impl OpsMcpManager {
         if changed {
             self.invalidate_pending_code_requests();
             self.code_cache.clear().await;
-            let route = self.runtime.read().await.route.clone();
-            if let Some(r) = route {
-                r.notify_tools_list_changed().await;
-            }
-            let running = self.runtime.read().await.route.is_some();
-            self.sync_services_and_emit(running).await;
+            self.scope.notify_changed();
         }
         self.status_snapshot().await
     }
@@ -429,75 +232,27 @@ impl OpsMcpManager {
         snap
     }
 
-    pub(crate) async fn handle_tray_toggle(self: &Arc<Self>) -> bool {
-        let (is_running, port, token_opt, access_mode, rc_enabled) = {
-            let rt = self.runtime.read().await;
-            let running = rt.route.is_some();
-            let token_opt = if let Some(hub) = self.hub() {
-                hub.state
-                    .read()
-                    .await
-                    .secrets
-                    .get(OPS_TOKEN_SECRET_KEY)
-                    .map(ToOwned::to_owned)
-            } else {
-                None
-            };
-            (
-                running,
-                rt.port,
-                token_opt,
-                rt.access_mode.clone(),
-                rt.remote_code_enabled,
-            )
-        };
-
-        if is_running {
-            self.stop().await;
-            if let Some(hub) = self.hub() {
-                hub.send_event_to_ui("mcp.persisted_enabled", json!({ "enabled": false }))
-                    .await;
-            }
-            return true;
-        }
-
-        if let Some(token) = token_opt.filter(|t| !t.is_empty()) {
-            let ok = self
-                .start(port, token, Some(access_mode), Some(rc_enabled))
-                .await
-                .is_ok();
-            if ok {
-                if let Some(hub) = self.hub() {
-                    hub.send_event_to_ui("mcp.persisted_enabled", json!({ "enabled": true }))
-                        .await;
-                }
-            }
-            return true;
-        }
-
-        // Token not yet synced into RAM: caller should launch/focus UI to load from Vault.
-        false
-    }
-
     pub(crate) async fn status_snapshot(&self) -> Value {
         let rt = self.runtime.read().await;
-        let running = rt.route.is_some();
-        let port = rt.route.as_ref().map_or(rt.port, |r| r.port());
         let audits: Vec<McpAuditEntry> = self.audit_logs.lock().await.iter().cloned().collect();
         json!({
-            "running": running,
-            "port": port,
+            "transport": "stdio",
             "accessMode": rt.access_mode,
             "remoteCodeEnabled": rt.remote_code_enabled,
-            "activeClients": rt.active_clients,
-            "statusError": rt.status_error,
             "auditLogs": audits,
         })
     }
 
     pub(crate) async fn shutdown(&self) {
         let _op = self.op_lock.lock().await;
-        self.stop_locked().await;
+        self.scope.close();
+        self.invalidate_pending_code_requests();
+        self.release_idle_sessions().await;
+        self.host_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.code_cache.clear().await;
     }
 
     fn invalidate_pending_code_requests(&self) {
@@ -526,40 +281,6 @@ impl OpsMcpManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-    }
-
-    async fn on_active_clients_changed(&self, count: usize) {
-        {
-            self.runtime.write().await.active_clients = count;
-        }
-        let running = self.runtime.read().await.route.is_some();
-        self.sync_services_and_emit(running).await;
-    }
-
-    async fn sync_services_and_emit(&self, running: bool) {
-        let (port, active_clients, has_error) = {
-            let rt = self.runtime.read().await;
-            (
-                rt.route.as_ref().map_or(rt.port, |r| r.port()),
-                rt.active_clients,
-                rt.status_error.is_some(),
-            )
-        };
-        if let Some(hub) = self.hub() {
-            {
-                let mut state = hub.state.write().await;
-                state.services.mcp_running = running;
-                state.services.mcp_port = port;
-                state.services.mcp_clients = active_clients;
-                state.services.mcp_has_error = has_error;
-                if running || has_error {
-                    state.services.mcp_configured = true;
-                }
-            }
-            hub.refresh_tray().await;
-            let snap = self.status_snapshot().await;
-            hub.send_event_to_ui("mcp.state", snap).await;
-        }
     }
 
     async fn record_audit(
@@ -595,9 +316,14 @@ impl OpsMcpManager {
         }
     }
 
-    async fn close_all_daemon_sessions(&self) {
+    // Operations clients can share headless SSH channels. The last client
+    // releases them without touching SSH sessions opened by the UI.
+    pub(crate) async fn release_idle_sessions(&self) {
         let drained: Vec<DaemonSshSession> = {
             let mut guard = self.daemon_sessions.lock().await;
+            if self.scope.has_clients() {
+                return;
+            }
             guard.drain().map(|(_, s)| s).collect()
         };
         for sess in drained {
@@ -816,6 +542,7 @@ impl OpsMcpManager {
                     .collect(),
                 count,
                 text: text.clone(),
+                encoded: None,
             };
             *self.host_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached);
         }
@@ -1256,7 +983,7 @@ impl OpsMcpManager {
     async fn connect_host(
         &self,
         args: &Map<String, Value>,
-        _client_session: Option<Arc<McpSessionHandle>>,
+        client_session: Option<Arc<McpSessionHandle>>,
     ) -> (McpToolResult, Option<String>, String, bool) {
         let host_id = args
             .get("host_id")
@@ -1474,16 +1201,21 @@ impl OpsMcpManager {
 
         let effective_username = chain.target.username.clone();
         let via_gateway = !chain.gateway_chain.is_empty();
-        let cancel = CancellationToken::new();
-        let connect_res = tokio::time::timeout(
-            Duration::from_secs(30),
-            connect_chain(chain, HostKeyPolicy::StrictTrustedOnly, &cancel),
-        )
-        .await;
+        let cancel = client_session
+            .as_ref()
+            .map(|session| session.cancellation_token().child_token())
+            .unwrap_or_default();
+        let connect = connect_chain(chain, HostKeyPolicy::StrictTrustedOnly, &cancel);
+        tokio::pin!(connect);
+        let connect_res = tokio::time::timeout(Duration::from_secs(30), &mut connect).await;
 
         let connected = match connect_res {
             Err(_) => {
                 cancel.cancel();
+                // Let the connector release any intermediate gateway sessions.
+                if let Ok(late) = connect.await {
+                    let _ = ssh_disconnect(late.session_id).await;
+                }
                 return (
                     McpToolResult {
                         text: "SSH connection timed out after 30 seconds.".into(),
@@ -1539,10 +1271,23 @@ impl OpsMcpManager {
             username: effective_username.clone(),
             via_gateway,
         };
-        self.daemon_sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), entry);
+        let mut sessions = self.daemon_sessions.lock().await;
+        if cancel.is_cancelled() {
+            drop(sessions);
+            let _ = ssh_disconnect(connected.session_id).await;
+            return (
+                McpToolResult {
+                    text: "MCP request cancelled.".into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                Some(target),
+                "cancelled".into(),
+                false,
+            );
+        }
+        sessions.insert(session_id.clone(), entry);
+        drop(sessions);
 
         (
             McpToolResult {
@@ -1610,7 +1355,7 @@ impl OpsMcpManager {
             Duration::from_secs(timeout_secs),
         );
         let outcome = if let Some(cs) = client_session {
-            let cs_tok = cs.cancelled();
+            let cs_tok = cs.cancellation_token();
             tokio::select! {
                 biased;
                 _ = cs_tok.cancelled() => {
@@ -1635,11 +1380,8 @@ impl OpsMcpManager {
                 is_error: val.get("isError") == Some(&Value::Bool(true)),
                 structured_content: val.get("structuredContent").cloned(),
             },
-            Err(err) => McpToolResult {
-                text: format!(
-                    "Interactive UI session is unavailable ({}). Call connect_host to open a daemon SSH session instead.",
-                    err.message
-                ),
+            Err(_) => McpToolResult {
+                text: "Interactive UI session is unavailable. Call connect_host to open a daemon SSH session instead.".into(),
                 is_error: true,
                 structured_content: None,
             },
@@ -2409,6 +2151,40 @@ struct OpsMcpDelegate {
 }
 
 impl McpDelegate for OpsMcpDelegate {
+    fn encoded_result(&self, result: &Value) -> Option<Arc<RawValue>> {
+        // Only retain the current unfiltered public host catalog. Compare the
+        // entire result so tools, resources and protocol versions never mix.
+        if result.get("isError").is_some() || result.get("structuredContent").is_some() {
+            return None;
+        }
+        let text = result
+            .get("content")
+            .or_else(|| result.get("contents"))?
+            .get(0)?
+            .get("text")?
+            .as_str()?;
+        if text.len() < 64 * 1024 {
+            return None;
+        }
+        let mut cache = self
+            .manager
+            .host_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let catalog = cache.as_mut()?;
+        if catalog.text != text {
+            return None;
+        }
+        if let Some((previous, encoded)) = &catalog.encoded {
+            if previous == result {
+                return Some(encoded.clone());
+            }
+        }
+        let encoded = Arc::<RawValue>::from(to_raw_value(result).ok()?);
+        catalog.encoded = Some((result.clone(), encoded.clone()));
+        Some(encoded)
+    }
+
     fn server_name(&self) -> String {
         "pagashell".into()
     }
@@ -2426,17 +2202,13 @@ impl McpDelegate for OpsMcpDelegate {
         ops_instructions(rc)
     }
 
-    fn invalidate_pending_code_requests(&self) {
-        self.manager.invalidate_pending_code_requests();
-    }
-
     fn list_tools(&self) -> Vec<McpToolDefinition> {
         let (read_only, rc) = self
             .manager
             .runtime
             .try_read()
             .map(|r| (r.access_mode == "readOnly", r.remote_code_enabled))
-            .unwrap_or((false, false));
+            .unwrap_or((true, false));
         ops_list_tools(read_only, rc)
     }
 
@@ -2520,10 +2292,10 @@ impl McpDelegate for OpsMcpDelegate {
 }
 
 fn normalize_access_mode(mode: &str) -> String {
-    if mode == "readOnly" {
-        "readOnly".into()
-    } else {
+    if mode == "fullAccess" {
         "fullAccess".into()
+    } else {
+        "readOnly".into()
     }
 }
 
@@ -2868,6 +2640,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encoded_catalog_reuses_only_identical_public_results() {
+        use crate::daemon::state::DaemonSnapshot;
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let manager = &hub.ops_mcp;
+        let client = manager.connect_mcp().unwrap();
+        let hosts = (0..512)
+            .map(|i| SyncedHost {
+                id: format!("host-{i}"),
+                name: format!("测试 \"{i}\""),
+                hostname: "host.test".into(),
+                service_type: "ssh".into(),
+                gateway_type: "ssh".into(),
+                note: "private-note".into(),
+                ..Default::default()
+            })
+            .collect();
+        hub.state.write().await.apply_snapshot(DaemonSnapshot {
+            hosts,
+            ..Default::default()
+        });
+        let (_, text) = manager.host_summaries(None).await;
+        let result = json!({"content":[{"type":"text","text":text}]});
+        let encode = |r: &Value| client.delegate.encoded_result(r);
+        let first = encode(&result).unwrap();
+        assert!(!first.get().contains("private-note"));
+        assert_eq!(serde_json::from_str::<Value>(first.get()).unwrap(), result);
+        assert!(Arc::ptr_eq(&first, &encode(&result).unwrap()));
+        let mut other_tool = result.clone();
+        other_tool["structuredContent"] = json!({"path": "unrelated"});
+        assert!(encode(&other_tool).is_none());
+        let resource = json!({"contents":[{"uri":"pagashell://hosts","mimeType":"application/json","text":text}]});
+        let other = encode(&resource).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(other.get()).unwrap(),
+            resource
+        );
+        assert!(!Arc::ptr_eq(&first, &other));
+        hub.state
+            .write()
+            .await
+            .apply_snapshot(DaemonSnapshot::default());
+        assert_eq!(manager.host_summaries(None).await.0, 0);
+        assert!(encode(&result).is_none());
+    }
+
+    #[tokio::test]
     async fn lists_tools_respects_read_only_and_remote_code_and_records_audits() {
         let (tx, _rx) = oneshot::channel();
         let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
@@ -2913,13 +2732,9 @@ mod tests {
             });
         }
 
-        let http = McpHttpServer::new();
-        let mgr = OpsMcpManager::new(Arc::downgrade(&hub), http.clone());
-        let snap = mgr
-            .start(0, "tok-1".into(), Some("readOnly".into()), Some(false))
-            .await
-            .unwrap();
-        assert_eq!(snap["running"], true);
+        let mgr = hub.ops_mcp.clone();
+        let snap = mgr.set_access_mode("readOnly".into()).await;
+        assert_eq!(snap["transport"], "stdio");
 
         let delegate = OpsMcpDelegate {
             manager: mgr.clone(),
@@ -2995,21 +2810,6 @@ mod tests {
         let snap2 = mgr.status_snapshot().await;
         assert_eq!(snap2["auditLogs"].as_array().unwrap().len(), 4);
         assert_eq!(snap2["auditLogs"][0]["status"], "denied");
-
-        // Failed start on an invalid/zero-len token must not persist token/settings or overwrite port.
-        let before_port = snap2["port"].as_u64().unwrap() as u16;
-        assert!(mgr
-            .start(0, "".into(), Some("fullAccess".into()), Some(false))
-            .await
-            .is_err());
-        let snap3 = mgr.status_snapshot().await;
-        assert_eq!(snap3["accessMode"], "readOnly");
-        assert_eq!(snap3["remoteCodeEnabled"], true);
-        assert_eq!(snap3["port"].as_u64().unwrap() as u16, before_port);
-        assert_eq!(
-            hub.state.read().await.secrets.get(OPS_TOKEN_SECRET_KEY),
-            Some("tok-1")
-        );
 
         // forward_to_ui injects resolved UI session_id even when caller omits it on remote code tools.
         let fwd = mgr

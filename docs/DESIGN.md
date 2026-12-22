@@ -16,7 +16,7 @@
 | 性能 | macOS 空载内存与终端组帧对照 | [性能验证记录](performance.md) |
 | 远程桌面 | RDP 与 VNC（含 macOS 屏幕共享）协议及性能边界 | [RDP 远程桌面](rdp-service.md) · [VNC 远程桌面](vnc-service.md) |
 | 内网访问与代理 | Page 网关部署、全局动态代理中心、系统代理与虚拟网卡 | [Page 网关](page-gateway.md) · [全局动态代理](dynamic-proxy.md) |
-| AI 与外部集成 | AI 运维助手架构、协议规范与本地 MCP HTTP 服务 | [AI Agent 专题](ai-agent.md) |
+| AI 与外部集成 | AI 运维助手架构、协议规范与本机 MCP 命令 | [AI Agent 专题](ai-agent.md) |
 | 安全、迁移与更新 | macOS 保险库、配置导入导出与桌面应用内更新 | [macOS 凭据保险库](macos-keychain.md) · [配置迁移](configuration-transfer.md) · [软件更新](software-updates.md) |
 
 ---
@@ -102,15 +102,16 @@
   - 面向左侧「服务」中的 SSH 服务集中管理本地转发（`-L`）和远程端口转发（`-R`），支持从侧栏拖入或下拉添加服务、全局搜索、单条映射启停、编辑监听地址与备注，以及每张服务卡片独立启停。
   - 本地转发由 PagaShell 所在机器监听，远程端口转发由目标 SSH 服务器监听，并经 SSH 隧道把流量送到 PagaShell 所在机器可访问的地址和端口。本地监听端口由应用检查冲突，远程监听由 SSH 服务器根据端口占用和转发策略决定是否接受。
 
-### 2.7 AI 运维助手与本地 MCP 服务
+### 2.7 AI 运维助手与本机 MCP 命令
 
 - **三栏布局与四协议接入**：Agent 栏独立挂载于主工作区右侧（窄窗口展开时临时收起左侧栏以保持双栏并排，关闭或加宽窗口后无损恢复）；直接通过 `GetConnect` 对接 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini API**（支持模型目录拉取缓存、SSE 流式输出与思考强度映射）。
 - **多会话引用与安全工具环**：输入框 `@` 或 `+` 支持引用多个已连接会话（终端右键支持「引用选区到 Agent」）；内置 6 项按需运维技能（PagaShell 使用、SSH 运维、Linux 系统调优、数据库运维、软件安装与部署、RDP 运维）与最多 24 步有界工具循环。非交互命令走独立 SSH 通道，修改远程配置前生成精准 Diff、校验 SHA-256 并自动备份以支持一键回滚；提供「请求批准（默认）」「只读自动」「完全访问」三档模式。
-- **本地 MCP 服务（`LocalMcpHttpServer`）**：仅绑定 `127.0.0.1:<端口>/mcp`（默认 `47321`），强制校验 `Host`/`Origin` 与常量时间 Bearer 令牌鉴权，暴露巡检、文件读写、命令执行、配置编辑/回滚等 Tools、Resources 与 Prompts，支持切换只读/完全放行模式并一键复制 Codex / MCP JSON 配置。详见 [AI Agent 专题](ai-agent.md)。
+- **本机 MCP 命令**　外部客户端启动 `pagashell --mcp-stdio [项目 ID]`。原生入口在加载 Flutter 界面前将标准输入输出接入 Rust 守护进程。守护进程验证私有 IPC 连接及工作区就绪状态，按命令参数选择运维或单项目工具，按行解析 JSON-RPC。命令连接只接受 MCP 消息，不开放守护进程管理接口。每个范围最多 32 个客户端和 8 个并发工具、资源或提示请求，单行输入上限 4 MiB。详见 [AI Agent 专题](ai-agent.md)。
+- **访问控制**　同一系统账号下的程序可调用本机命令，无需配置 MCP 令牌。运维默认只读。项目 ID 用于路由，权限取决于本机项目设置和远端助手策略，写入与程序执行还需本机逐次审批。退出命令会取消该连接未完成的请求，断开项目会结束该项目的全部命令连接。
 
 ### 2.8 安全存储、配置迁移、客户端导入与更新
 
-- **加密边界**：凭据明文、API Key、MCP Bearer 令牌与 Agent 对话加密密钥均由 `SecretStore` 托管（macOS 使用 Login Keychain 托管主密钥 + `credentials.vault` AES-256-GCM 密文文件，Windows/Linux 直接使用 DPAPI / Secret Service，见 [macOS 凭据保险库](macos-keychain.md)）。
+- **加密边界**　凭据明文、API Key 与 Agent 对话加密密钥均由 `SecretStore` 托管（macOS 使用 Login Keychain 托管主密钥 + `credentials.vault` AES-256-GCM 密文文件，Windows/Linux 直接使用 DPAPI / Secret Service，见 [macOS 凭据保险库](macos-keychain.md)）。
 - **本机 SSH Agent**：SSH 凭证可选 Agent 签名，使用 Unix 套接字、Windows 本机 OpenSSH 命名管道或 Pageant。Rust 在 SSH 主机指纹确认后请求签名。凭证仅保存用户名和可选的公钥指纹，端点是本机设置。详见 [使用本机 SSH Agent](user-guide.md#使用本机-ssh-agent)。
 - **配置导入导出**：支持全局与侧栏单项/文件夹导出为 `.pagashell` 文件（可选 PBKDF2-HMAC-SHA256 60 万次迭代 + AES-256-GCM 加密），导入时按 ID 合并更新、保留本机独有项与目录层级并重新分配安全密文引用；私钥凭证支持按原格式导出（POSIX 权限 `600`）。详见 [配置迁移](configuration-transfer.md)。
 - **16+ SSH 客户端导入**支持自动识别并预览导入 OpenSSH、Xshell、FinalShell、PuTTY/KiTTY、MobaXterm、Termius、Tabby/Terminus、Royal TSX/TS、SecureCRT、WindTerm、Electerm、FileZilla、WinSCP、mRemoteNG、SuperPuTTY、Remmina 及通用 CSV/JSON，解析器位于 `lib/domain/import/parsers/`。导入可保留文件夹层级和可解析的跳板配置，支持 OpenSSH `ProxyJump` 与 Electerm 的多级链路。私钥与密码须经用户勾选后才入库校验。
@@ -122,7 +123,7 @@
 - **回放入口** 位于顶栏末尾，打开独立的「会话回放」页签。顶栏按左侧栏宽度将放不下的按钮收进「更多工具」菜单。
 - **会话录制与回放** 在 `TerminalCore` 接收输出、尺寸变化时按窗格采集，异步写入 [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) 文件。仅用户主动开启的窗格会写入，用户输入不会作为独立事件保存。回放使用隔离的终端内核，忽略输入和终端应答。
 - **录制目录与列表** 默认目录为当前用户主目录下的 `PagaShell/Recordings`。终端设置可覆盖目录。本机开始录制及成功打开第三方文件时，`RecordingLibrary` 将路径、加入时间和来源写入本机设置。更换目录或文件丢失不清除索引。
-- **可选应用主密码** 在 `AppBinding.dependencies()` 前校验，避免未解锁时启动工作区、系统托盘和 MCP 服务。采用 [RFC 9106 第二组推荐参数](https://www.rfc-editor.org/rfc/rfc9106.html#section-4) 的 Argon2id，64 MiB、3 轮、4 路并行、随机 16 字节盐和 32 字节输出。校验串独立保存于系统安全存储，校验失败时保持锁定。此功能保护应用启动入口，原有保险库主密钥和 SQLite 的加密边界保持不变。
+- **可选应用主密码** 在 `AppBinding.dependencies()` 前校验，避免未解锁时初始化工作区并接受 MCP 命令连接。采用 [RFC 9106 第二组推荐参数](https://www.rfc-editor.org/rfc/rfc9106.html#section-4) 的 Argon2id，64 MiB、3 轮、4 路并行、随机 16 字节盐和 32 字节输出。校验串独立保存于系统安全存储，校验失败时保持锁定。此功能保护应用启动入口，原有保险库主密钥和 SQLite 的加密边界保持不变。
 - **明确不做**：Web 版、移动端、任何形式的云同步或自建账号体系。
 
 ---
@@ -178,7 +179,7 @@ Flutter 负责界面渲染、交互状态与引擎接口适配。核心计算由
 ├───────────────────────────────────────────────────────────────────┤
 │  Infrastructure                                                   │
 │  RustSshEngine (FRB) · Drift (SQLite) · SecretStore / Vault       │
-│  SystemProxy / ProxyTun · LocalMcpHttpServer · NativeTray/Window  │
+│  SystemProxy / ProxyTun · RustDaemonClient   · NativeTray/Window  │
 ├───────────────────────────────────────────────────────────────────┤
 │  Rust Workspace (rust/)                                           │
 │  russh + russh-sftp · alacritty_terminal · IronRDP / vnc-rs       │
@@ -196,8 +197,8 @@ Flutter 负责界面渲染、交互状态与引擎接口适配。核心计算由
 - **`SessionPhase` 状态机**：`connecting → hostKeyPending / credentialsPending / authenticating → ready → reconnecting → stopping → failed / closed`。
 - **`TransferController`**：全局 SFTP 传输队列控制器，负责单会话 3 文件并发调度、3 秒滑动窗口速率统计、取消与校验续传（队列保留在运行内存，支持按任务重试）。
 - **`GlobalDynamicProxyController` & `GlobalPortForwardController`**：与标签页生命周期解耦的全局控制器，独立管理本地监听、多网关连接保活、系统代理 / 虚拟网卡租约、实时流量采样与退出清理。
-- **`AgentController` & `McpServerController`**：分别负责内置 AI 对话队列/工具循环/加密历史，以及本地回环 MCP Streamable HTTP 服务的启停与工具委托。
-- **`SystemTrayController` & `AppUpdateController`**：负责三平台系统托盘状态同步（代理/转发/MCP 运行中标绿点）与应用更新下载安装校验。
+- **`AgentController` 与 `McpServerController`**　分别负责内置 AI 对话队列、工具循环和加密历史，以及运维 MCP 权限同步、审计记录和交互式终端回调。
+- **`SystemTrayController` 与 `AppUpdateController`**　负责三平台系统托盘状态同步（代理、端口转发或 X11 转发运行中标绿点）与应用更新下载安装校验。
 
 ### 4.2 核心建立时序
 
@@ -245,7 +246,7 @@ Flutter 负责界面渲染、交互状态与引擎接口适配。核心计算由
 
 - **应用偏好与中心配置**涵盖主题/语言/关闭行为、侧栏显隐与面板尺寸、终端外观（字体/字号/配色/光标）、RDP 性能与全屏偏好、常用指令自定义分组、自定义快捷键覆盖、窗口位置尺寸、`GlobalDynamicProxyConfig`（含已加入网关列表、优先级顺序与各网关规则）、`GlobalPortForwardConfig`（按服务保存本地和远程转发规则）、应用网络代理设置、AI 非敏感配置（协议/地址/模型/缓存列表/MCP 配置）及最近本地目录列表。
 - **独立加密的 Agent 对话记录**：摘要（`agent.chat.summary.v1.<id>`）与正文（`agent.chat.v1.<id>`）分别使用 AES-256-GCM 加密后写入 `AppSettings`，其 256 位数据密钥通过 `SecretStore` 保管，列表页仅解密摘要以提升加载速度。
-- **绝不入库的敏感数据**：密码、私钥、私钥口令、Page 访问令牌、应用代理密码、AI API Key 与本地 MCP Bearer 令牌全部经 `SecretStore` 存入本机保险库 / 系统钥匙串。
+- **绝不入库的敏感数据**　密码、私钥、私钥口令、Page 访问令牌、应用代理密码与 AI API Key 全部经 `SecretStore` 存入本机保险库或系统钥匙串。
 - **关键 Schema 演进**：v11 引入按协议隔离凭证与自动拆分迁移；v13/14 增加代理与 RDP 域字段；v20/21 引入 `rdpDriveMappingsJson` 并规范化映射名称（移除旧 `Paga-` 前缀）。
 
 ---
@@ -312,7 +313,7 @@ PagaShell/
 │   ├── infrastructure/               # 基础设施实现层
 │   │   ├── db/                       # Drift SQLite 定义（schema 21）与仓库实现
 │   │   ├── files/                    # 本地文件系统与剪贴板实现
-│   │   ├── mcp/                      # LocalMcpHttpServer
+│   │   ├── daemon/                   # Rust 守护进程连接与事件适配
 │   │   ├── proxy/                    # 系统代理与 ProxyTun 助手管理
 │   │   ├── ssh/                      # RustSshEngine、各运维输出解析器、RDP 位图缓存
 │   │   ├── terminal/ · tray/ · updates/ · vault/ · window/
@@ -326,6 +327,7 @@ PagaShell/
 │   │   ├── api/                      # FRB 导出接口：ssh, terminal, desktop, vnc, proxy, docker, firewall, agent_ops, page, local_terminal
 │   │   ├── terminal/                 # alacritty_terminal 状态机、流控与追踪
 │   │   ├── desktop_worker/           # 三端独立远程桌面子进程与 IPC
+│   │   ├── daemon/mcp/               # 本机命令入口、stdio 协议与连接管理
 │   │   ├── rdp.rs · vnc.rs · proxy.rs · page.rs · docker_*.rs ...
 │   ├── virtual_adapter/              # 独立 Rust crate：Windows/macOS/Linux 虚拟网卡与分域 DNS 助手
 │   └── vendor/                       # 补丁版 IronRDP、vnc-rs 等本地依赖

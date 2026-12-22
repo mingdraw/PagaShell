@@ -2,12 +2,9 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
-import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
-import 'package:pagashell/application/identities/identity_controller.dart';
-import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
@@ -18,7 +15,6 @@ import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
-import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/proxy/dynamic_proxy_engine.dart';
 import 'package:pagashell/domain/proxy/proxy_tun.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
@@ -29,14 +25,10 @@ import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
-import 'package:pagashell/infrastructure/db/in_memory_identity_folder_repository.dart';
-import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
-import 'package:pagashell/infrastructure/db/in_memory_identity_tree_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 
 import '../support/fake_system_tray.dart';
-import '../support/in_memory_ai_settings_repository.dart';
 import '../support/in_memory_settings_repository.dart';
 
 class _StubEngine extends Fake implements SshEngine {}
@@ -169,58 +161,6 @@ class _FakeTrayTun implements ProxyTun, ProxyTunLease {
   }
 }
 
-class _FakeMcpHandle implements McpServerHandle {
-  _FakeMcpHandle(this.port);
-
-  @override
-  final int port;
-
-  final clients = StreamController<int>.broadcast();
-  int _count = 0;
-
-  void emitClients(int count) {
-    _count = count;
-    clients.add(count);
-  }
-
-  @override
-  int get activeSessionCount => _count;
-
-  @override
-  Stream<int> get activeSessionCountStream => clients.stream;
-
-  @override
-  void notifyToolsListChanged() {}
-
-  @override
-  void updateToken(String token) {}
-
-  @override
-  Future<void> close() async {
-    await clients.close();
-  }
-}
-
-class _FakeMcpFactory implements McpServerFactory {
-  bool failStart = false;
-  _FakeMcpHandle? lastHandle;
-
-  @override
-  Future<void> changePort(int port, Future<void> Function() save) => save();
-
-  @override
-  Future<McpServerHandle> start({
-    required int port,
-    required String token,
-    required McpServerDelegate delegate,
-  }) async {
-    if (failStart) {
-      throw const McpServerException('MCP 服务端口已被占用或无权监听，请更换端口后重试');
-    }
-    return lastHandle = _FakeMcpHandle(port);
-  }
-}
-
 class _TrackingSessionController extends SessionController {
   _TrackingSessionController() : super(engine: _StubEngine());
 
@@ -246,10 +186,7 @@ void main() {
   late InMemorySettingsRepository settingsRepo;
   late SettingsController settings;
   late _TrackingSessionController sessions;
-  late _FakeMcpFactory mcpFactory;
-  late McpServerController mcp;
   late SystemTrayController controller;
-  final copied = <String>[];
 
   setUp(() async {
     Get.addTranslations(AppTranslations().keys);
@@ -262,69 +199,10 @@ void main() {
     await settings.ready;
     sessions = _TrackingSessionController();
 
-    final secretStore = InMemorySecretStore();
-    final aiSettings = AiSettingsController(
-      repository: InMemoryAiSettingsRepository(),
-      secretStore: secretStore,
-    );
-    await aiSettings.ready;
-
-    final hostRepo = InMemoryHostRepository();
-    final gatewayRepo = InMemoryHostRepository();
-    final hosts = HostController(
-      repository: hostRepo,
-      secretStore: secretStore,
-      treeRepository: InMemoryHostTreeRepository(
-        folders: InMemoryFolderRepository(),
-        hosts: hostRepo,
-      ),
-      sessions: sessions,
-    );
-    final gateways = GatewayController(
-      repository: gatewayRepo,
-      secretStore: secretStore,
-      treeRepository: InMemoryHostTreeRepository(
-        folders: InMemoryFolderRepository(),
-        hosts: gatewayRepo,
-      ),
-      services: hostRepo,
-      sessions: sessions,
-    );
-    final identities = IdentityController(
-      repository: InMemoryIdentityRepository(
-        services: hostRepo,
-        gateways: gatewayRepo,
-      ),
-      secretStore: secretStore,
-      treeRepository: InMemoryIdentityTreeRepository(
-        folders: InMemoryIdentityFolderRepository(),
-        identities: InMemoryIdentityRepository(
-          services: hostRepo,
-          gateways: gatewayRepo,
-        ),
-      ),
-    );
-    mcpFactory = _FakeMcpFactory();
-    mcp = McpServerController(
-      aiSettings: aiSettings,
-      sessions: sessions,
-      hosts: hosts,
-      gateways: gateways,
-      identities: identities,
-      serverFactory: mcpFactory,
-      autoStart: false,
-    );
-    await mcp.ready;
-    copied.clear();
     controller = SystemTrayController(
       tray: tray,
       settings: settings,
       sessions: sessions,
-      mcp: mcp,
-      copyText: (text) async {
-        copied.add(text);
-        return true;
-      },
     );
     controller.onInit();
     await Future<void>.delayed(Duration.zero);
@@ -332,7 +210,6 @@ void main() {
 
   tearDown(() async {
     await controller.disposeTray();
-    mcp.onClose();
     sessions.onClose();
     settings.onClose();
     Get.reset();
@@ -347,16 +224,13 @@ void main() {
     expect(state.items.any((i) => i.label == '端口转发：未运行' && !i.enabled), isTrue);
     expect(state.items.any((i) => i.label == '动态代理：未运行' && !i.enabled), isTrue);
 
-    final mcpMenu = state.items.firstWhere((i) => i.label == '本地 MCP 服务（已停止）');
-    expect(mcpMenu.kind, SystemTrayMenuItemKind.submenu);
     expect(
-      mcpMenu.children.any(
-        (c) =>
-            c.id == SystemTrayController.actionToggleMcp &&
-            c.label == '启动本地 MCP 服务',
+      state.items.any(
+        (i) => i.label.contains('MCP') || (i.id?.startsWith('mcp.') ?? false),
       ),
-      isTrue,
+      isFalse,
     );
+    expect(state.hasActiveServices, isFalse);
 
     final toggle = state.items.firstWhere(
       (i) => i.id == SystemTrayController.actionToggleMinimizeToTray,
@@ -385,12 +259,6 @@ void main() {
     expect(await badgeVisible(), isTrue);
 
     await sessions.stopProxy('proxy');
-    expect(await badgeVisible(), isFalse);
-
-    await mcp.setEnabled(true);
-    expect(await badgeVisible(), isTrue);
-
-    await mcp.setEnabled(false);
     expect(await badgeVisible(), isFalse);
   });
 
@@ -425,7 +293,7 @@ void main() {
     await check(granted.copyWith(clearX11: true), false);
   });
 
-  test('后台服务运行中时汇总 Tooltip 并生成动态代理、MCP 与会话子菜单', () async {
+  test('后台服务运行中时汇总 Tooltip 并生成动态代理与会话子菜单', () async {
     sessions.sessions.addAll([
       const Session(
         id: 'proxy-1',
@@ -451,13 +319,11 @@ void main() {
         phase: SessionPhase.ready,
       ),
     ]);
-    await mcp.setEnabled(true);
-    mcpFactory.lastHandle!.emitClients(2);
     await Future<void>.delayed(Duration.zero);
     sessions.openSettings();
 
     final state = controller.buildTrayState();
-    expect(state.tooltip, 'PagaShell · 动态代理 1 · MCP :47321 · 会话 1');
+    expect(state.tooltip, 'PagaShell · 动态代理 1 · 会话 1');
 
     expect(state.items.any((i) => i.label == '端口转发：未运行' && !i.enabled), isTrue);
 
@@ -474,11 +340,6 @@ void main() {
       proxyMenu.children.any((c) => c.label == '虚拟网卡模式：未启用' && !c.enabled),
       isTrue,
     );
-
-    final mcpMenu = state.items.firstWhere(
-      (i) => i.label == '本地 MCP 服务（运行中 :47321）',
-    );
-    expect(mcpMenu.children.first.label, '状态：运行中 · 2 个客户端');
 
     final activeMenu = state.items.firstWhere((i) => i.label == '活动会话（1）');
     expect(activeMenu.children.first.label, '日志服务器 (SFTP)');
@@ -507,32 +368,11 @@ void main() {
     expect(enState.items.last.label, 'Quit PagaShell');
   });
 
-  test('托盘菜单操作可启停 MCP、复制地址、停止转发/代理并处理系统代理恢复失败', () async {
+  test('托盘菜单操作停止转发/代理并处理系统代理恢复失败', () async {
     final focused = <String>[];
     final errors = <String>[];
-    final successes = <String>[];
-    var shown = 0;
     controller.onFocusSession = (id) async => focused.add(id);
-    controller.onShowWindow = () async => shown++;
     controller.onNoticeError = errors.add;
-    controller.onNoticeSuccess = successes.add;
-
-    await controller.handleMenuAction(SystemTrayController.actionToggleMcp);
-    expect(mcp.running.value, isTrue);
-    expect(successes, contains('本地 MCP 服务已启动'));
-
-    await controller.handleMenuAction(
-      SystemTrayController.actionCopyMcpEndpoint,
-    );
-    expect(copied, [mcp.endpointUrl]);
-
-    await controller.handleMenuAction(SystemTrayController.actionToggleMcp);
-    expect(mcp.running.value, isFalse);
-
-    mcpFactory.failStart = true;
-    await controller.handleMenuAction(SystemTrayController.actionToggleMcp);
-    expect(shown, 1);
-    expect(errors.last, contains('MCP 服务端口已被占用'));
 
     sessions.sessions.add(
       const Session(
@@ -701,7 +541,6 @@ void main() {
       tray: globalTray,
       settings: settings,
       sessions: sessions,
-      mcp: mcp,
       globalProxy: globalProxy,
     );
     var shown = 0;
@@ -873,7 +712,6 @@ void main() {
       tray: trayForGlobal,
       settings: settings,
       sessions: sessions,
-      mcp: mcp,
       globalForward: globalForward,
     );
     var shown = 0;

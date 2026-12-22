@@ -43,7 +43,6 @@ class ProjectClient {
     required this._bound,
     required this._review,
     required this._lost,
-    required this._onCapabilitiesChanged,
   }) : _daemon = null,
        _caps = ProjectCapabilities.pending(target).obs;
 
@@ -55,7 +54,6 @@ class ProjectClient {
   }) : _connector = null,
        _review = _denyDaemonReview,
        _lost = _noop,
-       _onCapabilitiesChanged = _noop,
        _caps = (initialCapabilities ?? ProjectCapabilities.pending(target)).obs;
 
   static Future<bool> _denyDaemonReview(ProjectReview _) async => false;
@@ -64,7 +62,6 @@ class ProjectClient {
   final CodeProject target;
   final ProjectConnector? _connector;
   final DaemonClient? _daemon;
-  final void Function() _onCapabilitiesChanged;
   PagaCodeChannel? _channel;
   Future<void>? _opening;
   final _cancelled = Completer<void>();
@@ -161,7 +158,6 @@ class ProjectClient {
       });
       _check();
       _caps.value = ProjectCapabilities(target, hello);
-      _onCapabilitiesChanged();
     } on ProjectException {
       await _closeChannel();
       rethrow;
@@ -199,7 +195,6 @@ class ProjectClient {
         _connectionGeneration++;
         _cache.clear();
         _caps.value = ProjectCapabilities.pending(target);
-        _onCapabilitiesChanged();
         await _closeChannel();
         throw const ProjectException('connection_lost');
       }

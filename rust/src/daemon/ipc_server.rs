@@ -2,7 +2,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex, Weak,
     },
     time::Duration,
@@ -22,7 +22,6 @@ use super::{
     forward::{
         HostKeyRecordPayload, PortForwardManager, SyncedForwardPort, SyncedGlobalPortForwardConfig,
     },
-    mcp_http::{McpHttpServer, DEFAULT_MCP_PORT},
     mcp_ops::OpsMcpManager,
     paths::DaemonPaths,
     projects::ProjectsManager,
@@ -58,7 +57,6 @@ struct ClientPacket {
 pub(crate) trait DaemonHostCallbacks: Send + Sync + 'static {
     fn update_tray(&self, state: &TrayMenuState);
     fn set_background_mode(&self, active: bool);
-    fn copy_text(&self, text: &str) -> bool;
     fn exit_loop(&self);
 }
 
@@ -67,9 +65,6 @@ pub(crate) struct NoopHostCallbacks;
 impl DaemonHostCallbacks for NoopHostCallbacks {
     fn update_tray(&self, _state: &TrayMenuState) {}
     fn set_background_mode(&self, _active: bool) {}
-    fn copy_text(&self, _text: &str) -> bool {
-        false
-    }
     fn exit_loop(&self) {}
 }
 
@@ -104,8 +99,10 @@ pub(crate) struct DaemonHub {
     pub state: RwLock<DaemonState>,
     callbacks: Arc<dyn DaemonHostCallbacks>,
     last_tray: Mutex<Option<TrayMenuState>>,
-    pub mcp_http: Arc<McpHttpServer>,
     pub ops_mcp: Arc<OpsMcpManager>,
+    // An unlocked UI supplies the first settings snapshot. Starting a
+    // command alone must never initialize or unlock a workspace.
+    workspace_ready: AtomicBool,
     pub projects: Arc<ProjectsManager>,
     pub forward: Arc<PortForwardManager>,
     pub x11: Arc<X11Manager>,
@@ -124,9 +121,8 @@ impl DaemonHub {
         shutdown_tx: oneshot::Sender<()>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
-            let mcp_http = McpHttpServer::new();
-            let ops_mcp = OpsMcpManager::new(weak.clone(), mcp_http.clone());
-            let projects = ProjectsManager::new(weak.clone(), mcp_http.clone());
+            let ops_mcp = OpsMcpManager::new(weak.clone());
+            let projects = ProjectsManager::new(weak.clone());
             let forward = PortForwardManager::new(weak.clone());
             let x11 = X11Manager::new(weak.clone());
             let proxy = DynamicProxyManager::new(weak.clone());
@@ -134,8 +130,8 @@ impl DaemonHub {
                 state: RwLock::new(DaemonState::default()),
                 callbacks,
                 last_tray: Mutex::new(None),
-                mcp_http,
                 ops_mcp,
+                workspace_ready: AtomicBool::new(false),
                 projects,
                 forward,
                 x11,
@@ -186,12 +182,12 @@ impl DaemonHub {
     }
 
     pub(crate) async fn shutdown_services(&self) {
+        self.workspace_ready.store(false, Ordering::Release);
         self.proxy.shutdown().await;
         self.x11.shutdown().await;
         self.forward.shutdown().await;
         self.projects.shutdown().await;
         self.ops_mcp.shutdown().await;
-        self.mcp_http.shutdown().await;
         self.clear_secrets().await;
     }
 
@@ -279,8 +275,7 @@ impl DaemonHub {
             | tray_menu::ACTION_SETTINGS
             | tray_menu::ACTION_GLOBAL_FORWARD_OPEN_CENTER
             | tray_menu::ACTION_OPEN_X11_CENTER
-            | tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER
-            | tray_menu::ACTION_OPEN_MCP_SETTINGS => {
+            | tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER => {
                 self.focus_or_launch_ui(Some(action_id)).await;
             }
             id if id.starts_with(tray_menu::SESSION_FOCUS_PREFIX) => {
@@ -362,29 +357,6 @@ impl DaemonHub {
                     )
                     .await;
                 }
-            }
-            tray_menu::ACTION_TOGGLE_MCP => {
-                if !self.ops_mcp.handle_tray_toggle().await {
-                    self.focus_or_launch_ui(Some(tray_menu::ACTION_TOGGLE_MCP))
-                        .await;
-                }
-            }
-            tray_menu::ACTION_COPY_MCP_ENDPOINT => {
-                let port = {
-                    let guard = self.state.read().await;
-                    if guard.services.mcp_port > 0 {
-                        guard.services.mcp_port
-                    } else {
-                        DEFAULT_MCP_PORT
-                    }
-                };
-                let url = format!("http://127.0.0.1:{port}/mcp");
-                let copied = self.callbacks.copy_text(&url);
-                self.send_event_to_ui(
-                    "tray.notice",
-                    json!({ "kind": "mcp_copy", "ok": copied, "url": url }),
-                )
-                .await;
             }
             tray_menu::ACTION_TOGGLE_MINIMIZE_TO_TRAY => {
                 let next = {
@@ -567,6 +539,7 @@ impl DaemonHub {
                 }
                 self.x11.sync_config(x11_ids).await;
                 self.proxy.on_snapshot_updated().await;
+                self.workspace_ready.store(true, Ordering::Release);
                 self.refresh_tray().await;
                 Ok(json!({ "ok": true }))
             }
@@ -757,50 +730,6 @@ impl DaemonHub {
                 let menu = tray_menu::build_tray_menu(&guard);
                 serde_json::to_value(menu).map_err(|e| IpcError::new("internal", e.to_string()))
             }
-            "mcp.start" => {
-                let port = params
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .unwrap_or(DEFAULT_MCP_PORT);
-                let token = params
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 token"))?
-                    .to_owned();
-                let access_mode = params
-                    .get("accessMode")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let remote_code_enabled = params.get("remoteCodeEnabled").and_then(Value::as_bool);
-                self.ops_mcp
-                    .start(port, token, access_mode, remote_code_enabled)
-                    .await
-                    .map_err(|e| IpcError::new("mcp_error", e.to_string()))
-            }
-            "mcp.stop" => Ok(self.ops_mcp.stop().await),
-            "mcp.change_port" => {
-                let port = params
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少或无效端口"))?;
-                self.ops_mcp
-                    .change_port(port)
-                    .await
-                    .map_err(|e| IpcError::new("mcp_error", e.to_string()))
-            }
-            "mcp.update_token" => {
-                let token = params
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 token"))?
-                    .to_owned();
-                self.ops_mcp
-                    .update_token(token)
-                    .await
-                    .map_err(|e| IpcError::new("mcp_error", e.to_string()))
-            }
             "mcp.set_access_mode" => {
                 let mode = params
                     .get("accessMode")
@@ -878,33 +807,6 @@ impl DaemonHub {
                     .call(project_id, tool, args, caller)
                     .await
                     .map_err(|code| IpcError::new(code.clone(), code))
-            }
-            "projects.start_mcp" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
-                let port = params
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .unwrap_or(DEFAULT_MCP_PORT);
-                let token = params
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 token"))?
-                    .to_owned();
-                self.projects
-                    .start_mcp(project_id, port, token)
-                    .await
-                    .map_err(|code| IpcError::new(code.clone(), code))
-            }
-            "projects.stop_mcp" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
-                Ok(self.projects.stop_mcp(project_id).await)
             }
             "projects.cancel_approval" => {
                 let project_id = params
@@ -1264,20 +1166,19 @@ impl DaemonHub {
     }
 
     async fn apply_mcp_config(&self, mcp_cfg: Option<Value>) {
-        let Some(Value::Object(obj)) = mcp_cfg else {
-            return;
-        };
-        let port = obj
-            .get("port")
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p >= 1024)
-            .unwrap_or(DEFAULT_MCP_PORT);
-        let access_mode = obj
-            .get("accessMode")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        self.ops_mcp.sync_config(port, access_mode).await;
+        // Legacy grants required a separate HTTP secret. A local command must
+        // receive its own explicit grant before it can expose write tools.
+        let mode = mcp_cfg
+            .as_ref()
+            .and_then(Value::as_object)
+            .filter(|cfg| {
+                !["enabled", "port", "tokenSecretRef"]
+                    .iter()
+                    .any(|key| cfg.contains_key(*key))
+            })
+            .and_then(|cfg| cfg.get("accessMode")?.as_str())
+            .unwrap_or("readOnly");
+        self.ops_mcp.set_access_mode(mode.to_owned()).await;
     }
 
     async fn handle_callback_reply(
@@ -1543,6 +1444,31 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader)).await {
+        Ok(Ok(Some(IpcMessage::McpHello {
+            version,
+            token,
+            project_id,
+        }))) => {
+            if version != IPC_PROTOCOL_VERSION
+                || !constant_time_eq(&token, &expected_token)
+                || !hub.workspace_ready.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let connection = match &project_id {
+                Some(id) => hub.projects.connect_mcp(id).await,
+                None => hub.ops_mcp.connect_mcp(),
+            };
+            // A command connection cannot attach a UI, sync secrets, or send
+            // daemon control requests. Only the selected delegate sees stdin.
+            if let Some(connection) = connection {
+                let _ = connection.serve(reader, writer).await;
+                if project_id.is_none() {
+                    hub.ops_mcp.release_idle_sessions().await;
+                }
+            }
+            return;
+        }
         Ok(Ok(Some(IpcMessage::Hello {
             token,
             role,
@@ -1876,9 +1802,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ipc_manages_mcp_http_and_project_routes_end_to_end() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
+    async fn ipc_manages_mcp_commands_and_project_scopes_end_to_end() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("ipc_mcp");
@@ -1905,42 +1830,6 @@ mod tests {
             .unwrap();
         client.request("ui.attach", json!({})).await.unwrap();
 
-        let started = client
-            .request(
-                "mcp.start",
-                json!({
-                    "port": 0,
-                    "token": "ops-ipc-token",
-                    "accessMode": "readOnly",
-                    "remoteCodeEnabled": false,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(started["running"], true);
-        let port = started["port"].as_u64().unwrap() as u16;
-
-        // Real HTTP initialize + tools/list on loopback port.
-        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
-        let http = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer ops-ipc-token\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{init_body}",
-            init_body.len()
-        );
-        tcp.write_all(http.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        tcp.read_to_end(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf).contains("\"name\":\"pagashell\""));
-
-        // Change port via IPC
-        let moved = client
-            .request("mcp.change_port", json!({ "port": 0 }))
-            .await
-            .unwrap();
-        let new_port = moved["port"].as_u64().unwrap() as u16;
-        assert!(new_port > 0);
-
-        // Sync projects & start project MCP route on the shared port
         let proj = SyncedCodeProject {
             id: "proj_0123456789abcdefg".into(),
             name: "demo".into(),
@@ -1960,18 +1849,85 @@ mod tests {
             .unwrap();
         assert_eq!(sync_res["enabled"], true);
 
-        let proj_started = client
+        let open = |project_id: Option<&str>, ipc_token: &str| {
+            let hello = IpcMessage::McpHello {
+                version: IPC_PROTOCOL_VERSION,
+                token: ipc_token.to_owned(),
+                project_id: project_id.map(str::to_owned),
+            };
+            let endpoint = paths.endpoint.clone();
+            async move {
+                let mut stream = IpcClient::open_stream(&endpoint).await.unwrap();
+                write_frame(&mut stream, &hello).await.unwrap();
+                matches!(
+                    read_frame(&mut stream).await,
+                    Ok(Some(IpcMessage::McpReady))
+                )
+                .then(|| BufReader::new(stream))
+            }
+        };
+        let project_id = Some("proj_0123456789abcdefg");
+        assert!(
+            open(None, &token).await.is_none(),
+            "No workspace snapshot yet"
+        );
+        client
             .request(
-                "projects.start_mcp",
-                json!({
-                    "projectId": "proj_0123456789abcdefg",
-                    "port": new_port,
-                    "token": "proj-ipc-token",
-                }),
+                "sync.snapshot",
+                json!({"settings":{
+                    "experimentalRemoteCode":true,"codeProjects":[proj],
+                    "mcpConfig":{"accessMode":"readOnly"}
+                }}),
             )
             .await
             .unwrap();
-        assert_eq!(proj_started["serving"], json!(["proj_0123456789abcdefg"]));
+        assert!(open(None, "invalid-ipc").await.is_none());
+        assert!(open(Some(""), &token).await.is_none());
+        assert!(open(Some("aaaaaaaaaaaaaaaaaaaaaa"), &token).await.is_none());
+        let mut ops = open(None, &token).await.unwrap();
+        let mut project = open(project_id, &token).await.unwrap();
+        for (stream, name) in [(&mut ops, "pagashell"), (&mut project, "pagacode_proj_012")] {
+            stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_line(&mut response).await.unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"]["serverInfo"]["name"], name);
+        }
+        let menu = client.request("tray.menu_state", json!({})).await.unwrap();
+        assert!(!menu.to_string().to_lowercase().contains("mcp"));
+        client
+            .request("mcp.set_access_mode", json!({"accessMode":"fullAccess"}))
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), ops.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("notifications/tools/list_changed"));
+        drop(ops);
+        line.clear();
+        project
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        project.read_line(&mut line).await.unwrap();
+        assert!(line.contains("project_status"));
+        assert!(!line.contains("list_hosts"));
+        client
+            .request("projects.disconnect", json!({"projectId":project_id}))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), project.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
 
         // Sync forward and x11 configs & inspect status and rendered tray menu.
         client
@@ -2052,7 +2008,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ipc_sync_snapshot_applies_mcp_config_to_tray_state() {
+    async fn ipc_ignores_legacy_mcp_port_and_does_not_publish_tray_state() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("ipc_mcp_cfg");
         let paths = DaemonPaths {
@@ -2086,7 +2042,7 @@ mod tests {
                         "mcpConfig": {
                             "enabled": false,
                             "port": 48123,
-                            "accessMode": "readOnly"
+                            "accessMode": "fullAccess"
                         }
                     }
                 }),
@@ -2095,14 +2051,21 @@ mod tests {
             .unwrap();
 
         let status = client.request("daemon.status", json!({})).await.unwrap();
-        assert_eq!(status["services"]["mcpConfigured"], true);
-        assert_eq!(status["services"]["mcpPort"], 48123);
+        assert!(!status["services"]
+            .to_string()
+            .to_lowercase()
+            .contains("mcp"));
 
         let mcp_status = client.request("mcp.status", json!({})).await.unwrap();
         assert_eq!(mcp_status["accessMode"], "readOnly");
+        let status = client
+            .request("mcp.set_access_mode", json!({"accessMode":"invalid"}))
+            .await
+            .unwrap();
+        assert_eq!(status["accessMode"], "readOnly");
 
         let menu = client.request("tray.menu_state", json!({})).await.unwrap();
-        assert!(menu.to_string().contains(tray_menu::ACTION_TOGGLE_MCP));
+        assert!(!menu.to_string().to_lowercase().contains("mcp"));
 
         let _ = client.request("daemon.shutdown", json!({})).await;
         let _ = server_task.await;

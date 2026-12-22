@@ -76,11 +76,9 @@ impl IpcClient {
         Self::connect_with(&paths.endpoint, &token, role).await
     }
 
-    pub(crate) async fn connect_with(
+    pub(crate) async fn open_stream(
         endpoint: &str,
-        token: &str,
-        role: ClientRole,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)> {
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
         #[cfg(unix)]
         {
             let stream =
@@ -88,7 +86,7 @@ impl IpcClient {
                     .await
                     .context("连接守护进程超时")?
                     .context("无法连接守护进程套接字")?;
-            Self::handshake_stream(stream, token, role).await
+            Ok(stream)
         }
         #[cfg(windows)]
         {
@@ -109,8 +107,17 @@ impl IpcClient {
                     }
                 }
             };
-            Self::handshake_stream(client, token, role).await
+            Ok(client)
         }
+    }
+
+    pub(crate) async fn connect_with(
+        endpoint: &str,
+        token: &str,
+        role: ClientRole,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)> {
+        let stream = Self::open_stream(endpoint).await?;
+        Self::handshake_stream(stream, token, role).await
     }
 
     async fn handshake_stream<S>(

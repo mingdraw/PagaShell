@@ -1,17 +1,16 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
-import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
-import 'package:pagashell/presentation/components/app_icon_button.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import 'support/code_project_fixture.dart';
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
@@ -69,12 +68,7 @@ void main() {
     expect(section, findsOneWidget);
     expect(find.text('远端代码开发'), findsOneWidget);
     expect(find.textContaining('在 AI 助手中用 @ 引用 SSH 终端'), findsOneWidget);
-    expect(find.textContaining('运维 MCP 未运行'), findsOneWidget);
-    expect(mcp.running.value, isFalse);
-
-    await mcp.setAccessMode(McpAccessMode.readOnly);
-    await mcp.setEnabled(true);
-    await tester.pumpAndSettle();
+    expect(mcp.config.accessMode, McpAccessMode.readOnly);
     expect(find.textContaining('MCP 处于只读模式'), findsOneWidget);
     expect(find.textContaining('运维 MCP 未运行'), findsNothing);
     await mcp.setAccessMode(McpAccessMode.fullAccess);
@@ -90,94 +84,56 @@ void main() {
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
     expect(section, findsNothing);
-    expect(mcp.running.value, isTrue);
     expect(mcp.config.accessMode, McpAccessMode.fullAccess);
-    // 让广播流的关闭回调在真实事件循环中完成，再检查测试服务已停止。
-    final stopping = mcp.setEnabled(false);
-    await tester.pump();
-    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-    await tester.pumpAndSettle();
-    expect(mcp.busy.value, isFalse);
-    await stopping;
-    expect(mcp.running.value, isFalse);
+
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('设置 → AI 设置 渲染本地 MCP 服务，支持启停、改端口、切只读、令牌显隐/重置、复制 Codex 配置及审计日志', (
-    tester,
-  ) async {
+  testWidgets('运维 MCP 复制本机命令，没有服务开关、端口或令牌', (tester) async {
     await openAiSettingsTab(tester);
+    final section = find.byKey(const ValueKey('mcp-settings-section'));
+    expect(section, findsOneWidget);
+    expect(find.text('运维 MCP'), findsOneWidget);
+    expect(find.textContaining('同一系统账号下的程序'), findsOneWidget);
+    for (final id in [
+      'mcp-enabled-switch',
+      'mcp-port-input',
+      'mcp-token-generate',
+      'mcp-token-rotate',
+    ]) {
+      expect(find.byKey(ValueKey(id)), findsNothing);
+    }
+    for (final word in ['令牌', '端口', '运行中', '已停止', 'Bearer', 'http://']) {
+      expect(
+        find.descendant(of: section, matching: find.textContaining(word)),
+        findsNothing,
+      );
+    }
+    final command = McpCommand.operations(Platform.resolvedExecutable);
+    final preview = tester.widget<Text>(
+      find.byKey(const ValueKey('mcp-codex-preview')),
+    );
+    expect(preview.data, command.codexToml.trimRight());
+    for (final format in ['codex', 'json']) {
+      final button = find.byKey(ValueKey('mcp-copy-$format'));
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(
+        clipboardText,
+        format == 'codex' ? command.codexToml : command.clientJson,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    }
+  });
 
+  testWidgets('访问权限和调用记录独立于命令生命周期', (tester) async {
+    await openAiSettingsTab(tester);
     final mcp = Get.find<McpServerController>();
-    expect(find.byKey(const ValueKey('mcp-settings-section')), findsOneWidget);
-    expect(find.text('本地 MCP 服务'), findsOneWidget);
-    expect(find.text('已停止'), findsOneWidget);
-    expect(
-      tester.widget(find.byKey(const ValueKey('mcp-token-generate'))),
-      isA<AppIconButton>(),
-    );
-    expect(
-      tester.widget(find.byKey(const ValueKey('mcp-copy-codex'))),
-      isA<shadcn.GhostButton>(),
-    );
-    expect(
-      tester.widget(find.byKey(const ValueKey('mcp-copy-json'))),
-      isA<shadcn.GhostButton>(),
-    );
-
-    // 1. 无需填写 AI 模型 API Key 即可直接开启本地 MCP 服务
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('mcp-enabled-switch')),
-    );
-    await tester.tap(find.byKey(const ValueKey('mcp-enabled-switch')));
+    await mcp.setAccessMode(McpAccessMode.fullAccess);
     await tester.pumpAndSettle();
-    expect(mcp.running.value, isTrue);
-    expect(find.text('运行中'), findsOneWidget);
-    expect(mcp.token.value, isNotNull);
-
-    // 2. 令牌默认脱敏显示，点击眼睛切换明文
-    final initialToken = mcp.token.value!;
-    expect(find.text(initialToken), findsNothing);
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('mcp-token-visibility')),
-    );
-    await tester.tap(find.byKey(const ValueKey('mcp-token-visibility')));
-    await tester.pumpAndSettle();
-    expect(find.text(initialToken), findsOneWidget);
-
-    // 3. 复制 Codex 配置 (TOML) 与通用 MCP JSON
-    await tester.ensureVisible(find.byKey(const ValueKey('mcp-copy-codex')));
-    await tester.tap(find.byKey(const ValueKey('mcp-copy-codex')));
-    await tester.pumpAndSettle();
-    expect(clipboardText, contains('[mcp_servers.pagashell]'));
-    expect(clipboardText, contains('Bearer $initialToken'));
-
-    await tester.tap(find.byKey(const ValueKey('mcp-copy-json')));
-    await tester.pumpAndSettle();
-    expect(clipboardText, contains('"mcpServers"'));
-    expect(clipboardText, contains('Bearer $initialToken'));
-
-    // 4. 修改监听端口
-    await tester.ensureVisible(find.byKey(const ValueKey('mcp-port-input')));
-    await tester.enterText(
-      find.byKey(const ValueKey('mcp-port-input')),
-      '48123',
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('mcp-port-apply')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 20)),
-    );
-    await tester.pumpAndSettle();
-    expect(mcp.boundPort.value, 48123);
-    expect(mcp.config.port, 48123);
-    expect(find.text('http://127.0.0.1:48123/mcp'), findsOneWidget);
-
-    // 等待前置提示条自动消失，避免遮挡下拉框点击区域。
-    await tester.pump(const Duration(seconds: 6));
-    await tester.pumpAndSettle();
-
-    // 5. 切换访问权限为只读模式
     final selectFinder = find.byType(shadcn.Select<McpAccessMode>);
     await Scrollable.ensureVisible(
       tester.element(selectFinder),
@@ -190,20 +146,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(mcp.config.accessMode, McpAccessMode.readOnly);
 
-    // 6. 重置令牌弹窗确认
-    expect(
-      tester.widget(find.byKey(const ValueKey('mcp-token-rotate'))),
-      isA<AppIconButton>(),
-    );
-    await tester.ensureVisible(find.byKey(const ValueKey('mcp-token-rotate')));
-    await tester.tap(find.byKey(const ValueKey('mcp-token-rotate')));
-    await tester.pumpAndSettle();
-    expect(find.text('重置 MCP 令牌？'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('mcp-token-rotate-confirm')));
-    await tester.pumpAndSettle();
-    expect(mcp.token.value, isNot(initialToken));
-
-    // 7. 审计记录展开与清空
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
     mcp.auditLogs.add(
@@ -227,58 +169,12 @@ void main() {
     expect(mcp.auditLogs, isEmpty);
     expect(find.text('暂无外部工具调用记录'), findsOneWidget);
 
-    expect(mcp.running.value, isTrue);
     await closeSettingsTab(tester);
     expect(Get.isDialogOpen, isFalse);
-    expect(mcp.running.value, isTrue);
 
     // 推进时钟让提示条的自动关闭定时器自然结束。
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
-  });
-
-  testWidgets('仅运行项目时可改统一端口，启停运维 MCP 不会关闭项目', (tester) async {
-    await openAiSettingsTab(tester);
-    final fx = ProjectFixture();
-    addTearDown(fx.dispose);
-    final projects = Get.find<CodeProjectsController>();
-    final mcp = Get.find<McpServerController>();
-    final p = fx.project();
-    await projects.save(p);
-    await projects.startMcp(p);
-    await tester.pumpAndSettle();
-    expect(mcp.running.value, isFalse);
-    expect(mcp.token.value, isNull);
-    expect(find.text('运维 MCP'), findsOneWidget);
-    expect(find.textContaining('另有 1 个项目共用此端口'), findsOneWidget);
-    final input = find.byKey(const ValueKey('mcp-port-input'));
-    await tester.ensureVisible(input);
-    await tester.enterText(input, '49327');
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('mcp-port-apply')));
-    await tester.pumpAndSettle();
-    expect(projects.endpointUrl, 'http://127.0.0.1:49327/mcp');
-    expect(mcp.endpointUrl, projects.endpointUrl);
-    expect(mcp.running.value, isFalse);
-    expect(mcp.token.value, isNull);
-    final toggle = find.byKey(const ValueKey('mcp-enabled-switch'));
-    for (final enabled in [true, false]) {
-      await tester.pump(const Duration(seconds: 6));
-      await tester.ensureVisible(toggle);
-      await tester.pumpAndSettle();
-      await tester.tap(toggle);
-      await tester.pump();
-      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-      await tester.pumpAndSettle();
-      expect(find.text(enabled ? '运维 MCP 已启动' : '运维 MCP 已停止'), findsOneWidget);
-      expect(mcp.running.value, enabled);
-      expect(projects.serving, contains(p.id));
-    }
-    await projects.disconnect(p.id);
-    await tester.pump(const Duration(seconds: 6));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('另有 1 个项目共用此端口'), findsNothing);
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('英文界面下本地 MCP 设置文案完整翻译', (tester) async {
@@ -291,7 +187,11 @@ void main() {
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
 
-    expect(find.text('Local MCP Server'), findsOneWidget);
+    expect(find.text('Operations MCP'), findsOneWidget);
+    expect(
+      find.textContaining('Any program running under your OS account'),
+      findsOneWidget,
+    );
     expect(find.text('Copy Codex Config'), findsOneWidget);
     expect(find.text('Copy MCP JSON'), findsOneWidget);
     expect(find.text('Recent Tool Calls'), findsOneWidget);

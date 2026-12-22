@@ -1,6 +1,6 @@
 # PagaShell
 
-PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、多机分屏同步输入、一体化运维工具箱、SSH 密钥与免密部署、双栏 SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理、本地与远程端口转发，以及 AI 运维助手 / 本地 MCP 服务**——所有配置与凭据均保存在本机，无需注册账号。
+PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器与远程桌面运维工具（Flutter 界面 + Rust 协议与终端内核）。在一个本地优先的桌面工作台中集成 **SSH / 本机终端、多机分屏同步输入、一体化运维工具箱、SSH 密钥与免密部署、双栏 SFTP 文件传输、RDP / VNC 远程桌面、全局动态代理、本地与远程端口转发，以及 AI 运维助手 / 本机 MCP 命令**——所有配置与凭据均保存在本机，无需注册账号。
 
 [下载最新版](https://github.com/mingdraw/PagaShell/releases/latest) · [使用指南](docs/user-guide.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/mingdraw/PagaShell/issues)
 
@@ -81,11 +81,11 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 - **RDP（Windows 远程桌面）**：支持证书指纹核验、网络信号/延迟与丢包帧率监测、**自适应画质**（切换画质时保持图形通道不重连）与**硬件加速**（GPU 合成 + H.264 硬件解码）、动态分辨率、**本机输入法切换**、按需延迟传输的双向文字与文件剪贴板，以及**指定本机文件夹磁盘映射**（在远端「此电脑」直接读写）；Windows 下每个会话在独立子进程运行。详见 [RDP 使用说明](docs/rdp-service.md)。
 - **VNC（含 macOS 屏幕共享）**：支持标准 RFB 与 **macOS 屏幕共享 / 远程管理（Apple ARD 账号密码认证）**、Tight/JPEG、ZRLE、Zlib、Hextile 编码与**局部画面低延迟刷新**、自适应画质、动态分辨率、双向文本剪贴板与 macOS `Option` / `Command` 键位映射；支持在「设置 → RDP」开启 RDP 与 VNC 共用的「**连接默认全屏**」。详见 [VNC 使用说明](docs/vnc-service.md)。
 
-### 7. AI 运维助手与本地 MCP 服务
+### 7. AI 运维助手与本机 MCP 命令
 
 - **内置 AI 运维助手**：支持 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini API** 四种协议，流式输出并支持实时切换模型与思考强度。通过 `@` 引用一个或多个已打开会话（或终端右键「引用选区到 Agent」），即可读取状态、进程、端口、Docker 与远程文件，**后台独立通道执行命令**，修改远程配置前展示精确 **Diff**、自动备份并支持一键**回滚**；默认「请求批准」，亦可切至「只读自动」或「完全访问」。详见 [Agent 专题](docs/ai-agent.md)。
-- **本地 MCP 服务**　在「设置 → AI」开启本地 **MCP Streamable HTTP** 服务（仅监听 `127.0.0.1`、Bearer 令牌鉴权、支持只读模式），一键复制配置给 **OpenAI Codex CLI、Claude Code、Cursor** 等外部工具直接复用 PagaShell 已建立的 SSH 会话。
-- **[远端代码开发](docs/remote-code-projects.md)**　在独立标签中管理 Windows、macOS、Linux 主机上登记的项目。PagaCode 通过现有 SSH 连接提供文件与符号检索、补丁预览、Git 差异、语言查询和构建测试。项目默认仅返回状态。内置 Agent 可引用单个项目，外部工具通过统一的本机 MCP 端口和各项目专属令牌接入。该实验开关同时控制[普通 SSH 终端的开发工具](docs/ai-agent.md#普通-ssh-终端工具)，默认开启，沿用已保存的选择，不自动启动 MCP。
+- **[运维 MCP](docs/ai-agent.md)**　在「设置 → AI → 运维 MCP」复制配置给 Codex、Claude Code 或 Cursor。打开并解锁 PagaShell 后，客户端按需启动本机命令，通过标准输入输出调用工具。无需监听端口或配置令牌。同一系统账号下的程序均可使用，默认只读。
+- **[远端代码开发](docs/remote-code-projects.md)**　在独立标签中管理 Windows、macOS、Linux 主机上登记的项目。PagaCode 通过独立 SSH 通道提供文件与符号检索、补丁预览、Git 差异、语言查询和构建测试。项目默认仅返回状态。内置 Agent 可引用单个项目，外部工具从项目卡片复制该项目的 MCP 命令配置。该实验开关同时控制[普通 SSH 终端的开发工具](docs/ai-agent.md#普通-ssh-终端工具)，默认开启，沿用已保存的选择。
 
 <p align="center">
   <img src="docs/images/ai-agent-workspace.png" alt="PagaShell AI 运维助手对话与配置 Diff 审阅" width="100%" />
@@ -126,13 +126,13 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 | 完整功能使用指南 | [使用指南](docs/user-guide.md) |
 | 远程桌面 | [RDP 远程桌面](docs/rdp-service.md) · [VNC 与 macOS 屏幕共享](docs/vnc-service.md) |
 | 内网代理与网关部署 | [全局动态代理](docs/dynamic-proxy.md) · [Page 网关部署](docs/page-gateway.md) |
-| AI 与外部工具集成 | [Agent 配置、会话引用与本地 MCP 服务](docs/ai-agent.md) · [远端代码开发](docs/remote-code-projects.md) |
+| AI 与外部工具集成 | [Agent 配置、会话引用与本机 MCP 命令](docs/ai-agent.md) · [远端代码开发](docs/remote-code-projects.md) |
 | 备份迁移、安全与更新 | [配置导入导出与私钥导出](docs/configuration-transfer.md) · [软件更新](docs/software-updates.md) · [macOS 钥匙串](docs/macos-keychain.md) |
 | 终端核心与性能报告 | [终端前端组件](docs/terminal-component.md) · [Rust 终端内核](docs/terminal-rust-core.md) · [性能验证记录](docs/performance.md) |
 
 ## 数据与隐私
 
-- **纯本地存储**：服务、标签、网关与规则配置保存在本机数据库；密码、私钥、私钥口令、API Key 与 MCP Bearer 令牌通过系统钥匙串 / 凭据保险库加密保存，Agent 聊天历史亦在本机加密保存。
+- **纯本地存储**　服务、标签、网关与规则配置保存在本机数据库。密码、私钥、私钥口令与 API Key 通过系统钥匙串或凭据保险库加密保存，Agent 聊天历史亦在本机加密保存。
 - **无遥测、无云账号**：不收集任何使用遥测，不依赖第三方账号登录。
 - **AI 数据范围**：仅在你主动使用 AI Agent 时，将当前消息及所引用会话的相关上下文发送到你自行配置的模型 API 服务；在默认「请求批准」模式下，所有非只读命令与配置修改均需你确认后执行。
 

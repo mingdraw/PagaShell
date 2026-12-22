@@ -11,7 +11,6 @@ import '../../application/projects/project_client.dart';
 import '../../application/projects/project_tools.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/entities/host.dart';
-import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/projects/code_project.dart';
 import '../ai/agent_action_cards.dart';
 import '../components/app_copy_button.dart';
@@ -21,6 +20,7 @@ import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_selectable_region.dart';
 import '../components/app_text_form_field.dart';
+import '../components/mcp_command_config.dart';
 import '../hosts/host_edit_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
@@ -42,7 +42,6 @@ void openProjectCenter() {
 }
 
 String _error(Object error) {
-  if (error is McpServerException) return error.message.tr;
   if (error is! ProjectException) return '项目操作失败，请检查连接和凭据保险库'.tr;
   return switch (error.code) {
     'access_denied' => '远端项目未授权此操作，请核对权限'.tr,
@@ -215,11 +214,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
   }
 
   Future<void> _remove(CodeProject p) async {
-    if (await _confirm(
-      '移除远端项目',
-      '将断开项目并移除本地配置和令牌。远端文件、索引和后台任务保持不变。'.tr,
-      '移除',
-    )) {
+    if (await _confirm('移除远端项目', '将断开项目并移除本地配置。远端文件、索引和后台任务保持不变。'.tr, '移除')) {
       await _guard(() => workspace.remove(p));
     }
   }
@@ -260,7 +255,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
             content: Text('项目连接已断开'.tr),
           );
         case _ProjectView.mcp:
-          return _ProjectMcp(workspace, target!, onBack: _back);
+          return _ProjectMcp(target!, onBack: _back);
         case _ProjectView.projects:
           break;
       }
@@ -291,7 +286,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
         mainAxisSize: MainAxisSize.min,
         spacing: 14,
         children: [
-          _Hint('项目按需建立独立 SSH 连接。关闭此标签会保留连接和已启用的 MCP。'.tr),
+          _Hint('项目按需建立独立 SSH 连接。关闭此标签会保留连接。'.tr),
           if (list.isEmpty || _showGuide) const _SetupGuide(),
           for (final project in list) _card(context, project, busy),
         ],
@@ -304,13 +299,11 @@ class _ProjectCenterState extends State<ProjectCenter> {
     final caps = client != null && client.connected
         ? client.capabilities
         : null;
-    final serving = workspace.serving.contains(p.id);
     final subtitle = [
       p.access.label.tr,
       if (p.writable) '补丁写入'.tr,
       if (p.run) '预设任务'.tr,
       if (caps != null) _helperSummary(caps),
-      if (serving) '项目 MCP 已启动'.tr,
     ].join('  /  ');
     return Container(
       key: ValueKey('project-${p.id}'),

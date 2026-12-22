@@ -4,20 +4,13 @@ import 'package:get/get.dart';
 
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/entities/host.dart';
-import '../../domain/mcp/mcp_models.dart';
-import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
-import '../../domain/vault/secret_store.dart';
-import '../daemon/host_secret_callback.dart';
 import '../session/session_controller.dart';
 import 'project_client.dart';
 import 'project_connector.dart';
-import 'project_mcp_delegate.dart';
 import 'project_tools.dart';
-
-typedef _Listener = ({McpServerHandle handle, ProjectMcpDelegate delegate});
 
 class CodeProjectsController extends GetxController {
   CodeProjectsController({
@@ -25,34 +18,25 @@ class CodeProjectsController extends GetxController {
     required this._sessions,
     required this._connector,
     required this._repository,
-    required this._secrets,
-    required this._mcp,
     this._daemon,
     this._knownHosts,
     this._syncHostSecrets,
-    this.handleResolveHostSecrets = true,
   });
 
   final RxBool enabled;
   final SessionController _sessions;
   final ProjectConnector _connector;
   final CodeProjectRepository _repository;
-  final SecretStore _secrets;
-  final ProjectMcpHost _mcp;
   final DaemonClient? _daemon;
   final KnownHostRepository? _knownHosts;
   final Future<void> Function(String hostId)? _syncHostSecrets;
-  final bool handleResolveHostSecrets;
-  String get endpointUrl => _mcp.endpointUrl;
   final projects = <CodeProject>[].obs;
   final clients = <String, ProjectClient>{}.obs;
-  final _listeners = <String, _Listener>{};
   final _workers = <Worker>[];
   final _activeDaemonReviews = <String, ProjectReview>{};
   final _pendingTrust = <String, ProjectTrust?>{};
   StreamSubscription<DaemonEvent>? _daemonEventsSub;
   StreamSubscription<DaemonCallback>? _daemonCallbacksSub;
-  final serving = <String>{}.obs;
   final busy = false.obs;
   final loaded = false.obs;
   final loadFailed = false.obs;
@@ -155,8 +139,6 @@ class CodeProjectsController extends GetxController {
     final index = all.indexWhere((p) => p.id == project.id);
     if (index >= 0) {
       await disconnect(project.id);
-      // A token issued before editing must never acquire expanded grants.
-      await _secrets.delete(project.tokenRef);
       all[index] = project;
     } else {
       all.add(project);
@@ -172,7 +154,6 @@ class CodeProjectsController extends GetxController {
   Future<void> remove(CodeProject project) => _exclusive(() async {
     _checkSaved(project);
     await disconnect(project.id);
-    await _secrets.delete(project.tokenRef);
     final list = projects.toList()..remove(project);
     await _repository.save(list);
     projects.assignAll(list);
@@ -239,8 +220,6 @@ class CodeProjectsController extends GetxController {
       connector: _connector,
       bound: valid,
       review: _review,
-      onCapabilitiesChanged: () =>
-          _listeners[id]?.handle.notifyToolsListChanged(),
       lost: () {
         if (valid()) unawaited(disconnect(id));
       },
@@ -263,10 +242,7 @@ class CodeProjectsController extends GetxController {
           }
           await client.ensureConnected(trust: trust);
         } on Object {
-          if (!existed &&
-              identical(clients[project.id], client) &&
-              !_listeners.containsKey(project.id) &&
-              !serving.contains(project.id)) {
+          if (!existed && identical(clients[project.id], client)) {
             clients.remove(project.id);
             await client.close();
           }
@@ -281,7 +257,6 @@ class CodeProjectsController extends GetxController {
   Future<void> disconnect(String id) async {
     final client = clients.remove(id);
     if (_daemon case final daemon?) {
-      serving.remove(id);
       await Future.wait([
         if (client != null) client.close(),
         daemon.request('projects.disconnect', {'projectId': id}).catchError((
@@ -298,89 +273,12 @@ class CodeProjectsController extends GetxController {
       ]);
       return;
     }
-    await Future.wait([_stop(id), if (client != null) client.close()]);
-  }
-
-  Future<String> _getToken(CodeProject p) async {
-    final saved = await _secrets.read(p.tokenRef);
-    if (saved != null && RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(saved)) {
-      return saved;
-    }
-    final token = CodeProject.randomId(32);
-    await _secrets.put(p.tokenRef, token);
-    return token;
-  }
-
-  Future<String> token(CodeProject p) => _exclusive(() async {
-    _checkSaved(p);
-    return _getToken(p);
-  });
-
-  Future<void> resetToken(CodeProject p) => _exclusive(() async {
-    _checkSaved(p);
-    await _stop(p.id);
-    await _secrets.put(p.tokenRef, CodeProject.randomId(32));
-  });
-
-  Future<void> startMcp(CodeProject p) => _exclusive(() async {
-    final client = _client(p);
-    if (_daemon case final daemon?) {
-      if (serving.contains(p.id)) return;
-      final token = await _getToken(p);
-      if (!client.active) throw const ProjectException('disconnected');
-      final uri = Uri.tryParse(_mcp.endpointUrl);
-      final port = uri != null && uri.port > 0
-          ? uri.port
-          : McpServerConfig.defaultPort;
-      try {
-        final snap = await daemon.request('projects.start_mcp', {
-          'projectId': p.id,
-          'port': port,
-          'token': token,
-        });
-        if (!client.active) {
-          await daemon.request('projects.stop_mcp', {'projectId': p.id});
-          throw const ProjectException('disconnected');
-        }
-        _applyDaemonState(snap);
-      } on DaemonException catch (error) {
-        throw McpServerException(error.message);
-      }
-      return;
-    }
-    if (_listeners.containsKey(p.id)) return;
-    final token = await _getToken(p);
-    if (!client.active) throw const ProjectException('disconnected');
-    final delegate = ProjectMcpDelegate(client);
-    final handle = await _mcp.registerProject(token: token, delegate: delegate);
-    if (!client.active) {
-      delegate.revoke();
-      await handle.close();
-      throw const ProjectException('disconnected');
-    }
-    _listeners[p.id] = (handle: handle, delegate: delegate);
-    serving.add(p.id);
-  });
-
-  Future<void> stopMcp(CodeProject p) => _exclusive(() => _stop(p.id));
-
-  Future<void> _stop(String id) async {
-    if (_daemon case final daemon?) {
-      serving.remove(id);
-      final snap = await daemon.request('projects.stop_mcp', {'projectId': id});
-      if (!isClosed) _applyDaemonState(snap);
-      return;
-    }
-    final entry = _listeners.remove(id);
-    serving.remove(id);
-    if (entry == null) return;
-    entry.delegate.revoke();
-    await entry.handle.close();
+    await client?.close();
   }
 
   Future<void> _revokeAll() async {
     _generation++;
-    final ids = {...clients.keys, ..._listeners.keys, ...serving};
+    final ids = clients.keys.toList();
     await Future.wait(ids.map(disconnect));
   }
 
@@ -422,7 +320,6 @@ class CodeProjectsController extends GetxController {
   void _closeLocalDaemonWrappers() {
     final wrappers = clients.values.toList();
     clients.clear();
-    serving.clear();
     for (final client in wrappers) {
       unawaited(client.close());
     }
@@ -452,10 +349,6 @@ class CodeProjectsController extends GetxController {
 
   void _applyDaemonState(Map<String, dynamic> data) {
     if (isClosed || _daemon == null) return;
-    final servingRaw = data['serving'];
-    if (servingRaw is List<dynamic>) {
-      serving.assignAll(servingRaw.whereType<String>());
-    }
     final clientsRaw = data['clients'];
     if (clientsRaw is List<dynamic>) {
       final seenIds = <String>{};
@@ -611,11 +504,6 @@ class CodeProjectsController extends GetxController {
         }
         final recorded = await repository.trustIfAbsent(presented);
         await daemon.replyCallback(callback.id, result: {'approved': recorded});
-      case 'ui.resolve_host_secrets':
-        if (!handleResolveHostSecrets) return;
-        final syncFn = _syncHostSecrets;
-        if (syncFn == null) return;
-        await replyHostSecrets(daemon, callback, syncFn);
     }
   }
 }

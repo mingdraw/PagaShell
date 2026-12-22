@@ -144,6 +144,27 @@ impl DaemonPaths {
     }
 }
 
+// MCP clients often launch commands with a different temporary directory
+// or a reduced environment. Keep the daemon location stable for this user.
+#[cfg(target_os = "macos")]
+fn macos_user_temp_dir() -> PathBuf {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // confstr includes the terminating NUL in its returned byte count.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if len > 1 && len <= path.len() {
+        return PathBuf::from(OsStr::from_bytes(&path[..len - 1]));
+    }
+    std::env::temp_dir()
+}
+
 fn resolve_runtime_dir() -> Result<PathBuf> {
     if let Some(custom) = std::env::var_os("PAGASHELL_DAEMON_DIR") {
         let path = PathBuf::from(custom);
@@ -154,7 +175,7 @@ fn resolve_runtime_dir() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let uid = unsafe { libc::geteuid() };
-        let preferred = std::env::temp_dir().join(format!("ps-{uid}"));
+        let preferred = macos_user_temp_dir().join(format!("ps-{uid}"));
         let sock = preferred.join("d.sock");
         if sock.as_os_str().len() < UNIX_SUN_PATH_SAFE_LEN {
             return Ok(preferred);
@@ -164,27 +185,33 @@ fn resolve_runtime_dir() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let uid = unsafe { libc::geteuid() };
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let base = PathBuf::from(xdg);
-            if !base.as_os_str().is_empty() {
-                let candidate = base.join("pagashell");
-                if candidate.join("d.sock").as_os_str().len() < UNIX_SUN_PATH_SAFE_LEN {
-                    return Ok(candidate);
-                }
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let dir = PathBuf::from(format!("/run/user/{uid}"));
+                let meta = fs::symlink_metadata(&dir).ok()?;
+                (meta.is_dir() && meta.uid() == uid).then_some(dir)
+            });
+        if let Some(base) = base {
+            let candidate = base.join("pagashell");
+            if candidate.join("d.sock").as_os_str().len() < UNIX_SUN_PATH_SAFE_LEN {
+                return Ok(candidate);
             }
         }
         Ok(PathBuf::from(format!("/tmp/ps-{uid}")))
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let base = PathBuf::from(local_app_data);
-            if !base.as_os_str().is_empty() {
-                return Ok(base
-                    .join("io.github.zhongxuming")
-                    .join("PagaShell")
-                    .join("runtime"));
-            }
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|p| p.join("AppData").join("Local")));
+        if let Some(base) = local {
+            return Ok(base
+                .join("io.github.zhongxuming")
+                .join("PagaShell")
+                .join("runtime"));
         }
         Ok(std::env::temp_dir().join("pagashell-runtime"))
     }
@@ -314,6 +341,33 @@ fn acquire_windows_lock(runtime_dir: &Path) -> std::result::Result<DaemonLock, L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mcp_and_desktop_share_the_user_runtime_with_different_tmpdirs() {
+        const EXPECTED: &str = "PAGASHELL_TEST_EXPECTED_RUNTIME";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(resolve_runtime_dir().unwrap(), PathBuf::from(expected));
+            return;
+        }
+        if std::env::var_os("PAGASHELL_DAEMON_DIR").is_some() {
+            return; // An explicit isolated runtime always takes precedence.
+        }
+        // Exercise the real OS directory lookup in a fresh process without
+        // changing the environment of other tests or connecting to the daemon.
+        let tmp = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::paths::tests::mcp_and_desktop_share_the_user_runtime_with_different_tmpdirs"])
+            .env_clear()
+            .env("TMPDIR", tmp.path())
+            .env(EXPECTED, resolve_runtime_dir().unwrap())
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
 
     #[test]
     fn custom_daemon_dir_isolates_paths_and_tokens() {

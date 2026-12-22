@@ -2,7 +2,7 @@
 pub(crate) mod forward;
 pub(crate) mod ipc_client;
 pub(crate) mod ipc_server;
-pub(crate) mod mcp_http;
+pub(crate) mod mcp;
 pub(crate) mod mcp_ops;
 pub(crate) mod mcp_ops_remote_code;
 pub(crate) mod mcp_ops_schema;
