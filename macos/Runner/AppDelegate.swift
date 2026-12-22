@@ -14,7 +14,6 @@ private final class MacDaemonAppDelegate: NSObject, NSApplicationDelegate {
   private var signalSources: [DispatchSourceSignal] = []
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    NSApp.setActivationPolicy(.accessory)
     tray.onMenuItemSelected = { [weak self] actionId in
       guard let handle = self?.daemonHandle else { return }
       actionId.withCString { ptr in
@@ -194,14 +193,11 @@ class AppDelegate: FlutterAppDelegate {
         _exit(runMacDaemon())
       }
     }
+    // Launch Services registers this shared executable before AppKit callbacks.
+    // LSUIElement keeps the daemon out of the Dock from its first registration.
+    // Only the Flutter UI opts in, before MainMenu creates its window.
+    NSApplication.shared.setActivationPolicy(.regular)
     _ = NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)
-  }
-
-  override func applicationDidFinishLaunching(_ notification: Notification) {
-    // Normal windows remain regular Dock applications. The window switches to
-    // accessory only while it is explicitly hidden in the menu-bar tray.
-    NSApp.setActivationPolicy(.regular)
-    super.applicationDidFinishLaunching(notification)
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

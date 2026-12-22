@@ -11,6 +11,38 @@ import XCTest
 @MainActor
 class RunnerTests: XCTestCase {
 
+  func testDockVisibilityFromLaunchThroughMinimizeAndTrayRestore() {
+    // The daemon uses this same bundle. A foreground default makes its icon
+    // appear before applicationDidFinishLaunching can change the policy.
+    XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool, true)
+    XCTAssertEqual(NSApp.activationPolicy(), .regular)
+
+    // Flutter can still be showing and focusing its own window during startup.
+    let window = MainFlutterWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.makeKeyAndOrderFront(nil)
+    let minimized = expectation(forNotification: NSWindow.didMiniaturizeNotification, object: window)
+    window.miniaturize(nil)
+    wait(for: [minimized], timeout: 3)
+    XCTAssertTrue(window.isMiniaturized)
+    XCTAssertEqual(NSApp.activationPolicy(), .regular)
+    let restored = expectation(forNotification: NSWindow.didDeminiaturizeNotification, object: window)
+    window.deminiaturize(nil)
+    wait(for: [restored], timeout: 3)
+
+    window.hideWindowToTray()
+    XCTAssertEqual(NSApp.activationPolicy(), .accessory)
+    window.showWindowFromTray()
+    XCTAssertEqual(NSApp.activationPolicy(), .regular)
+    XCTAssertTrue(window.isVisible)
+  }
+
   func testDesktopDamageRecoversMissingPatchesAndExpiresOldSurfaces() throws {
     func surface() throws -> IOSurfaceRef {
       var buffer: CVPixelBuffer?

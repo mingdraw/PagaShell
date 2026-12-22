@@ -59,10 +59,13 @@ void main() {
       await RustLib.init(externalLibrary: ExternalLibrary.open(library!));
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       final trust = DriftKnownHostRepository(db);
+      // Match a cold UI launch. A missing daemon must reach the stream listener
+      // without an uncaught bridge error, and the same client can then reconnect.
+      final daemon = RustDaemonClient();
+      expect(await daemon.tryConnectExisting(), isNull);
       final child = await Process.start(app!, ['--pagashell-daemon']);
       unawaited(child.stdout.drain<void>());
       unawaited(child.stderr.drain<void>());
-      final daemon = RustDaemonClient();
       var isolated = false;
       addTearDown(() async {
         if (isolated) {

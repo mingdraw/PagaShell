@@ -54,7 +54,15 @@ pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
     // Reserve the generation before dialing. A slow handshake must never
     // replace a connection established after disconnect or a newer attempt.
     let seq = CLIENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let (client, mut incoming) = IpcClient::connect_default(ClientRole::Ui).await?;
+    // FRB returns the stream to Dart and does not await the setup future.
+    // Report a failed cold-start probe to the listener that handles reconnects.
+    let (client, mut incoming) = match IpcClient::connect_default(ClientRole::Ui).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = events.add_error(error);
+            return Ok(());
+        }
+    };
     let hello_json = serde_json::to_string(&IpcMessage::HelloOk {
         pid: client.hello_ok.pid,
         version: client.hello_ok.version,
