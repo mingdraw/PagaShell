@@ -5,9 +5,14 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 /// Shared text selection for a sequence of separately rendered blocks.
 class AppSelectableRegion extends StatelessWidget {
-  const AppSelectableRegion({required this.child, super.key});
+  const AppSelectableRegion({
+    required this.child,
+    this.preserveSelectionOnUpdate = false,
+    super.key,
+  });
 
   final Widget child;
+  final bool preserveSelectionOnUpdate;
 
   @override
   Widget build(BuildContext context) => SelectableRegion(
@@ -27,15 +32,23 @@ class AppSelectableRegion extends StatelessWidget {
             ),
       ],
     ),
-    child: AppBlockSelection(child: child),
+    child: AppBlockSelection(
+      preserveSelectionOnUpdate: preserveSelectionOnUpdate,
+      child: child,
+    ),
   );
 }
 
 /// Use inside a scrollable's selection handler to preserve block boundaries.
 class AppBlockSelection extends StatefulWidget {
-  const AppBlockSelection({required this.child, super.key});
+  const AppBlockSelection({
+    required this.child,
+    this.preserveSelectionOnUpdate = false,
+    super.key,
+  });
 
   final Widget child;
+  final bool preserveSelectionOnUpdate;
 
   @override
   State<AppBlockSelection> createState() => _AppBlockSelectionState();
@@ -43,6 +56,12 @@ class AppBlockSelection extends StatefulWidget {
 
 class _AppBlockSelectionState extends State<AppBlockSelection> {
   final _selection = _BlockSelectionDelegate();
+
+  @override
+  void didUpdateWidget(covariant AppBlockSelection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.preserveSelectionOnUpdate) _selection.anchorToText();
+  }
 
   @override
   Widget build(BuildContext context) =>
@@ -56,6 +75,12 @@ class _AppBlockSelectionState extends State<AppBlockSelection> {
 }
 
 class _BlockSelectionDelegate extends StaticSelectionContainerDelegate {
+  void anchorToText() {
+    // 流式追加前按实际选中文字校准端点。鼠标拖到行尾空白处时，
+    // 直接重放原始鼠标坐标会把后到的同一行文字也选中。
+    if (value.hasSelection) didReceiveSelectionBoundaryEvents();
+  }
+
   @override
   SelectedContent? getSelectedContent() {
     // Flutter's default joins separate text widgets with no separator.

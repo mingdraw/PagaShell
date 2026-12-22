@@ -27,6 +27,8 @@ typedef ReviewCodeWrite = Future<RemoteWriteResult> Function(
 );
 typedef ReviewCodeBash = Future<SshExecCollectedResult> Function(
   String command,
+  String script,
+  List<String> arguments,
   String purpose,
   int timeout,
   bool Function() allowed,

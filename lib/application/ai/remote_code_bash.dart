@@ -126,7 +126,15 @@ extension _CodeBash on RemoteCodeTools {
                 active = handle;
               },
             )
-          : await review(command, args['purpose'] as String, timeout, live);
+          // 复核实际传给 bash -c 的脚本和位置参数，避免从包装命令反解。
+          : await review(
+              command,
+              script,
+              argv,
+              args['purpose'] as String,
+              timeout,
+              live,
+            );
     } finally {
       _active.remove(active);
       invalidate();

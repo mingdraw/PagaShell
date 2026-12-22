@@ -41,6 +41,41 @@ void openProjectCenter() {
   Get.find<SessionController>().openRemoteCode();
 }
 
+/// 项目中心、Agent 的「+」和 @ 搜索共用临时对话切换逻辑。
+Future<void> referenceProjectInAgent(
+  BuildContext context,
+  CodeProjectsController workspace,
+  CodeProject target, {
+  VoidCallback? restoreDraft,
+}) => _guard(() async {
+  final agent = Get.find<AgentController>();
+  if (agent.busy.value) {
+    AppNotice.error('请先结束当前 Agent 请求');
+    return;
+  }
+  final detail = restoreDraft == null
+      ? '将新建临时对话并清空当前草稿。获准返回的内容会发送至配置的模型服务。退出项目或断开连接会清空临时对话。'.tr
+      : '将新建临时对话并保留已输入的文字。获准返回的内容会发送至配置的模型服务。退出项目或断开连接会清空临时对话。'.tr;
+  final approved = await _confirm(
+    '引用远端项目',
+    '${target.name} · ${target.address}\n${target.selector}\n\n$detail',
+    '在 Agent 中引用',
+  );
+  if (!approved || !context.mounted) return;
+  final client = await workspace.forAgent(target);
+  if (!context.mounted || !client.active) return;
+  if (!agent.selectProject(client)) {
+    AppNotice.error('请先结束当前 Agent 请求');
+    return;
+  }
+  restoreDraft?.call();
+  try {
+    await Get.find<AiSettingsController>().setPanel(visible: true);
+  } on Object {
+    AppNotice.error('AI 设置保存失败，请重试');
+  }
+});
+
 String _error(Object error) {
   if (error is! ProjectException) return '项目操作失败，请检查连接和凭据保险库'.tr;
   return switch (error.code) {
@@ -188,30 +223,6 @@ class _ProjectCenterState extends State<ProjectCenter> {
       },
     ),
   );
-
-  Future<void> _agent(BuildContext context, CodeProject target) async {
-    if (Get.find<AgentController>().busy.value) {
-      AppNotice.error('请先结束当前 Agent 请求');
-      return;
-    }
-    final approved = await _confirm(
-      '引用远端项目',
-      '将新建临时对话并清空当前草稿。获准返回的内容会发送至配置的模型服务。退出项目或断开连接会清空临时对话。'.tr,
-      '在 Agent 中引用',
-    );
-    if (!approved || !context.mounted) return;
-    final client = await workspace.forAgent(target);
-    if (!context.mounted || !client.active) return;
-    if (!Get.find<AgentController>().selectProject(client)) {
-      AppNotice.error('请先结束当前 Agent 请求');
-      return;
-    }
-    try {
-      await Get.find<AiSettingsController>().setPanel(visible: true);
-    } on Object {
-      AppNotice.error('AI 设置保存失败，请重试');
-    }
-  }
 
   Future<void> _remove(CodeProject p) async {
     if (await _confirm('移除远端项目', '将断开项目并移除本地配置。远端文件、索引和后台任务保持不变。'.tr, '移除')) {
@@ -375,7 +386,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
                   key: ValueKey('project-agent-${p.id}'),
                   onPressed: busy
                       ? null
-                      : () => _guard(() => _agent(context, p)),
+                      : () => referenceProjectInAgent(context, workspace, p),
                   child: Text('在 Agent 中引用'.tr),
                 ),
               shadcn.OutlineButton(

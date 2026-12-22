@@ -84,7 +84,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源桌面服务器
 ### 7. AI 运维助手与本机 MCP 命令
 
 - **内置 AI 运维助手**：支持 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini API** 四种协议，流式输出并支持实时切换模型与思考强度。通过 `@` 引用一个或多个已打开会话（或终端右键「引用选区到 Agent」），即可读取状态、进程、端口、Docker 与远程文件，**后台独立通道执行命令**，修改远程配置前展示精确 **Diff**、自动备份并支持一键**回滚**；默认「请求批准」，亦可切至「只读自动」或「完全访问」。详见 [Agent 专题](docs/ai-agent.md)。
-- **[运维 MCP](docs/ai-agent.md)**　在「设置 → AI → 运维 MCP」复制配置给 Codex、Claude Code 或 Cursor。打开并解锁 PagaShell 后，客户端按需启动本机命令，通过标准输入输出调用工具。无需监听端口或配置令牌。同一系统账号下的程序均可使用，默认只读。
+- **[MCP](docs/ai-agent.md)**　在「设置 → AI → MCP」选择 Codex、Antigravity、Claude 或 MCP JSON，预览后点击「复制配置」。打开并解锁 PagaShell 后，客户端按需启动本机命令，通过标准输入输出调用工具。无需监听端口或配置令牌。同一系统账号下的程序均可使用，默认只读。
 - **[远端代码开发](docs/remote-code-projects.md)**　在独立标签中管理 Windows、macOS、Linux 主机上登记的项目。PagaCode 通过独立 SSH 通道提供文件与符号检索、补丁预览、Git 差异、语言查询和构建测试。项目默认仅返回状态。内置 Agent 可引用单个项目，外部工具从项目卡片复制该项目的 MCP 命令配置。该实验开关同时控制[普通 SSH 终端的开发工具](docs/ai-agent.md#普通-ssh-终端工具)，默认开启，沿用已保存的选择。
 
 <p align="center">

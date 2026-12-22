@@ -216,6 +216,14 @@ void main() {
         },
       },
     });
+    expect(jsonDecode(command.stdioJson), {
+      'mcpServers': {
+        'pagashell': {
+          'command': path,
+          'args': ['--mcp-stdio'],
+        },
+      },
+    });
   });
 
   group('MCP 会话工具', () {

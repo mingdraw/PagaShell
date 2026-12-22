@@ -8,6 +8,7 @@ import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_schema.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
+import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/agent_conversation.dart';
@@ -102,6 +103,7 @@ void main() {
     InMemoryAgentConversationRepository? history,
     InMemoryAiSettingsRepository? preferences,
     RxBool? remoteDevelopment,
+    void Function(CallSample)? onModelCall,
   }) async {
     final store = InMemorySecretStore();
     final settings = AiSettingsController(
@@ -121,6 +123,7 @@ void main() {
         : (RemoteCodeTools(remoteDevelopment, sessions)..onInit());
     final conversations = history ?? InMemoryAgentConversationRepository();
     final agent = AgentController(
+      onModelCall: onModelCall,
       remoteCode: code,
       connect: connect,
       settings: settings,
@@ -209,6 +212,81 @@ void main() {
     throw StateError('No pending file change');
   }
 
+  test('逐次统计对话模型请求，排除连接测试和工具执行，记录模型失败', () async {
+    final samples = <CallSample>[];
+    var posts = 0;
+    final app = await setup(
+      FakeAiConnect(
+        (_) => switch (++posts) {
+          2 => openAiReply('', calls: [tool('get_workspace_context', {})]),
+          4 => const Response<dynamic>(statusCode: 503),
+          _ => openAiReply('ok'),
+        },
+      ),
+      onModelCall: samples.add,
+    );
+    await app.agent.testConnection(app.agent.currentModel!);
+    expect(samples, isEmpty);
+    await app.agent.send('check');
+    expect(samples.map((s) => s.outcome), [
+      CallOutcome.success,
+      CallOutcome.success,
+    ]);
+    await app.agent.send('unavailable');
+    expect(samples, hasLength(3));
+    expect(samples.last.outcome, CallOutcome.failed);
+    expect(samples.every((s) => s.durationMs >= 0), isTrue);
+  });
+
+  test('统计回调异常不影响模型回复和队列清理', () async {
+    var first = true;
+    final app = await setup(
+      FakeAiConnect((_) {
+        if (!first) return openAiReply('ok');
+        first = false;
+        return const Response<dynamic>(statusCode: 503);
+      }),
+      onModelCall: (_) => throw StateError('statistics unavailable'),
+    );
+    await app.agent.send('unavailable');
+    expect(app.agent.error.value, isNotNull);
+    await app.agent.send('retry');
+    expect(app.agent.error.value, isNull);
+    expect(app.agent.entries.last.text, 'ok');
+    expect(app.agent.busy.value, isFalse);
+  });
+
+  test('停止时仅统计已发出的请求，迟到的响应不影响下一次请求', () async {
+    final samples = <CallSample>[];
+    final started = List.generate(2, (_) => Completer<void>());
+    final replies = List.generate(2, (_) => Completer<Response<dynamic>>());
+    var posts = 0;
+    final app = await setup(
+      FakeAiConnect((_) {
+        started[posts].complete();
+        return replies[posts++].future;
+      }),
+      onModelCall: samples.add,
+    );
+    final first = app.agent.send('first');
+    await started[0].future;
+    final queued = app.agent.send('queued');
+    app.agent.stop();
+    await Future.wait([first, queued]);
+    expect(samples.single.outcome, CallOutcome.cancelled);
+    final next = app.agent.send('next');
+    await started[1].future;
+    replies[0].complete(openAiReply('late response'));
+    await Future<void>.delayed(Duration.zero);
+    expect(samples, hasLength(1));
+    replies[1].complete(openAiReply('ok'));
+    await next;
+    expect(samples.map((s) => s.outcome), [
+      CallOutcome.cancelled,
+      CallOutcome.success,
+    ]);
+  });
+
   test('四种 Agent 协议默认隐藏开发工具，启用时按相同参数声明工具', () async {
     for (final format in AiApiFormat.values) {
       final app = await setup(
@@ -238,7 +316,7 @@ void main() {
     }
   });
 
-  test('开发工具只在引用 SSH 时可见，文件显示审批和回滚卡，Bash 即使完全放行也需审批', () async {
+  test('开发工具只在引用 SSH 时可见，文件显示审批和回滚卡，Bash 构建即使完全放行也需审批', () async {
     var count = 0;
     const path = '/work/src/main.dart';
     final connect = FakeAiConnect(
@@ -2001,6 +2079,730 @@ void main() {
       app.history.items.values.single.turns.last['text'],
       startsWith('Not invoked'),
     );
+  });
+
+  group('只读命令模型复核', () {
+    const checks = [
+      'systemctl --failed --no-legend',
+      'journalctl -p err -b -n 20 --no-pager',
+      'ps -o pid,ppid,rss,etime,comm -p 1244293,3463660,3886887',
+      'docker system df',
+    ];
+    const command = 'find /srv/app -maxdepth 2 -type f | head -n 3';
+    const args = {
+      'command': command,
+      'purpose': 'Inspect the private staging service',
+    };
+
+    Response<dynamic> propose(AiApiFormat format) => switch (format) {
+      AiApiFormat.openai => openAiReply(
+        '',
+        calls: [tool('exec_ssh_command', args)],
+      ),
+      AiApiFormat.openaiResponses => responsesReply([
+        {
+          'type': 'function_call',
+          'call_id': 'request-1',
+          'name': 'exec_ssh_command',
+          'arguments': jsonEncode(args),
+        },
+      ]),
+      AiApiFormat.anthropic => anthropicReply([
+        {
+          'type': 'tool_use',
+          'id': 'request-1',
+          'name': 'exec_ssh_command',
+          'input': args,
+        },
+      ]),
+      AiApiFormat.gemini => geminiReply(
+        '',
+        calls: [
+          {
+            'functionCall': {
+              'id': 'request-1',
+              'name': 'exec_ssh_command',
+              'args': args,
+            },
+          },
+        ],
+      ),
+    };
+    Response<dynamic> textReply(AiApiFormat format, String text) =>
+        switch (format) {
+          AiApiFormat.openai => openAiReply(text),
+          AiApiFormat.openaiResponses => responsesReply([responsesText(text)]),
+          AiApiFormat.anthropic => anthropicReply([
+            {'type': 'text', 'text': text},
+          ]),
+          AiApiFormat.gemini => geminiReply(text),
+        };
+
+    for (final format in AiApiFormat.values) {
+      test('$format 使用同一模型和独立无工具请求，原命令只执行一次', () async {
+        final samples = <CallSample>[];
+        var posts = 0;
+        final connect = FakeAiConnect(
+          (request) => switch (++posts) {
+            1 => propose(format),
+            2 => textReply(format, 'READ_ONLY'),
+            _ => textReply(format, 'complete'),
+          },
+          getHandler: (_) => const Response<dynamic>(
+            statusCode: 200,
+            body: {'max_tokens': 4096},
+          ),
+        );
+        final app = await setup(
+          connect,
+          format: format,
+          onModelCall: samples.add,
+        );
+        final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+        final target = terminal('staging', [], engine: ssh);
+        target.terminal!.writeText('private terminal scrollback');
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+        await app.agent.send(
+          'private user question',
+          referencedSessions: [target],
+        );
+        final requests = connect.requests
+            .where((req) => req.method == 'POST')
+            .toList();
+        expect(requests, hasLength(3));
+        final review = requests[1];
+        expect(review.url, requests.first.url);
+        expect(review.headers, requests.first.headers);
+        expect(review.body, isNot(contains('tools')));
+        expect(review.body['stream'], isNot(true));
+        final serialized = jsonEncode(review.body);
+        expect(serialized, contains(command));
+        for (final secret in [
+          'private user question',
+          'private terminal scrollback',
+          'private staging service',
+          'private-test-key',
+        ]) {
+          expect(serialized, isNot(contains(secret)));
+        }
+        expect(serialized, isNot(contains('staging.internal')));
+        expect(jsonEncode(requests.last.body), isNot(contains('READ_ONLY')));
+        expect(ssh.execs.single.command, command);
+        final card = app.agent.entries.map((e) => e.command).nonNulls.single;
+        expect(card.state.value, AgentCommandState.sent);
+        expect(card.modelReviewed, isTrue);
+        expect(card.risk, AgentCommandRisk.readOnly);
+        expect(app.agent.entries.last.text, 'complete');
+        expect(
+          samples.map((s) => s.outcome),
+          List.filled(3, CallOutcome.success),
+        );
+        await app.agent.historySaved;
+        expect(
+          jsonEncode(app.history.items.values.single.turns),
+          isNot(contains('READ_ONLY')),
+        );
+      });
+    }
+
+    for (final (mode, entry) in [
+      for (final mode in AgentAccessMode.values)
+        for (final entry in [
+          'exec_ssh_command',
+          'propose_ssh_command',
+          'run_remote_bash',
+        ])
+          (mode, entry),
+    ]) {
+      test('$mode $entry 四条巡检命令均标为只读，自动模式不请求批准或额外复核', () async {
+        final bash = entry == 'run_remote_bash';
+        final expected = [
+          for (final check in checks)
+            bash
+                ? "cd '/work' && exec /bin/bash --noprofile --norc -c '$check' pagashell"
+                : check,
+        ];
+        var calls = 0;
+        final app = await setup(
+          FakeAiConnect(
+            (_) => ++calls == 1
+                ? openAiReply(
+                    '',
+                    calls: [
+                      for (final (index, check) in checks.indexed)
+                        tool(entry, {
+                          'command': check,
+                          if (bash) 'cwd': '/work',
+                          'purpose': 'Inspect system',
+                        }, id: 'check-$index'),
+                    ],
+                  )
+                : openAiReply('done'),
+          ),
+          remoteDevelopment: bash.obs,
+        );
+        final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+        final written = <String>[];
+        final target = terminal('one', written, engine: ssh);
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(mode);
+        final run = app.agent.send('巡检', referencedSessions: [target]);
+        if (mode == AgentAccessMode.requestApproval) {
+          for (final check in expected) {
+            final card = await pendingCommand(app.agent);
+            expect(card.command, check);
+            expect(card.risk, AgentCommandRisk.readOnly, reason: check);
+            app.agent.rejectCommand(card);
+          }
+        }
+        await run.timeout(const Duration(seconds: 3));
+        expect(
+          ssh.execs.map((exec) => exec.command),
+          mode == AgentAccessMode.requestApproval ? isEmpty : equals(expected),
+        );
+        expect(written, isEmpty);
+        expect(calls, 2);
+        final cards = app.agent.entries.map((e) => e.command).nonNulls;
+        expect(cards, hasLength(checks.length));
+        expect(
+          cards.every(
+            (c) => c.risk == AgentCommandRisk.readOnly && !c.modelReviewed,
+          ),
+          isTrue,
+        );
+        expect(app.agent.waitingForApproval.value, isFalse);
+      });
+    }
+
+    for (final mode in [
+      AgentAccessMode.approveWrites,
+      AgentAccessMode.fullAccess,
+    ]) {
+      test('$mode 未知命令逐条复核，肯定只执行原命令，否定仍需批准', () async {
+        const queries = [
+          'custom-inspect --status',
+          'du -sh /srv/* 2>/dev/null | sort -hr | head -n 5',
+          'custom-inspect --status',
+        ];
+        var calls = 0;
+        final connect = FakeAiConnect(
+          (_) => switch (++calls) {
+            1 => openAiReply(
+              '',
+              calls: [
+                for (final (index, query) in queries.indexed)
+                  tool(
+                    index == 1 ? 'propose_ssh_command' : 'exec_ssh_command',
+                    {'command': query, 'purpose': 'private context'},
+                    id: 'check-$index',
+                  ),
+              ],
+            ),
+            2 || 3 => openAiReply('READ_ONLY'),
+            4 => openAiReply('REVIEW'),
+            _ => openAiReply('done'),
+          },
+        );
+        final app = await setup(connect);
+        final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+        final written = <String>[];
+        final target = terminal('node', written, engine: ssh);
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(mode);
+        final run = app.agent.send('inspect', referencedSessions: [target]);
+        final pending = await pendingCommand(app.agent);
+        expect(calls, 4);
+        expect(pending.command, queries.last);
+        expect(pending.modelReviewed, isFalse);
+        expect(pending.risk, AgentCommandRisk.unverified);
+        expect(ssh.execs.map((e) => e.command), queries.take(2));
+        for (final (index, query) in queries.indexed) {
+          final body = connect.requests[index + 1].body;
+          final messages = body['messages'] as List<dynamic>;
+          expect(messages, hasLength(2));
+          expect(
+            jsonDecode(
+              (messages.last as Map<String, dynamic>)['content'] as String,
+            ),
+            {'command': query},
+          );
+          expect(body, isNot(contains('tools')));
+        }
+        app.agent.rejectCommand(pending);
+        await run.timeout(const Duration(seconds: 3));
+        expect(calls, 5);
+        expect(ssh.execs, hasLength(2));
+        expect(written, isEmpty);
+        expect(
+          app.agent.entries
+              .map((e) => e.command)
+              .nonNulls
+              .map((c) => c.modelReviewed),
+          [true, true, false],
+        );
+      });
+    }
+
+    test('手动模式与变更不询问模型', () async {
+      for (final (mode, script) in [
+        (AgentAccessMode.requestApproval, command),
+        (AgentAccessMode.approveWrites, 'systemctl restart nginx'),
+        (AgentAccessMode.fullAccess, 'rm /tmp/log'),
+        (AgentAccessMode.approveWrites, 'cat /etc/shadow'),
+        (AgentAccessMode.approveWrites, 'pwd && touch /tmp/other'),
+        (AgentAccessMode.requestApproval, 'unknown-command --dry-run'),
+        (AgentAccessMode.fullAccess, 'du -sh /srv/* && touch /tmp/result'),
+        (AgentAccessMode.approveWrites, 'docker system df > /tmp/result 2>&1'),
+        (AgentAccessMode.approveWrites, 'sudo -n custom-inspect'),
+      ]) {
+        var calls = 0;
+        final app = await setup(
+          FakeAiConnect(
+            (_) => ++calls == 1
+                ? openAiReply(
+                    '',
+                    calls: [
+                      tool('exec_ssh_command', {...args, 'command': script}),
+                    ],
+                  )
+                : openAiReply('READ_ONLY'),
+          ),
+        );
+        final ssh = AgentSshFixture();
+        final target = terminal('one', [], engine: ssh);
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(mode);
+        final run = app.agent.send('check', referencedSessions: [target]);
+        final card = await pendingCommand(app.agent);
+        expect(calls, 1, reason: script);
+        expect(card.modelReviewed, isFalse);
+        expect(ssh.execs, isEmpty);
+        app.agent.rejectCommand(card);
+        await run;
+        expect(ssh.execs, isEmpty);
+      }
+    });
+
+    for (final format in AiApiFormat.values) {
+      test('$format 否定、截断、附带工具、格式异常或请求失败转人工，拒绝后正常接续', () async {
+        Response<dynamic> response(Object body) =>
+            Response<dynamic>(statusCode: 200, body: body);
+        const text = {'type': 'text', 'text': 'READ_ONLY'};
+        final incomplete = switch (format) {
+          AiApiFormat.openai => response({
+            'choices': [
+              {
+                'finish_reason': 'length',
+                'message': {'role': 'assistant', 'content': 'READ_ONLY'},
+              },
+            ],
+          }),
+          AiApiFormat.openaiResponses => response({
+            'status': 'incomplete',
+            'output': [responsesText('READ_ONLY')],
+          }),
+          AiApiFormat.anthropic => response({
+            'stop_reason': 'max_tokens',
+            'content': [text],
+          }),
+          AiApiFormat.gemini => response(
+            geminiChunk([
+              {'text': 'READ_ONLY'},
+            ], finishReason: 'MAX_TOKENS'),
+          ),
+        };
+        final mixed = switch (format) {
+          AiApiFormat.openai => openAiReply(
+            'READ_ONLY',
+            calls: [tool('exec_ssh_command', args)],
+          ),
+          AiApiFormat.openaiResponses => responsesReply([
+            responsesText('READ_ONLY'),
+            {
+              'type': 'function_call',
+              'call_id': 'review',
+              'name': 'exec_ssh_command',
+              'arguments': jsonEncode(args),
+            },
+          ]),
+          AiApiFormat.anthropic => anthropicReply([
+            text,
+            {
+              'type': 'tool_use',
+              'id': 'review',
+              'name': 'exec_ssh_command',
+              'input': args,
+            },
+          ]),
+          AiApiFormat.gemini => geminiReply(
+            'READ_ONLY',
+            calls: [
+              {
+                'functionCall': {'name': 'exec_ssh_command', 'args': args},
+              },
+            ],
+          ),
+        };
+        final ambiguous = switch (format) {
+          AiApiFormat.openai => response({
+            'choices': [
+              {
+                'finish_reason': 'stop',
+                'message': {
+                  'role': 'assistant',
+                  'content': [
+                    text,
+                    {'type': 'refusal'},
+                  ],
+                },
+              },
+            ],
+          }),
+          AiApiFormat.openaiResponses => responsesReply([
+            responsesText('READ_ONLY'),
+            {
+              ...responsesText(''),
+              'content': [
+                {'type': 'refusal', 'refusal': ''},
+              ],
+            },
+          ]),
+          AiApiFormat.anthropic => anthropicReply([
+            text,
+            {'type': 'server_tool_use'},
+          ]),
+          AiApiFormat.gemini => response(
+            geminiChunk([
+              {'text': 'READ_ONLY'},
+              {
+                'executableCode': {'language': 'PYTHON'},
+              },
+            ], finishReason: 'STOP'),
+          ),
+        };
+        for (final answer in [
+          textReply(format, 'REVIEW'),
+          textReply(format, 'READ_ONLY because this is safe'),
+          incomplete,
+          mixed,
+          ambiguous,
+          response('malformed'),
+          const Response<dynamic>(statusCode: 429),
+        ]) {
+          var calls = 0;
+          final app = await setup(
+            FakeAiConnect(
+              (_) => switch (++calls) {
+                1 => propose(format),
+                2 => answer,
+                _ => textReply(format, 'done'),
+              },
+              getHandler: (_) => response({'max_tokens': 4096}),
+            ),
+            format: format,
+          );
+          final ssh = AgentSshFixture();
+          final target = terminal('one', [], engine: ssh);
+          app.sessions.sessions.add(target);
+          app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+          final run = app.agent.send('check', referencedSessions: [target]);
+          final card = await pendingCommand(app.agent);
+          expect(calls, 2, reason: format.name);
+          expect(app.agent.waitingForApproval.value, isTrue);
+          expect(card.modelReviewed, isFalse);
+          expect(card.risk, AgentCommandRisk.unverified);
+          app.agent.rejectCommand(card);
+          await run;
+          expect(app.agent.error.value, isNull);
+          expect(ssh.execs, isEmpty);
+          expect(app.agent.entries.last.text, 'done');
+        }
+      });
+    }
+
+    test('终端建议中的只读命令只走独立通道，本地可判定时不增加模型请求', () async {
+      var calls = 0;
+      final connect = FakeAiConnect(
+        (_) => switch (++calls) {
+          1 => openAiReply(
+            '',
+            calls: [
+              tool('propose_ssh_command', {...args, 'command': 'df -h'}),
+              tool('propose_ssh_command', args, id: 'second'),
+            ],
+          ),
+          2 => openAiReply('READ_ONLY'),
+          _ => openAiReply('done'),
+        },
+      );
+      final app = await setup(connect);
+      final written = <String>[];
+      final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+      final target = terminal('one', written, engine: ssh);
+      app.sessions.sessions.add(target);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      await app.agent.send('inspect', referencedSessions: [target]);
+      expect(calls, 3);
+      expect(written, isEmpty);
+      expect(ssh.execs.map((e) => e.command), ['df -h', command]);
+      final cards = app.agent.entries.map((e) => e.command).nonNulls;
+      expect(cards.map((e) => e.modelReviewed), [false, true]);
+      final messages = connect.requests.last.body['messages'] as List<dynamic>;
+      final results = messages.whereType<Map<String, dynamic>>().where(
+        (e) => e['role'] == 'tool',
+      );
+      expect(
+        results.map(
+          (e) => (jsonDecode(e['content'] as String) as Map)['inputSent'],
+        ),
+        [false, false],
+      );
+    });
+
+    test('没有后台通道时保留终端审批，不请求复核或直接输入', () async {
+      var calls = 0;
+      final app = await setup(
+        FakeAiConnect(
+          (_) => ++calls == 1
+              ? openAiReply('', calls: [tool('propose_ssh_command', args)])
+              : openAiReply('done'),
+        ),
+      );
+      final written = <String>[];
+      final target = terminal('one', written);
+      app.sessions.sessions.add(target);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      final run = app.agent.send('inspect', referencedSessions: [target]);
+      final card = await pendingCommand(app.agent);
+      expect(calls, 1);
+      expect(card.executionMode, AgentCommandExecutionMode.terminal);
+      app.agent.rejectCommand(card);
+      await run;
+      expect(written, isEmpty);
+    });
+
+    test('远端 Bash 将原始脚本与位置参数一起复核，按原工作目录执行，敏感参数仍需批准', () async {
+      var calls = 0;
+      const bash = {...args, 'cwd': '/work'};
+      const script = r'wc -l "$1"';
+      const file = 'log file.txt';
+      final connect = FakeAiConnect(
+        (_) => switch (++calls) {
+          1 => openAiReply(
+            '',
+            calls: [
+              tool('run_remote_bash', bash),
+              tool('run_remote_bash', {
+                ...bash,
+                'command': script,
+                'args': [file],
+              }, id: 'args'),
+              tool('run_remote_bash', {
+                ...bash,
+                'command': script,
+                'args': ['/etc/shadow'],
+              }, id: 'sensitive'),
+              tool('run_remote_bash', {
+                ...bash,
+                'command': 'sudo -n cat /etc/os-release',
+              }, id: 'root'),
+            ],
+          ),
+          2 || 3 => openAiReply('READ_ONLY'),
+          _ => openAiReply('done'),
+        },
+      );
+      final app = await setup(connect, remoteDevelopment: true.obs);
+      final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+      final target = terminal('one', [], engine: ssh);
+      app.sessions.sessions.add(target);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      final run = app.agent.send('inspect', referencedSessions: [target]);
+      final sensitive = await pendingCommand(app.agent);
+      expect(sensitive.command, contains('/etc/shadow'));
+      expect(calls, 3);
+      expect(ssh.execs.map((exec) => exec.command), [
+        "cd '/work' && exec /bin/bash --noprofile --norc -c '$command' pagashell",
+        "cd '/work' && exec /bin/bash --noprofile --norc -c '$script' pagashell '$file'",
+      ]);
+      final review = jsonEncode(connect.requests[1].body);
+      expect(review, contains(command));
+      expect(review, isNot(contains('/work')));
+      final messages = connect.requests[2].body['messages'] as List<dynamic>;
+      expect(
+        jsonDecode(
+          (messages.last as Map<String, dynamic>)['content'] as String,
+        ),
+        {
+          'command': script,
+          'args': [file],
+        },
+      );
+      expect(jsonEncode(messages), isNot(contains('/work')));
+      app.agent.rejectCommand(sensitive);
+      final elevated = await pendingCommand(app.agent);
+      expect(elevated.command, contains('sudo -n'));
+      app.agent.rejectCommand(elevated);
+      await run;
+      expect(calls, 4);
+      expect(ssh.execs, hasLength(2));
+    });
+
+    test('带参数的 Bash 保留原脚本风险，模型未确认的命令不能沿用本地只读标签', () async {
+      var calls = 0;
+      const cases = [
+        (r'touch "$1"', 'report.txt', AgentCommandRisk.mutating),
+        (r'"$1" /tmp/report', 'rm', AgentCommandRisk.highRisk),
+        ('df -h', 'extra', AgentCommandRisk.unverified),
+      ];
+      final app = await setup(
+        FakeAiConnect(
+          (_) => switch (++calls) {
+            1 => openAiReply(
+              '',
+              calls: [
+                for (final (script, arg, _) in cases)
+                  tool('run_remote_bash', {
+                    ...args,
+                    'cwd': '/work',
+                    'command': script,
+                    'args': [arg],
+                  }, id: arg),
+              ],
+            ),
+            2 => openAiReply('REVIEW'),
+            _ => openAiReply('done'),
+          },
+        ),
+        remoteDevelopment: true.obs,
+      );
+      final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+      final target = terminal('one', [], engine: ssh);
+      app.sessions.sessions.add(target);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      final run = app.agent.send('inspect', referencedSessions: [target]);
+      for (final (script, arg, risk) in cases) {
+        final card = await pendingCommand(app.agent);
+        expect(card.command, contains(script));
+        expect(card.command, contains(arg));
+        expect(card.risk, risk, reason: script);
+        expect(card.modelReviewed, isFalse);
+        expect(calls, risk == AgentCommandRisk.unverified ? 2 : 1);
+        app.agent.rejectCommand(card);
+      }
+      await run;
+      expect(ssh.execs, isEmpty);
+      expect(calls, 3);
+    });
+
+    test('停止或同 ID 重连撤销正在复核的操作，迟到结果不执行也不重复计数', () async {
+      for (final reconnect in [false, true]) {
+        final samples = <CallSample>[];
+        final pending = Completer<Response<dynamic>>();
+        final started = Completer<void>();
+        var calls = 0;
+        final app = await setup(
+          FakeAiConnect((_) {
+            if (++calls == 1) return propose(AiApiFormat.openai);
+            started.complete();
+            return pending.future;
+          }),
+          onModelCall: samples.add,
+        );
+        app.agent.onInit();
+        final before = AgentSshFixture(), after = AgentSshFixture();
+        final target = terminal('one', [], engine: before);
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+        final run = app.agent.send('check', referencedSessions: [target]);
+        await started.future;
+        expect(app.agent.waitingForApproval.value, isFalse);
+        if (reconnect) {
+          app.sessions.sessions[0] = terminal('one', [], engine: after);
+        } else {
+          app.agent.stop();
+        }
+        await run;
+        pending.complete(openAiReply('READ_ONLY'));
+        await Future<void>.delayed(Duration.zero);
+        expect(before.execs, isEmpty);
+        expect(after.execs, isEmpty);
+        expect(app.agent.entries.map((e) => e.command).nonNulls, isEmpty);
+        expect(samples.map((s) => s.outcome), [
+          CallOutcome.success,
+          CallOutcome.cancelled,
+        ]);
+      }
+    });
+
+    test('复核期间收回只读授权或切换模型，原模型的结果不能放行', () async {
+      for (final changeModel in [false, true]) {
+        final pending = Completer<Response<dynamic>>();
+        final started = Completer<void>();
+        var calls = 0;
+        final app = await setup(
+          FakeAiConnect((_) {
+            if (++calls == 1) return propose(AiApiFormat.openai);
+            if (calls > 2) return openAiReply('done');
+            started.complete();
+            return pending.future;
+          }),
+        );
+        final ssh = AgentSshFixture();
+        final target = terminal('one', [], engine: ssh);
+        app.sessions.sessions.add(target);
+        app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+        final run = app.agent.send('check', referencedSessions: [target]);
+        await started.future;
+        if (changeModel) {
+          await app.agent.selectActiveModel('other-model');
+        } else {
+          app.agent.selectAccessMode(AgentAccessMode.requestApproval);
+        }
+        pending.complete(openAiReply('READ_ONLY'));
+        final card = await pendingCommand(app.agent);
+        expect(card.modelReviewed, isFalse);
+        app.agent.rejectCommand(card);
+        await run;
+        expect(ssh.execs, isEmpty);
+      }
+    });
+
+    testWidgets('复核超时回到原审批，迟到的只读结论不再生效', (tester) async {
+      final samples = <CallSample>[];
+      final pending = Completer<Response<dynamic>>();
+      var calls = 0;
+      final app = await setup(
+        FakeAiConnect((_) {
+          if (++calls == 1) return propose(AiApiFormat.openai);
+          if (calls == 2) return pending.future;
+          return openAiReply('done');
+        }),
+        onModelCall: samples.add,
+      );
+      final ssh = AgentSshFixture();
+      final target = terminal('one', [], engine: ssh);
+      app.sessions.sessions.add(target);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      final run = app.agent.send('check', referencedSessions: [target]);
+      await tester.pump();
+      expect(calls, 2);
+      await tester.pump(const Duration(seconds: 13));
+      final card = await pendingCommand(app.agent);
+      pending.complete(openAiReply('READ_ONLY'));
+      await tester.pump();
+      expect(card.state.value, AgentCommandState.pending);
+      app.agent.rejectCommand(card);
+      await tester.pump();
+      await run;
+      expect(ssh.execs, isEmpty);
+      expect(samples.map((s) => s.outcome), [
+        CallOutcome.success,
+        CallOutcome.failed,
+        CallOutcome.success,
+      ]);
+    });
   });
 
   test('提权读先审批；只读自动仍要求审批变更，Sudo 密码和超时状态进入卡片', () async {

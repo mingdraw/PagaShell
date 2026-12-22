@@ -15,6 +15,7 @@ import '../../domain/repositories/agent_conversation_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/vault/secret_store.dart';
+import '../call_statistics.dart';
 import '../network/app_connect.dart';
 import '../projects/code_projects_controller.dart';
 import '../projects/project_client.dart';
@@ -39,6 +40,7 @@ export '../../domain/ai/command_classifier.dart' show AgentCommandRisk;
 
 part 'agent_history.dart';
 part 'agent_api.dart';
+part 'agent_command_review.dart';
 part 'agent_tools.dart';
 part 'agent_exec_tools.dart';
 part 'agent_file_tools.dart';
@@ -105,6 +107,7 @@ class AgentController extends GetxController {
     required this._secretStore,
     required this._sessions,
     required this._conversations,
+    this._onModelCall,
     this._remoteCode,
     this.projects,
   });
@@ -114,6 +117,8 @@ class AgentController extends GetxController {
   final SecretStore _secretStore;
   final SessionController _sessions;
   final AgentConversationRepository _conversations;
+  final void Function(CallSample)? _onModelCall;
+  Stopwatch? _modelTimer;
   final RemoteCodeTools? _remoteCode;
   final CodeProjectsController? projects;
   final _project = Rxn<ProjectClient>();
@@ -411,10 +416,6 @@ class AgentController extends GetxController {
   List<Session> get selectableSessions =>
       _sessions.sessions.where(_selectable).toList();
 
-  bool get hasRemoteCodeSession => _sessions.sessions.any(
-    (session) => _selectable(session) && supportsRemoteCode(session),
-  );
-
   bool canReferenceSession(Session session) =>
       project == null && _selectable(_boundSession(session));
 
@@ -518,6 +519,21 @@ class AgentController extends GetxController {
     );
   }
 
+  void _finishModelCall(CallOutcome outcome) {
+    final timer = _modelTimer;
+    if (timer == null) return;
+    _modelTimer = null;
+    try {
+      _onModelCall?.call((
+        timestamp: DateTime.now(),
+        durationMs: timer.elapsedMilliseconds,
+        outcome: outcome,
+      ));
+    } on Object {
+      // 仪表盘统计异常不能改变响应结果或中断队列清理。
+    }
+  }
+
   Future<void> _runRequest(_AgentQueuedRequest request, int generation) async {
     final text = request.entry.text;
     final targets = request.targets;
@@ -573,10 +589,25 @@ class AgentController extends GetxController {
           : _projectSystem;
       final anthropicScope = request.anthropicScope ??=
           '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
+      Future<_ReadOnlyApproval?> checkCommand(
+        String command, {
+        required bool directExec,
+        List<String> arguments = const [],
+      }) => _checkReadOnly(
+        command,
+        model,
+        key,
+        generation,
+        mode,
+        directExec: directExec,
+        arguments: arguments,
+      );
       for (var step = 0; step < maxToolSteps; step++) {
         if (!_live(generation)) return;
         final preview = _AgentTurnPreview(this, generation, key);
         request.preview = preview;
+        // 一轮对话可请求模型多次。流式回退计为同一次，连接测试和工具执行不计入。
+        _modelTimer = Stopwatch()..start();
         final reply = await _request(
           model,
           key,
@@ -600,6 +631,7 @@ class AgentController extends GetxController {
           onDelta: preview.add,
         );
         if (!_live(generation)) return;
+        _finishModelCall(CallOutcome.success);
         request.lastAnswer = preview.commit(reply) ?? request.lastAnswer;
         request.preview = null;
         if (!_live(generation)) return;
@@ -621,7 +653,14 @@ class AgentController extends GetxController {
         for (final call in turn.calls) {
           if (!_live(generation)) return;
           activity.value = '正在使用工具';
-          final result = await _tool(call, targets, generation, mode, labels);
+          final result = await _tool(
+            call,
+            targets,
+            generation,
+            mode,
+            labels,
+            checkCommand,
+          );
           if (!_live(generation)) return;
           turns.add(
             AgentTurn('tool', _limitToolResult(result), toolCallId: call.id),
@@ -644,6 +683,7 @@ class AgentController extends GetxController {
       // 不展示平台/服务端异常原文，以免其中带入请求头或密钥。
       if (_live(generation)) error.value = 'AI 请求失败，请检查模型配置或凭据存储';
     } finally {
+      if (_live(generation)) _finishModelCall(CallOutcome.failed);
       if (!committed && !paused && _live(generation)) {
         _preserveInterruptedBatch(request);
         request.interrupt(AgentRequestState.failed);
@@ -664,6 +704,7 @@ class AgentController extends GetxController {
     _discardContinuation();
     _preserveInterruptedBatch(active);
     ++_generation;
+    _finishModelCall(CallOutcome.cancelled);
     _api.activeStream?.cancel();
     active?.interrupt(AgentRequestState.cancelled);
     _tools.cancelRunningTool?.call();

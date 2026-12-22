@@ -496,6 +496,14 @@ void main() {
         },
       },
     });
+    expect(jsonDecode(command.stdioJson), {
+      'mcpServers': {
+        project.clientName: {
+          'command': path,
+          'args': ['--mcp-stdio', project.id],
+        },
+      },
+    });
     expect(fx.opens, 0);
     expect(fx.workspace.clients, isEmpty);
   });

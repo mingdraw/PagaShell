@@ -7,6 +7,7 @@ import '../components/app_markdown.dart';
 class AgentMessageBody extends AppMarkdown {
   const AgentMessageBody(
     super.text, {
+    super.streaming,
     super.onInsertToTerminal,
     super.defaultCodeLabel = '代码',
     super.key,
@@ -15,8 +16,7 @@ class AgentMessageBody extends AppMarkdown {
 
 typedef AgentCodeBlock = AppMarkdownCodeBlock;
 
-/// While deltas arrive, show selectable plain text without parsing Markdown.
-/// Keep the same editing controller so appending text doesn't reset selection.
+/// 思考摘要始终为纯文本，保留同一个编辑控制器以免追加文字时丢失选区。
 class AgentStreamingText extends StatefulWidget {
   const AgentStreamingText({
     required this.text,
@@ -79,8 +79,7 @@ class _AgentStreamingTextState extends State<AgentStreamingText> {
   }
 
   void _selectionChanged() {
-    // If the stream finished during a selection, defer Markdown until the
-    // reader lets go of that selection or leaves the message.
+    // 选区内的思考摘要在释放选区后再切换到普通可选文本。
     if (mounted && !widget.streaming) setState(() {});
   }
 

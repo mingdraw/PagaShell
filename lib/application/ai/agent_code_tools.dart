@@ -6,7 +6,8 @@ const _remoteCodeInstructions =
     'Use replace_remote_code to preview exact edits, then apply with dry_run=false and '
     'expected_sha256 for each existing file. Check applied and failed_path before retrying. '
     'Use run_remote_bash in the remote project cwd for builds and tests. Only the referenced '
-    'SSH server has the source and execution environment. File changes and Bash require approval.\n';
+    'SSH server has the source and execution environment. Builds, tests and edits require approval. '
+    'Prefer exec_ssh_command for noninteractive diagnostics.\n';
 
 extension _AgentCodeOperations on AgentController {
   Future<String> _runCodeTool(
@@ -15,6 +16,7 @@ extension _AgentCodeOperations on AgentController {
     Map<String, dynamic> arguments,
     Session target,
     int generation,
+    _CheckCommand checkCommand,
   ) async {
     _tools.codeActive = true;
     try {
@@ -50,7 +52,15 @@ extension _AgentCodeOperations on AgentController {
             _finishFileReview(proposal);
           }
         },
-        reviewBash: (command, purpose, timeout, allowed) async {
+        reviewBash: (command, script, argv, purpose, timeout, allowed) async {
+          final approval = await checkCommand(
+            script,
+            directExec: false,
+            arguments: argv,
+          );
+          if (!allowed()) {
+            throw const RemoteCodeFailure('disabled_or_disconnected');
+          }
           final proposal = AgentCommandProposal(
             command: command,
             purpose: scrubAgentOutput(purpose),
@@ -58,8 +68,16 @@ extension _AgentCodeOperations on AgentController {
             generation: generation,
             executionMode: AgentCommandExecutionMode.exec,
             timeoutSecs: timeout,
-          );
-          if (!await _reviewCommand(proposal, auto: false) || !allowed()) {
+          ).._approval = approval;
+          if (approval == null) {
+            // 审批卡展示原脚本及其参数的风险，编辑后重新检查完整命令。
+            proposal._originalBashRisk = classifyAgentCommand(
+              script,
+              arguments: argv,
+            );
+          }
+          if (!await _reviewCommand(proposal, auto: approval != null) ||
+              !allowed()) {
             if (proposal.state.value == AgentCommandState.sent) {
               proposal.state.value = AgentCommandState.unavailable;
               proposal._invalidateArchive();

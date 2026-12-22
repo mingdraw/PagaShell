@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
+import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/configuration/configuration_transfer.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
 import 'package:pagashell/application/folders/folder_controller.dart';
@@ -260,6 +261,7 @@ class InMemoryBinding extends Bindings {
     );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        onModelCall: Get.find<CallStatistics>().recordAgent,
         remoteCode: remoteCode,
         projects: Get.find<CodeProjectsController>(),
         connect: Get.find<GetConnect>(tag: 'ai'),
@@ -374,7 +376,7 @@ class InMemoryBinding extends Bindings {
         hosts: hosts,
       ),
     );
-    Get.put(
+    final mcp = Get.put(
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
@@ -386,6 +388,7 @@ class InMemoryBinding extends Bindings {
         daemon: daemonClient,
       ),
     );
+    Get.put(CallStatistics(mcp));
     final projects = Get.put(
       CodeProjectsController(
         enabled: settings.experimentalRemoteCode,

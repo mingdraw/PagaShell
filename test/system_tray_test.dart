@@ -239,9 +239,16 @@ void main() {
       expect(appWindow.requestClose(), isFalse);
     }
     await tester.pumpAndSettle();
-    expect(find.byKey(closePrompt, skipOffstage: false), findsOneWidget);
-    expect(find.text('直接退出会停止正在运行的动态代理。'), findsOneWidget);
-    expect(find.textContaining('MCP'), findsNothing);
+    final prompt = find.byKey(closePrompt, skipOffstage: false);
+    expect(prompt, findsOneWidget);
+    expect(
+      find.descendant(of: prompt, matching: find.text('直接退出会停止正在运行的动态代理。')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: prompt, matching: find.textContaining('MCP')),
+      findsNothing,
+    );
     expect(find.text('直接退出'), findsOneWidget);
     expect(find.text('开启并最小化'), findsOneWidget);
     await tester.tap(find.text('取消'));

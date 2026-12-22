@@ -4,7 +4,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/ai/agent_controller.dart';
+import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
 import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
@@ -17,6 +20,7 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/host_label_catalog.dart';
 import 'package:pagashell/domain/entities/settings_tab.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
+import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_brand_icon.dart';
@@ -265,6 +269,108 @@ void main() {
       expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '0');
       expect(sessions.activeSessionId.value, isNull);
     }
+  });
+
+  testWidgets('调用统计不初始化 Agent，独立响应两路数据，悬停只展示时间、耗时和状态', (tester) async {
+    final sessions = await _mount(tester);
+    final calls = Get.find<CallStatistics>();
+    final mcp = Get.find<McpServerController>();
+    String? value(String name) =>
+        tester.widget<Text>(_key('dashboard-$name')).data;
+    expect(Get.isPrepared<AgentController>(), isTrue);
+    expect(find.text('各取最近 50 次'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: _key('dashboard-calls-mcp'),
+        matching: find.text('MCP'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('暂无调用记录'), findsNWidgets(2));
+    expect(value('agent-count'), '0');
+    expect(value('mcp-count'), '0');
+    expect(_key('dashboard-agent-chart'), findsNothing);
+    final now = DateTime(2026, 12, 22, 10, 15, 13);
+    for (final outcome in [CallOutcome.success, CallOutcome.cancelled]) {
+      calls.recordAgent((timestamp: now, durationMs: 1250, outcome: outcome));
+    }
+    mcp.auditLogs.assignAll([
+      for (final status in [
+        McpAuditStatus.denied,
+        McpAuditStatus.success,
+        McpAuditStatus.error,
+      ])
+        McpAuditEntry(
+          timestamp: now,
+          toolName: 'private-tool',
+          target: 'private-host',
+          summary: 'private-result',
+          status: status,
+          durationMs: status == McpAuditStatus.denied ? 0 : 75,
+        ),
+    ]);
+    await tester.pumpAndSettle();
+    expect(value('agent-count'), '2');
+    expect(value('agent-rate'), '50%');
+    expect(value('agent-duration'), '1.25 s');
+    expect(value('mcp-count'), '3');
+    expect(value('mcp-rate'), '33.3%');
+    expect(value('mcp-duration'), '50 ms');
+    expect(find.text('峰值 75 ms'), findsOneWidget);
+    expect(find.text('已取消 1'), findsOneWidget);
+    expect(find.text('已拒绝 1'), findsOneWidget);
+    final chart = _key('dashboard-mcp-chart');
+    await tester.ensureVisible(chart);
+    await tester.pumpAndSettle();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getTopRight(chart) + const Offset(-4, 10));
+    await tester.pump();
+    expect(find.text('已拒绝'), findsOneWidget);
+    expect(find.text('0 ms'), findsOneWidget);
+    expect(find.textContaining('10:15:13'), findsOneWidget);
+    expect(find.textContaining('private-'), findsNothing);
+    mcp.clearAuditLogs();
+    await tester.pumpAndSettle();
+    expect(value('mcp-count'), '0');
+    expect(value('mcp-duration'), '—');
+    expect(value('mcp-rate'), '—');
+    expect(value('agent-count'), '2');
+    expect(find.textContaining('10:15:13'), findsNothing);
+    await mouse.removePointer();
+    expect(Get.isPrepared<AgentController>(), isTrue);
+    await _tap(tester, 'dashboard-call-settings');
+    expect(sessions.settingsTab.value, SettingsTab.ai);
+    await _tap(tester, 'open-dashboard');
+    expect(value('agent-count'), '2');
+  });
+
+  testWidgets('调用统计仅保留最近 50 次，在窄屏纵排，宽屏并排', (tester) async {
+    await _mount(tester, locale: AppTranslations.englishLocale);
+    final calls = Get.find<CallStatistics>();
+    for (var i = 0; i < 51; i++) {
+      calls.recordAgent((
+        timestamp: DateTime(2026, 12, 22, 9, i),
+        durationMs: i,
+        outcome: i == 0 ? CallOutcome.failed : CallOutcome.success,
+      ));
+    }
+    await tester.pumpAndSettle();
+    expect(calls.agent, hasLength(50));
+    expect(calls.agent.first.durationMs, 50);
+    expect(calls.agent.last.durationMs, 1);
+    expect(find.text('100%'), findsOneWidget);
+    expect(find.text('26 ms'), findsOneWidget);
+    expect(find.text('Last 50 per source'), findsOneWidget);
+    final agent = _key('dashboard-calls-agent');
+    final mcp = _key('dashboard-calls-mcp');
+    expect(tester.getTopLeft(agent).dy, tester.getTopLeft(mcp).dy);
+    expect(tester.getTopRight(agent).dx, tester.getTopLeft(mcp).dx);
+    tester.view.physicalSize = const Size(800, 600);
+    Get.find<SettingsController>().sidebarWidth.value = SidebarState.maxWidth;
+    await tester.pumpAndSettle();
+    expect(tester.getBottomLeft(agent), tester.getTopLeft(mcp));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('空工作区可新建或导入，已有服务无历史时可聚焦快速连接', (tester) async {

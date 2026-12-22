@@ -968,8 +968,8 @@ class _RemoteCodeSettings extends StatelessWidget {
     );
     final mcpHint = switch (access) {
       null => '项目 MCP 仅提供当前项目权限范围内的工具。',
-      McpAccessMode.readOnly => '运维 MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
-      McpAccessMode.fullAccess => '运维 MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
+      McpAccessMode.readOnly => 'MCP 处于只读模式，外部工具可查找文件、搜索和读取代码。',
+      McpAccessMode.fullAccess => 'MCP 允许外部工具读写代码和执行 Bash，审批由外部工具负责。',
     };
     return SettingsSectionCard(
       key: const ValueKey('ai-remote-code-section'),
@@ -1015,7 +1015,7 @@ class _RemoteCodeSettings extends StatelessWidget {
             ],
           ),
           Text(
-            '在 AI 助手中用 @ 引用 SSH 终端，或在远端代码开发标签页选择 PagaCode 项目。项目工具受单独授权限制。'.tr,
+            '在 AI 助手中输入 @ 或点击「+」可选择会话或远端项目。PagaCode 项目单独授权。'.tr,
             style: hint,
           ),
           Text(mcpHint.tr, style: hint),

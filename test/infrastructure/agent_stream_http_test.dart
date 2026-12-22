@@ -6,12 +6,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
+import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
+import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/agent_ssh_fixture.dart';
 import '../support/fake_ai_connect.dart';
+import '../support/fixture_terminal.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 
@@ -203,7 +207,10 @@ void _write(HttpResponse response, Iterable<Map<String, Object>> events) {
   }
 }
 
-Future<(AgentController, HttpServer)> _fixture(AiApiFormat format) async {
+Future<(AgentController, HttpServer)> _fixture(
+  AiApiFormat format, {
+  Session? target,
+}) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final connect = AppConnect(timeout: const Duration(seconds: 5));
   final store = InMemorySecretStore();
@@ -212,6 +219,7 @@ Future<(AgentController, HttpServer)> _fixture(AiApiFormat format) async {
     secretStore: store,
   );
   final sessions = SessionController(engine: _Engine());
+  if (target != null) sessions.sessions.add(target);
   final agent = AgentController(
     connect: connect,
     settings: settings,
@@ -360,6 +368,100 @@ void main() {
   }
 
   for (final format in [AiApiFormat.openai, AiApiFormat.gemini]) {
+    test('$format 流式工具调用使用独立 HTTP 复核，只执行一次并恢复流式回复', () async {
+      const command = 'du -sh /srv/* 2>/dev/null | sort -hr | head -n 5';
+      const args = {'command': command, 'purpose': 'private diagnostic'};
+      final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+      final session = Session(
+        id: 'ssh',
+        host: const Host(id: 'one', name: 'Node', hostname: 'node.internal'),
+        phase: SessionPhase.ready,
+        engineSession: ssh,
+        terminal: Terminal()..writeText('private screen'),
+      );
+      final (agent, server) = await _fixture(format, target: session);
+      final gemini = format == AiApiFormat.gemini;
+      final bodies = <Map<String, dynamic>>[];
+      final paths = <String>[];
+      server.listen((request) async {
+        paths.add(request.uri.path);
+        bodies.add(
+          jsonDecode(await utf8.decoder.bind(request).join())
+              as Map<String, dynamic>,
+        );
+        final response = request.response;
+        if (bodies.length == 2) {
+          response.headers.contentType = ContentType.json;
+          final verdict = gemini
+              ? geminiReply('READ_ONLY')
+              : openAiReply('READ_ONLY');
+          response.write(jsonEncode(verdict.body));
+        } else {
+          response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+            charset: 'utf-8',
+          );
+          if (bodies.length == 1) {
+            const call = {'id': _toolId, 'name': 'exec_ssh_command'};
+            _write(
+              response,
+              gemini
+                  ? [
+                      geminiChunk([
+                        {
+                          'functionCall': {...call, 'args': args},
+                          'thoughtSignature': 'private-signature',
+                        },
+                      ], finishReason: 'STOP'),
+                    ]
+                  : [
+                      _chat({
+                        'tool_calls': [
+                          {
+                            'index': 0,
+                            'id': _toolId,
+                            'function': {
+                              'name': 'exec_ssh_command',
+                              'arguments': jsonEncode(args),
+                            },
+                          },
+                        ],
+                      }),
+                      _chat({}, 'tool_calls'),
+                    ],
+            );
+          } else {
+            _write(response, _answerEvents(format));
+          }
+        }
+        await response.close();
+      });
+      agent.selectAccessMode(AgentAccessMode.approveWrites);
+      await agent
+          .send('private prompt', referencedSessions: [session])
+          .timeout(const Duration(seconds: 5));
+      expect(agent.error.value, isNull);
+      expect(ssh.execs.single.command, command);
+      expect(bodies, hasLength(3));
+      if (gemini) {
+        expect(paths.first, endsWith(':streamGenerateContent'));
+        expect(paths[1], endsWith(':generateContent'));
+        expect(paths.last, paths.first);
+        expect(jsonEncode(bodies.last), contains('private-signature'));
+      } else {
+        expect(bodies.map((body) => body['stream']), [true, false, true]);
+      }
+      final review = jsonEncode(bodies[1]);
+      expect(review, contains(command));
+      expect(review, isNot(contains('private ')));
+      expect(review, isNot(contains('private-signature')));
+      expect(review, isNot(contains('node.internal')));
+      expect(bodies[1], isNot(contains('tools')));
+      expect(jsonEncode(bodies.last), isNot(contains('READ_ONLY')));
+      expect(agent.entries.last.text, _answer);
+    });
+
     test('$format 关闭未完成的 SSE 后保留已显示文字，不触发工具调用', () async {
       final (agent, server) = await _fixture(format);
       server.listen((request) async {

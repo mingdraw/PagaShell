@@ -14,7 +14,10 @@ String _limitToolResult(String result) {
 }
 
 extension _AgentExecOperations on AgentController {
-  Future<String> _runExecProposal(AgentCommandProposal proposal) async {
+  Future<String> _runExecProposal(
+    AgentCommandProposal proposal, {
+    required bool insteadOfTerminal,
+  }) async {
     final target = _boundSession(proposal.target);
     final source = target?.engineSession;
     if (!_live(proposal.generation) ||
@@ -39,6 +42,10 @@ extension _AgentExecOperations on AgentController {
     }
     return jsonEncode({
       'session_id': target.id,
+      if (insteadOfTerminal) ...{
+        'inputSent': false,
+        'execution': 'Ran once on a separate SSH exec channel, outside the interactive terminal and its current working directory. Do not resend.',
+      },
       ...result.toJson(),
       if (result.sudoPasswordRequired) 'note': 'Noninteractive sudo needs user intervention. The card can put the command in the terminal for manual review and entry.',
       if (result.terminal.timedOut || result.terminal.cancelled) 'note': 'The channel was interrupted. A remote service or child process may still have changed state; verify before retrying.',

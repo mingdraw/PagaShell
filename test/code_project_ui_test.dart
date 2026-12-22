@@ -15,6 +15,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/settings_tab.dart';
+import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -50,15 +51,10 @@ class _KnownHost extends Fake implements KnownHostRepository {
 void main() {
   setUpAll(() async {
     for (final (family, asset) in [
-      (
-        'packages/shadcn_flutter/GeistSans',
-        'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
-      ),
-      (
-        'packages/shadcn_flutter/LucideIcons',
-        'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
-      ),
-      ('Cascadia Mono', 'assets/fonts/CascadiaMono-Regular.ttf'),
+      geistSans,
+      geistMono,
+      lucideIcons,
+      cascadiaMono,
     ]) {
       await (FontLoader(family)..addFont(rootBundle.load(asset))).load();
     }
@@ -212,7 +208,62 @@ void main() {
     expect(agent.project, isNull);
     sessions.openSettings();
     await tester.pumpAndSettle();
-    await tap(tester, 'agent-pick-project');
+    Future<void> openContextMenu() async {
+      await tester.tap(key('agent-add-context'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    final input = tester
+        .widget<AppTextFormField>(key('agent-input'))
+        .controller;
+    await tester.enterText(key('agent-input'), '保留这份草稿');
+    await tester.pump();
+    await openContextMenu();
+    final directory = key('agent-mention-project-${project.id}');
+    expect(
+      find.descendant(of: directory, matching: find.text(project.name)),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: directory, matching: find.text(project.selector)),
+      findsOneWidget,
+    );
+    await tester.tap(directory);
+    await tester.pumpAndSettle();
+    expect(key('agent-mention-popover'), findsNothing);
+    expect(input.text, '保留这份草稿');
+    expect(agent.project, isNull);
+    expect(
+      find.descendant(
+        of: find.byType(AppDialog),
+        matching: find.textContaining(
+          '${project.address}\n${project.selector}',
+        ),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppDialog),
+        matching: find.text('在 Agent 中引用'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(input.text, isEmpty);
+    expect(agent.project, same(live));
+    expect(key('agent-add-context'), findsNothing);
+    expect(find.text('临时项目对话 · Windows demo'), findsOneWidget);
+    await tester.enterText(key('agent-input'), '检查 @');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(key('agent-mention-popover'), findsNothing);
+    await tap(tester, 'agent-exit-project');
+    await openContextMenu();
+    await tester.tap(key('agent-manage-projects'));
+    await tester.pumpAndSettle();
+    expect(key('agent-mention-popover'), findsNothing);
     expect(sessions.activeSessionId.value, id);
     expect(
       sessions.sessions.where((s) => s.kind == SessionKind.remoteCode),
@@ -275,8 +326,7 @@ void main() {
       expect(fx.opens, 0);
       expect(find.byType(AppDialog), findsNothing);
       expect(key('project-mcp-toggle'), findsNothing);
-      expect(key('mcp-copy-codex'), findsOneWidget);
-      expect(key('mcp-copy-json'), findsOneWidget);
+      expect(key('mcp-copy-config'), findsOneWidget);
       expect(
         find.textContaining('[mcp_servers.${project.clientName}]'),
         findsOneWidget,
@@ -288,6 +338,33 @@ void main() {
       expect(find.textContaining('bearer_token_env_var'), findsNothing);
       expect(find.textContaining('令牌'), findsNothing);
       await capture(tester, 'mcp');
+      final clipboard = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add(
+            (call.arguments as Map<dynamic, dynamic>)['text'] as String,
+          );
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final command = McpCommand.project(Platform.resolvedExecutable, project);
+      for (final client in ['antigravity', 'claude']) {
+        await tap(tester, 'mcp-client-$client');
+        expect(clipboard, isEmpty);
+        final preview = tester.widget<Text>(key('mcp-$client-preview'));
+        expect(preview.data, command.stdioJson);
+        await capture(tester, 'mcp-$client');
+        await tap(tester, 'mcp-copy-config');
+        expect(preview.data, clipboard.single);
+        clipboard.clear();
+        await tester.pump(const Duration(seconds: 6));
+        await tester.pumpAndSettle();
+      }
+      expect(fx.opens, 0);
       expect(fx.workspace.clients, isEmpty);
       await tap(tester, 'project-back');
       await tap(tester, 'project-edit-${project.id}');

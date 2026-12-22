@@ -12,12 +12,14 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
+import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/ai/agent_action_cards.dart';
@@ -111,6 +113,7 @@ void main() {
       'packages/shadcn_flutter/GeistSans':
           'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
       'Segoe UI': 'packages/shadcn_flutter/lib/fonts/Geist-Regular.otf',
+      geistMono.$1: geistMono.$2,
       'packages/shadcn_flutter/LucideIcons':
           'packages/shadcn_flutter/lib/icons/LucideIcons.ttf',
       'Cascadia Mono': 'assets/fonts/CascadiaMono-Regular.ttf',
@@ -162,6 +165,11 @@ void main() {
     return key;
   }
 
+  Finder agentSettingsButton() => find.descendant(
+    of: find.byKey(const ValueKey('agent-panel')),
+    matching: findAppIconButton('AI 设置'),
+  );
+
   Future<void> openModelEditor(WidgetTester tester) async {
     await tester.tap(findAppIconButton('设置'));
     await tester.pumpAndSettle();
@@ -197,6 +205,30 @@ void main() {
     expect(Get.find<AiSettingsController>().state.value.models, hasLength(1));
     await closeSettingsTab(tester);
   }
+
+  testWidgets('从 Agent 面板发送消息后仪表盘自动更新，收起面板后仍保留统计', (tester) async {
+    await pump(tester);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+    );
+    final count = find.byKey(const ValueKey('dashboard-agent-count'));
+    expect(tester.widget<Text>(count).data, '0');
+    final toggle = find.byKey(const ValueKey('agent-toggle'));
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('agent-input')), 'Hi');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(count).data, '1');
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(count).data, '1');
+    expect(find.text('成功 1'), findsOneWidget);
+  });
 
   testWidgets('Agent 重试历史消息保留阅读位置，发送新消息恢复跟随', (tester) async {
     final connect = FakeAiConnect((_) => openAiReply('收到新回复'));
@@ -260,6 +292,80 @@ void main() {
     expect(find.byKey(const ValueKey('agent-scroll-bottom')), findsNothing);
   });
 
+  testWidgets('Agent 流式 Markdown 在结束前排版标题、表格和未闭合代码块，结束时保持组件', (tester) async {
+    final connect = _StreamAiConnect();
+    final capture = await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final request = agent.send('怎么查看项目所在磁盘的剩余空间？');
+    await tester.pump();
+    final stream = connect.streamClient.responses.single;
+    Future<void> append(String text) async {
+      _streamText(stream, text);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+    }
+
+    await append('## 检查磁盘空间\n\n**第一');
+    final body = find.byType(AgentMessageBody);
+    final state = tester.state(body);
+    final heading = find.descendant(of: body, matching: find.text('检查磁盘空间'));
+    expect(tester.widget<Text>(heading).style?.fontSize, 19);
+    expect(tester.widget<AgentMessageBody>(body).streaming, isTrue);
+    expect(
+      find.descendant(of: body, matching: find.byType(EditableText)),
+      findsNothing,
+    );
+    await append('步** 在终端运行以下命令。\n\n```sh\ndf -h');
+    final block = find.byType(AgentCodeBlock);
+    final insert = find.byKey(const ValueKey('code-insert-terminal'));
+    expect(tester.widget<AgentCodeBlock>(block).code, 'df -h');
+    expect(tester.widget<AgentCodeBlock>(block).language, 'sh');
+    expect(insert, findsNothing);
+    await append(
+      ' /srv/app\n```\n\n| 字段 | 含义 |\n| --- | --- |\n'
+      '| Avail | 剩余空间 |\n| Use% | 已用比例 |\n\n- 重点查看 **Avail** 列。',
+    );
+    expect(tester.widget<AgentCodeBlock>(block).code, 'df -h /srv/app');
+    expect(
+      find.descendant(of: body, matching: find.byType(Table)),
+      findsOneWidget,
+    );
+    expect(find.text('•'), findsOneWidget);
+    expect(insert, findsNothing);
+    expect(agent.busy.value, isTrue);
+    expect(tester.state(body), same(state));
+    await captureWidget(
+      tester,
+      capture,
+      'agent-stream-markdown',
+      pixelRatio: 2,
+    );
+    stream.add(
+      utf8.encode(
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      ),
+    );
+    unawaited(stream.close());
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pumpAndSettle();
+    await request;
+    expect(agent.entries.last.requestState.value, AgentRequestState.completed);
+    expect(tester.state(body), same(state));
+    expect(tester.widget<AgentMessageBody>(body).streaming, isFalse);
+    expect(insert, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Agent 流式增量保留选区和复制反馈，长回复中断仍可从底部重试', (tester) async {
     final connect = _StreamAiConnect();
     await pump(tester, connect: connect);
@@ -318,30 +424,41 @@ void main() {
     expect(copied, opening);
     final live = find.descendant(
       of: reply,
-      matching: find.byType(EditableText),
+      matching: find.byType(AgentMessageBody),
     );
-    final editable = tester.widget<EditableText>(live);
-    editable.focusNode.requestFocus();
+    final body = tester.state(live);
+    expect(tester.widget<AgentMessageBody>(live).streaming, isTrue);
+    final paragraph = find.descendant(
+      of: live,
+      matching: find.text('Partial reply'),
+    );
+    final span = tester.widget<Text>(paragraph).textSpan! as TextSpan;
+    expect(span.children!.single.style?.fontWeight, FontWeight.w600);
+    final bounds = tester.getRect(paragraph);
+    final mouse = await tester.startGesture(
+      bounds.centerLeft + const Offset(1, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.moveTo(bounds.centerRight - const Offset(1, 0));
+    await mouse.up();
     await tester.pump();
-    const selection = TextSelection(baseOffset: 2, extentOffset: 9);
-    editable.controller.selection = selection;
 
-    _streamText(stream, '\n\nAnother paragraph');
+    _streamText(stream, ' continues.\n\nAnother paragraph');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     await tester.pump();
     expect(tester.widget<AgentMessageBody>(earlierMarkdown), same(savedWidget));
-    expect(
-      tester.widget<EditableText>(live).controller,
-      same(editable.controller),
-    );
-    expect(editable.controller.selection, selection);
-    expect(editable.controller.text, contains('Another paragraph'));
+    expect(tester.state(live), same(body));
+    expect(find.text('Another paragraph'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(copied, 'Partial reply');
     expect(
       find.descendant(of: copyButton, matching: findAppIcon(AppIcons.check)),
       findsOneWidget,
     );
-    editable.focusNode.unfocus();
 
     _streamText(
       stream,
@@ -359,7 +476,7 @@ void main() {
       find.byKey(const ValueKey('agent-reply-interrupted')),
       findsOneWidget,
     );
-    expect(find.text('Partial reply'), findsOneWidget);
+    expect(find.text('Partial reply continues.'), findsOneWidget);
     final error = find.byKey(const ValueKey('agent-error'));
     expect(tester.widget<Text>(error).data, 'AI 回复流意外中断，请重试');
     final retry = find.byKey(const ValueKey('agent-error-retry')).hitTestable();
@@ -379,7 +496,7 @@ void main() {
     expect(find.text('Received just before stop'), findsOneWidget);
     unawaited(retried.close());
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
 
   testWidgets('模型配置支持 Responses、空地址、Key 前置、刷新选择和手动输入', (tester) async {
     final connect = FakeAiConnect(
@@ -956,7 +1073,7 @@ ss -lntp
     // 从 Agent 顶部进入 AI 设置重新拉取模型列表，立即刷新缓存。
     await tester.tap(selectedOption);
     await tester.pumpAndSettle();
-    await tester.tap(findAppIconButton('AI 设置'));
+    await tester.tap(agentSettingsButton());
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
     await pumpModelOptions(tester);
@@ -1463,7 +1580,7 @@ ss -lntp
       );
       expect(Get.find<SettingsController>().sidebarState.value.visible, isTrue);
       await captureWidget(tester, key, 'agent-small-${platform.name}');
-      await tester.tap(findAppIconButton('AI 设置'));
+      await tester.tap(agentSettingsButton());
       await tester.pumpAndSettle();
       await captureWidget(tester, key, 'agent-settings-${platform.name}');
       await tester.ensureVisible(find.byKey(const ValueKey('ai-model-save')));
@@ -1765,7 +1882,7 @@ ss -lntp
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('@ 大量同名会话支持跨屏键盘导航，筛选后保留原序号和新连接', (tester) async {
+  testWidgets('@ 大量同名会话和加号项目分组支持跨屏键盘导航，筛选后保留原序号和新连接', (tester) async {
     InMemoryBinding().dependencies();
     final agent = Get.find<AgentController>();
     final sessions = Get.find<SessionController>().sessions;
@@ -1826,8 +1943,49 @@ ss -lntp
       expect(tester.widget<shadcn.SelectedButton>(row).value, isTrue);
     }
 
+    final workspace = Get.find<CodeProjectsController>();
+    await workspace.ready;
+    final targets = List.generate(
+      60,
+      (i) => CodeProject(
+        id: CodeProject.randomId(),
+        name: 'Project $i',
+        hostId: 'host$i',
+        address: 'node$i.test',
+        selector:
+            '/srv/very-long-project-directory/next/subdirectory/project-$i',
+      ),
+    );
+    workspace.projects.assignAll(targets);
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await pumpModelOptions(tester);
+    expect(find.text(targets.first.selector).hitTestable(), findsOneWidget);
+    expect(find.text(targets.last.selector), findsNothing);
+    await navigate(LogicalKeyboardKey.arrowUp, 'project-${targets.last.id}');
+    await navigate(LogicalKeyboardKey.arrowDown, 's0');
+    workspace.projects.removeLast();
+    await pumpModelOptions(tester);
+    await navigate(LogicalKeyboardKey.arrowUp, 'project-${targets[58].id}');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await pumpModelOptions(tester);
+    expect(find.text(targets.first.selector).hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
     await type('@');
+    expect(
+      find.byKey(const ValueKey('agent-mention-group-projects')),
+      findsOneWidget,
+    );
     expect(find.byKey(const ValueKey('agent-mention-s199')), findsNothing);
+    await navigate(LogicalKeyboardKey.arrowUp, 'project-${targets[58].id}');
+    await navigate(LogicalKeyboardKey.arrowDown, 's0');
+    await type('@Server');
+    expect(
+      find.byKey(const ValueKey('agent-mention-group-projects')),
+      findsNothing,
+    );
     await navigate(LogicalKeyboardKey.arrowUp, 'desktop');
     await navigate(LogicalKeyboardKey.arrowDown, 's0');
     for (var i = 1; i <= 12; i++) {
@@ -1856,7 +2014,64 @@ ss -lntp
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('远端代码开发按开关显示，快捷引用只列普通 SSH，保留草稿和已有引用', (tester) async {
+  testWidgets('@ 无已连接终端时按项目 ID 搜索，开关和项目变更即时生效', (tester) async {
+    await pump(tester, size: const Size(800, 600));
+    final settings = Get.find<SettingsController>();
+    final workspace = Get.find<CodeProjectsController>();
+    final target = CodeProject(
+      id: CodeProject.randomId(),
+      name: '仓库一',
+      hostId: 'service',
+      address: 'host.example',
+      selector: 'inventory-service',
+    );
+    await workspace.save(target);
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('agent-input'));
+    final row = find.byKey(ValueKey('agent-mention-project-${target.id}'));
+    final sessions = find.byKey(const ValueKey('agent-mention-group-sessions'));
+    final projects = find.byKey(const ValueKey('agent-mention-group-projects'));
+    await tester.enterText(field, '@不存在');
+    await pumpModelOptions(tester);
+    expect(sessions, findsNothing);
+    expect(projects, findsNothing);
+    expect(find.text('没有匹配的会话或项目'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await pumpModelOptions(tester);
+    expect(row.hitTestable(), findsOneWidget);
+    await tester.enterText(field, '@inventory-SERVICE');
+    await pumpModelOptions(tester);
+    expect(sessions, findsNothing);
+    expect(row.hitTestable(), findsOneWidget);
+    await settings.setExperimentalRemoteCode(false);
+    await pumpModelOptions(tester);
+    expect(projects, findsNothing);
+    expect(row, findsNothing);
+    expect(find.text('没有匹配的会话'), findsOneWidget);
+    await settings.setExperimentalRemoteCode(true);
+    await pumpModelOptions(tester);
+    expect(row.hitTestable(), findsOneWidget);
+    workspace.projects.clear();
+    await pumpModelOptions(tester);
+    expect(row, findsNothing);
+    expect(
+      tester.widget<AppTextFormField>(field).controller.text,
+      '@inventory-SERVICE',
+    );
+    expect(Get.find<AgentController>().project, isNull);
+    workspace.projects.add(target);
+    await pumpModelOptions(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('在 Agent 中引用').hitTestable());
+    await tester.pumpAndSettle();
+    expect(Get.find<AgentController>().project?.target, same(target));
+    expect(tester.widget<AppTextFormField>(field).controller.text, isEmpty);
+    expect(find.byKey(const ValueKey('agent-mention-popover')), findsNothing);
+  });
+
+  testWidgets('Agent 加号分组显示会话和项目目录，保留草稿和已有引用', (tester) async {
     final capture = await pump(tester, size: const Size(800, 600));
     final settings = Get.find<SettingsController>();
     final sessions = Get.find<SessionController>();
@@ -1875,12 +2090,19 @@ ss -lntp
     await tester.pumpAndSettle();
     final agent = Get.find<AgentController>();
     final header = find.byKey(const ValueKey('agent-remote-code'));
-    final picker = find.byKey(const ValueKey('agent-pick-ssh'));
+    final picker = find.byKey(const ValueKey('agent-add-context'));
     final input = find.byKey(const ValueKey('agent-input'));
     final prompt = find.text('梳理项目结构和测试入口');
     final project = find.byKey(const ValueKey('agent-mention-Project'));
     final other = find.byKey(const ValueKey('agent-mention-Mobile'));
-    expect(header, findsOneWidget);
+    expect(header, findsNothing);
+    expect(find.byKey(const ValueKey('agent-pick-ssh')), findsNothing);
+    expect(find.byKey(const ValueKey('agent-pick-project')), findsNothing);
+    expect(
+      find.descendant(of: input, matching: findAppIcon(AppIcons.code)),
+      findsNothing,
+    );
+    expect(picker.hitTestable(), findsOneWidget);
     await settings.setExperimentalRemoteCode(false);
     await tester.pumpAndSettle();
     expect(find.text('你的运维助手'), findsOneWidget);
@@ -1889,24 +2111,44 @@ ss -lntp
     expect(find.text('远端代码开发'), findsNothing);
     await settings.setExperimentalRemoteCode(true);
     await tester.pumpAndSettle();
-    expect(header, findsOneWidget);
+    expect(header, findsNothing);
     expect(prompt, findsOneWidget);
     expect(find.text('远端代码开发'), findsOneWidget);
-    expect(find.text('请先连接 SSH'), findsOneWidget);
-    expect(picker, findsNothing);
+    expect(find.text('请先连接 SSH'), findsNothing);
+    final workspace = Get.find<CodeProjectsController>();
+    final target = CodeProject(
+      id: CodeProject.randomId(),
+      name: 'PagaShell',
+      hostId: ssh.host.id,
+      address: ssh.host.address,
+      selector: '/srv/code/PagaShell',
+    );
+    await workspace.save(target);
     sessions.sessions.add(ssh);
     await tester.pumpAndSettle();
     expect(picker.hitTestable(), findsOneWidget);
     await captureWidget(tester, capture, 'agent-remote-code-welcome');
     await tester.tap(picker);
     await pumpModelOptions(tester);
-    expect(find.text('SSH 终端'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('agent-mention-group-sessions')),
+      findsOneWidget,
+    );
+    expect(find.text('远端项目'), findsOneWidget);
+    expect(find.text('管理项目').hitTestable(), findsOneWidget);
+    expect(find.text(target.selector).hitTestable(), findsOneWidget);
     expect(project.hitTestable(), findsOneWidget);
-    expect(other, findsNothing);
+    expect(other.hitTestable(), findsOneWidget);
+    await captureWidget(
+      tester,
+      capture,
+      'agent-context-projects',
+      pixelRatio: 2,
+    );
     await tester.tap(project);
     await tester.pumpAndSettle();
     expect(agent.selectedSessions.single, same(ssh));
-    expect(find.text('已引用 1 个 SSH 终端'), findsOneWidget);
+    expect(find.text('已引用 1 个 SSH 终端'), findsNothing);
     await tester.ensureVisible(prompt);
     await tester.pumpAndSettle();
     await tester.tap(prompt);
@@ -1920,15 +2162,22 @@ ss -lntp
     expect(agent.entries, isEmpty);
     await captureWidget(tester, capture, 'agent-remote-code-selected');
 
-    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await tester.tap(picker);
     await pumpModelOptions(tester);
     expect(other.hitTestable(), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
+    expect(find.text('引用远端项目'), findsOneWidget);
+    await tester.tap(find.text('取消').hitTestable());
+    await tester.pumpAndSettle();
+    expect(agent.project, isNull);
+    expect(agent.selectedSessions.single, same(ssh));
+    expect(controller.text, '@Project 梳理项目结构和测试入口');
     agent.entries.add(AgentEntry(AgentEntryKind.assistant, '已读取项目结构'));
     await tester.pumpAndSettle();
     expect(prompt, findsNothing);
-    expect(find.text('已引用 1 个 SSH 终端'), findsOneWidget);
+    expect(header, findsNothing);
     await settings.setExperimentalRemoteCode(false);
     await tester.pumpAndSettle();
     expect(header, findsNothing);
@@ -1938,19 +2187,46 @@ ss -lntp
     await tester.pumpAndSettle();
     sessions.sessions.remove(ssh);
     await tester.pumpAndSettle();
-    expect(find.text('请先连接 SSH'), findsOneWidget);
+    expect(find.text('请先连接 SSH'), findsNothing);
     expect(agent.selectedSessions, isEmpty);
     sessions.sessions.add(ssh);
-    await tester.enterText(input, '请运行 /srv/app 的测试');
-    controller.selection = const TextSelection(baseOffset: 4, extentOffset: 12);
-    await tester.pumpAndSettle();
-    await tester.tap(picker);
+    await tester.enterText(input, '请运行 @Project');
     await pumpModelOptions(tester);
+    expect(project, findsOneWidget);
+    // 项目所在主机同样匹配，排在会话之后。
+    expect(find.text(target.selector).hitTestable(), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
-    expect(controller.text, '@Project 请运行 /srv/app 的测试');
+    expect(controller.text, '请运行 @Project ');
     expect(agent.selectedSessions.single, same(ssh));
     expect(controller.selection.extentOffset, controller.text.length);
+    await tester.enterText(input, '请检查 @');
+    await pumpModelOptions(tester);
+    expect(project.hitTestable(), findsOneWidget);
+    expect(find.text(target.selector).hitTestable(), findsOneWidget);
+    await captureWidget(tester, capture, 'agent-at-projects', pixelRatio: 2);
+    await tester.enterText(input, '请检查@/srv PaGa');
+    await pumpModelOptions(tester);
+    expect(project, findsNothing);
+    expect(find.text(target.selector).hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('保留已输入的文字'), findsOneWidget);
+    await tester.tap(find.text('取消').hitTestable());
+    await tester.pumpAndSettle();
+    expect(controller.text, '请检查@/srv PaGa');
+    expect(agent.project, isNull);
+    await tester.enterText(input, '请检查@PagaShell');
+    await pumpModelOptions(tester);
+    await tester.tap(find.text(target.selector).hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('在 Agent 中引用').hitTestable());
+    await tester.pumpAndSettle();
+    expect(agent.project?.target, same(target));
+    expect(agent.selectedSessions, isEmpty);
+    expect(controller.text, '请检查');
+    expect(controller.selection.extentOffset, controller.text.length);
+    expect(find.byKey(const ValueKey('agent-mention-popover')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -1976,7 +2252,7 @@ ss -lntp
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('远端代码开发入口在英文窄栏可用，关闭开关时收起专用选择器', (tester) async {
+  testWidgets('英文窄栏的加号菜单在关闭远端开发后只保留会话分组', (tester) async {
     final capture = await pump(tester, size: const Size(800, 600));
     final settings = Get.find<SettingsController>();
     unawaited(Get.updateLocale(const Locale('en', 'US')));
@@ -2000,12 +2276,20 @@ ss -lntp
     await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
     await tester.pumpAndSettle();
     await captureWidget(tester, capture, 'agent-remote-code-en');
-    expect(find.text('Select SSH terminal').hitTestable(), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('agent-pick-ssh')));
+    expect(find.text('Select SSH terminal'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
     await pumpModelOptions(tester);
-    expect(find.text('SSH terminals'), findsOneWidget);
+    expect(find.text('Remote projects'), findsOneWidget);
+    expect(find.text('Manage projects').hitTestable(), findsOneWidget);
+    final session = find.byKey(const ValueKey('agent-mention-ssh'));
+    expect(session.hitTestable(), findsOneWidget);
     await settings.setExperimentalRemoteCode(false);
     await pumpModelOptions(tester);
+    expect(find.text('Remote projects'), findsNothing);
+    expect(find.text('Manage projects'), findsNothing);
+    expect(session.hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('agent-mention-popover')), findsNothing);
     expect(find.byKey(const ValueKey('agent-remote-code')), findsNothing);
     expect(tester.takeException(), isNull);
@@ -2234,6 +2518,11 @@ ss -lntp
       expect(focus.hasFocus, isTrue);
     }
 
+    await type('连接 user@alpha.example');
+    expect(popover, findsNothing);
+    await type('请查看@alpha');
+    expect(alpha, findsOneWidget);
+    expect(beta, findsNothing);
     await type('@');
     expect(alpha, findsOneWidget);
     expect(beta, findsOneWidget);
@@ -2714,6 +3003,7 @@ ss -lntp
     ) async {
       const path = '/etc/nginx/example.conf';
       final next = Completer<Response<dynamic>>();
+      final review = Completer<Response<dynamic>>();
       var calls = 0;
       Map<String, Object> tool(String name, Map<String, Object> arguments) => {
         'id': name,
@@ -2726,12 +3016,13 @@ ss -lntp
             '',
             calls: [
               tool('exec_ssh_command', {
-                'command': 'df -h',
+                'command': 'du -sh /srv/* 2>/dev/null | head -n 5',
                 'purpose': 'Inspect disk usage',
               }),
             ],
           ),
-          2 => next.future,
+          2 => review.future,
+          3 => next.future,
           _ => openAiReply('Verified'),
         },
       );
@@ -2770,7 +3061,23 @@ ss -lntp
         referencedSessions: [session],
       );
       await tester.pump();
+      await tester.pump();
+      expect(ssh.execs, isEmpty);
+      expect(agent.waitingForApproval.value, isFalse);
+      expect(
+        find.text(
+          english ? 'Checking whether the command is read-only' : '正在复核命令是否只读',
+        ),
+        findsOneWidget,
+      );
+      review.complete(openAiReply('READ_ONLY'));
+      await tester.pump();
+      await tester.pump();
       expect(ssh.execs, hasLength(1));
+      expect(
+        find.text(english ? 'Read-only · Model reviewed' : '模型复核只读'),
+        findsOneWidget,
+      );
       final exec = ssh.execs.single;
       exec.emit(
         const SshExecEvent(
@@ -2892,10 +3199,26 @@ ss -lntp
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final (label, initial, edited, confirm) in [
-    ('普通单行修改后一键批准', 'df -h', 'df -i', false),
-    ('高风险命令需要二次确认', 'sudo -n rm -r -f /tmp/test', null, true),
-    ('改为多行需要二次确认', 'df -h', 'df -h\nls', true),
+  for (final (label, initial, edits, confirm) in [
+    ('普通单行修改后一键批准', 'df -h', [('df -i', '只读检查')], false),
+    (
+      '编辑巡检命令时实时更新风险标签',
+      'df -h',
+      [
+        ('systemctl --failed --no-legend', '只读检查'),
+        ('journalctl -p err -b -n 20 --no-pager', '只读检查'),
+        ('ps -o pid,ppid,rss,etime,comm -p 1244293,3463660,3886887', '只读检查'),
+        ('docker system prune', '变更操作'),
+        ('docker system df && docker system prune', '变更操作'),
+        ('docker system df > /tmp/result', '变更操作'),
+        ('custom-inspect --status', '未确认只读'),
+        ('systemctl stop sshd', '高风险命令'),
+        ('docker system df', '只读检查'),
+      ],
+      false,
+    ),
+    ('高风险命令需要二次确认', 'sudo -n rm -r -f /tmp/test', <(String, String)>[], true),
+    ('改为多行需要二次确认', 'df -h', [('df -h\nls', '多行命令')], true),
   ]) {
     testWidgets('Agent：$label，发送到固定 SSH 终端', (tester) async {
       var count = 0;
@@ -2954,7 +3277,7 @@ ss -lntp
       await tester.tap(find.byKey(const ValueKey('agent-send')));
       await tester.pumpAndSettle();
       expect(written, isEmpty);
-      if (edited != null) {
+      if (edits.isNotEmpty) {
         final edit = find.byKey(const ValueKey('agent-command-edit'));
         await tester.ensureVisible(edit);
         await tester.tap(edit);
@@ -2966,8 +3289,19 @@ ss -lntp
         expect(editable.smartDashesType, SmartDashesType.disabled);
         expect(editable.smartQuotesType, SmartQuotesType.disabled);
         expect(editable.style.fontFamily, 'Cascadia Mono');
-        await tester.enterText(input, edited);
-        await tester.pumpAndSettle();
+        for (final (script, badge) in edits) {
+          await tester.enterText(input, script);
+          await tester.pumpAndSettle();
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('agent-command-risk-badge')),
+              matching: find.text(badge),
+            ),
+            findsOneWidget,
+            reason: script,
+          );
+          expect(written, isEmpty);
+        }
       }
       final send = find.byKey(const ValueKey('agent-command-send'));
       final confirmButton = find.byKey(const ValueKey('agent-confirm-command'));
@@ -2988,7 +3322,7 @@ ss -lntp
       } else {
         expect(confirmButton, findsNothing);
       }
-      final actualCommand = edited ?? initial;
+      final actualCommand = edits.lastOrNull?.$1 ?? initial;
       expect(written, ['${actualCommand.replaceAll('\n', '\r')}\r']);
       expect(
         jsonEncode(connect.requests.last.body),

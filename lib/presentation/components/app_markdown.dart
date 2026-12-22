@@ -20,11 +20,13 @@ const _codeFallback = [
 class AppMarkdown extends StatefulWidget {
   const AppMarkdown(
     this.text, {
+    this.streaming = false,
     this.onInsertToTerminal,
     this.defaultCodeLabel = '代码',
     super.key,
   });
   final String text;
+  final bool streaming;
   final ValueChanged<String>? onInsertToTerminal;
   final String defaultCodeLabel;
 
@@ -49,12 +51,17 @@ class _AppMarkdownState extends State<AppMarkdown> {
   @override
   void didUpdateWidget(covariant AppMarkdown oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) _parse();
+    if (oldWidget.text != widget.text) {
+      _parse();
+    } else if (oldWidget.streaming && !widget.streaming) {
+      _cacheDocument();
+    }
   }
 
   void _parse() {
     final text = widget.text;
-    if (_documents.remove(text) case final cached?) {
+    final cached = widget.streaming ? null : _documents.remove(text);
+    if (cached != null) {
       _documents[text] = cached;
       _nodes = cached;
       return;
@@ -67,7 +74,13 @@ class _AppMarkdownState extends State<AppMarkdown> {
         encodeHtml: false,
       ).parse(text),
     );
-    if (text.length > _maxDocumentUnits) return;
+    if (!widget.streaming) _cacheDocument();
+  }
+
+  // 流式中间版本不占用历史回复的共享缓存。末次增量没有变化时复用当前语法树。
+  void _cacheDocument() {
+    final text = widget.text;
+    if (text.length > _maxDocumentUnits || _documents.containsKey(text)) return;
     _documents[text] = _nodes;
     _cachedUnits += text.length;
     while (_documents.length > _maxDocuments || _cachedUnits > _maxCacheUnits) {
@@ -79,6 +92,7 @@ class _AppMarkdownState extends State<AppMarkdown> {
 
   @override
   Widget build(BuildContext context) => AppSelectableRegion(
+    preserveSelectionOnUpdate: widget.streaming,
     child: _MarkdownRenderer(
       context,
       onInsertToTerminal: widget.onInsertToTerminal,

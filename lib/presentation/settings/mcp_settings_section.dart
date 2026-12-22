@@ -5,11 +5,9 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/mcp/mcp_server_controller.dart';
 import '../../domain/mcp/mcp_models.dart';
-import '../components/app_icon.dart';
 import '../components/app_select_field.dart';
 import '../components/mcp_command_config.dart';
 import '../navigation/app_notice.dart';
-import '../theme/app_theme.dart';
 
 class McpSettingsSection extends StatefulWidget {
   const McpSettingsSection({super.key});
@@ -20,7 +18,6 @@ class McpSettingsSection extends StatefulWidget {
 
 class _McpSettingsSectionState extends State<McpSettingsSection> {
   late final McpServerController _mcp = Get.find<McpServerController>();
-  bool _auditExpanded = false;
 
   Future<void> _changeAccessMode(McpAccessMode? mode) async {
     if (mode == null) return;
@@ -36,13 +33,10 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
   @override
   Widget build(BuildContext context) {
     final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
-    final surface = AppTheme.surface(context);
-    final borderColor = AppTheme.border(context);
 
     return Obx(() {
       final config = _mcp.config;
       final busy = _mcp.busy.value;
-      final logs = _mcp.auditLogs;
       final modeHint = switch (config.accessMode) {
         McpAccessMode.fullAccess =>
           '暴露巡检、按需连接、命令执行、配置编辑与回滚工具，操作审批交由外部工具处理；文件修改自动备份，始终拦截凭据文件与明文密码命令。',
@@ -54,7 +48,7 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            '运维 MCP'.tr,
+            'MCP'.tr,
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 6),
@@ -86,169 +80,8 @@ class _McpSettingsSectionState extends State<McpSettingsSection> {
           ),
           const SizedBox(height: 14),
           const McpCommandConfig(),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              GestureDetector(
-                key: const ValueKey('mcp-audit-toggle'),
-                onTap: () => setState(() => _auditExpanded = !_auditExpanded),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      AppIcon(
-                        _auditExpanded
-                            ? AppIcons.chevronDown
-                            : AppIcons.chevronRight,
-                        size: 14,
-                        color: muted,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '最近调用记录'.tr,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '(${logs.length})',
-                        style: TextStyle(fontSize: 12, color: muted),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const Spacer(),
-              if (logs.isNotEmpty)
-                shadcn.GhostButton(
-                  key: const ValueKey('mcp-audit-clear'),
-                  density: shadcn.ButtonDensity.compact,
-                  onPressed: _mcp.clearAuditLogs,
-                  child: Text('清空'.tr),
-                ),
-            ],
-          ),
-          if (_auditExpanded) ...[
-            const SizedBox(height: 8),
-            Container(
-              key: const ValueKey('mcp-audit-list'),
-              constraints: const BoxConstraints(maxHeight: 180),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: surface,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: borderColor),
-              ),
-              child: logs.isEmpty
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        '暂无外部工具调用记录'.tr,
-                        style: TextStyle(fontSize: 12, color: muted),
-                      ),
-                    )
-                  : SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < logs.length; i++) ...[
-                            if (i > 0)
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 6,
-                                ),
-                                child: Container(height: 1, color: borderColor),
-                              ),
-                            _AuditEntryRow(entry: logs[i]),
-                          ],
-                        ],
-                      ),
-                    ),
-            ),
-          ],
         ],
       );
     });
-  }
-}
-
-class _AuditEntryRow extends StatelessWidget {
-  const _AuditEntryRow({required this.entry});
-
-  final McpAuditEntry entry;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = shadcn.Theme.of(context);
-    final muted = theme.colorScheme.mutedForeground;
-    final monoStyle = theme.typography.mono;
-    final dotColor = switch (entry.status) {
-      McpAuditStatus.success => StatusColors.ready,
-      McpAuditStatus.denied => AppTheme.serverStatusWarningColor,
-      McpAuditStatus.error => StatusColors.failed,
-    };
-    final t = entry.timestamp;
-    final time =
-        '${t.hour.toString().padLeft(2, '0')}:'
-        '${t.minute.toString().padLeft(2, '0')}:'
-        '${t.second.toString().padLeft(2, '0')}';
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(
-                color: dotColor,
-                shape: BoxShape.circle,
-              ),
-            ),
-            const SizedBox(width: 6),
-            Text(
-              entry.toolName,
-              style: monoStyle.copyWith(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            if (entry.target != null) ...[
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  entry.target!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, color: muted),
-                ),
-              ),
-            ] else
-              const Spacer(),
-            const SizedBox(width: 6),
-            Text(
-              '$time · ${entry.durationMs}ms',
-              style: monoStyle.copyWith(fontSize: 10, color: muted),
-            ),
-          ],
-        ),
-        if (entry.summary.isNotEmpty) ...[
-          const SizedBox(height: 2),
-          Padding(
-            padding: const EdgeInsets.only(left: 12),
-            child: Text(
-              entry.summary,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11, color: muted),
-            ),
-          ),
-        ],
-      ],
-    );
   }
 }

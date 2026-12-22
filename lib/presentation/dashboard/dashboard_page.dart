@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/call_statistics.dart';
 import '../../application/gateways/gateway_controller.dart';
 import '../../application/hosts/host_controller.dart';
 import '../../application/identities/identity_controller.dart';
@@ -32,6 +33,7 @@ import '../theme/app_theme.dart';
 import 'dashboard_icon_well.dart';
 
 part 'dashboard_activity.dart';
+part 'dashboard_calls.dart';
 part 'dashboard_labels.dart';
 part 'dashboard_overview.dart';
 part 'dashboard_tools.dart';
@@ -129,9 +131,17 @@ class _DashboardPageState extends State<DashboardPage> {
                         spacing: wide ? 20 : 16,
                         children: [
                           Flexible(
-                            child: _Panel(
-                              key: const ValueKey('dashboard-main'),
-                              child: Obx(() => _mainColumn(rowHeight)),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              spacing: 16,
+                              children: [
+                                _Panel(
+                                  key: const ValueKey('dashboard-main'),
+                                  child: Obx(() => _mainColumn(rowHeight)),
+                                ),
+                                if (Get.isRegistered<CallStatistics>())
+                                  const _CallsPanel(),
+                              ],
                             ),
                           ),
                           SizedBox(

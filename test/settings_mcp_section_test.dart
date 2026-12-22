@@ -14,9 +14,17 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 void main() {
   String? clipboardText;
+  final captureKey = GlobalKey();
+
+  setUpAll(
+    () => loadCaptureFonts(
+      fonts: [geistSans, geistMono, lucideIcons, cascadiaMono],
+    ),
+  );
 
   setUp(() {
     clipboardText = null;
@@ -45,16 +53,25 @@ void main() {
     Get.clearTranslations();
   });
 
-  Future<void> openAiSettingsTab(WidgetTester tester) async {
-    tester.view.physicalSize = const Size(1280, 800);
+  Future<void> openAiSettingsTab(
+    WidgetTester tester, {
+    Size size = const Size(1280, 800),
+  }) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
-      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
+      RepaintBoundary(
+        key: captureKey,
+        child: PagaShellApp(
+          binding: InMemoryBinding(),
+          platform: TargetPlatform.macOS,
+        ),
+      ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(findAppIconButton('设置'));
+    await tester.tap(findAppIconButton('设置'.tr));
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
   }
@@ -67,10 +84,10 @@ void main() {
     expect(settings.experimentalRemoteCode.value, isTrue);
     expect(section, findsOneWidget);
     expect(find.text('远端代码开发'), findsOneWidget);
-    expect(find.textContaining('在 AI 助手中用 @ 引用 SSH 终端'), findsOneWidget);
+    expect(find.textContaining('输入 @ 或点击「+」可选择会话或远端项目'), findsOneWidget);
     expect(mcp.config.accessMode, McpAccessMode.readOnly);
     expect(find.textContaining('MCP 处于只读模式'), findsOneWidget);
-    expect(find.textContaining('运维 MCP 未运行'), findsNothing);
+    expect(find.textContaining('运维 MCP'), findsNothing);
     await mcp.setAccessMode(McpAccessMode.fullAccess);
     await tester.pumpAndSettle();
     expect(find.textContaining('MCP 允许外部工具读写代码'), findsOneWidget);
@@ -89,11 +106,17 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('运维 MCP 复制本机命令，没有服务开关、端口或令牌', (tester) async {
+  testWidgets('MCP 切换客户端只更新预览，点击独立复制按钮才写入当前配置', (tester) async {
     await openAiSettingsTab(tester);
     final section = find.byKey(const ValueKey('mcp-settings-section'));
     expect(section, findsOneWidget);
-    expect(find.text('运维 MCP'), findsOneWidget);
+    expect(
+      find.descendant(of: section, matching: find.text('MCP')),
+      findsOneWidget,
+    );
+    final copy = find.byKey(const ValueKey('mcp-copy-config'));
+    expect(copy, findsOneWidget);
+    expect(find.text('复制配置'), findsOneWidget);
     expect(find.textContaining('同一系统账号下的程序'), findsOneWidget);
     for (final id in [
       'mcp-enabled-switch',
@@ -114,22 +137,51 @@ void main() {
       find.byKey(const ValueKey('mcp-codex-preview')),
     );
     expect(preview.data, command.codexToml.trimRight());
-    for (final format in ['codex', 'json']) {
-      final button = find.byKey(ValueKey('mcp-copy-$format'));
+    for (final (format, expected, destination) in [
+      ('antigravity', command.stdioJson, '~/.gemini/config/mcp_config.json'),
+      (
+        'claude',
+        command.stdioJson,
+        'Claude Desktop  ·  claude_desktop_config.json',
+      ),
+      ('json', command.clientJson, 'mcpServers'),
+      ('codex', command.codexToml, '~/.codex/config.toml'),
+    ]) {
+      clipboardText = '已有剪贴板内容';
+      final button = find.byKey(ValueKey('mcp-client-$format'));
       await tester.ensureVisible(button);
       await tester.pumpAndSettle();
       await tester.tap(button);
       await tester.pumpAndSettle();
+      expect(clipboardText, '已有剪贴板内容', reason: format);
+      expect(find.textContaining('已复制'), findsNothing);
+      final preview = find.byKey(ValueKey('mcp-$format-preview'));
+      expect(tester.widget<Text>(preview).data, expected.trimRight());
       expect(
-        clipboardText,
-        format == 'codex' ? command.codexToml : command.clientJson,
+        find.descendant(of: section, matching: find.text(destination)),
+        findsOneWidget,
       );
+      if (format == 'claude') {
+        expect(find.textContaining('.mcp.json'), findsOneWidget);
+      }
+      await tester.ensureVisible(copy);
+      await tester.pumpAndSettle();
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      expect(clipboardText, expected, reason: format);
+      expect(preview, findsOneWidget);
       await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
+      if (widgetCaptureDir.isNotEmpty) {
+        await Scrollable.ensureVisible(tester.element(section), alignment: 0.5);
+        await tester.pumpAndSettle();
+        await captureWidget(tester, captureKey, 'settings-mcp-$format');
+      }
+      expect(tester.takeException(), isNull);
     }
   });
 
-  testWidgets('访问权限和调用记录独立于命令生命周期', (tester) async {
+  testWidgets('MCP 设置可修改访问权限，有调用时也不展示或清除调用记录', (tester) async {
     await openAiSettingsTab(tester);
     final mcp = Get.find<McpServerController>();
     await mcp.setAccessMode(McpAccessMode.fullAccess);
@@ -159,44 +211,87 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const ValueKey('mcp-audit-toggle')));
-    await tester.tap(find.byKey(const ValueKey('mcp-audit-toggle')));
-    await tester.pumpAndSettle();
-    expect(find.text('inspect_server_profile'), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('mcp-audit-clear')));
-    await tester.pumpAndSettle();
-    expect(mcp.auditLogs, isEmpty);
-    expect(find.text('暂无外部工具调用记录'), findsOneWidget);
+    expect(mcp.auditLogs, hasLength(1));
+    expect(find.text('最近调用记录'), findsNothing);
+    expect(find.text('inspect_server_profile'), findsNothing);
+    for (final suffix in ['toggle', 'list', 'clear']) {
+      expect(find.byKey(ValueKey('mcp-audit-$suffix')), findsNothing);
+    }
 
     await closeSettingsTab(tester);
     expect(Get.isDialogOpen, isFalse);
+    expect(mcp.auditLogs, hasLength(1));
 
     // 推进时钟让提示条的自动关闭定时器自然结束。
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
   });
 
+  testWidgets('深色窄窗口可切换和复制 Claude 配置，繁体中文内容完整', (tester) async {
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    Get.locale = AppTranslations.traditionalChineseLocale;
+    await openAiSettingsTab(tester, size: const Size(800, 600));
+    expect(find.text('Antigravity'), findsOneWidget);
+    final claude = find.text('Claude');
+    await tester.ensureVisible(claude);
+    await tester.pumpAndSettle();
+    await tester.tap(claude);
+    await tester.pumpAndSettle();
+    expect(clipboardText, isNull);
+    expect(find.byKey(const ValueKey('mcp-claude-preview')), findsOneWidget);
+    final copy = find.text('複製設定');
+    await tester.ensureVisible(copy);
+    await tester.pumpAndSettle();
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(
+      clipboardText,
+      McpCommand.operations(Platform.resolvedExecutable).stdioJson,
+    );
+    expect(
+      find.text('已複製 Claude 設定，可用於 Claude Code 和 Claude Desktop'),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    final preview = find.byKey(const ValueKey('mcp-claude-preview'));
+    await Scrollable.ensureVisible(tester.element(preview), alignment: 1);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, captureKey, 'settings-mcp-compact');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('英文界面下本地 MCP 设置文案完整翻译', (tester) async {
     Get.locale = AppTranslations.englishLocale;
-    await tester.pumpWidget(
-      PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(findAppIconButton('Settings'));
-    await tester.pumpAndSettle();
-    await tapSettingsNav(tester, SettingsTab.ai);
+    await openAiSettingsTab(tester, size: const Size(800, 600));
 
-    expect(find.text('Operations MCP'), findsOneWidget);
+    expect(find.text('MCP'), findsOneWidget);
+    expect(find.textContaining('Operations MCP'), findsNothing);
     expect(
       find.textContaining('Any program running under your OS account'),
       findsOneWidget,
     );
-    expect(find.text('Copy Codex Config'), findsOneWidget);
-    expect(find.text('Copy MCP JSON'), findsOneWidget);
-    expect(find.text('Recent Tool Calls'), findsOneWidget);
+    for (final label in ['Codex', 'Antigravity', 'Claude', 'MCP JSON']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    final copy = find.text('Copy Config');
+    expect(copy, findsOneWidget);
+    expect(find.text('Recent Tool Calls'), findsNothing);
     expect(find.text('Remote code development'), findsOneWidget);
     expect(find.text('Experimental settings'), findsOneWidget);
+    await Scrollable.ensureVisible(tester.element(copy), alignment: 0.65);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, captureKey, 'settings-mcp-en');
+    expect(clipboardText, isNull);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(
+      clipboardText,
+      McpCommand.operations(Platform.resolvedExecutable).codexToml,
+    );
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 }

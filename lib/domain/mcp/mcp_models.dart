@@ -63,11 +63,21 @@ class McpCommand {
       'command = ${jsonEncode(executable)}\n'
       'args = ${jsonEncode(arguments)}\n';
 
-  String get clientJson => const JsonEncoder.withIndent('  ').convert({
-    'mcpServers': {
-      name: {'type': 'stdio', 'command': executable, 'args': arguments},
-    },
-  });
+  String get clientJson => _json(includeType: true);
+
+  /// Antigravity 和 Claude 根据 command 识别本机 stdio 服务。
+  String get stdioJson => _json(includeType: false);
+
+  String _json({required bool includeType}) =>
+      const JsonEncoder.withIndent('  ').convert({
+        'mcpServers': {
+          name: {
+            if (includeType) 'type': 'stdio',
+            'command': executable,
+            'args': arguments,
+          },
+        },
+      });
 }
 
 enum McpAuditStatus { success, denied, error }

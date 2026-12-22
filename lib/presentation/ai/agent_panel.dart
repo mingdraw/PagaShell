@@ -677,7 +677,10 @@ class AgentPanelState extends State<AgentPanel> {
         final confirmed = await AppNavigation.dialog<bool>(
           AppDialog(
             title: Text('启用完全访问？'.tr),
-            content: Text('已识别的只读检查可直接发送到引用的 SSH 终端。文件变更和其他命令仍需批准。'.tr),
+            content: Text(
+              '本地白名单内的只读命令可直接在引用的 SSH 终端运行。本地无法判断的命令会交给当前模型复核，可能产生费用。模型确认只读后在后台执行，变更仍需批准。'
+                  .tr,
+            ),
             actions: [
               shadcn.OutlineButton(
                 onPressed: () => AppNavigation.closeDialog(result: false),
@@ -710,9 +713,9 @@ class AgentPanelState extends State<AgentPanel> {
         key: const ValueKey('agent-access-select'),
         semanticLabel: label,
         tooltip: isFull
-            ? '完全访问模式：允许自动在终端运行已识别的只读检查'.tr
+            ? '本地白名单内的只读命令可在终端运行，模型确认只读的命令在后台运行。'.tr
             : isReadOnly
-            ? '只读自动：巡检可自动运行，变更需要批准'.tr
+            ? '本地无法判断的命令会交给当前模型复核，可能产生费用。确认只读后自动在后台执行，变更仍需批准。'.tr
             : label,
         density: shadcn.ButtonDensity.compact,
         onPressed: !_agent.modesLoaded
@@ -1243,13 +1246,14 @@ class _AgentReply extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 4),
-          AgentStreamingText(
+          AgentMessageBody(
+            text,
             key: const ValueKey('agent-reply-body'),
-            text: text,
             streaming: state == AgentRequestState.running,
-            style: const TextStyle(fontSize: 13, height: 1.65),
-            buildFinal: (text) =>
-                AgentMessageBody(text, onInsertToTerminal: onInsertToTerminal),
+            // 可以查看和复制正在输出的代码，但不能把未完成的命令填入终端。
+            onInsertToTerminal: state == AgentRequestState.running
+                ? null
+                : onInsertToTerminal,
           ),
         ],
       ),

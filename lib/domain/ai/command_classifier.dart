@@ -1,4 +1,7 @@
-enum AgentCommandRisk { readOnly, mutating, highRisk }
+part 'agent_read_only_review.dart';
+part 'agent_system_diagnostics.dart';
+
+enum AgentCommandRisk { readOnly, mutating, highRisk, unverified }
 
 final _highRisk = RegExp(
   r'\b(?:rm|mkfs(?:\.[\w-]+)?|dd|wipefs|fdisk|parted|reboot|shutdown|'

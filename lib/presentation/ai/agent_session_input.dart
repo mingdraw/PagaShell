@@ -8,12 +8,12 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
 import '../../application/session/session.dart';
+import '../../domain/projects/code_project.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
 import '../projects/project_center.dart';
-import '../theme/app_theme.dart';
 import 'agent_input_controller.dart';
 
 typedef _MentionOption = ({
@@ -23,7 +23,22 @@ typedef _MentionOption = ({
   bool selected,
 });
 
-/// @ 和 + 共用按来源分组的弹层；连接句柄只由用户选择，保留输入焦点。
+class _ContextOptions {
+  const _ContextOptions({
+    this.sessions = const [],
+    this.projects,
+    this.searchedProjects = false,
+  });
+
+  final List<_MentionOption> sessions;
+  // null 隐藏项目分组，空列表仍提供项目管理入口。
+  final List<CodeProject>? projects;
+  final bool searchedProjects;
+
+  int get count => sessions.length + (projects?.length ?? 0);
+}
+
+/// 输入 @ 或点击 +，在同一弹层中选择会话或远端项目。
 class AgentSessionInput extends StatefulWidget {
   const AgentSessionInput({
     required this.agent,
@@ -48,17 +63,18 @@ class AgentSessionInput extends StatefulWidget {
 
 class _AgentSessionInputState extends State<AgentSessionInput> {
   static final _mentionPattern = RegExp(r'@([^\r\n@]*)$');
-  static final _whitespacePattern = RegExp(r'\s');
+  // 支持「请检查@项目」，普通邮箱和 SSH 登录地址中的 @ 不唤起候选。
+  static final _mentionBoundary = RegExp(r'[\s\u3400-\u9fff，。！？、；：（【「『]');
   static final _termsPattern = RegExp(r'\s+');
 
   final _popover = shadcn.OverlayController();
-  final _options = ValueNotifier<List<_MentionOption>>(const []);
+  final _options = ValueNotifier(const _ContextOptions());
   final _scroll = ScrollController(keepScrollOffset: false);
+  final _projectScroll = ScrollController(keepScrollOffset: false);
   final _highlight = ValueNotifier<int>(-1);
   TextEditingValue? _lastValue;
-  int? _dismissedMentionStart;
+  ({int start, String? untilEdited})? _dismissedQuery;
   TextEditingValue? _buttonRequest;
-  bool _sshOnly = false;
   List<Object?> _lastOptions = [];
   int _revision = 0;
   late Worker _referencesWorker;
@@ -85,9 +101,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
 
   void _referencesChanged() {
     final value = widget.controller.value;
-    if (_dismissedMentionStart != null &&
-        _query(value)?.start != _dismissedMentionStart) {
-      _dismissedMentionStart = null;
+    final dismissed = _dismissedQuery;
+    if (dismissed != null &&
+        (_query(value)?.start != dismissed.start ||
+            (dismissed.untilEdited != null &&
+                value.text != dismissed.untilEdited))) {
+      _dismissedQuery = null;
     }
     widget.agent.setReferencedSessions(widget.controller.sessions);
   }
@@ -115,6 +134,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     _popover.dispose();
     _options.dispose();
     _scroll.dispose();
+    _projectScroll.dispose();
     _highlight.dispose();
     super.dispose();
   }
@@ -135,7 +155,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
         // 已选引用后的空格和普通文本不继续当作搜索词。
         widget.controller.containsMentionAt(match.start + 1) ||
         (match.start > 0 &&
-            !_whitespacePattern.hasMatch(value.text[match.start - 1]))) {
+            !_mentionBoundary.hasMatch(value.text[match.start - 1]))) {
       return null;
     }
     return (
@@ -154,7 +174,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   bool _requestedByButton(TextEditingValue value) =>
       _buttonRequest == value && !_composing(value);
 
-  void _openMentions({bool sshOnly = false}) {
+  void _openMentions() {
     if (_composing(widget.controller.value)) return;
     if (!widget.controller.selection.isValid) {
       widget.controller.selection = TextSelection.collapsed(
@@ -162,28 +182,34 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
       );
     }
     widget.focusNode.requestFocus();
-    if (_popover.hasOpenOverlay) return;
+    if (_popover.hasOpenOverlay &&
+        _requestedByButton(widget.controller.value)) {
+      _dismissPopover();
+      return;
+    }
     setState(() {
+      // Esc 或取消项目确认后草稿可以完全相同，重新打开仍需同步候选和高亮。
+      _lastValue = null;
       // 每次点击保留独立快照，旧弹层的关闭回调不清除新的打开请求。
       _buttonRequest = widget.controller.value.copyWith();
-      _sshOnly = sshOnly;
-      _dismissedMentionStart = null;
+      _dismissedQuery = null;
     });
   }
 
-  void _dismissPopover() {
+  void _dismissPopover({bool untilEdited = false}) {
     final value = widget.controller.value;
     _buttonRequest = null;
-    _dismissedMentionStart = _query(value)?.start;
+    final query = _query(value);
+    _dismissedQuery = query == null
+        ? null
+        : (start: query.start, untilEdited: untilEdited ? value.text : null);
     _popover.close();
   }
 
   void _syncPopover() {
     final value = widget.controller.value;
     final query = _query(value);
-    if (_requestedByButton(value) &&
-        _sshOnly &&
-        !widget.agent.remoteCodeEnabled) {
+    if (widget.agent.project != null) {
       _dismissPopover();
       return;
     }
@@ -192,8 +218,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     }
     if (!widget.focusNode.hasFocus ||
         (query == null && !_requestedByButton(value)) ||
-        (_dismissedMentionStart != null &&
-            query?.start == _dismissedMentionStart)) {
+        (_dismissedQuery != null && query?.start == _dismissedQuery!.start)) {
       _popover.close();
       return;
     }
@@ -203,11 +228,13 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
       _popover
           .show<void>(
             context,
-            const shadcn.PopoverConfiguration(
+            shadcn.PopoverConfiguration(
+              modal: false,
+              regionGroupId: _popover,
               widthConstraint: shadcn.PopoverConstraint.flexible,
               anchorAlignment: Alignment.topLeft,
               alignment: Alignment.bottomLeft,
-              offset: Offset(0, -6),
+              offset: const Offset(0, -6),
               dismissBackdropFocus: false,
             ),
             adaptive: false,
@@ -226,10 +253,9 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   void _chooseSession(_MentionOption option) {
     final value = widget.controller.value;
     final query = _query(value);
-    final sshOnly = _requestedByButton(value) && _sshOnly;
     if (_composing(value) ||
         (query == null && !_requestedByButton(value)) ||
-        (sshOnly && !widget.agent.supportsRemoteCode(option.session)) ||
+        _lastValue != value ||
         !widget.agent.canReferenceSession(option.session)) {
       return;
     }
@@ -238,34 +264,64 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     final selection = value.selection.isValid
         ? value.selection
         : TextSelection.collapsed(offset: value.text.length);
-    // 远端开发入口为整条草稿选择终端，不覆盖用户正在编辑的选区。
-    final prepend = sshOnly && query == null;
     widget.controller.insertSession(
       option.session,
       option.reference,
-      prepend
-          ? const TextRange.collapsed(0)
-          : query == null
+      query == null
           ? TextRange(start: selection.start, end: selection.end)
           : TextRange(start: query.start, end: query.end),
     );
-    if (prepend && value.text.isNotEmpty) {
-      widget.controller.selection = TextSelection.collapsed(
-        offset: widget.controller.text.length,
-      );
-    }
     widget.focusNode.requestFocus();
+  }
+
+  void _chooseProject(CodeProject project) {
+    final workspace = widget.agent.projects;
+    final value = widget.controller.value;
+    final query = _query(value);
+    if (_composing(value) ||
+        (query == null && !_requestedByButton(value)) ||
+        _lastValue != value ||
+        widget.agent.project != null ||
+        workspace == null ||
+        !workspace.enabled.value ||
+        !workspace.projects.contains(project)) {
+      return;
+    }
+    // @ 选择项目时仅移除查询。已绑定 SSH 的草稿不跨会话带入项目。
+    final draft = query != null && widget.controller.mentions.isEmpty
+        ? value.replaced(TextRange(start: query.start, end: query.end), '')
+        : null;
+    _dismissPopover(untilEdited: true);
+    unawaited(
+      referenceProjectInAgent(
+        context,
+        workspace,
+        project,
+        restoreDraft: draft == null || draft.text.trim().isEmpty
+            ? null
+            : () {
+                widget.controller.value = draft;
+                widget.focusNode.requestFocus();
+              },
+      ),
+    );
   }
 
   void _accept() {
     final options = _options.value;
-    if (options.isEmpty) return;
-    _chooseSession(options[_highlight.value.clamp(0, options.length - 1)]);
+    if (options.count == 0) return;
+    final index = _highlight.value.clamp(0, options.count - 1);
+    if (index < options.sessions.length) {
+      _chooseSession(options.sessions[index]);
+    } else {
+      _chooseProject(options.projects![index - options.sessions.length]);
+    }
   }
 
   void _enter() {
     if (_composing(widget.controller.value)) return;
-    if (_popover.hasOpenOverlay && _options.value.isNotEmpty) {
+    if (_popover.hasOpenOverlay &&
+        (_options.value.count > 0 || _buttonRequest != null)) {
       _accept();
     } else {
       _popover.close();
@@ -285,12 +341,17 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   }
 
   void _navigate(int direction) {
-    final count = _options.value.length;
-    if (count == 0) return;
-    final index = (_highlight.value + direction) % count;
-    _highlight.value = index;
+    final options = _options.value;
+    if (options.count == 0) return;
+    final selected = (_highlight.value + direction) % options.count;
+    _highlight.value = selected;
+    final sessions = options.sessions.length;
+    final isProject = selected >= sessions;
+    final index = isProject ? selected - sessions : selected;
+    final count = isProject ? options.projects!.length : sessions;
+    final scroll = isProject ? _projectScroll : _scroll;
     // 首尾循环时目标行还没挂载。列表用样例测量等高行，按实际滚动范围定位。
-    for (final position in _scroll.positions) {
+    for (final position in scroll.positions) {
       if (!position.hasContentDimensions || position.maxScrollExtent <= 0) {
         continue;
       }
@@ -313,19 +374,163 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
       child: shadcn.SurfaceCard(
         key: const ValueKey('agent-mention-popover'),
         theme: const shadcn.CardTheme(padding: EdgeInsets.all(6)),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 240),
-          child: ValueListenableBuilder(
-            valueListenable: _options,
-            builder: (context, options, _) => Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  key: const ValueKey('agent-mention-group-sessions'),
-                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
-                  child: Text(
-                    (_buttonRequest != null && _sshOnly ? 'SSH 终端' : '会话').tr,
+        child: ValueListenableBuilder(
+          valueListenable: _options,
+          builder: (context, options, _) {
+            final heading = TextStyle(
+              fontSize: 11,
+              color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+            );
+            final projects = options.projects;
+            final showSessions = options.sessions.isNotEmpty;
+            return ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: projects == null ? 240 : 300,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (showSessions)
+                    Padding(
+                      key: const ValueKey('agent-mention-group-sessions'),
+                      padding: const EdgeInsets.fromLTRB(8, 4, 8, 6),
+                      child: Text('会话'.tr, style: heading),
+                    ),
+                  if (options.count == 0)
+                    Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: Text(
+                        (options.searchedProjects ? '没有匹配的会话或项目' : '没有匹配的会话')
+                            .tr,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    )
+                  else if (showSessions)
+                    _groupList(
+                      items: options.sessions,
+                      scroll: _scroll,
+                      total: options.count,
+                      tooltip: (option) =>
+                          '${option.label}\n${option.session.host.address}',
+                      button: _button,
+                    ),
+                  if (projects != null) ...[
+                    if (showSessions)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 4),
+                        child: shadcn.Divider(),
+                      ),
+                    Padding(
+                      key: const ValueKey('agent-mention-group-projects'),
+                      padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
+                      child: Row(
+                        children: [
+                          Expanded(child: Text('远端项目'.tr, style: heading)),
+                          AppIconButton.text(
+                            key: const ValueKey('agent-manage-projects'),
+                            density: shadcn.ButtonDensity.compact,
+                            semanticLabel: '管理项目'.tr,
+                            icon: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '管理项目'.tr,
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                const AppIcon(AppIcons.chevronRight, size: 12),
+                              ],
+                            ),
+                            onPressed: () {
+                              _dismissPopover();
+                              openProjectCenter();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (projects.isNotEmpty)
+                      _groupList(
+                        items: projects,
+                        scroll: _projectScroll,
+                        start: options.sessions.length,
+                        total: options.count,
+                        tooltip: (project) =>
+                            '${project.name}\n${project.address} · ${project.selector}',
+                        button: _projectButton,
+                      ),
+                  ],
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    ),
+  );
+
+  // 两组独立滚动，长会话列表不会把项目挤出弹层。键盘高亮共用连续序号。
+  Widget _groupList<T>({
+    required List<T> items,
+    required ScrollController scroll,
+    required int total,
+    required String Function(T) tooltip,
+    required Widget Function(T?, bool) button,
+    int start = 0,
+  }) => Flexible(
+    child: ExcludeFocus(
+      child: ListView.builder(
+        key: ObjectKey(items),
+        controller: scroll,
+        shrinkWrap: true,
+        padding: EdgeInsets.zero,
+        prototypeItem: button(null, false),
+        itemCount: items.length,
+        itemBuilder: (context, index) {
+          final item = items[index];
+          return shadcn.Tooltip(
+            tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip(item))),
+            child: MouseRegion(
+              onEnter: (_) => _highlight.value = start + index,
+              child: AppIndexedSelection(
+                selection: _highlight,
+                index: start + index,
+                itemCount: total,
+                builder: (context, highlighted) => button(item, highlighted),
+              ),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+
+  Widget _projectButton(CodeProject? project, bool highlighted) =>
+      shadcn.SelectedButton(
+        key: project == null
+            ? null
+            : ValueKey('agent-mention-project-${project.id}'),
+        value: highlighted,
+        alignment: Alignment.centerLeft,
+        onChanged: project == null ? null : (_) => _chooseProject(project),
+        child: Row(
+          children: [
+            const AppIcon(AppIcons.folderOpen, size: 15),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    project?.name ?? ' ',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    project?.selector ?? ' ',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11,
                       color: shadcn.Theme.of(context)
@@ -333,52 +538,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                           .mutedForeground,
                     ),
                   ),
-                ),
-                if (options.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: Text(
-                      '没有匹配的会话'.tr,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  )
-                else
-                  Flexible(
-                    child: ExcludeFocus(
-                      child: ListView.builder(
-                        key: ObjectKey(options),
-                        controller: _scroll,
-                        shrinkWrap: true,
-                        padding: EdgeInsets.zero,
-                        prototypeItem: _button(null, false),
-                        itemCount: options.length,
-                        itemBuilder: (context, index) =>
-                            _option(options[index], index, options.length),
-                      ),
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
+          ],
         ),
-      ),
-    ),
-  );
-
-  Widget _option(_MentionOption option, int index, int count) => shadcn.Tooltip(
-    tooltip: (_) => shadcn.TooltipContainer(
-      child: Text('${option.label}\n${option.session.host.address}'),
-    ),
-    child: MouseRegion(
-      onEnter: (_) => _highlight.value = index,
-      child: AppIndexedSelection(
-        selection: _highlight,
-        index: index,
-        itemCount: count,
-        builder: (context, highlighted) => _button(option, highlighted),
-      ),
-    ),
-  );
+      );
 
   Widget _button(_MentionOption? option, bool highlighted) =>
       shadcn.SelectedButton(
@@ -414,13 +579,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   List<_MentionOption> _search(
     List<Session> sessions,
     Set<String> selected,
-    String query, {
-    required bool sshOnly,
-  }) {
-    final terms = query
-        .split(_termsPattern)
-        .where((term) => term.isNotEmpty)
-        .toList();
+    List<String> terms,
+  ) {
     final titles = <String, int>{}, counts = <String, int>{};
     final matches = <(Session, String, int)>[];
     final desktop = '远程桌面'.tr;
@@ -432,7 +592,6 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
           '$title · ${session.kind == SessionKind.remoteDesktop ? desktop : terminal}';
       titles[title] = (titles[title] ?? 0) + 1;
       final ordinal = counts[label] = (counts[label] ?? 0) + 1;
-      if (sshOnly && !widget.agent.supportsRemoteCode(session)) continue;
       if (terms.isEmpty ||
           terms.every(
             '$title ${session.host.address}'.toLowerCase().contains,
@@ -452,236 +611,184 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
     }).toList();
   }
 
-  Widget _remoteCodeHeader(BuildContext context, TextEditingValue value) {
-    final agent = widget.agent;
-    final count = agent.selectedSessions.where(agent.supportsRemoteCode).length;
-    final ready = count > 0;
-    final available = ready || agent.hasRemoteCodeSession;
-    final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
-    final color = ready ? AppTheme.agentMentionForeground(context) : muted;
-    return Padding(
-      key: const ValueKey('agent-remote-code'),
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 6,
-        runSpacing: 4,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            spacing: 6,
-            children: [
-              AppIcon(AppIcons.code, size: 15, color: color),
-              Flexible(
-                child: Text(
-                  '远端开发'.tr,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                    color: color,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (ready || !available)
-            Text(
-              ready
-                  ? '已引用 @count 个 SSH 终端'.trParams({'count': '$count'})
-                  : '请先连接 SSH'.tr,
-              style: TextStyle(fontSize: 11, color: color),
-            )
-          else
-            AppIconButton.text(
-              key: const ValueKey('agent-pick-ssh'),
-              density: shadcn.ButtonDensity.compact,
-              semanticLabel: '引用 SSH 终端'.tr,
-              icon: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 2,
+  @override
+  Widget build(
+    BuildContext context,
+  ) => ValueListenableBuilder<TextEditingValue>(
+    valueListenable: widget.controller,
+    builder: (context, value, _) => Obx(() {
+      final agent = widget.agent;
+      final project = agent.project;
+      final query = project == null ? _query(value) : null;
+      final byButton = project == null && _requestedByButton(value);
+      final workspace = agent.projects;
+      final projectsEnabled = workspace != null && workspace.enabled.value;
+      final projects = (byButton || query != null) && projectsEnabled
+          ? workspace.projects.toList()
+          : null;
+      final selected = agent.selectedSessions();
+      final sessions = query == null && !byButton
+          ? const <Session>[]
+          : agent.selectableSessions;
+      final identities = <Object?>[
+        query,
+        byButton,
+        if (projects != null) ...[
+          '远端项目'.tr,
+          for (final target in projects) ObjectKey(target),
+        ],
+        // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
+        for (final session in sessions) ObjectKey(session),
+        for (final session in selected) session.id,
+        '会话'.tr,
+      ];
+      if (_lastValue != value || !listEquals(_lastOptions, identities)) {
+        _lastValue = value;
+        _lastOptions = identities;
+        final revision = ++_revision;
+        final terms = byButton || query == null || query.query.isEmpty
+            ? const <String>[]
+            : query.query.split(_termsPattern);
+        final matches = sessions.isEmpty
+            ? const <_MentionOption>[]
+            : _search(sessions, {
+                for (final session in selected) session.id,
+              }, terms);
+        final filtered = terms.isEmpty
+            ? projects
+            : projects?.where((target) {
+                final text =
+                    '${target.name} ${target.selector} ${target.address}'
+                        .toLowerCase();
+                return terms.every(text.contains);
+              }).toList();
+        // 输入关键词后只显示有匹配项的分组，空查询保留「管理项目」。
+        final hideEmpty = terms.isNotEmpty && filtered?.isEmpty == true;
+        final options = _ContextOptions(
+          sessions: matches,
+          projects: hideEmpty ? null : filtered,
+          searchedProjects: projects?.isNotEmpty == true,
+        );
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || revision != _revision) return;
+          _highlight.value = options.count == 0 ? -1 : 0;
+          _options.value = options;
+          _syncPopover();
+        });
+      }
+      final header = project == null
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
                 children: [
-                  Flexible(
+                  const AppIcon(AppIcons.code, size: 14),
+                  const SizedBox(width: 6),
+                  Expanded(
                     child: Text(
-                      '引用 SSH 终端'.tr,
-                      style: const TextStyle(fontSize: 11),
+                      '临时项目对话 · @name'.trParams({'name': project.target.name}),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
                     ),
                   ),
-                  const AppIcon(AppIcons.chevronDown, size: 13),
+                  AppIconButton.text(
+                    key: const ValueKey('agent-exit-project'),
+                    semanticLabel: '退出并清空临时对话'.tr,
+                    tooltip: '退出并清空临时对话'.tr,
+                    icon: const AppIcon(AppIcons.x, size: 13),
+                    onPressed: agent.busy.value
+                        ? null
+                        : () => agent.selectProject(null),
+                  ),
                 ],
               ),
-              onPressed: _composing(value)
-                  ? null
-                  : () => _openMentions(sshOnly: true),
-            ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      ValueListenableBuilder<TextEditingValue>(
-        valueListenable: widget.controller,
-        builder: (context, value, _) => Obx(() {
-          final agent = widget.agent;
-          final project = agent.project;
-          final query = project == null ? _query(value) : null;
-          final byButton = project == null && _requestedByButton(value);
-          final remoteCode = project == null && agent.remoteCodeEnabled;
-          final sshOnly = byButton && _sshOnly;
-          final selected = agent.selectedSessions();
-          final sessions = query == null && !byButton
-              ? const <Session>[]
-              : agent.selectableSessions;
-          final identities = <Object?>[
-            query,
-            byButton,
-            sshOnly,
-            if (sshOnly) remoteCode,
-            // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
-            for (final session in sessions) ObjectKey(session),
-            for (final session in selected) session.id,
-            '会话'.tr,
-          ];
-          if (_lastValue != value || !listEquals(_lastOptions, identities)) {
-            _lastValue = value;
-            _lastOptions = identities;
-            final revision = ++_revision;
-            final options = sessions.isEmpty
-                ? const <_MentionOption>[]
-                : _search(
-                    sessions,
-                    {for (final session in selected) session.id},
-                    query?.query ?? '',
-                    sshOnly: sshOnly,
-                  );
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || revision != _revision) return;
-              _highlight.value = options.isEmpty ? -1 : 0;
-              _options.value = options;
-              _syncPopover();
-            });
-          }
-          final header = project == null
-              ? remoteCode
-                    ? _remoteCodeHeader(context, value)
-                    : null
-              : Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Row(
-                    children: [
-                      const AppIcon(AppIcons.code, size: 14),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '临时项目对话 · @name'.trParams({
-                            'name': project.target.name,
-                          }),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                      AppIconButton.text(
-                        key: const ValueKey('agent-exit-project'),
-                        semanticLabel: '退出并清空临时对话'.tr,
-                        tooltip: '退出并清空临时对话'.tr,
-                        icon: const AppIcon(AppIcons.x, size: 13),
-                        onPressed: agent.busy.value
-                            ? null
-                            : () => agent.selectProject(null),
-                      ),
-                    ],
-                  ),
-                );
-          final showProjects = agent.projects?.enabled.value == true;
-          return ListenableBuilder(
-            listenable: _popover,
-            builder: (context, _) => CallbackShortcuts(
-              bindings: {
-                if (!_composing(value)) ...{
-                  const SingleActivator(LogicalKeyboardKey.enter): _enter,
-                  const SingleActivator(LogicalKeyboardKey.numpadEnter): _enter,
-                  const SingleActivator(LogicalKeyboardKey.enter, shift: true):
-                      _newline,
-                  const SingleActivator(
-                    LogicalKeyboardKey.numpadEnter,
-                    shift: true,
-                  ): _newline,
-                  if (_popover.hasOpenOverlay) ...{
-                    const SingleActivator(LogicalKeyboardKey.tab): _accept,
-                    const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-                        _navigate(1),
-                    const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-                        _navigate(-1),
-                    const SingleActivator(LogicalKeyboardKey.escape):
-                        _dismissPopover,
-                  },
-                },
+            );
+      return ListenableBuilder(
+        listenable: _popover,
+        builder: (context, _) => CallbackShortcuts(
+          bindings: {
+            if (!_composing(value)) ...{
+              const SingleActivator(LogicalKeyboardKey.enter): _enter,
+              const SingleActivator(LogicalKeyboardKey.numpadEnter): _enter,
+              const SingleActivator(LogicalKeyboardKey.enter, shift: true):
+                  _newline,
+              const SingleActivator(
+                LogicalKeyboardKey.numpadEnter,
+                shift: true,
+              ): _newline,
+              if (_popover.hasOpenOverlay) ...{
+                const SingleActivator(LogicalKeyboardKey.tab): _accept,
+                const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+                    _navigate(1),
+                const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+                    _navigate(-1),
+                const SingleActivator(LogicalKeyboardKey.escape):
+                    _dismissPopover,
               },
-              child: AppTextFormField(
-                key: const ValueKey('agent-input'),
-                controller: widget.controller,
-                focusNode: widget.focusNode,
-                maxLines: 4,
-                minLines: 2,
-                smartPunctuation: false,
-                decoration: AppInputDecoration(
-                  hintText: (project == null ? '输入消息，@ 选择会话…' : '输入项目开发需求…').tr,
-                  header: header,
-                  footer: Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Expanded(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              if (showProjects)
-                                AppIconButton.text(
-                                  key: const ValueKey('agent-pick-project'),
-                                  density: shadcn.ButtonDensity.compact,
-                                  semanticLabel: '引用远端项目'.tr,
-                                  tooltip: '引用远端项目'.tr,
-                                  icon: const AppIcon(AppIcons.code, size: 15),
-                                  onPressed: _composing(value)
-                                      ? null
-                                      : openProjectCenter,
-                                ),
-                              if (project == null)
-                                AppIconButton.text(
-                                  key: const ValueKey('agent-add-context'),
-                                  density: shadcn.ButtonDensity.compact,
-                                  semanticLabel: '添加上下文'.tr,
-                                  icon: const AppIcon(AppIcons.plus, size: 15),
-                                  onPressed: _composing(value)
-                                      ? null
-                                      : _openMentions,
-                                ),
-                              const SizedBox(width: 5),
-                              if (project == null)
-                                Expanded(child: widget.modeControls)
-                              else
-                                Expanded(
-                                  child: Text(
-                                    '逐次审批'.tr,
-                                    style: const TextStyle(fontSize: 11),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        widget.sendButton,
-                      ],
+            },
+          },
+          child: AppTextFormField(
+            key: const ValueKey('agent-input'),
+            controller: widget.controller,
+            focusNode: widget.focusNode,
+            maxLines: 4,
+            minLines: 2,
+            smartPunctuation: false,
+            decoration: AppInputDecoration(
+              hintText:
+                  (project != null
+                          ? '输入项目开发需求…'
+                          : projectsEnabled
+                          ? '输入消息，@ 选择会话或项目…'
+                          : '输入消息，@ 选择会话…')
+                      .tr,
+              header: header,
+              footer: Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          if (project == null)
+                            TapRegion(
+                              groupId: _popover,
+                              child: AppIconButton.text(
+                                key: const ValueKey('agent-add-context'),
+                                density: shadcn.ButtonDensity.compact,
+                                semanticLabel: '添加上下文'.tr,
+                                tooltip: '添加上下文'.tr,
+                                icon: const AppIcon(AppIcons.plus, size: 15),
+                                onPressed: _composing(value)
+                                    ? null
+                                    : _openMentions,
+                              ),
+                            ),
+                          const SizedBox(width: 5),
+                          if (project == null)
+                            Expanded(child: widget.modeControls)
+                          else
+                            Expanded(
+                              child: Text(
+                                '逐次审批'.tr,
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: 6),
+                    widget.sendButton,
+                  ],
                 ),
               ),
             ),
-          );
-        }),
+          ),
+        ),
       );
+    }),
+  );
 }

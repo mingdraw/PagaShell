@@ -55,6 +55,7 @@ import '../src/rust/api/app_password.dart' as password;
 import 'ai/agent_controller.dart';
 import 'ai/ai_settings_controller.dart';
 import 'ai/remote_code_tools.dart';
+import 'call_statistics.dart';
 import 'configuration/configuration_transfer.dart';
 import 'daemon/daemon_sync_service.dart';
 import 'folders/folder_controller.dart';
@@ -438,7 +439,7 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
-    Get.put<McpServerController>(
+    final mcp = Get.put<McpServerController>(
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
@@ -451,6 +452,7 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
+    final calls = Get.put(CallStatistics(mcp), permanent: true);
     final codeProjects = Get.put(
       CodeProjectsController(
         enabled: settings.experimentalRemoteCode,
@@ -471,6 +473,7 @@ class AppBinding extends Bindings {
     );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        onModelCall: calls.recordAgent,
         projects: codeProjects,
         remoteCode: remoteCode,
         connect: Get.find<GetConnect>(tag: 'ai'),

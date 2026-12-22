@@ -86,7 +86,7 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
         ? AgentCommandRisk.readOnly
         : command == proposal.effectiveCommand
         ? proposal.risk
-        : classifyShellCommand(command);
+        : classifyAgentCommand(command);
     _cachedValid = AgentCommandProposal.isValidCommand(command);
     return (risk: _cachedRisk, valid: _cachedValid);
   }
@@ -207,8 +207,11 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
             _Pill(
               key: const ValueKey('agent-command-risk-badge'),
               switch (risk) {
-                AgentCommandRisk.readOnly => '只读检查'.tr,
+                AgentCommandRisk.readOnly =>
+                  (proposal.modelReviewed ? '模型复核只读' : '只读检查').tr,
                 AgentCommandRisk.mutating => (multiline ? '多行命令' : '变更操作').tr,
+                AgentCommandRisk.unverified =>
+                  (multiline ? '多行命令' : '未确认只读').tr,
                 AgentCommandRisk.highRisk => '高风险命令'.tr,
               },
               icon: confirm ? AppIcons.triangleAlert : null,
