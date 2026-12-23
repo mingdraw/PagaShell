@@ -1,7 +1,6 @@
 import 'dart:async';
 
-import 'package:desktop_drop/desktop_drop.dart';
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -135,7 +134,6 @@ class _PermissionSession extends FakeSftpSession
 }
 
 void main() {
-  setUpAll(DesktopDrop.instance.init);
   tearDown(Get.reset);
 
   const host = Host(id: 'h1', name: 'web-01', hostname: '10.0.0.5');
@@ -464,9 +462,9 @@ void main() {
       tester,
       tester.getBottomRight(pane('remote')) - const Offset(20, 30),
       [
-        '/external/100% + 中文.txt',
-        '/external/.hidden.txt',
-        '/external/.hidden.txt',
+        {'path': '/external/100% + 中文.txt', 'isDirectory': false},
+        {'path': '/external/.hidden.txt', 'isDirectory': false},
+        {'path': '/external/.hidden.txt', 'isDirectory': false},
       ],
     );
     expect(engine.uploads, [
@@ -476,6 +474,57 @@ void main() {
     expect(fileIn('remote', '100% + 中文.txt'), findsOneWidget);
     expect(fileIn('remote', '.hidden.txt'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('拖入路径文本或网页链接不会高亮远程面板或上传文件', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..fs['/external'] = []
+      ..putFile('/external/a.txt', 10);
+    final engine = await pumpPanel(tester, files: files);
+    final remote = pane('remote');
+    final decoration = tester.widget<Container>(remote).decoration;
+    await nativeFileDrop(
+      tester,
+      tester.getBottomRight(remote) - const Offset(20, 30),
+      [
+        {
+          'kind': 'string',
+          'mimeType': 'text/plain',
+          'value': '/external/a.txt',
+        },
+        {
+          'kind': 'string',
+          'mimeType': 'text/uri-list',
+          'value': 'https://example.com/',
+        },
+      ],
+      beforeDrop: () async {
+        expect(tester.widget<Container>(remote).decoration, decoration);
+      },
+    );
+    expect(engine.uploads, isEmpty);
+    expect(Get.find<TransferController>().tasks, isEmpty);
+    expect(find.text('无法读取拖入的文件，请检查访问权限'), findsNothing);
+  });
+
+  testWidgets('混合拖入时跳过文本、网址和相对路径，继续上传本地文件', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..fs['/external'] = []
+      ..putFile('/external/a.txt', 10)
+      ..putFile('/external/b.txt', 20);
+    final engine = await pumpPanel(tester, files: files);
+    await nativeFileDrop(tester, tester.getCenter(pane('remote')), [
+      {'kind': 'string', 'mimeType': 'text/plain', 'value': '/external/a.txt'},
+      {
+        'kind': 'string',
+        'mimeType': 'text/uri-list',
+        'value': 'https://example.com/',
+      },
+      {'path': 'relative.txt', 'isDirectory': false},
+      {'path': '/external/b.txt', 'isDirectory': false},
+    ]);
+    expect(engine.uploads, [('/external/b.txt', '/home/test/b.txt')]);
+    expect(find.text('无法读取拖入的文件，请检查访问权限'), findsNothing);
   });
 
   testWidgets('外部文件和文件夹拖到远程文件夹行，递归上传且保留空目录', (tester) async {
@@ -488,8 +537,8 @@ void main() {
     final engine = await pumpPanel(tester, files: files);
     await nativeFileDrop(tester, tester.getCenter(fileIn('remote', 'logs')), [
       {'path': '/external/folder', 'isDirectory': true},
-      {'path': '/external/a.txt'},
-    ], macOS: true);
+      {'path': '/external/a.txt', 'isDirectory': false},
+    ]);
     expect(engine.uploads, [
       ('/external/folder/nested.txt', '/home/test/logs/folder/nested.txt'),
       ('/external/a.txt', '/home/test/logs/a.txt'),
@@ -517,7 +566,11 @@ void main() {
     await nativeFileDrop(
       tester,
       tester.getBottomRight(pane('remote')) - const Offset(20, 30),
-      ['/external/a.txt', '/external/b.txt', '/external/new.txt'],
+      [
+        {'path': '/external/a.txt', 'isDirectory': false},
+        {'path': '/external/b.txt', 'isDirectory': false},
+        {'path': '/external/new.txt', 'isDirectory': false},
+      ],
     );
     expect(find.text('覆盖「a.txt」？'), findsOneWidget);
     await tester.tap(find.text('后续文件采用相同操作'));
@@ -536,7 +589,7 @@ void main() {
       ..putFile('/external/a.txt', 10);
     final engine = await pumpPanel(tester, files: files, active: false);
     await nativeFileDrop(tester, tester.getCenter(pane('remote')), [
-      '/external/a.txt',
+      {'path': '/external/a.txt', 'isDirectory': false},
     ]);
     expect(engine.uploads, isEmpty);
     final panel = tester.widget<SftpPanel>(find.byType(SftpPanel));
@@ -549,17 +602,43 @@ void main() {
     );
     await tester.pumpAndSettle();
     await nativeFileDrop(tester, tester.getCenter(pane('local')), [
-      '/external/a.txt',
+      {'path': '/external/a.txt', 'isDirectory': false},
     ]);
     expect(engine.uploads, isEmpty);
     await tester.tap(mkdirButton('remote'));
     await tester.pumpAndSettle();
     await nativeFileDrop(tester, tester.getCenter(pane('remote')), [
-      '/external/a.txt',
+      {'path': '/external/a.txt', 'isDirectory': false},
     ]);
     expect(engine.uploads, isEmpty);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('外部拖入悬停时弹窗打开，取消高亮且不上传', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..fs['/external'] = []
+      ..putFile('/external/a.txt', 10);
+    final engine = await pumpPanel(tester, files: files);
+    final remote = pane('remote');
+    final decoration = tester.widget<Container>(remote).decoration;
+    await nativeFileDrop(
+      tester,
+      tester.getBottomRight(remote) - const Offset(20, 30),
+      [
+        {'path': '/external/a.txt', 'isDirectory': false},
+      ],
+      beforeDrop: () async {
+        expect(tester.widget<Container>(remote).decoration, isNot(decoration));
+        await tester.tap(mkdirButton('remote'));
+        await tester.pumpAndSettle();
+      },
+    );
+    expect(engine.uploads, isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Container>(remote).decoration, decoration);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('外部拖到工具栏不会命中已滚出列表的目录行', (tester) async {
@@ -580,7 +659,9 @@ void main() {
     await nativeFileDrop(
       tester,
       tester.getTopLeft(pane('remote')) + const Offset(100, 20),
-      ['/external/a.txt'],
+      [
+        {'path': '/external/a.txt', 'isDirectory': false},
+      ],
     );
     expect(engine.uploads, [('/external/a.txt', '/home/test/a.txt')]);
     expect(tester.takeException(), isNull);
@@ -593,26 +674,18 @@ void main() {
     final engine = _PendingUploadSession(localFiles: files);
     addTearDown(engine.disposeUpload);
     final calls = <String>[];
-    const channel = MethodChannel('desktop_drop');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
-      call,
-    ) async {
+    mockNativeFileDrop((call) async {
       calls.add(call.method);
       return true;
     });
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        null,
-      ),
-    );
     await pumpPanel(tester, files: files, sshEngine: engine);
     await nativeFileDrop(tester, tester.getCenter(pane('remote')), [
       {
         'path': '/external/a.txt',
-        'apple-bookmark': Uint8List.fromList([1, 2, 3]),
+        'isDirectory': false,
+        'appleBookmark': Uint8List.fromList([1, 2, 3]),
       },
-    ], macOS: true);
+    ]);
     expect(calls, ['startAccessingSecurityScopedResource']);
     final controller = Get.find<TransferController>();
     await tester.runAsync(() => controller.cancel(controller.tasks.single.id));
@@ -633,27 +706,19 @@ void main() {
       ..putFile('/external/retry.txt', 100);
     final engine = _RetryUploadSession(localFiles: files);
     addTearDown(engine.disposeUploads);
-    const channel = MethodChannel('desktop_drop');
     final calls = <String>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
-      call,
-    ) async {
+    mockNativeFileDrop((call) async {
       calls.add(call.method);
       return true;
     });
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        null,
-      ),
-    );
     await pumpPanel(tester, files: files, sshEngine: engine);
     await nativeFileDrop(tester, tester.getCenter(pane('remote')), [
       {
         'path': '/external/retry.txt',
-        'apple-bookmark': Uint8List.fromList([4, 5, 6]),
+        'isDirectory': false,
+        'appleBookmark': Uint8List.fromList([4, 5, 6]),
       },
-    ], macOS: true);
+    ]);
     final controller = Get.find<TransferController>();
     final task = controller.tasks.single;
     engine.attempts.first.add(
@@ -1666,18 +1731,39 @@ void main() {
     expect(fileIn('local', 'logs'), findsOneWidget);
   });
 
+  testWidgets('系统文件选择取消不上传，再次多选可上传到当前远程目录', (tester) async {
+    final files = InMemoryLocalFileRepository()
+      ..fs['/external'] = []
+      ..putFile('/external/a.txt', 10)
+      ..putFile('/external/中文 + 100%.txt', 20);
+    final engine = await pumpPanel(tester, files: files);
+    final requests = <String>[];
+    mockNativeFileDrop((call) async {
+      requests.add(call.method);
+      if (requests.length == 1) return null;
+      return ['/external/a.txt', '/external/中文 + 100%.txt'];
+    });
+    await tester.tap(findAppIconButton('上传文件'));
+    await tester.pumpAndSettle();
+    expect(engine.uploads, isEmpty);
+    await tester.tap(findAppIconButton('上传文件'));
+    await tester.pumpAndSettle();
+    expect(requests, ['openFiles', 'openFiles']);
+    expect(engine.uploads, [
+      ('/external/a.txt', '/home/test/a.txt'),
+      ('/external/中文 + 100%.txt', '/home/test/中文 + 100%.txt'),
+    ]);
+  });
+
   testWidgets('上传文件夹按钮使用系统选择器并递归上传所选目录', (tester) async {
     final files = InMemoryLocalFileRepository()
       ..putFile('/local/downloads/a.txt', 10);
-    final requests = <(String?, String?)>[];
-    final engine = await pumpPanel(
-      tester,
-      files: files,
-      directoryPicker: ({initialDirectory, confirmButtonText}) async {
-        requests.add((initialDirectory, confirmButtonText));
-        return '/local/downloads';
-      },
-    );
+    final requests = <MethodCall>[];
+    mockNativeFileDrop((call) async {
+      requests.add(call);
+      return '/local/downloads';
+    });
+    final engine = await pumpPanel(tester, files: files);
     await tester.tap(findAppIconButton('上传文件夹'));
     await pumpUntil(
       tester,
@@ -1686,7 +1772,15 @@ void main() {
           Get.find<TransferController>().tasks.single.status.value ==
               TransferStatus.done,
     );
-    expect(requests, [('/local', '上传文件夹')]);
+    expect(requests.single.method, 'getDirectoryPath');
+    expect(
+      requests.single.arguments,
+      containsPair('initialDirectory', '/local'),
+    );
+    expect(
+      requests.single.arguments,
+      containsPair('confirmButtonText', '上传文件夹'),
+    );
     expect(engine.uploads, [
       ('/local/downloads/a.txt', '/home/test/downloads/a.txt'),
     ]);

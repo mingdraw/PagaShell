@@ -1,30 +1,44 @@
-import 'dart:io' show Platform;
-
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// 模拟系统侧送达的拖放消息，覆盖插件坐标判断而非直接调用 UI 回调。
+void mockNativeFileDrop(Future<Object?> Function(MethodCall) handler) {
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(DesktopDrop.channel, handler);
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopDrop.channel, null),
+  );
+}
+
+/// 通过 file_drop 的原生通道发送逻辑坐标，覆盖实际的拖放区域命中判断。
 Future<void> nativeFileDrop(
   WidgetTester tester,
   Offset position,
-  List<Object> files, {
-  bool macOS = false,
+  List<Map<String, Object>> items, {
+  Future<void> Function()? beforeDrop,
 }) async {
-  const codec = StandardMethodCodec();
-  void send(String method, Object arguments) {
+  const channel = DesktopDrop.channel;
+  void send(String method, Map<String, Object> data) {
     tester.binding.channelBuffers.push(
-      'desktop_drop',
-      codec.encodeMethodCall(MethodCall(method, arguments)),
+      channel.name,
+      channel.codec.encodeMethodCall(
+        MethodCall(method, {'x': position.dx, 'y': position.dy, ...data}),
+      ),
       (_) {},
     );
   }
 
-  final nativePosition = Platform.isWindows
-      ? position * tester.view.devicePixelRatio
-      : position;
-  send('entered', [nativePosition.dx, nativePosition.dy]);
+  send('onDragEntered', {
+    'offer': {
+      'items': items.where((item) => item['kind'] != 'string').toList(),
+      'strings': items.where((item) => item['kind'] == 'string').toList(),
+      'isComplete': false,
+    },
+  });
   await tester.pumpAndSettle();
-  send(macOS ? 'performOperation_macos' : 'performOperation', files);
+  await beforeDrop?.call();
+  send('onDragDone', {'items': items});
   await tester.runAsync(() => Future<void>.delayed(Duration.zero));
   await tester.pumpAndSettle();
 }

@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,14 +10,14 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/shadcn_test_app.dart';
 
 class _UnreadableFile extends XFile {
-  _UnreadableFile() : super('sensitive-file-path');
+  const _UnreadableFile() : super('sensitive-file-path');
 
   @override
   Future<int> length() async => throw StateError('sensitive-file-path');
 }
 
 class _GrowingFile extends XFile {
-  _GrowingFile() : super('test-key');
+  const _GrowingFile() : super('test-key');
 
   @override
   Future<int> length() async => 1;

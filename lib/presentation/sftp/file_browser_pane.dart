@@ -3,7 +3,7 @@ import 'dart:collection';
 import 'dart:math' show max, min;
 
 import 'package:collection/collection.dart' show lowerBound;
-import 'package:desktop_drop/desktop_drop.dart' as desktop;
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -180,8 +180,7 @@ class FileBrowserPane extends StatefulWidget {
   bool get _showAll => onShowHiddenChanged == null || showHidden;
   final bool active;
   final bool focusOnActivate;
-  final void Function(List<desktop.DropItem> files, String directory)?
-  onExternalDrop;
+  final void Function(List<DropItem> files, String directory)? onExternalDrop;
 
   @override
   State<FileBrowserPane> createState() => _FileBrowserPaneState();
@@ -689,6 +688,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _focusedIndex = _selectionFocusBeforeDrag;
       _resetSelectionDrag();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 弹窗会禁用 DropTarget，插件在更新子组件时同步触发 onLeave。
+    // 提前清除悬停状态，避免在构建期间再次调用 setState。
+    if (_externalHoverPath != null &&
+        ModalRoute.isCurrentOf(context) == false) {
+      _externalHoverPath = null;
+    }
   }
 
   @override
@@ -1682,25 +1692,25 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     if (side != FileBrowserSide.remote || widget.onExternalDrop == null) {
       return pane;
     }
-    // 原生事件绕过 Flutter 命中测试，必须显式禁用后台标签和弹框下的区域。
+    // 仅允许当前标签中未被弹窗遮挡的远程目录接收系统拖放。
     final enabled =
         widget.active &&
         !loading &&
         error == null &&
         cwd.isNotEmpty &&
         (ModalRoute.isCurrentOf(context) ?? true);
-    return desktop.DropTarget(
-      enable: enabled,
-      onDragEntered: (details) =>
+    return DropTarget(
+      enabled: enabled,
+      acceptedKinds: const {DropItemKind.file, DropItemKind.directory},
+      onEnter: (details) =>
           _setExternalHover(_externalDirectory(details.globalPosition)),
-      onDragUpdated: (details) =>
+      onMove: (details) =>
           _setExternalHover(_externalDirectory(details.globalPosition)),
-      onDragExited: (_) => _setExternalHover(null),
-      onDragDone: (details) {
-        final directory = _externalDirectory(details.globalPosition);
-        _setExternalHover(null);
-        if (enabled) widget.onExternalDrop!(details.files, directory);
-      },
+      onLeave: () => _setExternalHover(null),
+      onDrop: (details) => widget.onExternalDrop!(
+        details.items,
+        _externalDirectory(details.globalPosition),
+      ),
       child: pane,
     );
   }

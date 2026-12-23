@@ -2,8 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
-import 'package:desktop_drop/desktop_drop.dart';
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -309,13 +308,15 @@ class _SftpPanelState extends State<SftpPanel> {
     final seen = <String>{};
     for (final file in files) {
       if (!_current(browser, local)) return;
-      if (!seen.add(file.path)) continue;
-      final bookmark = file.extraAppleBookmark;
+      // 混合拖放中只要有一项匹配 acceptedKinds，插件就会传入整个列表。
+      final path = file.localPath;
+      if (path == null || !p.isAbsolute(path) || !seen.add(path)) continue;
+      final bookmark = file.appleBookmark;
       var started = false;
       Future<void> Function()? release;
       try {
         release = await _acquireExternalSource(bookmark);
-        final entry = await local.files.entryAt(file.path);
+        final entry = await local.files.entryAt(path);
         if (!_current(browser, local)) return;
         final proceed = await _transferFile(
           entry,

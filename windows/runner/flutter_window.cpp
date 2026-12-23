@@ -5,7 +5,6 @@
 #include "single_instance.h"
 #include "system_proxy.h"
 #include "system_tray.h"
-#include "windows_drop_target.h"
 
 #include <optional>
 #include <algorithm>
@@ -647,9 +646,6 @@ bool FlutterWindow::OnCreate() {
   rdp_cursors_ = std::make_unique<RdpCursorRegistry>(
       flutter_controller_->engine()->messenger(),
       flutter_controller_->view()->GetNativeWindow());
-  drop_target_ = std::make_unique<WindowsDropTarget>(
-      flutter_controller_->engine()->messenger(),
-      flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
     first_frame_presented_ = true;
@@ -713,7 +709,6 @@ void FlutterWindow::StopClipboardListener() {
 
 void FlutterWindow::OnDestroy() {
   StopFontScan();
-  drop_target_.reset();
   rdp_keyboard_.reset();
   rdp_cursors_.reset();
   rdp_textures_.reset();

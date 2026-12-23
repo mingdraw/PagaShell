@@ -5,7 +5,10 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/presentation/components/export_file.dart';
 
+import 'support/native_file_drop.dart';
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
   final marker = Uint8List.fromList(utf8.encode('public-export-test-marker'));
   setUp(() async {
@@ -14,28 +17,19 @@ void main() {
   tearDown(() => directory.delete(recursive: true));
 
   test('取消系统保存选择不创建文件', () async {
-    expect(
-      await saveExportFile(marker, 'test.key', selectPath: (_) async => null),
-      isFalse,
-    );
+    mockNativeFileDrop((call) async => null);
+    expect(await saveExportFile(marker, 'test.key'), isFalse);
     expect(await directory.list().toList(), isEmpty);
   });
 
   test('写入选定文件并保留内容，Unix 文件仅当前用户可读写', () async {
     final file = File('${directory.path}/test.key');
-    String? suggestion;
-    expect(
-      await saveExportFile(
-        marker,
-        'test.key',
-        selectPath: (name) async {
-          suggestion = name;
-          return file.path;
-        },
-      ),
-      isTrue,
-    );
-    expect(suggestion, 'test.key');
+    mockNativeFileDrop((call) async {
+      expect(call.method, 'getSaveLocation');
+      expect(call.arguments, containsPair('suggestedName', 'test.key'));
+      return {'path': file.path, 'activeFilterIndex': null};
+    });
+    expect(await saveExportFile(marker, 'test.key'), isTrue);
     expect(await file.readAsBytes(), marker);
     if (!Platform.isWindows) {
       expect(file.statSync().mode & 0x1ff, 0x180);

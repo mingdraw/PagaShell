@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 
 /// 仅写入用户选择的位置；Unix 平台在写入敏感内容之前收紧文件权限。
 Future<bool> saveExportFile(

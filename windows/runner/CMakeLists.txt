@@ -13,7 +13,6 @@ add_executable(${BINARY_NAME} WIN32
   "rdp_keyboard.cpp"
   "system_proxy.cpp"
   "system_tray.cpp"
-  "windows_drop_target.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"

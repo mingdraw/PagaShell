@@ -142,7 +142,7 @@
 | 状态、路由与 HTTP | `get ^4.7.3`（GetX Rx/Obx、`GetPageRoute`、`AppTranslations`、`GetConnect`） | 构造注入依赖、原生路由与中英文翻译（中文原文为键）；AI/更新请求经 `AppConnect` |
 | 本地数据库 | `drift ^2.35` + `drift_flutter`（SQLite schema 21） | 元数据、已知主机、应用偏好与加密后的 AI 对话记录 |
 | 安全存储与加密 | `flutter_secure_storage ^11.2` + `cryptography ^2.9` + `crypto ^3.0` | AES-256-GCM 凭据保险库、会话记录加密与 PBKDF2 配置加密 |
-| 桌面集成与文件 | `window_manager ^0.7` + 原生窗口/托盘通道 + `desktop_drop` + `file_selector` | 自定义隐藏标题栏、系统托盘图标/菜单、系统拖放与文件选择器 |
+| 桌面集成与文件 | `window_manager ^0.7` + 原生窗口/托盘通道 + `file_drop ^1.0.2` | 自定义隐藏标题栏、系统托盘图标/菜单、系统拖放与文件选择器 |
 | 格式解析 | `markdown ^7.3`、`xml ^7.0`、`yaml ^3.1` | Agent GFM 原生渲染与多客户端 SSH 导入解析 |
 
 ### 关键风险与对策

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';

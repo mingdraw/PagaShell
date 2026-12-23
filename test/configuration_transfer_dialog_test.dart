@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_drop/file_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +22,7 @@ import 'package:pagashell/presentation/navigation/app_navigation.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/in_memory_binding.dart';
+import 'support/native_file_drop.dart';
 import 'support/shadcn_test_app.dart';
 
 class _Repository implements ConfigurationRepository {
@@ -144,6 +145,26 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('configuration-submit')));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('配置导入仅选择 pagashell 文件，取消不读取或合并', (tester) async {
+    String? method;
+    Object? options;
+    mockNativeFileDrop((call) async {
+      method = call.method;
+      options = call.arguments;
+      return null;
+    });
+    await showConfigurationImportDialog();
+    expect(method, 'openFile');
+    expect(
+      options,
+      containsPair('acceptedTypeGroups', [
+        containsPair('extensions', ['pagashell']),
+      ]),
+    );
+    expect(transfer.reads, 0);
+    expect(repository.merges, 0);
+  });
 
   testWidgets('导出密码与确认校验完成后才加密并保存', (tester) async {
     Uint8List? saved;
