@@ -331,7 +331,12 @@ class _RunningExecStatus extends StatelessWidget {
       Obx(() {
         final live = proposal.liveOutput.value;
         if (live.isEmpty) return const SizedBox.shrink();
-        return _OutputSection('实时输出'.tr, live, initiallyExpanded: true);
+        return _OutputSection(
+          '实时输出'.tr,
+          live,
+          source: proposal.liveOutput,
+          initiallyExpanded: true,
+        );
       }),
     ],
   );
@@ -375,9 +380,17 @@ class _CompletedExecResult extends StatelessWidget {
         if (proposal.error.value case final error?) _small(error.tr),
         if (proposal.truncated.value) _small('输出已截断'.tr),
         if (proposal.stdout.value.isNotEmpty)
-          _OutputSection('标准输出'.tr, proposal.stdout.value),
+          _OutputSection(
+            '标准输出'.tr,
+            proposal.stdout.value,
+            source: proposal.stdout,
+          ),
         if (proposal.stderr.value.isNotEmpty)
-          _OutputSection('错误输出'.tr, proposal.stderr.value),
+          _OutputSection(
+            '错误输出'.tr,
+            proposal.stderr.value,
+            source: proposal.stderr,
+          ),
         if (needsSudo)
           Align(
             alignment: Alignment.centerLeft,
@@ -565,7 +578,7 @@ class ArchivedCommandCard extends StatelessWidget {
             : _commandState(command.state),
       ),
       if (command.outputPreview case final output? when output.isNotEmpty)
-        _OutputSection('执行输出'.tr, output),
+        _OutputSection('执行输出'.tr, output, source: command),
     ],
   );
 }
@@ -753,12 +766,14 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
 }
 
 class _OutputSection extends StatefulWidget {
-  const _OutputSection(
+  _OutputSection(
     this.label,
     this.output, {
+    this.source,
     this.initiallyExpanded = false,
-  });
+  }) : super(key: source == null ? null : ObjectKey(source));
   final String label, output;
+  final Object? source;
   final bool initiallyExpanded;
 
   @override
@@ -766,7 +781,17 @@ class _OutputSection extends StatefulWidget {
 }
 
 class _OutputSectionState extends State<_OutputSection> {
-  late bool _expanded = widget.initiallyExpanded;
+  // 外框收起或卡片滚出视口后，按输出源恢复开关，不保存命令和输出文本。
+  static final _expandedBySource = Expando<bool>();
+  late bool _expanded = switch (widget.source) {
+    final source? => _expandedBySource[source] ?? widget.initiallyExpanded,
+    null => widget.initiallyExpanded,
+  };
+
+  void _toggle() {
+    setState(() => _expanded = !_expanded);
+    if (widget.source case final source?) _expandedBySource[source] = _expanded;
+  }
 
   @override
   Widget build(BuildContext context) => Column(
@@ -781,7 +806,7 @@ class _OutputSectionState extends State<_OutputSection> {
                 _expanded ? AppIcons.chevronDown : AppIcons.chevronRight,
                 size: 12,
               ),
-              onPressed: () => setState(() => _expanded = !_expanded),
+              onPressed: _toggle,
               child: Text(widget.label),
             ),
           ),

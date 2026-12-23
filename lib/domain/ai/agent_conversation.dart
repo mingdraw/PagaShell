@@ -196,6 +196,7 @@ class AgentMessage {
     this.fileChange,
     this.requestState,
     this.requestError,
+    this.turnElapsedMs,
     this.toolSummary,
     this.hadSessionReferences = false,
   });
@@ -206,6 +207,7 @@ class AgentMessage {
   final AgentArchivedFileChange? fileChange;
   final AgentRequestState? requestState;
   final String? requestError;
+  final int? turnElapsedMs;
   final AgentToolSummary? toolSummary;
   final bool hadSessionReferences;
 
@@ -216,6 +218,7 @@ class AgentMessage {
     if (fileChange != null) 'fileChange': fileChange!.toJson(),
     if (requestState != null) 'requestState': requestState!.name,
     if (requestError != null) 'requestError': requestError,
+    if (turnElapsedMs != null) 'turnElapsedMs': turnElapsedMs,
     if (toolSummary != null) 'toolSummary': toolSummary!.toJson(),
     if (hadSessionReferences) 'hadSessionReferences': true,
   };
@@ -241,6 +244,10 @@ class AgentMessage {
       _ => null,
     },
     requestError: json['requestError'] as String?,
+    turnElapsedMs: switch (json['turnElapsedMs']) {
+      final int ms when ms >= 0 => ms,
+      _ => null,
+    },
     hadSessionReferences: json['hadSessionReferences'] == true,
     toolSummary: json['toolSummary'] == null
         ? null

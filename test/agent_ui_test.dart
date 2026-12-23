@@ -362,6 +362,7 @@ void main() {
     expect(agent.entries.last.requestState.value, AgentRequestState.completed);
     expect(tester.state(body), same(state));
     expect(tester.widget<AgentMessageBody>(body).streaming, isFalse);
+    expect(find.byKey(const ValueKey('agent-process-toggle')), findsNothing);
     expect(insert, findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -1273,6 +1274,187 @@ ss -lntp
     await tester.tap(toggle.first);
     await tester.pumpAndSettle();
     expect(find.text('new tool'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Agent 每轮收起中途说明，保留最终回复、用时和各时间线开关', (tester) async {
+    await pump(tester, size: const Size(1280, 1000));
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final entries = Get.find<AgentController>().entries;
+    final first = AgentEntry(
+      AgentEntryKind.user,
+      '检查会话',
+      requestState: AgentRequestState.running,
+      turnElapsedMs: const Duration(
+        days: 1,
+        hours: 2,
+        minutes: 3,
+        seconds: 4,
+      ).inMilliseconds,
+    );
+    final answer = AgentEntry(
+      AgentEntryKind.assistant,
+      '检查结果',
+      requestState: AgentRequestState.running,
+    );
+    final next = AgentEntry(
+      AgentEntryKind.user,
+      '检查磁盘',
+      requestState: AgentRequestState.queued,
+      turnElapsedMs: 65000,
+    );
+    entries.addAll([
+      first,
+      AgentEntry(AgentEntryKind.reasoning, '先确认目标会话'),
+      AgentEntry(AgentEntryKind.tool, '第一步'),
+      AgentEntry(AgentEntryKind.assistant, '已确认目标'),
+      AgentEntry(AgentEntryKind.tool, '第二步'),
+      answer,
+      next,
+    ]);
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('agent-activity-timeline-toggle'));
+    final process = find.byKey(const ValueKey('agent-process-toggle'));
+    final thought = find.text('先确认目标会话', findRichText: true);
+    final body = find.byType(AgentMessageBody).last;
+    final streamingState = tester.state(body);
+    final progress = find.text('已确认目标');
+    expect(progress, findsOneWidget);
+    expect(process, findsOneWidget);
+    expect(find.text('思考中'), findsOneWidget);
+    expect(toggle, findsNWidgets(2));
+    expect(thought, findsNothing);
+    expect(find.text('第一步'), findsNothing);
+    expect(find.text('第二步'), findsNothing);
+    await tester.tap(toggle.first);
+    await tester.pumpAndSettle();
+    expect(thought, findsOneWidget);
+    expect(find.text('第一步'), findsOneWidget);
+    expect(find.text('第二步'), findsNothing);
+    expect(tester.widget<AgentMessageBody>(body).streaming, isTrue);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNothing);
+    expect(thought, findsNothing);
+    expect(progress, findsNothing);
+    expect(find.byType(AgentMessageBody), findsOneWidget);
+    expect(tester.state(body), same(streamingState));
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNWidgets(2));
+    expect(thought, findsOneWidget);
+    expect(progress, findsOneWidget);
+
+    // 最后一段文字已在列表中，完成时不会再追加消息，也可能直接开始下一轮。
+    answer.requestState.value = AgentRequestState.completed;
+    first.requestState.value = AgentRequestState.completed;
+    next.requestState.value = AgentRequestState.running;
+    await tester.pumpAndSettle();
+    expect(process, findsOneWidget);
+    expect(find.text('用时 1 天 2 小时 3 分 4 秒'), findsOneWidget);
+    expect(find.text('思考中'), findsNothing);
+    expect(toggle, findsNothing);
+    expect(thought, findsNothing);
+    expect(find.text('第一步'), findsNothing);
+    expect(find.text('第二步'), findsNothing);
+    expect(progress, findsNothing);
+    expect(find.text('检查结果'), findsOneWidget);
+    expect(tester.state(body), same(streamingState));
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNWidgets(2));
+    expect(thought, findsOneWidget);
+    expect(find.text('第一步'), findsOneWidget);
+    expect(find.text('第二步'), findsNothing);
+    expect(progress, findsOneWidget);
+    expect(
+      tester.getTopLeft(progress).dy,
+      greaterThan(tester.getBottomLeft(toggle.first).dy),
+    );
+    expect(
+      tester.getBottomLeft(progress).dy,
+      lessThan(tester.getTopLeft(toggle.last).dy),
+    );
+    await tester.tap(toggle.last);
+    await tester.pumpAndSettle();
+    expect(find.text('第二步'), findsOneWidget);
+
+    entries.addAll([
+      AgentEntry(AgentEntryKind.tool, '磁盘用量'),
+      AgentEntry(AgentEntryKind.assistant, '空间充足'),
+    ]);
+    await tester.pumpAndSettle();
+    expect(process, findsNWidgets(2));
+    expect(find.text('思考中'), findsOneWidget);
+    expect(find.text('用时 1 天 2 小时 3 分 4 秒'), findsOneWidget);
+    expect(toggle, findsNWidgets(3));
+    await tester.tap(toggle.last);
+    await tester.pumpAndSettle();
+    expect(find.text('磁盘用量'), findsOneWidget);
+    next.requestState.value = AgentRequestState.completed;
+    await tester.pumpAndSettle();
+    expect(find.text('用时 1 分 5 秒'), findsOneWidget);
+    expect(find.text('思考中'), findsNothing);
+    expect(toggle, findsNWidgets(2));
+    expect(find.text('磁盘用量'), findsNothing);
+    expect(find.text('空间充足'), findsOneWidget);
+    expect(thought, findsOneWidget);
+    expect(progress, findsOneWidget);
+    await tester.tap(process.first);
+    await tester.pumpAndSettle();
+    expect(thought, findsNothing);
+    expect(progress, findsNothing);
+    expect(find.text('检查结果'), findsOneWidget);
+    expect(find.text('空间充足'), findsOneWidget);
+    expect(toggle, findsNothing);
+    await tester.tap(process.last);
+    await tester.pumpAndSettle();
+    expect(find.text('磁盘用量'), findsOneWidget);
+    expect(thought, findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Agent 无边框过程标题适配窄窗时长、旧记录及中英文', (tester) async {
+    final capture = await pump(tester, size: const Size(800, 600));
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final entries = Get.find<AgentController>().entries;
+    for (final (ms, expected) in [
+      (null, '执行过程'),
+      (0, '用时不足 1 秒'),
+      (999, '用时不足 1 秒'),
+      (1000, '用时 1 秒'),
+      (59999, '用时 59 秒'),
+      (60000, '用时 1 分 0 秒'),
+      (3600000, '用时 1 小时 0 分 0 秒'),
+      (86400000, '用时 1 天 0 小时 0 分 0 秒'),
+      (93784000, '用时 1 天 2 小时 3 分 4 秒'),
+    ]) {
+      entries.assignAll([
+        AgentEntry(
+          AgentEntryKind.user,
+          '检查内核版本',
+          requestState: AgentRequestState.completed,
+          turnElapsedMs: ms,
+        ),
+        AgentEntry(AgentEntryKind.tool, '巡检记录'),
+        AgentEntry(AgentEntryKind.assistant, '检查完成'),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text(expected), findsOneWidget, reason: 'ms=$ms');
+      expect(find.text('巡检记录'), findsNothing);
+      expect(find.text('检查完成'), findsOneWidget);
+    }
+    await captureWidget(tester, capture, 'agent-duration-days');
+    unawaited(Get.updateLocale(const Locale('en', 'US')));
+    await tester.pumpAndSettle();
+    expect(find.text('Elapsed 1 d 2 h 3 m 4 s'), findsOneWidget);
+    unawaited(Get.updateLocale(const Locale('zh', 'TW')));
+    await tester.pumpAndSettle();
+    expect(find.text('用時 1 天 2 小時 3 分 4 秒'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -2922,7 +3104,7 @@ ss -lntp
     final connect = FakeAiConnect(
       (_) => ++count == 1
           ? openAiReply(
-              '',
+              '我会先检查端口占用。',
               calls: [
                 {
                   'id': 'input',
@@ -2933,12 +3115,22 @@ ss -lntp
                         '{"command":"ss -lntp","purpose":"Check port 80"}',
                   },
                 },
+                {
+                  'id': 'context',
+                  'type': 'function',
+                  'function': {
+                    'name': 'get_workspace_context',
+                    'arguments': '{}',
+                  },
+                },
               ],
             )
           : openAiReply('nginx owns port 80.'),
     );
-    await pump(tester, connect: connect);
+    final capture = await pump(tester, connect: connect);
     await configure(tester);
+    await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
+    await tester.pumpAndSettle();
     final written = <String>[];
     final terminal = Terminal();
     terminal.onOutput = (input) {
@@ -2985,14 +3177,95 @@ ss -lntp
       '@Server Check port 80',
     );
     await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('执行命令中'), findsOneWidget);
+    final progress = find.text('我会先检查端口占用。');
+    expect(progress, findsOneWidget);
+    await captureWidget(tester, capture, 'agent-command-running-dark');
     await tester.pumpAndSettle();
     expect(written, ['ss -lntp\r']);
     expect(find.byKey(const ValueKey('agent-confirm-command')), findsNothing);
     expect(find.text('nginx owns port 80.'), findsOneWidget);
+    expect(progress, findsNothing);
     expect(
       jsonEncode(connect.requests.last.body),
       contains('nginx LISTEN :80'),
     );
+    final process = find.byKey(const ValueKey('agent-process-toggle'));
+    final toggle = find.byKey(const ValueKey('agent-activity-timeline-toggle'));
+    expect(process, findsOneWidget);
+    expect(toggle, findsNothing);
+    expect(find.textContaining('用时'), findsOneWidget);
+    expect(find.textContaining('条命令'), findsNothing);
+    expect(find.byType(AgentCommandCard), findsNothing);
+    expect(find.text('提交 SSH 命令建议'), findsNothing);
+    expect(find.text('读取所选会话信息'), findsNothing);
+    await captureWidget(tester, capture, 'agent-activity-collapsed');
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsNWidgets(2));
+    expect(progress, findsOneWidget);
+    expect(
+      tester.getTopLeft(progress).dy,
+      greaterThan(tester.getBottomLeft(process).dy),
+    );
+    expect(
+      tester.getBottomLeft(progress).dy,
+      lessThan(tester.getTopLeft(toggle.first).dy),
+    );
+    expect(find.text('提交 SSH 命令建议'), findsNothing);
+    expect(find.text('读取所选会话信息'), findsNothing);
+    final commandCard = find.byType(AgentCommandCard);
+    expect(commandCard, findsOneWidget);
+    expect(
+      tester.getBottomLeft(toggle.first).dy,
+      lessThan(tester.getTopLeft(commandCard).dy),
+    );
+    expect(
+      tester.getTopLeft(toggle.last).dy,
+      greaterThan(tester.getBottomLeft(commandCard).dy),
+    );
+    await captureWidget(tester, capture, 'agent-activity-expanded');
+    await tester.tap(toggle.first);
+    await tester.pumpAndSettle();
+    expect(find.text('提交 SSH 命令建议'), findsOneWidget);
+    expect(find.byType(AgentCommandCard), findsOneWidget);
+    expect(find.text('读取所选会话信息'), findsNothing);
+    await tester.tap(toggle.last);
+    await tester.pumpAndSettle();
+    expect(find.text('读取所选会话信息'), findsOneWidget);
+    await captureWidget(tester, capture, 'agent-activity-details');
+    expect(
+      tester.widget<AgentCodeBlock>(find.byType(AgentCodeBlock)).code,
+      'ss -lntp',
+    );
+
+    final agent = Get.find<AgentController>();
+    final id = agent.currentConversationId.value!;
+    final elapsed = agent.entries.first.turnElapsedMs;
+    expect(elapsed, isNotNull);
+    await agent.historySaved;
+    await tester.tap(find.byKey(const ValueKey('agent-new-chat')));
+    await tester.pumpAndSettle();
+    expect(await agent.openConversation(id), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('nginx owns port 80.'), findsOneWidget);
+    expect(progress, findsNothing);
+    expect(agent.entries.first.turnElapsedMs, elapsed);
+    expect(find.textContaining('用时'), findsOneWidget);
+    expect(find.byType(ArchivedCommandCard), findsNothing);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(find.byType(ArchivedCommandCard), findsOneWidget);
+    expect(progress, findsOneWidget);
+    expect(toggle, findsNWidgets(2));
+    expect(find.text('提交 SSH 命令建议'), findsNothing);
+    await tester.tap(toggle.first);
+    await tester.pumpAndSettle();
+    expect(find.text('提交 SSH 命令建议'), findsOneWidget);
+    expect(find.byKey(const ValueKey('agent-command-send')), findsNothing);
+    expect(written, ['ss -lntp\r']);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -3070,10 +3343,40 @@ ss -lntp
         ),
         findsOneWidget,
       );
+      final process = find.byKey(const ValueKey('agent-process-toggle'));
+      final timeline = find.byKey(
+        const ValueKey('agent-activity-timeline-toggle'),
+      );
+      final thinking = find.descendant(
+        of: process,
+        matching: find.text(english ? 'Thinking' : '思考中'),
+      );
+      expect(thinking, findsOneWidget);
+      expect(timeline, findsOneWidget);
+      await tester.tap(process);
+      await tester.pump();
+      expect(timeline, findsNothing);
       review.complete(openAiReply('READ_ONLY'));
       await tester.pump();
       await tester.pump();
       expect(ssh.execs, hasLength(1));
+      // 新命令开始时显示取消入口，即使之前手动收起了过程记录。
+      expect(timeline, findsOneWidget);
+      final executing = find.text(english ? 'Running command' : '执行命令中');
+      expect(executing, findsOneWidget);
+      await tester.ensureVisible(process);
+      await tester.pump();
+      await captureWidget(
+        tester,
+        capture,
+        'agent-running-command-${english ? 'en' : 'zh'}',
+      );
+      await tester.tap(process);
+      await tester.pump();
+      expect(executing, findsOneWidget);
+      expect(find.byType(AgentCommandCard), findsNothing);
+      await tester.tap(process);
+      await tester.pump();
       expect(
         find.text(english ? 'Read-only · Model reviewed' : '模型复核只读'),
         findsOneWidget,
@@ -3092,6 +3395,9 @@ ss -lntp
         findsOneWidget,
       );
       expect(find.text(english ? 'Live output' : '实时输出'), findsOneWidget);
+      exec.emit(
+        const SshExecEvent(SshExecEventKind.stderr, data: 'disk warning\n'),
+      );
       exec.finish(code: 0);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 180));
@@ -3103,10 +3409,39 @@ ss -lntp
             .value,
         0,
       );
+      expect(find.byType(AgentCommandCard), findsNothing);
+      expect(executing, findsNothing);
+      expect(thinking, findsOneWidget);
+      await tester.tap(process);
+      await tester.pump();
       expect(
         find.textContaining(english ? 'Exit code 0' : '退出码 0'),
         findsOneWidget,
       );
+      final stdout = find.text(english ? 'Standard output' : '标准输出');
+      final output = find.textContaining(
+        'checks in progress',
+        findRichText: true,
+      );
+      final warning = find.textContaining('disk warning', findRichText: true);
+      expect(output, findsNothing);
+      await tester.ensureVisible(stdout);
+      await tester.pump();
+      await tester.tap(stdout);
+      await tester.pump();
+      expect(output, findsOneWidget);
+      expect(warning, findsNothing);
+      await tester.ensureVisible(process);
+      await tester.pump();
+      await tester.tap(process);
+      await tester.pump();
+      expect(output, findsNothing);
+      await tester.tap(process);
+      await tester.pump();
+      expect(output, findsOneWidget);
+      expect(warning, findsNothing);
+      await tester.tap(find.byKey(const ValueKey('agent-scroll-bottom')));
+      await tester.pump();
       expect(writes, isEmpty);
       next.complete(
         openAiReply(
@@ -3139,6 +3474,8 @@ ss -lntp
       await tester.pumpAndSettle();
       await run;
       expect(ssh.files[path], 'workers=4\n');
+      expect(find.byType(AgentCommandCard), findsNothing);
+      expect(find.text('Verified'), findsOneWidget);
       final rollback = find.byKey(const ValueKey('agent-file-rollback'));
       await tester.ensureVisible(rollback);
       await tester.pump();
@@ -3170,7 +3507,7 @@ ss -lntp
         return openAiReply('Finished');
       }
       return openAiReply(
-        '',
+        calls == 1 ? '我先读取会话信息。' : '',
         calls: [
           {
             'id': 'context-$calls',
@@ -3191,11 +3528,43 @@ ss -lntp
     final resume = find.byKey(const ValueKey('agent-continue'));
     expect(resume.hitTestable(), findsOneWidget);
     expect(calls, 24);
+    final steps = find.text('读取所选会话信息');
+    final process = find.byKey(const ValueKey('agent-process-toggle'));
+    final toggle = find.byKey(const ValueKey('agent-activity-timeline-toggle'));
+    expect(process, findsOneWidget);
+    expect(find.text('等待继续'), findsOneWidget);
+    final progress = find.text('我先读取会话信息。');
+    expect(progress, findsOneWidget);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(resume.hitTestable(), findsOneWidget);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsOneWidget);
+    expect(steps, findsNothing);
     await tester.tap(resume);
     await tester.pumpAndSettle();
     expect(calls, 25);
     expect(find.text('Finished'), findsOneWidget);
+    expect(progress, findsNothing);
+    expect(find.text('等待继续'), findsNothing);
+    expect(find.textContaining('用时'), findsOneWidget);
     expect(resume, findsNothing);
+    expect(steps, findsNothing);
+    expect(toggle, findsNothing);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(toggle, findsOneWidget);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(steps, findsWidgets);
+    expect(toggle.hitTestable(), findsOneWidget);
+    expect(find.byKey(const ValueKey('agent-scroll-bottom')), findsOneWidget);
+    await tester.tap(process);
+    await tester.pumpAndSettle();
+    expect(steps, findsNothing);
+    expect(find.byKey(const ValueKey('agent-scroll-bottom')), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -3277,6 +3646,13 @@ ss -lntp
       await tester.tap(find.byKey(const ValueKey('agent-send')));
       await tester.pumpAndSettle();
       expect(written, isEmpty);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('agent-process-toggle')),
+          matching: find.text('等待批准'),
+        ),
+        findsOneWidget,
+      );
       if (edits.isNotEmpty) {
         final edit = find.byKey(const ValueKey('agent-command-edit'));
         await tester.ensureVisible(edit);

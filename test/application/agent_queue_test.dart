@@ -120,6 +120,9 @@ void main() {
       await _until(() => requestCount == 1);
       expect(agent.busy.value, isTrue);
       expect(agent.queuedCount, 2);
+      expect(users.first.turnElapsedMs, isNotNull);
+      expect(users[1].turnElapsedMs, isNull);
+      expect(users[2].turnElapsedMs, isNull);
       expect(users.map((entry) => entry.requestState.value), [
         AgentRequestState.running,
         AgentRequestState.queued,
@@ -161,6 +164,8 @@ void main() {
       );
       expect(agent.busy.value, isFalse);
       expect(agent.queuedCount, 0);
+      expect(users.every((user) => user.turnElapsedMs != null), isTrue);
+      expect(agent.entries.last.turnElapsedMs, isNull);
     });
   }
 
@@ -324,6 +329,8 @@ void main() {
     );
     expect(restored.messages.first.requestState, AgentRequestState.failed);
     expect(restored.messages.first.requestError, failed.requestError.value);
+    expect(failed.turnElapsedMs, isNotNull);
+    expect(restored.messages.first.turnElapsedMs, failed.turnElapsedMs);
   });
 
   test('排队引用会话同 ID 重连不操作新连接，随后无引用消息继续执行', () async {
@@ -553,6 +560,8 @@ void main() {
       AgentRequestState.cancelled,
       AgentRequestState.cancelled,
     ]);
+    expect(saved.messages.first.turnElapsedMs, isNotNull);
+    expect(saved.messages.last.turnElapsedMs, isNull);
     expect(saved.turns, isEmpty);
     final repository = InMemoryAgentConversationRepository()
       ..items[saved.id] = saved;
@@ -565,6 +574,11 @@ void main() {
       AgentRequestState.cancelled,
     ]);
     expect(restored.agent.selectedSessions, isEmpty);
+    expect(
+      restored.agent.entries.first.turnElapsedMs,
+      saved.messages.first.turnElapsedMs,
+    );
+    expect(restored.agent.entries.last.turnElapsedMs, isNull);
     expect(restored.agent.queuedCount, 0);
     expect(connect.requests, isEmpty);
     pending.complete(openAiReply('late'));

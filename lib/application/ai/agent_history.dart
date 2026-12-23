@@ -259,6 +259,7 @@ extension _AgentHistoryOperations on AgentController {
             archivedFileChange: message.fileChange,
             requestState: message.requestState,
             requestError: message.requestError,
+            turnElapsedMs: message.turnElapsedMs,
             toolSummary: message.toolSummary,
             hadSessionReferences: message.hadSessionReferences,
           ),

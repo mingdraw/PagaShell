@@ -44,6 +44,8 @@ class AgentPanelState extends State<AgentPanel> {
   final _input = AgentInputController();
   final _focus = FocusNode();
   final _scroll = ScrollController();
+  final _activityExpanded = Expando<bool>();
+  final _processExpanded = Expando<({bool finished, bool expanded})>();
   late final AgentController _agent = Get.find<AgentController>();
   late final Worker _entries;
   late final Worker _projectChanges;
@@ -102,6 +104,21 @@ class AgentPanelState extends State<AgentPanel> {
   void _scrollToBottom() {
     if (!_stickToBottom.value) _stickToBottom.value = true;
     _scheduleScrollToBottom();
+  }
+
+  void _toggleActivity(AgentEntry owner, bool expanded, {bool? finished}) {
+    // 展开长记录时，让用户从点开的地方开始读。
+    if (expanded) _stickToBottom.value = false;
+    setState(() {
+      if (finished == null) {
+        _activityExpanded[owner] = expanded;
+      } else {
+        _processExpanded[owner] = (finished: finished, expanded: expanded);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onScroll();
+    });
   }
 
   void _scheduleScrollToBottom() {
@@ -310,18 +327,10 @@ class AgentPanelState extends State<AgentPanel> {
         child: Obx(() {
           final entries = _agent.entries();
           if (entries.isEmpty) return _welcome();
-          final rows = <List<AgentEntry>>[];
-          final rowIndices = Map<AgentEntry, int>.identity();
-          for (final entry in entries) {
-            if (entry.kind.isActivity &&
-                rows.isNotEmpty &&
-                rows.last.first.kind.isActivity) {
-              rows.last.add(entry);
-            } else {
-              rowIndices[entry] = rows.length;
-              rows.add([entry]);
-            }
-          }
+          final rows = _messageRows(entries);
+          final rowIndices = {
+            for (var i = 0; i < rows.length; i++) rows[i].key: i,
+          };
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -338,20 +347,8 @@ class AgentPanelState extends State<AgentPanel> {
                   controller: _scroll,
                   padding: const EdgeInsets.all(12),
                   itemCount: rows.length,
-                  findChildIndexCallback: (key) =>
-                      key is ObjectKey ? rowIndices[key.value] : null,
-                  itemBuilder: (context, index) {
-                    final row = rows[index];
-                    return row.first.kind.isActivity
-                        ? _AgentActivityTimeline(
-                            key: ObjectKey(row.first),
-                            entries: row,
-                          )
-                        : KeyedSubtree(
-                            key: ObjectKey(row.first),
-                            child: _entry(row.single),
-                          );
-                  },
+                  findChildIndexCallback: (key) => rowIndices[key],
+                  itemBuilder: (context, index) => _messageRow(rows[index]),
                 ),
               ),
               Positioned(
@@ -1017,6 +1014,142 @@ class AgentPanelState extends State<AgentPanel> {
     );
   }
 
+  List<_AgentMessageRow> _messageRows(List<AgentEntry> entries) {
+    final rows = <_AgentMessageRow>[];
+    final paused = _agent.pausedEntry;
+    for (var start = 0; start < entries.length;) {
+      final first = entries[start];
+      final user = first.kind == AgentEntryKind.user ? first : null;
+      final state = user?.requestState.value;
+      var end = start + 1;
+      AgentEntry? executing;
+      AgentEntry? reply;
+      var pending = false;
+      while (end < entries.length && entries[end].kind != AgentEntryKind.user) {
+        final entry = entries[end++];
+        // 后续有工具、命令或另一段回复时，前面的文字是本轮进度说明。
+        // 流式思考可能晚于正文到达，不改变最后一段回复的归属。
+        if (entry.kind != AgentEntryKind.reasoning) {
+          reply = entry.kind == AgentEntryKind.assistant ? entry : null;
+        }
+        final command = entry.command;
+        if (state == AgentRequestState.running && command != null) {
+          if (command.state.value == AgentCommandState.pending) pending = true;
+          if (command.executing) executing = entry;
+        }
+      }
+      // 工具达到上限时请求也会标为 completed，等继续执行结束后再收起。
+      final finished =
+          user != null &&
+          user != paused &&
+          (state == AgentRequestState.completed ||
+              (state == null && reply != null));
+      // 新命令开始时展示操作入口，仍允许用户单独收起正在执行的命令。
+      final owner = executing ?? user;
+      final choice = owner == null ? null : _processExpanded[owner];
+      final expanded =
+          pending ||
+          (choice != null && choice.finished == finished
+              ? choice.expanded
+              : !finished);
+      var started = false;
+      for (var i = start; i < end;) {
+        final entry = entries[i++];
+        final inProcess =
+            entry.kind.isActivity ||
+            entry.kind == AgentEntryKind.command ||
+            (entry.kind == AgentEntryKind.assistant && entry != reply);
+        if (user != null && inProcess) {
+          if (!started) {
+            started = true;
+            rows.add(
+              _AgentMessageRow.header(user, (
+                finished: finished,
+                expanded: expanded,
+                toggleOwner: pending ? null : owner,
+                status: switch (state) {
+                  _ when user == paused => '等待继续'.tr,
+                  AgentRequestState.running
+                      when _agent.waitingForApproval.value =>
+                    '等待批准'.tr,
+                  AgentRequestState.running =>
+                    executing != null ? '执行命令中'.tr : '思考中'.tr,
+                  _ => null,
+                },
+              )),
+            );
+          }
+          if (!expanded) continue;
+        }
+        // 只把连续的思考和工具记录放进同一条时间线。命令及输出仍用原卡片。
+        final group = [entry];
+        if (entry.kind.isActivity) {
+          while (i < end && entries[i].kind.isActivity) {
+            group.add(entries[i++]);
+          }
+        }
+        rows.add(_AgentMessageRow(group));
+      }
+      start = end;
+    }
+    return rows;
+  }
+
+  String _elapsedLabel(int? elapsed) {
+    // 旧对话没有整轮计时，不能用零散的工具耗时推算。
+    if (elapsed == null) return '执行过程'.tr;
+    if (elapsed < 1000) return '用时不足 1 秒'.tr;
+    final duration = Duration(milliseconds: elapsed);
+    final units = <String, String>{
+      'days': '${duration.inDays}',
+      'hours': '${duration.inHours % 24}',
+      'minutes': '${duration.inMinutes % 60}',
+      'seconds': '${duration.inSeconds % 60}',
+    };
+    if (duration.inDays > 0) {
+      return '用时 @days 天 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
+    }
+    if (duration.inHours > 0) {
+      return '用时 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
+    }
+    if (duration.inMinutes > 0) {
+      return '用时 @minutes 分 @seconds 秒'.trParams(units);
+    }
+    return '用时 @seconds 秒'.trParams(units);
+  }
+
+  Widget _messageRow(_AgentMessageRow row) {
+    final entry = row.group.first;
+    if (row.header case final header?) {
+      final owner = header.toggleOwner;
+      return Padding(
+        key: row.key,
+        padding: EdgeInsets.only(bottom: header.expanded ? 4 : 8),
+        child: _AgentDisclosureButton(
+          key: const ValueKey('agent-process-toggle'),
+          expanded: header.expanded,
+          label: header.status ?? _elapsedLabel(entry.turnElapsedMs),
+          onPressed: owner == null
+              ? null
+              : () => _toggleActivity(
+                  owner,
+                  !header.expanded,
+                  finished: header.finished,
+                ),
+        ),
+      );
+    }
+    final expanded = _activityExpanded[entry] ?? false;
+    final child = entry.kind.isActivity
+        ? _AgentActivityTimeline(
+            entries: row.group,
+            expanded: expanded,
+            onPressed: () => _toggleActivity(entry, !expanded),
+          )
+        : _entry(entry);
+    return KeyedSubtree(key: row.key, child: child);
+  }
+
   Widget _entry(AgentEntry entry) {
     if (entry.command != null) {
       final proposal = entry.command!;
@@ -1261,21 +1394,70 @@ class _AgentReply extends StatelessWidget {
   });
 }
 
-class _AgentActivityTimeline extends StatefulWidget {
-  const _AgentActivityTimeline({required this.entries, super.key});
+typedef _AgentProcess = ({
+  bool finished,
+  bool expanded,
+  AgentEntry? toggleOwner,
+  String? status,
+});
 
-  final List<AgentEntry> entries;
+class _AgentMessageRow {
+  _AgentMessageRow(this.group) : key = ObjectKey(group.first), header = null;
 
-  @override
-  State<_AgentActivityTimeline> createState() => _AgentActivityTimelineState();
+  _AgentMessageRow.header(AgentEntry owner, this.header)
+    : group = [owner],
+      key = ValueKey(owner);
+
+  final List<AgentEntry> group;
+  final Key key;
+  final _AgentProcess? header;
 }
 
-class _AgentActivityTimelineState extends State<_AgentActivityTimeline> {
-  bool _expanded = false;
+class _AgentDisclosureButton extends StatelessWidget {
+  const _AgentDisclosureButton({
+    required this.expanded,
+    required this.label,
+    required this.onPressed,
+    super.key,
+  });
+
+  final bool expanded;
+  final String label;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    expanded: expanded,
+    child: shadcn.GhostButton(
+      onPressed: onPressed,
+      leading: AppIcon(
+        expanded ? AppIcons.chevronDown : AppIcons.chevronRight,
+        size: 14,
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+        ),
+      ),
+    ),
+  );
+}
+
+class _AgentActivityTimeline extends StatelessWidget {
+  const _AgentActivityTimeline({
+    required this.entries,
+    required this.expanded,
+    required this.onPressed,
+  });
+
+  final List<AgentEntry> entries;
+  final bool expanded;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
@@ -1285,25 +1467,19 @@ class _AgentActivityTimelineState extends State<_AgentActivityTimeline> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          shadcn.GhostButton(
+          _AgentDisclosureButton(
             key: const ValueKey('agent-activity-timeline-toggle'),
-            onPressed: () => setState(() => _expanded = !_expanded),
-            leading: AppIcon(
-              _expanded ? AppIcons.chevronDown : AppIcons.chevronRight,
-              size: 14,
-            ),
-            child: Text(
-              '思考与工具调用'.tr,
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-            ),
+            expanded: expanded,
+            onPressed: onPressed,
+            label: '思考与工具调用'.tr,
           ),
-          if (_expanded)
+          if (expanded)
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (final entry in widget.entries)
+                  for (final entry in entries)
                     _AgentActivityItem(key: ObjectKey(entry), entry: entry),
                 ],
               ),

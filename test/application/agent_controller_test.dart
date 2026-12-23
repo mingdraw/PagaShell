@@ -2002,7 +2002,15 @@ void main() {
     await app.agent.historySaved;
     final saved = app.history.items.values.single;
     expect(saved.turns.where((turn) => turn['role'] == 'tool'), hasLength(24));
+    final elapsed = app.agent.entries.first.turnElapsedMs!;
+    expect(saved.messages.first.turnElapsedMs, elapsed);
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    expect(app.agent.entries.first.turnElapsedMs, elapsed);
     await app.agent.continueLastTurn();
+    expect(
+      app.agent.entries.first.turnElapsedMs,
+      greaterThanOrEqualTo(elapsed),
+    );
     final messages = (connect.requests.last.body['messages'] as List<Object?>)
         .cast<Map<String, Object?>>();
     expect(

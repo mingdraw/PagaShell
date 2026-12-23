@@ -59,9 +59,11 @@ class AgentEntry {
     this.archivedFileChange,
     AgentRequestState? requestState,
     String? requestError,
+    int? turnElapsedMs,
     AgentToolSummary? toolSummary,
     this.hadSessionReferences = false,
   }) : _text = text.obs,
+       _savedTurnElapsedMs = turnElapsedMs,
        _toolSummary = Rxn<AgentToolSummary>(toolSummary),
        requestState = Rxn<AgentRequestState>(requestState),
        requestError = RxnString(requestError);
@@ -76,6 +78,10 @@ class AgentEntry {
   final AgentArchivedFileChange? archivedFileChange;
   final Rxn<AgentRequestState> requestState;
   final RxnString requestError;
+  final int? _savedTurnElapsedMs;
+  Stopwatch? _turnTimer;
+  int? get turnElapsedMs =>
+      _turnTimer?.elapsedMilliseconds ?? _savedTurnElapsedMs;
   final bool hadSessionReferences;
   _AgentSessionReferences? _references;
   bool _hasToolCheckpoint = false;
@@ -89,6 +95,7 @@ class AgentEntry {
       final state => state,
     },
     requestError: requestError.value,
+    turnElapsedMs: turnElapsedMs,
     toolSummary: switch (toolSummary) {
       final summary? when summary.elapsedMs == null && !summary.cancelled =>
         AgentToolSummary(summary.target, cancelled: true),
@@ -161,6 +168,8 @@ class AgentController extends GetxController {
   final _tools = _AgentToolState();
   final _queue = _AgentQueueState();
   int get queuedCount => _queue.pending.value.length;
+  AgentEntry? get pausedEntry =>
+      canContinueTurn.value ? _queue.continuation?.entry : null;
   RxList<AgentConversationSummary> get conversations => _storage.conversations;
   RxnString get currentConversationId => _storage.currentConversationId;
   RxBool get loadingHistory => _storage.loadingHistory;
@@ -722,6 +731,7 @@ class AgentController extends GetxController {
   void stop() {
     project?.cancelApproval(ProjectCaller.agent);
     final active = _queue.active;
+    active?.entry._turnTimer?.stop();
     final wasBusy = busy.value || active != null;
     _discardContinuation();
     _preserveInterruptedBatch(active);

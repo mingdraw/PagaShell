@@ -108,6 +108,8 @@ extension _AgentQueueOperations on AgentController {
     bool current() => _live(generation) && identical(_queue.active, request);
     if (!current()) return;
     _tools.activeTargets = request.targets;
+    // 续跑复用同一条用户消息的秒表，排队和等待继续的时间不计入用时。
+    (request.entry._turnTimer ??= Stopwatch()).start();
     request.entry.requestState.value = AgentRequestState.running;
     if (!current()) return;
     error.value = null;
@@ -125,6 +127,7 @@ extension _AgentQueueOperations on AgentController {
     required bool paused,
   }) {
     if (!_live(generation)) return;
+    request.entry._turnTimer?.stop();
     if (!committed && !paused) _rejectPending();
     if (!_live(generation)) return;
     request.entry.requestError.value = committed || paused ? null : error.value;
