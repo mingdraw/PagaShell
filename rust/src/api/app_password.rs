@@ -1,9 +1,6 @@
 //! The verifier lives only in the OS secure store. Never report the input or PHC string.
 use anyhow::{anyhow, ensure, Result};
-use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Algorithm, Argon2, Params, Version,
-};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use ring::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroizing;
 
@@ -21,9 +18,8 @@ pub fn create_app_password(password: String) -> Result<String> {
     SystemRandom::new()
         .fill(&mut salt)
         .map_err(|_| anyhow!(INVALID))?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| anyhow!(INVALID))?;
     hasher()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password_with_salt(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|_| anyhow!(INVALID))
 }
@@ -43,7 +39,7 @@ pub fn verify_app_password(password: String, verifier: String) -> Result<bool> {
     );
     match hasher().verify_password(password.as_bytes(), &hash) {
         Ok(()) => Ok(true),
-        Err(argon2::password_hash::Error::Password) => Ok(false),
+        Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
         Err(_) => Err(anyhow!(INVALID)),
     }
 }
@@ -51,6 +47,16 @@ pub fn verify_app_password(password: String, verifier: String) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_verifier_created_by_argon2_0_5() {
+        // Synthetic fixture from the previous implementation, with a fixed test salt.
+        let verifier = concat!(
+            "$argon2id$v=19$m=65536,t=3,p=4$Zml4ZWQtdGVzdC1zYWx0IQ",
+            "$o/WCZGFzual66Fwa/5mAbNxLxvN3/DQ9c5XLMquMpuc"
+        );
+        assert!(verify_app_password("legacy-test-input".into(), verifier.into()).unwrap());
+    }
 
     #[test]
     fn salted_password_and_fixed_parameters() {

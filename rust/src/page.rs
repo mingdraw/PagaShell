@@ -198,7 +198,7 @@ impl PageConnector {
         addresses: Option<Arc<[SocketAddr]>>,
     ) -> Result<Self> {
         let tls = if let Some(fingerprint) = gateway_pin(&gateway)? {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             // Reuse the verifier and config; require the pinned certificate on
             // each connection so rotation cannot be hidden by a cached ticket.
             let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())

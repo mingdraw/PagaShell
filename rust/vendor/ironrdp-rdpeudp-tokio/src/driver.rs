@@ -1021,7 +1021,7 @@ mod tests {
 
         // Only draining what's already queued frees room; nothing else in
         // this test touches the send buffer.
-        driver.drain_transmits().await.expect("drain_transmits");
+        driver.drain_transmits(false).await.expect("drain_transmits");
 
         driver.flush_pending_write().await.expect("flush_pending_write");
         assert!(

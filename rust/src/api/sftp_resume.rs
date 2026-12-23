@@ -11,7 +11,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) struct ResumeCheck<'a> {
     sftp: &'a TransferSftp,
     cancel: &'a CancellationToken,
-    handle: &'a str,
+    handle: &'a SftpHandle,
     path: &'a str,
     attrs: &'a FileAttributes,
     progress: &'a (dyn Fn(TransferProgress) + Sync),
@@ -22,7 +22,7 @@ impl<'a> ResumeCheck<'a> {
     pub(super) fn new(
         sftp: &'a TransferSftp,
         cancel: &'a CancellationToken,
-        handle: &'a str,
+        handle: &'a SftpHandle,
         path: &'a str,
         attrs: &'a FileAttributes,
         progress: &'a (dyn Fn(TransferProgress) + Sync),
@@ -194,7 +194,7 @@ impl<'a> ResumeCheck<'a> {
                 .await
                 .context("读取本地文件失败")?;
             let (buf, digest) = tokio::task::spawn_blocking(move || {
-                let digest = format!("{:x}", Sha256::digest(&buffer[..len]));
+                let digest = hex::encode(Sha256::digest(&buffer[..len]));
                 (buffer, digest)
             })
             .await?;

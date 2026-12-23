@@ -4,6 +4,7 @@ use core::any::Any;
 use core::time::Duration;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::gpu::HwVideoFrame;
@@ -46,7 +47,22 @@ const DECODE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Starting COM, Media Foundation and the transform cold can take seconds on a loaded machine.
 /// The graphics pipeline creates its decoder once per connection and loses H.264 for the whole
 /// session when this expires, so it allows for that rather than for the usual start.
-const START_TIMEOUT: Duration = Duration::from_secs(2);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time a decode keeps asking the transform for its picture after the transform reported that it needs more
+/// input.
+///
+/// The transform can report that before it has finished the picture of the sample it was just given, and the picture
+/// then arrives a few milliseconds later.
+/// A sample that never turns into a picture holds the worker for the whole wait before its decode fails.
+/// Commands wait behind it, since the worker handles them one at a time, and the caller gets its error that much later.
+/// That cost is accepted, because the frame is lost either way.
+/// The wait stays well under [`DECODE_TIMEOUT`], so waiting for a slow picture doesn't make the caller abandon the
+/// decoder.
+const PICTURE_WAIT: Duration = Duration::from_millis(100);
+/// Pause between two asks for a picture that isn't there yet.
+const PICTURE_POLL: Duration = Duration::from_millis(1);
+// INVARIANT: PICTURE_WAIT < DECODE_TIMEOUT, so the wait alone can't make the caller give up on the decoder.
+const _: () = assert!(PICTURE_WAIT.as_nanos() < DECODE_TIMEOUT.as_nanos());
 /// Spacing of the synthetic sample times, in 100-ns units (30 frames per second).
 const SAMPLE_DURATION: i64 = 333_333;
 
@@ -475,8 +491,13 @@ impl Transform {
             Err(error) => return Err(DecoderError::new("the H.264 decoder rejected the sample", error)),
         }
         self.pending_samples = self.pending_samples.saturating_add(1);
-        self.drain(timestamp, true)?
-            .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
+        let mut frame = self.drain(timestamp, true)?;
+        let started = Instant::now();
+        while frame.is_none() && started.elapsed() < PICTURE_WAIT {
+            thread::sleep(PICTURE_POLL);
+            frame = self.drain(timestamp, true)?;
+        }
+        frame.ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
     }
 
     fn decode(&mut self, data: Vec<u8>) -> DecoderResult<Picture> {

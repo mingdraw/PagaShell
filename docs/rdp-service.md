@@ -138,7 +138,7 @@ cargo test --manifest-path rust/Cargo.toml --locked desktop_clipboard
 
 2026-10-20 实机诊断在认证成功后捕获到 `Srl(MissingTerminator)`，发生于 EGFX `WireToSurface2` 的 RemoteFX Progressive 细化解码。Windows 会省略 SRL 数据末尾的零字节和零位，旧解码器将其视为缺失终止符并结束会话。
 
-当前固定 IronRDP [85e88c2](https://github.com/Devolutions/IronRDP/commit/85e88c2424d8c36407f81540cc1f3cf8d3436a7d)，保留[上游 SRL 兼容修复](https://github.com/Devolutions/IronRDP/pull/2134)。解码器按所需系数数量处理尾部零位，仍拒绝非法幅值位数。会话内诊断只截取 EGFX 解码错误字段，最多 1024 字符，不采集报文、图像或凭据，也不安装全局日志订阅器。
+当前固定使用 IronRDP [0.19.0](https://docs.rs/crate/ironrdp/0.19.0)，包含[上游 SRL 兼容修复](https://github.com/Devolutions/IronRDP/pull/2134)。解码器按所需系数数量处理尾部零位，仍拒绝非法幅值位数。会话内诊断只截取 EGFX 解码错误字段，最多 1024 字符，不采集报文、图像或凭据，也不安装全局日志订阅器。
 
 本地回归覆盖省略尾零的 SRL、空 SRL 的有限零系数输出、非法幅值位数及实际 Progressive 系数细化；现有 H.264 像素与帧确认回归同时通过。Rust 测试 55 项通过、1 项需手动设置目标地址的握手探测跳过，`cargo fmt --check` 与 `cargo clippy --locked --all-targets -- -D warnings` 通过。macOS Debug 与 Release 构建通过；Debug 实机连接同一台 Windows 后已显示真实桌面，窗口最小化、恢复及普通按键输入、取消输入后的画面均能更新，本次验证未复现该解码断开。
 
@@ -200,7 +200,7 @@ flutter test integration_test/rdp_rendering_performance_test.dart -d macos
 - 滚轮空闲后，水平和垂直累计量都是整格（每格 120 单位）时立即入队。细小增量与后续连续滚动按 16 毫秒合并，保留舍入余量。RDP 每个滚轮事件最多携带 255 单位。见 [滚轮回显实测](performance.md#desktop-wheel-20261213)。
 - EGFX 图形消息默认在每个会话的单个解码任务中依序处理。读取和输入独立推进，解码积压时限制网络读入量；分辨率重激活前会处理完旧图形消息。`PAGASHELL_RDP_ASYNC_DECODE=0` 可切回会话循环内解码。
 - 显式设置 `PAGASHELL_RDP_BITMAP_CACHE=1` 后，CPU 合成路径可在重连时向支持 EGFX 持久缓存的远端提供位图索引。缓存以 AES-GCM 写入应用缓存目录 `rdp_bitmap_cache`，密钥由系统安全存储保护。按地址、端口、证书和账户隔离，同一地址和端口最多 32 MiB，总计最多 128 MiB。密钥或磁盘不可用时跳过缓存；关闭应用后可删除该目录。
-- 本地 IronRDP 补丁（含 ClearCodec 覆盖率修复、EGFX GPU 合成挂钩、原生解码与 GPU 合成器、传统 GDI 缓存与绘图指令、UDP 固定证书配置）均基于上游 `85e88c2` 整理并导出为统一补丁文件，见 [`rust/vendor/README.md`](../rust/vendor/README.md) 与 `rust/vendor/patches/`。
+- IronRDP 0.19.0 负责 CredSSP、GDI 缓存协商与绘制、服务端断开错误码和 UDP 探测应答。首次连接和分辨率变化后按协商色深启用绘制指令，设置 `PAGASHELL_RDP_GDI_CACHE=0` 可关闭。局部刷新、重激活时的压缩历史、原生解码与 GPU 合成、UDP 证书绑定与统计仍依赖[本地补丁](../rust/vendor/README.md)。
 
 ### 性能对照与现场验收
 

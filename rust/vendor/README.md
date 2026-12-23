@@ -1,71 +1,35 @@
-# Local IronRDP patches
+# Local dependency patches
 
-The vendored IronRDP crates are based on upstream
-[IronRDP 85e88c2](https://github.com/Devolutions/IronRDP/commit/85e88c2424d8c36407f81540cc1f3cf8d3436a7d).
-The crate manifests pin the exact same Git revision for all non-vendored
-IronRDP crates so every crate shares identical protocol types. Licenses and
-third-party notices are preserved in each vendored crate directory.
+## IronRDP 0.19.0
 
-## Patch series (`rust/vendor/patches/`)
+The client uses [IronRDP 0.19.0](https://docs.rs/crate/ironrdp/0.19.0) from
+crates.io. The individual crates have independent version numbers. Cargo.lock
+pins the full set. Cargo.toml overrides the three shared graphics and session
+crates under `[patch.crates-io]` and uses path dependencies for the native
+decoder and UDP transport.
 
-Each vendored crate's diff against upstream `85e88c2` (excluding standalone
-`Cargo.toml` manifest adaptation) is also exported as a clean, reviewable
-unified patch under `rust/vendor/patches/` to facilitate upstream PRs and
-future IronRDP rebases:
+The published connector handles SSPI 0.24, CredSSP and cache negotiation.
+The session uses upstream drawing orders, glyph and bitmap caches, offscreen
+surfaces and server error codes. Apply the negotiated drawing order color
+depth after initial activation and each reactivation. IronRDP also handles
+Annex B splitting, top-down RGBA planar decoding and UDP probe replies.
 
-1. `0001-ironrdp-graphics-clearcodec-coverage-and-progressive-scratch.patch`
-   - Explicit ClearCodec pixel coverage convention so glyph cache hits preserve
-     original coverage instead of importing a previous surface's background
-     (fixes black-block artifacts).
-   - Reuses ClearCodec and Progressive scratch storage and preserves valid
-     Progressive tiles when another tile fails to decode.
-2. `0002-ironrdp-egfx-compositor-gpu-hooks-and-avc-direct.patch`
-   - Retains untouched ClearCodec pixels, reports missing cache entries, and
-     reports exact remaining EGFX bytes in `FrameAcknowledge`.
-   - Direct AVC420 YUV→RGBA decoding from borrowed OpenH264 planes and direct
-     output blitting into an opaque framebuffer with deferred ordered ACKs.
-   - Adds `ironrdp_egfx::gpu` (`HwVideoFrame`, `GpuPresentedFrame`,
-     `GpuCompositor`) and `H264Decoder::decode_hw` hooks so hardware-decoded
-     AVC420 / AVC444 / AVC444v2 and mixed EGFX surface commands can composite
-     directly on the GPU with automatic CPU fallback.
-   - Adds `GraphicsPipelineClient::request_quality_reset` for in-channel
-     V10.3–V10.7 `AVC_THIN_CLIENT` / `SMALL_CACHE` adaptive quality switching.
-3. `0003-ironrdp-egfx-native-hw-decoders-and-gpu-compositors.patch`
-   - Hardware H.264 decoders: Media Foundation + D3D11 (Windows), VideoToolbox
-     (macOS), and runtime-loaded FFmpeg VA-API (Linux).
-   - Zero-readback GPU EGFX compositors:
-     - macOS `MetalGpuCompositor` (VideoToolbox NV12 `CVPixelBuffer` → Metal
-       compute shaders → pooled IOSurface-backed BGRA `CVPixelBuffer`).
-     - Windows `D3D11GpuCompositor` (shared multithreaded `ID3D11Device` with
-       Media Foundation → HLSL compute shaders → triple-buffered
-       `D3D11_RESOURCE_MISC_SHARED` DXGI output ring + `ID3D11Fence`).
-4. `0004-ironrdp-session-direct-blit-and-gdi-caches.patch`
-   - Direct opaque RGBA32 blitting from EGFX into `DecodedImage` and bypass of
-     CPU draining when a `GpuCompositor` is active.
-   - Classic MS-RDPEGDI drawing order decoder & renderer (`gdi.rs`) with
-     memory-bounded `BitmapCache` / `BitmapCacheRev2` (32 MiB), `GlyphCache` +
-     fragment cache (8 MiB), `OffscreenBitmapCache` (16 MiB), and primary /
-     secondary / alternate-secondary orders (`DstBlt`, `PatBlt` with solid /
-     hatched / 8×8 monochrome brushes, `ScrBlt`, `LineTo`, `Polyline`,
-     `OpaqueRect`, `MultiOpaqueRect`, `MemBlt`, `FastIndex`, `FastGlyph`,
-     `GlyphIndex`, `SwitchSurface`, `CreateOffscreenBitmap`, `FrameMarker`),
-     reset cleanly on session reactivation.
-   - Exposes `ActiveStage::prepare_fast_path_during_reactivation` and
-     `ActiveStage::decompress_share_data` so bulk decompression history stays
-     synchronized, compressed reactivation/finalization PDUs (such as xrdp's)
-     decode cleanly, and post-`DemandActive` cache-populating orders (e.g.
-     `CacheGlyph` / `CacheBitmap`) replay after reactivation.
-5. `0005-ironrdp-connector-gdi-cache-capabilities.patch`
-   - Adds opt-in `Config::enable_gdi_caches` (default `false`) to advertise
-     classic MS-RDPEGDI `Order`, `BitmapCacheRev2`, `GlyphCache` (`Full`), and
-     `OffscreenBitmapCache` capabilities for non-EGFX servers.
-6. `0006-ironrdp-rdpeudp-tokio-pinned-tls-config.patch`
-   - Allows supplying a complete client `rustls::ClientConfig` so PagaShell pins
-     the UDP multitransport TLS handshake to the verified primary TCP leaf
-     certificate.
-   - Exposes lock-free `UdpTransport::stats()` (`UdpTransportStats`) for real-time
-     smoothed RTT and packet retransmission telemetry.
-7. `0007-vnc-rs-apple-ard-and-macos-screen-sharing.patch` (based on `vnc-rs 0.6.0`)
+Each patch under [patches/](patches/) is relative to the matching published
+crate's source under `crates/<name>/`. They apply independently. Standalone
+manifests are maintained here separately, including dependency paths, native
+build dependencies and the UDP driver's SHA-2 version.
+
+| Source patch | PagaShell additions |
+| --- | --- |
+| [ironrdp-session 0.15.0](patches/ironrdp-session-0.15.0.patch) | Preserve compression history during reactivation, sparse bitmap damage, direct framebuffer updates and snapshots for asynchronous uploads. |
+| [ironrdp-graphics 0.12.0](patches/ironrdp-graphics-0.12.0.patch) | Reuse ClearCodec and Progressive buffers, retain subcodec coverage and write bottom-up planar rows into pitched desktop memory. |
+| [ironrdp-egfx 0.6.0](patches/ironrdp-egfx-0.6.0.patch) | Direct CPU and GPU compositing, regional AVC conversion, decoder recovery, codec tracking and frame acknowledgement feedback. |
+| [ironrdp-egfx-native 0.3.0](patches/ironrdp-egfx-native-0.3.0.patch) | VideoToolbox and Metal, Media Foundation and D3D11, optional VA-API, plus native build integration. |
+| [ironrdp-rdpeudp-tokio 0.4.0](patches/ironrdp-rdpeudp-tokio-0.4.0.patch) | Supply the TLS configuration bound to the primary connection's certificate and expose live transport statistics. |
+
+## VNC patches
+
+- `0007-vnc-rs-apple-ard-and-macos-screen-sharing.patch` (based on `vnc-rs 0.6.0`)
    - Negotiates `RFB 003.889` (macOS Screen Sharing) as RFB 3.8 instead of
      downgrading to RFB 3.3, and detects Apple servers for native Option/Command
      modifier mapping.
@@ -82,80 +46,35 @@ future IronRDP rebases:
      `recv_event`, coalesces queued client socket writes in a 128 KiB I/O loop,
      adds dynamic mid-session `set_pixel_format` (including `PixelFormat::rgb565`
      and 16-bit cursor decoding), and preserves UTF-8 / ISO 8859-1 clipboard text.
-8. `0008-ironrdp-session-preserve-server-error-info.patch`
-   - Keeps the typed Set Error Info diagnostic in the active stage output so
-     PagaShell can identify graphics failures during a display change.
-9. `0009-ironrdp-egfx-track-observed-codecs.patch`
-   - Tracks only the codec IDs on the wire since the last graphics reset, so a
-     disconnect report can distinguish received codecs from negotiated support.
-10. `0010-ironrdp-async-gpu-frames-and-decoder-recovery.patch`
-    - Pools patch uploads and separates GPU completion from frame composition.
-    - Holds D3D11 output slots until the frame consumer releases its lease.
-    - Probes DXVA support and lets hardware decode failures request fresh output.
-11. `0011-vnc-rs-reuse-frame-buffers.patch` (on the PagaShell `vnc-rs 0.6.0` snapshot)
+- `0011-vnc-rs-reuse-frame-buffers.patch` (on the PagaShell `vnc-rs 0.6.0` snapshot)
     - Passes socket reads as `Bytes` and bounds pending chunks.
     - Recycles Raw and ZRLE rectangles within a two-buffer memory budget and
       decodes ZRLE tiles directly into their destination rows.
     - Emits opt-in per-update wire and encoding counters, with regressions for
       fragmented input, row layout, and buffer reuse.
-12. `0012-vnc-rs-extended-encodings-and-updates.patch` (after patch 0011)
+- `0012-vnc-rs-extended-encodings-and-updates.patch` (after patch 0011)
     - Adds Hextile, RFB Zlib, and 16-/32-bit Tight decoding in the negotiated
       pixel order, including a bounded JPEG decoder based on `zune-jpeg`.
     - Adds live encoding priorities and compression/quality hints, plus
       ContinuousUpdates and Fence negotiation, messages, and frame counters.
-13. `0013-ironrdp-egfx-avc420-region-conversion.patch` (after patch 0010)
-    - Keeps OpenH264 picture decoding and reference management intact. For
-      sparse AVC420 updates, converts only the affected 2×2 chroma samples
-      to RGBA with the original frame pitch. Other decoders retain the
-      full-picture default. Empty or dense region lists use full conversion.
-14. `0014-vnc-rs-zrle-indexed-rows.patch` (after patch 0012)
+- `0014-vnc-rs-zrle-indexed-rows.patch` (after patch 0012)
     - Expands packed palette bytes into groups of eight, four or two pixels
       at the negotiated pixel width. Validates every used index and skips
       low padding bits at row ends, including partial right-edge tiles. Shares
       fixed-width pixel fill and indexed expansion in the codec module.
-15. `0015-ironrdp-session-sparse-bitmaps.patch` (after patch 0004)
-    - Preserves separate regions in fast-path and slow-path bitmap updates.
-      Merges consecutive runs without filling gaps, bounds damage output to
-      1,024 entries per update and shares the padded and unpadded raw decoder.
-16. `0016-vnc-rs-tight-hextile-pixels.patch` (after patch 0014)
+- `0016-vnc-rs-tight-hextile-pixels.patch` (after patch 0014)
     - Uses the shared fill and palette routines for Tight and Hextile.
       Expands Tight compact RGB directly from the inflate buffer in bounded
       spans, retaining the four persistent streams and negotiated byte order.
-17. `0017-ironrdp-planar-pixels.patch` (after patches 0013 and 0015)
-    - Expands RDP6 plane runs into bounded scanlines and interleaves the
-      planes directly into opaque RGBA for classic updates, GDI caches and
-      EGFX. Preserves the RGB24 API, source stride, subsampling and row order.
-18. `0018-vnc-rs-zrle-runs.patch` (after patch 0016)
+- `0018-vnc-rs-zrle-runs.patch` (after patch 0016)
     - Decodes plain and indexed runs into destination rows at the negotiated
       pixel width. Reads a compact pixel and its first length byte together,
       including across a refill. Rejects runs that cross tile boundaries.
-19. `0019-ironrdp-egfx-avc444-rows.patch` (after patch 0017)
-    - Reconstructs AVC444 and AVC444v2 chroma in groups of columns, filters
-      even rows before RGB conversion, and shares the session's bounded AVC
-      output buffer. Preserves cropped edge samples and the hardware path.
-20. `0020-ironrdp-egfx-scroll-and-fill.patch` (after patch 0019)
-    - Moves a single scroll in overlap-safe order and reads across surfaces
-      with the source pitch. Multiple destinations on the same surface retain
-      a bounded snapshot. Fills clipped RGBA spans one row at a time.
-21. `0021-vnc-rs-solid-rectangles.patch` (after patch 0018)
+- `0021-vnc-rs-solid-rectangles.patch` (after patch 0018)
     - Adds opt-in 32-bit `VncEvent::Fill` for Tight, Hextile and ZRLE.
       Materializes deferred solid tiles on the first mixed tile, preserving
       palette, foreground, stream state, wire counters and event order.
-22. `0022-ironrdp-planar-desktop-rows.patch` (after patch 0017)
-    - Validates all RDP6 planes and destination bounds before interleaving
-      into a pitched RGBA desktop. Preserves the buffered path for software
-      cursors and other formats. Recognizes previously validated zero-delta
-      scanlines by exact encoded bytes within one plane.
-23. `0023-ironrdp-gdi-blits.patch` (after patch 0017)
-    - Shares cached and offscreen bitmap storage. Copies screen rows in
-      overlap-safe order, preserving the distinct missing-source behavior of
-      ScrBlt and MemBlt. Compares all 256 raster operations with an immutable
-      source and checks offscreen self-copy and delta-encoded orders.
-24. `0024-ironrdp-session-image-clone.patch` (after patch 0022)
-    - Allows an in-process texture upload to hold the decoded image. An
-      outstanding upload after a timeout keeps its own snapshot when the
-      session next writes to the image.
-25. `0025-vnc-rs-pixel-payload-start.patch` (after patch 0021)
+- `0025-vnc-rs-pixel-payload-start.patch` (after patch 0021)
     - Adds an opt-in event after the validated header of a single pixel
       rectangle above a configurable size threshold. CopyRect, metadata and
       multi-rectangle updates are excluded. FrameComplete still follows all
@@ -174,13 +93,17 @@ for the `pagashell-tun-helper` workspace member (`rust/virtual_adapter/`):
 
 ## Testing & rebasing
 
-Regression tests in `rust/src/desktop.rs`, `rust/src/rdp.rs`,
-`rust/vendor/ironrdp-egfx`, and `rust/vendor/ironrdp-egfx-native` verify
-ClearCodec coverage, EGFX H.264/AVC444/Progressive/ACKs, Metal GPU composition,
-classic GDI caches/orders, and capability negotiation. When rebasing onto a
-newer IronRDP commit, apply or drop merged patches from `rust/vendor/patches/`,
-update all vendored `Cargo.toml` manifests to the new commit hash together, and
-refresh `rust/Cargo.lock`.
+Run `cargo test --workspace --locked` in `rust/` for the application and
+virtual adapter. Vendor crates are excluded from the workspace. Run
+`cargo test --manifest-path vendor/<name>/Cargo.toml --lib` for each
+component. Enable `openh264-bundled` for EGFX and `rustls-aws-lc-rs` for
+the UDP driver. Native tests require the corresponding host.
+
+For an upgrade, compare each patch against the new published crate, drop
+changes already present upstream and refresh the standalone manifests and
+lockfile together. Verify each patch with `git apply --check` in a scratch
+tree containing the pristine `crates/<name>/src/`, then apply it and compare
+the resulting source and any native `build.rs` with this directory.
 
 The ignored `benchmark_4k_zrle` test in `vnc-rs` measures decoding into a
 rectangle buffer using a synthetic 3840×2160 update. Run it in release mode

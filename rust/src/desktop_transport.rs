@@ -579,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn graphics_disconnect_code_is_preserved_before_and_during_reactivation() {
         use ironrdp::pdu::rdp::server_error_info::RdpSpecificCode;
-        use ironrdp::session::{ActiveStageOutput, GracefulDisconnectReason};
+        use ironrdp::session::ActiveStageOutput;
 
         let io_channel = 1003;
         let user_channel = 1005;
@@ -604,9 +604,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             outputs.as_slice(),
-            [ActiveStageOutput::Terminate(GracefulDisconnectReason::ServerError(info))]
-                if *info == failure
+            [ActiveStageOutput::Terminate(_)]
         ));
+        assert_eq!(stage.take_server_error_info(), Some(failure));
+        assert_eq!(stage.take_server_error_info(), None);
 
         let (tx, rx) = mpsc::channel(2);
         for bytes in [
@@ -866,8 +867,9 @@ mod tests {
             deferred_bytes: 0,
         };
         let mut stage = test_stage();
-        let mut activation =
-            ConnectionActivationSequence::new(crate::rdp::config(), io_channel, user_channel);
+        let mut config = crate::rdp::config();
+        config.bitmap = Some(crate::rdp::bitmap_config(true).unwrap());
+        let mut activation = ConnectionActivationSequence::new(config, io_channel, user_channel);
         let mut buf = WriteBuf::new();
 
         let finalized = loop {
@@ -888,11 +890,17 @@ mod tests {
             if let ConnectionActivationState::Finalized {
                 desktop_size,
                 share_id: negotiated_share_id,
+                drawing_orders_color_depth,
                 refresh_rect_support,
                 ..
             } = activation.connection_activation_state()
             {
-                break (desktop_size, negotiated_share_id, refresh_rect_support);
+                break (
+                    desktop_size,
+                    negotiated_share_id,
+                    refresh_rect_support,
+                    drawing_orders_color_depth,
+                );
             }
         };
 
@@ -901,9 +909,12 @@ mod tests {
         assert_eq!(finalized.1, share_id);
         assert!(finalized.2);
 
-        // Reactivate stage (resets gdi_processor) and create resized framebuffer.
+        // Reactivation recreates the renderer with the newly negotiated color depth.
         let mut image = crate::rdp::new_image(finalized.0).unwrap();
         assert!(stage.reactivate(io_channel, user_channel, share_id, false, false, 1600));
+        stage.set_drawing_orders(Some(ironrdp::session::DrawingOrdersConfig {
+            color_depth: finalized.3.unwrap(),
+        }));
 
         // 1) Deferred Fast-Path CacheGlyph replays first and populates the fresh glyph cache!
         let replayed_fp = reader.read().await.unwrap();

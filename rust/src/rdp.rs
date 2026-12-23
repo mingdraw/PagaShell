@@ -47,10 +47,21 @@ pub(crate) fn new_image(size: connector::DesktopSize) -> Result<DecodedImage> {
     Ok(DecodedImage::new_opaque_rgba(size.width, size.height))
 }
 
+pub(crate) fn bitmap_config(drawing_orders: bool) -> Result<connector::BitmapConfig> {
+    Ok(connector::BitmapConfig {
+        color_depth: 32,
+        lossy_compression: true,
+        codecs: pdu::rdp::capability_sets::client_codecs_capabilities(&[])
+            .map_err(|e| anyhow::anyhow!(e))?,
+        drawing_orders,
+    })
+}
+
 pub(crate) fn config() -> connector::Config {
     use pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
     use pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+    #[allow(deprecated)] // IronRDP 0.19 still requires enable_audio_playback in the struct literal.
     connector::Config {
         credentials: Credentials::UsernamePassword {
             username: String::new(),
@@ -102,16 +113,18 @@ pub(crate) fn config() -> connector::Config {
         request_data: None,
         autologon: true,
         enable_audio_playback: false,
+        audio_playback_mode: Some(connector::AudioPlaybackMode::Disabled),
         enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
         compression_type: Some(CompressionType::K64),
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
-        enable_gdi_caches: false,
         performance_flags: PerformanceFlags::default(),
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -295,7 +308,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let verifier = FingerprintVerifier::with_roots(
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             Arc::new(roots),
         );
         let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(1_577_836_800));
@@ -333,7 +346,7 @@ mod tests {
         assert_eq!(check(cert.der(), "windows.test"), None);
         assert!(!verifier.supported_verify_schemes().is_empty());
         let missing_roots = FingerprintVerifier::with_roots(
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             Arc::new(rustls::RootCertStore::empty()),
         );
         missing_roots
@@ -366,7 +379,7 @@ mod tests {
 
         let run_exchange = |enable_gdi_caches: bool| -> ClientConfirmActive {
             let mut cfg = config();
-            cfg.enable_gdi_caches = enable_gdi_caches;
+            cfg.bitmap = Some(bitmap_config(enable_gdi_caches).unwrap());
             let mut seq = ConnectionActivationSequence::new(cfg, 1003, 1001);
             let demand = ShareControlHeader {
                 share_control_pdu: ShareControlPdu::ServerDemandActive(ServerDemandActive {

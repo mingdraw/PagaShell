@@ -919,14 +919,7 @@ async fn exec_query(
         );
     }
 
-    let key = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_string(&Value::Object(query.clone()))
-                .unwrap()
-                .as_bytes()
-        )
-    );
+    let key = hex::encode(Sha256::digest(serde_json::to_vec(&query).unwrap()));
     let version = cache.revision().await;
     if args.get("refresh") != Some(&Value::Bool(true)) {
         if let Some((CachePayload::Query(prev), at)) = cache.lookup(session_id, &key).await {

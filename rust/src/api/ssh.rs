@@ -15,12 +15,15 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{
+    decode_secret_key, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
+    PublicKeyOrCertificate,
+};
 use russh::{ChannelMsg, Disconnect, MethodKind};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::Limits as SftpLimits;
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
@@ -214,10 +217,15 @@ const TRANSFER_RESPONSE_ATTEMPTS: usize = 3;
 const SSH_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn sftp_client_config() -> SftpConfig {
+    let defaults = SftpConfig::default();
     SftpConfig {
+        // Metadata sessions read bounded text files. Bulk reads use TransferSftp's own window.
+        max_concurrent_reads: 1,
         max_concurrent_writes: TRANSFER_MAX_CONCURRENT_WRITES,
-        // 包大小和单请求超时沿用库默认值，读写长度仍由服务端 limits 收窄。
-        ..SftpConfig::default()
+        // v4 otherwise splits a 128 KiB write into multiple 32 KiB framed requests.
+        // The library still applies the server's packet and write limits.
+        max_write_packet_len: defaults.max_packet_len,
+        ..defaults
     }
 }
 
@@ -366,11 +374,19 @@ impl client::Handler for PinningHandler {
     type Error = russh::Error;
 
     // 初次握手仅记录密钥，不发送凭据、不开放会话通道。
-    // 认证由 ssh_authenticate 的指纹门禁控制；重协商不得替换密钥。
+    // 认证由 ssh_authenticate 的指纹门禁控制；重协商沿用 russh 的密钥一致性检查。
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Only bare host keys are negotiated. A host certificate would require CA validation.
+        let PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_key
+        else {
+            return Ok(false);
+        };
         let mut key = self.key.lock().await;
         match key.as_ref() {
             Some(pinned) => Ok(pinned.key_data() == server_public_key.key_data()),
@@ -546,12 +562,11 @@ async fn handshake(
 ) -> Result<SshHandshake> {
     let using_page = page_gateway.is_some();
     let mut mosh_peer = None;
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        nodelay: true,
-        window_size: 8 * 1024 * 1024,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.nodelay = true;
+    config.window_size = 8 * 1024 * 1024;
+    let config = Arc::new(config);
 
     let key = Arc::new(Mutex::new(None));
     let x11 = ssh_x11::Gate::default();
@@ -2934,7 +2949,7 @@ impl TransferSftp {
     async fn read(
         &self,
         cancel: &CancellationToken,
-        handle: &str,
+        handle: &SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>> {
@@ -2957,7 +2972,7 @@ impl TransferSftp {
     fn read_range<'a>(
         &'a self,
         cancel: &'a CancellationToken,
-        handle: &'a str,
+        handle: &'a SftpHandle,
         start: u64,
         end: u64,
         window: usize,
@@ -3070,7 +3085,7 @@ async fn download_inner(
 
     // If the server did not supply the size, read until EOF as before. Otherwise
     // keep a fixed request window and yield contiguous ranges in file order.
-    let remote = remote.as_str();
+    let remote = &remote;
     let reads = match meta.size {
         Some(end) => futures_util::future::Either::Left(sftp.read_range(
             cancel,
@@ -3261,9 +3276,10 @@ async fn upload_inner(
     };
 
     // Raw WRITE includes the packet length, type, request id, handle, offset and data length.
-    let chunk = sftp
-        .write_len
-        .min(sftp.packet_len.saturating_sub(25 + remote.len() as u64)) as usize;
+    let chunk = sftp.write_len.min(
+        sftp.packet_len
+            .saturating_sub(25 + remote.as_bytes().len() as u64),
+    ) as usize;
     anyhow::ensure!(chunk > 0, "SFTP 子系统数据包限制过小");
     let mut local = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
     let mut pending = VecDeque::with_capacity(TRANSFER_MAX_CONCURRENT_WRITES);
@@ -3284,11 +3300,7 @@ async fn upload_inner(
             }
             anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
             // Poll once to dispatch in file order, retaining the confirmation for flush.
-            let mut write = Box::pin(sftp.session.write(
-                remote.as_str(),
-                transferred,
-                buf[..n].to_vec(),
-            ));
+            let mut write = Box::pin(sftp.session.write(&remote, transferred, buf[..n].to_vec()));
             match futures_util::poll!(&mut write) {
                 std::task::Poll::Ready(result) => {
                     result.context("写入远程文件失败")?;
@@ -3321,12 +3333,12 @@ async fn upload_inner(
             for ack in pending {
                 let _ = ack.await;
             }
-            let _ = sftp.session.close(remote.as_str()).await;
+            let _ = sftp.session.close(&remote).await;
         })
         .await;
         return Err(error);
     }
-    transfer_io(cancel, sftp.session.close(remote.as_str()))
+    transfer_io(cancel, sftp.session.close(&remote))
         .await
         .context("关闭远程文件失败")?;
     let source_after = local
@@ -3440,6 +3452,13 @@ async fn shell_tx(session_id: u32) -> Result<mpsc::Sender<ShellCmd>> {
         .get(&session_id)
         .and_then(|e| e.shell_tx.clone())
         .ok_or_else(|| anyhow!("终端未启动或会话不存在: {session_id}"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_server_config(key: PrivateKey) -> russh::server::Config {
+    let mut config = russh::server::Config::default();
+    config.keys.push(key);
+    config
 }
 
 #[cfg(test)]
@@ -3803,10 +3822,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let config = Arc::new(server::Config {
-                keys: vec![test_key(41)],
-                ..Default::default()
-            });
+            let config = Arc::new(test_server_config(test_key(41)));
             let session = server::run_stream(config, socket, ForwardTestServer { requests, allow })
                 .await
                 .unwrap();
@@ -4021,11 +4037,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .await
         .unwrap();
         assert_eq!(received.recv().await.unwrap().kind, "ready");
-        // UDP connect 仅查询本机路由，不发送数据。可联网环境验证非回环网卡，
-        // 离线环境仍验证回环访问；两者都使用同一组通配监听端口。
+        // UDP connect 只查询路由。优先使用本地链路，避免默认路由指向无法回连的 TUN 地址。
         let probe = std::net::UdpSocket::bind(("0.0.0.0", 0)).unwrap();
         let interface_ip = probe
-            .connect(("192.0.2.1", 9))
+            .connect(("224.0.0.1", 9))
+            .or_else(|_| probe.connect(("192.0.2.1", 9)))
             .and_then(|()| probe.local_addr())
             .map(|address| address.ip())
             .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
@@ -4368,10 +4384,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let config = Arc::new(server::Config {
-                keys: vec![test_key(41)],
-                ..Default::default()
-            });
+            let config = Arc::new(test_server_config(test_key(41)));
             let session = server::run_stream(
                 config,
                 socket,
@@ -4924,10 +4937,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let (requests, rx) = mpsc::unbounded_channel();
         let key = test_key(key_seed);
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(key));
         let task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             if let Ok(session) = server::run_stream(
@@ -5330,7 +5340,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         async fn auth_publickey_offered(
             &mut self,
             _: &str,
-            _: &PublicKey,
+            _: server::PublicKeyOffer<'_>,
         ) -> Result<server::Auth, Self::Error> {
             self.authentications.fetch_add(1, Ordering::SeqCst);
             Ok(server::Auth::Accept)
@@ -5339,14 +5349,14 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &PublicKey,
+            key: server::VerifiedPublicKey<'_>,
         ) -> Result<server::Auth, Self::Error> {
             self.authentications.fetch_add(1, Ordering::SeqCst);
             if self.stall_auth {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
             Ok(
-                if user == "test" && key.key_data() == self.authorized_key.key_data() {
+                if user == "test" && key.public_key.key_data() == self.authorized_key.key_data() {
                     server::Auth::Accept
                 } else {
                     server::Auth::Reject {
@@ -5420,9 +5430,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         async fn readdir(
             &mut self,
             id: u32,
-            handle: String,
+            handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
-            assert_eq!(handle, "directory");
+            assert_eq!(handle.as_bytes(), b"directory");
             if self.did_list {
                 return Err(StatusCode::Eof);
             }
@@ -5443,7 +5453,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(Self::ok(id))
         }
@@ -5525,12 +5535,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     ) -> (u16, String, Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
         let key = test_key(42);
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let mut config = server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        };
+        let mut config = test_server_config(key);
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
         if !rsa_sha2 {
             config.preferred.key =
                 std::borrow::Cow::Owned(vec![Algorithm::Ed25519, Algorithm::Rsa { hash: None }]);
@@ -5899,10 +5906,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             ),
             (vec![b'x'; 512 * 1024 + 1], 0, Some("服务状态数据过大")),
         ] {
-            let config = Arc::new(server::Config {
-                keys: vec![test_key(42)],
-                ..Default::default()
-            });
+            let config = Arc::new(test_server_config(test_key(42)));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
@@ -6012,10 +6016,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         handler: impl server::Handler<Error = russh::Error> + Send + 'static,
         mosh_ip: Option<IpAddr>,
     ) -> (u32, JoinHandle<()>) {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let ip = mosh_ip.unwrap_or_else(|| std::net::Ipv4Addr::LOCALHOST.into());
         let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -7004,10 +7005,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn rust_terminal_shell_parses_output_replies_resizes_and_closes() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7115,10 +7113,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn terminal_frames_round_trip_before_and_after_status_collection_and_close_output() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7249,10 +7244,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn disconnect_does_not_wait_for_status_channel_open_or_a_full_shell_queue() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7327,10 +7319,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn terminal_frames_merge_until_matching_ack_and_cancel_while_waiting() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7485,10 +7474,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn terminal_channel_close_waits_for_ack_before_emitting_final_frame() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(43)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(43)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7569,10 +7555,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
 
     #[tokio::test]
     async fn terminal_resize_before_and_during_shell_start_reaches_remote_pty() {
-        let config = Arc::new(server::Config {
-            keys: vec![test_key(42)],
-            ..Default::default()
-        });
+        let config = Arc::new(test_server_config(test_key(42)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -7982,6 +7965,31 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     }
 
     #[tokio::test]
+    async fn rekey_preserves_the_verified_connection() {
+        let (port, fingerprint, authentications, task) = local_server().await;
+        let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
+        let id = ssh_authenticate(
+            handshake.session_id,
+            fingerprint,
+            "test".into(),
+            "secret".into(),
+        )
+        .await
+        .unwrap();
+        let handle = SESSIONS.lock().await[&id].handle.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let handle = handle.read().await;
+            handle.rekey_soon().await.unwrap();
+            handle.send_ping().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(authentications.load(Ordering::SeqCst), 1);
+        ssh_disconnect(id).await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn sftp_modes_and_symlinks_use_single_path_metadata_requests() {
         let (port, fingerprint, _, server) = local_server().await;
         let handshake = ssh_handshake("127.0.0.1".into(), port).await.unwrap();
@@ -8181,25 +8189,20 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     }
 
     #[tokio::test]
-    async fn rekey_cannot_replace_the_initial_server_key() {
-        let initial = test_key(1);
-        let replacement = test_key(2);
+    async fn pinning_cannot_replace_the_initial_server_key() {
+        let initial = test_key(1).public_key().clone().into();
+        let replacement = test_key(2).public_key().clone().into();
         let mut handler = PinningHandler {
             x11: Default::default(),
             key: Arc::new(Mutex::new(None)),
             remote_forwards: Default::default(),
         };
-        assert!(handler
-            .check_server_key(initial.public_key())
-            .await
-            .unwrap());
-        assert!(handler
-            .check_server_key(initial.public_key())
-            .await
-            .unwrap());
-        assert!(!handler
-            .check_server_key(replacement.public_key())
-            .await
-            .unwrap());
+        assert!(handler.check_server_key(&initial).await.unwrap());
+        assert!(handler.check_server_key(&initial).await.unwrap());
+        assert!(!handler.check_server_key(&replacement).await.unwrap());
+        assert_eq!(
+            handler.key.lock().await.as_ref(),
+            Some(&initial.public_key())
+        );
     }
 }

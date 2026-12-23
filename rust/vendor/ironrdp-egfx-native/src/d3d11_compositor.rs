@@ -1065,6 +1065,15 @@ fn patch_staging(
 }
 
 impl GpuCompositor for D3D11GpuCompositor {
+    fn reset_protocol(&mut self) {
+        self.surfaces.clear();
+        self.map_order.clear();
+        self.cache.clear();
+        self.budget_used = 0;
+        self.dirty = false;
+        self.output_valid = false;
+    }
+
     fn reset(&mut self, width: u32, height: u32) -> bool {
         if width == 0
             || height == 0
@@ -1074,11 +1083,6 @@ impl GpuCompositor for D3D11GpuCompositor {
         {
             return false;
         }
-        for surf in self.surfaces.values() {
-            self.budget_used = self.budget_used.saturating_sub(surf.bytes);
-        }
-        self.surfaces.clear();
-        self.map_order.clear();
         self.dirty = false;
         self.output_valid = false;
         self.scratch_copy = None;

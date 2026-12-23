@@ -327,10 +327,7 @@ mod tests {
                     "paga-code-timeout-test",
                 )
                 .unwrap();
-                let cfg = Arc::new(server::Config {
-                    keys: vec![key],
-                    ..Default::default()
-                });
+                let cfg = Arc::new(crate::api::ssh::test_server_config(key));
                 let (sock, _) = listener.accept().await.unwrap();
                 let session = server::run_stream(
                     cfg,

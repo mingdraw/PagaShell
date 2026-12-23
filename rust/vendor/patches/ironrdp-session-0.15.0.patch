@@ -1,0 +1,737 @@
+diff --git a/crates/ironrdp-session/src/active_stage.rs b/crates/ironrdp-session/src/active_stage.rs
+index ce9c38b..550b43a 100644
+--- a/crates/ironrdp-session/src/active_stage.rs
++++ b/crates/ironrdp-session/src/active_stage.rs
+@@ -17,7 +17,7 @@ use ironrdp_pdu::pointer::PointerUpdateData;
+ use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
+ use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
+ use ironrdp_pdu::rdp::client_info::CompressionType;
+-use ironrdp_pdu::rdp::headers::ShareDataPdu;
++use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
+ use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
+ use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+ use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
+@@ -591,6 +591,33 @@ impl ActiveStage {
+         true
+     }
+
++    /// Advances the shared bulk decompressor across Fast-Path updates arriving during a
++    /// Deactivation-Reactivation Sequence so subsequent compressed PDUs stay synchronized.
++    ///
++    /// When `retain_for_replay` is `true` (after `ServerDemandActive`), returns uncompressed
++    /// Fast-Path frames ready to replay after [`Self::reactivate`], preserving server-populated
++    /// glyph/bitmap caches (such as xrdp v0.9's eager post-resize redraw).
++    pub fn prepare_fast_path_during_reactivation(
++        &mut self,
++        frame: &[u8],
++        retain_for_replay: bool,
++    ) -> SessionResult<Vec<Vec<u8>>> {
++        fast_path::Processor::prepare_for_reactivation(frame, &mut self.bulk_decompressor, retain_for_replay)
++    }
++
++    /// Decompresses a slow-path `ShareDataPdu` body with the session's shared bulk decompressor.
++    ///
++    /// Servers such as xrdp keep bulk compression enabled during a Deactivation-Reactivation
++    /// Sequence and compress `Synchronize`, `Control`, and `FontMap` PDUs.
++    pub fn decompress_share_data(
++        &mut self,
++        data: Vec<u8>,
++        compression_flags: CompressionFlags,
++        compression_type: CompressionType,
++    ) -> SessionResult<Vec<u8>> {
++        x224::Processor::decompress_share_data(data, compression_flags, compression_type, &mut self.bulk_decompressor)
++    }
++
+     /// Encodes client-side graceful shutdown request. Note that upon sending this request,
+     /// client should wait for server's ShutdownDenied PDU before closing the connection.
+     ///
+@@ -1484,8 +1511,38 @@ pub fn composite_graphics_pipeline(
+     if let Some((width, height)) = output_reset {
+         image.reset_preserving_pointer(width, height)?;
+     }
+-    let (region, regions) =
+-        composite_graphics_updates(image, gfx.drain_output().into_iter().map(|u| (u.region, u.data)))?;
++    if gfx.has_gpu_compositor() {
++        return Ok(CompositedGraphics {
++            reset: output_reset.is_some(),
++            region: None,
++            regions: Vec::new(),
++            window_updates: gfx.drain_window_updates(),
++        });
++    }
++    let direct = image.direct_rgba_target().is_some();
++    let buffered = if direct {
++        gfx.drain_buffered_output()
++    } else {
++        gfx.drain_output()
++    };
++    let (mut region, mut regions) =
++        composite_graphics_updates(image, buffered.into_iter().map(|u| (u.region, u.data)))?;
++    let opaque = image.is_opaque_rgba();
++    if let Some((pixels, width, height)) = image.direct_rgba_target().filter(|_| direct) {
++        for updated in gfx.blit_direct_output(pixels, width, height, opaque) {
++            let updated = InclusiveRectangle {
++                left: updated.left,
++                top: updated.top,
++                right: updated.right - 1,
++                bottom: updated.bottom - 1,
++            };
++            region = Some(match region {
++                Some(full) => full.union(&updated),
++                None => updated.clone(),
++            });
++            regions.push(updated);
++        }
++    }
+     Ok(CompositedGraphics {
+         reset: output_reset.is_some(),
+         region,
+@@ -2182,4 +2239,97 @@ mod tests {
+                 .all(|message| !message.encode_unframed_pdu().unwrap().is_empty())
+         );
+     }
++
++    #[test]
++    fn reactivation_helpers_keep_shared_mppc_history_in_sync() {
++        use ironrdp_bulk::flags;
++        use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
++
++        let mut stage = ActiveStageBuilder {
++            static_channels: StaticChannelSet::new(),
++            user_channel_id: 1005,
++            io_channel_id: 1003,
++            message_channel_id: None,
++            share_id: 0x10001,
++            compression_type: Some(CompressionType::K64),
++            enable_server_pointer: false,
++            pointer_software_rendering: false,
++        }
++        .build();
++
++        let mut server_compressor = BulkCompressor::new(BulkCompressionType::Rdp5);
++
++        // 1. Server sends a compressed Fast-Path update during reactivation that populates
++        //    the shared MPPC history dictionary.
++        let fp_payload = b"XRDP_REACTIVATION_HISTORY_PATTERN_0123456789_XRDP_REACTIVATION_HISTORY_PATTERN_0123456789";
++        let (fp_compressed_len, fp_flags) = server_compressor.compress(fp_payload).unwrap();
++        assert_ne!(fp_flags & flags::PACKET_COMPRESSED, 0);
++        let fp_compressed = server_compressor.compressed_data(fp_compressed_len).to_vec();
++        let fp_comp_flags =
++            CompressionFlags::from_bits_retain(u8::try_from(fp_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
++        let update_pdu = FastPathUpdatePdu {
++            fragmentation: Fragmentation::Single,
++            update_code: UpdateCode::Orders,
++            compression_flags: Some(fp_comp_flags),
++            compression_type: Some(CompressionType::K64),
++            data: &fp_compressed,
++        };
++        let update_bytes = encode_vec(&update_pdu).unwrap();
++        let header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), update_bytes.len());
++        let mut fp_frame = encode_vec(&header).unwrap();
++        fp_frame.extend_from_slice(&update_bytes);
++
++        assert!(
++            stage
++                .prepare_fast_path_during_reactivation(&fp_frame, false)
++                .unwrap()
++                .is_empty()
++        );
++
++        // 2. Server then sends a compressed slow-path PDU referencing the history populated above.
++        //    (Keep payload >= 64 bytes so ironrdp-bulk compresses it against prior history.)
++        let slow_payload =
++            b"XRDP_REACTIVATION_HISTORY_PATTERN_0123456789_SECOND_PACKET_0123456789_XRDP_REACTIVATION_HISTORY_PATTERN";
++        let (slow_compressed_len, slow_flags) = server_compressor.compress(slow_payload).unwrap();
++        assert_ne!(slow_flags & flags::PACKET_COMPRESSED, 0);
++        let slow_compressed = server_compressor.compressed_data(slow_compressed_len).to_vec();
++        let slow_comp_flags =
++            CompressionFlags::from_bits_retain(u8::try_from(slow_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
++
++        let decompressed = stage
++            .decompress_share_data(slow_compressed, slow_comp_flags, CompressionType::K64)
++            .unwrap();
++        assert_eq!(decompressed.as_slice(), slow_payload.as_slice());
++
++        // 3. After DemandActive (`retain_for_replay = true`), a compressed Fast-Path update is
++        //    decompressed once and returned with cleared compression flags so it can be replayed
++        //    after reactivation without double-decompressing or breaking fragment metadata.
++        let (replay_len, replay_flags) = server_compressor.compress(slow_payload).unwrap();
++        assert_ne!(replay_flags & flags::PACKET_COMPRESSED, 0);
++        let replay_compressed = server_compressor.compressed_data(replay_len).to_vec();
++        let replay_comp_flags =
++            CompressionFlags::from_bits_retain(u8::try_from(replay_flags & !flags::COMPRESSION_TYPE_MASK).unwrap());
++        let replay_pdu = FastPathUpdatePdu {
++            fragmentation: Fragmentation::Single,
++            update_code: UpdateCode::Orders,
++            compression_flags: Some(replay_comp_flags),
++            compression_type: Some(CompressionType::K64),
++            data: &replay_compressed,
++        };
++        let replay_body = encode_vec(&replay_pdu).unwrap();
++        let replay_header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), replay_body.len());
++        let mut replay_frame = encode_vec(&replay_header).unwrap();
++        replay_frame.extend_from_slice(&replay_body);
++
++        let replayed = stage
++            .prepare_fast_path_during_reactivation(&replay_frame, true)
++            .unwrap();
++        assert_eq!(replayed.len(), 1);
++        let mut cursor = ReadCursor::new(&replayed[0]);
++        let _ = ironrdp_core::decode_cursor::<FastPathHeader>(&mut cursor).unwrap();
++        let decoded_pdu = ironrdp_core::decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor).unwrap();
++        assert_eq!(decoded_pdu.compression_flags, Some(CompressionFlags::empty()));
++        assert_eq!(decoded_pdu.compression_type, Some(CompressionType::K64));
++        assert_eq!(decoded_pdu.data, slow_payload.as_slice());
++    }
+ }
+diff --git a/crates/ironrdp-session/src/fast_path.rs b/crates/ironrdp-session/src/fast_path.rs
+index 331b525..abf3c09 100644
+--- a/crates/ironrdp-session/src/fast_path.rs
++++ b/crates/ironrdp-session/src/fast_path.rs
+@@ -232,6 +232,104 @@ impl Processor {
+         Ok(processor_updates)
+     }
+
++    /// Advances `bulk_decompressor` across any compressed updates in `input` without decoding or
++    /// rendering graphics, keeping shared compression history synchronized during a
++    /// Deactivation-Reactivation Sequence.
++    ///
++    /// When `retain_for_replay` is `true` (after `ServerDemandActive`), each update is re-encoded
++    /// as an already-decompressed Fast-Path packet so secondary cache orders (e.g. `CacheGlyph`,
++    /// `CacheBitmap`) and post-resize drawings sent eagerly by servers such as xrdp v0.9 can be
++    /// replayed once `ActiveStage::reactivate` completes.
++    pub(crate) fn prepare_for_reactivation(
++        input: &[u8],
++        bulk_decompressor: &mut Option<BulkCompressor>,
++        retain_for_replay: bool,
++    ) -> SessionResult<Vec<Vec<u8>>> {
++        // Keep each re-encoded Fast-Path packet safely under the 14-bit PER length limit (16383).
++        const MAX_REPLAY_CHUNK: usize = 16000;
++
++        let mut input = ReadCursor::new(input);
++        let header = decode_cursor::<FastPathHeader>(&mut input).map_err(SessionError::decode)?;
++        trace!(
++            fast_path_header = ?header,
++            retain_for_replay,
++            "Handling Fast-Path packet during reactivation"
++        );
++
++        let mut replayed = Vec::new();
++        while !input.is_empty() {
++            let raw_update_code = input.remaining().first().map(|header| header & 0x0F);
++            let update_pdu = match decode_cursor::<FastPathUpdatePdu<'_>>(&mut input) {
++                Ok(update_pdu) => update_pdu,
++                Err(error)
++                    if raw_update_code.is_some_and(is_visual_update_code)
++                        && matches!(error.kind(), DecodeErrorKind::NotEnoughBytes { .. }) =>
++                {
++                    break;
++                }
++                Err(error) => return Err(SessionError::decode(error)),
++            };
++            let attributes = FragmentAttributes::from(&update_pdu);
++            let decompressed_data;
++            let payload = if attributes.compression_flags.is_some_and(|flags| !flags.is_empty()) {
++                decompressed_data = Self::decompress_fragment_data(update_pdu.data, attributes, bulk_decompressor)?;
++                decompressed_data.as_slice()
++            } else {
++                update_pdu.data
++            };
++
++            if !retain_for_replay {
++                continue;
++            }
++
++            // Preserve whether the header carried a compression byte so fragmented sequences
++            // spanning across FontMap still pass `CompleteData::append_data` metadata validation,
++            // while clearing all compression flags so the payload is never decompressed twice.
++            let (compression_flags, compression_type) = if update_pdu.compression_flags.is_some() {
++                (Some(CompressionFlags::empty()), update_pdu.compression_type)
++            } else {
++                (None, None)
++            };
++
++            let chunks: Vec<&[u8]> = if payload.is_empty() {
++                vec![payload]
++            } else {
++                payload.chunks(MAX_REPLAY_CHUNK).collect()
++            };
++            let chunk_count = chunks.len();
++            for (index, chunk) in chunks.into_iter().enumerate() {
++                let fragmentation = if chunk_count == 1 {
++                    update_pdu.fragmentation
++                } else {
++                    match (update_pdu.fragmentation, index == 0, index + 1 == chunk_count) {
++                        (Fragmentation::Single, true, _) => Fragmentation::First,
++                        (Fragmentation::Single, false, true) => Fragmentation::Last,
++                        (Fragmentation::Single, false, false) => Fragmentation::Next,
++                        (Fragmentation::First, true, _) => Fragmentation::First,
++                        (Fragmentation::First, false, _) => Fragmentation::Next,
++                        (Fragmentation::Next, _, _) => Fragmentation::Next,
++                        (Fragmentation::Last, _, true) => Fragmentation::Last,
++                        (Fragmentation::Last, _, false) => Fragmentation::Next,
++                    }
++                };
++                let pdu = FastPathUpdatePdu {
++                    fragmentation,
++                    update_code: update_pdu.update_code,
++                    compression_flags,
++                    compression_type,
++                    data: chunk,
++                };
++                let body = ironrdp_core::encode_vec(&pdu).map_err(SessionError::encode)?;
++                let fp_header = FastPathHeader::new(ironrdp_pdu::fast_path::EncryptionFlags::empty(), body.len());
++                let mut frame = ironrdp_core::encode_vec(&fp_header).map_err(SessionError::encode)?;
++                frame.extend_from_slice(&body);
++                replayed.push(frame);
++            }
++        }
++
++        Ok(replayed)
++    }
++
+     /// Process a single FastPath update from the cursor, advancing past it.
+     fn process_single_update(
+         &mut self,
+@@ -401,7 +499,7 @@ impl Processor {
+         bitmap_update: BitmapUpdateData<'_>,
+     ) -> SessionResult<Vec<UpdateKind>> {
+         let mut buf = Vec::new();
+-        let mut update_kind = UpdateKind::None;
++        let mut updates = Vec::new();
+
+         for update in bitmap_update.rectangles {
+             trace!("{update:?}");
+@@ -438,16 +536,38 @@ impl Processor {
+                     // structure ([MS-RDPEGDI] section 2.2.2.5.1).
+                     debug!("32 bpp compressed RDP6_BITMAP_STREAM");
+
+-                    match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
+-                        update.bitmap_data,
+-                        &mut buf,
+-                        usize::from(update.width),
+-                        usize::from(update.height),
+-                    ) {
+-                        // RDP6 bitmap streams are bottom-up, so reverse them while decoding to
+-                        // keep the framebuffer top-down. This matches FreeRDP's GDI frontend,
+-                        // which passes `vFlip = TRUE` to its planar bitmap decoder.
+-                        Ok(()) => apply_bitmap(image.apply_rgb24(&buf, &update_rectangle, update.width, true))?,
++                    let size = (usize::from(update.width), usize::from(update.height));
++                    let target = image.direct_rgba_target();
++                    let direct = target.is_some();
++                    let decoded = if let Some((pixels, width, _)) = target {
++                        // bitmap_destination validated the bounds and the source
++                        // height. Skip padded columns and write each row just once.
++                        let pitch = usize::from(width) * 4;
++                        let start = usize::from(update_rectangle.top) * pitch + usize::from(update_rectangle.left) * 4;
++                        self.bitmap_stream_decoder.decode_bottom_up_rgba(
++                            update.bitmap_data,
++                            size,
++                            &mut pixels[start..],
++                            pitch,
++                            usize::from(update_rectangle.width()),
++                        )
++                    } else {
++                        // Keep software cursor compositing and non-RGBA conversion.
++                        self.bitmap_stream_decoder.decode_bitmap_stream_to_rgba32(
++                            update.bitmap_data,
++                            &mut buf,
++                            size.0,
++                            size.1,
++                        )
++                    };
++                    match decoded {
++                        Ok(()) if direct => Some(update_rectangle),
++                        Ok(()) => apply_bitmap(image.apply_rgb32_bitmap(
++                            &buf,
++                            PixelFormat::RgbA32,
++                            &update_rectangle,
++                            update.width,
++                        ))?,
+                         Err(err) => {
+                             warn!("Invalid RDP6_BITMAP_STREAM: {err}");
+                             None
+@@ -501,10 +621,11 @@ impl Processor {
+                 let row_bytes = width * bytes_per_pixel;
+                 let padded_row_bytes = (row_bytes + 3) & !3;
+
+-                if padded_row_bytes != row_bytes {
++                let pixels = if padded_row_bytes == row_bytes {
++                    update.bitmap_data
++                } else {
+                     // Strip only byte padding; the tightly packed rows still retain
+                     // `update.width` pixels and therefore their source stride.
+-                    buf.clear();
+                     for row in update
+                         .bitmap_data
+                         .chunks_exact(padded_row_bytes)
+@@ -513,69 +634,60 @@ impl Processor {
+                         buf.extend_from_slice(&row[..row_bytes]);
+                     }
+
+-                    match update.bits_per_pixel {
+-                        8 => apply_bitmap(image.apply_rgb8_with_palette(
+-                            &buf,
+-                            &update_rectangle,
+-                            self.palette.colors(),
+-                            update.width,
+-                        ))?,
+-                        15 => apply_bitmap(image.apply_rgb15_bitmap(&buf, &update_rectangle, update.width))?,
+-                        16 => apply_bitmap(image.apply_rgb16_bitmap(&buf, &update_rectangle, update.width))?,
+-                        24 => apply_bitmap(image.apply_bgr24_bitmap(&buf, &update_rectangle, update.width))?,
+-                        32 => apply_bitmap(image.apply_rgb32_bitmap(
+-                            &buf,
+-                            PixelFormat::BgrX32,
+-                            &update_rectangle,
+-                            update.width,
+-                        ))?,
+-                        _ => {
+-                            warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
+-                            None
+-                        }
+-                    }
+-                } else {
+-                    match update.bits_per_pixel {
+-                        8 => apply_bitmap(image.apply_rgb8_with_palette(
+-                            update.bitmap_data,
+-                            &update_rectangle,
+-                            self.palette.colors(),
+-                            update.width,
+-                        ))?,
+-                        15 => {
+-                            apply_bitmap(image.apply_rgb15_bitmap(update.bitmap_data, &update_rectangle, update.width))?
+-                        }
+-                        16 => {
+-                            apply_bitmap(image.apply_rgb16_bitmap(update.bitmap_data, &update_rectangle, update.width))?
+-                        }
+-                        24 => {
+-                            apply_bitmap(image.apply_bgr24_bitmap(update.bitmap_data, &update_rectangle, update.width))?
+-                        }
+-                        32 => apply_bitmap(image.apply_rgb32_bitmap(
+-                            update.bitmap_data,
+-                            PixelFormat::BgrX32,
+-                            &update_rectangle,
+-                            update.width,
+-                        ))?,
+-                        _ => {
+-                            warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
+-                            None
+-                        }
++                    &buf
++                };
++                match update.bits_per_pixel {
++                    8 => apply_bitmap(image.apply_rgb8_with_palette(
++                        pixels,
++                        &update_rectangle,
++                        self.palette.colors(),
++                        update.width,
++                    ))?,
++                    15 => apply_bitmap(image.apply_rgb15_bitmap(pixels, &update_rectangle, update.width))?,
++                    16 => apply_bitmap(image.apply_rgb16_bitmap(pixels, &update_rectangle, update.width))?,
++                    24 => apply_bitmap(image.apply_bgr24_bitmap(pixels, &update_rectangle, update.width))?,
++                    32 => apply_bitmap(image.apply_rgb32_bitmap(
++                        pixels,
++                        PixelFormat::BgrX32,
++                        &update_rectangle,
++                        update.width,
++                    ))?,
++                    _ => {
++                        warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
++                        None
+                     }
+                 }
+             };
+
+-            if let Some(update_rectangle) = applied_rectangle {
+-                match update_kind {
+-                    UpdateKind::Region(current) => update_kind = UpdateKind::Region(current.union(&update_rectangle)),
+-                    _ => update_kind = UpdateKind::Region(update_rectangle),
++            if let Some(rect) = applied_rectangle {
++                // A single bitmap PDU can touch opposite corners of the desktop.
++                // Combine contiguous runs of tiles, but keep gaps out of the damage.
++                // Bound the list even for a highly fragmented server update.
++                let at_limit = updates.len() >= 1024;
++                if let Some(UpdateKind::Region(last)) = updates.last_mut()
++                    && (at_limit
++                        || (rect.top == last.top
++                            && rect.bottom == last.bottom
++                            && rect.left <= last.right.saturating_add(1)
++                            && last.left <= rect.right.saturating_add(1))
++                        || (rect.left == last.left
++                            && rect.right == last.right
++                            && rect.top <= last.bottom.saturating_add(1)
++                            && last.top <= rect.bottom.saturating_add(1)))
++                {
++                    *last = last.union(&rect);
++                } else {
++                    updates.push(UpdateKind::Region(rect));
+                 }
+             } else {
+                 self.request_bitmap_recovery();
+             }
+         }
+
+-        Ok(vec![update_kind])
++        if updates.is_empty() {
++            updates.push(UpdateKind::None);
++        }
++        Ok(updates)
+     }
+
+     /// Process a pointer update, shared between fast-path and slow-path pipelines.
+@@ -1302,6 +1414,50 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn padded_planar_update_writes_only_its_visible_columns_and_recovers_on_truncation() {
++        let mut processor = ProcessorBuilder {
++            io_channel_id: 0,
++            user_channel_id: 0,
++            share_id: 0,
++            enable_server_pointer: false,
++            pointer_software_rendering: false,
++        }
++        .build();
++        let mut image = DecodedImage::new_opaque_rgba(5, 3);
++        let mut data = [0; 128];
++        let wire: Vec<_> = (1..=8).flat_map(|i| [i, i + 10, i + 20]).collect();
++        let len = BitmapStreamEncoder::new(4, 2)
++            .encode_bitmap::<RgbChannels>(&wire, &mut data, true)
++            .unwrap();
++        let update = |size| BitmapUpdateData {
++            rectangles: vec![BitmapData {
++                rectangle: InclusiveRectangle {
++                    left: 2,
++                    top: 1,
++                    right: 4,
++                    bottom: 2,
++                },
++                width: 4,
++                height: 2,
++                bits_per_pixel: 32,
++                compression_flags: Compression::BITMAP_COMPRESSION,
++                compressed_data_header: None,
++                bitmap_data: &data[..size],
++            }],
++        };
++        processor.process_bitmap_update(&mut image, update(len)).unwrap();
++        assert!(!processor.take_bitmap_recovery_request());
++        let mut expected = [0, 0, 0, 255].repeat(15);
++        for (idx, value) in [(7, 5), (8, 6), (9, 7), (12, 1), (13, 2), (14, 3)] {
++            expected[idx * 4..idx * 4 + 4].copy_from_slice(&[value, value + 10, value + 20, 255]);
++        }
++        assert_eq!(image.data(), expected);
++        processor.process_bitmap_update(&mut image, update(len - 1)).unwrap();
++        assert!(processor.take_bitmap_recovery_request());
++        assert_eq!(image.data(), expected);
++    }
++
+     #[test]
+     fn malformed_bitmap_requests_one_recovery_without_terminating_the_session() {
+         let mut processor = ProcessorBuilder {
+diff --git a/crates/ironrdp-session/src/image.rs b/crates/ironrdp-session/src/image.rs
+index dc147fc..50a7777 100644
+--- a/crates/ironrdp-session/src/image.rs
++++ b/crates/ironrdp-session/src/image.rs
+@@ -12,8 +12,10 @@ use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult,
+
+ const TILE_SIZE: u16 = 64;
+
++#[derive(Clone)]
+ pub struct DecodedImage {
+     pixel_format: PixelFormat,
++    opaque_rgba: bool,
+     data: Vec<u8>,
+
+     /// Part of the pointer image which should be drawn
+@@ -148,6 +150,7 @@ impl DecodedImage {
+
+         Self {
+             pixel_format,
++            opaque_rgba: false,
+             data: vec![0; len],
+             width,
+             height,
+@@ -173,10 +176,31 @@ impl DecodedImage {
+         self.pixel_format
+     }
+
++    /// An RGBA desktop with a separate cursor. Ignore alpha in graphics
++    /// updates when the desktop is always rendered opaque.
++    pub fn new_opaque_rgba(width: u16, height: u16) -> Self {
++        let mut image = Self::new(PixelFormat::RgbA32, width, height);
++        image.opaque_rgba = true;
++        for pixel in image.data.as_chunks_mut::<4>().0 {
++            pixel[3] = 255;
++        }
++        image
++    }
++
++    pub fn is_opaque_rgba(&self) -> bool {
++        self.opaque_rgba
++    }
++
+     pub fn data(&self) -> &[u8] {
+         &self.data
+     }
+
++    /// Direct desktop blits bypass pointer compositing and pixel conversion.
++    pub(crate) fn direct_rgba_target(&mut self) -> Option<(&mut [u8], u16, u16)> {
++        (self.pixel_format == PixelFormat::RgbA32 && (!self.show_pointer || !self.pointer_visible_on_screen))
++            .then_some((&mut self.data, self.width, self.height))
++    }
++
+     pub fn width(&self) -> u16 {
+         self.width
+     }
+@@ -215,6 +239,11 @@ impl DecodedImage {
+         // buffer again.
+         self.data.clear();
+         self.data.resize(len, 0);
++        if self.opaque_rgba {
++            for pixel in self.data.as_chunks_mut::<4>().0 {
++                pixel[3] = 255;
++            }
++        }
+         self.width = width;
+         self.height = height;
+         self.pointer_src_rect = InclusiveRectangle::empty();
+@@ -628,6 +657,18 @@ impl DecodedImage {
+             source_image_region
+                 .copy_to(&mut destination_image_region)
+                 .map_err(|e| custom_err!("copy_to", e))?;
++            if self.opaque_rgba {
++                // The legacy tile interface also accepts other pixel formats.
++                let stride = usize::from(self.width) * 4;
++                let x = usize::from(region_rectangle.left) * 4;
++                let len = usize::from(region_rectangle.width()) * 4;
++                for row in region_rectangle.top..=region_rectangle.bottom {
++                    let offset = usize::from(row) * stride + x;
++                    for pixel in self.data[offset..offset + len].as_chunks_mut::<4>().0 {
++                        pixel[3] = 255;
++                    }
++                }
++            }
+         }
+
+         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
+@@ -867,6 +908,7 @@ impl DecodedImage {
+         Ok(update_rectangle)
+     }
+
++    #[cfg(any(test, feature = "qoi"))]
+     fn apply_rgb24_iter<'a, I>(
+         &mut self,
+         rgb24: I,
+@@ -912,6 +954,7 @@ impl DecodedImage {
+         Ok(update_rectangle)
+     }
+
++    #[cfg(any(test, feature = "qoi"))]
+     pub(crate) fn apply_rgb24(
+         &mut self,
+         rgb24: &[u8],
+@@ -970,6 +1013,12 @@ impl DecodedImage {
+         for (row_idx, row) in rgba32.enumerate() {
+             let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+             let dst = &mut self.data[start..start + row.len()];
++            if self.opaque_rgba {
++                for (out, &[r, g, b, _]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
++                    *out = [r, g, b, 255];
++                }
++                continue;
++            }
+             match [ri, gi, bi, ai] {
+                 [0, 1, 2, 3] => dst.copy_from_slice(row),
+                 [2, 1, 0, 3] => {
+@@ -1047,13 +1096,26 @@ impl DecodedImage {
+         let image_width = usize::from(self.width);
+         let rectangle_width = usize::from(update_rectangle.width());
+         let source_width = usize::from(source_width);
++        if source_width < rectangle_width {
++            return Err(SessionError::new(
++                "ApplyBitmap",
++                SessionErrorKind::InvalidBitmapSourceLength,
++            ));
++        }
++        if format == PixelFormat::RgbA32 {
++            let rows = rgb32
++                .chunks_exact(source_width * SRC_COLOR_DEPTH)
++                .rev()
++                .map(|row| &row[..rectangle_width * SRC_COLOR_DEPTH]);
++            return self.apply_rgba32_iter(rows, update_rectangle);
++        }
+         let rectangle_height = usize::from(update_rectangle.height());
+         let top = usize::from(update_rectangle.top);
+         let left = usize::from(update_rectangle.left);
+
+         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
+
+-        if format == self.pixel_format {
++        if format == self.pixel_format && !self.opaque_rgba {
+             rgb32
+                 .chunks_exact(source_width * SRC_COLOR_DEPTH)
+                 .rev()
+@@ -1090,7 +1152,7 @@ impl DecodedImage {
+                             self.data[dst_idx + ri] = c.r;
+                             self.data[dst_idx + gi] = c.g;
+                             self.data[dst_idx + bi] = c.b;
+-                            self.data[dst_idx + ai] = c.a;
++                            self.data[dst_idx + ai] = if self.opaque_rgba { 255 } else { c.a };
+
+                             Ok(())
+                         })?;
+@@ -1166,6 +1228,39 @@ mod tests {
+         assert_eq!(pixel(&image, 3, 1), [0, 0, 0, 0]);
+     }
+
++    #[test]
++    fn planar_rgba_crops_padded_bottom_up_rows_at_an_offset() {
++        let area = InclusiveRectangle {
++            left: 1,
++            top: 1,
++            right: 3,
++            bottom: 2,
++        };
++        let src = (0..8u8).flat_map(|i| [i, i + 10, i + 40, 255]).collect::<Vec<_>>();
++        for mut image in [
++            DecodedImage::new_opaque_rgba(5, 4),
++            DecodedImage::new(PixelFormat::BgrA32, 5, 4),
++        ] {
++            let untouched = pixel(&image, 4, 1);
++            image.apply_rgb32_bitmap(&src, PixelFormat::RgbA32, &area, 4).unwrap();
++            for (x, y, i) in [(1, 1, 4), (3, 1, 6), (1, 2, 0), (3, 2, 2)] {
++                let expected = if image.is_opaque_rgba() {
++                    [i, i + 10, i + 40, 255]
++                } else {
++                    [i + 40, i + 10, i, 255]
++                };
++                assert_eq!(pixel(&image, x, y), expected);
++            }
++            assert_eq!(pixel(&image, 4, 1), untouched);
++            assert_eq!(pixel(&image, 0, 2), untouched);
++            assert!(
++                image
++                    .apply_rgb32_bitmap(&src[..16], PixelFormat::RgbA32, &area, 2)
++                    .is_err()
++            );
++        }
++    }
++
+     #[test]
+     fn bitmap_application_rejects_invalid_rectangles_and_source_lengths() {
+         let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 2);
+diff --git a/crates/ironrdp-session/src/x224/mod.rs b/crates/ironrdp-session/src/x224/mod.rs
+index fd08498..7aee8ae 100644
+--- a/crates/ironrdp-session/src/x224/mod.rs
++++ b/crates/ironrdp-session/src/x224/mod.rs
+@@ -618,7 +618,7 @@ impl Processor {
+         }
+     }
+
+-    fn decompress_share_data(
++    pub(crate) fn decompress_share_data(
+         data: Vec<u8>,
+         compression_flags: CompressionFlags,
+         compression_type: CompressionType,

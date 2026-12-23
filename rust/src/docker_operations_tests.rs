@@ -559,10 +559,7 @@ async fn docker_actions_use_real_http_over_dedicated_ssh_channels_with_sudo_and_
             "fixture",
         )
         .unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![key],
-            ..Default::default()
-        });
+        let config = Arc::new(crate::api::ssh::test_server_config(key));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();

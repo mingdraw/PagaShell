@@ -5,6 +5,102 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [[0.6.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.5.1...ironrdp-egfx-v0.6.0)] - 2026-12-18
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add the version 12 extended capability sets that Windows App appends after the counted ones: `CapabilitiesAdvertisePdu` gains a second field for them, and the client sends them with `with_extended_capabilities` ([#2730](https://github.com/Devolutions/IronRDP/issues/2730)) ([7f1b3fb298](https://github.com/Devolutions/IronRDP/commit/7f1b3fb29814f1473b33015467afd9a297911e8a))
+
+- Add `with_progressive_tile_executor`, which decodes Progressive tiles on threads the caller provides ([#2648](https://github.com/Devolutions/IronRDP/issues/2648)) ([ebde3bf3e7](https://github.com/Devolutions/IronRDP/commit/ebde3bf3e7cbc1668a82fd08c40a2ec3b74f620f))
+
+- Add server helpers for scaled RemoteApp window mapping and for frames that update color and alpha together ([#2866](https://github.com/Devolutions/IronRDP/issues/2866)) ([ba4a351bea](https://github.com/Devolutions/IronRDP/commit/ba4a351bea74343f4ef0fba0334d4b68d2d9d68a))
+
+### <!-- 4 -->Bug Fixes
+
+- `try_send_avc420_frame`, `try_send_avc444_frame` and `try_send_avc444v2_frame` reject regions out of bounds and invalid quantization or quality values instead of sending them or panicking ([#2877](https://github.com/Devolutions/IronRDP/issues/2877)) ([899f1a2f28](https://github.com/Devolutions/IronRDP/commit/899f1a2f28821060eb2f9db065b60e2750b839c3))
+
+- A Capabilities Confirm for the version the client picked keeps the client's constraints, such as `SMALL_CACHE`, `AVC_THINCLIENT` and `SCALEDMAP_DISABLE` ([#2677](https://github.com/Devolutions/IronRDP/issues/2677)) ([982aa03987](https://github.com/Devolutions/IronRDP/commit/982aa039875e3fa83256f438c603805454aa4f99))
+
+- Keep window surfaces and their alpha across resets and reconnects ([#2639](https://github.com/Devolutions/IronRDP/issues/2639)) ([ba5e1dd554](https://github.com/Devolutions/IronRDP/commit/ba5e1dd55423d023f6a72382333ea9f097174d50))
+
+- Encode AVC420 with full-range BT.709 ([#1976](https://github.com/Devolutions/IronRDP/issues/1976)) ([defaad6df3](https://github.com/Devolutions/IronRDP/commit/defaad6df378b25bd54665c022292b8ddd1dfa32))
+
+- Log unhandled client GFX PDUs at debug instead of warn ([#2721](https://github.com/Devolutions/IronRDP/issues/2721)) ([92fc4d4688](https://github.com/Devolutions/IronRDP/commit/92fc4d4688ca02b275d7b15fb3f478957f19d019))
+
+### <!-- 5 -->Performance
+
+- Decode Planar directly to RGBA ([#2761](https://github.com/Devolutions/IronRDP/issues/2761)) ([2128e276cf](https://github.com/Devolutions/IronRDP/commit/2128e276cfb52344587f1229fe5233ef6bf8dd1d))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.12
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.12
+
+
+
+## [[0.5.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.5.0...ironrdp-egfx-v0.5.1)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- Limit an inbound `GraphicsPipelineServer` dynamic channel message to 256 KiB while reassembling it ([#2441](https://github.com/Devolutions/IronRDP/issues/2441)) ([e05f890d0a](https://github.com/Devolutions/IronRDP/commit/e05f890d0a6db5121eda2767cb4ca812242461e8))
+
+### <!-- 1 -->Features
+
+- Decode H.264 asynchronously: `H264Decoder::submit` may return `DecodeStatus::Pending` and hand the picture back through `H264Decoder::poll_decoded`, and `GraphicsPipelineClient::poll_decoded` paints it with the commands held behind it and returns the frame acknowledgements, within the bounds of `DecodeTimeouts` ([#2551](https://github.com/Devolutions/IronRDP/issues/2551)) ([5d3130bdbc](https://github.com/Devolutions/IronRDP/commit/5d3130bdbc93cbaa2ee7fb1c8576bd3154dc25ac))
+
+- Add the `annex_b` module, which splits H.264 Annex B access units, keeps parameter sets by id and reads the size, profile, level and full-range flag from an SPS ([#2551](https://github.com/Devolutions/IronRDP/issues/2551)) ([5d3130bdbc](https://github.com/Devolutions/IronRDP/commit/5d3130bdbc93cbaa2ee7fb1c8576bd3154dc25ac))
+
+- Decode AVC444 with an asynchronous decoder whose `H264Decoder::submit_returns_yuv420` returns `true`, holding both views of an update and the commands behind it until they combine ([#2644](https://github.com/Devolutions/IronRDP/issues/2644)) ([2104b05ab6](https://github.com/Devolutions/IronRDP/commit/2104b05ab6ff96982fa2d8ca8e3acfc987de0f36))
+
+- Add `GraphicsPipelineServer::map_surface_to_window` and `GraphicsPipelineServer::try_send_alpha_region` to present surfaces as RemoteApp windows, and `WindowUpdate::new` ([#2578](https://github.com/Devolutions/IronRDP/issues/2578)) ([5edba75d6a](https://github.com/Devolutions/IronRDP/commit/5edba75d6a7c753f67821f4c32d7e6b5243962b2))
+
+- Add `GraphicsPipelineHandler::accept_capabilities`, which declines the graphics pipeline by sending no CapabilitiesConfirm when it returns `false`; the default accepts ([#2590](https://github.com/Devolutions/IronRDP/issues/2590)) ([173761a4a1](https://github.com/Devolutions/IronRDP/commit/173761a4a137f52199b4e4c58f3e31aa20b8ed6e))
+
+- Add `GraphicsPipelineServer::try_send_surface_to_cache`, `GraphicsPipelineServer::try_send_cache_to_surface` and `GraphicsPipelineServer::try_send_evict_cache_entry`, which refuse a slot the client holds no bitmap in with the new `FrameSubmissionError::UnknownCacheSlot` ([#2668](https://github.com/Devolutions/IronRDP/issues/2668)) ([2453d0db2d](https://github.com/Devolutions/IronRDP/commit/2453d0db2d5a00dfcae8435951fd6a48dae85359))
+
+- Add `GraphicsPipelineServer::delete_encoding_context` ([#2628](https://github.com/Devolutions/IronRDP/issues/2628)) ([d98fda4bf6](https://github.com/Devolutions/IronRDP/commit/d98fda4bf6e767e31ed06394094c46be1fde3ac3))
+
+- Add `GraphicsPipelineServer::expire_frames`, which takes the frames sent before an instant out of the unacknowledged window and returns them ([#2676](https://github.com/Devolutions/IronRDP/issues/2676)) ([11db6ed66f](https://github.com/Devolutions/IronRDP/commit/11db6ed66f3bd90677867972c0d8de4aabb86ea0))
+
+- Add `GraphicsPipelineServer::try_send_planar_region`, which places a Planar bitmap anywhere on a surface ([#2664](https://github.com/Devolutions/IronRDP/issues/2664)) ([ba9d36fb60](https://github.com/Devolutions/IronRDP/commit/ba9d36fb609ae5ac087c670299756b0c97bd98ac))
+
+- Add `GraphicsPipelineServer::try_send_surface_to_surface` ([#2666](https://github.com/Devolutions/IronRDP/issues/2666)) ([04bc2feee3](https://github.com/Devolutions/IronRDP/commit/04bc2feee339750e88d4592b110fcf4a4ac49c12))
+
+- Add `GraphicsPipelineServer::try_send_solid_fill` ([#2665](https://github.com/Devolutions/IronRDP/issues/2665)) ([aa5d1ab5f5](https://github.com/Devolutions/IronRDP/commit/aa5d1ab5f5a70eb2418cb5d9a726cbd96dd65653))
+
+- Add `GraphicsPipelineServer::try_send_remotefx_region`, which sends RemoteFX Codec data ([#2655](https://github.com/Devolutions/IronRDP/issues/2655)) ([8491ec9c4d](https://github.com/Devolutions/IronRDP/commit/8491ec9c4dec9eb0d314cfd13d881ad029114952))
+
+### <!-- 4 -->Bug Fixes
+
+- Drop an AVC444 update whose views differ in size, or a chroma-only update to a surface with no picture yet, instead of painting the wrong chroma ([#2286](https://github.com/Devolutions/IronRDP/issues/2286)) ([f01f9b5aab](https://github.com/Devolutions/IronRDP/commit/f01f9b5aabb4c102a7e45f7f86e5adaa200aff28))
+
+- Forget the surfaces, caches and frame count when the client channel closes, so a reopened channel waits for the server's new CapabilitiesConfirm ([#2296](https://github.com/Devolutions/IronRDP/issues/2296)) ([06cdca22f3](https://github.com/Devolutions/IronRDP/commit/06cdca22f36d0438c94d6b5b9fb5a3a327f554c4))
+
+- Decode the H.264 updates of each surface with its own decoder, which `GraphicsPipelineClient::with_h264_decoder_factory` supplies, up to 32; without a factory one decoder stays shared ([#2365](https://github.com/Devolutions/IronRDP/issues/2365)) ([e427425707](https://github.com/Devolutions/IronRDP/commit/e427425707d84c6ce83ae362a84ab65da3881eeb))
+
+- Keep a client's suspension of frame acknowledgements across `GraphicsPipelineServer::resize` and `GraphicsPipelineServer::resize_with_monitors`, which otherwise held every later frame under backpressure ([#2378](https://github.com/Devolutions/IronRDP/issues/2378)) ([2139aacfd7](https://github.com/Devolutions/IronRDP/commit/2139aacfd71fb9875b959d904d0d8b4211a63e8b))
+
+- Skip RFX Progressive updates to surfaces the compositor refused, and discard their tile state ([#2133](https://github.com/Devolutions/IronRDP/issues/2133)) ([85e88c2424](https://github.com/Devolutions/IronRDP/commit/85e88c2424d8c36407f81540cc1f3cf8d3436a7d))
+
+- Report `CodecCapabilities::small_cache` for a confirmed version 10.3 capability set ([#2669](https://github.com/Devolutions/IronRDP/issues/2669)) ([ef83bb644f](https://github.com/Devolutions/IronRDP/commit/ef83bb644ffa62c3353699f6285ac8d2c8280579))
+
+- Send no RFX Progressive data to a client whose confirmed capability set has `THINCLIENT`: `send_remotefx_progressive_frame` and `send_mixed_frame` return `None`, and the new `CodecCapabilities::remotefx_progressive` and `GraphicsPipelineServer::supports_remotefx_progressive` tell beforehand ([#2659](https://github.com/Devolutions/IronRDP/issues/2659)) ([bb701fc465](https://github.com/Devolutions/IronRDP/commit/bb701fc465c3380e8b12bb866667f622685aa7a4))
+
+- Confirm a client version the server does not prefer without `AVC420_ENABLED` or undefined flags, keeping only the client's constraints ([#2661](https://github.com/Devolutions/IronRDP/issues/2661)) ([d657bb9c46](https://github.com/Devolutions/IronRDP/commit/d657bb9c4625713cb0a13f6b5e2eafbdf6facdc5))
+
+- Describe one primary monitor covering the output in the Reset Graphics PDU that `GraphicsPipelineServer::resize` and the first surface creation send, so mstsc resizes its desktop instead of scaling or cropping the new output ([#2695](https://github.com/Devolutions/IronRDP/issues/2695)) ([8858824361](https://github.com/Devolutions/IronRDP/commit/8858824361c57f75bb7a59bf5854a7cf1e0a6f0c))
+
+### <!-- 5 -->Performance
+
+- Convert AVC444 pictures to RGBA a row at a time ([#2532](https://github.com/Devolutions/IronRDP/issues/2532)) ([33902d7648](https://github.com/Devolutions/IronRDP/commit/33902d7648f604f43e46cd4d8c6d18e9c0828164))
+
+- Decode H.264 pictures into reused YUV planes, through the new `H264Decoder::decode_yuv420_into` and `Yuv420Frame::refill` ([#2595](https://github.com/Devolutions/IronRDP/issues/2595)) ([cd80af3f37](https://github.com/Devolutions/IronRDP/commit/cd80af3f3709bf630ed061ca3e1166a72d60e916))
+
+
+
 ## [[0.5.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.4.0...ironrdp-egfx-v0.5.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

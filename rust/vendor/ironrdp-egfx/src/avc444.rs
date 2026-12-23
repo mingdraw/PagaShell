@@ -212,35 +212,46 @@ impl Yuv444Frame {
         }
         let width = right - left;
         rgba.resize(width * (bottom - top) * 4, 0);
-        let mut row_u = Vec::new();
-        let mut row_v = Vec::new();
-        for (row, dst) in (top..bottom).zip(rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width)) {
-            let start = row * self.stride + left;
-            let end = start + width;
-            let y = &self.y[start..end];
-            let (u, v) = if row % 2 == 0 {
-                // Restore the even columns from whole 2x2 blocks, including
-                // any neighbors just outside a clipped rectangle.
-                let range = (start & !1)..end.next_multiple_of(2);
-                let filter = |plane: &[u8], out: &mut Vec<u8>| {
-                    out.resize(range.len(), 0);
-                    let line = plane[range.clone()].as_chunks::<2>().0;
-                    let below = plane[range.start + self.stride..range.end + self.stride]
-                        .as_chunks::<2>()
-                        .0;
-                    for ((dst, &[a, b]), &[c, d]) in out.as_chunks_mut::<2>().0.iter_mut().zip(line).zip(below) {
-                        *dst = [reverse_filter(a, b, c, d), b];
+        for (row, out) in (top..bottom).zip(rgba.chunks_exact_mut(width * 4)) {
+            let line = row * self.stride;
+            let luma = &self.y[line + left..line + right];
+            let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
+            let mut pixels = out.chunks_exact_mut(4).zip(luma);
+            if row % 2 == 0 {
+                // INVARIANT: the row below is inside the padded planes, because `rows` is even, and so is `row`.
+                let below = line + self.stride;
+                let (u_below, v_below) = (&self.u[below..below + self.stride], &self.v[below..below + self.stride]);
+                // INVARIANT: columns go in pairs that start at an even one, which is the one the filter applies to.
+                // A rectangle with an odd left edge starts at the second of a pair.
+                let mut col = left;
+                if col % 2 == 1 {
+                    if let Some((pixel, &y)) = pixels.next() {
+                        pixel.copy_from_slice(&yuv_to_rgba(y, u[col], v[col]));
                     }
-                };
-                filter(&self.u, &mut row_u);
-                filter(&self.v, &mut row_v);
-                let crop = left % 2..left % 2 + width;
-                (&row_u[crop.clone()], &row_v[crop])
+                    col += 1;
+                }
+                // INVARIANT: the pair's second sample is inside the padded planes even when the rectangle ends
+                // before it, because `stride` is even, and so is the first sample's column.
+                let pairs = u[col..]
+                    .chunks_exact(2)
+                    .zip(v[col..].chunks_exact(2))
+                    .zip(u_below[col..].chunks_exact(2).zip(v_below[col..].chunks_exact(2)));
+                for ((u, v), (u_below, v_below)) in pairs {
+                    let Some((pixel, &y)) = pixels.next() else {
+                        break;
+                    };
+                    let filtered_u = reverse_filter(u[0], u[1], u_below[0], u_below[1]);
+                    let filtered_v = reverse_filter(v[0], v[1], v_below[0], v_below[1]);
+                    pixel.copy_from_slice(&yuv_to_rgba(y, filtered_u, filtered_v));
+                    let Some((pixel, &y)) = pixels.next() else {
+                        break;
+                    };
+                    pixel.copy_from_slice(&yuv_to_rgba(y, u[1], v[1]));
+                }
             } else {
-                (&self.u[start..end], &self.v[start..end])
-            };
-            for i in 0..width {
-                dst[i] = yuv_to_rgba(y[i], u[i], v[i]);
+                for ((pixel, &y), (&u, &v)) in pixels.zip(u[left..right].iter().zip(&v[left..right])) {
+                    pixel.copy_from_slice(&yuv_to_rgba(y, u, v));
+                }
             }
         }
     }

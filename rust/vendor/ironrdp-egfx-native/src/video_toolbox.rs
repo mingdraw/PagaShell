@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use ironrdp_egfx::avc444::Avc444Layout;
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::gpu::{ExclusiveRectangle, GpuCompositor, GpuPresentedFrame, HwVideoFrame};
-use ironrdp_egfx::pdu::{Color, Point, annex_b_units};
+use ironrdp_egfx::pdu::{Color, Point};
 
 #[repr(C)]
 #[derive(Default)]
@@ -69,6 +69,7 @@ unsafe extern "C" {
 
     fn paga_metal_compositor_new() -> *mut c_void;
     fn paga_metal_compositor_free(handle: *mut c_void);
+    fn paga_metal_compositor_reset_protocol(handle: *mut c_void);
     fn paga_metal_compositor_reset(handle: *mut c_void, width: u32, height: u32) -> bool;
     fn paga_metal_compositor_create_surface(handle: *mut c_void, id: u16, width: u16, height: u16) -> bool;
     fn paga_metal_compositor_delete_surface(handle: *mut c_void, id: u16);
@@ -259,6 +260,10 @@ impl Drop for MetalGpuCompositor {
 }
 
 impl GpuCompositor for MetalGpuCompositor {
+    fn reset_protocol(&mut self) {
+        unsafe { paga_metal_compositor_reset_protocol(self.handle.as_ptr()) }
+    }
+
     fn reset(&mut self, width: u32, height: u32) -> bool {
         unsafe { paga_metal_compositor_reset(self.handle.as_ptr(), width, height) }
     }
@@ -526,7 +531,7 @@ impl VideoToolboxH264Decoder {
     fn prepare_sample(&mut self, bytes: &[u8]) -> DecoderResult<NonNull<c_void>> {
         self.sample.clear();
         let mut changed = false;
-        for nal in annex_b_units(bytes) {
+        for nal in ironrdp_egfx::annex_b::NalUnits::new(bytes) {
             let kind = nal[0] & 31;
             if matches!(kind, 7 | 8) {
                 if nal.len() > 16 * 1024 {
@@ -785,5 +790,17 @@ mod tests {
         assert_eq!(read_bgra_pixel(metal, 7, 4), [90, 80, 70, 255]);
         assert_eq!(read_bgra_pixel(metal, 32, 32), [50, 100, 200, 255]);
         assert_eq!(read_bgra_pixel(metal, 33, 32), [90, 80, 70, 255]);
+
+        // A resize retains the surface, mapping and cached tile. Restarting the
+        // channel must discard all three before another server can reuse the IDs.
+        assert!(gpu.reset(80, 64));
+        assert!(gpu.cache_to_surface(7, 1, &[Point { x: 40, y: 40 }]));
+        let resized = gpu.end_frame().unwrap();
+        let metal = resized.as_any().downcast_ref::<MetalPresentedFrame>().unwrap();
+        assert_eq!(read_bgra_pixel(metal, 40, 40), [50, 100, 200, 255]);
+        gpu.reset_protocol();
+        assert!(!gpu.map_surface_scaled(1, (0, 0), (64, 64)));
+        assert!(gpu.create_surface(1, 64, 64));
+        assert!(!gpu.cache_to_surface(7, 1, &[Point { x: 0, y: 0 }]));
     }
 }

@@ -201,25 +201,6 @@ impl DecodedImage {
             .then_some((&mut self.data, self.width, self.height))
     }
 
-    /// Mutably borrows the RGBA32 framebuffer while keeping software pointer state consistent.
-    pub(crate) fn with_rgba32_surface<R>(
-        &mut self,
-        f: impl FnOnce(&mut [u8], u16, u16) -> R,
-    ) -> SessionResult<Option<R>> {
-        if self.pixel_format != PixelFormat::RgbA32 {
-            return Ok(None);
-        }
-        let restore_pointer = self.show_pointer && self.pointer_visible_on_screen;
-        if restore_pointer {
-            self.apply_pointer_layer(PointerLayer::Background)?;
-        }
-        let result = f(&mut self.data, self.width, self.height);
-        if restore_pointer {
-            self.apply_pointer_layer(PointerLayer::Pointer)?;
-        }
-        Ok(Some(result))
-    }
-
     pub fn width(&self) -> u16 {
         self.width
     }
@@ -285,7 +266,7 @@ impl DecodedImage {
     }
 
     /// Returns `true` if the rectangle fits entirely within the image bounds.
-    fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
+    pub(crate) fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
         rect.left <= rect.right
             && rect.top <= rect.bottom
             && rect.left < self.width
@@ -610,6 +591,22 @@ impl DecodedImage {
 
     // To apply the buffer, we need to un-apply previously drawn cursor, and then apply it again
     // in other position.
+
+    /// Lets `draw` change the framebuffer within `extent`, with the software pointer erased there.
+    ///
+    /// `draw` receives the pixel data, the width and the height.
+    /// Returns its result and the area the pointer was erased from and redrawn on, which also
+    /// needs repainting.
+    pub(crate) fn draw_with_pointer<R>(
+        &mut self,
+        extent: &InclusiveRectangle,
+        draw: impl FnOnce(&mut [u8], usize, usize) -> R,
+    ) -> SessionResult<(R, InclusiveRectangle)> {
+        let pointer_rendering_state = self.pointer_rendering_begin(extent)?;
+        let result = draw(&mut self.data, usize::from(self.width), usize::from(self.height));
+        let redrawn = self.pointer_rendering_end(pointer_rendering_state)?;
+        Ok((result, redrawn))
+    }
 
     pub(crate) fn apply_tile(
         &mut self,

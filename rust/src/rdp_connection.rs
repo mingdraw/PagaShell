@@ -38,7 +38,7 @@ where
             selected_protocol,
             host.clone().into(),
             public_key,
-            None,
+            connector::credssp::CredsspAuth::Ntlm,
         )
         .map_err(|error| connection_error(NLA, error))?;
         tokio::time::timeout(

@@ -426,9 +426,8 @@ impl DesktopNetworkTracker {
                     .map_or(rtt, |base| base.min(rtt)),
             );
         }
-        let total = stats
-            .packets_sent
-            .saturating_add(stats.packets_retransmitted);
+        // The UDP driver's sent counter already includes timeout retransmissions.
+        let total = stats.packets_sent;
         if total > 0 || stats.recv_gaps {
             let prev = self.prev_udp_loss;
             self.update_loss_ratio(
@@ -935,7 +934,8 @@ mod tests {
         assert_eq!(tick.stats.rtt_ms, Some(35));
         assert_eq!(tick.stats.throughput_kbps, 2000);
         assert_eq!(tick.stats.fps, 30);
-        assert!(tick.stats.packet_loss_permille.unwrap() > 0);
+        // 10 retries out of 90 transmissions, smoothed against the initial zero.
+        assert_eq!(tick.stats.packet_loss_permille, Some(37));
 
         // Manual override takes effect immediately.
         let manual = tracker.set_quality_mode(QUALITY_MODE_LOW);

@@ -47,6 +47,9 @@ struct FileServer {
     options: Options,
 }
 
+// SFTP handles are opaque bytes and may contain NUL and non-UTF-8 data.
+const FILE_HANDLE: &[u8] = &[0xff, 0, b'f'];
+
 fn ok_status(id: u32) -> Status {
     Status {
         id,
@@ -120,17 +123,18 @@ impl russh_sftp::server::Handler for FileServer {
         }
         Ok(Handle {
             id,
-            handle: "f".into(),
+            handle: FILE_HANDLE.into(),
         })
     }
 
     async fn read(
         &mut self,
         id: u32,
-        _: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         self.state.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(gate) = self.options.read_gate.take() {
             gate.notified().await;
@@ -169,10 +173,11 @@ impl russh_sftp::server::Handler for FileServer {
     async fn write(
         &mut self,
         id: u32,
-        _: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         if let Some(gate) = self.options.write_gate.take() {
             gate.notified().await;
         }
@@ -225,8 +230,9 @@ impl russh_sftp::server::Handler for FileServer {
         self.stat(id, path).await
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-        self.stat(id, handle).await
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
+        self.stat(id, String::new()).await
     }
 
     async fn readlink(
@@ -249,9 +255,10 @@ impl russh_sftp::server::Handler for FileServer {
     async fn fsetstat(
         &mut self,
         id: u32,
-        _: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         if let Some(size) = attrs.size {
             self.state.bytes.lock().unwrap().resize(size as usize, 0);
         }
@@ -265,7 +272,8 @@ impl russh_sftp::server::Handler for FileServer {
         Ok(ok_status(id))
     }
 
-    async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         self.state.closes.fetch_add(1, Ordering::Relaxed);
         if self.options.fail_close {
             return Err(StatusCode::Failure);
@@ -386,7 +394,7 @@ fn resume_helper_hashes_only_the_requested_prefix_on_linux() {
     for chunk in bytes[..offset].chunks(block) {
         assert_eq!(
             lines.next().unwrap(),
-            format!("{:x}  -", Sha256::digest(chunk))
+            format!("{}  -", hex::encode(Sha256::digest(chunk)))
         );
     }
     assert_eq!(lines.next(), Some("PAGA_OK"));
@@ -498,7 +506,7 @@ async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
     let digest = |prefix: &[u8]| {
         prefix
             .chunks(sftp_resume::HASH_BLOCK as usize)
-            .map(|block| format!("{:x}  -\n", Sha256::digest(block)))
+            .map(|block| format!("{}  -\n", hex::encode(Sha256::digest(block))))
             .collect::<String>()
     };
     let hashes = digest(&bytes[..offset]);
@@ -740,6 +748,7 @@ async fn read_window_accepts_out_of_order_replies_and_retries_short_reads() {
         let mut reads = Vec::new();
         for index in 0..4 {
             let read = request(&mut peer).await;
+            assert_eq!(read.handle.as_bytes(), FILE_HANDLE);
             assert_eq!(read.offset, index * u64::from(SFTP_DEFAULT_READ_LEN));
             reads.push(read);
         }
@@ -777,9 +786,10 @@ async fn read_window_accepts_out_of_order_replies_and_retries_short_reads() {
     let joined = async {
         let session = TransferSftp::new(client).await.unwrap();
         let cancel = CancellationToken::new();
+        let handle = FILE_HANDLE.into();
         let mut reads = session.read_range(
             &cancel,
-            "file",
+            &handle,
             0,
             bytes.len() as u64,
             TRANSFER_MAX_CONCURRENT_READS,
@@ -867,10 +877,13 @@ async fn larger_chunks_reduce_delayed_sftp_requests_without_corrupting_data() {
     let bytes = payload(2 * 1024 * 1024);
     for uploading in [false, true] {
         let mut measurements = Vec::new();
-        for (chunk, config) in [
-            (64 * 1024, SftpConfig::default()),
-            (TRANSFER_CHUNK, sftp_client_config()),
-        ] {
+        for chunk in [64 * 1024, TRANSFER_CHUNK] {
+            let mut config = sftp_client_config();
+            if !uploading {
+                // v4 sizes READ from the framed packet limit, independently of the caller's
+                // buffer. DATA has three u32 fields and a one-byte packet type.
+                config.max_packet_len = chunk as u32 + 13;
+            }
             let (session, state) = fixture(
                 config,
                 Options {
@@ -884,8 +897,10 @@ async fn larger_chunks_reduce_delayed_sftp_requests_without_corrupting_data() {
             if uploading {
                 upload(&session, &bytes, chunk).await;
                 assert_eq!(*state.bytes.lock().unwrap(), bytes);
+                assert_eq!(state.max_write.load(Ordering::Relaxed), chunk);
             } else {
                 assert_eq!(download(&session, chunk).await, bytes);
+                assert_eq!(state.max_read.load(Ordering::Relaxed), chunk);
             }
             measurements.push((
                 started.elapsed(),

@@ -41,6 +41,8 @@ pub trait GpuPresentedFrame: Any + Send {
 /// [`crate::client::GraphicsPipelineClient`] can tear down GPU compositing and
 /// fall back to the CPU compositor.
 pub trait GpuCompositor: Send {
+    /// Drop surfaces and cached tiles on channel restart. ResetGraphics only resizes the output.
+    fn reset_protocol(&mut self);
     fn reset(&mut self, width: u32, height: u32) -> bool;
     fn create_surface(&mut self, id: u16, width: u16, height: u16) -> bool;
     fn delete_surface(&mut self, id: u16);

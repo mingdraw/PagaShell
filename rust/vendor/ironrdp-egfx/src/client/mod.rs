@@ -61,10 +61,10 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
+use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
-use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
+use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM, TileExecutor};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::rfx::{self, MessageDecoder as RfxMessageDecoder, TileDecoder as RfxTileDecoder};
@@ -73,6 +73,10 @@ use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::{PduResult, decode_cursor, decode_err, pdu_other_err};
 use tracing::{debug, trace, warn};
 
+mod held;
+
+pub use self::held::DecodeTimeouts;
+use self::held::{Avc444Views, DecoderKey, Held, HeldPicture, HeldQueue, HeldUpdate};
 use crate::CHANNEL_NAME;
 use crate::avc444::{Avc444Layout, Yuv444Frame};
 use crate::cache::{
@@ -80,15 +84,17 @@ use crate::cache::{
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
 use crate::compositor::{Compositor, OutputUpdate};
-use crate::decode::{DecoderFactory, H264Decoder};
+use crate::decode::{
+    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
+};
 use crate::gpu::{GpuCompositor, GpuPresentedFrame, HwVideoFrame};
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
-    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, DeleteEncodingContextPdu, Encoding,
-    EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu,
-    MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu,
-    SurfaceToSurfacePdu, WireToSurface2Pdu,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type,
+    DeleteEncodingContextPdu, Encoding, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu,
+    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
@@ -97,6 +103,9 @@ use crate::pdu::{
 /// and repeated rectangles first, so only a region of very many disjoint rectangles reaches it,
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
+
+/// The version 12 family of extended capability sets, whose confirmation Windows App handles on a separate path.
+const VERSION_12_FAMILY: core::ops::RangeInclusive<u32> = 0x000C_0000..=0x000C_FFFF;
 
 /// Max capacity to keep for decompressed buffer when cleared.
 const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
@@ -212,6 +221,17 @@ impl CodecCapabilities {
                 small_cache: flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
             },
+            // Windows App enables AVC when the server confirms one of these versions, and they carry no cache flag;
+            // see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+            // UNTESTED: that AVC444 and the full cache are what a server expects after confirming one. Windows App has
+            // a single AVC switch, which this maps to both AVC modes, and reads no cache flag from the set; check
+            // these against a server that confirms a version 12 set before relying on them.
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
+                avc420: true,
+                avc444: true,
+                small_cache: false,
+                thin_client: false,
+            },
         }
     }
 }
@@ -272,8 +292,8 @@ pub trait GraphicsPipelineHandler: Send {
     ///
     /// Sets the [`GraphicsPipelineClient`] cannot honor are filtered out at
     /// advertisement time: without an H.264 decoder, every set that implies AVC; with
-    /// a decoder that does not return YUV planes ([`H264Decoder::supports_yuv420`]),
-    /// every set that implies AVC444, since the server picks the most capable
+    /// a decoder that returns no YUV planes ([`H264Decoder::supports_yuv420`],
+    /// [`H264Decoder::submit_returns_yuv420`]), every set that implies AVC444, since the server picks the most capable
     /// advertised set ([capability negotiation]) and would then send frames the client
     /// cannot paint. If nothing is left, a V8-only fallback is used.
     ///
@@ -504,6 +524,10 @@ pub struct GraphicsPipelineClient {
     /// Combined AVC444 picture of each surface, kept between updates so a luma-only or
     /// chroma-only update combines with what earlier ones left.
     avc444_frames: BTreeMap<u16, Yuv444Frame>,
+    /// Pictures the YUV 4:2:0 decode path writes into, so each decode reuses the previous
+    /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
+    /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
+    yuv420_scratch: [Yuv420Frame; 2],
     /// Built on first use via [`Self::decode_clearcodec`]. `None` means no ClearCodec
     /// frame has arrived yet, not that the codec is unsupported: keeping the ~1.37 MiB
     /// V-bar and glyph cache spine (see `ClearCodecDecoder::new`) unallocated saves that
@@ -522,6 +546,11 @@ pub struct GraphicsPipelineClient {
     decompressed_buffer: Vec<u8>,
 
     state: ClientState,
+    /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
+    extended_caps: Vec<CapabilitySet>,
+    /// INVARIANT: holds the versions of the extended sets the most recent advertise carried (empty before the first
+    /// one); a confirmation of any other version 12 version is ignored.
+    advertised_extended: Vec<CapabilityVersion>,
     negotiated_caps: Option<CapabilitySet>,
     codec_caps: CodecCapabilities,
 
@@ -543,6 +572,12 @@ pub struct GraphicsPipelineClient {
     cache_import_attempted: bool,
     /// Keys of the last `CacheImportOffer`, in offer order, until its reply arrives.
     offered_cache_keys: Option<Vec<u64>>,
+
+    /// Commands held back, in arrival order, behind an H.264 picture that is still decoding.
+    held: HeldQueue,
+    /// A held command is being applied, so an AVC420 picture it submits is held ahead of the others.
+    releasing: bool,
+    decode_timeouts: DecodeTimeouts,
 }
 
 impl GraphicsPipelineClient {
@@ -562,6 +597,7 @@ impl GraphicsPipelineClient {
             surface_h264_decoders: BTreeMap::new(),
             avc_rgba: Vec::new(),
             avc444_frames: BTreeMap::new(),
+            yuv420_scratch: [Yuv420Frame::default(), Yuv420Frame::default()],
             clearcodec_decoder: None,
             clearcodec_pixels: Vec::new(),
             planar_decoder: BitmapStreamDecoder::default(),
@@ -573,6 +609,8 @@ impl GraphicsPipelineClient {
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
+            extended_caps: Vec::new(),
+            advertised_extended: Vec::new(),
             negotiated_caps: None,
             codec_caps: CodecCapabilities::default(),
             surfaces: BTreeMap::new(),
@@ -589,6 +627,9 @@ impl GraphicsPipelineClient {
             persistent_cache: None,
             cache_import_attempted: false,
             offered_cache_keys: None,
+            held: HeldQueue::default(),
+            releasing: false,
+            decode_timeouts: DecodeTimeouts::default(),
         }
     }
 
@@ -696,6 +737,16 @@ impl GraphicsPipelineClient {
         self
     }
 
+    /// Run RemoteFX Progressive tile decoding with `executor`.
+    ///
+    /// By default, tiles in a REGION are decoded in order on the calling thread.
+    /// The executor is preserved across in-channel protocol resets.
+    #[must_use]
+    pub fn with_progressive_tile_executor(mut self, executor: Box<dyn TileExecutor>) -> Self {
+        self.progressive_decoder = ProgressiveDecoder::with_executor(executor);
+        self
+    }
+
     /// Decode each surface's H.264 with its own decoder, creating them with `factory`.
     ///
     /// A server can encode each surface as an H.264 stream of its own.
@@ -704,10 +755,12 @@ impl GraphicsPipelineClient {
     /// With a factory, the decoder passed to [`Self::new`] serves the first surface to send H.264, so a session with
     /// one such surface creates nothing more.
     /// Each other surface gets a decoder when its first update arrives and keeps it until its stream ends.
-    /// A stream ends when the surface is deleted or created again, or on `ResetGraphics` or a protocol reset.
+    /// A stream ends when the surface is deleted or created again, or on a protocol reset; it outlives a
+    /// `ResetGraphics`, as the surface does.
     /// The factory goes unused when [`Self::new`] got no decoder.
-    /// Its decoders must match the one passed to [`Self::new`] in [`H264Decoder::supports_yuv420`], because that
-    /// decoder alone decides whether AVC444 is advertised and decoded.
+    /// Its decoders must match the one passed to [`Self::new`] in [`H264Decoder::supports_yuv420`] and
+    /// [`H264Decoder::submit_returns_yuv420`], because that decoder alone decides whether AVC444 is advertised and
+    /// decoded.
     ///
     /// `factory` runs on the thread processing the channel.
     /// An update is dropped when `factory` returned `None` for its surface, when its decoder can't start
@@ -716,6 +769,22 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
+        self
+    }
+
+    /// Advertise `caps` as extended capability sets, after the ones [`GraphicsPipelineHandler::capabilities`] returns.
+    ///
+    /// Windows App sends its version 12.x sets this way ([`CapabilitySet::V12_1`], [`CapabilitySet::V12_2`]), outside
+    /// the count a server reads; see [Extended capability sets].
+    /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
+    /// decoder returning YUV planes.
+    /// A confirmation of a version 12 set that was not advertised is ignored, as MS-RDPEGFX 3.3.5.19 has a client
+    /// ignore a set it does not know; Windows App fails it instead.
+    ///
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
+    #[must_use]
+    pub fn with_extended_capabilities(mut self, caps: Vec<CapabilitySet>) -> Self {
+        self.extended_caps = caps;
         self
     }
 
@@ -771,6 +840,8 @@ impl GraphicsPipelineClient {
             return None;
         }
         let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(caps)));
+        // The reset advertises no extended set.
+        self.advertised_extended.clear();
         self.state = ClientState::Resetting;
         // The reset discards the bitmap cache; save it first, and let the confirmation offer it
         // again, so the server can paste from it without uploading the tiles anew.
@@ -837,6 +908,11 @@ impl GraphicsPipelineClient {
     /// Forgets everything a new capability exchange starts over: surfaces, caches, codec
     /// contexts and the frame count.
     fn restart_channel_state(&mut self) {
+        // Pending pictures are discarded with the decoders reset below.
+        self.held.clear();
+        if let Some(gpu) = self.gpu_compositor.as_mut() {
+            gpu.reset_protocol();
+        }
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.
         self.avc444_frames.clear();
@@ -849,7 +925,7 @@ impl GraphicsPipelineClient {
         self.clearcodec_decoder = None;
         self.clearcodec_pixels = Vec::new();
         self.planar_decoder = BitmapStreamDecoder::default();
-        self.progressive_decoder = ProgressiveDecoder::new();
+        self.progressive_decoder.clear();
         self.end_h264_streams();
         self.current_frame_id = None;
         self.frame_acks.clear();
@@ -939,6 +1015,205 @@ impl GraphicsPipelineClient {
         self.pending_output_reset.take()
     }
 
+    /// Whether H.264 pictures submitted to an asynchronous decoder are still pending.
+    ///
+    /// While they are, the commands that follow them are held back, and so are the
+    /// acknowledgements of their frames, and [`Self::poll_decoded`] should run regularly.
+    #[must_use]
+    pub fn has_pending_decodes(&self) -> bool {
+        self.held.has_pending()
+    }
+
+    /// Paints the H.264 pictures an asynchronous decoder ([`H264Decoder::submit`]) returned, in
+    /// order, and applies the commands held back behind them.
+    ///
+    /// `now` is a reading of the caller's monotonic clock: the oldest picture, still pending
+    /// [`DecodeTimeouts::flush_after`] after the first call that found it pending at the head of the
+    /// queue, gets its decoder flushed, and still pending [`DecodeTimeouts::give_up_after`] after it,
+    /// is dropped, its frame acknowledged, and its decoder reset.
+    /// Returns the messages to send on the channel, such as the acknowledgements of the frames
+    /// this completed.
+    /// Call it whenever the decoder may have returned a picture, and regularly while
+    /// [`Self::has_pending_decodes`]; processing channel data paints returned pictures too.
+    pub fn poll_decoded(&mut self, now: MonotonicInstant) -> PduResult<Vec<DvcMessage>> {
+        self.release_held(Some(now))
+    }
+
+    /// Waits for asynchronous H.264 decoding as `timeouts` sets, instead of [`DecodeTimeouts::default`].
+    #[must_use]
+    pub fn with_decode_timeouts(mut self, timeouts: DecodeTimeouts) -> Self {
+        self.decode_timeouts = timeouts;
+        self
+    }
+
+    /// Holds `pdu` back behind the pictures still decoding.
+    ///
+    /// An H.264 update goes to its decoder right away, so the decoder works ahead, unless a held
+    /// command ends its stream first or an earlier update is held undecoded.
+    /// Every command a picture's submission depends on, such as the surface it paints, ends a
+    /// stream, so a picture submitted here sees the state the server meant.
+    fn hold(&mut self, pdu: GfxPdu) -> PduResult<()> {
+        match pdu {
+            GfxPdu::WireToSurface1(wire) if self.decodes_h264(wire.codec_id) && !self.held.holds_back_h264() => {
+                self.handle_wire_to_surface1(wire)?;
+            }
+            pdu => self.held.push_command(pdu),
+        }
+        self.enforce_held_budget();
+        Ok(())
+    }
+
+    /// Whether `codec_id` is H.264 this client decodes, rather than forwards to the handler.
+    fn decodes_h264(&self, codec_id: Codec1Type) -> bool {
+        match codec_id {
+            Codec1Type::Avc420 => true,
+            Codec1Type::Avc444 | Codec1Type::Avc444v2 => self.decodes_avc444(),
+            _ => false,
+        }
+    }
+
+    /// Whether the decoder returns the YUV planes AVC444's views are combined from.
+    fn decodes_avc444(&self) -> bool {
+        self.h264_decoder
+            .as_ref()
+            .is_some_and(|decoder| decoder.supports_yuv420() || decoder.submit_returns_yuv420())
+    }
+
+    /// Queues a picture behind the held commands, or ahead of them while one of them is applied.
+    fn hold_picture(&mut self, picture: HeldPicture) {
+        if self.releasing {
+            self.held.push_picture_front(picture);
+        } else {
+            self.held.push_picture(picture);
+        }
+        self.enforce_held_budget();
+    }
+
+    /// Gives up every pending picture when the held commands retain more than their budget, so the
+    /// queue drains at the next poll.
+    fn enforce_held_budget(&mut self) {
+        if self.held.over_budget() && self.held.has_pending() {
+            warn!("Graphics commands held behind H.264 decoding exceed their budget; giving up the pending pictures");
+            let decoders = self.held.pending_decoders();
+            self.give_up(
+                &decoders,
+                "graphics commands held behind H.264 decoding exceed their budget",
+            );
+        }
+    }
+
+    /// Ends the pending pictures of `decoders` with an error and has those decoders discard them.
+    fn give_up(&mut self, decoders: &BTreeSet<DecoderKey>, reason: &str) {
+        self.held.resolve_pending(decoders, reason);
+        for &key in decoders {
+            if let Some(decoder) = self.held_picture_decoder(key) {
+                decoder.discard_pending();
+            }
+        }
+    }
+
+    /// The decoder a held picture was submitted to.
+    fn held_picture_decoder(&mut self, key: DecoderKey) -> Option<&mut Box<dyn H264Decoder>> {
+        decoder_for(&mut self.h264_decoder, &mut self.surface_h264_decoders, key)
+    }
+
+    /// Paints the held pictures returned so far, in order, and applies the commands held behind them.
+    ///
+    /// With `now`, a late picture's decoder is flushed, and a picture later still is given up.
+    fn release_held(&mut self, now: Option<MonotonicInstant>) -> PduResult<Vec<DvcMessage>> {
+        let (shared, surfaces) = (&mut self.h264_decoder, &mut self.surface_h264_decoders);
+        self.held
+            .collect(|key| poll_returned_picture(decoder_for(shared, surfaces, key)));
+        self.enforce_held_budget();
+
+        let mut responses = Vec::new();
+        loop {
+            match self.held.commands.front() {
+                None => break,
+                Some(Held::Pdu(_)) => responses.extend(self.apply_front_command()?),
+                Some(Held::Picture(picture)) if picture.is_returned() => self.paint_front_picture(),
+                Some(Held::Picture(_)) => {
+                    if !self.try_advance_pending_front_picture(now) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(responses)
+    }
+
+    fn apply_front_command(&mut self) -> PduResult<Vec<DvcMessage>> {
+        let Some(Held::Pdu(pdu)) = self.held.pop_front() else {
+            return Ok(Vec::new());
+        };
+        self.releasing = true;
+        let applied = self.apply_pdu(pdu, 0);
+        self.releasing = false;
+        applied
+    }
+
+    fn paint_front_picture(&mut self) {
+        let Some(Held::Picture(picture)) = self.held.pop_front() else {
+            return;
+        };
+        let frames = picture
+            .frames
+            .into_iter()
+            .map(|frame| frame.unwrap_or_else(|| Err(DecoderError::msg("no picture"))));
+        let (codec_id, result) = match picture.update {
+            HeldUpdate::Avc420 {
+                destination_rectangle,
+                region_rectangles,
+            } => {
+                let result = frames
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| Err(DecoderError::msg("no picture")))
+                    .map_err(|e| pdu_other_err!("H.264 decode", source: e))
+                    .and_then(|frame| {
+                        self.paint_avc420(picture.surface_id, &destination_rectangle, &region_rectangles, &frame)
+                    });
+                (Codec1Type::Avc420, result)
+            }
+            HeldUpdate::Avc444(views) => (views.codec_id, self.paint_avc444(picture.surface_id, &views, frames)),
+        };
+        if let Err(error) = result {
+            self.drop_update(codec_id, picture.surface_id, 0, &error);
+        }
+    }
+
+    fn try_advance_pending_front_picture(&mut self, now: Option<MonotonicInstant>) -> bool {
+        let Some(key) = self.held.front_pending_decoder() else {
+            return true;
+        };
+        if let Some(frame) = poll_returned_picture(self.held_picture_decoder(key)) {
+            self.held.resolve_front(frame);
+            return true;
+        }
+        let Some(now) = now else {
+            return false;
+        };
+        let waited = self.held.front_wait_at_head(now);
+        if self.decode_timeouts.give_up_after <= waited {
+            warn!(
+                ?waited,
+                "An H.264 picture is overdue; dropping it and resetting its decoder"
+            );
+            self.give_up(
+                &BTreeSet::from([key]),
+                "the H.264 decoder did not return the picture in time",
+            );
+            return true;
+        }
+        if self.decode_timeouts.flush_after <= waited && self.held.mark_front_flushed() {
+            if let Some(decoder) = self.held_picture_decoder(key) {
+                decoder.flush();
+            }
+            return true;
+        }
+        false
+    }
+
     // ========================================================================
     // PDU Handlers
     // ========================================================================
@@ -967,7 +1242,11 @@ impl GraphicsPipelineClient {
         for (pdu, pending_graphics_bytes) in pdus {
             let pdu_responses = self.handle_pdu_with_pending(pdu, pending_graphics_bytes)?;
             responses.extend(pdu_responses);
+            if self.held.can_release_all() {
+                responses.extend(self.release_held(None)?);
+            }
         }
+        responses.extend(self.release_held(None)?);
 
         Ok(responses)
     }
@@ -982,6 +1261,14 @@ impl GraphicsPipelineClient {
         if self.state == ClientState::Resetting && !matches!(pdu, GfxPdu::CapabilitiesConfirm(_)) {
             return Ok(Vec::new());
         }
+        if !self.held.is_empty() {
+            self.hold(pdu)?;
+            return Ok(Vec::new());
+        }
+        self.apply_pdu(pdu, pending_graphics_bytes)
+    }
+
+    fn apply_pdu(&mut self, pdu: GfxPdu, pending_graphics_bytes: usize) -> PduResult<Vec<DvcMessage>> {
         match pdu {
             GfxPdu::CapabilitiesConfirm(confirm) => {
                 self.handle_capabilities_confirm(confirm.0)?;
@@ -1074,8 +1361,12 @@ impl GraphicsPipelineClient {
                 if let Some(gpu) = self.gpu_compositor.as_mut() {
                     let _ = gpu.surface_to_cache(pdu.surface_id, pdu.cache_slot, &pdu.source_rectangle);
                 } else {
-                    self.compositor
-                        .surface_to_cache(pdu.surface_id, pdu.cache_slot, pdu.cache_key, &pdu.source_rectangle);
+                    self.compositor.surface_to_cache(
+                        pdu.surface_id,
+                        pdu.cache_slot,
+                        pdu.cache_key,
+                        &pdu.source_rectangle,
+                    );
                 }
                 self.handler.on_surface_to_cache(&pdu);
                 Ok(vec![])
@@ -1186,17 +1477,24 @@ impl GraphicsPipelineClient {
                 "server confirmed an unadvertised graphics reset version"
             ));
         }
+        // A version 12 set the client did not advertise is ignored like an unknown version, as MS-RDPEGFX 3.3.5.19 has
+        // a client ignore a set it does not know. Since the advertise drops sets the decoder cannot honor, this also
+        // keeps a confirmed set from turning on a codec there is no decoder for. Windows App fails such a confirmation
+        // instead; see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+        let unadvertised =
+            VERSION_12_FAMILY.contains(&cap.version.0) && !self.advertised_extended.contains(&cap.version);
+        let parsed = if unadvertised { Ok(None) } else { cap.parsed() };
         // Server confirms a single capability set. If we cannot interpret it
-        // (unknown version, or malformed body), we still transition to Active
+        // (unknown or unadvertised version, or malformed body), we still transition to Active
         // to avoid hanging the session, but we keep `negotiated_caps` empty
         // and skip the typed callback so consumers don't observe a confirm
         // they can't reason about.
-        let cap = match cap.parsed() {
+        let cap = match parsed {
             Ok(Some(typed)) => typed,
             Ok(None) => {
                 warn!(
                     version = cap.version.0,
-                    "Server confirmed an unknown EGFX capability version; proceeding with defaults"
+                    "Server confirmed an unknown or unadvertised EGFX capability version; proceeding with defaults"
                 );
                 self.negotiated_caps = None;
                 self.codec_caps = CodecCapabilities::default();
@@ -1236,11 +1534,8 @@ impl GraphicsPipelineClient {
     fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
         let output_size = Compositor::materializable_output_size(width, height);
 
-        // Per spec, ResetGraphics implicitly destroys all surfaces
-        self.surfaces.clear();
-        // The compositor reset below recomputes its budget without them.
-        self.avc444_frames.clear();
-        self.avc_rgba = Vec::new();
+        // Surfaces outlive a reset, as `Compositor::reset` explains, and so does each one's H.264
+        // stream: its decoder and AVC444 picture, which the server's next update continues.
         self.pending_gpu_frame = None;
         self.compositor.reset(width, height);
         if output_size.is_some()
@@ -1259,8 +1554,6 @@ impl GraphicsPipelineClient {
         self.current_frame_id = None;
         self.observed_codec_ids = 0;
 
-        // Reset decoder state for new stream
-        self.end_h264_streams();
         // The Progressive decoder is deliberately NOT reset here either. Its context lifetime
         // is driven by DeleteEncodingContext and DeleteSurface; MS-RDPEGFX 3.3.5.14 only
         // resizes the Graphics Output Buffer. Dropping it here would discard the tile state
@@ -1306,10 +1599,10 @@ impl GraphicsPipelineClient {
         if let Some(gpu) = self.gpu_compositor.as_mut() {
             if !gpu.create_surface(surface_id, width, height) {
                 self.disable_gpu();
-                self.compositor.create_surface(surface_id, width, height);
+                self.compositor.create_surface(surface_id, width, height, pixel_format);
             }
         } else {
-            self.compositor.create_surface(surface_id, width, height);
+            self.compositor.create_surface(surface_id, width, height, pixel_format);
         }
         self.handler.on_surface_created(&surface);
         self.surfaces.insert(surface_id, surface);
@@ -1343,13 +1636,14 @@ impl GraphicsPipelineClient {
         }
     }
 
-    /// Ends every surface's H.264 stream, for when the client has dropped all its surfaces.
+    /// Ends every surface's H.264 stream, for a protocol reset, which drops every surface.
     fn end_h264_streams(&mut self) {
         if let Some(decoder) = self.h264_decoder.as_mut() {
             decoder.reset();
         }
         self.h264_decoder_surface = None;
         self.surface_h264_decoders.clear();
+        self.yuv420_scratch = [Yuv420Frame::default(), Yuv420Frame::default()];
     }
 
     /// The decoder for `surface_id`'s H.264 stream, or `None` when the client has no decoder.
@@ -1382,7 +1676,7 @@ impl GraphicsPipelineClient {
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
         if let Some(frame) = self.avc444_frames.remove(&surface_id) {
-            self.compositor.release(frame.allocated_bytes());
+            self.compositor.release_reservation(frame.allocated_bytes());
         }
     }
 
@@ -1508,11 +1802,7 @@ impl GraphicsPipelineClient {
             Codec1Type::RemoteFx => self.decode_remotefx(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Alpha => self.decode_alpha(pdu.surface_id, &pdu.destination_rectangle, &pdu.bitmap_data),
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
-                if !self
-                    .h264_decoder
-                    .as_ref()
-                    .is_some_and(|decoder| decoder.supports_yuv420())
-                {
+                if !self.decodes_avc444() {
                     trace!("No H.264 decoder returning YUV planes, forwarding AVC444 to handler");
                     self.handler.on_unhandled_pdu(&GfxPdu::WireToSurface1(pdu));
                     return Ok(());
@@ -1653,11 +1943,28 @@ impl GraphicsPipelineClient {
         }
     }
 
-    fn decode_avc420(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
-        let mut rgba = core::mem::take(&mut self.avc_rgba);
-        let result = self.decode_avc420_into(surface_id, dest_rect, bitmap_data, &mut rgba);
-        self.retain_avc_rgba(rgba);
-        result
+    fn apply_decoded_bitmap(&mut self, update: &BitmapUpdate) {
+        if let Some(gpu) = self.gpu_compositor.as_mut() {
+            if gpu.apply_rgba_region(
+                update.surface_id,
+                &update.destination_rectangle,
+                &update.data,
+                usize::from(update.width) * 4,
+                (0, 0),
+            ) {
+                self.handler.on_compositor_pixels_applied();
+            } else {
+                self.disable_gpu();
+            }
+            return;
+        }
+        self.compositor
+            .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+        if self.handler.needs_bitmap_pixels() {
+            self.handler.on_bitmap_updated(update);
+        } else {
+            self.handler.on_compositor_pixels_applied();
+        }
     }
 
     fn decode_avc420_into(
@@ -1727,22 +2034,119 @@ impl GraphicsPipelineClient {
             }
         }
 
-        let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
-            return Ok(());
-        };
-
         let (frame_width, frame_height) = decoder
             .decode_avc420_regions(stream.data, rgba, &stream.rectangles)
             .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+        let picture = DecodedPicture::Rgba(DecodedFrame::new(core::mem::take(rgba), frame_width, frame_height));
+        let painted = self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &picture);
+        if let DecodedPicture::Rgba(frame) = picture {
+            *rgba = frame.into_data();
+        }
+        painted
+    }
+
+    fn decode_avc420(&mut self, surface_id: u16, dest_rect: &ExclusiveRectangle, bitmap_data: &[u8]) -> PduResult<()> {
+        // A synchronous compositor can consume a native frame or a pitched RGBA view
+        // without allocating a separate bitmap for every damage rectangle.
+        if self.held.is_empty()
+            && (self.gpu_compositor.is_some() || !self.handler.needs_bitmap_pixels())
+            && self
+                .h264_decoder
+                .as_ref()
+                .is_some_and(|d| d.supports_yuv420() || d.supports_hw_frame())
+        {
+            let mut rgba = core::mem::take(&mut self.avc_rgba);
+            let result = self.decode_avc420_into(surface_id, dest_rect, bitmap_data, &mut rgba);
+            self.retain_avc_rgba(rgba);
+            return result;
+        }
+        let mut cursor = ReadCursor::new(bitmap_data);
+        let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
+        let behind_held_commands = !self.releasing && !self.held.is_empty();
+
+        // Taken before the decoder borrows `self`, and put back once the picture is painted.
+        let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
+        let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
+            debug!("No H.264 decoder configured, skipping AVC420 frame");
+            return Ok(());
+        };
+
+        // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
+        // specifies, whatever matrix it would convert with itself.
+        let status = if decoder.supports_yuv420() {
+            decoder
+                .decode_yuv420_into(stream.data, &mut picture)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            if !behind_held_commands {
+                // Paint straight from the scratch picture, then keep its planes for the next decode.
+                let frame = DecodedPicture::Yuv420(picture);
+                let result = self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
+                if let DecodedPicture::Yuv420(picture) = frame {
+                    self.yuv420_scratch[0] = picture;
+                }
+                return result;
+            }
+            // The held picture owns its planes, so the next decode allocates fresh ones.
+            DecodeStatus::Ready(picture.into())
+        } else {
+            decoder
+                .submit(stream.data)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
+        };
+
+        let returned = match status {
+            DecodeStatus::Ready(frame) if !behind_held_commands => {
+                return self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
+            }
+            DecodeStatus::Ready(frame) => Some(Ok(frame)),
+            DecodeStatus::Pending => None,
+        };
+        self.hold_picture(HeldPicture {
+            surface_id,
+            decoder: self.decoder_key(surface_id),
+            update: HeldUpdate::Avc420 {
+                destination_rectangle: dest_rect.clone(),
+                region_rectangles: stream.rectangles,
+            },
+            frames: vec![returned],
+            waiting_since: None,
+            flushed: false,
+        });
+        Ok(())
+    }
+
+    /// The decoder serving `surface_id`, once [`Self::surface_h264_decoder`] gave it one.
+    fn decoder_key(&self, surface_id: u16) -> DecoderKey {
+        if self.surface_h264_decoders.contains_key(&surface_id) {
+            DecoderKey::Surface(surface_id)
+        } else {
+            DecoderKey::Shared
+        }
+    }
+
+    /// Paints a decoded AVC420 picture within its region rectangles.
+    fn paint_avc420(
+        &mut self,
+        surface_id: u16,
+        dest_rect: &ExclusiveRectangle,
+        region_rectangles: &[ExclusiveRectangle],
+        frame: &DecodedPicture,
+    ) -> PduResult<()> {
+        // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
+        // so dimensions are right-left / bottom-top despite the parsed type's name.
+        let dest_width = dest_rect.right - dest_rect.left;
+        let dest_height = dest_rect.bottom - dest_rect.top;
 
         // Decoded frame must be at least as large as the destination rectangle.
         // Larger is expected (macroblock alignment) and handled by cropping.
         // Smaller means the server sent mismatched dimensions.
-        if frame_width < u32::from(dest_width) || frame_height < u32::from(dest_height) {
+        if frame.width() < u32::from(dest_width) || frame.height() < u32::from(dest_height) {
             return Err(pdu_other_err!(
                 "decoded frame smaller than destination rectangle",
-                source: crate::decode::DecoderError::msg(format!(
-                    "frame_width={frame_width}, frame_height={frame_height}, dest_width={dest_width}, dest_height={dest_height}",
+                source: DecoderError::msg(format!(
+                    "frame_width={}, frame_height={}, dest_width={dest_width}, dest_height={dest_height}",
+                    frame.width(),
+                    frame.height(),
                 )),
             ));
         }
@@ -1759,66 +2163,87 @@ impl GraphicsPipelineClient {
         // `regionRects` and blitted a single bounding-box block copied from the
         // frame origin (0, 0), so partial updates drew pixels from the top-left
         // corner and overwrote the gaps between regions.
-        let compositor = &mut self.compositor;
-        let gpu_compositor = &mut self.gpu_compositor;
-        let mut gpu_error = false;
-        let handler = &mut self.handler;
-        let source_pitch = usize::try_from(frame_width)
+        let surface_bounds = self
+            .surfaces
+            .get(&surface_id)
+            .map(|s| (s.width, s.height))
+            .unwrap_or((dest_rect.right, dest_rect.bottom));
+
+        // Build and emit one AVC420 surface update from a destination rectangle
+        // and its pixel data. Shared by the no-regionRects fallback and the
+        // per-region loop so the BitmapUpdate shape lives in one place (mirrors
+        // the `emit_update` closure on the uncompressed path).
+        let pitch = usize::try_from(frame.width())
             .ok()
             .and_then(|width| width.checked_mul(4))
             .ok_or_else(|| pdu_other_err!("AVC420 frame stride overflow"))?;
-        let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, source: Option<&ExclusiveRectangle>| {
-            if let Some(gpu) = gpu_compositor.as_mut() {
-                let origin = source.map_or((0, 0), |rect| (rect.left, rect.top));
-                if gpu.apply_rgba_region(surface_id, &destination_rectangle, rgba, source_pitch, origin) {
-                    handler.on_compositor_pixels_applied();
-                } else {
-                    gpu_error = true;
-                }
-                return;
-            }
-            if !handler.needs_bitmap_pixels() {
-                let origin = source.map_or((0, 0), |rect| (rect.left, rect.top));
-                if compositor.apply_rgba_region(surface_id, &destination_rectangle, rgba, source_pitch, origin) {
-                    handler.on_compositor_pixels_applied();
-                }
-                return;
-            }
+        let mut emit_avc420 = |destination_rectangle: ExclusiveRectangle, absolute: bool| {
             let width = destination_rectangle.right - destination_rectangle.left;
             let height = destination_rectangle.bottom - destination_rectangle.top;
-            let data = match source {
-                Some(rect) => copy_frame_region(rgba, frame_width, rect),
-                None => crop_decoded_frame(rgba, frame_width, frame_height, width, height),
+            let source = if absolute {
+                destination_rectangle.clone()
+            } else {
+                ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                }
             };
-            let update = BitmapUpdate {
+            // A pitched RGBA frame can be composited in place, including at the
+            // edge of a padded picture. Keep the upstream clipping rules below.
+            if let DecodedPicture::Rgba(rgba) = frame
+                && (self.gpu_compositor.is_some() || !self.handler.needs_bitmap_pixels())
+            {
+                let origin = (source.left, source.top);
+                if let Some(gpu) = self.gpu_compositor.as_mut() {
+                    if gpu.apply_rgba_region(surface_id, &destination_rectangle, rgba.data(), pitch, origin) {
+                        self.handler.on_compositor_pixels_applied();
+                    } else {
+                        self.disable_gpu();
+                    }
+                } else if self.compositor.apply_rgba_region(
+                    surface_id,
+                    &destination_rectangle,
+                    rgba.data(),
+                    pitch,
+                    origin,
+                ) {
+                    self.handler.on_compositor_pixels_applied();
+                }
+                return;
+            }
+            let data = match frame {
+                DecodedPicture::Rgba(rgba) if !absolute => {
+                    crop_decoded_frame(rgba.data(), rgba.width(), rgba.height(), width, height)
+                }
+                DecodedPicture::Rgba(rgba) => copy_frame_region(rgba.data(), rgba.width(), &source),
+                DecodedPicture::Yuv420(picture) => picture.region_to_rgba(&source),
+            };
+            self.apply_decoded_bitmap(&BitmapUpdate {
                 surface_id,
                 destination_rectangle,
                 codec_id: Codec1Type::Avc420,
                 data,
                 width,
                 height,
-            };
-            compositor.apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
-            handler.on_bitmap_updated(&update);
+            });
         };
 
-        if stream.rectangles.is_empty() {
+        if region_rectangles.is_empty() {
             // No region metadata: fall back to the single bounding-box update,
             // copying from the frame origin. This matches the pre-#2042 behavior
             // for streams that legitimately omit regionRects.
-            emit_avc420(dest_rect.clone(), None);
-            if gpu_error {
-                self.disable_gpu();
-            }
+            emit_avc420(dest_rect.clone(), false);
             return Ok(());
         }
 
-        for region in &stream.rectangles {
+        for region in region_rectangles {
             // Clip the region to the surface and the decoded frame so a
             // malformed or over-large rect cannot read out of bounds or paint
             // outside the surface.
-            let frame_w = u16::try_from(frame_width).unwrap_or(u16::MAX);
-            let frame_h = u16::try_from(frame_height).unwrap_or(u16::MAX);
+            let frame_w = u16::try_from(frame.width()).unwrap_or(u16::MAX);
+            let frame_h = u16::try_from(frame.height()).unwrap_or(u16::MAX);
             let clip_right = region.right.min(surface_bounds.0).min(frame_w);
             let clip_bottom = region.bottom.min(surface_bounds.1).min(frame_h);
             if region.left >= clip_right || region.top >= clip_bottom {
@@ -1852,10 +2277,7 @@ impl GraphicsPipelineClient {
 
             // Copy pixels (x, y) -> (x, y): the source in the decoded frame is the
             // region's own top-left, not the frame origin.
-            emit_avc420(clipped.clone(), Some(&clipped));
-        }
-        if gpu_error {
-            self.disable_gpu();
+            emit_avc420(clipped, true);
         }
         Ok(())
     }
@@ -1863,14 +2285,288 @@ impl GraphicsPipelineClient {
     /// Decode an AVC444 or AVC444v2 update ([MS-RDPEGFX] 2.2.4.5 and 2.2.4.6).
     ///
     /// Both sub-streams go through the one H.264 decoder, in order, whatever their
-    /// rectangles, so the decoder sees the whole stream. Each view then updates the
-    /// surface's combined picture within its own `regionRects`, and those rectangles
-    /// are painted.
+    /// rectangles, so the decoder sees the whole stream. Once both pictures are out, each view
+    /// updates the surface's combined picture within its own `regionRects`, and those rectangles
+    /// are painted. An asynchronous decoder's pictures are held like an AVC420 picture's, as one
+    /// update: the commands behind it wait for both.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     fn decode_avc444(&mut self, codec_id: Codec1Type, surface_id: u16, bitmap_data: &[u8]) -> PduResult<()> {
         let mut cursor = ReadCursor::new(bitmap_data);
         let stream = Avc444BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
+        if !self.surfaces.contains_key(&surface_id) {
+            return Err(pdu_other_err!("unknown surface in WireToSurface1"));
+        }
+
+        trace!(surface_id, ?codec_id, encoding = ?stream.encoding, "AVC444 update");
+        let (main, auxiliary) = match stream.encoding {
+            Encoding::LUMA => (Some(&stream.stream1), None),
+            Encoding::CHROMA => (None, Some(&stream.stream1)),
+            _ => (Some(&stream.stream1), stream.stream2.as_ref()),
+        };
+        let behind_held_commands = !self.releasing && !self.held.is_empty();
+        if self.gpu_compositor.is_some() && !behind_held_commands {
+            let layout = if codec_id == Codec1Type::Avc444 {
+                Avc444Layout::V1
+            } else {
+                Avc444Layout::V2
+            };
+            let (width, height) = self
+                .surfaces
+                .get(&surface_id)
+                .map(|surface| (surface.width, surface.height))
+                .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface1"))?;
+            let decoder = self
+                .surface_h264_decoder(surface_id)?
+                .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+
+            if decoder.supports_hw_frame() {
+                let main_hw = main
+                    .map(|main| decoder.decode_hw(main.data))
+                    .transpose()
+                    .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                let aux_hw = auxiliary
+                    .map(|auxiliary| decoder.decode_hw(auxiliary.data))
+                    .transpose()
+                    .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+                let main_is_hw = main_hw.as_ref().is_some_and(Option::is_some);
+                let aux_is_hw = aux_hw.as_ref().is_some_and(Option::is_some);
+                let main_missing_hw = main.is_some() && !main_is_hw;
+                let aux_missing_hw = auxiliary.is_some() && !aux_is_hw;
+                if (main_is_hw || aux_is_hw) && (main_missing_hw || aux_missing_hw) {
+                    return Err(pdu_other_err!("AVC444 hardware decode fell back mid-frame"));
+                }
+                if main_is_hw || aux_is_hw {
+                    let main_frame: Option<Box<dyn HwVideoFrame>> = main_hw.flatten();
+                    let aux_frame: Option<Box<dyn HwVideoFrame>> = aux_hw.flatten();
+                    if let (Some(main_frame), Some(aux_frame)) = (&main_frame, &aux_frame)
+                        && (main_frame.width(), main_frame.height()) != (aux_frame.width(), aux_frame.height())
+                    {
+                        return Err(pdu_other_err!("AVC444 views differ in size"));
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut painted = Vec::new();
+                    for rect in main
+                        .into_iter()
+                        .chain(auxiliary)
+                        .flat_map(|stream| stream.rectangles.iter())
+                    {
+                        let clipped = ExclusiveRectangle {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right.min(width),
+                            bottom: rect.bottom.min(height),
+                        };
+                        if clipped.left < clipped.right
+                            && clipped.top < clipped.bottom
+                            && seen.insert((clipped.left, clipped.top, clipped.right, clipped.bottom))
+                        {
+                            painted.push(clipped);
+                        }
+                    }
+                    if !painted.is_empty() {
+                        let main_arg = main_frame
+                            .as_deref()
+                            .zip(main)
+                            .map(|(frame, stream)| (frame, stream.rectangles.as_slice()));
+                        let aux_arg = aux_frame
+                            .as_deref()
+                            .zip(auxiliary)
+                            .map(|(frame, stream)| (frame, stream.rectangles.as_slice()));
+                        let applied = self
+                            .gpu_compositor
+                            .as_mut()
+                            .is_some_and(|gpu| gpu.apply_hw_avc444(surface_id, layout, main_arg, aux_arg, &painted));
+                        if applied {
+                            self.handler.on_compositor_pixels_applied();
+                        } else {
+                            self.disable_gpu();
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let views = Avc444Views {
+            codec_id,
+            main: main.map(|view| view.rectangles.clone()),
+            auxiliary: auxiliary.map(|view| view.rectangles.clone()),
+        };
+        // UNTESTED: that a synchronous decoder returns each view for its own sub-stream. Both
+        // sub-streams are one H.264 stream (MS-RDPEGFX 2.2.4.5), and a decoder that delays pictures
+        // would pair a main view with the previous auxiliary view; the tests use a decoder that
+        // cannot delay. An asynchronous decoder returns one result per submission, in order. Check
+        // a Windows server's AVC444 output with the decoder in use when changing this.
+        let synchronous = self
+            .h264_decoder
+            .as_ref()
+            .is_some_and(|decoder| decoder.supports_yuv420());
+        if synchronous && !behind_held_commands {
+            let data = (main.map(|view| view.data), auxiliary.map(|view| view.data));
+            return self.decode_avc444_at_once(surface_id, &views, data);
+        }
+
+        // The caller forwards AVC444 to the handler unless a YUV decoder is present.
+        let decoder = self
+            .surface_h264_decoder(surface_id)?
+            .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+        let frames: Vec<_> = main
+            .into_iter()
+            .chain(auxiliary)
+            .map(|view| submit_view(decoder, view.data))
+            .collect();
+
+        if !behind_held_commands && frames.iter().all(Option::is_some) {
+            return self.paint_avc444(surface_id, &views, frames.into_iter().flatten());
+        }
+        self.hold_picture(HeldPicture {
+            surface_id,
+            decoder: self.decoder_key(surface_id),
+            update: HeldUpdate::Avc444(views),
+            frames,
+            waiting_since: None,
+            flushed: false,
+        });
+        Ok(())
+    }
+
+    /// Decodes an AVC444 update's views with a decoder returning YUV planes at once, into the
+    /// pictures the decode path reuses, and paints it.
+    fn decode_avc444_at_once(
+        &mut self,
+        surface_id: u16,
+        views: &Avc444Views,
+        (main, auxiliary): (Option<&[u8]>, Option<&[u8]>),
+    ) -> PduResult<()> {
+        // Taken before the decoder borrows `self`, and put back once the views are applied.
+        let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
+        let decoded = self.surface_h264_decoder(surface_id).and_then(|decoder| {
+            let decoder = decoder.ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
+            // Both views go to the decoder whatever happens to the first, so it sees the whole stream.
+            let main = main
+                .map(|data| decoder.decode_yuv420_into(data, &mut main_scratch))
+                .transpose();
+            let auxiliary = auxiliary
+                .map(|data| decoder.decode_yuv420_into(data, &mut auxiliary_scratch))
+                .transpose();
+            main.and_then(|main| Ok((main, auxiliary?)))
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))
+        });
+        let result = decoded.and_then(|(main, auxiliary)| {
+            self.combine_avc444(
+                surface_id,
+                views,
+                main.map(|()| &main_scratch),
+                auxiliary.map(|()| &auxiliary_scratch),
+            )
+        });
+        // Keep both pictures' planes for the next update.
+        self.yuv420_scratch = [main_scratch, auxiliary_scratch];
+        result
+    }
+
+    /// Paints an AVC444 update from its decoded `frames`: the main view's picture, then the
+    /// auxiliary view's, for the views it carries.
+    ///
+    /// A failed picture drops the whole update. A main view the decoder returned as RGBA, as a
+    /// browser that converts pictures itself does, is painted as returned, which is its 4:2:0
+    /// picture, and the chroma the auxiliary view adds is dropped.
+    fn paint_avc444(
+        &mut self,
+        surface_id: u16,
+        views: &Avc444Views,
+        frames: impl IntoIterator<Item = DecoderResult<DecodedPicture>>,
+    ) -> PduResult<()> {
+        let mut frames = frames.into_iter();
+        let mut next_view = |carried: bool| -> PduResult<Option<DecodedPicture>> {
+            if !carried {
+                return Ok(None);
+            }
+            frames
+                .next()
+                .unwrap_or_else(|| Err(DecoderError::msg("no picture")))
+                .map(Some)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))
+        };
+        let main = next_view(views.main.is_some())?;
+        let auxiliary = next_view(views.auxiliary.is_some())?;
+
+        match (main, auxiliary) {
+            (Some(DecodedPicture::Rgba(main)), _) => {
+                self.paint_avc444_main_as_returned(surface_id, views, &main);
+                Ok(())
+            }
+            (None, Some(DecodedPicture::Rgba(_))) => {
+                trace!(
+                    surface_id,
+                    "AVC444 chroma returned as RGBA has no luma to refine; skipped"
+                );
+                Ok(())
+            }
+            (Some(DecodedPicture::Yuv420(_)), Some(DecodedPicture::Rgba(_))) => {
+                Err(pdu_other_err!("AVC444 views returned in different formats"))
+            }
+            (main, auxiliary) => {
+                let planes = |picture: Option<DecodedPicture>| match picture {
+                    Some(DecodedPicture::Yuv420(picture)) => Some(picture),
+                    _ => None,
+                };
+                self.combine_avc444(surface_id, views, planes(main).as_ref(), planes(auxiliary).as_ref())
+            }
+        }
+    }
+
+    /// Paints an AVC444 main view returned as RGBA within its rectangles.
+    ///
+    /// The surface's combined picture no longer matches what is shown there, so it is released:
+    /// a later chroma-only update finds no luma to refine and is dropped.
+    fn paint_avc444_main_as_returned(&mut self, surface_id: u16, views: &Avc444Views, main: &DecodedFrame) {
+        self.release_avc444_frame(surface_id);
+        let Some((surface_width, surface_height)) = self
+            .surfaces
+            .get(&surface_id)
+            .map(|surface| (surface.width, surface.height))
+        else {
+            return;
+        };
+        let frame_width = u16::try_from(main.width()).unwrap_or(u16::MAX);
+        let frame_height = u16::try_from(main.height()).unwrap_or(u16::MAX);
+        let mut painted = BTreeSet::new();
+        for rect in views.main.iter().flatten() {
+            let clipped = ExclusiveRectangle {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right.min(surface_width).min(frame_width),
+                bottom: rect.bottom.min(surface_height).min(frame_height),
+            };
+            let fresh = clipped.left < clipped.right
+                && clipped.top < clipped.bottom
+                && painted.insert((clipped.left, clipped.top, clipped.right, clipped.bottom));
+            if !fresh {
+                continue;
+            }
+            let update = BitmapUpdate {
+                surface_id,
+                data: copy_frame_region(main.data(), main.width(), &clipped),
+                codec_id: views.codec_id,
+                width: clipped.right - clipped.left,
+                height: clipped.bottom - clipped.top,
+                destination_rectangle: clipped,
+            };
+            self.apply_decoded_bitmap(&update);
+        }
+    }
+
+    /// Combines an AVC444 update's views into the surface's YUV 4:4:4 picture and paints the
+    /// rectangles they update.
+    fn combine_avc444(
+        &mut self,
+        surface_id: u16,
+        views: &Avc444Views,
+        main_view: Option<&Yuv420Frame>,
+        auxiliary_view: Option<&Yuv420Frame>,
+    ) -> PduResult<()> {
+        let codec_id = views.codec_id;
         let layout = if codec_id == Codec1Type::Avc444 {
             Avc444Layout::V1
         } else {
@@ -1881,104 +2577,12 @@ impl GraphicsPipelineClient {
             .get(&surface_id)
             .map(|surface| (surface.width, surface.height))
             .ok_or_else(|| pdu_other_err!("unknown surface in WireToSurface1"))?;
-
-        trace!(surface_id, ?codec_id, encoding = ?stream.encoding, "AVC444 update");
-        let (main, auxiliary) = match stream.encoding {
-            Encoding::LUMA => (Some(&stream.stream1), None),
-            Encoding::CHROMA => (None, Some(&stream.stream1)),
-            _ => (Some(&stream.stream1), stream.stream2.as_ref()),
-        };
-        // The caller forwards AVC444 to the handler unless a YUV decoder is present.
-        let use_gpu = self.gpu_compositor.is_some();
-        let decoder = self
-            .surface_h264_decoder(surface_id)?
-            .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
-
-        if use_gpu && decoder.supports_hw_frame() {
-            let main_hw = main
-                .map(|main| decoder.decode_hw(main.data))
-                .transpose()
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-            let aux_hw = auxiliary
-                .map(|auxiliary| decoder.decode_hw(auxiliary.data))
-                .transpose()
-                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-            let main_is_hw = main_hw.as_ref().is_some_and(Option::is_some);
-            let aux_is_hw = aux_hw.as_ref().is_some_and(Option::is_some);
-            let main_missing_hw = main.is_some() && !main_is_hw;
-            let aux_missing_hw = auxiliary.is_some() && !aux_is_hw;
-            if (main_is_hw || aux_is_hw) && (main_missing_hw || aux_missing_hw) {
-                return Err(pdu_other_err!("AVC444 hardware decode fell back mid-frame"));
-            }
-            if main_is_hw || aux_is_hw {
-                let main_frame: Option<Box<dyn HwVideoFrame>> = main_hw.flatten();
-                let aux_frame: Option<Box<dyn HwVideoFrame>> = aux_hw.flatten();
-                if let (Some(main_frame), Some(aux_frame)) = (&main_frame, &aux_frame)
-                    && (main_frame.width(), main_frame.height()) != (aux_frame.width(), aux_frame.height())
-                {
-                    return Err(pdu_other_err!("AVC444 views differ in size"));
-                }
-                let mut seen = BTreeSet::new();
-                let mut painted = Vec::new();
-                for rect in main
-                    .into_iter()
-                    .chain(auxiliary)
-                    .flat_map(|stream| stream.rectangles.iter())
-                {
-                    let clipped = ExclusiveRectangle {
-                        left: rect.left,
-                        top: rect.top,
-                        right: rect.right.min(width),
-                        bottom: rect.bottom.min(height),
-                    };
-                    if clipped.left < clipped.right
-                        && clipped.top < clipped.bottom
-                        && seen.insert((clipped.left, clipped.top, clipped.right, clipped.bottom))
-                    {
-                        painted.push(clipped);
-                    }
-                }
-                if !painted.is_empty() {
-                    let main_arg = main_frame
-                        .as_deref()
-                        .zip(main)
-                        .map(|(frame, stream)| (frame, stream.rectangles.as_slice()));
-                    let aux_arg = aux_frame
-                        .as_deref()
-                        .zip(auxiliary)
-                        .map(|(frame, stream)| (frame, stream.rectangles.as_slice()));
-                    let applied = self.gpu_compositor.as_mut().is_some_and(|gpu| {
-                        gpu.apply_hw_avc444(surface_id, layout, main_arg, aux_arg, &painted)
-                    });
-                    if applied {
-                        self.handler.on_compositor_pixels_applied();
-                    } else {
-                        self.disable_gpu();
-                    }
-                }
-                return Ok(());
-            }
-        }
-
-        let decoder = self
-            .surface_h264_decoder(surface_id)?
-            .ok_or_else(|| pdu_other_err!("no H.264 decoder for AVC444"))?;
-        // UNTESTED: that the decoder returns each view for its own sub-stream. Both sub-streams
-        // are one H.264 stream (MS-RDPEGFX 2.2.4.5), and a decoder that delays pictures would
-        // pair a main view with the previous auxiliary view; the tests use a decoder that cannot
-        // delay. Check a Windows server's AVC444 output with the decoder in use when changing this.
-        let main_view = main
-            .map(|main| decoder.decode_yuv420(main.data))
-            .transpose()
-            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
-        let auxiliary_view = auxiliary
-            .map(|auxiliary| decoder.decode_yuv420(auxiliary.data))
-            .transpose()
-            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+        let main = views.main.as_deref().zip(main_view);
+        let auxiliary = views.auxiliary.as_deref().zip(auxiliary_view);
 
         // Both views describe one picture. Views of two different sizes are two pictures, and
         // combining them paints the wrong chroma over the main view.
-        if let (Some(main), Some(auxiliary)) = (&main_view, &auxiliary_view)
+        if let (Some((_, main)), Some((_, auxiliary))) = (main, auxiliary)
             && (main.width(), main.height()) != (auxiliary.width(), auxiliary.height())
         {
             return Err(pdu_other_err!("AVC444 views differ in size"));
@@ -2005,11 +2609,11 @@ impl GraphicsPipelineClient {
                 entry.insert(Yuv444Frame::new(width, height))
             }
         };
-        if let (Some(main), Some(view)) = (main, &main_view) {
-            frame.apply_main_view(view, &main.rectangles);
+        if let Some((rectangles, view)) = main {
+            frame.apply_main_view(view, rectangles);
         }
-        if let (Some(auxiliary), Some(view)) = (auxiliary, &auxiliary_view) {
-            frame.apply_auxiliary_view(layout, view, &auxiliary.rectangles);
+        if let Some((rectangles, view)) = auxiliary {
+            frame.apply_auxiliary_view(layout, view, rectangles);
         }
 
         let mut data = core::mem::take(&mut self.avc_rgba);
@@ -2018,7 +2622,7 @@ impl GraphicsPipelineClient {
         for rect in main
             .into_iter()
             .chain(auxiliary)
-            .flat_map(|stream| stream.rectangles.iter())
+            .flat_map(|(rectangles, _)| rectangles.iter())
         {
             let clipped = ExclusiveRectangle {
                 left: rect.left,
@@ -2052,7 +2656,11 @@ impl GraphicsPipelineClient {
             };
             self.compositor
                 .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-            self.handler.on_bitmap_updated(&update);
+            if self.handler.needs_bitmap_pixels() {
+                self.handler.on_bitmap_updated(&update);
+            } else {
+                self.handler.on_compositor_pixels_applied();
+            }
             data = update.data;
         }
         self.retain_avc_rgba(data);
@@ -2072,9 +2680,7 @@ impl GraphicsPipelineClient {
             .surfaces
             .get(&surface_id)
             .ok_or_else(|| pdu_other_err!("unknown ClearCodec surface"))?;
-        if !self.has_surface_storage(surface_id)
-            || dest_rect.right > surface.width
-            || dest_rect.bottom > surface.height
+        if !self.has_surface_storage(surface_id) || dest_rect.right > surface.width || dest_rect.bottom > surface.height
         {
             return Err(pdu_other_err!("ClearCodec destination outside the allocated surface"));
         }
@@ -2134,7 +2740,8 @@ impl GraphicsPipelineClient {
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
 
-        // EGFX Planar is top-down. The separate ALPHA command carries opacity.
+        // Planar colors are top-down and opaque. EGFX transmits opacity separately
+        // in RDPGFX_CODECID_ALPHA commands ([MS-RDPEGFX] 2.2.4.3).
         let mut rgba = Vec::new();
         self.planar_decoder
             .decode_bitmap_stream_to_rgba32(
@@ -2142,18 +2749,8 @@ impl GraphicsPipelineClient {
                 &mut rgba,
                 usize::from(dest_width),
                 usize::from(dest_height),
-                false,
             )
             .map_err(|e| pdu_other_err!("Planar decode", source: e))?;
-
-        if let Some(gpu) = self.gpu_compositor.as_mut() {
-            if gpu.apply_rgba_region(surface_id, dest_rect, &rgba, usize::from(dest_width) * 4, (0, 0)) {
-                self.handler.on_compositor_pixels_applied();
-            } else {
-                self.disable_gpu();
-            }
-            return Ok(());
-        }
 
         let update = BitmapUpdate {
             surface_id,
@@ -2164,8 +2761,7 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
-        self.handler.on_bitmap_updated(&update);
+        self.apply_decoded_bitmap(&update);
         Ok(())
     }
 
@@ -2318,6 +2914,18 @@ impl GraphicsPipelineClient {
                             self.handler.on_compositor_pixels_applied();
                         } else {
                             gpu_failed = true;
+                        }
+                        continue;
+                    }
+                    if !self.handler.needs_bitmap_pixels() {
+                        if self.compositor.apply_rgba_region(
+                            surface_id,
+                            &destination_rectangle,
+                            pixels,
+                            tile_size as usize * 4,
+                            (local.left, local.top),
+                        ) {
+                            self.handler.on_compositor_pixels_applied();
                         }
                         continue;
                     }
@@ -2567,21 +3175,6 @@ impl GraphicsPipelineClient {
         // the convention so that handlers get a uniform pixel format.
         // Uncompressed wire format is 32-bit LE (0xAARRGGBB → bytes [B, G, R, A]).
         let rgba_data = convert_uncompressed_to_rgba(&pdu.bitmap_data);
-        if let Some(gpu) = self.gpu_compositor.as_mut() {
-            if gpu.apply_rgba_region(
-                pdu.surface_id,
-                &pdu.destination_rectangle,
-                &rgba_data,
-                usize::from(dest_width) * 4,
-                (0, 0),
-            ) {
-                self.handler.on_compositor_pixels_applied();
-            } else {
-                self.disable_gpu();
-            }
-            return;
-        }
-
         let update = BitmapUpdate {
             surface_id: pdu.surface_id,
             destination_rectangle: pdu.destination_rectangle,
@@ -2591,9 +3184,7 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor
-            .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
-        self.handler.on_bitmap_updated(&update);
+        self.apply_decoded_bitmap(&update);
     }
 
     #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
@@ -2611,7 +3202,9 @@ impl GraphicsPipelineClient {
             if gpu.failed() {
                 self.disable_gpu();
             }
-        } else if self.direct_output && pending_graphics_bytes == 0 {
+        } else if self.direct_output && pending_graphics_bytes == 0 && !self.releasing {
+            // A held EndFrame can be followed by more writes before the caller drains
+            // output. Only defer a blit when this is the last command of the batch.
             self.compositor.end_frame_direct();
         } else {
             self.compositor.end_frame();
@@ -2665,19 +3258,14 @@ impl DvcProcessor for GraphicsPipelineClient {
         // Keep only the sets this client can honor: AVC420 needs a decoder, and AVC444
         // needs one returning the YUV planes the two views are combined from.
         let avc420 = self.h264_decoder.is_some();
-        let avc444 = self
-            .h264_decoder
-            .as_ref()
-            .is_some_and(|decoder| decoder.supports_yuv420());
-        let mut caps: Vec<CapabilitySet> = self
-            .handler
-            .capabilities()
-            .into_iter()
-            .filter(|cap| {
-                let codecs = CodecCapabilities::from_capability_set(cap);
-                (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
-            })
-            .collect();
+        let avc444 = self.decodes_avc444();
+        let honored = |cap: &CapabilitySet| {
+            let codecs = CodecCapabilities::from_capability_set(cap);
+            (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
+        };
+        let mut caps: Vec<CapabilitySet> = self.handler.capabilities().into_iter().filter(honored).collect();
+        let extended: Vec<CapabilitySet> = self.extended_caps.iter().filter(|cap| honored(cap)).cloned().collect();
+        self.advertised_extended = extended.iter().map(CapabilitySet::version).collect();
         debug!(avc420, avc444, "Advertising EGFX capabilities");
         if caps.is_empty() {
             debug!(
@@ -2693,7 +3281,7 @@ impl DvcProcessor for GraphicsPipelineClient {
             });
         }
 
-        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps));
+        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps).with_extended(&extended));
 
         #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
         Ok(vec![Box::new(pdu) as DvcMessage])
@@ -2747,6 +3335,39 @@ fn convert_uncompressed_to_rgba(src: &[u8]) -> Vec<u8> {
         dst.extend_from_slice(&[r, g, b, 0xFF]);
     }
     dst
+}
+
+/// Gives one AVC444 view to `decoder`: its picture, or `None` while an asynchronous decoder works on it.
+///
+/// A decoder returning YUV planes decodes at once. A submission the decoder refused yields its error,
+/// and nothing later from [`H264Decoder::poll_decoded`].
+fn submit_view(decoder: &mut Box<dyn H264Decoder>, data: &[u8]) -> Option<DecoderResult<DecodedPicture>> {
+    if decoder.supports_yuv420() {
+        return Some(decoder.decode_yuv420(data).map(DecodedPicture::from));
+    }
+    match decoder.submit(data) {
+        Ok(DecodeStatus::Ready(picture)) => Some(Ok(picture)),
+        Ok(DecodeStatus::Pending) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
+fn decoder_for<'a>(
+    shared: &'a mut Option<Box<dyn H264Decoder>>,
+    surfaces: &'a mut BTreeMap<u16, Option<Box<dyn H264Decoder>>>,
+    key: DecoderKey,
+) -> Option<&'a mut Box<dyn H264Decoder>> {
+    match key {
+        DecoderKey::Shared => shared.as_mut(),
+        DecoderKey::Surface(surface_id) => surfaces.get_mut(&surface_id)?.as_mut(),
+    }
+}
+
+fn poll_returned_picture(decoder: Option<&mut Box<dyn H264Decoder>>) -> Option<DecoderResult<DecodedPicture>> {
+    match decoder {
+        Some(decoder) => decoder.poll_decoded(),
+        None => Some(Err(DecoderError::msg("the decoder of a pending picture is gone"))),
+    }
 }
 
 /// Crop a decoded RGBA frame to target dimensions
@@ -2863,6 +3484,54 @@ mod tests {
         fn on_frame_complete(&mut self, _frame_id: u32) {}
         fn on_close(&mut self) {}
         fn on_unhandled_pdu(&mut self, _pdu: &GfxPdu) {}
+    }
+
+    #[test]
+    fn direct_avc420_uses_frame_stride_and_only_notifies_for_composited_pixels() {
+        struct Direct(Arc<Mutex<usize>>);
+        impl GraphicsPipelineHandler for Direct {
+            fn needs_bitmap_pixels(&self) -> bool {
+                false
+            }
+            fn on_bitmap_updated(&mut self, _: &BitmapUpdate) {
+                panic!("unexpected bitmap copy");
+            }
+            fn on_compositor_pixels_applied(&mut self) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+        let count = Arc::new(Mutex::new(0));
+        let mut client = GraphicsPipelineClient::new(Box::new(Direct(Arc::clone(&count))), None).with_direct_output();
+        client.handle_reset_graphics(3, 2).unwrap();
+        client.handle_create_surface(1, 3, 2, PixelFormat::XRgb);
+        client.handle_map_surface(1, 0, 0);
+        let dest = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 3,
+            bottom: 2,
+        };
+        // Mapping invalidates the entire surface before any AVC updates arrive.
+        client.handle_end_frame(0, 0).unwrap();
+        let mut output = [0; 24];
+        assert_eq!(client.blit_direct_output(&mut output, 3, 2, true), vec![dest.clone()]);
+        output.fill(42);
+        let damage = ExclusiveRectangle {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 2,
+        };
+        let pixels = (0..8).flat_map(|i| [i, 0, 0, 255]).collect();
+        let frame = DecodedPicture::Rgba(DecodedFrame::new(pixels, 4, 2));
+        client
+            .paint_avc420(1, &dest, core::slice::from_ref(&damage), &frame)
+            .unwrap();
+        client.handle_end_frame(1, 0).unwrap();
+        assert_eq!(client.blit_direct_output(&mut output, 3, 2, true), vec![damage]);
+        assert_eq!(&output[..16], &[42; 16]);
+        assert_eq!(&output[16..], &[5, 0, 0, 255, 6, 0, 0, 255]);
+        assert_eq!(*count.lock().unwrap(), 1);
     }
 
     /// Captures bitmap updates and unhandled PDUs so a test can tell decode from
@@ -3181,16 +3850,6 @@ mod tests {
     }
 
     #[test]
-    fn planar_rgba_is_opaque_and_top_down() {
-        let mut rgba = Vec::new();
-        // Two rows of R, G and B with no alpha plane and a padding byte.
-        BitmapStreamDecoder::default()
-            .decode_bitmap_stream_to_rgba32(&[0x20, 0x10, 0x40, 0x20, 0x50, 0x30, 0x60, 0], &mut rgba, 1, 2, false)
-            .unwrap();
-        assert_eq!(rgba, vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
-    }
-
-    #[test]
     fn state_transitions() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
 
@@ -3245,7 +3904,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_graphics_clears_surfaces_and_frame_tracking() {
+    fn reset_graphics_keeps_surfaces_and_clears_frame_tracking() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
 
         let _ = client.handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
@@ -3274,7 +3933,9 @@ mod tests {
             monitors: vec![],
         }));
 
-        assert!(client.surfaces.is_empty(), "surfaces should be cleared");
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
+        assert_eq!(client.surfaces.len(), 1, "a surface outlives the reset");
         assert!(client.current_frame_id.is_none(), "frame_id should be reset");
     }
 
@@ -3358,9 +4019,11 @@ mod tests {
                 .is_err(),
             "an output over the memory budget must be rejected before framebuffer allocation"
         );
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
         assert!(
-            client.get_surface(7).is_none(),
-            "ResetGraphics destroys prior surfaces even when its output extent is rejected"
+            client.get_surface(7).is_some(),
+            "a rejected ResetGraphics leaves the surfaces as they were"
         );
         assert!(
             client
@@ -4229,7 +4892,7 @@ mod tests {
     }
 
     impl H264Decoder for CoordinateDecoder {
-        fn decode(&mut self, _data: &[u8]) -> crate::decode::DecoderResult<crate::decode::DecodedFrame> {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
             let (w, h) = (self.width, self.height);
             let mut data = Vec::with_capacity(usize::try_from(w * h * 4).unwrap_or(0));
             for y in 0..h {
@@ -4239,7 +4902,7 @@ mod tests {
                     data.extend_from_slice(&[px, py, 0, 0xFF]);
                 }
             }
-            Ok(crate::decode::DecodedFrame::new(data, w, h))
+            Ok(DecodedFrame::new(data, w, h))
         }
     }
 
@@ -4524,5 +5187,87 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    // oracle: mutant the executor not given to the Progressive decoder, or lost when the protocol is reset
+    #[test]
+    fn progressive_tile_executor_runs_and_survives_protocol_reset() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use ironrdp_graphics::progressive::TileJob;
+
+        use crate::pdu::{CapabilitiesConfirmPdu, Codec2Type, CreateSurfacePdu};
+
+        struct CountingExecutor(Arc<AtomicUsize>);
+
+        impl TileExecutor for CountingExecutor {
+            fn run(&self, jobs: &mut [TileJob<'_>]) {
+                self.0.fetch_add(jobs.len(), Ordering::Relaxed);
+                for job in jobs {
+                    job.run();
+                }
+            }
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(CapturingHandler {
+                updates: Arc::clone(&updates),
+                unhandled: Arc::new(Mutex::new(0)),
+            }),
+            None,
+        )
+        .with_progressive_tile_executor(Box::new(CountingExecutor(Arc::clone(&runs))));
+
+        let process = |client: &mut GraphicsPipelineClient, pdu: &GfxPdu| {
+            let bytes = ironrdp_core::encode_vec(pdu).unwrap();
+            client.process(0, &zgfx::wrap_uncompressed(&bytes)).unwrap();
+        };
+        let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        }));
+        let create = GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::XRgb,
+        });
+        let wire = |bitmap_data| {
+            GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id: 1,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id: 7,
+                pixel_format: PixelFormat::XRgb,
+                bitmap_data,
+            })
+        };
+
+        let seed = wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0));
+        for pdu in [&confirm, &create, &seed] {
+            process(&mut client, pdu);
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        assert!(client.request_protocol_reset().is_some());
+        for pdu in [&confirm, &create] {
+            process(&mut client, pdu);
+        }
+        // The reset discards the sub-band reference of the seeded tile, so a difference tile is dropped,
+        // and the executor still runs its job.
+        process(
+            &mut client,
+            &wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), TILE_FLAG_DIFFERENCE)),
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        // oracle: spec MS-RDPEGFX §3.3.5.19 (reset clears codec and tile contexts in §3.3.1.1-3.3.1.2, so the difference tile produces no update)
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        // oracle: mutant client failing to count the unreferenced post-reset difference tile as a dropped update
+        assert_eq!(client.dropped_updates(), 1);
+
+        process(&mut client, &seed);
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(updates.lock().unwrap().len(), 2);
     }
 }

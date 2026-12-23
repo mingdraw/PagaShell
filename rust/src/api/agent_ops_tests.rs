@@ -558,10 +558,7 @@ async fn start_loopback(
             println!("PROJECT_FIXTURE {port} {fingerprint}");
             std::io::stdout().flush().unwrap();
         }
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            ..Default::default()
-        });
+        let config = Arc::new(crate::api::ssh::test_server_config(key));
         let (socket, _) = listener.accept().await.unwrap();
         let channel = server::run_stream(
             config,

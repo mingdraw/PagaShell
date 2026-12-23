@@ -31,9 +31,7 @@ use ironrdp::dvc::{
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::autodetect::AutoDetectRequest;
-use ironrdp::session::{
-    ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
-};
+use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig};
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
 use ironrdp_egfx::pdu::{CacheToSurfacePdu, CapabilityVersion, SolidFillPdu, SurfaceToSurfacePdu};
@@ -479,18 +477,13 @@ async fn prepare_inner(
             width: 1280,
             height: 800,
         };
-        config.bitmap = Some(connector::BitmapConfig {
-            color_depth: 32,
-            lossy_compression: true,
-            codecs: ironrdp::pdu::rdp::capability_sets::client_codecs_capabilities(&[])
-                .map_err(|e| anyhow!(e))?,
-        });
+        config.bitmap = Some(crate::rdp::bitmap_config(
+            std::env::var_os("PAGASHELL_RDP_GDI_CACHE").as_deref() != Some("0".as_ref()),
+        )?);
         // Cursor shapes are sent separately and positioned locally by Flutter.
         // Moving the pointer must not trigger full framebuffer transfers.
         config.enable_server_pointer = true;
         config.pointer_software_rendering = false;
-        config.enable_gdi_caches =
-            std::env::var_os("PAGASHELL_RDP_GDI_CACHE").as_deref() != Some("0".as_ref());
         let mut connector = ClientConnector::new(config, "0.0.0.0:0".parse()?);
         let display = DisplayControl::default();
         let clipboard = Clipboard::new();
@@ -502,7 +495,7 @@ async fn prepare_inner(
             .await
             .context("RDP 安全协议协商失败")?;
         let handshake_rtt = Some(negotiation_started.elapsed());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(crate::rdp::FingerprintVerifier::new(provider.clone()));
         let mut tls_config = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
@@ -537,8 +530,8 @@ async fn prepare_inner(
         );
         let cert = x509_cert::Certificate::from_der(cert.as_ref()).context("RDP 证书解析失败")?;
         let public_key = cert
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .as_bytes()
             .context("RDP 证书公钥无效")?
@@ -1524,6 +1517,11 @@ async fn run_stage(
         pointer_software_rendering: false,
     }
     .build();
+    stage.set_drawing_orders(
+        result
+            .drawing_orders_color_depth
+            .map(|color_depth| DrawingOrdersConfig { color_depth }),
+    );
     if udp.transport.is_some() {
         stage.enable_reliable_udp_dvc_tunnel()?;
     }
@@ -1915,14 +1913,11 @@ async fn run_stage(
                         continue;
                     };
                     tracker.record_rx_bytes(message.data.len());
-                    if !message.sub_headers.is_empty() {
-                        let characteristics = udp
-                            .handle_autodetect_subheaders(message.data.len(), &message.sub_headers)
-                            .await;
-                        for (base_rtt, avg_rtt, bw) in characteristics {
-                            tracker.observe_auto_detect(base_rtt, avg_rtt, bw);
-                            network_stats.send_replace(tracker.snapshot());
-                        }
+                    for (base_rtt, avg_rtt, bw) in message.sub_headers.iter()
+                        .filter_map(crate::desktop_udp::network_characteristics)
+                    {
+                        tracker.observe_auto_detect(base_rtt, avg_rtt, bw);
+                        network_stats.send_replace(tracker.snapshot());
                     }
                     // An RDPEMT datagram can carry only tunnel metadata.
                     if message.data.is_empty() {
@@ -2031,7 +2026,10 @@ async fn run_stage(
                         rgba,
                     });
                 }
-                ActiveStageOutput::Terminate(GracefulDisconnectReason::ServerError(info)) => {
+                ActiveStageOutput::Terminate(reason) => {
+                    let Some(info) = stage.take_server_error_info() else {
+                        bail!("RDP 服务器结束了会话：{reason}");
+                    };
                     return Err(display_change_error(
                         ServerDisconnect(info).into(),
                         &graphics_timeline,
@@ -2041,7 +2039,6 @@ async fn run_stage(
                         stage.reliable_udp_dvc_tunnel_in_use(),
                     ));
                 }
-                ActiveStageOutput::Terminate(reason) => bail!("RDP 服务器结束了会话：{reason}"),
                 ActiveStageOutput::DeactivateAll => {
                     if !decode.idle() {
                         reactivation_pending = true;
@@ -2075,6 +2072,7 @@ async fn run_stage(
                             }
                             if let ConnectionActivationState::Finalized {
                                 desktop_size,
+                                drawing_orders_color_depth,
                                 share_id,
                                 enable_server_pointer,
                                 static_channel_chunk_size,
@@ -2094,6 +2092,10 @@ async fn run_stage(
                                 ) {
                                     bail!("RDP 通道重新激活失败");
                                 }
+                                stage.set_drawing_orders(
+                                    drawing_orders_color_depth
+                                        .map(|color_depth| DrawingOrdersConfig { color_depth }),
+                                );
                                 // Legacy non-EGFX servers such as xrdp v0.9 may need an explicit
                                 // RefreshRectangle repaint once the resized framebuffer is active.
                                 // Avoid SuppressOutput here because xrdp blocks DisplayControl
@@ -2957,7 +2959,7 @@ mod tests {
 
         let mut config = crate::rdp::config();
         config.multitransport_flags = Some(crate::desktop_udp::advertised_flags());
-        config.enable_gdi_caches = true;
+        config.bitmap = Some(crate::rdp::bitmap_config(true).unwrap());
         let mut connector = ClientConnector::new(config, "127.0.0.1:0".parse().unwrap());
         connector.attach_static_channel(Clipboard::new().client());
         connector.state = ClientConnectorState::BasicSettingsExchangeSendInitial {
@@ -2984,7 +2986,7 @@ mod tests {
                 .any(|channel| channel.name.as_str() == Some(name)));
         }
         assert!(connector.config.multitransport_flags.is_some());
-        assert!(connector.config.enable_gdi_caches);
+        assert!(connector.config.bitmap.as_ref().unwrap().drawing_orders);
         assert!(connector.config.enable_tls && connector.config.enable_credssp);
     }
 
@@ -3089,7 +3091,7 @@ mod tests {
                     .self_signed(&key)
                     .unwrap();
                 let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -3163,7 +3165,7 @@ mod tests {
                 .self_signed(&key)
                 .unwrap();
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -3595,6 +3597,7 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));
         let mut image = DecodedImage::new_opaque_rgba(64, 64);
 
         let pixel = |img: &DecodedImage, x: usize, y: usize| -> [u8; 4] {
@@ -3670,13 +3673,14 @@ mod tests {
 
         // 3) OffscreenBitmapCache: Create(id=7, 4x4) -> SwitchSurface(7) -> OpaqueRect(fill 12,34,56) -> SwitchSurface(0xFFFF)
         let mut off_draw = Vec::new();
-        // AltSec CreateOffscreenBitmap (orderType=1 => controlFlags=0x04)
-        off_draw.push(0x01 << 2);
+        // Alternate secondary orders carry TS_SECONDARY plus the order type.
+        const TS_SECONDARY: u8 = 0x02;
+        off_draw.push(TS_SECONDARY | (0x01 << 2));
         off_draw.extend_from_slice(&7u16.to_le_bytes());
         off_draw.extend_from_slice(&4u16.to_le_bytes());
         off_draw.extend_from_slice(&4u16.to_le_bytes());
-        // AltSec SwitchSurface(7) (orderType=0 => controlFlags=0x00)
-        off_draw.push(0x00);
+        // AltSec SwitchSurface(7), order type 0.
+        off_draw.push(TS_SECONDARY);
         off_draw.extend_from_slice(&7u16.to_le_bytes());
         // OpaqueRect (0x0A) filling offscreen (0,0,4,4) with RGB(12,34,56)
         off_draw.push(0x01 | 0x08);
@@ -3688,7 +3692,7 @@ mod tests {
         off_draw.extend_from_slice(&4i16.to_le_bytes());
         off_draw.extend_from_slice(&[12, 34, 56]);
         // AltSec SwitchSurface(0xFFFF) back to primary
-        off_draw.push(0x00);
+        off_draw.push(TS_SECONDARY);
         off_draw.extend_from_slice(&0xFFFFu16.to_le_bytes());
         let off_out = stage
             .process(
@@ -3736,9 +3740,10 @@ mod tests {
             2, 2,    // cx=2, cy=2
             0x80, // row 0: bit 0 set => (0, 0)
             0x40, // row 1: bit 1 set => (1, 1)
+            0, 0, // glyph bitmaps are padded to a multiple of four bytes
         ];
-        // extra_flags: cache_id=2, count=1 in high byte
-        push_secondary(&mut glyph_orders, 2u16 | (1u16 << 8), 0x09, &glyph_body);
+        // Cache Glyph (0x03), cache_id=2, GLYPH_ORDER_REV2, one glyph.
+        push_secondary(&mut glyph_orders, 2 | 0x20 | (1 << 8), 0x03, &glyph_body);
 
         // FastIndex (0x13): draw glyph 5 twice (x=30 and x=34) in RGB(250, 10, 20) on bg RGB(5, 6, 7)
         glyph_orders.push(0x01 | 0x08);
@@ -3777,6 +3782,7 @@ mod tests {
 
         // 5) Reactivation clears caches so old cached bitmap is gone.
         assert!(stage.reactivate(1003, 1001, 2, false, false, 1600));
+        stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));
         let post_reset = stage
             .process(
                 &mut image,
@@ -3833,6 +3839,7 @@ mod tests {
             pointer_software_rendering: false,
         }
         .build();
+        stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));
         let mut image = DecodedImage::new_opaque_rgba(64, 64);
         let pixel = |img: &DecodedImage, x: usize, y: usize| -> [u8; 4] {
             let off = (y * usize::from(img.width()) + x) * 4;

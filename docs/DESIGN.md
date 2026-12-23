@@ -134,10 +134,10 @@
 | --- | --- | --- |
 | 应用框架 | Flutter `3.50+` (stable) / Dart `^3.14.0` | 桌面三平台单代码库 |
 | UI 组件库 | `shadcn_flutter ^0.0.55` | Neutral 浅色/深色主题、Geist 字体、Lucide 图标、ResizablePanel，无 Material/Cupertino 依赖 |
-| SSH / SFTP 引擎 | Rust `russh 0.62` + `russh-sftp 2.3` + `tokio 1.54` | 经 `flutter_rust_bridge 2.13` + cargokit 自动编译接入，密集网络 I/O 不占用 Dart isolate |
+| SSH / SFTP 引擎 | Rust `russh 0.67` + `russh-sftp 4.0` + `tokio 1.55` | 经 `flutter_rust_bridge 2.13` + cargokit 自动编译接入，密集网络 I/O 不占用 Dart isolate |
 | 终端内核与视图 | `rust/src/terminal/`（`alacritty_terminal 0.26.0`）+ `lib/terminal/`（`paga_terminal`） | Rust 解析与增量行流；Flutter 负责绘制、字形缓存、IME 与选区 |
 | 本地终端 PTY | Unix `portable-pty 0.9` / Windows 原生 Win32 ConPTY | 与 SSH 终端共享渲染、查找与分屏基础设施 |
-| 远程桌面 | Rust 补丁版 `IronRDP`（含 OpenH264、`ironrdp-egfx-native`、`ironrdp-rdpdr`）+ `vnc-rs` | 原生桌面流、纹理渲染与三端独立工作子进程 `desktop_worker` |
+| 远程桌面 | `IronRDP 0.19.0`（含 OpenH264、`ironrdp-egfx-native`、`ironrdp-rdpdr` 及[本地补丁](../rust/vendor/README.md)）+ `vnc-rs` | 原生桌面流、纹理渲染与三端独立工作子进程 `desktop_worker` |
 | 动态代理与虚拟网卡 | Rust `hyper 1.x` + `ipnet` + `rust/virtual_adapter` | 独立助手二进制实现 Windows Wintun、macOS `utun`、Linux TUN 与分域 DNS |
 | 状态、路由与 HTTP | `get ^4.7.3`（GetX Rx/Obx、`GetPageRoute`、`AppTranslations`、`GetConnect`） | 构造注入依赖、原生路由与中英文翻译（中文原文为键）；AI/更新请求经 `AppConnect` |
 | 本地数据库 | `drift ^2.35` + `drift_flutter`（SQLite schema 21） | 元数据、已知主机、应用偏好与加密后的 AI 对话记录 |

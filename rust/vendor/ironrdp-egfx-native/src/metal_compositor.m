@@ -648,6 +648,19 @@ void paga_metal_compositor_free(void* handle) {
   }
 }
 
+void paga_metal_compositor_reset_protocol(void* handle) {
+  @autoreleasepool {
+    PagaMetalState* s = (__bridge PagaMetalState*)handle;
+    commit_pending(s, nil, NULL);
+    [s->surfaces removeAllObjects];
+    [s->mapOrder removeAllObjects];
+    [s->cache removeAllObjects];
+    s->budgetUsed = 0;
+    s->dirty = NO;
+    s->outputValid = NO;
+  }
+}
+
 bool paga_metal_compositor_reset(void* handle, uint32_t width, uint32_t height) {
   if (!handle || width == 0 || height == 0 || width > UINT16_MAX || height > UINT16_MAX ||
       (uint64_t)width * (uint64_t)height > kMaxOutputPixels) {
@@ -656,11 +669,6 @@ bool paga_metal_compositor_reset(void* handle, uint32_t width, uint32_t height) 
   @autoreleasepool {
     PagaMetalState* s = (__bridge PagaMetalState*)handle;
     commit_pending(s, nil, NULL);
-    for (PagaMetalSurface* surf in [s->surfaces allValues]) {
-      if (s->budgetUsed >= surf.bytes) s->budgetUsed -= surf.bytes;
-    }
-    [s->surfaces removeAllObjects];
-    [s->mapOrder removeAllObjects];
     s->dirty = NO;
     s->outputValid = NO;
     if (s->outputWidth != (uint16_t)width || s->outputHeight != (uint16_t)height || !s->outputPool) {

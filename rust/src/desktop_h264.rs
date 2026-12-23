@@ -1,10 +1,11 @@
 //! The native transform is optional. On stream loss retain SPS/PPS and switch
 //! to OpenH264 on a new IDR, never mispairing an AVC444 chroma update.
+use ironrdp_egfx::annex_b::NalUnits;
 use ironrdp_egfx::decode::{
     DecodedFrame, DecoderError, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
 };
 use ironrdp_egfx::gpu::{ExclusiveRectangle, HwVideoFrame};
-use ironrdp_egfx::pdu::{annex_b_units, avc_to_annex_b_into, is_avc_format};
+use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
 
 type OpenNative = Box<dyn Fn() -> DecoderResult<Box<dyn H264Decoder>> + Send>;
 
@@ -54,7 +55,7 @@ impl NativeFallback {
         };
         let mut idr = false;
         let mut picture = false;
-        for nal in annex_b_units(data) {
+        for nal in NalUnits::new(data) {
             let kind = nal[0] & 31;
             picture |= (1..=5).contains(&kind);
             idr |= kind == 5;
@@ -167,7 +168,7 @@ impl H264Decoder for NativeFallback {
         };
         let mut idr = false;
         let mut picture = false;
-        for nal in annex_b_units(data) {
+        for nal in NalUnits::new(data) {
             let kind = nal[0] & 31;
             picture |= (1..=5).contains(&kind);
             idr |= kind == 5;
@@ -368,7 +369,7 @@ mod tests {
         let bytes = synthetic_picture();
         let mut bootstrap = Vec::new();
         let mut sample = Vec::new();
-        for nal in annex_b_units(&bytes) {
+        for nal in NalUnits::new(&bytes) {
             let target = if matches!(nal[0] & 31, 7 | 8) {
                 &mut bootstrap
             } else {
@@ -394,7 +395,7 @@ mod tests {
                 self.0.decode(data)
             }
             fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
-                if annex_b_units(data).any(|nal| nal[0] & 31 == 5) {
+                if NalUnits::new(data).any(|nal| nal[0] & 31 == 5) {
                     self.0.decode_yuv420(data)
                 } else {
                     Err(DecoderError::msg("native reference lost"))

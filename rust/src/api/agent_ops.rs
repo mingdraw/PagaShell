@@ -780,7 +780,7 @@ pub fn ssh_validate_remote_text(content: String, encoding: String) -> Result<()>
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn validate_hash(hash: &str) -> Result<()> {

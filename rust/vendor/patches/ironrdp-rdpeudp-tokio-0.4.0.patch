@@ -1,19 +1,21 @@
+diff --git a/crates/ironrdp-rdpeudp-tokio/src/driver.rs b/crates/ironrdp-rdpeudp-tokio/src/driver.rs
+index c89bea3..7ce2cb3 100644
 --- a/crates/ironrdp-rdpeudp-tokio/src/driver.rs
 +++ b/crates/ironrdp-rdpeudp-tokio/src/driver.rs
-@@ -15,6 +15,7 @@
+@@ -15,6 +15,7 @@ use core::net::SocketAddr;
  use core::pin::Pin;
  use core::task::{Context, Poll};
  use std::io;
 +use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
  use std::sync::{Arc, Mutex};
- 
+
  use ironrdp_rdpeudp::pdu::{V1Datagram, V1Flags};
-@@ -25,7 +26,47 @@
- 
+@@ -25,6 +26,46 @@ use tracing::{debug, info, trace};
+
  use crate::error::{DriverError, DriverErrorExt as _, DriverErrorKind};
  use crate::stream::SharedIo;
 +use crate::transport::UdpTransportStats;
- 
++
 +/// Lock-free transport telemetry updated by [`Driver`] and read via
 +/// [`crate::UdpTransport::stats`].
 +#[derive(Debug, Default)]
@@ -52,11 +54,10 @@
 +        self.recv_gaps.store(stats.recv_gaps, Ordering::Relaxed);
 +    }
 +}
-+
+
  pub(crate) trait DatagramIo: Send + Sync + 'static {
      fn local_addr(&self) -> Option<SocketAddr>;
-     fn peer_addr(&self) -> Option<SocketAddr>;
-@@ -96,15 +137,30 @@
+@@ -96,14 +137,29 @@ pub(crate) struct Driver<S: DatagramIo> {
      /// dropped or treated as a fatal error.
      pending_write: Option<Vec<u8>>,
      stream_released: bool,
@@ -65,7 +66,7 @@
 +    v2_packets_retransmitted: u64,
 +    v2_packets_received: u64,
  }
- 
+
  impl<S: DatagramIo> Driver<S> {
 +    #[cfg(test)]
      pub(crate) fn new(
@@ -73,7 +74,7 @@
          conn: RdpeudpConnection,
          shared: Arc<Mutex<SharedIo>>,
          connected_notify: Arc<Notify>,
-     ) -> Self {
++    ) -> Self {
 +        Self::with_stats(socket, conn, shared, connected_notify, Arc::new(AtomicUdpStats::default()))
 +    }
 +
@@ -83,11 +84,10 @@
 +        shared: Arc<Mutex<SharedIo>>,
 +        connected_notify: Arc<Notify>,
 +        stats: Arc<AtomicUdpStats>,
-+    ) -> Self {
+     ) -> Self {
          Self {
              socket,
-             conn,
-@@ -115,6 +171,10 @@
+@@ -115,6 +171,10 @@ impl<S: DatagramIo> Driver<S> {
              clock: Clock::new(),
              pending_write: None,
              stream_released: false,
@@ -97,18 +97,18 @@
 +            v2_packets_received: 0,
          }
      }
- 
-@@ -167,7 +227,7 @@
- 
+
+@@ -167,7 +227,7 @@ impl<S: DatagramIo> Driver<S> {
+
      async fn run_to_completion(&mut self) -> Result<(), DriverError> {
          // Send any initial transmits (the SYN packet for client-side connections)
 -        self.drain_transmits().await?;
 +        self.drain_transmits(false).await?;
- 
+
          loop {
              let timeout = self
-@@ -203,7 +263,11 @@
- 
+@@ -203,7 +263,11 @@ impl<S: DatagramIo> Driver<S> {
+
                      // handle_datagram takes &mut [u8] for in-place prefix byte swap
                      match self.conn.handle_datagram(&mut self.recv_buf[..n], now) {
 -                        Ok(()) => {}
@@ -120,18 +120,18 @@
                          // One datagram the state machine cannot make sense of
                          // is not grounds for tearing down the connection. UDP
                          // delivers whatever arrives at the socket, including
-@@ -219,8 +283,9 @@
+@@ -219,8 +283,9 @@ impl<S: DatagramIo> Driver<S> {
                          Err(error) => return Err(DriverError::rdpeudp("handle datagram", error)),
                      }
- 
+
 -                    self.drain_transmits().await?;
 +                    self.drain_transmits(false).await?;
                      self.drain_events();
 +                    self.sync_stats();
                  }
- 
+
                  // Branch 2: TLS layer has data to send. Guarded off while a
-@@ -255,7 +320,8 @@
+@@ -255,7 +320,8 @@ impl<S: DatagramIo> Driver<S> {
                      if !data.is_empty() {
                          trace!(len = data.len(), "Took outbound data from the write buffer");
                          if self.queue_write(data)? {
@@ -141,7 +141,7 @@
                          }
                      }
                  }
-@@ -268,8 +334,9 @@
+@@ -268,8 +334,9 @@ impl<S: DatagramIo> Driver<S> {
                      if self.conn.is_closed() {
                          debug!("RDP-UDP connection closed by timeout");
                      }
@@ -151,10 +151,10 @@
 +                    self.sync_stats();
                  }
              }
- 
-@@ -304,13 +371,14 @@
+
+@@ -304,13 +371,14 @@ impl<S: DatagramIo> Driver<S> {
      }
- 
+
      /// Send all pending transmits to the UDP socket.
 -    async fn drain_transmits(&mut self) -> Result<(), DriverError> {
 +    async fn drain_transmits(&mut self, from_timeout: bool) -> Result<(), DriverError> {
@@ -169,7 +169,7 @@
                  transmit.contents
              } else {
                  pad_handshake_datagram(transmit.contents)
-@@ -320,11 +388,48 @@
+@@ -320,11 +388,48 @@ impl<S: DatagramIo> Driver<S> {
                  .send(&bytes)
                  .await
                  .map_err(|error| DriverError::socket("send datagram", error))?;
@@ -183,7 +183,7 @@
          }
          Ok(())
      }
- 
+
 +    fn sync_stats(&self) {
 +        let srtt_ms = self
 +            .conn
@@ -218,46 +218,61 @@
      /// Hand `data` to the connection's send queue, or hold it in
      /// `pending_write` to retry if the queue is at its backpressure limit.
      ///
-@@ -364,7 +469,8 @@
- 
+@@ -364,7 +469,8 @@ impl<S: DatagramIo> Driver<S> {
+
          trace!(len = data.len(), "Retrying held write");
          if self.queue_write(data)? {
 -            self.drain_transmits().await?;
 +            self.drain_transmits(false).await?;
 +            self.sync_stats();
          }
- 
+
          Ok(())
+@@ -915,7 +1021,7 @@ mod tests {
+
+         // Only draining what's already queued frees room; nothing else in
+         // this test touches the send buffer.
+-        driver.drain_transmits().await.expect("drain_transmits");
++        driver.drain_transmits(false).await.expect("drain_transmits");
+
+         driver.flush_pending_write().await.expect("flush_pending_write");
+         assert!(
+diff --git a/crates/ironrdp-rdpeudp-tokio/src/lib.rs b/crates/ironrdp-rdpeudp-tokio/src/lib.rs
+index 510c3f0..768ded2 100644
 --- a/crates/ironrdp-rdpeudp-tokio/src/lib.rs
 +++ b/crates/ironrdp-rdpeudp-tokio/src/lib.rs
-@@ -23,8 +23,8 @@
+@@ -33,8 +33,8 @@ pub use self::stream_tunnel::{
+     StreamTunnel, StreamTunnelConfig, accept_tunnel_over_stream, connect_tunnel_over_stream,
  };
- pub use self::multitransport::MultitransportBootstrap;
  pub use self::transport::{
 -    TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig, UdpTransportSender, accept_udp,
 -    connect_udp, connect_udp_with_socket,
 +    TunnelMessage, UdpAcceptConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig, UdpTransportSender,
 +    UdpTransportStats, accept_udp, connect_udp, connect_udp_with_socket,
  };
- 
+
  #[cfg(test)]
+diff --git a/crates/ironrdp-rdpeudp-tokio/src/tls.rs b/crates/ironrdp-rdpeudp-tokio/src/tls.rs
+index 45b989a..a704a0a 100644
 --- a/crates/ironrdp-rdpeudp-tokio/src/tls.rs
 +++ b/crates/ironrdp-rdpeudp-tokio/src/tls.rs
-@@ -75,7 +75,7 @@
+@@ -75,7 +75,7 @@ where
      tokio::task::spawn_blocking(action).await.map_err(io::Error::other)?
  }
- 
+
 -async fn tls_connect_with_config<S>(
 +pub(crate) async fn tls_connect_with_config<S>(
      stream: S,
      server_name: &str,
      config: tokio_rustls::rustls::ClientConfig,
+diff --git a/crates/ironrdp-rdpeudp-tokio/src/transport.rs b/crates/ironrdp-rdpeudp-tokio/src/transport.rs
+index 71aca9a..a8272bb 100644
 --- a/crates/ironrdp-rdpeudp-tokio/src/transport.rs
 +++ b/crates/ironrdp-rdpeudp-tokio/src/transport.rs
-@@ -28,13 +28,13 @@
+@@ -28,13 +28,13 @@ use tokio::sync::{Notify, mpsc};
  use tokio::task::JoinHandle;
  use tracing::{debug, info, trace, warn};
- 
+
 -use crate::driver::{DatagramIo, Driver};
 +use crate::driver::{AtomicUdpStats, DatagramIo, Driver};
  use crate::error::{
@@ -268,9 +283,9 @@
 -use crate::tls::{tls_accept, tls_upgrade};
 +use crate::tls::{tls_accept, tls_connect_with_config, tls_upgrade};
  use crate::tunnel::{read_tunnel_pdu, tunnel_data_loop, write_tunnel_pdu};
- 
+
  // ════════════════════════════════════════════════════════════════════
-@@ -115,6 +115,9 @@
+@@ -115,6 +115,9 @@ pub struct UdpTlsConfig {
      pub certificate_validation_callback: Option<CertificateValidationCallback>,
      /// Endpoint passed to the validation callback.
      pub certificate_validation_endpoint: String,
@@ -278,9 +293,9 @@
 +    /// validation exception callback cannot reject a valid but different cert.
 +    pub client_config: Option<tokio_rustls::rustls::ClientConfig>,
  }
- 
+
  impl UdpTlsConfig {
-@@ -124,6 +127,7 @@
+@@ -124,6 +127,7 @@ impl UdpTlsConfig {
              certificate_validation: CertificateValidation::default(),
              certificate_validation_callback: None,
              certificate_validation_endpoint,
@@ -288,10 +303,10 @@
          }
      }
  }
-@@ -296,6 +300,23 @@
+@@ -300,6 +304,23 @@ impl UdpTransportSender {
      }
  }
- 
+
 +/// Snapshot of RDPEUDP transport latency and packet retransmission counters.
 +#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 +pub struct UdpTransportStats {
@@ -312,20 +327,19 @@
  /// Handle to an established UDP transport.
  ///
  /// Provides bidirectional higher-layer data (DVC frames) over the
-@@ -315,6 +336,9 @@
+@@ -329,6 +350,8 @@ pub struct UdpTransport {
      /// driver (via `write_waker`) and the read pump (via `read_waker`).
      shared: Arc<Mutex<SharedIo>>,
- 
+
 +    /// Lock-free telemetry snapshot updated by the UDP driver task.
 +    stats: Arc<AtomicUdpStats>,
-+
-     /// Handle to the UDP driver task (RDPEUDP2 I/O loop).
-     driver_handle: AbortOnDrop<Result<(), DriverError>>,
- 
-@@ -453,6 +477,11 @@
-         !self.driver_handle.is_finished()
+     /// What carries the TLS bytes.
+     carrier: Carrier,
+
+@@ -493,6 +516,11 @@ impl UdpTransport {
+         }
      }
- 
+
 +    /// Snapshot of current RDPEUDP smoothed RTT and retransmission statistics.
 +    pub fn stats(&self) -> UdpTransportStats {
 +        self.stats.snapshot()
@@ -334,23 +348,31 @@
      /// Create a `UdpTransport` from raw channels, without background tasks.
      ///
      /// For unit tests that exercise the channel-based API (FramedRead,
-@@ -463,6 +492,7 @@
+@@ -503,6 +531,7 @@ impl UdpTransport {
              data_rx,
              data_tx,
              shared: Arc::new(Mutex::new(SharedIo::new())),
 +            stats: Arc::new(AtomicUdpStats::default()),
-             driver_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
+             carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async { Ok(()) }))),
              pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
              write_pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
-@@ -579,6 +609,7 @@
+@@ -524,6 +553,7 @@ impl From<crate::stream_tunnel::StreamTunnel> for UdpTransport {
+             data_rx,
+             data_tx,
+             shared: Arc::new(Mutex::new(SharedIo::new())),
++            stats: Arc::new(AtomicUdpStats::default()),
+             carrier: Carrier::Stream,
+             pump_handle,
+             write_pump_handle,
+@@ -646,6 +676,7 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
      // Phase 2: Create the sans-I/O connection and shared I/O bridge
      let shared = Arc::new(Mutex::new(SharedIo::new()));
      let connected_notify = Arc::new(Notify::new());
 +    let stats = Arc::new(AtomicUdpStats::default());
- 
+
      let mut connection_config = config.connection_config;
      connection_config.cookie_hash = Some(cookie_hash(&config.tunnel_config));
-@@ -586,7 +617,13 @@
+@@ -653,7 +684,13 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
      let conn = RdpeudpConnection::connect(connection_config, Clock::new().now()).map_err(|error| {
          UdpTransportError::handshake("connect UDP", DriverError::rdpeudp("build RDP-UDP connection", error))
      })?;
@@ -362,11 +384,11 @@
 +        Arc::clone(&connected_notify),
 +        Arc::clone(&stats),
 +    );
- 
+
      // Spawn the driver task (it immediately sends the SYN packet)
      // Guarded from here on, so the TLS and tunnel steps below abort the driver
-@@ -620,16 +657,20 @@
- 
+@@ -687,16 +724,20 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
+
      // Phase 3: TLS handshake over the RDPEUDP2 stream
      let rdpeudp_stream = RdpeudpStream::new(Arc::clone(&shared));
 -    let tls_stream = tokio::time::timeout(
@@ -396,21 +418,22 @@
      .await
      .map_err(|_| {
          debug!(timeout = ?config.tls_timeout, "TLS handshake timed out");
-@@ -681,6 +722,7 @@
+@@ -749,6 +790,7 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
          data_rx: incoming_rx,
          data_tx: outgoing_tx,
          shared,
 +        stats,
-         driver_handle,
+         carrier: Carrier::Udp(driver_handle),
          pump_handle,
          write_pump_handle,
-@@ -846,8 +888,15 @@
+@@ -914,8 +956,15 @@ async fn accept_udp_after_initial_datagram<S: DatagramIo>(
      // Phase 3: Start the driver (it picks up the SYN+ACK from poll_transmit)
      let shared = Arc::new(Mutex::new(SharedIo::new()));
      let connected_notify = Arc::new(Notify::new());
-+    let stats = Arc::new(AtomicUdpStats::default());
- 
+-
 -    let driver = Driver::new(socket, conn, Arc::clone(&shared), Arc::clone(&connected_notify));
++    let stats = Arc::new(AtomicUdpStats::default());
++
 +    let driver = Driver::with_stats(
 +        socket,
 +        conn,
@@ -421,11 +444,19 @@
      // Guarded from here on, so the TLS and tunnel steps below abort the driver
      // if they fail rather than detaching it.
      let mut driver_handle = AbortOnDrop::new(tokio::spawn(async move { driver.run().await }));
-@@ -911,6 +960,7 @@
+@@ -980,6 +1029,7 @@ async fn accept_udp_after_initial_datagram<S: DatagramIo>(
          data_rx: incoming_rx,
          data_tx: outgoing_tx,
          shared,
 +        stats,
-         driver_handle,
+         carrier: Carrier::Udp(driver_handle),
          pump_handle,
          write_pump_handle,
+@@ -1174,6 +1224,7 @@ mod tests {
+             data_rx: incoming_rx,
+             data_tx: outgoing_tx,
+             shared: Arc::new(Mutex::new(SharedIo::new())),
++            stats: Arc::new(AtomicUdpStats::default()),
+             carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async {
+                 loop {
+                     DRIVER_RUNNING.store(true, Ordering::SeqCst);
