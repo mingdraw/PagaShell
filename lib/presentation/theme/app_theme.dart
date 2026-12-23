@@ -243,6 +243,8 @@ abstract final class AppTheme {
   static const double dashboardLabelWidth = 188;
   static const double dashboardLabelBreakpoint = 560;
   static const double dashboardLabelHeaderHeight = 40;
+  static const double dashboardTrackerHeight = 36;
+  static const double dashboardTrackerHoverGap = 8;
 
   static double dashboardHorizontalPadding(double width) => width < 480
       ? 14.0
@@ -297,6 +299,20 @@ abstract final class AppTheme {
 
   static Color dashboardTrack(BuildContext context) =>
       _isDark(context) ? const Color(0xFF111419) : const Color(0xFFEBEFF3);
+
+  static Color dashboardTrackerEmpty(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF272E38) : const Color(0xFFE4E9F0);
+
+  static Color dashboardHoverCard(BuildContext context) =>
+      _isDark(context) ? const Color(0xFF20252E) : const Color(0xFFFFFFFF);
+
+  static List<Color> dashboardHeatRamp(BuildContext context, Color accent) {
+    final base = dashboardSurfaceMuted(context);
+    return [
+      for (final stop in const [0.30, 0.52, 0.76, 1.0])
+        Color.lerp(base, accent, stop)!,
+    ];
+  }
 
   static Color dashboardBorder(BuildContext context) =>
       _isDark(context) ? const Color(0xFF2C323B) : const Color(0xFFDFE5EB);

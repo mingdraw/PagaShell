@@ -319,6 +319,10 @@ void main() {
     expect(find.text('峰值 75 ms'), findsOneWidget);
     expect(find.text('已取消 1'), findsOneWidget);
     expect(find.text('已拒绝 1'), findsOneWidget);
+    expect(_key('dashboard-agent-heat-legend'), findsOneWidget);
+    expect(_key('dashboard-mcp-heat-legend'), findsOneWidget);
+    expect(find.text('快'), findsNWidgets(2));
+    expect(find.text('慢'), findsNWidgets(2));
     final chart = _key('dashboard-mcp-chart');
     await tester.ensureVisible(chart);
     await tester.pumpAndSettle();
@@ -326,16 +330,59 @@ void main() {
     await mouse.addPointer(location: Offset.zero);
     await mouse.moveTo(tester.getTopRight(chart) + const Offset(-4, 10));
     await tester.pump();
-    expect(find.text('已拒绝'), findsOneWidget);
-    expect(find.text('0 ms'), findsOneWidget);
-    expect(find.textContaining('10:15:13'), findsOneWidget);
+    final hoverCard = _key('dashboard-call-hover-card');
+    expect(hoverCard, findsOneWidget);
+    expect(
+      find.descendant(of: hoverCard, matching: find.text('已拒绝')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: hoverCard, matching: find.text('0 ms')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: hoverCard, matching: find.textContaining('10:15:13')),
+      findsOneWidget,
+    );
     expect(find.textContaining('private-'), findsNothing);
+    expect(find.text('成功 1'), findsNWidgets(2));
+    expect(find.text('失败 1'), findsOneWidget);
+    expect(find.text('已拒绝 1'), findsOneWidget);
+
+    final chartRect = tester.getRect(chart);
+    final step = (chartRect.width - 10.0) / CallStatistics.limit;
+    await mouse.moveTo(
+      Offset(chartRect.right - 5.0 - step * 1.5, chartRect.top + 18),
+    );
+    await tester.pump();
+    expect(hoverCard, findsOneWidget);
+    expect(
+      find.descendant(of: hoverCard, matching: find.text('成功')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: hoverCard, matching: find.text('75 ms')),
+      findsOneWidget,
+    );
+
+    await mouse.moveTo(Offset(chartRect.left + 8, chartRect.top + 18));
+    await tester.pump();
+    expect(hoverCard, findsNothing);
+
+    await mouse.moveTo(tester.getTopRight(chart) + const Offset(-4, 10));
+    await tester.pump();
+    expect(hoverCard, findsOneWidget);
+    expect(find.textContaining('10:15:13'), findsOneWidget);
+
     mcp.clearAuditLogs();
     await tester.pumpAndSettle();
     expect(value('mcp-count'), '0');
     expect(value('mcp-duration'), '—');
     expect(value('mcp-rate'), '—');
     expect(value('agent-count'), '2');
+    expect(hoverCard, findsNothing);
+    expect(_key('dashboard-mcp-heat-legend'), findsNothing);
+    expect(_key('dashboard-agent-heat-legend'), findsOneWidget);
     expect(find.textContaining('10:15:13'), findsNothing);
     await mouse.removePointer();
     expect(Get.isPrepared<AgentController>(), isTrue);
@@ -362,6 +409,8 @@ void main() {
     expect(find.text('100%'), findsOneWidget);
     expect(find.text('26 ms'), findsOneWidget);
     expect(find.text('Last 50 per source'), findsOneWidget);
+    expect(find.text('Fast'), findsOneWidget);
+    expect(find.text('Slow'), findsOneWidget);
     final agent = _key('dashboard-calls-agent');
     final mcp = _key('dashboard-calls-mcp');
     expect(tester.getTopLeft(agent).dy, tester.getTopLeft(mcp).dy);
@@ -370,6 +419,8 @@ void main() {
     Get.find<SettingsController>().sidebarWidth.value = SidebarState.maxWidth;
     await tester.pumpAndSettle();
     expect(tester.getBottomLeft(agent), tester.getTopLeft(mcp));
+    expect(find.text('Fast'), findsOneWidget);
+    expect(find.text('Slow'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

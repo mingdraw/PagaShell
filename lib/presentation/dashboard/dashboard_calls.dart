@@ -38,7 +38,7 @@ class _CallsPanel extends StatelessWidget {
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 280),
                             child: Text(
-                              '每根柱表示一次调用的耗时，最新的在右侧。成功率和平均耗时包含所有结果。记录仅保留在内存中。'
+                              '每格表示一次调用，最新的在右侧。成功调用按耗时分级着色，红与黄分别表示失败与取消或拒绝。成功率和平均耗时包含所有结果。记录仅保留在内存中。'
                                   .tr,
                             ),
                           ),
@@ -134,6 +134,15 @@ String _successRate(int success, int count) {
   return '${rate.toStringAsFixed(rate % 1 == 0 ? 0 : 1)}%';
 }
 
+Color _sampleColor(
+  CallSample sample,
+  CallSummary summary,
+  Color accent,
+  List<Color> heatRamp,
+) => sample.outcome == CallOutcome.success
+    ? heatRamp[summary.latencyLevel(sample.durationMs)]
+    : sample.outcome.color(accent);
+
 class _CallSeries extends StatelessWidget {
   const _CallSeries({
     required this.summary,
@@ -154,6 +163,12 @@ class _CallSeries extends StatelessWidget {
     final secondary = AppTheme.dashboardSecondary(context);
     final count = summary.samples.length;
     final average = summary.averageMs;
+    final rate = count == 0 ? null : summary.success * 100 / count;
+    final rateColor = switch (rate) {
+      final value? when value < 70 => AppTheme.menuDanger(context),
+      final value? when value < 90 => AppTheme.dashboardPending(context),
+      _ => null,
+    };
     final metrics = [
       ('count', '调用次数'.tr, '$count'),
       ('rate', '成功率'.tr, _successRate(summary.success, count)),
@@ -202,11 +217,24 @@ class _CallSeries extends StatelessWidget {
                           textKey: ValueKey('dashboard-$source-count'),
                         )
                       else if (count > 0)
-                        Text(
-                          '峰值 @duration'.trParams({
-                            'duration': _latency(summary.peakMs),
-                          }),
-                          style: TextStyle(fontSize: 11.5, color: secondary),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.dashboardSurfaceMuted(context),
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(
+                              color: AppTheme.dashboardSubtleBorder(context),
+                            ),
+                          ),
+                          child: Text(
+                            '峰值 @duration'.trParams({
+                              'duration': _latency(summary.peakMs),
+                            }),
+                            style: TextStyle(fontSize: 11, color: secondary),
+                          ),
                         ),
                     ],
                   ),
@@ -237,7 +265,11 @@ class _CallSeries extends StatelessWidget {
                               style: TextStyle(
                                 fontSize: 18,
                                 fontWeight: FontWeight.w600,
-                                color: key == 'count' ? accent : null,
+                                color: switch (key) {
+                                  'count' => accent,
+                                  'rate' => rateColor,
+                                  _ => null,
+                                },
                               ),
                             ),
                           ),
@@ -250,8 +282,9 @@ class _CallSeries extends StatelessWidget {
                     ),
                 ],
               ),
-              _CallChart(
+              _CallTracker(
                 key: ValueKey('dashboard-$source-chart'),
+                source: source,
                 summary: summary,
                 accent: accent,
                 other: agent ? CallOutcome.cancelled : CallOutcome.denied,
@@ -280,107 +313,352 @@ extension on CallOutcome {
   };
 }
 
-/// 右侧是最新一次。每组按自己的最大耗时缩放，悬停时用图例位置显示单次读数。
-class _CallChart extends StatefulWidget {
-  const _CallChart({
+final class _HoveredCall {
+  const _HoveredCall({required this.sample, required this.color});
+
+  final CallSample sample;
+  final Color color;
+}
+
+/// 右侧是最新一次。成功调用按对数耗时分四阶着色，悬停时在上方显示浮动详情卡。
+class _CallTracker extends StatefulWidget {
+  const _CallTracker({
+    required this.source,
     required this.summary,
     required this.accent,
     required this.other,
     super.key,
   });
 
+  final String source;
   final CallSummary summary;
   final Color accent;
   final CallOutcome other;
 
   @override
-  State<_CallChart> createState() => _CallChartState();
+  State<_CallTracker> createState() => _CallTrackerState();
 }
 
-class _CallChartState extends State<_CallChart> {
-  int? _hovered;
+class _CallTrackerState extends State<_CallTracker> {
+  static const _slots = CallStatistics.limit;
+  static const _padH = 5.0;
 
-  void _hover(int? index) {
-    if (_hovered != index) setState(() => _hovered = index);
+  final _overlay = shadcn.OverlayController();
+  ValueNotifier<_HoveredCall?>? _activeHovered;
+  int? _hoveredIndex;
+
+  void _inspect(PointerEvent event, double boxWidth, List<Color> heatRamp) {
+    if (boxWidth <= 0) return;
+    final trackWidth = math.max(1.0, boxWidth - _padH * 2);
+    final clampedX = (event.localPosition.dx - _padH).clamp(
+      0.0,
+      math.max(0.0, trackWidth - 0.001),
+    );
+    final index = ((1 - clampedX / trackWidth) * _slots).floor().clamp(
+      0,
+      _slots - 1,
+    );
+    if (index >= widget.summary.samples.length) {
+      _clearHover();
+      return;
+    }
+    final slotCenterX =
+        _padH + trackWidth - (index + 0.5) * (trackWidth / _slots);
+    final normalizedX = ((slotCenterX / boxWidth) * 2 - 1).clamp(-1.0, 1.0);
+    final sample = widget.summary.samples[index];
+    final color = _sampleColor(sample, widget.summary, widget.accent, heatRamp);
+    if (_hoveredIndex != index) {
+      setState(() => _hoveredIndex = index);
+    }
+    _showHoverOverlay(_HoveredCall(sample: sample, color: color), normalizedX);
+  }
+
+  void _showHoverOverlay(_HoveredCall data, double normalizedX) {
+    final config = shadcn.TooltipConfiguration(
+      anchor: shadcn.LinkedAnchor(this),
+      anchorAlignment: Alignment(normalizedX, -1.0),
+      alignment: Alignment.bottomCenter,
+      offset: const Offset(0, -AppTheme.dashboardTrackerHoverGap),
+      showDuration: Duration.zero,
+      dismissDuration: Duration.zero,
+    );
+    final active = _activeHovered;
+    if (active != null && _overlay.hasOpenOverlay) {
+      active.value = data;
+      unawaited(
+        _overlay.show<void>(
+          context,
+          config,
+          adaptive: false,
+          builder: (_) => _CallHoverOverlay(notifier: active),
+        ),
+      );
+      return;
+    }
+    final notifier = ValueNotifier<_HoveredCall?>(data);
+    _activeHovered = notifier;
+    unawaited(
+      _overlay.show<void>(
+        context,
+        config,
+        adaptive: false,
+        builder: (_) => _CallHoverOverlay(notifier: notifier),
+      ),
+    );
+    if (!_overlay.hasOpenOverlay) {
+      _activeHovered = null;
+      notifier.dispose();
+    }
+  }
+
+  void _clearHover() {
+    if (_hoveredIndex != null) {
+      setState(() => _hoveredIndex = null);
+    }
+    _activeHovered = null;
+    _overlay.close(true);
+  }
+
+  @override
+  void didUpdateWidget(_CallTracker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final hovered = _hoveredIndex;
+    if (hovered == null) return;
+    if (hovered >= widget.summary.samples.length) {
+      _hoveredIndex = null;
+      _activeHovered = null;
+      _overlay.closeLater();
+      return;
+    }
+    if (oldWidget.summary.samples != widget.summary.samples ||
+        oldWidget.accent != widget.accent) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final current = _hoveredIndex;
+        final notifier = _activeHovered;
+        if (current == null ||
+            notifier == null ||
+            current >= widget.summary.samples.length) {
+          return;
+        }
+        final sample = widget.summary.samples[current];
+        final heatRamp = AppTheme.dashboardHeatRamp(context, widget.accent);
+        notifier.value = _HoveredCall(
+          sample: sample,
+          color: _sampleColor(sample, widget.summary, widget.accent, heatRamp),
+        );
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _activeHovered = null;
+    _overlay.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final summary = widget.summary;
     final samples = summary.samples;
-    final slots = math.max(20, samples.length);
-    final index = _hovered;
-    final sample = index == null || index >= samples.length
+    final heatRamp = AppTheme.dashboardHeatRamp(context, widget.accent);
+    final emptyColor = AppTheme.dashboardTrackerEmpty(context);
+    final secondary = AppTheme.dashboardSecondary(context);
+    final hovered = _hoveredIndex;
+    final activeHover = hovered == null || hovered >= samples.length
         ? null
-        : samples[index];
+        : hovered;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 7,
+      spacing: 8,
       children: [
-        LayoutBuilder(
-          builder: (context, size) {
-            void inspect(PointerEvent event) {
-              final i = ((1 - event.localPosition.dx / size.maxWidth) * slots)
-                  .floor();
-              _hover(i >= 0 && i < samples.length ? i : null);
-            }
-
-            return MouseRegion(
-              onEnter: inspect,
-              onHover: inspect,
-              onExit: (_) => _hover(null),
-              child: CustomPaint(
-                size: const Size.fromHeight(34),
-                painter: _LatencyBars(
-                  summary: summary,
-                  slots: slots,
-                  accent: widget.accent,
-                  track: AppTheme.dashboardTrack(context),
-                  hovered: sample == null ? null : index,
+        shadcn.OverlayAnchor(
+          anchor: this,
+          child: LayoutBuilder(
+            builder: (context, size) => MouseRegion(
+              onEnter: (event) => _inspect(event, size.maxWidth, heatRamp),
+              onHover: (event) => _inspect(event, size.maxWidth, heatRamp),
+              onExit: (_) => _clearHover(),
+              child: Container(
+                height: AppTheme.dashboardTrackerHeight,
+                decoration: BoxDecoration(
+                  color: AppTheme.dashboardSurfaceMuted(context),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: AppTheme.dashboardSubtleBorder(context),
+                  ),
+                ),
+                child: CustomPaint(
+                  size: const Size(
+                    double.infinity,
+                    AppTheme.dashboardTrackerHeight,
+                  ),
+                  painter: _HeatmapTrackerPainter(
+                    summary: summary,
+                    slots: _slots,
+                    accent: widget.accent,
+                    heatRamp: heatRamp,
+                    emptyColor: emptyColor,
+                    hovered: activeHover,
+                  ),
                 ),
               ),
-            );
-          },
+            ),
+          ),
         ),
         DefaultTextStyle.merge(
-          style: TextStyle(
-            fontSize: 11.5,
-            color: AppTheme.dashboardSecondary(context),
-          ),
+          style: TextStyle(fontSize: 11.5, color: secondary),
           child: samples.isEmpty
               ? Text('暂无调用记录'.tr)
-              : FittedBox(
-                  alignment: Alignment.centerLeft,
-                  fit: BoxFit.scaleDown,
-                  child: Row(
-                    spacing: 14,
-                    children: [
-                      if (sample != null) ...[
-                        _Dot(sample.outcome.color(widget.accent)),
-                        Text(sample.outcome.label),
-                        Text(_clock(sample.timestamp)),
-                        Text(_latency(sample.durationMs)),
-                      ] else
+              : Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 6,
+                  children: [
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      children: [
                         for (final (status, count) in [
                           (CallOutcome.success, summary.success),
                           (CallOutcome.failed, summary.failed),
-                          (
-                            widget.other,
-                            samples.length - summary.success - summary.failed,
-                          ),
+                          (widget.other, summary.other),
                         ])
                           Row(
+                            mainAxisSize: MainAxisSize.min,
                             spacing: 5,
                             children: [
                               _Dot(status.color(widget.accent)),
                               Text('${status.label} $count'),
                             ],
                           ),
-                    ],
-                  ),
+                      ],
+                    ),
+                    if (summary.success > 0)
+                      Row(
+                        key: ValueKey('dashboard-${widget.source}-heat-legend'),
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: 4,
+                        children: [
+                          Text('快'.tr),
+                          for (final color in heatRamp)
+                            Container(
+                              width: 7,
+                              height: 10,
+                              decoration: BoxDecoration(
+                                color: color,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          Text('慢'.tr),
+                        ],
+                      ),
+                  ],
                 ),
         ),
       ],
+    );
+  }
+}
+
+class _CallHoverOverlay extends StatefulWidget {
+  const _CallHoverOverlay({required this.notifier});
+
+  final ValueNotifier<_HoveredCall?> notifier;
+
+  @override
+  State<_CallHoverOverlay> createState() => _CallHoverOverlayState();
+}
+
+class _CallHoverOverlayState extends State<_CallHoverOverlay> {
+  @override
+  void dispose() {
+    widget.notifier.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: ValueListenableBuilder<_HoveredCall?>(
+      valueListenable: widget.notifier,
+      builder: (context, data, _) => data == null
+          ? const SizedBox.shrink()
+          : _CallHoverCard(hovered: data),
+    ),
+  );
+}
+
+class _CallHoverCard extends StatelessWidget {
+  const _CallHoverCard({required this.hovered});
+
+  final _HoveredCall hovered;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = shadcn.Theme.of(context);
+    final sample = hovered.sample;
+    return Container(
+      key: const ValueKey('dashboard-call-hover-card'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: AppTheme.dashboardHoverCard(context),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.dashboardBorder(context)),
+        boxShadow: AppTheme.dashboardPopoverShadow(context),
+      ),
+      child: DefaultTextStyle.merge(
+        style: TextStyle(
+          color: theme.colorScheme.foreground,
+          fontSize: 12,
+          height: 1.3,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+        child: IntrinsicWidth(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 3,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 12,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 6,
+                    children: [
+                      _Dot(hovered.color),
+                      Text(
+                        sample.outcome.label,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    _latency(sample.durationMs),
+                    style: theme.typography.mono.copyWith(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: sample.outcome == CallOutcome.success
+                          ? theme.colorScheme.foreground
+                          : hovered.color,
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                _clock(sample.timestamp),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: AppTheme.dashboardSecondary(context),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -391,58 +669,98 @@ class _CallChartState extends State<_CallChart> {
   }
 }
 
-class _LatencyBars extends CustomPainter {
-  const _LatencyBars({
+class _HeatmapTrackerPainter extends CustomPainter {
+  const _HeatmapTrackerPainter({
     required this.summary,
     required this.slots,
     required this.accent,
-    required this.track,
+    required this.heatRamp,
+    required this.emptyColor,
     required this.hovered,
   });
 
   final CallSummary summary;
   final int slots;
   final Color accent;
-  final Color track;
+  final List<Color> heatRamp;
+  final Color emptyColor;
   final int? hovered;
+
+  static const _padH = 5.0;
+  static const _padV = 5.0;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final samples = summary.samples;
-    final peak = math.max(1, summary.peakMs);
-    final step = size.width / slots;
-    final width = math.min(12.0, step * .72);
-    final paint = Paint();
+    final trackWidth = math.max(1.0, size.width - _padH * 2);
+    final innerHeight = math.max(4.0, size.height - _padV * 2);
+    final step = trackWidth / slots;
+    final gap = (step * 0.30).clamp(1.1, 2.4);
+    final width = math.max(1.6, step - gap);
+    final fillPaint = Paint()..style = PaintingStyle.fill;
+    final haloPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
+
     for (var i = 0; i < slots; i++) {
-      final call = i < samples.length ? samples[i] : null;
-      final ink = call?.outcome.color(accent) ?? track;
-      final height = call == null
-          ? 2.0
-          : math.max(4.0, size.height * call.durationMs / peak);
-      final center = size.width - step * (i + .5);
-      paint.color = hovered == null || hovered == i
-          ? ink
-          : ink.withValues(alpha: .45);
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-            center - width / 2,
-            size.height - height,
-            width,
-            height,
+      final center = _padH + trackWidth - step * (i + 0.5);
+      if (i >= samples.length) {
+        final height = innerHeight * 0.58;
+        final radius = math.min(2.5, width / 2);
+        fillPaint.color = hovered == null
+            ? emptyColor
+            : emptyColor.withValues(alpha: 0.65);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              center - width / 2,
+              (size.height - height) / 2,
+              width,
+              height,
+            ),
+            Radius.circular(radius),
           ),
-          const Radius.circular(2),
-        ),
-        paint,
+          fillPaint,
+        );
+        continue;
+      }
+
+      final call = samples[i];
+      final isHovered = hovered == i;
+      final height = isHovered ? innerHeight : innerHeight * 0.82;
+      final radius = math.min(3.0, width / 2);
+      final base = _sampleColor(call, summary, accent, heatRamp);
+      final rect = Rect.fromLTWH(
+        center - width / 2,
+        (size.height - height) / 2,
+        width,
+        height,
       );
+      final rrect = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+      if (isHovered) {
+        haloPaint.color = base.withValues(alpha: 0.38);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            rect.inflate(1.1),
+            Radius.circular(radius + 0.8),
+          ),
+          haloPaint,
+        );
+      }
+      fillPaint.color = hovered == null || isHovered
+          ? base
+          : base.withValues(alpha: 0.42);
+      canvas.drawRRect(rrect, fillPaint);
     }
   }
 
   @override
-  bool shouldRepaint(_LatencyBars oldDelegate) =>
+  bool shouldRepaint(_HeatmapTrackerPainter oldDelegate) =>
       oldDelegate.summary.samples != summary.samples ||
       oldDelegate.hovered != hovered ||
       oldDelegate.accent != accent ||
-      oldDelegate.track != track;
+      oldDelegate.emptyColor != emptyColor ||
+      oldDelegate.heatRamp.first != heatRamp.first ||
+      oldDelegate.heatRamp.last != heatRamp.last;
 }

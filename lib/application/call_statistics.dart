@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:get/get.dart';
 
 import '../domain/mcp/mcp_models.dart';
@@ -13,25 +15,53 @@ typedef CallSample = ({
 
 /// 成功率和平均耗时的分母都包括失败、取消和拒绝的调用。
 class CallSummary {
+  static const int heatLevels = 4;
+
   CallSummary(this.samples) {
     var successes = 0, failures = 0, total = 0, peak = 0;
+    var minLog = double.infinity, maxLog = double.negativeInfinity;
     for (final sample in samples) {
-      if (sample.outcome == CallOutcome.success) successes++;
+      if (sample.outcome == CallOutcome.success) {
+        successes++;
+        final logged = math.log(math.max(0, sample.durationMs) + 1);
+        if (logged < minLog) minLog = logged;
+        if (logged > maxLog) maxLog = logged;
+      }
       if (sample.outcome == CallOutcome.failed) failures++;
       total += sample.durationMs;
       if (sample.durationMs > peak) peak = sample.durationMs;
     }
     success = successes;
     failed = failures;
+    other = samples.length - successes - failures;
     peakMs = peak;
     averageMs = samples.isEmpty ? null : (total / samples.length).round();
+    if (successes == 0) {
+      _minSuccessLog = 0.0;
+      _maxSuccessLog = 0.0;
+    } else {
+      _minSuccessLog = minLog;
+      _maxSuccessLog = maxLog;
+    }
   }
 
   final List<CallSample> samples;
   late final int success;
   late final int failed;
+  late final int other;
   late final int peakMs;
   late final int? averageMs;
+  late final double _minSuccessLog;
+  late final double _maxSuccessLog;
+
+  /// 将成功调用的对数耗时映射到 0..heatLevels-1，均匀或单条样本返回中等偏强档位。
+  int latencyLevel(int durationMs) {
+    final span = _maxSuccessLog - _minSuccessLog;
+    if (span < 0.15) return 2;
+    final t = ((math.log(math.max(0, durationMs) + 1) - _minSuccessLog) / span)
+        .clamp(0.0, 1.0);
+    return math.min(heatLevels - 1, (t * heatLevels).floor());
+  }
 }
 
 /// 两个来源分别按结束时间从新到旧展示。只保留计时和结果，不保存会话内容。
