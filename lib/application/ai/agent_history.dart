@@ -209,6 +209,7 @@ extension _AgentHistoryOperations on AgentController {
     if (_storage.unsaved.isNotEmpty || _storage.failedDeleteId != null) {
       await retryHistory();
     }
+    await _flushModelCalls?.call();
     return !_modesDirty &&
         _storage.unsaved.isEmpty &&
         _storage.failedDeleteId == null;

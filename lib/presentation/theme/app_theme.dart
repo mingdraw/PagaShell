@@ -112,8 +112,8 @@ abstract final class AppTheme {
   static const double sessionTabMaxWidth = 200;
   static const double sessionTabOverflowMaxWidth = 140;
   static const double sessionTabRdpMinMaxWidth = 156;
-  static const double dashboardTabWidth = 48;
-  static const double dashboardTabGap = 6;
+  static const double workbenchTabWidth = 48;
+  static const double workbenchTabGap = 6;
   static const Duration sessionTabScrollDuration = Duration(milliseconds: 180);
   static const double macSessionPaneRadius = 16;
 
@@ -226,38 +226,38 @@ abstract final class AppTheme {
     );
   }
 
-  static const double dashboardMaxWidth = 1200;
-  static const double dashboardTwoPaneBreakpoint = 900;
-  static const double dashboardRailWidth = 304;
-  static const double dashboardPanelRadius = 12;
-  static const double dashboardSectionHeight = 44;
-  static const double dashboardRowHeight = 54;
-  static const double dashboardCompactRowHeight = 46;
-  static const int dashboardVisibleRows = 8;
-  static const double dashboardRowActionSize = 26;
-  static const double dashboardRowActionGap = 8;
-  static const double dashboardSuggestionHeight = 48;
-  static const double dashboardSuggestionGap = 6;
-  static const int dashboardSuggestionVisibleRows = 6;
-  static const double dashboardOptionGap = 4;
-  static const double dashboardLabelWidth = 188;
-  static const double dashboardLabelBreakpoint = 560;
-  static const double dashboardLabelHeaderHeight = 40;
-  static const double dashboardTrackerHeight = 36;
-  static const double dashboardTrackerHoverGap = 8;
+  static const double workbenchMaxWidth = 1200;
+  static const double workbenchTwoPaneBreakpoint = 900;
+  static const double workbenchRailWidth = 304;
+  static const double workbenchPanelRadius = 12;
+  static const double workbenchSectionHeight = 44;
+  static const double workbenchRowHeight = 54;
+  static const double workbenchCompactRowHeight = 46;
+  static const int workbenchVisibleRows = 8;
+  static const double workbenchRowActionSize = 26;
+  static const double workbenchRowActionGap = 8;
+  static const double workbenchSuggestionHeight = 48;
+  static const double workbenchSuggestionGap = 6;
+  static const int workbenchSuggestionVisibleRows = 6;
+  static const double workbenchOptionGap = 4;
+  static const double workbenchLabelWidth = 188;
+  static const double workbenchLabelBreakpoint = 560;
+  static const double workbenchLabelHeaderHeight = 40;
+  static const double workbenchTrackerHeight = 36;
+  static const double workbenchTrackerHoverGap = 8;
 
-  static double dashboardHorizontalPadding(double width) => width < 480
+  static double workbenchHorizontalPadding(double width) => width < 480
       ? 14.0
       : width < 900
       ? 20.0
       : 28.0;
 
-  static double dashboardTopPadding(double width) => width < 480 ? 12.0 : 20.0;
+  static double workbenchTopPadding(double width) => width < 480 ? 12.0 : 20.0;
 
   static bool _isDark(BuildContext context) =>
       shadcn.Theme.of(context).brightness == Brightness.dark;
 
-  // 仪表盘的操作色来自应用图标的连接线，服务色标和运行状态独立保留。
+  // 工作区的操作色来自应用图标的连接线，服务色标和运行状态独立保留。
   static Color launchAccent(Brightness brightness) =>
       brightness == Brightness.dark
       ? const Color(0xFF72D6BD)
@@ -268,74 +268,74 @@ abstract final class AppTheme {
       ? const Color(0xFF0E1013)
       : const Color(0xFFF7F9FB);
 
-  static Color dashboardAccent(BuildContext context) =>
+  static Color workbenchAccent(BuildContext context) =>
       launchAccent(shadcn.Theme.of(context).brightness);
 
-  static Color dashboardTint(BuildContext context, {bool selected = false}) =>
-      dashboardAccent(context).withValues(
+  static Color workbenchTint(BuildContext context, {bool selected = false}) =>
+      workbenchAccent(context).withValues(
         alpha: _isDark(context)
             ? (selected ? 0.14 : 0.075)
             : (selected ? 0.10 : 0.05),
       );
 
-  static Color dashboardCanvas(BuildContext context) =>
+  static Color workbenchCanvas(BuildContext context) =>
       launchCanvas(shadcn.Theme.of(context).brightness);
 
   // 页头与选中的固定标签相接，交界处使用完全相同的不透明底色。
-  static Color dashboardHeader(BuildContext context) =>
+  static Color workbenchHeader(BuildContext context) =>
       _isDark(context) ? const Color(0xFF152C2B) : const Color(0xFFE1F2ED);
 
-  static Color dashboardSurface(BuildContext context) =>
+  static Color workbenchSurface(BuildContext context) =>
       _isDark(context) ? const Color(0xFF16191E) : const Color(0xFFFFFFFF);
 
-  static Color dashboardCommandSurface(BuildContext context) =>
+  static Color workbenchCommandSurface(BuildContext context) =>
       _isDark(context) ? const Color(0xFF191D22) : const Color(0xFFFFFFFF);
 
-  static Color dashboardSurfaceMuted(BuildContext context) =>
+  static Color workbenchSurfaceMuted(BuildContext context) =>
       _isDark(context) ? const Color(0xFF1B1F25) : const Color(0xFFF9FAFC);
 
-  static Color dashboardIconWell(BuildContext context) =>
+  static Color workbenchIconWell(BuildContext context) =>
       _isDark(context) ? const Color(0xFF252B33) : const Color(0xFFF0F3F7);
 
-  static Color dashboardTrack(BuildContext context) =>
+  static Color workbenchTrack(BuildContext context) =>
       _isDark(context) ? const Color(0xFF111419) : const Color(0xFFEBEFF3);
 
-  static Color dashboardTrackerEmpty(BuildContext context) =>
+  static Color workbenchTrackerEmpty(BuildContext context) =>
       _isDark(context) ? const Color(0xFF272E38) : const Color(0xFFE4E9F0);
 
-  static Color dashboardHoverCard(BuildContext context) =>
+  static Color workbenchHoverCard(BuildContext context) =>
       _isDark(context) ? const Color(0xFF20252E) : const Color(0xFFFFFFFF);
 
-  static List<Color> dashboardHeatRamp(BuildContext context, Color accent) {
-    final base = dashboardSurfaceMuted(context);
+  static List<Color> workbenchHeatRamp(BuildContext context, Color accent) {
+    final base = workbenchSurfaceMuted(context);
     return [
       for (final stop in const [0.30, 0.52, 0.76, 1.0])
         Color.lerp(base, accent, stop)!,
     ];
   }
 
-  static Color dashboardBorder(BuildContext context) =>
+  static Color workbenchBorder(BuildContext context) =>
       _isDark(context) ? const Color(0xFF2C323B) : const Color(0xFFDFE5EB);
 
-  static Color dashboardSubtleBorder(BuildContext context) =>
+  static Color workbenchSubtleBorder(BuildContext context) =>
       _isDark(context) ? const Color(0xFF292F37) : const Color(0xFFE9EDF2);
 
-  static Color dashboardRowDivider(BuildContext context) =>
+  static Color workbenchRowDivider(BuildContext context) =>
       _isDark(context) ? const Color(0xFF242930) : const Color(0xFFEEF1F4);
 
-  static Color dashboardSecondary(BuildContext context) =>
+  static Color workbenchSecondary(BuildContext context) =>
       _isDark(context) ? const Color(0xFFABB6C4) : const Color(0xFF5E6A79);
 
-  static Color dashboardPrimaryFg(BuildContext context) =>
+  static Color workbenchPrimaryFg(BuildContext context) =>
       _isDark(context) ? const Color(0xFF092F29) : const Color(0xFFFFFFFF);
 
-  static Color dashboardToolBlue(BuildContext context) =>
+  static Color workbenchToolBlue(BuildContext context) =>
       _isDark(context) ? const Color(0xFF90B6F2) : const Color(0xFF396CA8);
 
-  static Color dashboardToolIndigo(BuildContext context) =>
+  static Color workbenchToolIndigo(BuildContext context) =>
       _isDark(context) ? const Color(0xFFB1A5ED) : const Color(0xFF6555AB);
 
-  static List<BoxShadow> dashboardCardShadow(BuildContext context) =>
+  static List<BoxShadow> workbenchCardShadow(BuildContext context) =>
       _isDark(context)
       ? const []
       : const [
@@ -351,22 +351,22 @@ abstract final class AppTheme {
           ),
         ];
 
-  static List<BoxShadow> dashboardCommandShadow(
+  static List<BoxShadow> workbenchCommandShadow(
     BuildContext context, {
     required bool focused,
   }) => [
     if (focused)
       BoxShadow(
-        color: dashboardTint(context, selected: true),
+        color: workbenchTint(context, selected: true),
         spreadRadius: 2.5,
       ),
-    ...dashboardCardShadow(context),
+    ...workbenchCardShadow(context),
   ];
 
-  static Color dashboardPending(BuildContext context) =>
+  static Color workbenchPending(BuildContext context) =>
       _isDark(context) ? const Color(0xFFFFC56F) : const Color(0xFF995206);
 
-  static List<BoxShadow> dashboardPopoverShadow(BuildContext context) => [
+  static List<BoxShadow> workbenchPopoverShadow(BuildContext context) => [
     BoxShadow(
       color: _isDark(context)
           ? const Color(0x73000000)

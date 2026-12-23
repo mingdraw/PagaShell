@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::future::BoxFuture;
@@ -24,6 +24,7 @@ use super::{
         McpConnection, McpDelegate, McpPromptDefinition, McpPromptResult, McpResourceContent,
         McpResourceDefinition, McpScope, McpSessionHandle, McpToolDefinition, McpToolResult,
     },
+    mcp_ops::McpInvocation,
     project_protocol::{validate_project_response, ProjectCapabilities, ProjectTool},
     ssh_connect::{
         build_connect_chain_from_state, connect_chain, ConnectError, HostKeyConfirmFn,
@@ -940,27 +941,26 @@ impl McpDelegate for ProjectMcpDelegate {
         arguments: Value,
         client_session: Option<Arc<McpSessionHandle>>,
     ) -> BoxFuture<'static, McpToolResult> {
-        if self.client.closed.load(Ordering::Acquire) {
-            return Box::pin(async {
-                McpToolResult {
-                    text: "disconnected".into(),
-                    is_error: true,
-                    structured_content: None,
-                }
-            });
-        }
+        let started = Instant::now();
         let client = self.client.clone();
-        let args_map = match arguments {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
+        let args_map = arguments.as_object().cloned().unwrap_or_default();
         let request = client_session
             .as_ref()
             .map(|s| s.cancellation_token())
             .unwrap_or_else(|| client.cancelled.clone());
 
         Box::pin(async move {
-            match client.call(&name, args_map, "mcp", &request).await {
+            let reply = client.call(&name, args_map, "mcp", &request).await;
+            let code = match &reply {
+                Ok(value) => value.get("error").and_then(Value::as_str),
+                Err(code) => Some(code.as_str()),
+            };
+            let denied = matches!(
+                code,
+                Some("approval_denied" | "access_denied" | "link_denied" | "mount_denied")
+            );
+            let note = code.map(str::to_owned);
+            let result = match reply {
                 Ok(val) => McpToolResult {
                     text: val.to_string(),
                     is_error: val.get("error").is_some_and(|v| !v.is_null()),
@@ -971,7 +971,24 @@ impl McpDelegate for ProjectMcpDelegate {
                     is_error: true,
                     structured_content: None,
                 },
+            };
+            if let Some(hub) = client.hub.upgrade() {
+                hub.ops_mcp
+                    .record_audit(
+                        McpInvocation {
+                            scope: "project",
+                            tool: name,
+                            target: Some(client.target.name.clone()),
+                            arguments,
+                            started,
+                        },
+                        &result,
+                        denied.then_some("denied"),
+                        note,
+                    )
+                    .await;
             }
+            result
         })
     }
 

@@ -27,10 +27,17 @@ class AgentStreamReader {
     required String? anthropicScope,
     String? geminiScope,
     required void Function(String text, bool reasoning) onDelta,
+    void Function(Map<String, dynamic> body)? onResult,
+    void Function(Map<String, dynamic> event)? onStreamError,
   }) async {
     final iterator = StreamIterator(_events(bytes));
     _iterator = iterator;
-    final decoder = _Decoder(format, onDelta);
+    final decoder = _Decoder(
+      format,
+      onDelta,
+      onStreamError,
+      metadata: onResult == null ? null : {},
+    );
     try {
       if (cancelled) {
         // Start and cancel the subscription even if cancellation preceded headers.
@@ -44,9 +51,11 @@ class AgentStreamReader {
         decoder.add(event.name, event.data);
       }
       if (cancelled || !decoder.done) throw _interrupted;
+      final body = decoder.result();
+      onResult?.call({...?decoder.metadata, ...body});
       final reply = AgentApiCodec.parse(
         format,
-        decoder.result(),
+        body,
         responsesScope: responsesScope,
         anthropicScope: anthropicScope,
         geminiScope: geminiScope,
@@ -121,10 +130,12 @@ class _ToolFragment {
 }
 
 class _Decoder {
-  _Decoder(this.format, this.onDelta);
+  _Decoder(this.format, this.onDelta, this.onStreamError, {this.metadata});
 
   final AiApiFormat format;
   final void Function(String text, bool reasoning) onDelta;
+  final void Function(Map<String, dynamic> event)? onStreamError;
+  final Map<String, Object?>? metadata;
   final text = StringBuffer();
   final thought = StringBuffer();
   final _chatTools = <int, _ToolFragment>{};
@@ -165,7 +176,31 @@ class _Decoder {
     if (type == 'error' ||
         type == 'response.failed' ||
         message['error'] != null) {
+      onStreamError?.call(message);
       throw _interrupted;
+    }
+    // Keep provider IDs and usage alongside the assembled answer. Persisting
+    // individual chunks would expose secrets split across multiple deltas.
+    if (metadata case final metadata?) {
+      final fields = type == 'message_start' && message['message'] is Map
+          ? message['message'] as Map
+          : message;
+      for (final key in const [
+        'id',
+        'model',
+        'created',
+        'modelVersion',
+        'responseId',
+        'usageMetadata',
+      ]) {
+        if (fields[key] case final value?) metadata[key] = value;
+      }
+      if (fields['usage'] case final Map<String, dynamic> usage) {
+        metadata['usage'] = {
+          ...?metadata['usage'] as Map<String, dynamic>?,
+          ...usage,
+        };
+      }
     }
     switch (format) {
       case AiApiFormat.openai:

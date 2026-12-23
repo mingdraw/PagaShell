@@ -25,12 +25,12 @@ import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/components/app_brand_icon.dart';
 import 'package:pagashell/presentation/components/app_list_row.dart';
-import 'package:pagashell/presentation/dashboard/dashboard_page.dart';
 import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/shell/widgets/welcome_connections.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
+import 'package:pagashell/presentation/workbench/workbench_page.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../support/fake_sftp_session.dart';
@@ -74,10 +74,10 @@ const _rdp = Host(
 Finder _key(String name) => find.byKey(ValueKey(name));
 
 void _expectLabelGap(WidgetTester tester, String first, String second) {
-  final upper = tester.getRect(_key('dashboard-$first'));
-  final lower = tester.getRect(_key('dashboard-$second'));
+  final upper = tester.getRect(_key('workbench-$first'));
+  final lower = tester.getRect(_key('workbench-$second'));
   expect(upper.height, greaterThanOrEqualTo(32));
-  expect(lower.top - upper.bottom, closeTo(AppTheme.dashboardOptionGap, 0.01));
+  expect(lower.top - upper.bottom, closeTo(AppTheme.workbenchOptionGap, 0.01));
 }
 
 Future<SessionController> _mount(
@@ -123,7 +123,7 @@ Future<void> _tap(WidgetTester tester, String key) async {
 }
 
 Future<void> _openLabelPicker(WidgetTester tester) async {
-  final picker = _key('dashboard-label-picker');
+  final picker = _key('workbench-label-picker');
   await tester.ensureVisible(picker);
   await tester.pumpAndSettle();
   // 下拉层打开期间持续跟踪锚点，只等待展开动画结束。
@@ -140,20 +140,20 @@ void main() {
     Get.clearTranslations();
   });
 
-  testWidgets('左上角仅有一个常驻仪表盘图标，首页与命令面板都不创建会话标签', (tester) async {
+  testWidgets('左上角仅有一个常驻工作区图标，首页与命令面板都不创建会话标签', (tester) async {
     final engine = _Engine();
     final sessions = await _mount(tester, engine: engine);
-    expect(find.byType(DashboardPage), findsOneWidget);
-    final state = tester.state(find.byType(DashboardPage));
-    final button = _key('open-dashboard');
+    expect(find.byType(WorkbenchPage), findsOneWidget);
+    final state = tester.state(find.byType(WorkbenchPage));
+    final button = _key('open-workbench');
     expect(button, findsOneWidget);
-    final tabSurface = _key('dashboard-tab-surface');
+    final tabSurface = _key('workbench-tab-surface');
     expect(tester.widget<CustomPaint>(tabSurface).painter, isNotNull);
     final bounds = tester.getRect(button);
     final workspace = tester.getRect(find.byType(Workspace));
     expect(bounds.left, workspace.left);
     expect(bounds.bottom, AppTheme.windowHeaderHeight);
-    expect(bounds.width, AppTheme.dashboardTabWidth);
+    expect(bounds.width, AppTheme.workbenchTabWidth);
     expect(bounds.width, lessThan(AppTheme.sessionTabMinWidth));
     expect(
       find.descendant(of: button, matching: find.byType(Text)),
@@ -161,21 +161,21 @@ void main() {
     );
     expect(
       find.descendant(
-        of: find.byType(DashboardPage),
-        matching: find.text('仪表盘'),
+        of: find.byType(WorkbenchPage),
+        matching: find.text('工作区'),
       ),
       findsOneWidget,
     );
     expect(find.byType(shadcn.KeyedTabItem<String>), findsNothing);
     expect(sessions.activeSessionId.value, isNull);
     expect(sessions.recentHostIds, isEmpty);
-    await _tap(tester, 'dashboard-tab-labels');
+    await _tap(tester, 'workbench-tab-labels');
     expect(find.text('尚未添加服务'), findsOneWidget);
     await _tap(tester, 'welcome-action-new-service');
     expect(find.byType(HostEditDialog), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-quick-commands');
+    await _tap(tester, 'workbench-quick-commands');
     expect(sessions.activeSession?.kind, SessionKind.settings);
     expect(tester.widget<CustomPaint>(tabSurface).painter, isNull);
     expect(tester.getRect(button), bounds);
@@ -183,11 +183,20 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     await tester.pumpAndSettle();
-    await tester.enterText(_key('command-palette-input'), 'dashboard');
-    await tester.pumpAndSettle();
-    await _tap(tester, 'palette-action-open-dashboard');
+    for (final query in ['工作区', 'Workbench']) {
+      await tester.enterText(_key('command-palette-input'), query);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: _key('palette-action-open-workbench'),
+          matching: find.text('工作区'),
+        ),
+        findsOneWidget,
+      );
+    }
+    await _tap(tester, 'palette-action-open-workbench');
     expect(tester.widget<CustomPaint>(tabSurface).painter, isNotNull);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(tester.getRect(button), bounds);
     expect(sessions.activeSessionId.value, isNull);
     expect(sessions.tabs.single.id, SessionController.settingsSessionId);
@@ -197,7 +206,7 @@ void main() {
           .focused,
       -1,
     );
-    expect(tester.state(find.byType(DashboardPage)), same(state));
+    expect(tester.state(find.byType(WorkbenchPage)), same(state));
     await tester.tap(button, buttons: kMiddleMouseButton);
     await tester.tap(button, buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
@@ -208,24 +217,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(sessions.tabs, isEmpty);
     expect(button.hitTestable(), findsOneWidget);
-    expect(find.byType(DashboardPage), findsOneWidget);
+    expect(find.byType(WorkbenchPage), findsOneWidget);
     expect(engine.opened, isEmpty);
   });
 
+  for (final (locale, title) in const [
+    (AppTranslations.englishLocale, 'Workbench'),
+    (AppTranslations.traditionalChineseLocale, '工作區'),
+  ]) {
+    testWidgets('$locale 命令面板和首页使用相同的工作区名称', (tester) async {
+      final sessions = await _mount(tester, locale: locale);
+      await _tap(tester, 'workbench-quick-commands');
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('command-palette-input'), title);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: _key('palette-action-open-workbench'),
+          matching: find.text(title),
+        ),
+        findsOneWidget,
+      );
+      await _tap(tester, 'palette-action-open-workbench');
+      expect(sessions.activeSessionId.value, isNull);
+      expect(
+        find.descendant(
+          of: find.byType(WorkbenchPage),
+          matching: find.text(title),
+        ),
+        findsOneWidget,
+      );
+    });
+  }
+
   testWidgets('工作区按 900 切换双栏与单栏，页头顶对齐，宽屏居中并限制为 1200', (tester) async {
     final sessions = await _mount(tester);
-    final page = find.byType(DashboardPage);
+    final page = find.byType(WorkbenchPage);
     final outside = tester.view.physicalSize.width - tester.getSize(page).width;
     final bar = _key('welcome-command-bar');
-    final main = _key('dashboard-main');
-    final rail = _key('dashboard-status-rail');
+    final main = _key('workbench-main');
+    final rail = _key('workbench-status-rail');
     for (final width in [899.0, 900.0, 1600.0]) {
       tester.view.physicalSize = Size(width + outside, 900);
       await tester.pumpAndSettle();
       expect(tester.getSize(page).width, width);
       final header = tester.getRect(_key('welcome-action-new-service'));
-      final topPadding = AppTheme.dashboardTopPadding(width);
-      final horizontalPadding = AppTheme.dashboardHorizontalPadding(width);
+      final topPadding = AppTheme.workbenchTopPadding(width);
+      final horizontalPadding = AppTheme.workbenchHorizontalPadding(width);
       expect(
         header.top - tester.getTopLeft(page).dy,
         greaterThanOrEqualTo(topPadding),
@@ -234,8 +275,8 @@ void main() {
       expect(bounds.center.dx, tester.getCenter(page).dx);
       expect(
         bounds.width,
-        width > AppTheme.dashboardMaxWidth
-            ? AppTheme.dashboardMaxWidth
+        width > AppTheme.workbenchMaxWidth
+            ? AppTheme.workbenchMaxWidth
             : width - 2 * horizontalPadding,
       );
       final left = tester.getRect(main);
@@ -246,27 +287,27 @@ void main() {
         expect(right.left, left.left);
         expect(right.top, greaterThan(left.bottom));
       } else {
-        expect(right.width, AppTheme.dashboardRailWidth);
+        expect(right.width, AppTheme.workbenchRailWidth);
         expect(right.top, left.top);
         expect(right.left, greaterThan(left.right));
       }
       expect(tester.takeException(), isNull);
     }
-    expect(_key('dashboard-tab-transfers'), findsNothing);
-    expect(_key('dashboard-tab-tools'), findsNothing);
+    expect(_key('workbench-tab-transfers'), findsNothing);
+    expect(_key('workbench-tab-tools'), findsNothing);
     for (final section in ['sessions', 'labels', 'recent']) {
-      await _tap(tester, 'dashboard-tab-$section');
-      expect(_key('dashboard-forward').hitTestable(), findsOneWidget);
+      await _tap(tester, 'workbench-tab-$section');
+      expect(_key('workbench-forward').hitTestable(), findsOneWidget);
       expect(
         find
             .descendant(
-              of: _key('dashboard-transfers'),
+              of: _key('workbench-transfers'),
               matching: find.text('暂无待处理的传输任务'),
             )
             .hitTestable(),
         findsOneWidget,
       );
-      expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '0');
+      expect(tester.widget<Text>(_key('workbench-count-transfers')).data, '0');
       expect(sessions.activeSessionId.value, isNull);
     }
   });
@@ -276,12 +317,12 @@ void main() {
     final calls = Get.find<CallStatistics>();
     final mcp = Get.find<McpServerController>();
     String? value(String name) =>
-        tester.widget<Text>(_key('dashboard-$name')).data;
+        tester.widget<Text>(_key('workbench-$name')).data;
     expect(Get.isPrepared<AgentController>(), isTrue);
     expect(find.text('各取最近 50 次'), findsOneWidget);
     expect(
       find.descendant(
-        of: _key('dashboard-calls-mcp'),
+        of: _key('workbench-calls-mcp'),
         matching: find.text('MCP'),
       ),
       findsOneWidget,
@@ -289,7 +330,7 @@ void main() {
     expect(find.text('暂无调用记录'), findsNWidgets(2));
     expect(value('agent-count'), '0');
     expect(value('mcp-count'), '0');
-    expect(_key('dashboard-agent-chart'), findsNothing);
+    expect(_key('workbench-agent-chart'), findsNothing);
     final now = DateTime(2026, 12, 22, 10, 15, 13);
     for (final outcome in [CallOutcome.success, CallOutcome.cancelled]) {
       calls.recordAgent((timestamp: now, durationMs: 1250, outcome: outcome));
@@ -319,18 +360,18 @@ void main() {
     expect(find.text('峰值 75 ms'), findsOneWidget);
     expect(find.text('已取消 1'), findsOneWidget);
     expect(find.text('已拒绝 1'), findsOneWidget);
-    expect(_key('dashboard-agent-heat-legend'), findsOneWidget);
-    expect(_key('dashboard-mcp-heat-legend'), findsOneWidget);
+    expect(_key('workbench-agent-heat-legend'), findsOneWidget);
+    expect(_key('workbench-mcp-heat-legend'), findsOneWidget);
     expect(find.text('快'), findsNWidgets(2));
     expect(find.text('慢'), findsNWidgets(2));
-    final chart = _key('dashboard-mcp-chart');
+    final chart = _key('workbench-mcp-chart');
     await tester.ensureVisible(chart);
     await tester.pumpAndSettle();
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);
     await mouse.moveTo(tester.getTopRight(chart) + const Offset(-4, 10));
     await tester.pump();
-    final hoverCard = _key('dashboard-call-hover-card');
+    final hoverCard = _key('workbench-call-hover-card');
     expect(hoverCard, findsOneWidget);
     expect(
       find.descendant(of: hoverCard, matching: find.text('已拒绝')),
@@ -381,14 +422,14 @@ void main() {
     expect(value('mcp-rate'), '—');
     expect(value('agent-count'), '2');
     expect(hoverCard, findsNothing);
-    expect(_key('dashboard-mcp-heat-legend'), findsNothing);
-    expect(_key('dashboard-agent-heat-legend'), findsOneWidget);
+    expect(_key('workbench-mcp-heat-legend'), findsNothing);
+    expect(_key('workbench-agent-heat-legend'), findsOneWidget);
     expect(find.textContaining('10:15:13'), findsNothing);
     await mouse.removePointer();
     expect(Get.isPrepared<AgentController>(), isTrue);
-    await _tap(tester, 'dashboard-call-settings');
+    await _tap(tester, 'workbench-call-settings');
     expect(sessions.settingsTab.value, SettingsTab.ai);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(value('agent-count'), '2');
   });
 
@@ -411,8 +452,8 @@ void main() {
     expect(find.text('Last 50 per source'), findsOneWidget);
     expect(find.text('Fast'), findsOneWidget);
     expect(find.text('Slow'), findsOneWidget);
-    final agent = _key('dashboard-calls-agent');
-    final mcp = _key('dashboard-calls-mcp');
+    final agent = _key('workbench-calls-agent');
+    final mcp = _key('workbench-calls-mcp');
     expect(tester.getTopLeft(agent).dy, tester.getTopLeft(mcp).dy);
     expect(tester.getTopRight(agent).dx, tester.getTopLeft(mcp).dx);
     tester.view.physicalSize = const Size(800, 600);
@@ -427,26 +468,26 @@ void main() {
   testWidgets('空工作区可新建或导入，已有服务无历史时可聚焦快速连接', (tester) async {
     final sessions = await _mount(tester);
     expect(
-      tester.widget<AppSurfaceAction>(_key('dashboard-tab-recent')).selected,
+      tester.widget<AppSurfaceAction>(_key('workbench-tab-recent')).selected,
       isTrue,
     );
     expect(_key('welcome-recent-hosts'), findsNothing);
     expect(find.text('尚未添加服务'), findsOneWidget);
     expect(find.text('从客户端导入'), findsOneWidget);
-    await _tap(tester, 'dashboard-empty-action');
+    await _tap(tester, 'workbench-empty-action');
     expect(find.byType(HostEditDialog), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-import-services');
+    await _tap(tester, 'workbench-import-services');
     expect(sessions.activeSession?.kind, SessionKind.settings);
     expect(sessions.settingsTab.value, SettingsTab.dataMigration);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     await Get.find<HostController>().save(_ssh);
     await tester.pumpAndSettle();
-    expect(_key('dashboard-import-services'), findsNothing);
+    expect(_key('workbench-import-services'), findsNothing);
     expect(_key('welcome-recent-hosts'), findsNothing);
     expect(find.text('暂无最近连接'), findsOneWidget);
-    await _tap(tester, 'dashboard-empty-action');
+    await _tap(tester, 'workbench-empty-action');
     expect(
       tester
           .widget<shadcn.TextField>(_key('welcome-search-input'))
@@ -462,9 +503,9 @@ void main() {
 
   testWidgets('页头和主操作在宽窄窗口保持紧凑，深浅色聚焦反馈清晰', (tester) async {
     await _mount(tester);
-    final page = find.byType(DashboardPage);
+    final page = find.byType(WorkbenchPage);
     final logo = find.descendant(of: page, matching: find.byType(AppBrandIcon));
-    final heading = find.descendant(of: page, matching: find.text('仪表盘'));
+    final heading = find.descendant(of: page, matching: find.text('工作区'));
     final bar = _key('welcome-command-bar');
     final context = tester.element(page);
     final settings = Get.find<SettingsController>();
@@ -494,19 +535,19 @@ void main() {
           findsOneWidget,
         );
       }
-      final accent = AppTheme.dashboardAccent(context);
+      final accent = AppTheme.workbenchAccent(context);
       expect(
-        contrast(accent, AppTheme.dashboardPrimaryFg(context)),
+        contrast(accent, AppTheme.workbenchPrimaryFg(context)),
         greaterThanOrEqualTo(4.5),
       );
       expect(
-        contrast(accent, AppTheme.dashboardSurfaceMuted(context)),
+        contrast(accent, AppTheme.workbenchSurfaceMuted(context)),
         greaterThanOrEqualTo(4.5),
       );
       expect(
         contrast(
-          AppTheme.dashboardSecondary(context),
-          AppTheme.dashboardIconWell(context),
+          AppTheme.workbenchSecondary(context),
+          AppTheme.workbenchIconWell(context),
         ),
         greaterThanOrEqualTo(4.5),
       );
@@ -532,12 +573,12 @@ void main() {
     for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
       Get.find<SettingsController>().themeMode.value = mode;
       await tester.pumpAndSettle();
-      final ctx = tester.element(find.byType(DashboardPage));
+      final ctx = tester.element(find.byType(WorkbenchPage));
       final theme = shadcn.Theme.of(ctx);
       final bar =
           tester.widget<DecoratedBox>(_key('welcome-command-bar')).decoration
               as BoxDecoration;
-      expect(bar.color, AppTheme.dashboardCommandSurface(ctx));
+      expect(bar.color, AppTheme.workbenchCommandSurface(ctx));
       if (mode == AppThemeMode.dark) {
         expect(bar.color, isNot(theme.colorScheme.background));
         expect(bar.boxShadow, isEmpty);
@@ -557,7 +598,7 @@ void main() {
           expect(icon.size, 16);
           expect(
             icon.color,
-            host.isSsh ? AppTheme.dashboardSecondary(ctx) : marker,
+            host.isSsh ? AppTheme.workbenchSecondary(ctx) : marker,
           );
           expect(
             find.descendant(
@@ -577,7 +618,7 @@ void main() {
     final sessions = await _mount(tester);
     sessions.openSettings();
     sessions.openRecordings();
-    sessions.openDashboard();
+    sessions.openWorkbench();
     await tester.pumpAndSettle();
     for (final (modifier, key, expected) in [
       (
@@ -601,7 +642,7 @@ void main() {
       await tester.sendKeyUpEvent(modifier);
       await tester.pumpAndSettle();
       expect(sessions.activeSession?.kind, expected);
-      await _tap(tester, 'open-dashboard');
+      await _tap(tester, 'open-workbench');
     }
     await sessions.requestTabClose([
       SessionController.settingsSessionId,
@@ -609,7 +650,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(sessions.activeSessionId.value, isNull);
     expect(sessions.tabs.single.id, SessionController.recordingsSessionId);
-    expect(find.byType(DashboardPage), findsOneWidget);
+    expect(find.byType(WorkbenchPage), findsOneWidget);
   });
 
   testWidgets('首页分区和最近连接协议选项的选中与悬停区域互相留白', (tester) async {
@@ -625,7 +666,7 @@ void main() {
     await mouse.addPointer();
     addTearDown(mouse.removePointer);
     for (final (active, hover) in [
-      ('dashboard-tab-recent', 'dashboard-tab-sessions'),
+      ('workbench-tab-recent', 'workbench-tab-sessions'),
       ('welcome-filter-all', 'welcome-filter-ssh'),
     ]) {
       await mouse.moveTo(tester.getCenter(_key(hover)));
@@ -635,7 +676,7 @@ void main() {
       expect(tester.widget<AppSurfaceAction>(_key(active)).selected, isTrue);
       expect(
         right.left - left.right,
-        closeTo(AppTheme.dashboardOptionGap, 0.1),
+        closeTo(AppTheme.workbenchOptionGap, 0.1),
       );
       expect(right.height, left.height);
       expect(right.top, left.top);
@@ -649,11 +690,11 @@ void main() {
       const Session(id: 'ready', host: _ssh, phase: SessionPhase.ready),
     );
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-sessions');
-    final filter = _key('dashboard-state-ready');
+    await _tap(tester, 'workbench-tab-sessions');
+    final filter = _key('workbench-state-ready');
     final count = find.descendant(of: filter, matching: find.text('1'));
     final countBefore = tester.getRect(count);
-    await _tap(tester, 'dashboard-state-ready');
+    await _tap(tester, 'workbench-state-ready');
     expect(
       find.descendant(of: filter, matching: findAppIcon(AppIcons.x)),
       findsNothing,
@@ -671,14 +712,14 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       }
       await tester.pumpAndSettle();
-      await mouse.moveTo(tester.getCenter(_key('dashboard-state-busy')));
+      await mouse.moveTo(tester.getCenter(_key('workbench-state-busy')));
       await tester.pumpAndSettle();
-      Rect bounds(String name) => tester.getRect(_key('dashboard-state-$name'));
+      Rect bounds(String name) => tester.getRect(_key('workbench-state-$name'));
       final ready = bounds('ready');
       final busy = bounds('busy');
       final failed = bounds('failed');
       final closed = bounds('closed');
-      const gap = AppTheme.dashboardOptionGap;
+      const gap = AppTheme.workbenchOptionGap;
       expect(busy.left - ready.right, closeTo(gap, 0.01));
       if (width == 1280) {
         expect(ready.height, lessThan(32));
@@ -690,7 +731,7 @@ void main() {
         expect(nextRow.left, ready.left);
         expect(nextRow.top - ready.bottom, closeTo(gap, 0.01));
       }
-      expect(_key('dashboard-session-ready'), findsOneWidget);
+      expect(_key('workbench-session-ready'), findsOneWidget);
     }
   });
 
@@ -710,7 +751,7 @@ void main() {
       final bounds = tester.getRect(bar);
       final buttons = [
         for (final section in ['recent', 'labels', 'sessions'])
-          _key('dashboard-tab-$section'),
+          _key('workbench-tab-$section'),
       ];
       final centers = buttons.map(tester.getCenter).toList();
       for (final button in buttons) {
@@ -720,7 +761,7 @@ void main() {
         expect(buttons.map(tester.getCenter), orderedEquals(centers));
       }
     }
-    await _tap(tester, 'dashboard-empty-action');
+    await _tap(tester, 'workbench-empty-action');
     final field = tester.widget<shadcn.TextField>(_key('welcome-search-input'));
     expect(field.focusNode!.hasFocus, isTrue);
     expect(_key('welcome-search-popover'), findsOneWidget);
@@ -728,9 +769,9 @@ void main() {
     sessions.openSettings();
     await tester.pumpAndSettle();
     expect(_key('welcome-search-popover'), findsNothing);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(_key('welcome-search-popover'), findsNothing);
-    expect(_key('dashboard-empty-action'), findsOneWidget);
+    expect(_key('workbench-empty-action'), findsOneWidget);
   });
 
   testWidgets('会话统计按窗格更新，点击聚焦指定分屏，不统计工具页或中心', (tester) async {
@@ -750,17 +791,17 @@ void main() {
     sessions.openGlobalDynamicProxy();
     sessions.openRecordings();
     sessions.openGlobalPublicKeyDeploy();
-    sessions.openDashboard();
+    sessions.openWorkbench();
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-session-count')).data, '2');
-    expect(_key('dashboard-session-$first'), findsOneWidget);
-    expect(_key('dashboard-session-$second'), findsOneWidget);
+    expect(tester.widget<Text>(_key('workbench-session-count')).data, '2');
+    expect(_key('workbench-session-$first'), findsOneWidget);
+    expect(_key('workbench-session-$second'), findsOneWidget);
     expect(find.textContaining('窗格 1/2'), findsOneWidget);
-    await _tap(tester, 'dashboard-session-$first');
+    await _tap(tester, 'workbench-session-$first');
     expect(sessions.activeSessionId.value, first);
     expect(sessions.tabForSession(second!)!.selectedSessionId, first);
-    await _tap(tester, 'open-dashboard');
-    await _tap(tester, 'dashboard-state-failed');
+    await _tap(tester, 'open-workbench');
+    await _tap(tester, 'workbench-state-failed');
     expect(find.text('没有匹配的结果'), findsOneWidget);
     sessions.sessions.add(
       const Session(
@@ -772,11 +813,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-session-count')).data, '3');
-    expect(_key('dashboard-session-failure'), findsOneWidget);
-    expect(_key('dashboard-session-$second'), findsNothing);
-    await _tap(tester, 'dashboard-state-failed');
-    expect(_key('dashboard-session-$second'), findsOneWidget);
+    expect(tester.widget<Text>(_key('workbench-session-count')).data, '3');
+    expect(_key('workbench-session-failure'), findsOneWidget);
+    expect(_key('workbench-session-$second'), findsNothing);
+    await _tap(tester, 'workbench-state-failed');
+    expect(_key('workbench-session-$second'), findsOneWidget);
     expect(engine.opened, hasLength(2));
     await sessions.closeActive();
     expect(sessions.activeSessionId.value, isNull);
@@ -790,22 +831,22 @@ void main() {
     await hosts.save(_ssh);
     await hosts.save(_rdp.copyWith(tags: ['west']));
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
-    expect(tester.widget<Text>(_key('dashboard-service-count')).data, '2');
+    await _tap(tester, 'workbench-tab-labels');
+    expect(tester.widget<Text>(_key('workbench-service-count')).data, '2');
     expect(
-      tester.getTopLeft(_key('dashboard-host-desktop')).dy,
-      lessThan(tester.getTopLeft(_key('dashboard-host-db')).dy),
+      tester.getTopLeft(_key('workbench-host-desktop')).dy,
+      lessThan(tester.getTopLeft(_key('workbench-host-db')).dy),
     );
-    expect(_key('dashboard-sftp-desktop'), findsNothing);
+    expect(_key('workbench-sftp-desktop'), findsNothing);
     expect(find.text('标签列表'), findsOneWidget);
-    expect(tester.widget<Text>(_key('dashboard-label-count')).data, '1');
-    expect(_key('dashboard-all-services'), findsNothing);
+    expect(tester.widget<Text>(_key('workbench-label-count')).data, '1');
+    expect(_key('workbench-all-services'), findsNothing);
     expect(find.text('全部服务'), findsNothing);
     expect(find.byType(WelcomeProtocolFilter), findsNothing);
-    await tester.enterText(_key('dashboard-search'), 'west DB');
+    await tester.enterText(_key('workbench-search'), 'west DB');
     await tester.pumpAndSettle();
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsNothing);
     expect(hosts.searchQuery.value, isEmpty);
     const credentials = SshCredentials.password('fixture');
     final shell = await sessions.open(_ssh, credentials);
@@ -815,41 +856,41 @@ void main() {
       kind: SessionKind.fileTransfer,
     );
     await tester.pumpAndSettle();
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(
       tester
-          .widget<shadcn.TextField>(_key('dashboard-search'))
+          .widget<shadcn.TextField>(_key('workbench-search'))
           .controller!
           .text,
       'west DB',
     );
     expect(
-      tester.widget<AppSurfaceAction>(_key('dashboard-tag-west')).selected,
+      tester.widget<AppSurfaceAction>(_key('workbench-tag-west')).selected,
       isTrue,
     );
-    await _tap(tester, 'dashboard-sftp-db');
+    await _tap(tester, 'workbench-sftp-db');
     expect(sessions.activeSessionId.value, files);
-    await _tap(tester, 'open-dashboard');
-    await _tap(tester, 'dashboard-host-db');
+    await _tap(tester, 'open-workbench');
+    await _tap(tester, 'workbench-host-db');
     expect(sessions.activeSessionId.value, shell);
     expect(engine.opened, hasLength(2));
-    await _tap(tester, 'open-dashboard');
-    await tester.enterText(_key('dashboard-search'), '');
+    await _tap(tester, 'open-workbench');
+    await tester.enterText(_key('workbench-search'), '');
     await tester.pumpAndSettle();
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
     await hosts.save(_ssh.copyWith(name: 'New name'));
     await tester.pumpAndSettle();
     expect(
       find.descendant(
-        of: _key('dashboard-host-db'),
+        of: _key('workbench-host-db'),
         matching: find.text('New name'),
       ),
       findsOneWidget,
     );
     await hosts.remove(_rdp.id);
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-service-count')).data, '1');
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    expect(tester.widget<Text>(_key('workbench-service-count')).data, '1');
+    expect(_key('workbench-host-desktop'), findsNothing);
   });
 
   testWidgets('标签按配置顺序显示，多标签按服务去重，标签淡色与服务色标独立', (tester) async {
@@ -878,7 +919,7 @@ void main() {
       const Host(id: 'plain', name: 'Plain', hostname: 'plain.test'),
     ]);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
+    await _tap(tester, 'workbench-tab-labels');
     void expectCount(String key, int expected) {
       expect(
         find.descendant(of: _key(key), matching: find.text('$expected')),
@@ -886,42 +927,42 @@ void main() {
       );
     }
 
-    expect(tester.widget<Text>(_key('dashboard-label-count')).data, '6');
-    expect(_key('dashboard-all-services'), findsNothing);
-    expectCount('dashboard-tag-Prod', 2);
-    expect(_key('dashboard-tag-未使用'), findsNothing);
-    expectCount('dashboard-tag-west', 1);
-    expectCount('dashboard-color-ffdc2626', 1);
-    expectCount('dashboard-color-ff2563eb', 1);
-    expect(_key('dashboard-color-ff059669'), findsNothing);
+    expect(tester.widget<Text>(_key('workbench-label-count')).data, '6');
+    expect(_key('workbench-all-services'), findsNothing);
+    expectCount('workbench-tag-Prod', 2);
+    expect(_key('workbench-tag-未使用'), findsNothing);
+    expectCount('workbench-tag-west', 1);
+    expectCount('workbench-color-ffdc2626', 1);
+    expectCount('workbench-color-ff2563eb', 1);
+    expect(_key('workbench-color-ff059669'), findsNothing);
     _expectLabelGap(tester, 'tag-Prod', 'tag-prod');
     _expectLabelGap(tester, 'color-ffdc2626', 'color-ff2563eb');
     expect(
-      tester.widget<AppSurfaceAction>(_key('dashboard-tag-Prod')).selected,
+      tester.widget<AppSurfaceAction>(_key('workbench-tag-Prod')).selected,
       isTrue,
     );
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
-    expect(_key('dashboard-host-other'), findsNothing);
-    expect(_key('dashboard-host-plain'), findsNothing);
-    await _tap(tester, 'dashboard-tag-west');
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsNothing);
-    await _tap(tester, 'dashboard-color-ffdc2626');
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
-    expect(_key('dashboard-host-plain'), findsNothing);
-    expect(_key('dashboard-color-ff102030'), findsNothing);
-    expectCount('dashboard-color-ff56789a', 1);
-    await _tap(tester, 'dashboard-color-ff56789a');
-    expect(_key('dashboard-host-other'), findsOneWidget);
-    expect(_key('dashboard-host-db'), findsNothing);
-    await _tap(tester, 'dashboard-manage-labels');
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-other'), findsNothing);
+    expect(_key('workbench-host-plain'), findsNothing);
+    await _tap(tester, 'workbench-tag-west');
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsNothing);
+    await _tap(tester, 'workbench-color-ffdc2626');
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-plain'), findsNothing);
+    expect(_key('workbench-color-ff102030'), findsNothing);
+    expectCount('workbench-color-ff56789a', 1);
+    await _tap(tester, 'workbench-color-ff56789a');
+    expect(_key('workbench-host-other'), findsOneWidget);
+    expect(_key('workbench-host-db'), findsNothing);
+    await _tap(tester, 'workbench-manage-labels');
     expect(sessions.settingsTab.value, SettingsTab.general);
     expect(sessions.activeSession?.kind, SessionKind.settings);
-    await _tap(tester, 'open-dashboard');
-    expect(_key('dashboard-host-other'), findsOneWidget);
-    expect(_key('dashboard-host-db'), findsNothing);
+    await _tap(tester, 'open-workbench');
+    expect(_key('workbench-host-other'), findsOneWidget);
+    expect(_key('workbench-host-db'), findsNothing);
     expect(sessions.sessions, hasLength(1));
   });
 
@@ -932,46 +973,46 @@ void main() {
     await hosts.save(_ssh);
     await hosts.save(_rdp);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
-    await _tap(tester, 'dashboard-tag-west');
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    await _tap(tester, 'workbench-tab-labels');
+    await _tap(tester, 'workbench-tag-west');
+    expect(_key('workbench-host-desktop'), findsNothing);
     await hosts.save(_rdp.copyWith(tags: ['west'], colorValue: 0xFFEA580C));
     await tester.pumpAndSettle();
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
-    expect(tester.widget<Text>(_key('dashboard-service-count')).data, '2');
-    await _tap(tester, 'dashboard-color-ffea580c');
-    expect(_key('dashboard-host-db'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
+    expect(tester.widget<Text>(_key('workbench-service-count')).data, '2');
+    await _tap(tester, 'workbench-color-ffea580c');
+    expect(_key('workbench-host-db'), findsNothing);
     await hosts.save(_rdp);
     await tester.pumpAndSettle();
-    expect(_key('dashboard-color-ffea580c'), findsNothing);
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    expect(_key('workbench-color-ffea580c'), findsNothing);
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsNothing);
     settings.hostLabelCatalog.value = HostLabelCatalog(
       tags: const [HostTagMeta(name: 'west')],
       customColors: const [0xFF112233],
     );
     await hosts.save(_ssh.copyWith(tags: [' ', '\n']));
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-label-count')).data, '0');
+    expect(tester.widget<Text>(_key('workbench-label-count')).data, '0');
     expect(find.text('暂无设置标签或色标的服务'), findsOneWidget);
-    expect(_key('dashboard-search'), findsNothing);
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-desktop'), findsNothing);
-    await _tap(tester, 'dashboard-empty-action');
+    expect(_key('workbench-search'), findsNothing);
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsNothing);
+    await _tap(tester, 'workbench-empty-action');
     expect(sessions.settingsTab.value, SettingsTab.general);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     await hosts.save(_rdp.copyWith(colorValue: 0xFF112233));
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-label-count')).data, '1');
-    expect(_key('dashboard-tag-west'), findsNothing);
+    expect(tester.widget<Text>(_key('workbench-label-count')).data, '1');
+    expect(_key('workbench-tag-west'), findsNothing);
     expect(
       tester
-          .widget<AppSurfaceAction>(_key('dashboard-color-ff112233'))
+          .widget<AppSurfaceAction>(_key('workbench-color-ff112233'))
           .selected,
       isTrue,
     );
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
   });
 
   testWidgets('窄窗口标签菜单定位已选色标，可用 Esc 关闭并切回文字标签', (tester) async {
@@ -982,12 +1023,12 @@ void main() {
       _rdp.copyWith(tags: [for (var i = 0; i < 20; i++) 'Group $i']),
     ]);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
-    final list = find.byKey(const PageStorageKey('dashboard-label-list'));
-    final blue = _key('dashboard-color-ff2563eb');
+    await _tap(tester, 'workbench-tab-labels');
+    final list = find.byKey(const PageStorageKey('workbench-label-list'));
+    final blue = _key('workbench-color-ff2563eb');
     expect(find.byType(WelcomeProtocolFilter), findsNothing);
     await _openLabelPicker(tester);
-    expect(_key('dashboard-all-services'), findsNothing);
+    expect(_key('workbench-all-services'), findsNothing);
     _expectLabelGap(tester, 'tag-Group 0', 'tag-Group 1');
     expect(blue.hitTestable(), findsNothing);
     await tester.scrollUntilVisible(
@@ -996,9 +1037,9 @@ void main() {
       scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
     );
     await tester.pump();
-    await _tap(tester, 'dashboard-color-ff2563eb');
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    await _tap(tester, 'workbench-color-ff2563eb');
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsNothing);
     await _openLabelPicker(tester);
     expect(blue.hitTestable(), findsOneWidget);
     expect(tester.widget<AppSurfaceAction>(blue).selected, isTrue);
@@ -1006,17 +1047,17 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(list, findsNothing);
-    expect(_key('dashboard-host-desktop'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsNothing);
     await _openLabelPicker(tester);
     await tester.scrollUntilVisible(
-      _key('dashboard-tag-Group 0'),
+      _key('workbench-tag-Group 0'),
       -130,
       scrollable: find.descendant(of: list, matching: find.byType(Scrollable)),
     );
     await tester.pump();
-    await _tap(tester, 'dashboard-tag-Group 0');
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
+    await _tap(tester, 'workbench-tag-Group 0');
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
   });
 
   testWidgets('标签和色标独立过滤，组内搜索及清除筛选均不展示无标记服务', (tester) async {
@@ -1034,45 +1075,45 @@ void main() {
       const Host(id: 'plain', name: 'Plain', hostname: 'plain.test'),
     ]);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
-    expect(tester.widget<Text>(_key('dashboard-service-count')).data, '2');
-    expect(_key('dashboard-host-db'), findsOneWidget);
-    expect(_key('dashboard-host-both'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsNothing);
-    expect(_key('dashboard-host-plain'), findsNothing);
-    await _tap(tester, 'dashboard-color-ff2563eb');
-    expect(tester.widget<Text>(_key('dashboard-service-count')).data, '2');
-    expect(_key('dashboard-host-both'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-plain'), findsNothing);
-    await _tap(tester, 'dashboard-tab-recent');
+    await _tap(tester, 'workbench-tab-labels');
+    expect(tester.widget<Text>(_key('workbench-service-count')).data, '2');
+    expect(_key('workbench-host-db'), findsOneWidget);
+    expect(_key('workbench-host-both'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsNothing);
+    expect(_key('workbench-host-plain'), findsNothing);
+    await _tap(tester, 'workbench-color-ff2563eb');
+    expect(tester.widget<Text>(_key('workbench-service-count')).data, '2');
+    expect(_key('workbench-host-both'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-plain'), findsNothing);
+    await _tap(tester, 'workbench-tab-recent');
     expect(find.text('暂无待处理的传输任务'), findsOneWidget);
-    await _tap(tester, 'dashboard-tab-labels');
+    await _tap(tester, 'workbench-tab-labels');
     expect(
       tester
-          .widget<AppSurfaceAction>(_key('dashboard-color-ff2563eb'))
+          .widget<AppSurfaceAction>(_key('workbench-color-ff2563eb'))
           .selected,
       isTrue,
     );
-    await tester.enterText(_key('dashboard-search'), 'plain');
+    await tester.enterText(_key('workbench-search'), 'plain');
     await tester.pumpAndSettle();
     expect(find.text('没有匹配的结果'), findsOneWidget);
-    expect(_key('dashboard-host-plain'), findsNothing);
-    await _tap(tester, 'dashboard-empty-action');
+    expect(_key('workbench-host-plain'), findsNothing);
+    await _tap(tester, 'workbench-empty-action');
     expect(
       tester
-          .widget<AppSurfaceAction>(_key('dashboard-color-ff2563eb'))
+          .widget<AppSurfaceAction>(_key('workbench-color-ff2563eb'))
           .selected,
       isTrue,
     );
-    expect(_key('dashboard-host-both'), findsOneWidget);
-    expect(_key('dashboard-host-desktop'), findsOneWidget);
-    expect(_key('dashboard-host-db'), findsNothing);
-    expect(_key('dashboard-host-plain'), findsNothing);
+    expect(_key('workbench-host-both'), findsOneWidget);
+    expect(_key('workbench-host-desktop'), findsOneWidget);
+    expect(_key('workbench-host-db'), findsNothing);
+    expect(_key('workbench-host-plain'), findsNothing);
     expect(
       tester
-          .widget<shadcn.TextField>(_key('dashboard-search'))
+          .widget<shadcn.TextField>(_key('workbench-search'))
           .controller!
           .text,
       isEmpty,
@@ -1091,9 +1132,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
+    await _tap(tester, 'workbench-tab-labels');
     final indicator = find.descendant(
-      of: _key('dashboard-host-db'),
+      of: _key('workbench-host-db'),
       matching: find.byWidgetPredicate(
         (widget) => widget is Semantics && widget.properties.label == '已连接',
       ),
@@ -1106,7 +1147,7 @@ void main() {
     expect(indicator, findsOneWidget);
     expect(tester.getSize(indicator), const Size.square(6));
     final name = find.descendant(
-      of: _key('dashboard-host-db'),
+      of: _key('workbench-host-db'),
       matching: find.text(_ssh.name),
     );
     expect(tester.getTopLeft(indicator).dx - tester.getTopRight(name).dx, 6);
@@ -1130,9 +1171,9 @@ void main() {
           tags: const ['west'],
         ),
     ]);
-    await _tap(tester, 'dashboard-tab-labels');
-    final first = _key('dashboard-host-item-10');
-    final scrolled = _key('dashboard-host-item-20');
+    await _tap(tester, 'workbench-tab-labels');
+    final first = _key('workbench-host-item-10');
+    final scrolled = _key('workbench-host-item-20');
     expect(first.hitTestable(), findsOneWidget);
     await tester.drag(first, const Offset(0, -420));
     await tester.pumpAndSettle();
@@ -1140,7 +1181,7 @@ void main() {
     final previous = tester.getTopLeft(scrolled);
     sessions.openSettings();
     await tester.pumpAndSettle();
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(tester.getTopLeft(scrolled), previous);
     for (final width in [1100.0, 1280.0]) {
       tester.view.physicalSize = Size(width, 800);
@@ -1148,10 +1189,10 @@ void main() {
       expect(scrolled.hitTestable(), findsOneWidget);
       expect(tester.getTopLeft(scrolled).dy, previous.dy);
     }
-    await tester.enterText(_key('dashboard-search'), 'Server 10');
+    await tester.enterText(_key('workbench-search'), 'Server 10');
     await tester.pumpAndSettle();
     expect(first.hitTestable(), findsOneWidget);
-    final field = _key('dashboard-search');
+    final field = _key('workbench-search');
     final editable = find.descendant(
       of: field,
       matching: find.byType(EditableText),
@@ -1162,20 +1203,20 @@ void main() {
       expect(tester.widget<EditableText>(editable).focusNode.hasFocus, isTrue);
       expect(first.hitTestable(), findsOneWidget);
     }
-    await _tap(tester, 'dashboard-tab-sessions');
+    await _tap(tester, 'workbench-tab-sessions');
     expect(tester.widget<shadcn.TextField>(field).controller!.text, isEmpty);
     await tester.enterText(field, 'SFTP');
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-tab-labels');
+    await _tap(tester, 'workbench-tab-labels');
     expect(
       tester.widget<shadcn.TextField>(field).controller!.text,
       'Server 10',
     );
     expect(first.hitTestable(), findsOneWidget);
-    await tester.enterText(_key('dashboard-search'), '');
+    await tester.enterText(_key('workbench-search'), '');
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(scrolled), previous);
-    await _tap(tester, 'dashboard-tab-sessions');
+    await _tap(tester, 'workbench-tab-sessions');
     expect(tester.widget<shadcn.TextField>(field).controller!.text, 'SFTP');
   });
 
@@ -1190,7 +1231,7 @@ void main() {
       const SshCredentials.password('fixture'),
     );
     for (final forceNew in [false, true]) {
-      sessions.openDashboard();
+      sessions.openWorkbench();
       await tester.pumpAndSettle();
       await tester.enterText(_key('welcome-search-input'), _ssh.name);
       await tester.pumpAndSettle();
@@ -1216,19 +1257,19 @@ void main() {
       credentials,
       kind: SessionKind.fileTransfer,
     );
-    sessions.openDashboard();
+    sessions.openWorkbench();
     await tester.pumpAndSettle();
     await _tap(tester, 'welcome-action-local-terminal');
     final local = sessions.activeSession!;
     expect(local.kind, SessionKind.localTerminal);
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
 
     Future<void> search(String query, Set<String> expected) async {
-      await tester.enterText(_key('dashboard-search'), query);
+      await tester.enterText(_key('workbench-search'), query);
       await tester.pumpAndSettle();
       for (final id in [shell, files, local.id]) {
         expect(
-          _key('dashboard-session-$id'),
+          _key('workbench-session-$id'),
           expected.contains(id) ? findsOneWidget : findsNothing,
           reason: query,
         );
@@ -1244,7 +1285,7 @@ void main() {
       phase: SessionPhase.ready,
     );
     await tester.pumpAndSettle();
-    expect(_key('dashboard-session-${local.id}'), findsNothing);
+    expect(_key('workbench-session-${local.id}'), findsNothing);
     await search('本地 运行中', {local.id});
   });
 
@@ -1255,13 +1296,13 @@ void main() {
       const SshCredentials.password('fixture'),
       kind: SessionKind.fileTransfer,
     );
-    sessions.openDashboard();
+    sessions.openWorkbench();
     await tester.pumpAndSettle();
-    expect(_key('dashboard-sessions'), findsOneWidget);
-    final card = _key('dashboard-transfers');
+    expect(_key('workbench-sessions'), findsOneWidget);
+    final card = _key('workbench-transfers');
     expect(card, findsOneWidget);
     expect(find.text('暂无待处理的传输任务'), findsOneWidget);
-    expect(_key('dashboard-empty-action'), findsNothing);
+    expect(_key('workbench-empty-action'), findsNothing);
     expect(find.text('查看 SSH 服务'), findsNothing);
     final transfers = Get.find<TransferController>();
     TransferTask task(TransferStatus status) => TransferTask(
@@ -1286,7 +1327,7 @@ void main() {
       task(TransferStatus.cancelled),
     ]);
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '3');
+    expect(tester.widget<Text>(_key('workbench-count-transfers')).data, '3');
     expect(
       find.descendant(of: card, matching: find.text('2.0 KB/s')),
       findsOneWidget,
@@ -1324,7 +1365,7 @@ void main() {
     );
     queued.status.value = TransferStatus.cancelled;
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '2');
+    expect(tester.widget<Text>(_key('workbench-count-transfers')).data, '2');
     expect(
       find.descendant(of: card, matching: find.text('77%')),
       findsOneWidget,
@@ -1339,7 +1380,7 @@ void main() {
     );
     final transfer = find.descendant(
       of: card,
-      matching: _key('dashboard-session-$files'),
+      matching: _key('workbench-session-$files'),
     );
     expect(transfer.hitTestable(), findsOneWidget);
     await tester.tap(transfer);
@@ -1347,9 +1388,9 @@ void main() {
     expect(sessions.activeSessionId.value, files);
     running.status.value = TransferStatus.done;
     failed.status.value = TransferStatus.cancelled;
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     expect(find.text('暂无待处理的传输任务'), findsOneWidget);
-    expect(_key('dashboard-empty-action'), findsNothing);
+    expect(_key('workbench-empty-action'), findsNothing);
   });
 
   testWidgets('常驻传输卡按会话分列，不受主栏筛选影响，任务结束后只移除对应行', (tester) async {
@@ -1378,12 +1419,12 @@ void main() {
       ..bytesPerSecond.value = 1024;
     Get.find<TransferController>().tasks.assignAll([queued, failed, running]);
     await tester.pumpAndSettle();
-    await _tap(tester, 'dashboard-state-failed');
+    await _tap(tester, 'workbench-state-failed');
     expect(find.text('没有匹配的结果'), findsOneWidget);
-    final card = _key('dashboard-transfers');
+    final card = _key('workbench-transfers');
     Finder row(String id) =>
-        find.descendant(of: card, matching: _key('dashboard-session-$id'));
-    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '3');
+        find.descendant(of: card, matching: _key('workbench-session-$id'));
+    expect(tester.widget<Text>(_key('workbench-count-transfers')).data, '3');
     expect(
       find.descendant(of: row('a'), matching: find.text('排队 1')),
       findsOneWidget,
@@ -1408,14 +1449,14 @@ void main() {
       ),
       findsNothing,
     );
-    await _tap(tester, 'dashboard-tab-recent');
+    await _tap(tester, 'workbench-tab-recent');
     running.total.value = 100;
     running.transferred.value = 30;
     queued.status.value = TransferStatus.done;
     await tester.pumpAndSettle();
     expect(row('a'), findsNothing);
     expect(row('b').hitTestable(), findsOneWidget);
-    expect(tester.widget<Text>(_key('dashboard-count-transfers')).data, '2');
+    expect(tester.widget<Text>(_key('workbench-count-transfers')).data, '2');
     expect(
       tester
           .widget<shadcn.LinearProgressIndicator>(
@@ -1427,7 +1468,7 @@ void main() {
           .value,
       0.3,
     );
-    await _tap(tester, 'dashboard-tab-sessions');
+    await _tap(tester, 'workbench-tab-sessions');
     expect(find.text('没有匹配的结果'), findsOneWidget);
     expect(row('b').hitTestable(), findsOneWidget);
   });
@@ -1435,11 +1476,11 @@ void main() {
   testWidgets('工具显示全局状态，打开已有中心或设置分类时不自动启停服务', (tester) async {
     final sessions = await _mount(tester);
     final proxy = Get.find<GlobalDynamicProxyController>();
-    await _tap(tester, 'open-dashboard');
+    await _tap(tester, 'open-workbench');
     proxy.tunPhase.value = GlobalTakeoverPhase.restoreFailed;
     await tester.pumpAndSettle();
     expect(
-      find.descendant(of: _key('dashboard-proxy'), matching: find.text('待恢复')),
+      find.descendant(of: _key('workbench-proxy'), matching: find.text('待恢复')),
       findsOneWidget,
     );
     proxy.tunPhase.value = GlobalTakeoverPhase.off;
@@ -1450,10 +1491,10 @@ void main() {
       'quick-commands': SessionKind.settings,
       'playback': SessionKind.recordings,
     }.entries) {
-      await _tap(tester, 'dashboard-${entry.key}');
+      await _tap(tester, 'workbench-${entry.key}');
       expect(sessions.activeSession?.kind, entry.value);
-      await _tap(tester, 'open-dashboard');
-      expect(tester.widget<Text>(_key('dashboard-session-count')).data, '0');
+      await _tap(tester, 'open-workbench');
+      expect(tester.widget<Text>(_key('workbench-session-count')).data, '0');
     }
     expect(sessions.settingsTab.value, SettingsTab.quickCommands);
     expect(proxy.phase.value, GlobalProxyPhase.stopped);
@@ -1473,7 +1514,7 @@ void main() {
           name: 'long-host-name-for-desktop-with-many-characters-and-a-long-domain',
         ),
       ]);
-      sessions.openDashboard();
+      sessions.openWorkbench();
       await tester.pumpAndSettle();
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
@@ -1483,26 +1524,26 @@ void main() {
         tester.platformDispatcher.textScaleFactorTestValue = 1.35;
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        await _tap(tester, 'dashboard-tab-labels');
+        await _tap(tester, 'workbench-tab-labels');
         await _openLabelPicker(tester);
-        await _tap(tester, 'dashboard-tag-west');
+        await _tap(tester, 'workbench-tag-west');
         expect(
-          find.byKey(const PageStorageKey('dashboard-label-list')),
+          find.byKey(const PageStorageKey('workbench-label-list')),
           findsNothing,
         );
-        await tester.ensureVisible(_key('dashboard-host-db'));
+        await tester.ensureVisible(_key('workbench-host-db'));
         await tester.pumpAndSettle();
-        expect(_key('dashboard-host-db').hitTestable(), findsOneWidget);
-        expect(_key('dashboard-host-desktop'), findsNothing);
-        await tester.ensureVisible(_key('dashboard-playback'));
+        expect(_key('workbench-host-db').hitTestable(), findsOneWidget);
+        expect(_key('workbench-host-desktop'), findsNothing);
+        await tester.ensureVisible(_key('workbench-playback'));
         await tester.pumpAndSettle();
-        expect(_key('dashboard-playback').hitTestable(), findsOneWidget);
+        expect(_key('workbench-playback').hitTestable(), findsOneWidget);
         tester.view.physicalSize = const Size(1440, 900);
         tester.platformDispatcher.textScaleFactorTestValue = 1;
         await tester.pumpAndSettle();
-        await _tap(tester, 'dashboard-tab-labels');
-        expect(_key('dashboard-host-db').hitTestable(), findsOneWidget);
-        expect(_key('dashboard-host-desktop'), findsNothing);
+        await _tap(tester, 'workbench-tab-labels');
+        expect(_key('workbench-host-db').hitTestable(), findsOneWidget);
+        expect(_key('workbench-host-desktop'), findsNothing);
         expect(tester.takeException(), isNull);
       }
     });

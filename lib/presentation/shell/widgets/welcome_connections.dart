@@ -13,11 +13,11 @@ import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_list_row.dart';
 import '../../components/app_menu.dart';
-import '../../dashboard/dashboard_icon_well.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../hosts/host_tag_pill.dart';
 import '../../hosts/host_tooltip.dart';
 import '../../theme/app_theme.dart';
+import '../../workbench/workbench_icon_well.dart';
 import '../connect_flow.dart';
 
 /// 最近连接和标签列表共用同一套行、悬停操作和右键菜单。
@@ -87,7 +87,7 @@ class WelcomeProtocolFilter extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
     final colors = theme.colorScheme;
-    final accent = AppTheme.dashboardAccent(context);
+    final accent = AppTheme.workbenchAccent(context);
     final options = <(ServiceType?, String)>[
       (null, '全部协议'.tr),
       for (final type in ServiceType.values)
@@ -123,13 +123,13 @@ class WelcomeProtocolFilter extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
-        color: AppTheme.dashboardTrack(context),
+        color: AppTheme.workbenchTrack(context),
         borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: AppTheme.dashboardSubtleBorder(context)),
+        border: Border.all(color: AppTheme.workbenchSubtleBorder(context)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        spacing: AppTheme.dashboardOptionGap,
+        spacing: AppTheme.workbenchOptionGap,
         children: [
           for (final (type, label) in options)
             Semantics(
@@ -138,8 +138,8 @@ class WelcomeProtocolFilter extends StatelessWidget {
               child: AppSurfaceAction(
                 key: ValueKey('welcome-filter-${type?.name ?? 'all'}'),
                 selected: type == protocol,
-                selectedColor: AppTheme.dashboardSurface(context),
-                hoverColor: AppTheme.dashboardTint(context),
+                selectedColor: AppTheme.workbenchSurface(context),
+                hoverColor: AppTheme.workbenchTint(context),
                 borderRadius: BorderRadius.circular(5),
                 onTap: () => onProtocol(type),
                 child: Padding(
@@ -154,7 +154,7 @@ class WelcomeProtocolFilter extends StatelessWidget {
                       height: 4 / 3,
                       color: type == protocol
                           ? accent
-                          : AppTheme.dashboardSecondary(context),
+                          : AppTheme.workbenchSecondary(context),
                       fontWeight: type == protocol
                           ? FontWeight.w600
                           : FontWeight.w500,
@@ -220,8 +220,8 @@ class _HostRowState extends State<_HostRow> {
     final host = widget.host;
     final icon = AppIcons.forHost(host);
     final active = _hovered || _focused || _menuOpen;
-    final hover = AppTheme.dashboardTint(context);
-    final pressed = AppTheme.dashboardTint(context, selected: true);
+    final hover = AppTheme.workbenchTint(context);
+    final pressed = AppTheme.workbenchTint(context, selected: true);
 
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -235,7 +235,7 @@ class _HostRowState extends State<_HostRow> {
             key: ValueKey(
               widget.recent
                   ? 'welcome-host-${host.id}'
-                  : 'dashboard-host-${host.id}',
+                  : 'workbench-host-${host.id}',
             ),
             onPressed: () => _run('connect'),
             mouseCursor: const WidgetStatePropertyAll(SystemMouseCursors.click),
@@ -270,7 +270,7 @@ class _HostRowState extends State<_HostRow> {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: theme.typography.mono.copyWith(
-        color: AppTheme.dashboardSecondary(context),
+        color: AppTheme.workbenchSecondary(context),
         fontSize: 11,
         letterSpacing: 0.35,
         fontWeight: FontWeight.w500,
@@ -285,13 +285,13 @@ class _HostRowState extends State<_HostRow> {
             right: inset,
             top: 0,
             height: 1,
-            child: ColoredBox(color: AppTheme.dashboardRowDivider(context)),
+            child: ColoredBox(color: AppTheme.workbenchRowDivider(context)),
           ),
         Padding(
           padding: EdgeInsets.symmetric(horizontal: inset),
           child: Row(
             children: [
-              DashboardIconWell.service(
+              WorkbenchIconWell.service(
                 context,
                 icon: icon,
                 host: host,
@@ -312,9 +312,9 @@ class _HostRowState extends State<_HostRow> {
               // 最近连接的操作与协议共用一列，悬停时不挤动服务名和标签。
               SizedBox(
                 width: tiny && !widget.recent
-                    ? AppTheme.dashboardRowActionSize
-                    : 2 * AppTheme.dashboardRowActionSize +
-                          AppTheme.dashboardRowActionGap,
+                    ? AppTheme.workbenchRowActionSize
+                    : 2 * AppTheme.workbenchRowActionSize +
+                          AppTheme.workbenchRowActionGap,
                 child: active || !widget.recent
                     ? _rowActions(tiny: tiny)
                     : protocol,
@@ -330,16 +330,16 @@ class _HostRowState extends State<_HostRow> {
     final host = widget.host;
     return Row(
       mainAxisAlignment: MainAxisAlignment.end,
-      spacing: AppTheme.dashboardRowActionGap,
+      spacing: AppTheme.workbenchRowActionGap,
       children: [
         if (host.supportsSshChannels && !tiny)
           SizedBox.square(
-            dimension: AppTheme.dashboardRowActionSize,
+            dimension: AppTheme.workbenchRowActionSize,
             child: AppIconButton(
               key: ValueKey(
                 widget.recent
                     ? 'welcome-host-sftp-${host.id}'
-                    : 'dashboard-sftp-${host.id}',
+                    : 'workbench-sftp-${host.id}',
               ),
               semanticLabel: '文件传输'.tr,
               tooltip: '文件传输'.tr,
@@ -347,13 +347,13 @@ class _HostRowState extends State<_HostRow> {
               icon: AppIcon(
                 AppIcons.folderOpen,
                 size: 15,
-                color: AppTheme.dashboardAccent(context),
+                color: AppTheme.workbenchAccent(context),
               ),
               onPressed: () => _run('open-transfer'),
             ),
           ),
         SizedBox.square(
-          dimension: AppTheme.dashboardRowActionSize,
+          dimension: AppTheme.workbenchRowActionSize,
           child: AppMenuButton<String>(
             key: ValueKey('welcome-host-menu-${host.id}'),
             semanticLabel: '更多操作'.tr,
@@ -447,7 +447,7 @@ class _HostDetails extends StatelessWidget {
             style: theme.typography.mono.copyWith(
               fontSize: 11.5,
               height: 1.35,
-              color: AppTheme.dashboardSecondary(context),
+              color: AppTheme.workbenchSecondary(context),
             ),
           ),
         ],

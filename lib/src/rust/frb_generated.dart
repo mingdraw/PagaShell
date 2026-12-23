@@ -24,6 +24,7 @@ import 'api/ssh.dart';
 import 'api/ssh_keys.dart';
 import 'api/terminal.dart';
 import 'api/vnc.dart';
+import 'api/workbench.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -88,7 +89,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -919131437;
+  int get rustContentHash => -1917741928;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -825,6 +826,12 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<DesktopWorkerStarted> crateApiVncVncWorkerOpen();
+
+  Future<String> crateApiWorkbenchWorkbenchAgentHistory();
+
+  Future<void> crateApiWorkbenchWorkbenchRecordAgentCall({
+    required String record,
+  });
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_PortTable;
@@ -6065,6 +6072,66 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiVncVncWorkerOpenConstMeta =>
       const TaskConstMeta(debugName: "vnc_worker_open", argNames: []);
+
+  @override
+  Future<String> crateApiWorkbenchWorkbenchAgentHistory() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 144,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiWorkbenchWorkbenchAgentHistoryConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiWorkbenchWorkbenchAgentHistoryConstMeta =>
+      const TaskConstMeta(debugName: "workbench_agent_history", argNames: []);
+
+  @override
+  Future<void> crateApiWorkbenchWorkbenchRecordAgentCall({
+    required String record,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(record, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 145,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiWorkbenchWorkbenchRecordAgentCallConstMeta,
+        argValues: [record],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiWorkbenchWorkbenchRecordAgentCallConstMeta =>
+      const TaskConstMeta(
+        debugName: "workbench_record_agent_call",
+        argNames: ["record"],
+      );
 
   RustArcIncrementStrongCountFnType
   get rust_arc_increment_strong_count_PortTable =>

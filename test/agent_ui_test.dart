@@ -206,7 +206,7 @@ void main() {
     await closeSettingsTab(tester);
   }
 
-  testWidgets('从 Agent 面板发送消息后仪表盘自动更新，收起面板后仍保留统计', (tester) async {
+  testWidgets('从 Agent 面板发送消息后工作区自动更新，收起面板后仍保留统计', (tester) async {
     await pump(tester);
     await Get.find<AiSettingsController>().saveApi(
       format: AiApiFormat.openai,
@@ -214,7 +214,7 @@ void main() {
       defaultModel: 'test-model',
       apiKey: 'test-key',
     );
-    final count = find.byKey(const ValueKey('dashboard-agent-count'));
+    final count = find.byKey(const ValueKey('workbench-agent-count'));
     expect(tester.widget<Text>(count).data, '0');
     final toggle = find.byKey(const ValueKey('agent-toggle'));
     await tester.tap(toggle);
@@ -1741,7 +1741,7 @@ ss -lntp
     final initialRight = width(right);
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(
-      location: tester.getCenter(find.byKey(const ValueKey('open-dashboard'))),
+      location: tester.getCenter(find.byKey(const ValueKey('open-workbench'))),
     );
     addTearDown(mouse.removePointer);
     await tester.pumpAndSettle();

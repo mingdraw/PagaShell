@@ -1,4 +1,4 @@
-part of 'dashboard_page.dart';
+part of 'workbench_page.dart';
 
 enum _SessionGroup {
   ready('已连接', StatusColors.ready),
@@ -39,12 +39,12 @@ class _SessionOverview extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
         border: Border(
-          bottom: BorderSide(color: AppTheme.dashboardRowDivider(context)),
+          bottom: BorderSide(color: AppTheme.workbenchRowDivider(context)),
         ),
       ),
       child: Wrap(
-        spacing: AppTheme.dashboardOptionGap,
-        runSpacing: AppTheme.dashboardOptionGap,
+        spacing: AppTheme.workbenchOptionGap,
+        runSpacing: AppTheme.workbenchOptionGap,
         children: [
           for (final group in _SessionGroup.values)
             _filter(context, group, counts[group] ?? 0),
@@ -55,19 +55,19 @@ class _SessionOverview extends StatelessWidget {
 
   Widget _filter(BuildContext context, _SessionGroup group, int count) {
     final active = selected == group;
-    final accent = AppTheme.dashboardAccent(context);
-    final foreground = active ? accent : AppTheme.dashboardSecondary(context);
+    final accent = AppTheme.workbenchAccent(context);
+    final foreground = active ? accent : AppTheme.workbenchSecondary(context);
     final radius = BorderRadius.circular(6);
     return Semantics(
-      key: ValueKey('dashboard-state-${group.name}'),
+      key: ValueKey('workbench-state-${group.name}'),
       selected: active,
       button: true,
       onTapHint: active ? '清除筛选'.tr : null,
       child: AppSurfaceAction(
         onTap: () => onSelect(group),
         selected: active,
-        selectedColor: AppTheme.dashboardTint(context, selected: true),
-        hoverColor: AppTheme.dashboardTint(context),
+        selectedColor: AppTheme.workbenchTint(context, selected: true),
+        hoverColor: AppTheme.workbenchTint(context),
         borderRadius: radius,
         child: Container(
           decoration: BoxDecoration(

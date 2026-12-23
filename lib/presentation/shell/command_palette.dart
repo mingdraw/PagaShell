@@ -235,11 +235,11 @@ class _CommandPaletteState extends State<_CommandPalette> {
           ),
         if (sessionController != null)
           _ActionPaletteEntry(
-            id: 'open-dashboard',
-            icon: AppIcons.dashboard,
-            title: '仪表盘'.tr,
-            keywords: 'dashboard home overview 仪表盘 首页 概览 工作区',
-            onRun: (_) => sessionController.openDashboard(),
+            id: 'open-workbench',
+            icon: AppIcons.workbench,
+            title: '工作区'.tr,
+            keywords: 'workbench home overview 工作区 工作區 首页 概览',
+            onRun: (_) => sessionController.openWorkbench(),
           ),
         _ActionPaletteEntry(
           id: 'open-settings',

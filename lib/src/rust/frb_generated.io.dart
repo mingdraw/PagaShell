@@ -24,6 +24,7 @@ import 'api/ssh.dart';
 import 'api/ssh_keys.dart';
 import 'api/terminal.dart';
 import 'api/vnc.dart';
+import 'api/workbench.dart';
 
 import 'dart:async';
 import 'dart:convert';

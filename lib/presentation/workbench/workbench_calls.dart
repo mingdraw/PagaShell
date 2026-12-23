@@ -1,4 +1,4 @@
-part of 'dashboard_page.dart';
+part of 'workbench_page.dart';
 
 class _CallsPanel extends StatelessWidget {
   const _CallsPanel();
@@ -6,16 +6,16 @@ class _CallsPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final calls = Get.find<CallStatistics>();
-    final secondary = AppTheme.dashboardSecondary(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     return _Panel(
-      key: const ValueKey('dashboard-calls'),
+      key: const ValueKey('workbench-calls'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
             decoration: _panelHeaderDecoration(context),
             constraints: const BoxConstraints(
-              minHeight: AppTheme.dashboardSectionHeight,
+              minHeight: AppTheme.workbenchSectionHeight,
             ),
             padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),
             child: Row(
@@ -38,7 +38,7 @@ class _CallsPanel extends StatelessWidget {
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 280),
                             child: Text(
-                              '每格表示一次调用，最新的在右侧。成功调用按耗时分级着色，红与黄分别表示失败与取消或拒绝。成功率和平均耗时包含所有结果。记录仅保留在内存中。'
+                              '每格表示一次调用，最新的在右侧。成功调用按耗时分级着色，红色表示失败，黄色表示取消或拒绝。成功率和平均耗时包含所有结果。Agent 和 MCP 各保留最近 50 次调用，日志保存在本机 PagaShell/logs 目录。'
                                   .tr,
                             ),
                           ),
@@ -66,7 +66,7 @@ class _CallsPanel extends StatelessWidget {
                   ),
                 ),
                 AppIconButton.ghost(
-                  key: const ValueKey('dashboard-call-settings'),
+                  key: const ValueKey('workbench-call-settings'),
                   semanticLabel: 'AI 设置'.tr,
                   tooltip: 'AI 设置'.tr,
                   icon: AppIcon(AppIcons.settings2, size: 16, color: secondary),
@@ -82,7 +82,7 @@ class _CallsPanel extends StatelessWidget {
               final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
               final horizontal = size.maxWidth >= 500 * math.max(1, scale);
               final line = BorderSide(
-                color: AppTheme.dashboardSubtleBorder(context),
+                color: AppTheme.workbenchSubtleBorder(context),
               );
               return Obx(() {
                 final agent = calls.agent;
@@ -158,15 +158,15 @@ class _CallSeries extends StatelessWidget {
   Widget build(BuildContext context) {
     final source = agent ? 'agent' : 'mcp';
     final accent = agent
-        ? AppTheme.dashboardAccent(context)
-        : AppTheme.dashboardToolIndigo(context);
-    final secondary = AppTheme.dashboardSecondary(context);
+        ? AppTheme.workbenchAccent(context)
+        : AppTheme.workbenchToolIndigo(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     final count = summary.samples.length;
     final average = summary.averageMs;
     final rate = count == 0 ? null : summary.success * 100 / count;
     final rateColor = switch (rate) {
       final value? when value < 70 => AppTheme.menuDanger(context),
-      final value? when value < 90 => AppTheme.dashboardPending(context),
+      final value? when value < 90 => AppTheme.workbenchPending(context),
       _ => null,
     };
     final metrics = [
@@ -175,7 +175,7 @@ class _CallSeries extends StatelessWidget {
       ('duration', '平均耗时'.tr, average == null ? '—' : _latency(average)),
     ];
     return Padding(
-      key: ValueKey('dashboard-calls-$source'),
+      key: ValueKey('workbench-calls-$source'),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: DefaultTextStyle.merge(
         style: const TextStyle(
@@ -189,7 +189,7 @@ class _CallSeries extends StatelessWidget {
             Row(
               spacing: 8,
               children: [
-                DashboardIconWell(
+                WorkbenchIconWell(
                   icon: agent ? AppIcons.bot : AppIcons.compose,
                   color: accent,
                   tinted: true,
@@ -214,7 +214,7 @@ class _CallSeries extends StatelessWidget {
                         _Count(
                           0,
                           highlight: false,
-                          textKey: ValueKey('dashboard-$source-count'),
+                          textKey: ValueKey('workbench-$source-count'),
                         )
                       else if (count > 0)
                         Container(
@@ -223,10 +223,10 @@ class _CallSeries extends StatelessWidget {
                             vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: AppTheme.dashboardSurfaceMuted(context),
+                            color: AppTheme.workbenchSurfaceMuted(context),
                             borderRadius: BorderRadius.circular(99),
                             border: Border.all(
-                              color: AppTheme.dashboardSubtleBorder(context),
+                              color: AppTheme.workbenchSubtleBorder(context),
                             ),
                           ),
                           child: Text(
@@ -261,7 +261,7 @@ class _CallSeries extends StatelessWidget {
                             fit: BoxFit.scaleDown,
                             child: Text(
                               value,
-                              key: ValueKey('dashboard-$source-$key'),
+                              key: ValueKey('workbench-$source-$key'),
                               style: TextStyle(
                                 fontSize: 18,
                                 fontWeight: FontWeight.w600,
@@ -283,7 +283,7 @@ class _CallSeries extends StatelessWidget {
                 ],
               ),
               _CallTracker(
-                key: ValueKey('dashboard-$source-chart'),
+                key: ValueKey('workbench-$source-chart'),
                 source: source,
                 summary: summary,
                 accent: accent,
@@ -378,7 +378,7 @@ class _CallTrackerState extends State<_CallTracker> {
       anchor: shadcn.LinkedAnchor(this),
       anchorAlignment: Alignment(normalizedX, -1.0),
       alignment: Alignment.bottomCenter,
-      offset: const Offset(0, -AppTheme.dashboardTrackerHoverGap),
+      offset: const Offset(0, -AppTheme.workbenchTrackerHoverGap),
       showDuration: Duration.zero,
       dismissDuration: Duration.zero,
     );
@@ -442,7 +442,7 @@ class _CallTrackerState extends State<_CallTracker> {
           return;
         }
         final sample = widget.summary.samples[current];
-        final heatRamp = AppTheme.dashboardHeatRamp(context, widget.accent);
+        final heatRamp = AppTheme.workbenchHeatRamp(context, widget.accent);
         notifier.value = _HoveredCall(
           sample: sample,
           color: _sampleColor(sample, widget.summary, widget.accent, heatRamp),
@@ -462,9 +462,9 @@ class _CallTrackerState extends State<_CallTracker> {
   Widget build(BuildContext context) {
     final summary = widget.summary;
     final samples = summary.samples;
-    final heatRamp = AppTheme.dashboardHeatRamp(context, widget.accent);
-    final emptyColor = AppTheme.dashboardTrackerEmpty(context);
-    final secondary = AppTheme.dashboardSecondary(context);
+    final heatRamp = AppTheme.workbenchHeatRamp(context, widget.accent);
+    final emptyColor = AppTheme.workbenchTrackerEmpty(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     final hovered = _hoveredIndex;
     final activeHover = hovered == null || hovered >= samples.length
         ? null
@@ -481,18 +481,18 @@ class _CallTrackerState extends State<_CallTracker> {
               onHover: (event) => _inspect(event, size.maxWidth, heatRamp),
               onExit: (_) => _clearHover(),
               child: Container(
-                height: AppTheme.dashboardTrackerHeight,
+                height: AppTheme.workbenchTrackerHeight,
                 decoration: BoxDecoration(
-                  color: AppTheme.dashboardSurfaceMuted(context),
+                  color: AppTheme.workbenchSurfaceMuted(context),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
-                    color: AppTheme.dashboardSubtleBorder(context),
+                    color: AppTheme.workbenchSubtleBorder(context),
                   ),
                 ),
                 child: CustomPaint(
                   size: const Size(
                     double.infinity,
-                    AppTheme.dashboardTrackerHeight,
+                    AppTheme.workbenchTrackerHeight,
                   ),
                   painter: _HeatmapTrackerPainter(
                     summary: summary,
@@ -538,7 +538,7 @@ class _CallTrackerState extends State<_CallTracker> {
                     ),
                     if (summary.success > 0)
                       Row(
-                        key: ValueKey('dashboard-${widget.source}-heat-legend'),
+                        key: ValueKey('workbench-${widget.source}-heat-legend'),
                         mainAxisSize: MainAxisSize.min,
                         spacing: 4,
                         children: [
@@ -600,13 +600,13 @@ class _CallHoverCard extends StatelessWidget {
     final theme = shadcn.Theme.of(context);
     final sample = hovered.sample;
     return Container(
-      key: const ValueKey('dashboard-call-hover-card'),
+      key: const ValueKey('workbench-call-hover-card'),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
-        color: AppTheme.dashboardHoverCard(context),
+        color: AppTheme.workbenchHoverCard(context),
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: AppTheme.dashboardBorder(context)),
-        boxShadow: AppTheme.dashboardPopoverShadow(context),
+        border: Border.all(color: AppTheme.workbenchBorder(context)),
+        boxShadow: AppTheme.workbenchPopoverShadow(context),
       ),
       child: DefaultTextStyle.merge(
         style: TextStyle(
@@ -652,7 +652,7 @@ class _CallHoverCard extends StatelessWidget {
                 _clock(sample.timestamp),
                 style: TextStyle(
                   fontSize: 11,
-                  color: AppTheme.dashboardSecondary(context),
+                  color: AppTheme.workbenchSecondary(context),
                 ),
               ),
             ],

@@ -1,4 +1,4 @@
-part of 'dashboard_page.dart';
+part of 'workbench_page.dart';
 
 sealed class _LabelEntry {
   const _LabelEntry();
@@ -128,11 +128,11 @@ class _LabelBrowser extends StatelessWidget {
       1.0,
       MediaQuery.textScalerOf(context).scale(13) / 13,
     );
-    final slots = selected.count.clamp(3, AppTheme.dashboardVisibleRows - 1);
+    final slots = selected.count.clamp(3, AppTheme.workbenchVisibleRows - 1);
     return LayoutBuilder(
       builder: (context, size) {
         final split =
-            size.maxWidth >= AppTheme.dashboardLabelBreakpoint * scale;
+            size.maxWidth >= AppTheme.workbenchLabelBreakpoint * scale;
         final details = ValueListenableBuilder(
           valueListenable: search,
           builder: (context, value, _) {
@@ -172,7 +172,7 @@ class _LabelBrowser extends StatelessWidget {
             );
           },
         );
-        final header = AppTheme.dashboardLabelHeaderHeight * scale;
+        final header = AppTheme.workbenchLabelHeaderHeight * scale;
         final listHeight = split
             ? directory.rows.length * _LabelList.rowExtent(context) +
                   _LabelList.inset.vertical
@@ -182,7 +182,7 @@ class _LabelBrowser extends StatelessWidget {
             rowHeight * slots + header,
             math.min(
               listHeight,
-              rowHeight * (AppTheme.dashboardVisibleRows - 1) + header,
+              rowHeight * (AppTheme.workbenchVisibleRows - 1) + header,
             ),
           ),
           child: Row(
@@ -190,12 +190,12 @@ class _LabelBrowser extends StatelessWidget {
             children: [
               if (split)
                 Container(
-                  width: AppTheme.dashboardLabelWidth * scale,
+                  width: AppTheme.workbenchLabelWidth * scale,
                   decoration: BoxDecoration(
-                    color: AppTheme.dashboardSurfaceMuted(context),
+                    color: AppTheme.workbenchSurfaceMuted(context),
                     border: Border(
                       right: BorderSide(
-                        color: AppTheme.dashboardSubtleBorder(context),
+                        color: AppTheme.workbenchSubtleBorder(context),
                       ),
                     ),
                   ),
@@ -236,7 +236,7 @@ class _LabelBrowser extends StatelessWidget {
           const SizedBox(width: 7),
           Text(
             '$matches',
-            key: const ValueKey('dashboard-service-count'),
+            key: const ValueKey('workbench-service-count'),
             style: TextStyle(color: colors.mutedForeground, fontSize: 12),
           ),
           if (picker) ...[
@@ -247,11 +247,11 @@ class _LabelBrowser extends StatelessWidget {
       ),
     );
     return Container(
-      height: AppTheme.dashboardLabelHeaderHeight * scale,
+      height: AppTheme.workbenchLabelHeaderHeight * scale,
       padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
         border: Border(
-          bottom: BorderSide(color: AppTheme.dashboardRowDivider(context)),
+          bottom: BorderSide(color: AppTheme.workbenchRowDivider(context)),
         ),
       ),
       child: Row(
@@ -262,7 +262,7 @@ class _LabelBrowser extends StatelessWidget {
               child: picker
                   ? Builder(
                       builder: (anchor) => AppSurfaceAction(
-                        key: const ValueKey('dashboard-label-picker'),
+                        key: const ValueKey('workbench-label-picker'),
                         onTap: () => _showPicker(anchor, selected),
                         borderRadius: BorderRadius.circular(7),
                         child: title,
@@ -273,7 +273,7 @@ class _LabelBrowser extends StatelessWidget {
           ),
           const SizedBox(width: 6),
           AppIconButton(
-            key: const ValueKey('dashboard-manage-labels'),
+            key: const ValueKey('workbench-manage-labels'),
             tooltip: '管理标签与色标'.tr,
             semanticLabel: '管理标签与色标'.tr,
             icon: AppIcon(
@@ -345,7 +345,7 @@ class _LabelList extends StatelessWidget {
   final ValueChanged<String> onSelect;
   final ScrollController? controller;
 
-  static const _halfGap = AppTheme.dashboardOptionGap / 2;
+  static const _halfGap = AppTheme.workbenchOptionGap / 2;
   static const inset = EdgeInsets.symmetric(
     horizontal: 7,
     vertical: 7 - _halfGap,
@@ -353,7 +353,7 @@ class _LabelList extends StatelessWidget {
   // 行距算在滚动步长里，保留选项原有点击高度和弹层的整行定位。
   static double rowExtent(BuildContext context) =>
       math.max(32, MediaQuery.textScalerOf(context).scale(13) * 1.35 + 14) +
-      AppTheme.dashboardOptionGap;
+      AppTheme.workbenchOptionGap;
 
   @override
   Widget build(BuildContext context) {
@@ -361,7 +361,7 @@ class _LabelList extends StatelessWidget {
     return Padding(
       padding: inset,
       child: ListView.builder(
-        key: const PageStorageKey('dashboard-label-list'),
+        key: const PageStorageKey('workbench-label-list'),
         controller: controller,
         primary: false,
         padding: EdgeInsets.zero,
@@ -393,7 +393,7 @@ class _LabelList extends StatelessWidget {
 
   Widget _item(BuildContext context, _LabelGroup group) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final accent = AppTheme.dashboardAccent(context);
+    final accent = AppTheme.workbenchAccent(context);
     final active = selected.id == group.id;
     return Semantics(
       button: true,
@@ -401,10 +401,10 @@ class _LabelList extends StatelessWidget {
       child: shadcn.Tooltip(
         tooltip: (_) => shadcn.TooltipContainer(child: Text(group.title)),
         child: AppSurfaceAction(
-          key: ValueKey('dashboard-${group.id}'),
+          key: ValueKey('workbench-${group.id}'),
           selected: active,
-          selectedColor: AppTheme.dashboardTint(context, selected: true),
-          hoverColor: AppTheme.dashboardTint(context),
+          selectedColor: AppTheme.workbenchTint(context, selected: true),
+          hoverColor: AppTheme.workbenchTint(context),
           borderRadius: BorderRadius.circular(6),
           onTap: () => onSelect(group.id),
           child: Padding(
@@ -431,7 +431,7 @@ class _LabelList extends StatelessWidget {
                   style: TextStyle(
                     color: active
                         ? accent
-                        : AppTheme.dashboardSecondary(context),
+                        : AppTheme.workbenchSecondary(context),
                     fontSize: 11.5,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),

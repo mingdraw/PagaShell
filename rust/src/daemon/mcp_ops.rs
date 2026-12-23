@@ -12,7 +12,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Map, Value};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{
@@ -27,6 +27,8 @@ use crate::api::{
         ssh_session_is_alive,
     },
 };
+
+use crate::call_log::{scrub_text, CallLog, LIMIT};
 
 use super::{
     ipc_server::DaemonHub,
@@ -54,7 +56,13 @@ use super::{
     state::{DaemonState, SyncedHost, SyncedUiSession},
 };
 
-const MAX_AUDIT_ENTRIES: usize = 50;
+pub(crate) struct McpInvocation {
+    pub scope: &'static str,
+    pub tool: String,
+    pub target: Option<String>,
+    pub arguments: Value,
+    pub started: Instant,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,7 +128,7 @@ pub(crate) struct OpsMcpManager {
     runtime: RwLock<OpsRuntime>,
     code_generation: AtomicU64,
     code_cache: Arc<RemoteCodeCache>,
-    audit_logs: Mutex<VecDeque<McpAuditEntry>>,
+    audit_logs: OnceCell<Mutex<VecDeque<McpAuditEntry>>>,
     daemon_sessions: Mutex<HashMap<String, DaemonSshSession>>,
     host_catalog: std::sync::Mutex<Option<CachedHostCatalog>>,
     next_session_seq: AtomicU64,
@@ -166,7 +174,7 @@ impl OpsMcpManager {
             runtime: RwLock::new(OpsRuntime::default()),
             code_generation: AtomicU64::new(0),
             code_cache: RemoteCodeCache::new(),
-            audit_logs: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
+            audit_logs: OnceCell::new(),
             daemon_sessions: Mutex::new(HashMap::new()),
             host_catalog: std::sync::Mutex::new(None),
             next_session_seq: AtomicU64::new(1),
@@ -223,8 +231,28 @@ impl OpsMcpManager {
         self.status_snapshot().await
     }
 
+    async fn audit_logs(&self) -> &Mutex<VecDeque<McpAuditEntry>> {
+        self.audit_logs
+            .get_or_init(|| async {
+                let entries =
+                    tokio::task::spawn_blocking(|| CallLog::Mcp.recent::<McpAuditEntry>())
+                        .await
+                        .unwrap_or_default();
+                Mutex::new(entries.into())
+            })
+            .await
+    }
+
     pub(crate) async fn clear_audit(&self) -> Value {
-        self.audit_logs.lock().await.clear();
+        {
+            let mut logs = self.audit_logs().await.lock().await;
+            if matches!(
+                tokio::task::spawn_blocking(|| CallLog::Mcp.clear()).await,
+                Ok(Ok(()))
+            ) {
+                logs.clear();
+            }
+        }
         let snap = self.status_snapshot().await;
         if let Some(hub) = self.hub() {
             hub.send_event_to_ui("mcp.state", snap.clone()).await;
@@ -234,7 +262,14 @@ impl OpsMcpManager {
 
     pub(crate) async fn status_snapshot(&self) -> Value {
         let rt = self.runtime.read().await;
-        let audits: Vec<McpAuditEntry> = self.audit_logs.lock().await.iter().cloned().collect();
+        let audits: Vec<McpAuditEntry> = self
+            .audit_logs()
+            .await
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
         json!({
             "transport": "stdio",
             "accessMode": rt.access_mode,
@@ -283,32 +318,55 @@ impl OpsMcpManager {
             .remove(&id);
     }
 
-    async fn record_audit(
+    pub(crate) async fn record_audit(
         &self,
-        tool_name: String,
-        target: Option<String>,
-        status: &str,
-        duration_ms: u64,
-        summary: String,
+        call: McpInvocation,
+        result: &McpToolResult,
+        override_status: Option<&'static str>,
+        note: Option<String>,
     ) {
+        let duration_ms = call.started.elapsed().as_millis() as u64;
+        let status = override_status.unwrap_or(if result.is_error { "error" } else { "success" });
+        let summary = note
+            .as_deref()
+            .unwrap_or(if result.is_error { &result.text } else { "ok" });
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let entry = McpAuditEntry {
             timestamp_ms: now_ms,
-            tool_name,
-            target: target.map(|t| scrub_agent_output(&t)),
+            tool_name: truncate_tool_output(&scrub_text(&call.tool), 256),
+            target: call
+                .target
+                .map(|t| truncate_tool_output(&scrub_text(&t), 512)),
             status: status.to_owned(),
             duration_ms,
-            summary: scrub_agent_output(&truncate_tool_output(&summary, 160)),
+            summary: truncate_tool_output(&scrub_text(summary), 160),
         };
         {
-            let mut logs = self.audit_logs.lock().await;
+            // Serialize initial load, appends and clear. The full transcript
+            // never travels over the UI event channel.
+            let mut logs = self.audit_logs().await.lock().await;
+            let audit = serde_json::to_value(&entry).unwrap_or_default();
+            let response = result.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                CallLog::Mcp.append(
+                    audit,
+                    json!({
+                        "scope": call.scope,
+                        "request": { "name": call.tool, "arguments": call.arguments },
+                        "response": {
+                            "isError": response.is_error,
+                            "text": response.text,
+                            "structuredContent": response.structured_content,
+                        }
+                    }),
+                )
+            })
+            .await;
             logs.push_front(entry.clone());
-            while logs.len() > MAX_AUDIT_ENTRIES {
-                logs.pop_back();
-            }
+            logs.truncate(LIMIT);
         }
         if let Some(hub) = self.hub() {
             hub.send_event_to_ui("mcp.audit", serde_json::to_value(entry).unwrap_or_default())
@@ -628,10 +686,7 @@ impl OpsMcpManager {
     ) -> McpToolResult {
         let started = Instant::now();
 
-        let args_map = match arguments {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        };
+        let args_map = arguments.as_object().cloned().unwrap_or_default();
 
         let finish = |mgr: Arc<Self>,
                       tool: String,
@@ -639,20 +694,17 @@ impl OpsMcpManager {
                       res: McpToolResult,
                       override_status: Option<&'static str>,
                       note: Option<String>| async move {
-            let status = override_status.unwrap_or(if res.is_error { "error" } else { "success" });
-            let summary = note.unwrap_or_else(|| {
-                if res.is_error {
-                    res.text.clone()
-                } else {
-                    "ok".into()
-                }
-            });
             mgr.record_audit(
-                tool,
-                target,
-                status,
-                started.elapsed().as_millis() as u64,
-                summary,
+                McpInvocation {
+                    scope: "operations",
+                    tool,
+                    target,
+                    arguments,
+                    started,
+                },
+                &res,
+                override_status,
+                note,
             )
             .await;
             res
@@ -710,10 +762,9 @@ impl OpsMcpManager {
                 }
             };
 
-            match target {
+            let (label, res, ui_denied) = match target {
                 ResolvedSessionTarget::Ui { session_id, label } => {
-                    let target_label = Some(label);
-                    let res = self
+                    let (res, denied) = self
                         .forward_to_ui(
                             &name,
                             Value::Object(args_map),
@@ -721,15 +772,9 @@ impl OpsMcpManager {
                             client_session,
                         )
                         .await;
-                    let note = Some(if res.is_error {
-                        "remote code operation failed".into()
-                    } else {
-                        "ok".into()
-                    });
-                    return finish(self.clone(), name, target_label, res, None, note).await;
+                    (label, res, denied)
                 }
                 ResolvedSessionTarget::Daemon { session, label } => {
-                    let target_label = Some(label);
                     let (exec_id, exec_cancel) = self.register_cancel().await;
                     let (combined_cancel, _watch_guard) =
                         link_client_cancel(&exec_cancel, client_session.as_deref());
@@ -745,54 +790,52 @@ impl OpsMcpManager {
                     .await;
                     self.unregister_cancel(exec_id).await;
 
-                    if generation != self.code_generation.load(Ordering::Acquire)
+                    let val = if generation != self.code_generation.load(Ordering::Acquire)
                         || !self.runtime.read().await.remote_code_enabled
                         || (remote_code_tool_writes(&name)
                             && self.runtime.read().await.access_mode == "readOnly")
                         || client_session.as_ref().is_some_and(|s| !s.is_active())
                     {
-                        let denied_data = json!({
+                        json!({
                             "session_id": session.session_id,
                             "error": "disabled_or_disconnected",
-                        });
-                        return finish(
-                            self.clone(),
-                            name,
-                            target_label,
-                            McpToolResult {
-                                text: denied_data.to_string(),
-                                is_error: true,
-                                structured_content: Some(denied_data),
-                            },
-                            Some("denied"),
-                            Some("remote code operation failed".into()),
-                        )
-                        .await;
-                    }
+                        })
+                    } else {
+                        Value::Object(data)
+                    };
 
-                    let val = Value::Object(data);
                     let failed = val.get("error").is_some()
                         || val.get("completionKnown") == Some(&Value::Bool(false));
-                    let override_st = if val.get("error").and_then(Value::as_str)
-                        == Some("disabled_or_disconnected")
-                    {
-                        Some("denied")
-                    } else {
-                        None
-                    };
                     let res = McpToolResult {
                         text: val.to_string(),
                         is_error: failed,
                         structured_content: Some(val),
                     };
-                    let note = Some(if failed {
-                        "remote code operation failed".into()
-                    } else {
-                        "ok".into()
-                    });
-                    return finish(self.clone(), name, target_label, res, override_st, note).await;
+                    (label, res, false)
                 }
-            }
+            };
+            let denied = ui_denied
+                || (res.is_error
+                    && res
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(remote_code_denied));
+            let note = if denied {
+                "remote code operation denied"
+            } else if res.is_error {
+                "remote code operation failed"
+            } else {
+                "ok"
+            };
+            return finish(
+                self.clone(),
+                name,
+                Some(label),
+                res,
+                denied.then_some("denied"),
+                Some(note.into()),
+            )
+            .await;
         }
 
         // Standard 16 Ops tools
@@ -951,7 +994,7 @@ impl OpsMcpManager {
             ResolvedSessionTarget::Ui { session_id, label } => {
                 let mut forwarded_args = args_map;
                 forwarded_args.insert("session_id".into(), Value::String(session_id.clone()));
-                let r = self
+                let (r, denied) = self
                     .forward_to_ui(
                         &name,
                         Value::Object(forwarded_args),
@@ -959,7 +1002,7 @@ impl OpsMcpManager {
                         client_session,
                     )
                     .await;
-                (Some(label), r, None, None)
+                (Some(label), r, None, denied.then_some("denied"))
             }
             ResolvedSessionTarget::Daemon { session, label } => {
                 let (exec_id, exec_cancel) = self.register_cancel().await;
@@ -1317,13 +1360,19 @@ impl OpsMcpManager {
         mut arguments: Value,
         session_id: Option<String>,
         client_session: Option<Arc<McpSessionHandle>>,
-    ) -> McpToolResult {
+    ) -> (McpToolResult, bool) {
+        let failed = |text: &str| {
+            (
+                McpToolResult {
+                    text: text.into(),
+                    is_error: true,
+                    structured_content: None,
+                },
+                false,
+            )
+        };
         if client_session.as_ref().is_some_and(|s| !s.is_active()) {
-            return McpToolResult {
-                text: "MCP session closed.".into(),
-                is_error: true,
-                structured_content: None,
-            };
+            return failed("MCP session closed.");
         }
         if let (Some(sid), Some(obj)) = (session_id, arguments.as_object_mut()) {
             let has_sid = obj
@@ -1335,11 +1384,7 @@ impl OpsMcpManager {
             }
         }
         let Some(hub) = self.hub() else {
-            return McpToolResult {
-                text: "Daemon unavailable.".into(),
-                is_error: true,
-                structured_content: None,
-            };
+            return failed("Daemon unavailable.");
         };
         let timeout_secs = arguments
             .get("timeout_secs")
@@ -1359,33 +1404,30 @@ impl OpsMcpManager {
             tokio::select! {
                 biased;
                 _ = cs_tok.cancelled() => {
-                    return McpToolResult {
-                        text: "MCP session closed.".into(),
-                        is_error: true,
-                        structured_content: None,
-                    };
+                    return failed("MCP session closed.");
                 }
                 res = call_fut => res,
             }
         } else {
             call_fut.await
         };
-        match outcome {
-            Ok(val) => McpToolResult {
-                text: val
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                is_error: val.get("isError") == Some(&Value::Bool(true)),
-                structured_content: val.get("structuredContent").cloned(),
-            },
-            Err(_) => McpToolResult {
-                text: "Interactive UI session is unavailable. Call connect_host to open a daemon SSH session instead.".into(),
-                is_error: true,
-                structured_content: None,
-            },
-        }
+        let Ok(val) = outcome else {
+            return failed("Interactive UI session is unavailable. Call connect_host to open a daemon SSH session instead.");
+        };
+        // Only the private UI callback distinguishes policy denials from other MCP errors.
+        // Older UIs omit auditStatus. Never infer it from untrusted tool output.
+        let is_error = val.get("isError") == Some(&Value::Bool(true));
+        let denied = is_error && val.get("auditStatus").and_then(Value::as_str) == Some("denied");
+        let result = McpToolResult {
+            text: val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            is_error,
+            structured_content: val.get("structuredContent").cloned(),
+        };
+        (result, denied)
     }
 
     async fn execute_ops_on_daemon_session(
@@ -1978,7 +2020,7 @@ impl OpsMcpManager {
                     structured_content: None,
                 },
                 Some("sensitive content blocked".into()),
-                None,
+                Some("denied"),
             );
         }
 
@@ -2423,6 +2465,41 @@ fn format_remote_file_page(
     Value::Object(map)
 }
 
+fn remote_code_denied(data: &Value) -> bool {
+    let blocked = |code: &Value| {
+        matches!(
+            code.as_str(),
+            Some(
+                "disabled_or_disconnected"
+                    | "invalid_or_protected_path"
+                    | "invalid_or_protected_root"
+                    | "invalid_command_or_credentials"
+                    | "sensitive"
+            )
+        )
+    };
+    if data["error"] != "some_files_unavailable" {
+        return blocked(&data["error"]);
+    }
+    let Some(files) = data["files"].as_array() else {
+        return false;
+    };
+    // A genuine error in any item takes precedence over a policy denial.
+    let mut denied = false;
+    for file in files {
+        if !file.is_object() {
+            return false;
+        }
+        if let Some(code) = file.get("error") {
+            if !blocked(code) {
+                return false;
+            }
+            denied = true;
+        }
+    }
+    denied
+}
+
 fn map_remote_file_err(err: &anyhow::Error) -> &'static str {
     match err.to_string().lines().next().unwrap_or("") {
         "FILE_CONFLICT" => "conflict",
@@ -2466,7 +2543,7 @@ fn file_error_result(
             structured_content: None,
         },
         Some(format!("{code}: {path}")),
-        None,
+        (code == "sensitive").then_some("denied"),
     )
 }
 
@@ -2812,7 +2889,7 @@ mod tests {
         assert_eq!(snap2["auditLogs"][0]["status"], "denied");
 
         // forward_to_ui injects resolved UI session_id even when caller omits it on remote code tools.
-        let fwd = mgr
+        let (fwd, denied) = mgr
             .forward_to_ui(
                 "read_remote_code",
                 json!({ "path": "Cargo.toml" }),
@@ -2821,12 +2898,74 @@ mod tests {
             )
             .await;
         assert!(fwd.is_error);
+        assert!(!denied);
 
         mgr.shutdown().await;
     }
 
     #[tokio::test]
-    async fn forward_to_ui_injects_session_id_into_callback_arguments() {
+    async fn headless_policy_blocks_are_distinct_from_tool_failures() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let mgr = &hub.ops_mcp;
+        let cancel = CancellationToken::new();
+        let args = json!({"command": "systemctl restart mysql"});
+        let (res, _, status) = mgr
+            .daemon_exec_ssh_command(args.as_object().unwrap(), "test", u32::MAX, &cancel)
+            .await;
+        assert!(res.is_error);
+        assert_eq!(status, Some("denied"));
+
+        let args = json!({"path": "/repo/.env"});
+        let data = execute_remote_code_tool(
+            "read_remote_code",
+            args.as_object().unwrap(),
+            "test",
+            u32::MAX,
+            &mgr.code_cache,
+            &cancel,
+        )
+        .await;
+        assert_eq!(data["error"], "invalid_or_protected_path");
+        assert!(remote_code_denied(&Value::Object(data)));
+        for (err, expected) in [
+            ("SENSITIVE_FILE", Some("denied")),
+            ("FILE_CONFLICT", None),
+            ("FILE_NOT_FOUND", None),
+        ] {
+            let (res, _, status) = file_error_result(&anyhow::anyhow!(err), "/repo/test");
+            assert!(res.is_error);
+            assert_eq!(status, expected);
+        }
+    }
+
+    #[test]
+    fn remote_code_denials_require_explicit_codes_without_other_failures() {
+        for code in [
+            "disabled_or_disconnected",
+            "invalid_or_protected_root",
+            "invalid_command_or_credentials",
+            "sensitive",
+        ] {
+            assert!(remote_code_denied(&json!({"error": code})));
+        }
+        for code in [
+            "timeout",
+            "invalid_arguments",
+            "conflict",
+            "operation_failed",
+            "some_files_unavailable",
+        ] {
+            assert!(!remote_code_denied(&json!({"error": code})));
+        }
+        let mut batch = json!({"error":"some_files_unavailable", "files":[{"error":"sensitive"}, {"path":"/repo/test"}]});
+        assert!(remote_code_denied(&batch));
+        batch["files"][1]["error"] = json!("notFound");
+        assert!(!remote_code_denied(&batch));
+    }
+
+    #[tokio::test]
+    async fn forward_to_ui_preserves_session_id_and_audits_each_outcome_once() {
         use crate::daemon::ipc_client::IpcClient;
         use crate::daemon::ipc_server::serve_ipc;
         use crate::daemon::paths::DaemonPaths;
@@ -2858,39 +2997,54 @@ mod tests {
         ui.request("ui.attach", json!({})).await.unwrap();
 
         let mgr = hub.ops_mcp.clone();
-        let call_task = tokio::spawn({
-            let mgr = mgr.clone();
-            async move {
-                mgr.forward_to_ui(
-                    "read_remote_code",
-                    json!({ "path": "Cargo.toml" }),
-                    Some("s-ui-1".into()),
-                    None,
-                )
-                .await
-            }
+        mgr.set_remote_code_enabled(true).await;
+        hub.state.write().await.ui_sessions.push(SyncedUiSession {
+            id: "s-ui-1".into(),
+            kind: "terminal".into(),
+            phase: "ready".into(),
+            supports_ops: true,
+            ..Default::default()
         });
-
-        let (cb_id, cb_params) = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match rx_ui.recv().await {
-                    Some(IpcMessage::Callback { id, params, .. }) => break (id, params),
-                    Some(_) => continue,
-                    None => panic!("ui disconnected"),
+        for (index, (tool, reply, expected)) in [
+            ("read_remote_code", json!({"text":"ok","isError":false}), "success"),
+            ("exec_ssh_command", json!({"text":"blocked","isError":true,"auditStatus":"denied"}), "denied"),
+            ("read_remote_code", json!({"text":"blocked","isError":true,"auditStatus":"denied","structuredContent":{"error":"sensitive"}}), "denied"),
+            ("exec_ssh_command", json!({"text":"permission denied","isError":true}), "error"),
+            ("read_remote_code", json!({"text":"timeout","isError":true,"auditStatus":"success"}), "error"),
+        ].into_iter().enumerate() {
+            let call_task = tokio::spawn({
+                let mgr = mgr.clone();
+                async move {
+                    let args = if tool == "exec_ssh_command" {
+                        json!({"command":"systemctl restart mysql"})
+                    } else {
+                        json!({"path":"/repo/Cargo.toml"})
+                    };
+                    mgr.call_tool_inner(tool.into(), args, None).await
                 }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(cb_params["tool"], "read_remote_code");
-        assert_eq!(cb_params["arguments"]["session_id"], "s-ui-1");
-
-        ui.reply_callback(cb_id, Some(json!({ "text": "ok", "isError": false })), None)
+            });
+            let (cb_id, cb_params) = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match rx_ui.recv().await {
+                        Some(IpcMessage::Callback { id, params, .. }) => break (id, params),
+                        Some(_) => continue,
+                        None => panic!("ui disconnected"),
+                    }
+                }
+            })
             .await
             .unwrap();
-        let res = call_task.await.unwrap();
-        assert!(!res.is_error);
-        assert_eq!(res.text, "ok");
+            assert_eq!(cb_params["tool"], tool);
+            assert_eq!(cb_params["arguments"]["session_id"], "s-ui-1");
+            ui.reply_callback(cb_id, Some(reply.clone()), None).await.unwrap();
+            let res = call_task.await.unwrap();
+            assert_eq!(res.text, reply["text"]);
+            assert_eq!(res.is_error, reply["isError"]);
+            assert_eq!(res.structured_content.as_ref(), reply.get("structuredContent"));
+            let snapshot = mgr.status_snapshot().await;
+            assert_eq!(snapshot["auditLogs"].as_array().unwrap().len(), index + 1);
+            assert_eq!(snapshot["auditLogs"][0]["status"], expected);
+        }
 
         let _ = ui.request("daemon.shutdown", json!({})).await;
         let _ = server_task.await;

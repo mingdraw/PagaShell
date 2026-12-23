@@ -3662,6 +3662,7 @@ dependencies = [
  "portable-pty",
  "prost",
  "rcgen",
+ "regex",
  "ring",
  "russh",
  "russh-sftp",

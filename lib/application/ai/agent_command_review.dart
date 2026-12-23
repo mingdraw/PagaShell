@@ -72,9 +72,11 @@ extension _AgentCommandReview on AgentController {
         }),
       ),
     ], anthropicMaxTokens: 64)..remove('tools');
-    _modelTimer = Stopwatch()..start();
+    final trace = _startModelCall(model, key, kind: 'commandReview');
     var outcome = CallOutcome.failed;
+    String? failure;
     try {
+      trace?.request(model.endpoint, body);
       final response = await _connect
           .post<dynamic>(
             model.endpoint.toString(),
@@ -88,16 +90,23 @@ extension _AgentCommandReview on AgentController {
           )
           .timeout(const Duration(seconds: 12));
       if (!_live(generation)) return null;
+      trace?.response(response.statusCode, response.body);
       _checkReplyStatus(model, response, 64, AiReasoningEffort.auto);
       final verdict = _readOnlyVerdict(model.format, response.body);
       if (verdict != null) outcome = CallOutcome.success;
+      if (verdict == null) failure = 'invalid_verdict';
       if (verdict == true && permitted() && sameModel()) {
         return _ReadOnlyApproval.model;
       }
+    } on AgentApiException catch (error) {
+      failure = error.message;
+    } on TimeoutException {
+      failure = 'timeout';
     } on Object {
       // 超时、协议不兼容或无明确结论均回退到原审批卡，主对话继续。
+      failure = 'review_failed';
     } finally {
-      if (_live(generation)) _finishModelCall(outcome);
+      if (_live(generation)) _finishModelCall(outcome, failure: failure);
     }
     return null;
   }

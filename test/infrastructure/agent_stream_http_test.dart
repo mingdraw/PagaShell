@@ -8,6 +8,7 @@ import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/domain/ai/agent_call_log.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -173,9 +174,15 @@ Iterable<Map<String, Object>> _finishToolTurn(AiApiFormat format) =>
 Iterable<Map<String, Object>> _answerEvents(AiApiFormat format) =>
     switch (format) {
       AiApiFormat.openai => [
-        _chat({'content': _answer.substring(0, 7)}, ''),
+        {
+          'id': 'stream-answer',
+          ..._chat({'content': _answer.substring(0, 7)}, ''),
+        },
         _chat({'content': _answer.substring(7)}),
-        _chat({}, 'stop'),
+        {
+          'usage': {'total_tokens': 123},
+          ..._chat({}, 'stop'),
+        },
       ],
       AiApiFormat.openaiResponses => [_response(_answer)],
       AiApiFormat.anthropic => [
@@ -210,6 +217,7 @@ void _write(HttpResponse response, Iterable<Map<String, Object>> events) {
 Future<(AgentController, HttpServer)> _fixture(
   AiApiFormat format, {
   Session? target,
+  List<Map<String, Object?>>? logs,
 }) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final connect = AppConnect(timeout: const Duration(seconds: 5));
@@ -221,6 +229,9 @@ Future<(AgentController, HttpServer)> _fixture(
   final sessions = SessionController(engine: _Engine());
   if (target != null) sessions.sessions.add(target);
   final agent = AgentController(
+    onModelCall: (sample, trace) {
+      logs?.add(jsonDecode(trace.encode(sample)) as Map<String, Object?>);
+    },
     connect: connect,
     settings: settings,
     secretStore: store,
@@ -257,7 +268,8 @@ void main() {
   for (final format in AiApiFormat.values) {
     test('$format 通过真实 HTTP 逐步显示文字，完成后使用工具并继续回复', () async {
       final gemini = format == AiApiFormat.gemini;
-      final (agent, server) = await _fixture(format);
+      final logs = <Map<String, Object?>>[];
+      final (agent, server) = await _fixture(format, logs: logs);
       final finish = Completer<void>();
       final bodies = <Map<String, dynamic>>[];
       server.listen((request) async {
@@ -320,6 +332,23 @@ void main() {
         hasLength(gemini ? 2 : 1),
       );
       expect(agent.entries.last.text, _answer);
+      expect(logs, hasLength(2));
+      expect(jsonEncode(logs), isNot(contains('fixture-key')));
+      expect(jsonEncode(logs.first), contains(_toolId));
+      final last = logs.last['details'] as Map;
+      final attempt = (last['attempts'] as List).single as Map;
+      expect(attempt['stream'], isTrue);
+      expect(attempt['statusCode'], 200);
+      expect(jsonEncode(attempt['response']), contains('SFTP'));
+      expect(jsonEncode(attempt['response']), contains('own tab.'));
+      if (format == AiApiFormat.openai) {
+        expect(attempt['response'], containsPair('id', 'stream-answer'));
+        expect(
+          attempt['response'],
+          containsPair('usage', {'total_tokens': 123}),
+        );
+      }
+      expect(attempt.containsKey('partialText'), isFalse);
       final continuation = jsonEncode(bodies.last);
       expect(continuation, contains(_toolId));
       expect(continuation, contains('PagaShell'));
@@ -463,7 +492,8 @@ void main() {
     });
 
     test('$format 关闭未完成的 SSE 后保留已显示文字，不触发工具调用', () async {
-      final (agent, server) = await _fixture(format);
+      final logs = <Map<String, Object?>>[];
+      final (agent, server) = await _fixture(format, logs: logs);
       server.listen((request) async {
         await request.drain<void>();
         request.response.headers.contentType = ContentType(
@@ -484,6 +514,15 @@ void main() {
       );
       expect(partial.text, _opening);
       expect(partial.requestState.value, AgentRequestState.failed);
+      expect(
+        logs.single['audit'],
+        containsPair('status', CallOutcome.failed.name),
+      );
+      final details = logs.single['details'] as Map;
+      expect(
+        (details['attempts'] as List).single,
+        containsPair('partialText', _opening),
+      );
       expect(
         agent.entries.where((e) => e.kind == AgentEntryKind.tool),
         isEmpty,
@@ -549,8 +588,38 @@ void main() {
     expect(agent.entries.last.text, _answer);
   });
 
+  test('流式错误保留服务商错误和已接收正文，密钥跨片段回显仍脱敏', () async {
+    final logs = <Map<String, Object?>>[];
+    final (agent, server) = await _fixture(AiApiFormat.openai, logs: logs);
+    server.listen((request) async {
+      await request.drain<void>();
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
+      _write(request.response, [
+        _chat({'content': 'partial fixture-'}),
+        _chat({'content': 'key'}),
+        {
+          'error': {'code': 'provider_error', 'message': 'failed: fixture-key'},
+        },
+      ]);
+      await request.response.close();
+    });
+
+    await agent.send('check stream').timeout(const Duration(seconds: 5));
+    expect(logs.single['audit'], containsPair('status', 'failed'));
+    final details = logs.single['details'] as Map;
+    final attempt = (details['attempts'] as List).single as Map;
+    expect(attempt['partialText'], 'partial [redacted]');
+    expect(jsonEncode(attempt['streamError']), contains('provider_error'));
+    expect(jsonEncode(logs), isNot(contains('fixture-key')));
+  });
+
   test('兼容端点明确拒绝流式请求时退回普通 JSON', () async {
-    final (agent, server) = await _fixture(AiApiFormat.openai);
+    final logs = <Map<String, Object?>>[];
+    final (agent, server) = await _fixture(AiApiFormat.openai, logs: logs);
     final modes = <Object?>[];
     server.listen((request) async {
       final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
@@ -581,6 +650,15 @@ void main() {
     expect(agent.error.value, isNull);
     expect(modes, [true, false]);
     expect(agent.entries.last.text, _answer);
+    final details = logs.single['details'] as Map;
+    final attempts = (details['attempts'] as List).cast<Map<String, Object?>>();
+    expect(attempts.map((attempt) => attempt['stream']), [true, false]);
+    expect(attempts.map((attempt) => attempt['statusCode']), [400, 200]);
+    expect(
+      jsonEncode(attempts.first['response']),
+      contains('stream is unsupported'),
+    );
+    expect(jsonEncode(attempts.last['response']), contains(_answer));
   });
 
   test('Gemini 网关只提供 generateContent 时使用普通 JSON', () async {

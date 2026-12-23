@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:get/get.dart';
 
+import '../../domain/ai/agent_call_log.dart';
 import '../../domain/ai/agent_conversation.dart';
 import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
@@ -15,7 +16,6 @@ import '../../domain/repositories/agent_conversation_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/vault/secret_store.dart';
-import '../call_statistics.dart';
 import '../network/app_connect.dart';
 import '../projects/code_projects_controller.dart';
 import '../projects/project_client.dart';
@@ -108,6 +108,7 @@ class AgentController extends GetxController {
     required this._sessions,
     required this._conversations,
     this._onModelCall,
+    this._flushModelCalls,
     this._remoteCode,
     this.projects,
   });
@@ -117,8 +118,9 @@ class AgentController extends GetxController {
   final SecretStore _secretStore;
   final SessionController _sessions;
   final AgentConversationRepository _conversations;
-  final void Function(CallSample)? _onModelCall;
-  Stopwatch? _modelTimer;
+  final void Function(CallSample, AgentCallTrace)? _onModelCall;
+  final Future<void> Function()? _flushModelCalls;
+  ({Stopwatch timer, AgentCallTrace trace})? _modelCall;
   final RemoteCodeTools? _remoteCode;
   final CodeProjectsController? projects;
   final _project = Rxn<ProjectClient>();
@@ -519,18 +521,35 @@ class AgentController extends GetxController {
     );
   }
 
-  void _finishModelCall(CallOutcome outcome) {
-    final timer = _modelTimer;
-    if (timer == null) return;
-    _modelTimer = null;
+  AgentCallTrace? _startModelCall(
+    AiModelConfig model,
+    String key, {
+    String kind = 'chat',
+  }) {
+    if (_onModelCall == null) return null;
+    final trace = AgentCallTrace(
+      model: model.model,
+      protocol: model.format.name,
+      apiKey: key,
+      kind: kind,
+    );
+    _modelCall = (timer: Stopwatch()..start(), trace: trace);
+    return trace;
+  }
+
+  void _finishModelCall(CallOutcome outcome, {String? failure}) {
+    final call = _modelCall;
+    if (call == null) return;
+    _modelCall = null;
     try {
+      call.trace.finish(error: failure);
       _onModelCall?.call((
         timestamp: DateTime.now(),
-        durationMs: timer.elapsedMilliseconds,
+        durationMs: call.timer.elapsedMilliseconds,
         outcome: outcome,
-      ));
+      ), call.trace);
     } on Object {
-      // 仪表盘统计异常不能改变响应结果或中断队列清理。
+      // 工作区统计异常不能改变响应结果或中断队列清理。
     }
   }
 
@@ -607,12 +626,13 @@ class AgentController extends GetxController {
         final preview = _AgentTurnPreview(this, generation, key);
         request.preview = preview;
         // 一轮对话可请求模型多次。流式回退计为同一次，连接测试和工具执行不计入。
-        _modelTimer = Stopwatch()..start();
+        final trace = _startModelCall(model, key);
         final reply = await _request(
           model,
           key,
           system,
           turns,
+          trace: trace,
           anthropicMaxTokens: limit,
           effort: effort,
           capabilities: capabilities,
@@ -683,7 +703,9 @@ class AgentController extends GetxController {
       // 不展示平台/服务端异常原文，以免其中带入请求头或密钥。
       if (_live(generation)) error.value = 'AI 请求失败，请检查模型配置或凭据存储';
     } finally {
-      if (_live(generation)) _finishModelCall(CallOutcome.failed);
+      if (_live(generation)) {
+        _finishModelCall(CallOutcome.failed, failure: error.value);
+      }
       if (!committed && !paused && _live(generation)) {
         _preserveInterruptedBatch(request);
         request.interrupt(AgentRequestState.failed);

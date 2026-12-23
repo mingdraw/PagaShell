@@ -1289,7 +1289,7 @@ class SessionController extends GetxController {
   static const recordingsSessionId = 'global:recordings';
 
   /// 首页是工作区未选中会话时的常驻视图，不占用标签序号或连接资源。
-  void openDashboard() => _selectSession(null);
+  void openWorkbench() => _selectSession(null);
 
   String openRecordings() =>
       _openTool(recordingsSessionId, SessionKind.recordings, '会话回放');

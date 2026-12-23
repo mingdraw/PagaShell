@@ -1,11 +1,11 @@
-part of 'dashboard_page.dart';
+part of 'workbench_page.dart';
 
 class _StatusRail extends StatelessWidget {
   const _StatusRail();
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
-    key: const ValueKey('dashboard-status-rail'),
+    key: const ValueKey('workbench-status-rail'),
     builder: (context, constraints) {
       if (constraints.maxWidth >= 580) {
         return const Row(
@@ -50,7 +50,7 @@ class _RailSection extends StatelessWidget {
         children: [
           Container(
             constraints: BoxConstraints(
-              minHeight: AppTheme.dashboardSectionHeight * scale + 1,
+              minHeight: AppTheme.workbenchSectionHeight * scale + 1,
             ),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: _panelHeaderDecoration(context),
@@ -72,7 +72,7 @@ class _RailSection extends StatelessWidget {
                   _Count(
                     count!,
                     highlight: count! > 0,
-                    textKey: const ValueKey('dashboard-count-transfers'),
+                    textKey: const ValueKey('workbench-count-transfers'),
                   ),
               ],
             ),
@@ -92,7 +92,7 @@ class _ToolsCard extends StatelessWidget {
     final sessions = Get.find<SessionController>();
     final centers = WorkspaceCenter.values.where((center) => center.available);
     return _RailSection(
-      key: const ValueKey('dashboard-tools'),
+      key: const ValueKey('workbench-tools'),
       title: '后台服务与工具'.tr,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
@@ -106,7 +106,7 @@ class _ToolsCard extends StatelessWidget {
                   tooltip: (_) =>
                       shadcn.TooltipContainer(child: Text(status.tooltip)),
                   child: _Tool(
-                    key: ValueKey('dashboard-${center.id}'),
+                    key: ValueKey('workbench-${center.id}'),
                     title: switch (center) {
                       WorkspaceCenter.forward => '端口转发中心'.tr,
                       WorkspaceCenter.x11 => 'X11 转发中心'.tr,
@@ -116,11 +116,11 @@ class _ToolsCard extends StatelessWidget {
                     icon: center.icon,
                     iconColor: switch (center) {
                       WorkspaceCenter.forward || WorkspaceCenter.x11 =>
-                        AppTheme.dashboardToolBlue(context),
-                      WorkspaceCenter.proxy => AppTheme.dashboardAccent(
+                        AppTheme.workbenchToolBlue(context),
+                      WorkspaceCenter.proxy => AppTheme.workbenchAccent(
                         context,
                       ),
-                      WorkspaceCenter.deploy => AppTheme.dashboardToolIndigo(
+                      WorkspaceCenter.deploy => AppTheme.workbenchToolIndigo(
                         context,
                       ),
                     },
@@ -137,12 +137,12 @@ class _ToolsCard extends StatelessWidget {
                   vertical: 4,
                 ),
                 child: ColoredBox(
-                  color: AppTheme.dashboardRowDivider(context),
+                  color: AppTheme.workbenchRowDivider(context),
                   child: const SizedBox(height: 1),
                 ),
               ),
             _Tool(
-              key: const ValueKey('dashboard-quick-commands'),
+              key: const ValueKey('workbench-quick-commands'),
               title: SettingsTab.quickCommands.label.tr,
               icon: AppIcons.quickCommands,
               onTap: () =>
@@ -150,7 +150,7 @@ class _ToolsCard extends StatelessWidget {
             ),
             if (Get.isRegistered<RecordingLibrary>())
               _Tool(
-                key: const ValueKey('dashboard-playback'),
+                key: const ValueKey('workbench-playback'),
                 title: '录制与回放'.tr,
                 icon: AppIcons.playback,
                 onTap: sessions.openRecordings,
@@ -182,15 +182,15 @@ class _Tool extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final secondary = AppTheme.dashboardSecondary(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     return AppSurfaceAction(
       onTap: onTap,
-      hoverColor: AppTheme.dashboardTint(context),
+      hoverColor: AppTheme.workbenchTint(context),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
         child: Row(
           children: [
-            DashboardIconWell(
+            WorkbenchIconWell(
               icon: icon,
               color: iconColor ?? secondary,
               tinted: iconColor != null,
@@ -245,14 +245,14 @@ class _Tool extends StatelessWidget {
             height: 5,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: AppTheme.dashboardSecondary(context)
+              color: AppTheme.workbenchSecondary(context)
                   .withValues(alpha: 0.5),
             ),
           ),
           Text(
             label,
             style: TextStyle(
-              color: AppTheme.dashboardSecondary(context),
+              color: AppTheme.workbenchSecondary(context),
               fontSize: 11.5,
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
@@ -269,7 +269,7 @@ class _Tool extends StatelessWidget {
           Text(
             label,
             style: TextStyle(
-              color: AppTheme.dashboardPending(context),
+              color: AppTheme.workbenchPending(context),
               fontSize: 11.5,
               fontWeight: FontWeight.w500,
               fontFeatures: const [FontFeature.tabularFigures()],
@@ -330,7 +330,7 @@ class _TransfersCard extends StatelessWidget {
         }
       }
       return _RailSection(
-        key: const ValueKey('dashboard-transfers'),
+        key: const ValueKey('workbench-transfers'),
         title: '传输'.tr,
         count: count,
         child: pending.isEmpty
@@ -341,7 +341,7 @@ class _TransfersCard extends StatelessWidget {
                   for (final entry in pending.entries) ...[
                     if (entry.key != pending.keys.first)
                       ColoredBox(
-                        color: AppTheme.dashboardRowDivider(context),
+                        color: AppTheme.workbenchRowDivider(context),
                         child: const SizedBox(height: 1),
                       ),
                     _TransferRow(session: entry.key, summary: entry.value),
@@ -358,11 +358,11 @@ class _EmptyTransfers extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final secondary = AppTheme.dashboardSecondary(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     final link = Container(
       width: 16,
       height: 1,
-      color: AppTheme.dashboardBorder(context),
+      color: AppTheme.workbenchBorder(context),
     );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
@@ -379,7 +379,7 @@ class _EmptyTransfers extends StatelessWidget {
                 AppIcon(
                   AppIcons.arrowLeftRight,
                   size: 16,
-                  color: AppTheme.dashboardAccent(context),
+                  color: AppTheme.workbenchAccent(context),
                 ),
                 link,
                 AppIcon(AppIcons.statusServer, size: 20, color: secondary),
@@ -406,7 +406,7 @@ class _TransferRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
-    final accent = AppTheme.dashboardAccent(context);
+    final accent = AppTheme.workbenchAccent(context);
     final running = summary.running.isNotEmpty;
     final details = [
       if (running)
@@ -418,13 +418,13 @@ class _TransferRow extends StatelessWidget {
     ];
     final detailStyle = TextStyle(
       fontSize: 11.5,
-      color: AppTheme.dashboardSecondary(context),
+      color: AppTheme.workbenchSecondary(context),
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     return AppSurfaceAction(
-      key: ValueKey('dashboard-session-${session.id}'),
+      key: ValueKey('workbench-session-${session.id}'),
       onTap: () => Get.find<SessionController>().activate(session.id),
-      hoverColor: AppTheme.dashboardTint(context),
+      hoverColor: AppTheme.workbenchTint(context),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -476,7 +476,7 @@ class _TransferRow extends StatelessWidget {
                           data: shadcn.LinearProgressIndicatorTheme(
                             minHeight: 5,
                             color: accent,
-                            backgroundColor: AppTheme.dashboardTrack(context),
+                            backgroundColor: AppTheme.workbenchTrack(context),
                           ),
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(3),

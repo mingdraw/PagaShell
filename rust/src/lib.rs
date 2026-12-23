@@ -1,4 +1,5 @@
 pub mod api;
+mod call_log;
 pub(crate) mod daemon;
 mod desktop;
 mod desktop_bitmap_cache;

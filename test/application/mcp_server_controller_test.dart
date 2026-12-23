@@ -716,6 +716,66 @@ void main() {
       expect((await call(read, {'path': path})).isError, true);
     });
 
+    test('敏感文件与命令拦截记为拒绝，批量读取中的真实故障仍记为失败', () async {
+      final shell = _McpSshSession()
+        ..files['/repo/config'] = 'password = my-db-secret'
+        ..files['/repo/readme'] = 'public';
+      sessions.sessions.add(
+        Session(
+          id: 'tab',
+          host: trustedHost,
+          phase: SessionPhase.ready,
+          engineSession: shell,
+        ),
+      );
+      code.enabled.value = true;
+      setAccessMode(McpAccessMode.fullAccess);
+      Future<void> check(
+        String tool,
+        Map<String, Object?> args,
+        McpAuditStatus status,
+      ) async {
+        final result = await executor.callTool(tool, {
+          'session_id': 'tab',
+          ...args,
+        });
+        expect(result.isError, isTrue);
+        expect(auditLogs.first.status, status, reason: result.text);
+        expect(auditLogs.first.summary, isNot(contains('my-db-secret')));
+      }
+
+      const denied = McpAuditStatus.denied, error = McpAuditStatus.error;
+      await check('read_remote_code', {'path': '/repo/.env'}, denied);
+      await check('read_remote_code', {'path': '/repo/config'}, denied);
+      for (final (path, status) in [
+        ('/repo/readme', denied),
+        ('/repo/missing', error),
+      ]) {
+        await check('read_remote_code', {
+          'files': [
+            {'path': '/repo/config'},
+            {'path': path},
+          ],
+        }, status);
+      }
+      const command = 'PGPASSWORD=my-db-secret psql';
+      await check('run_remote_bash', {
+        'command': command,
+        'cwd': '/repo',
+      }, denied);
+      await check('send_terminal_command', {'command': command}, denied);
+      expect(shell.execs, isEmpty);
+      expect(shell.written, isEmpty);
+      for (final (failure, status) in [
+        (RemoteFileError.sensitive, denied),
+        (RemoteFileError.failed, error),
+        (RemoteFileError.outcomeUnknown, error),
+      ]) {
+        shell.readError = failure;
+        await check('read_remote_file', {'path': '/repo/readme'}, status);
+      }
+    });
+
     test('完全放行与只读模式隔离、配置编辑、备份、校验、回滚和脱敏', () async {
       setAccessMode(McpAccessMode.fullAccess);
 
@@ -751,6 +811,7 @@ void main() {
       });
       expect(conflictRes.isError, isTrue);
       expect(conflictRes.text, contains('conflict'));
+      expect(auditLogs.first.status, McpAuditStatus.error);
 
       final secretEdit = await executor.callTool('edit_remote_file', {
         'session_id': sessionId,
@@ -764,6 +825,7 @@ void main() {
         ],
       });
       expect(secretEdit.isError, isTrue);
+      expect(auditLogs.first.status, McpAuditStatus.denied);
 
       final badCmd = await executor.callTool('exec_ssh_command', {
         'session_id': sessionId,

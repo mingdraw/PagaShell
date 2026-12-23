@@ -18,6 +18,7 @@ extension _AgentApiOperations on AgentController {
     String key,
     String system,
     List<AgentTurn> turns, {
+    AgentCallTrace? trace,
     int? anthropicMaxTokens,
     AiReasoningEffort effort = AiReasoningEffort.auto,
     AiAvailableModel? capabilities,
@@ -25,18 +26,27 @@ extension _AgentApiOperations on AgentController {
     List<Map<String, Object>>? projectTools,
     void Function(String text, bool reasoning)? onDelta,
   }) async {
-    Map<String, Object> body({bool stream = false}) => AgentApiCodec.request(
-      model,
-      system,
-      turns,
-      anthropicMaxTokens: anthropicMaxTokens,
-      effort: effort,
-      capabilities: capabilities,
-      anthropicScope: anthropicScope,
-      stream: stream,
-      remoteCode: _codeAvailable,
-      projectTools: projectTools,
-    );
+    Map<String, Object> body({bool stream = false}) {
+      final payload = AgentApiCodec.request(
+        model,
+        system,
+        turns,
+        anthropicMaxTokens: anthropicMaxTokens,
+        effort: effort,
+        capabilities: capabilities,
+        anthropicScope: anthropicScope,
+        stream: stream,
+        remoteCode: _codeAvailable,
+        projectTools: projectTools,
+      );
+      trace?.request(
+        model.requestEndpoint(stream: stream),
+        payload,
+        stream: stream,
+      );
+      return payload;
+    }
+
     final endpoint = model.endpoint.toString();
     final headers = _headers(
       model.format,
@@ -92,6 +102,7 @@ extension _AgentApiOperations on AgentController {
                 );
               },
             );
+      trace?.response(response.statusCode, response.body);
       if (reader != null && !reader.cancelled) {
         final status = response.statusCode;
         final noStream =
@@ -105,6 +116,7 @@ extension _AgentApiOperations on AgentController {
             (model.format == AiApiFormat.gemini &&
                 (status == 404 || status == 405 || status == 501))) {
           response = await buffered();
+          trace?.response(response.statusCode, response.body);
         }
       }
       _checkReplyStatus(model, response, anthropicMaxTokens, effort);
@@ -118,7 +130,14 @@ extension _AgentApiOperations on AgentController {
           responsesScope: AgentApiCodec.responsesScope(model),
           anthropicScope: anthropicScope,
           geminiScope: geminiScope,
-          onDelta: onDelta!,
+          onDelta: (text, reasoning) {
+            trace?.delta(text, reasoning);
+            onDelta!(text, reasoning);
+          },
+          onResult: trace == null
+              ? null
+              : (body) => trace.response(response.statusCode, body),
+          onStreamError: trace?.streamError,
         );
       }
       return AgentApiCodec.parse(

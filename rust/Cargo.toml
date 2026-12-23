@@ -30,6 +30,7 @@ getrandom = "0.4"
 miniz_oxide = "0.8.9"
 ocb3 = { version = "0.2", default-features = false, features = ["alloc"] }
 prost = "0.14"
+regex = "1"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1"
 # The crates.io connector pins pre-release crypto conflicting with russh.

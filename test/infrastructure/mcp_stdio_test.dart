@@ -8,20 +8,25 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/application/session/session.dart';
+import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
+import 'package:pagashell/infrastructure/storage/rust_agent_call_log.dart';
 import 'package:pagashell/src/rust/frb_generated.dart';
 
+import '../support/agent_ssh_fixture.dart';
 import '../support/in_memory_binding.dart';
 import '../support/mcp_stdio_probe.dart';
 import '../support/project_ssh_server.dart';
@@ -63,9 +68,14 @@ void main() {
       // without an uncaught bridge error, and the same client can then reconnect.
       final daemon = RustDaemonClient();
       expect(await daemon.tryConnectExisting(), isNull);
-      final child = await Process.start(app!, ['--pagashell-daemon']);
-      unawaited(child.stdout.drain<void>());
-      unawaited(child.stderr.drain<void>());
+      Future<Process> startDaemon() async {
+        final process = await Process.start(app!, ['--pagashell-daemon']);
+        unawaited(process.stdout.drain<void>());
+        unawaited(process.stderr.drain<void>());
+        return process;
+      }
+
+      var child = await startDaemon();
       var isolated = false;
       addTearDown(() async {
         if (isolated) {
@@ -90,17 +100,41 @@ void main() {
         RustLib.dispose();
       });
 
-      final timer = Stopwatch()..start();
-      while (!File('$dir/d.sock').existsSync() &&
-          timer.elapsed < const Duration(seconds: 8)) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+      Future<void> connectDaemon() async {
+        final timer = Stopwatch()..start();
+        while (!File('$dir/d.sock').existsSync() &&
+            timer.elapsed < const Duration(seconds: 8)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect((await daemon.connect()).pid, child.pid);
+        isolated = true;
       }
-      expect((await daemon.connect()).pid, child.pid);
-      isolated = true;
+
+      await connectDaemon();
+
+      List<File> logs(String source) {
+        final files = Directory('$dir/logs')
+            .listSync()
+            .whereType<File>()
+            .where(
+              (f) =>
+                  f.path.startsWith('$dir/logs/$source-') &&
+                  f.path.endsWith('.json'),
+            )
+            .toList();
+        files.sort((a, b) => b.path.compareTo(a.path));
+        return files;
+      }
+
+      ProjectJson record(File f) =>
+          jsonDecode(f.readAsStringSync()) as ProjectJson;
+      Object? field(ProjectJson log, String path) => path
+          .split('.')
+          .fold<Object?>(log, (value, key) => (value as ProjectJson)[key]);
 
       Future<void> rejected(List<String> args) async {
         final result = await Process.run(
-          app,
+          app!,
           args,
         ).timeout(const Duration(seconds: 6));
         expect(result.exitCode, isNonZero);
@@ -150,7 +184,7 @@ void main() {
       // Codex discovers modern servers without a legacy initialize exchange.
       // A missing cache hint makes it discard the whole server's tool list.
       for (final command in [
-        McpCommand.operations(app),
+        McpCommand.operations(app!),
         McpCommand.project(app, statusOnly),
       ]) {
         final modern = await StdioProbe.start(command);
@@ -195,6 +229,10 @@ void main() {
         (await status.call('tools/call', {'name': 'project_read'}))['isError'],
         isTrue,
       );
+      final refused = record(logs('mcp').first);
+      expect(field(refused, 'details.scope'), 'project');
+      expect(field(refused, 'audit.status'), 'denied');
+      expect(field(refused, 'details.response.text'), 'access_denied');
       expect(
         (await ops.initialize())['serverInfo'],
         containsPair('name', 'pagashell'),
@@ -232,6 +270,57 @@ void main() {
       });
       expect(prompt['messages'], isNotEmpty);
       final controller = Get.find<McpServerController>();
+      final calls = CallStatistics(
+        controller,
+        agentLog: const RustAgentCallLog(),
+      );
+      for (var i = 0; i < 52; i++) {
+        final trace =
+            AgentCallTrace(
+                model: 'local-fixture',
+                protocol: 'openai',
+                apiKey: 'fixture-provider-key',
+              )
+              ..request(Uri.parse('https://provider.test/chat?key=private'), {
+                'input': 'question $i',
+              })
+              ..response(200, {
+                'answer': 'reply $i fixture-provider-key',
+                'password': 'never-store-this',
+              })
+              ..finish();
+        calls.recordAgent((
+          timestamp: DateTime.fromMillisecondsSinceEpoch(1700000000000 + i),
+          durationMs: i,
+          outcome: [
+            CallOutcome.success,
+            CallOutcome.cancelled,
+            CallOutcome.failed,
+          ][i % 3],
+        ), trace);
+      }
+      await calls.flush();
+      expect(logs('agent'), hasLength(50));
+      final saved = logs('agent').first.readAsStringSync();
+      expect(saved, contains('question 51'));
+      expect(saved, contains('reply 51'));
+      expect(saved, isNot(contains('fixture-provider-key')));
+      expect(saved, isNot(contains('key=private')));
+      expect(saved, isNot(contains('never-store-this')));
+      expect(field(record(logs('agent').last), 'audit.durationMs'), 2);
+      // Fill the MCP window before the denial and project calls. Those newest
+      // records must survive both further rotation and a real daemon restart.
+      for (var i = 0; i < 51; i++) {
+        await ops.call('tools/call', {
+          'name': 'list_hosts',
+          'arguments': {'query': 'round-$i'},
+        });
+      }
+      expect(logs('mcp'), hasLength(50));
+      expect(
+        field(record(logs('mcp').last), 'details.request.arguments.query'),
+        'round-1',
+      );
       await controller.setAccessMode(McpAccessMode.fullAccess);
       expect(await ops.tools(), contains('edit_remote_file'));
       expect(ops.notifications, contains('notifications/tools/list_changed'));
@@ -240,6 +329,58 @@ void main() {
         (await ops.call('tools/call', {'name': 'edit_remote_file'}))['isError'],
         isTrue,
       );
+      // Exercise stdio → daemon → UI → audit without executing a remote command.
+      final tabs = Get.find<SessionController>();
+      final shell = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
+      tabs.sessions.add(
+        Session(
+          id: 'audit-tab',
+          host: host,
+          phase: SessionPhase.ready,
+          engineSession: shell,
+        ),
+      );
+      await sync.syncUiSessionsNow();
+      final audit = daemon.events.firstWhere(
+        (event) =>
+            event.event == 'mcp.audit' &&
+            event.data['toolName'] == 'exec_ssh_command',
+      );
+      final blocked = await ops.call('tools/call', {
+        'name': 'exec_ssh_command',
+        'arguments': {
+          'session_id': 'audit-tab',
+          'command': 'systemctl restart mysql',
+        },
+      });
+      expect(blocked['isError'], isTrue);
+      expect(blocked.containsKey('auditStatus'), isFalse);
+      expect(shell.execs, isEmpty);
+      expect(
+        (await audit.timeout(const Duration(seconds: 3))).data['status'],
+        'denied',
+      );
+      final snapshot = await daemon.request('mcp.status');
+      final records = (snapshot['auditLogs'] as List).cast<ProjectJson>();
+      expect(
+        records.singleWhere(
+          (entry) => entry['toolName'] == 'exec_ssh_command',
+        )['status'],
+        'denied',
+      );
+      expect(Get.find<CallStatistics>().mcp.first.outcome, CallOutcome.denied);
+      final denied = record(logs('mcp').first);
+      expect(field(denied, 'audit.status'), 'denied');
+      expect(field(denied, 'details.scope'), 'operations');
+      expect(
+        field(denied, 'details.request.arguments.command'),
+        'systemctl restart mysql',
+      );
+      expect(field(denied, 'details.response.isError'), isTrue);
+      expect(field(denied, 'details.response.text'), isNotEmpty);
+      await tabs.close('audit-tab');
+      await sync.syncUiSessionsNow();
+
       final menu = await daemon.request('tray.menu_state');
       expect(jsonEncode(menu).toLowerCase(), isNot(contains('mcp')));
 
@@ -262,6 +403,13 @@ void main() {
       });
       final row = (read['files'] as List<dynamic>).single as ProjectJson;
       expect(row['content'], 'first line\n');
+      final projectLog = record(logs('mcp').first);
+      expect(field(projectLog, 'details.scope'), 'project');
+      expect(field(projectLog, 'details.request.name'), 'project_read');
+      expect(
+        jsonDecode(field(projectLog, 'details.response.text') as String),
+        read,
+      );
       final preview = await call('preview', {
         'files': [
           {
@@ -366,6 +514,33 @@ void main() {
         'name': 'list_sessions',
       });
       expect(jsonEncode(cleared), isNot(contains(sessionId)));
+      await reopened.close();
+      final before = (await daemon.request('mcp.status'))['auditLogs'] as List;
+      expect(before, hasLength(50));
+      expect(logs('mcp'), hasLength(50));
+      expect(logs('agent'), hasLength(50));
+      for (final file in logs('mcp')) {
+        final log = file.readAsStringSync();
+        expect(log, isNot(contains(secret)));
+        expect(log, isNot(contains(target.secret)));
+      }
+      await daemon.request('daemon.shutdown');
+      await child.exitCode.timeout(const Duration(seconds: 5));
+      isolated = false;
+      await daemon.disconnect();
+      child = await startDaemon();
+      await connectDaemon();
+      final after = await daemon.request('mcp.status');
+      expect(after['auditLogs'], before);
+      final restored = CallStatistics(
+        controller,
+        agentLog: const RustAgentCallLog(),
+      );
+      await restored.flush();
+      expect(restored.agent, calls.agent);
+      await daemon.request('mcp.clear_audit');
+      expect(logs('mcp'), isEmpty);
+      expect(logs('agent'), hasLength(50));
     },
     timeout: const Timeout(Duration(minutes: 4)),
     skip:
