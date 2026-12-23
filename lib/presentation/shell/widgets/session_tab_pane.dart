@@ -451,9 +451,9 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     final leftCurve = Radius.circular(
       math.min(headerInsets.left, paneRadius.bottomLeft.x),
     );
-    final dashboardLeft = headerInsets.left + leftCurve.x;
-    final dashboardEnd =
-        dashboardLeft + AppTheme.dashboardTabWidth + AppTheme.dashboardTabGap;
+    final workbenchLeft = headerInsets.left + leftCurve.x;
+    final workbenchEnd =
+        workbenchLeft + AppTheme.workbenchTabWidth + AppTheme.workbenchTabGap;
     final theme = shadcn.Theme.of(context);
     final scaling = theme.scaling;
     final densityGap = theme.density.baseGap * scaling;
@@ -463,8 +463,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
       (16 + theme.density.baseContentPadding) * scaling,
     );
     final leftLead = tabs.isEmpty
-        ? dashboardEnd
-        : dashboardEnd + menuWidth + densityGap * 0.25;
+        ? workbenchEnd
+        : workbenchEnd + menuWidth + densityGap * 0.25;
     final rightInset = math.max(paneRadius.bottomRight.x, headerInsets.right);
     final usableWidth = math.max(0.0, _paneWidth - leftLead - rightInset);
     final listPadding = paneRadius.bottomLeft.x + paneRadius.bottomRight.x;
@@ -541,8 +541,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
       color: AppTheme.sidebar(context),
       child: WindowDragRegion(
         height: AppTheme.windowHeaderHeight,
-        child: _PaneWithDashboardTab(
-          left: dashboardLeft,
+        child: _PaneWithWorkbenchTab(
+          left: workbenchLeft,
           selected: activeId == null,
           radius: paneRadius.copyWith(bottomLeft: leftCurve),
           trailingOverlay: showScrollControls ? _buildScrollControls() : null,
@@ -602,11 +602,11 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                   _scheduleReveal();
                 },
                 backgroundColor: activeId == null
-                    ? AppTheme.dashboardHeader(context)
+                    ? AppTheme.workbenchHeader(context)
                     : AppTheme.background(context),
                 leading: [
                   // TabPane 在 leading 前已保留左下圆角的宽度。
-                  SizedBox(width: dashboardEnd - paneRadius.bottomLeft.x),
+                  SizedBox(width: workbenchEnd - paneRadius.bottomLeft.x),
                   if (tabs.isNotEmpty)
                     WindowDragBlocker(
                       child: AppMenuButton<String>(
@@ -882,8 +882,8 @@ class _SessionTabPaneState extends State<SessionTabPane> {
 }
 
 /// 将固定图标放在 TabPane 的圆角内边距之外，贴边部分也能点击。
-class _PaneWithDashboardTab extends StatelessWidget {
-  const _PaneWithDashboardTab({
+class _PaneWithWorkbenchTab extends StatelessWidget {
+  const _PaneWithWorkbenchTab({
     required this.left,
     required this.selected,
     required this.radius,
@@ -922,33 +922,33 @@ class _PaneWithDashboardTab extends StatelessWidget {
           left: left,
           child: WindowDragBlocker(
             child: Semantics(
-              label: '仪表盘'.tr,
+              label: '工作区'.tr,
               button: true,
               selected: selected,
               child: shadcn.Clickable(
-                key: const ValueKey('open-dashboard'),
+                key: const ValueKey('open-workbench'),
                 disableHoverEffect: true,
                 disableTransition: true,
                 mouseCursor: const WidgetStatePropertyAll(
                   SystemMouseCursors.click,
                 ),
-                onPressed: Get.find<SessionController>().openDashboard,
+                onPressed: Get.find<SessionController>().openWorkbench,
                 child: CustomPaint(
-                  key: const ValueKey('dashboard-tab-surface'),
+                  key: const ValueKey('workbench-tab-surface'),
                   painter: selected
-                      ? _DashboardTabPainter(
-                          background: AppTheme.dashboardHeader(context),
+                      ? _WorkbenchTabPainter(
+                          background: AppTheme.workbenchHeader(context),
                           border: colors.muted,
                           borderWidth: 1 * theme.scaling,
                           radius: radius,
                         )
                       : null,
                   child: SizedBox(
-                    width: AppTheme.dashboardTabWidth,
+                    width: AppTheme.workbenchTabWidth,
                     height: AppTheme.sessionTabBarHeight,
                     child: Center(
                       child: AppIcon(
-                        AppIcons.dashboard,
+                        AppIcons.workbench,
                         size: 16,
                         color: selected
                             ? colors.foreground
@@ -967,8 +967,8 @@ class _PaneWithDashboardTab extends StatelessWidget {
 }
 
 /// 贴边时左侧描边与内容框共线，右侧沿用 TabPane 的外弧。
-class _DashboardTabPainter extends CustomPainter {
-  const _DashboardTabPainter({
+class _WorkbenchTabPainter extends CustomPainter {
+  const _WorkbenchTabPainter({
     required this.background,
     required this.border,
     required this.borderWidth,
@@ -1036,7 +1036,7 @@ class _DashboardTabPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DashboardTabPainter oldDelegate) =>
+  bool shouldRepaint(_WorkbenchTabPainter oldDelegate) =>
       background != oldDelegate.background ||
       border != oldDelegate.border ||
       borderWidth != oldDelegate.borderWidth ||

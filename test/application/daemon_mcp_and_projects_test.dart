@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
+import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/daemon/daemon_secret_sync.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
@@ -14,6 +15,7 @@ import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/daemon/daemon_client.dart';
 import 'package:pagashell/domain/entities/host.dart';
@@ -30,6 +32,7 @@ import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart'
 import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/agent_ssh_fixture.dart';
 import '../support/code_project_fixture.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 import '../support/in_memory_binding.dart';
@@ -215,6 +218,7 @@ void main() {
       final opsReply = daemon.callbackReplies.singleWhere((r) => r.id == 10);
       expect(opsReply.errorCode, isNull);
       expect(opsReply.result?['isError'], isFalse);
+      expect(opsReply.result?['auditStatus'], 'success');
       expect(controller.auditLogs, hasLength(1));
 
       // DaemonSyncService owns this callback even when MCP is in full access.
@@ -228,6 +232,66 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(daemon.requests, hasLength(requestCount));
       await daemon.dispose();
+    });
+
+    test('交互终端转发保留只读拒绝和执行错误，统计只计守护进程回传的一条审计', () async {
+      await setUpDeps(remoteCodeEnabled: true);
+      final daemon = InMemoryDaemonClient();
+      addTearDown(daemon.dispose);
+      await daemon.connect();
+      final controller = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        remoteCode: remoteCode,
+        daemon: daemon,
+      )..onInit();
+      addTearDown(controller.onClose);
+      await controller.ready;
+      final shell = AgentSshFixture();
+      sessions.sessions.add(
+        Session(
+          id: 'tab',
+          host: const Host(id: 'h', name: 'test', hostname: 'test.invalid'),
+          phase: SessionPhase.ready,
+          engineSession: shell,
+        ),
+      );
+      final calls = CallStatistics(controller);
+      for (final (id, tool, args, status) in [
+        (
+          1,
+          'exec_ssh_command',
+          {'command': 'systemctl restart mysql'},
+          'denied',
+        ),
+        (2, 'read_remote_code', {'path': '/repo/.env'}, 'denied'),
+        (3, 'read_remote_file', {'path': '/repo/missing.txt'}, 'error'),
+      ]) {
+        await daemon.sendCallback(id, 'ui.mcp_ops_call', {
+          'tool': tool,
+          'arguments': {'session_id': 'tab', ...args},
+        });
+        await Future<void>.delayed(Duration.zero);
+        final reply = daemon.callbackReplies.singleWhere((r) => r.id == id);
+        expect(reply.result?['isError'], isTrue);
+        expect(reply.result?['auditStatus'], status);
+        expect(calls.mcp, hasLength(id - 1));
+        daemon.emitEvent('mcp.audit', {
+          'toolName': tool,
+          'status': reply.result!['auditStatus'],
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(shell.execs, isEmpty);
+      expect(calls.mcp.map((sample) => sample.outcome), [
+        CallOutcome.failed,
+        CallOutcome.denied,
+        CallOutcome.denied,
+      ]);
+      expect(CallSummary(calls.mcp).failed, 1);
     });
 
     test(

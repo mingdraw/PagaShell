@@ -30,7 +30,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('应用壳渲染仪表盘，空服务侧边栏保留提示及组操作入口', (tester) async {
+  testWidgets('应用壳渲染工作区，空服务侧边栏保留提示及组操作入口', (tester) async {
     await pumpApp(tester);
     expect(find.text('PagaShell'), findsNothing);
     expect(find.text('本地工作区'), findsOneWidget);

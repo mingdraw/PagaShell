@@ -34,13 +34,11 @@ class McpServerController extends GetxController {
       knownHosts: knownHosts,
       remoteCode: _remoteCode,
       accessMode: () => _aiSettings.state.value.mcp.accessMode,
-      onAudit: _daemon != null ? _ignoreAudit : _recordAudit,
+      onAudit: _recordAudit,
     );
   }
 
   static const maxAuditEntries = 50;
-
-  static void _ignoreAudit(McpAuditEntry _) {}
 
   final AiSettingsController _aiSettings;
   final RemoteCodeTools? _remoteCode;
@@ -198,14 +196,18 @@ class McpServerController extends GetxController {
         }
         try {
           final args = Map<String, dynamic>.from(rawArgs);
-          final res = await _executor.callTool(tool, args);
+          final (:result, :audit) = await _executor.callToolWithAudit(
+            tool,
+            args,
+          );
           await daemon.replyCallback(
             callback.id,
             result: {
-              'text': res.text,
-              'isError': res.isError,
-              if (res.structuredContent != null)
-                'structuredContent': res.structuredContent,
+              'text': result.text,
+              'isError': result.isError,
+              'auditStatus': audit.status.name,
+              if (result.structuredContent != null)
+                'structuredContent': result.structuredContent,
             },
           );
         } on Object {

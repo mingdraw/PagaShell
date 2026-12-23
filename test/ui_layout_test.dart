@@ -385,7 +385,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('仪表盘在最小窗口及放大字体下保留服务和快捷操作，显示自定义按键', (tester) async {
+  testWidgets('工作区在最小窗口及放大字体下保留服务和快捷操作，显示自定义按键', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 800);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -470,7 +470,7 @@ void main() {
     (TargetPlatform.windows, 1.25),
     (TargetPlatform.linux, 1.0),
   ]) {
-    testWidgets('$platform 仪表盘背景与固定标签在侧栏收放后无接缝，仅选中时着色', (tester) async {
+    testWidgets('$platform 工作区背景与固定标签在侧栏收放后无接缝，仅选中时着色', (tester) async {
       tester.view.devicePixelRatio = ratio;
       tester.view.physicalSize = const Size(1000, 640) * ratio;
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -485,7 +485,7 @@ void main() {
       await tester.pumpAndSettle();
       final settings = Get.find<SettingsController>();
       final sessions = Get.find<SessionController>();
-      final tab = find.byKey(const ValueKey('dashboard-tab-surface'));
+      final tab = find.byKey(const ValueKey('workbench-tab-surface'));
       final pane = find.byType(shadcn.TabPane<String>);
       for (final mode in [AppThemeMode.light, AppThemeMode.dark]) {
         settings.themeMode.value = mode;
@@ -496,17 +496,17 @@ void main() {
           tester.widget<shadcn.TabPane<String>>(pane).backgroundColor,
           AppTheme.background(tester.element(pane)),
         );
-        sessions.openDashboard();
+        sessions.openWorkbench();
         for (final visible in [true, false]) {
           await settings.setSidebarVisible(visible);
           await tester.pumpAndSettle();
           final rect = tester.getRect(tab);
-          final expected = AppTheme.dashboardHeader(tester.element(tab));
+          final expected = AppTheme.workbenchHeader(tester.element(tab));
           expect(
             tester.widget<shadcn.TabPane<String>>(pane).backgroundColor,
             expected,
           );
-          // 跨过图标下方、TabPane 顶边和仪表盘起始行逐像素取样。
+          // 跨过图标下方、TabPane 顶边和工作区起始行逐像素取样。
           final boundary = tester.renderObject<RenderRepaintBoundary>(
             find.byKey(key),
           );
@@ -545,7 +545,7 @@ void main() {
   }
 
   for (final locale in AppTranslations.supportedLocales) {
-    testWidgets('$locale 仪表盘在深浅主题和紧凑窗口显示六条等高连接', (tester) async {
+    testWidgets('$locale 工作区在深浅主题和紧凑窗口显示六条等高连接', (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1200, 756);
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -636,7 +636,7 @@ void main() {
       final prefix = locale.toLanguageTag();
       final hosts = Get.find<HostController>();
       final settings = Get.find<SettingsController>();
-      await captureWidget(tester, key, '$prefix-dashboard-empty');
+      await captureWidget(tester, key, '$prefix-workbench-empty');
       Get.find<IdentityController>().identities.assignAll([
         for (var i = 0; i < 7; i++)
           Identity(
@@ -754,13 +754,13 @@ void main() {
         lessThan(tester.view.physicalSize.height),
       );
       expect(
-        tester.getTopLeft(find.byKey(const ValueKey('dashboard-main'))).dy,
-        tester.getTopLeft(find.byKey(const ValueKey('dashboard-tools'))).dy,
+        tester.getTopLeft(find.byKey(const ValueKey('workbench-main'))).dy,
+        tester.getTopLeft(find.byKey(const ValueKey('workbench-tools'))).dy,
       );
       await captureWidget(
         tester,
         key,
-        '$prefix-dashboard-desktop',
+        '$prefix-workbench-desktop',
         pixelRatio: 2,
       );
       if (widgetCaptureDir.isNotEmpty) {
@@ -773,7 +773,7 @@ void main() {
         await captureWidget(
           tester,
           key,
-          '$prefix-dashboard-desktop-hover',
+          '$prefix-workbench-desktop-hover',
           pixelRatio: 2,
         );
         await mouse.removePointer();
@@ -782,14 +782,14 @@ void main() {
         final originalSize = tester.view.physicalSize;
         tester.view.physicalSize = const Size(1320, 800);
         sessions.openSettings();
-        sessions.openDashboard();
+        sessions.openWorkbench();
         for (final mode in [AppThemeMode.dark, AppThemeMode.light]) {
           settings.themeMode.value = mode;
           await tester.pumpAndSettle();
           await captureWidget(
             tester,
             key,
-            '$prefix-dashboard-background-${mode.name}',
+            '$prefix-workbench-background-${mode.name}',
             pixelRatio: 2,
           );
         }
@@ -829,37 +829,37 @@ void main() {
         task('waiting')..status.value = TransferStatus.queued,
       ]);
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('dashboard-tab-sessions')));
+      await tester.tap(find.byKey(const ValueKey('workbench-tab-sessions')));
       await tester.pumpAndSettle();
       expect(
-        find.byKey(const ValueKey('dashboard-state-ready')).hitTestable(),
+        find.byKey(const ValueKey('workbench-state-ready')).hitTestable(),
         findsOneWidget,
       );
-      await captureWidget(tester, key, '$prefix-dashboard-sessions');
-      await tester.tap(find.byKey(const ValueKey('dashboard-tab-labels')));
+      await captureWidget(tester, key, '$prefix-workbench-sessions');
+      await tester.tap(find.byKey(const ValueKey('workbench-tab-labels')));
       await tester.pumpAndSettle();
-      await captureWidget(tester, key, '$prefix-dashboard-labels');
-      await tester.tap(find.byKey(const ValueKey('dashboard-tab-recent')));
+      await captureWidget(tester, key, '$prefix-workbench-labels');
+      await tester.tap(find.byKey(const ValueKey('workbench-tab-recent')));
       await tester.pumpAndSettle();
-      await captureWidget(tester, key, '$prefix-dashboard-active');
+      await captureWidget(tester, key, '$prefix-workbench-active');
       await settings.setSidebarVisible(true);
       tester.view.physicalSize = const Size(1280, 800);
       await tester.pumpAndSettle();
       expect(row(preview.last).hitTestable(), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('dashboard-playback')).hitTestable(),
+        find.byKey(const ValueKey('workbench-playback')).hitTestable(),
         findsOneWidget,
       );
-      await captureWidget(tester, key, '$prefix-dashboard-sidebar');
+      await captureWidget(tester, key, '$prefix-workbench-sidebar');
       if (widgetCaptureDir.isNotEmpty) {
         settings.themeMode.value = AppThemeMode.dark;
         await tester.pumpAndSettle();
-        await captureWidget(tester, key, '$prefix-dashboard-sidebar-dark');
+        await captureWidget(tester, key, '$prefix-workbench-sidebar-dark');
         settings.themeMode.value = AppThemeMode.light;
       }
       tester.view.physicalSize = const Size(800, 600);
       await tester.pumpAndSettle();
-      await captureWidget(tester, key, '$prefix-dashboard-compact');
+      await captureWidget(tester, key, '$prefix-workbench-compact');
       hosts.hosts[0] = preview.first.copyWith(
         name:
             'a-very-long-service-name-for-the-edge-network-with-multiple-tags',
@@ -871,7 +871,7 @@ void main() {
       expect(row(preview.first).hitTestable(), findsOneWidget);
       expect(row(preview.last).hitTestable(), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('dashboard-status-rail')),
+        find.byKey(const ValueKey('workbench-status-rail')),
         findsOneWidget,
       );
       await captureWidget(tester, key, '$prefix-welcome-compact');
@@ -898,7 +898,7 @@ void main() {
     });
 
     for (final size in [const Size(800, 600), const Size(1280, 800)]) {
-      testWidgets('$locale $size 仪表盘、快速连接与表单无溢出，操作可见', (tester) async {
+      testWidgets('$locale $size 工作区、快速连接与表单无溢出，操作可见', (tester) async {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = size;
         addTearDown(tester.view.resetDevicePixelRatio);

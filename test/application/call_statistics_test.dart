@@ -1,5 +1,29 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/call_statistics.dart';
+import 'package:pagashell/application/mcp/mcp_server_controller.dart';
+
+class _Mcp extends Fake implements McpServerController {}
+
+class _History implements AgentCallLog {
+  final initial = Completer<List<CallSample>>();
+  final writes = <CallSample>[];
+  bool failNext = false;
+
+  @override
+  Future<List<CallSample>> read() => initial.future;
+
+  @override
+  Future<void> append(CallSample sample, AgentCallTrace trace) async {
+    if (failNext) {
+      failNext = false;
+      throw StateError('unavailable');
+    }
+    writes.add(sample);
+  }
+}
 
 void main() {
   final timestamp = DateTime(2026, 12, 23, 10, 0);
@@ -8,6 +32,84 @@ void main() {
     int durationMs, [
     CallOutcome outcome = CallOutcome.success,
   ]) => (timestamp: timestamp, durationMs: durationMs, outcome: outcome);
+
+  AgentCallTrace trace() =>
+      AgentCallTrace(model: 'demo', protocol: 'openai', apiKey: 'hidden-key');
+
+  test('恢复历史时先显示新请求，按完成顺序写入，始终只保留最近 50 条', () async {
+    final log = _History();
+    final stats = CallStatistics(_Mcp(), agentLog: log);
+    stats.recordAgent(sample(51, CallOutcome.failed), trace());
+    stats.recordAgent(sample(52, CallOutcome.cancelled), trace());
+    expect(stats.agent.map((s) => s.durationMs), [52, 51]);
+    expect(log.writes, isEmpty);
+    log.initial.complete([for (var i = 50; i >= 1; i--) sample(i)]);
+    await stats.flush();
+    expect(stats.agent, hasLength(50));
+    expect(stats.agent.last.durationMs, 3);
+    expect(log.writes, [
+      sample(51, CallOutcome.failed),
+      sample(52, CallOutcome.cancelled),
+    ]);
+    for (var i = 53; i <= 103; i++) {
+      stats.recordAgent(sample(i), trace());
+    }
+    await stats.flush();
+    expect(stats.agent, [for (var i = 103; i >= 54; i--) sample(i)]);
+    expect(log.writes.last, sample(103));
+  });
+
+  test('读取历史失败和单次写入异常不影响之后的日志或当前统计', () async {
+    final log = _History()..failNext = true;
+    final stats = CallStatistics(_Mcp(), agentLog: log);
+    log.initial.completeError(StateError('unreadable'));
+    stats.recordAgent(sample(1), trace());
+    stats.recordAgent(sample(2), trace());
+    await stats.flush();
+    expect(stats.agent, [sample(2), sample(1)]);
+    expect(log.writes, [sample(2)]);
+  });
+
+  test('日志合并重试，移除地址凭据、查询串及服务商回显的密钥，停止后不再变更', () {
+    final endpoint = Uri.parse(
+      'https://user:pass@provider.test:8443/chat?key=private#hidden',
+    );
+    final details = trace()
+      ..request(endpoint, {'stream': true}, stream: true)
+      ..response(422, {'error': 'stream unsupported'})
+      ..request(endpoint, {'stream': false})
+      ..response(200, {
+        'data': ['echo hidden-key'],
+      })
+      ..finish();
+    final text = details.encode(sample(1));
+    for (final part in ['user:pass', 'private', 'hidden', 'key=']) {
+      expect(text, isNot(contains(part)));
+    }
+    final record = jsonDecode(text) as Map;
+    final attempts = ((record['details'] as Map)['attempts'] as List)
+        .cast<Map<String, Object?>>();
+    expect(attempts, hasLength(2));
+    expect(attempts.first['endpoint'], 'https://provider.test:8443/chat');
+    expect(attempts.first['statusCode'], 422);
+    expect((attempts.last['response'] as Map)['data'], ['echo [redacted]']);
+    details.response(500, 'late');
+    expect(details.encode(sample(1)), text);
+  });
+
+  test('流式中断保留已收到的正文，完成时使用合并后的响应', () {
+    final details = trace()
+      ..request(Uri.parse('https://provider.test/chat'), {}, stream: true)
+      ..response(200, null)
+      ..delta('first', false)
+      ..delta('hidden-', false)
+      ..delta('key', false)
+      ..finish(error: 'interrupted');
+    final text = details.encode(sample(1, CallOutcome.cancelled));
+    expect(text, contains('first[redacted]'));
+    expect(text, contains('interrupted'));
+    expect(text, isNot(contains('hidden-key')));
+  });
 
   group('CallSummary', () {
     test('汇总成功、失败、其他结果与均值峰值', () {

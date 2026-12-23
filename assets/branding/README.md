@@ -6,7 +6,7 @@
 
 构建直接使用下列仓库资源。更换原图时，从至少 1024px 的正方形 PNG 导出各平台所需尺寸，并保留透明通道。
 
-- Flutter 界面：`assets/branding/app_icon_256.png`，供仪表盘页头和关于页使用。
+- Flutter 界面：`assets/branding/app_icon_256.png`，供工作区页头和关于页使用。
 - macOS：`macos/Runner/Assets.xcassets/AppIcon.appiconset/`，16–1024px；沿用 Xcode 的 AppIcon 配置。
 - Windows：`windows/runner/resources/app_icon.ico`，含 16、24、32、48、64、128、256px；沿用 EXE 和窗口的 `IDI_APP_ICON` 资源引用。
 - Linux：`linux/runner/resources/app_icon_*.png`，16–512px。CMake 将窗口图标放入 bundle 的 `data/app_icon.png`，并将桌面入口和多尺寸图标放入 `share/applications/`、`share/icons/hicolor/`。

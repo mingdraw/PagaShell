@@ -14,7 +14,6 @@ import '../../../domain/repositories/local_file_repository.dart';
 import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
-import '../../dashboard/dashboard_page.dart';
 import '../../forward/port_forward_center_panel.dart';
 import '../../forward/x11_forward_center_panel.dart';
 import '../../hosts/host_edit_dialog.dart';
@@ -34,6 +33,7 @@ import '../../terminal/docker_logs_panel.dart';
 import '../../terminal/terminal_recording.dart';
 import '../../terminal/terminal_tab_workspace.dart';
 import '../../theme/app_theme.dart';
+import '../../workbench/workbench_page.dart';
 import '../agent_sidebar_scope.dart';
 import '../connect_flow.dart';
 import '../session_close_confirmation.dart';
@@ -210,7 +210,7 @@ class _WorkspaceState extends State<Workspace> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  DashboardPage(active: activeId == null),
+                  WorkbenchPage(active: activeId == null),
                   for (final tab in tabs)
                     _tabView(tab, sessionsById, tab.id == activeId),
                 ],

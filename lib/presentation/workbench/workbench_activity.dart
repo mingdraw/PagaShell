@@ -1,4 +1,4 @@
-part of 'dashboard_page.dart';
+part of 'workbench_page.dart';
 
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({
@@ -33,7 +33,7 @@ class _SectionHeader extends StatelessWidget {
           (section == _Section.labels && counts[section] != 0);
       final separateSearch = width < 320;
       final filterWidth = (english ? 600 : 540) + (recentTypes.length - 2) * 54;
-      final headerHeight = AppTheme.dashboardSectionHeight * scale;
+      final headerHeight = AppTheme.workbenchSectionHeight * scale;
       return Container(
         decoration: _panelHeaderDecoration(context),
         padding: EdgeInsets.fromLTRB(
@@ -58,7 +58,7 @@ class _SectionHeader extends StatelessWidget {
                       child: SizedBox(
                         height: headerHeight,
                         child: Row(
-                          spacing: AppTheme.dashboardOptionGap,
+                          spacing: AppTheme.workbenchOptionGap,
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -105,26 +105,26 @@ class _SectionHeader extends StatelessWidget {
     final active = section == tab;
     final iconOnly = width < 400;
     final color = active
-        ? AppTheme.dashboardAccent(context)
-        : AppTheme.dashboardSecondary(context);
+        ? AppTheme.workbenchAccent(context)
+        : AppTheme.workbenchSecondary(context);
     final label = tab == _Section.recent && english ? '最近'.tr : tab.label.tr;
     final count = counts[tab]!;
     final key = switch (tab) {
-      _Section.sessions => 'dashboard-session-count',
-      _Section.labels => 'dashboard-label-count',
-      _Section.recent => 'dashboard-count-recent',
+      _Section.sessions => 'workbench-session-count',
+      _Section.labels => 'workbench-label-count',
+      _Section.recent => 'workbench-count-recent',
     };
     final child = Semantics(
       selected: active,
       button: true,
       label: iconOnly ? '$label $count' : null,
       child: AppSurfaceAction(
-        key: ValueKey('dashboard-tab-${tab.name}'),
+        key: ValueKey('workbench-tab-${tab.name}'),
         onTap: () => onSelect(tab),
         selected: active,
         selectedColor: shadcn.Colors.transparent,
         borderRadius: BorderRadius.circular(6),
-        hoverColor: AppTheme.dashboardTint(context),
+        hoverColor: AppTheme.workbenchTint(context),
         child: Stack(
           alignment: Alignment.center,
           children: [
@@ -193,12 +193,12 @@ class _SearchField extends StatelessWidget {
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: search,
     builder: (context, value, _) => shadcn.TextField(
-      key: const ValueKey('dashboard-search'),
+      key: const ValueKey('workbench-search'),
       controller: search,
       decoration: BoxDecoration(
-        color: AppTheme.dashboardSurface(context),
+        color: AppTheme.workbenchSurface(context),
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: AppTheme.dashboardBorder(context)),
+        border: Border.all(color: AppTheme.workbenchBorder(context)),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       style: const TextStyle(fontSize: 12),
@@ -270,7 +270,7 @@ class _RecentConnections extends StatelessWidget {
                   () => unawaited(showHostEditDialog(context)),
                 ),
                 secondary: shadcn.OutlineButton(
-                  key: const ValueKey('dashboard-import-services'),
+                  key: const ValueKey('workbench-import-services'),
                   size: shadcn.ButtonSize.small,
                   onPressed: () => Get.find<SessionController>().openSettings(
                     tab: SettingsTab.dataMigration,
@@ -282,7 +282,7 @@ class _RecentConnections extends StatelessWidget {
     }
     return SizedBox(
       key: const ValueKey('welcome-recent-hosts'),
-      height: math.min(AppTheme.dashboardVisibleRows, hosts.length) * rowHeight,
+      height: math.min(AppTheme.workbenchVisibleRows, hosts.length) * rowHeight,
       child: WelcomeConnections(
         recent: true,
         listKey: PageStorageKey((_Section.recent, protocol)),
@@ -340,7 +340,7 @@ class _Activity extends StatelessWidget {
       }
       return SizedBox(
         height:
-            rowHeight * math.min(rows.length, AppTheme.dashboardVisibleRows),
+            rowHeight * math.min(rows.length, AppTheme.workbenchVisibleRows),
         child: ListView.builder(
           key: PageStorageKey((_Section.sessions, group, terms.isEmpty)),
           primary: false,
@@ -378,9 +378,9 @@ class _EmptyActivity extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            DashboardIconWell(
+            WorkbenchIconWell(
               icon: icon,
-              color: AppTheme.dashboardAccent(context),
+              color: AppTheme.workbenchAccent(context),
               tinted: true,
               size: 40,
               iconSize: 18,
@@ -405,7 +405,7 @@ class _EmptyActivity extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.4,
-                    color: AppTheme.dashboardSecondary(context),
+                    color: AppTheme.workbenchSecondary(context),
                   ),
                 ),
               ),
@@ -417,7 +417,7 @@ class _EmptyActivity extends StatelessWidget {
               runSpacing: 6,
               children: [
                 shadcn.OutlineButton(
-                  key: const ValueKey('dashboard-empty-action'),
+                  key: const ValueKey('workbench-empty-action'),
                   onPressed: action.$2,
                   size: shadcn.ButtonSize.small,
                   child: Text(action.$1),
@@ -489,12 +489,12 @@ class _SessionRow extends StatelessWidget {
     final group = _SessionGroup.of(session);
     final statusColor = switch (group) {
       _SessionGroup.failed => AppTheme.menuDanger(context),
-      _SessionGroup.busy => AppTheme.dashboardPending(context),
-      _ => AppTheme.dashboardSecondary(context),
+      _SessionGroup.busy => AppTheme.workbenchPending(context),
+      _ => AppTheme.workbenchSecondary(context),
     };
     return AppSurfaceAction(
-      key: ValueKey('dashboard-session-${session.id}'),
-      hoverColor: AppTheme.dashboardTint(context),
+      key: ValueKey('workbench-session-${session.id}'),
+      hoverColor: AppTheme.workbenchTint(context),
       onTap: () => controller.activate(session.id),
       child: LayoutBuilder(
         builder: (context, size) {
@@ -509,14 +509,14 @@ class _SessionRow extends StatelessWidget {
                   top: 0,
                   height: 1,
                   child: ColoredBox(
-                    color: AppTheme.dashboardRowDivider(context),
+                    color: AppTheme.workbenchRowDivider(context),
                   ),
                 ),
               Padding(
                 padding: EdgeInsets.symmetric(horizontal: inset),
                 child: Row(
                   children: [
-                    DashboardIconWell.service(
+                    WorkbenchIconWell.service(
                       context,
                       icon: session.sessionIcon,
                       host: session.host,
@@ -545,7 +545,7 @@ class _SessionRow extends StatelessWidget {
                             style: theme.typography.mono.copyWith(
                               fontSize: 11.5,
                               height: 1.35,
-                              color: AppTheme.dashboardSecondary(context),
+                              color: AppTheme.workbenchSecondary(context),
                             ),
                           ),
                         ],

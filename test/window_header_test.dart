@@ -98,14 +98,14 @@ void main() {
       );
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
       final codeButton = find.byKey(const ValueKey('open-code-projects'));
-      final dashboard = find.byKey(const ValueKey('open-dashboard'));
-      final dashboardBounds = tester.getRect(dashboard);
+      final workbench = find.byKey(const ValueKey('open-workbench'));
+      final workbenchBounds = tester.getRect(workbench);
       expect(
-        dashboardBounds,
+        workbenchBounds,
         const Rect.fromLTWH(
           AppTheme.sidebarWidth,
           AppTheme.sessionPaneTopMargin,
-          AppTheme.dashboardTabWidth,
+          AppTheme.workbenchTabWidth,
           AppTheme.sessionTabBarHeight,
         ),
       );
@@ -135,7 +135,7 @@ void main() {
         x11,
         proxy,
         deploy,
-        dashboard,
+        workbench,
         codeButton,
         settingsButton,
       ]) {
@@ -159,24 +159,24 @@ void main() {
       );
       await mouse.addPointer(location: headerBlank);
       addTearDown(mouse.removePointer);
-      Future<void> checkDashboardHover() async {
-        final tab = tester.widget<shadcn.Clickable>(dashboard);
+      Future<void> checkWorkbenchHover() async {
+        final tab = tester.widget<shadcn.Clickable>(workbench);
         expect(tab.disableHoverEffect, isTrue);
-        await mouse.moveTo(tester.getCenter(dashboard));
+        await mouse.moveTo(tester.getCenter(workbench));
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
         await tester.pumpAndSettle();
-        expect(tester.getRect(dashboard), dashboardBounds);
+        expect(tester.getRect(workbench), workbenchBounds);
         expect(find.byType(shadcn.TooltipContainer), findsNothing);
         expect(
-          find.descendant(of: dashboard, matching: find.byType(Text)),
+          find.descendant(of: workbench, matching: find.byType(Text)),
           findsNothing,
         );
         await mouse.moveTo(headerBlank);
         await tester.pumpAndSettle();
       }
 
-      await checkDashboardHover();
+      await checkWorkbenchHover();
       for (final entry in {
         settingsButton: '设置',
         forward: '端口转发：未运行',
@@ -203,8 +203,8 @@ void main() {
       }
       await tester.tap(proxy);
       await tester.pumpAndSettle();
-      await checkDashboardHover();
-      expect(tester.getRect(dashboard), dashboardBounds);
+      await checkWorkbenchHover();
+      expect(tester.getRect(workbench), workbenchBounds);
       expect(
         Get.find<SessionController>().activeSession?.kind,
         SessionKind.dynamicProxy,
@@ -212,25 +212,25 @@ void main() {
       final menu = findAppIconButton('会话列表');
       final menuBounds = tester.getRect(menu);
       expect(
-        menuBounds.left - dashboardBounds.right,
+        menuBounds.left - workbenchBounds.right,
         inInclusiveRange(
-          AppTheme.dashboardTabGap,
-          AppTheme.dashboardTabGap + 4,
+          AppTheme.workbenchTabGap,
+          AppTheme.workbenchTabGap + 4,
         ),
       );
       // 旧布局中这里是 TabPane 留给圆角的空白，贴边后也应能激活首页。
-      await tester.tapAt(dashboardBounds.centerLeft + const Offset(2, 0));
+      await tester.tapAt(workbenchBounds.centerLeft + const Offset(2, 0));
       await tester.pumpAndSettle();
       expect(Get.find<SessionController>().activeSessionId.value, isNull);
       expect(tester.getRect(menu), menuBounds);
       await tester.tap(sidebarToggle);
       await tester.pumpAndSettle();
-      for (final button in [...leftButtons, dashboard, menu, settingsButton]) {
+      for (final button in [...leftButtons, workbench, menu, settingsButton]) {
         expect(button.hitTestable(), findsOneWidget);
       }
       final pane = find.byType(shadcn.TabPane<String>);
       final radius = AppTheme.sessionPaneRadius(tester.element(pane));
-      final detached = tester.getRect(dashboard);
+      final detached = tester.getRect(workbench);
       expect(
         detached.left - radius.bottomLeft.x,
         greaterThanOrEqualTo(leftBounds.last.right),
@@ -241,7 +241,7 @@ void main() {
       expect(tester.getRect(settingsButton), settingsBounds);
       await tester.tap(sidebarToggle);
       await tester.pumpAndSettle();
-      expect(tester.getRect(dashboard), dashboardBounds);
+      expect(tester.getRect(workbench), workbenchBounds);
       expect(tester.getRect(menu), menuBounds);
       await tester.tap(agentButton);
       await tester.pumpAndSettle();
@@ -294,13 +294,13 @@ void main() {
         expect(opacity(), lessThan(1));
         expect(tester.state(fill), same(fillState));
         final toolbarRight = tester.getRect(deploy).right;
-        final dashboard = tester.getRect(
-          find.byKey(const ValueKey('open-dashboard')),
+        final workbench = tester.getRect(
+          find.byKey(const ValueKey('open-workbench')),
         );
-        expect(dashboard.left, greaterThanOrEqualTo(toolbarRight - 0.5));
+        expect(workbench.left, greaterThanOrEqualTo(toolbarRight - 0.5));
         expect(
           tester.getRect(sessionList).left,
-          greaterThanOrEqualTo(dashboard.right),
+          greaterThanOrEqualTo(workbench.right),
         );
         expect(
           tester.getRect(find.byType(shadcn.KeyedTabItem<String>)).left,
@@ -387,10 +387,10 @@ void main() {
               isMac ? AppTheme.macSessionPaneRadius : theme.radiusLg,
             ),
           );
-          final dashboard = tester.getRect(
-            find.byKey(const ValueKey('open-dashboard')),
+          final workbench = tester.getRect(
+            find.byKey(const ValueKey('open-workbench')),
           );
-          expect(dashboard.bottomLeft, tester.getTopLeft(contentCard));
+          expect(workbench.bottomLeft, tester.getTopLeft(contentCard));
           expect(
             find.ancestor(of: pane, matching: find.byType(OverflowBox)),
             findsNothing,
@@ -927,7 +927,7 @@ void main() {
       final local = find.byKey(const ValueKey('open-local-terminal'));
       final playback = find.byKey(const ValueKey('open-playback'));
       final appSettings = find.byKey(const ValueKey('app-settings-button'));
-      final dashboard = find.byKey(const ValueKey('open-dashboard'));
+      final workbench = find.byKey(const ValueKey('open-workbench'));
 
       final leftButtons = [toggle, forward, x11, proxy, deploy];
       final rightButtons = [agent, code, local, playback, appSettings];
@@ -946,7 +946,7 @@ void main() {
         expect(expectedLeft[i].left, expectedLeft[i - 1].right);
       }
       expect(
-        tester.getRect(dashboard).left,
+        tester.getRect(workbench).left,
         greaterThanOrEqualTo(expectedLeft.last.right),
       );
       for (var i = 1; i < expectedRight.length; i++) {
@@ -974,12 +974,12 @@ void main() {
       settings.sidebarWidth.value = AppTheme.sidebarMinWidth;
       await tester.pumpAndSettle();
       expect(leftButtons.map(tester.getRect), orderedEquals(expectedLeft));
-      // macOS 的交通灯与五个按钮比最窄侧栏宽，仪表盘必须避让实际占用宽度。
+      // macOS 的交通灯与五个按钮比最窄侧栏宽，工作区必须避让实际占用宽度。
       expect(
-        tester.getRect(dashboard).left,
+        tester.getRect(workbench).left,
         greaterThanOrEqualTo(expectedLeft.last.right),
       );
-      expect(dashboard.hitTestable(), findsOneWidget);
+      expect(workbench.hitTestable(), findsOneWidget);
       expect(x11.hitTestable(), findsOneWidget);
       expect(rightButtons.map(tester.getRect), orderedEquals(expectedRight));
       expect(
@@ -1001,14 +1001,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(findAppIcon(AppIcons.chevronDown), findsOneWidget);
 
-      // 2. 分别在宽 (264)/窄 (200) 记忆宽度下折叠侧栏：左右按钮与仪表盘位置均一致。
+      // 2. 分别在宽 (264)/窄 (200) 记忆宽度下折叠侧栏：左右按钮与工作区位置均一致。
       settings.sidebarWidth.value = AppTheme.sidebarWidth;
       await tester.pumpAndSettle();
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       final collapsedLeft = leftButtons.map(tester.getRect).toList();
       final collapsedRight = rightButtons.map(tester.getRect).toList();
-      final collapsedDashboard = tester.getRect(dashboard);
+      final collapsedWorkbench = tester.getRect(workbench);
       expect(collapsedLeft, orderedEquals(expectedLeft));
       expect(collapsedRight, orderedEquals(expectedRight));
 
@@ -1030,7 +1030,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(leftButtons.map(tester.getRect), orderedEquals(collapsedLeft));
       expect(rightButtons.map(tester.getRect), orderedEquals(collapsedRight));
-      expect(tester.getRect(dashboard), collapsedDashboard);
+      expect(tester.getRect(workbench), collapsedWorkbench);
 
       // 折叠态下开关 Agent 面板后，右侧 [AI, 本地终端, 回放, 设置] 仍固定且可点击。
       await tester.tap(agent);

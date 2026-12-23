@@ -25,19 +25,47 @@ import '../identities/identity_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 
-typedef _ToolOutcome = ({McpToolResult result, String note});
+typedef _ToolOutcome = ({McpToolResult result, String note, bool denied});
 
-_ToolOutcome _toolError(String text, String note) =>
-    (result: McpToolResult(text: text, isError: true), note: note);
+_ToolOutcome _toolError(String text, String note, {bool denied = false}) => (
+  result: McpToolResult(text: text, isError: true),
+  note: note,
+  denied: denied,
+);
 
 _ToolOutcome _fileFailure(RemoteFileOpsException error, String path) =>
     _toolError(
       encodeRemoteFileToolError(error, path),
       '${error.error.name}: $path',
+      denied: error.error == RemoteFileError.sensitive,
     );
 
 _ToolOutcome _toolJson(Map<String, Object?> data, String note) =>
-    (result: McpToolResult(text: jsonEncode(data)), note: note);
+    (result: McpToolResult(text: jsonEncode(data)), note: note, denied: false);
+
+// Only classify explicit policy codes. A batch with any real error is a failure.
+bool _remoteCodeDenied(Map<String, Object?> data) {
+  const denied = {
+    'disabled_or_disconnected',
+    'invalid_or_protected_path',
+    'invalid_or_protected_root',
+    'invalid_command_or_credentials',
+    'sensitive',
+  };
+  if (data['error'] != 'some_files_unavailable') {
+    return denied.contains(data['error']);
+  }
+  final files = data['files'];
+  if (files is! List) return false;
+  var blocked = false;
+  for (final file in files) {
+    if (file is! Map) return false;
+    if (!file.containsKey('error')) continue;
+    if (!denied.contains(file['error'])) return false;
+    blocked = true;
+  }
+  return blocked;
+}
 
 /// 将 MCP 工具、资源和提示词映射到 PagaShell 的实时 SSH 会话与安全运维能力。
 ///
@@ -359,10 +387,25 @@ class McpToolExecutor implements McpServerDelegate {
     Map<String, dynamic> arguments, {
     McpToolSession? clientSession,
   }) async {
+    final call = await callToolWithAudit(
+      name,
+      arguments,
+      clientSession: clientSession,
+    );
+    onAudit(call.audit);
+    return call.result;
+  }
+
+  /// 转发给守护进程时由它统一记录，保留本次调用的拒绝判定。
+  Future<({McpToolResult result, McpAuditEntry audit})> callToolWithAudit(
+    String name,
+    Map<String, dynamic> arguments, {
+    McpToolSession? clientSession,
+  }) async {
     final stopwatch = Stopwatch()..start();
     String? targetLabel;
 
-    McpToolResult finish(
+    ({McpToolResult result, McpAuditEntry audit}) finish(
       McpToolResult result, {
       McpAuditStatus? overrideStatus,
       String? note,
@@ -376,8 +419,9 @@ class McpToolExecutor implements McpServerDelegate {
           maxChars: 160,
         ),
       );
-      onAudit(
-        McpAuditEntry(
+      return (
+        result: result,
+        audit: McpAuditEntry(
           timestamp: DateTime.now(),
           toolName: name,
           target: targetLabel == null ? null : scrubAgentOutput(targetLabel),
@@ -386,7 +430,6 @@ class McpToolExecutor implements McpServerDelegate {
           summary: summary,
         ),
       );
-      return result;
     }
 
     try {
@@ -426,16 +469,19 @@ class McpToolExecutor implements McpServerDelegate {
         );
         final failed =
             data.containsKey('error') || data['completionKnown'] == false;
+        final denied = _remoteCodeDenied(data);
         return finish(
           McpToolResult(
             text: jsonEncode(data),
             structuredContent: data,
             isError: failed,
           ),
-          overrideStatus: data['error'] == 'disabled_or_disconnected'
-              ? McpAuditStatus.denied
-              : null,
-          note: failed ? 'remote code operation failed' : 'ok',
+          overrideStatus: denied ? McpAuditStatus.denied : null,
+          note: denied
+              ? 'remote code operation denied'
+              : failed
+              ? 'remote code operation failed'
+              : 'ok',
         );
       }
       switch (name) {
@@ -549,25 +595,23 @@ class McpToolExecutor implements McpServerDelegate {
           );
 
         case 'exec_ssh_command':
-          final outcome = await _execSshCommand(arguments, target);
-          return finish(
-            outcome.result,
-            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
-            note: outcome.note,
-          );
-
         case 'read_remote_file':
         case 'edit_remote_file':
         case 'rollback_remote_file':
         case 'send_terminal_command':
           final operation = switch (name) {
+            'exec_ssh_command' => _execSshCommand,
             'edit_remote_file' => _editRemoteFile,
             'rollback_remote_file' => _rollbackRemoteFile,
             'send_terminal_command' => _sendTerminalCommand,
             _ => _readRemoteFile,
           };
           final outcome = await operation(arguments, target);
-          return finish(outcome.result, note: outcome.note);
+          return finish(
+            outcome.result,
+            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
+            note: outcome.note,
+          );
         default:
           final outcome = await runSshInspectionTool(
             name,
@@ -1041,7 +1085,7 @@ class McpToolExecutor implements McpServerDelegate {
     }
   }
 
-  Future<({McpToolResult result, String note, bool denied})> _execSshCommand(
+  Future<_ToolOutcome> _execSshCommand(
     Map<String, dynamic> arguments,
     Session target,
   ) async {
@@ -1210,7 +1254,7 @@ class McpToolExecutor implements McpServerDelegate {
         if (validationPassed == false) 'note': 'Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.',
       }, '$path (+${diff.added}/-${diff.removed})');
     } on InvalidRemoteEdit catch (error) {
-      return _toolError(error.message, error.note);
+      return _toolError(error.message, error.note, denied: error.denied);
     } on RemoteFileOpsException catch (error) {
       return _fileFailure(error, path);
     }
@@ -1273,6 +1317,7 @@ class McpToolExecutor implements McpServerDelegate {
       return _toolError(
         'Invalid command. Nothing sent to terminal.',
         'invalid terminal command',
+        denied: true,
       );
     }
     if (!sessions.canSendCommandToSession(target.id)) {

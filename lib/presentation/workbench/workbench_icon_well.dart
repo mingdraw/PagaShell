@@ -6,8 +6,8 @@ import '../components/app_icon.dart';
 import '../theme/app_theme.dart';
 
 /// 服务、会话、联想列表和工具入口共用的图标底板。
-class DashboardIconWell extends StatelessWidget {
-  const DashboardIconWell({
+class WorkbenchIconWell extends StatelessWidget {
+  const WorkbenchIconWell({
     required this.icon,
     required this.color,
     this.tinted = false,
@@ -18,19 +18,19 @@ class DashboardIconWell extends StatelessWidget {
   });
 
   /// 默认图标与地址文字采用相同对比度，悬停也不覆盖用户设置的色标。
-  factory DashboardIconWell.service(
+  factory WorkbenchIconWell.service(
     BuildContext context, {
     required AppIcons icon,
     required Host host,
     bool active = false,
     double size = 32,
-  }) => DashboardIconWell(
+  }) => WorkbenchIconWell(
     icon: icon,
     color: host.colorValue != null
         ? AppTheme.hostIconColor(context, host)
         : active
-        ? AppTheme.dashboardAccent(context)
-        : AppTheme.dashboardSecondary(context),
+        ? AppTheme.workbenchAccent(context)
+        : AppTheme.workbenchSecondary(context),
     tinted: host.colorValue != null || active,
     size: size,
   );
@@ -52,11 +52,11 @@ class DashboardIconWell extends StatelessWidget {
         borderRadius: BorderRadius.circular(radius),
         color: tinted
             ? color.withValues(alpha: dark ? 0.14 : 0.085)
-            : AppTheme.dashboardIconWell(context),
+            : AppTheme.workbenchIconWell(context),
         border: Border.all(
           color: tinted
               ? color.withValues(alpha: dark ? 0.21 : 0.15)
-              : AppTheme.dashboardSubtleBorder(context),
+              : AppTheme.workbenchSubtleBorder(context),
         ),
       ),
       alignment: Alignment.center,

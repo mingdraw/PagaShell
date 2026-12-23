@@ -19,3 +19,4 @@ pub mod ssh;
 pub mod ssh_keys;
 pub mod terminal;
 pub mod vnc;
+pub mod workbench;

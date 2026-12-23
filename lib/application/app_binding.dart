@@ -42,6 +42,7 @@ import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
 import '../infrastructure/ssh/rdp_bitmap_cache.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
 import '../infrastructure/storage/application_directories.dart';
+import '../infrastructure/storage/rust_agent_call_log.dart';
 import '../infrastructure/terminal/native_system_font_provider.dart';
 import '../infrastructure/terminal/rust_local_terminal_engine.dart';
 import '../infrastructure/terminal/rust_terminal_recording.dart';
@@ -452,7 +453,10 @@ class AppBinding extends Bindings {
       ),
       permanent: true,
     );
-    final calls = Get.put(CallStatistics(mcp), permanent: true);
+    final calls = Get.put(
+      CallStatistics(mcp, agentLog: const RustAgentCallLog()),
+      permanent: true,
+    );
     final codeProjects = Get.put(
       CodeProjectsController(
         enabled: settings.experimentalRemoteCode,
@@ -474,6 +478,7 @@ class AppBinding extends Bindings {
     Get.lazyPut<AgentController>(
       () => AgentController(
         onModelCall: calls.recordAgent,
+        flushModelCalls: calls.flush,
         projects: codeProjects,
         remoteCode: remoteCode,
         connect: Get.find<GetConnect>(tag: 'ai'),

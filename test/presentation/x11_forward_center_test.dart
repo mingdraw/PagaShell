@@ -188,11 +188,11 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('仪表盘、顶栏和 SSH 右键共用唯一中心，按需检测本机，只保存有序的服务 ID', (tester) async {
+  testWidgets('工作区、顶栏和 SSH 右键共用唯一中心，按需检测本机，只保存有序的服务 ID', (tester) async {
     await mount(tester);
     expect(engine.probes, 0);
-    await tester.ensureVisible(key('dashboard-x11'));
-    await tester.tap(key('dashboard-x11'));
+    await tester.ensureVisible(key('workbench-x11'));
+    await tester.tap(key('workbench-x11'));
     await tester.pumpAndSettle();
     expect(find.byType(X11ForwardCenterPanel), findsOneWidget);
     expect(engine.probes, 1);

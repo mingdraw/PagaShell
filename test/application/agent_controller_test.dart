@@ -104,6 +104,8 @@ void main() {
     InMemoryAiSettingsRepository? preferences,
     RxBool? remoteDevelopment,
     void Function(CallSample)? onModelCall,
+    void Function(AgentCallTrace)? onTrace,
+    Future<void> Function()? flushModelCalls,
   }) async {
     final store = InMemorySecretStore();
     final settings = AiSettingsController(
@@ -123,7 +125,11 @@ void main() {
         : (RemoteCodeTools(remoteDevelopment, sessions)..onInit());
     final conversations = history ?? InMemoryAgentConversationRepository();
     final agent = AgentController(
-      onModelCall: onModelCall,
+      onModelCall: (sample, trace) {
+        onTrace?.call(trace);
+        onModelCall?.call(sample);
+      },
+      flushModelCalls: flushModelCalls,
       remoteCode: code,
       connect: connect,
       settings: settings,
@@ -214,6 +220,8 @@ void main() {
 
   test('逐次统计对话模型请求，排除连接测试和工具执行，记录模型失败', () async {
     final samples = <CallSample>[];
+    final traces = <AgentCallTrace>[];
+    var flushed = false;
     var posts = 0;
     final app = await setup(
       FakeAiConnect(
@@ -224,9 +232,14 @@ void main() {
         },
       ),
       onModelCall: samples.add,
+      onTrace: traces.add,
+      flushModelCalls: () async {
+        flushed = true;
+      },
     );
     await app.agent.testConnection(app.agent.currentModel!);
     expect(samples, isEmpty);
+    expect(traces, isEmpty);
     await app.agent.send('check');
     expect(samples.map((s) => s.outcome), [
       CallOutcome.success,
@@ -236,6 +249,23 @@ void main() {
     expect(samples, hasLength(3));
     expect(samples.last.outcome, CallOutcome.failed);
     expect(samples.every((s) => s.durationMs >= 0), isTrue);
+    expect(traces, hasLength(3));
+    final log = traces.first.encode(samples.first);
+    expect(log, isNot(contains('private-test-key')));
+    final details = (jsonDecode(log) as Map)['details'] as Map;
+    final attempt = (details['attempts'] as List).single as Map;
+    final messages = (attempt['request'] as Map)['messages'] as List;
+    expect(messages.last, containsPair('content', 'check'));
+    expect(jsonEncode(attempt['response']), contains('get_workspace_context'));
+    final failed = jsonDecode(traces.last.encode(samples.last)) as Map;
+    final failure = failed['details'] as Map;
+    expect(
+      (failure['attempts'] as List).single,
+      containsPair('statusCode', 503),
+    );
+    expect(failure['error'], app.agent.error.value);
+    expect(await app.agent.prepareForExit(), isTrue);
+    expect(flushed, isTrue);
   });
 
   test('统计回调异常不影响模型回复和队列清理', () async {
@@ -258,6 +288,7 @@ void main() {
 
   test('停止时仅统计已发出的请求，迟到的响应不影响下一次请求', () async {
     final samples = <CallSample>[];
+    final traces = <AgentCallTrace>[];
     final started = List.generate(2, (_) => Completer<void>());
     final replies = List.generate(2, (_) => Completer<Response<dynamic>>());
     var posts = 0;
@@ -267,6 +298,7 @@ void main() {
         return replies[posts++].future;
       }),
       onModelCall: samples.add,
+      onTrace: traces.add,
     );
     final first = app.agent.send('first');
     await started[0].future;
@@ -285,6 +317,13 @@ void main() {
       CallOutcome.cancelled,
       CallOutcome.success,
     ]);
+    expect(traces, hasLength(2));
+    expect(traces.first.encode(samples.first), contains('first'));
+    expect(
+      traces.first.encode(samples.first),
+      isNot(contains('late response')),
+    );
+    expect(traces.last.encode(samples.last), contains('next'));
   });
 
   test('四种 Agent 协议默认隐藏开发工具，启用时按相同参数声明工具', () async {
@@ -2141,6 +2180,7 @@ void main() {
     for (final format in AiApiFormat.values) {
       test('$format 使用同一模型和独立无工具请求，原命令只执行一次', () async {
         final samples = <CallSample>[];
+        final traces = <AgentCallTrace>[];
         var posts = 0;
         final connect = FakeAiConnect(
           (request) => switch (++posts) {
@@ -2157,6 +2197,7 @@ void main() {
           connect,
           format: format,
           onModelCall: samples.add,
+          onTrace: traces.add,
         );
         final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
         final target = terminal('staging', [], engine: ssh);
@@ -2171,6 +2212,14 @@ void main() {
             .where((req) => req.method == 'POST')
             .toList();
         expect(requests, hasLength(3));
+        expect(traces.map((trace) => trace.kind), [
+          'chat',
+          'commandReview',
+          'chat',
+        ]);
+        final reviewLog = traces[1].encode(samples[1]);
+        expect(reviewLog, contains('READ_ONLY'));
+        expect(reviewLog, isNot(contains('private user question')));
         final review = requests[1];
         expect(review.url, requests.first.url);
         expect(review.headers, requests.first.headers);

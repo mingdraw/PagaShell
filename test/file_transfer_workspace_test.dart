@@ -650,7 +650,7 @@ void main() {
     expect(find.byType(shadcn.KeyedTabItem<String>), findsNothing);
     expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
     expect(
-      find.byKey(const ValueKey('open-dashboard')).hitTestable(),
+      find.byKey(const ValueKey('open-workbench')).hitTestable(),
       findsOneWidget,
     );
     expect(find.byKey(const ValueKey('welcome-command-bar')), findsOneWidget);
@@ -680,13 +680,13 @@ void main() {
     await tester.pumpAndSettle();
     await captureWidget(tester, key, 'narrow-tab-pane');
     expect(tester.takeException(), isNull);
-    final dashboard = find.byKey(const ValueKey('open-dashboard'));
-    final pinned = tester.getRect(dashboard);
+    final workbench = find.byKey(const ValueKey('open-workbench'));
+    final pinned = tester.getRect(workbench);
     final originalTabs = controller.tabs.map((tab) => tab.id).toList();
     await tester.tap(findAppIconButton('会话列表'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('仪表盘'), findsNothing);
+    expect(find.text('工作区'), findsNothing);
     await tester.tap(find.text('production-server-with-long-name-7 · 终端'));
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, 'overflow-7');
@@ -708,13 +708,13 @@ void main() {
     }
 
     expectTabVisible('production-server-with-long-name-7');
-    expect(tester.getRect(dashboard), pinned);
-    await tester.tap(dashboard);
+    expect(tester.getRect(workbench), pinned);
+    await tester.tap(workbench);
     await tester.pumpAndSettle();
     expect(controller.activeSessionId.value, isNull);
     expect(controller.tabs.map((tab) => tab.id), orderedEquals(originalTabs));
     expect(find.byKey(const ValueKey('welcome-command-bar')), findsOneWidget);
-    expect(tester.getRect(dashboard), pinned);
+    expect(tester.getRect(workbench), pinned);
 
     // 从右端再切回左侧不可见项，确认两个方向都能自动定位。
     await tester.tap(findAppIconButton('会话列表'));

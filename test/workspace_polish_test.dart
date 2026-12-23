@@ -163,7 +163,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('仪表盘点击最近连接后直接打开会话', (tester) async {
+  testWidgets('工作区点击最近连接后直接打开会话', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -857,7 +857,7 @@ void main() {
     expect(sessions.tabs.map((t) => t.id), [s2]);
   });
 
-  testWidgets('仪表盘最近连接显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
+  testWidgets('工作区最近连接显示协议、标签与工作区统计，支持悬停文件传输和右键菜单', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -974,7 +974,7 @@ void main() {
     expect(sessions.sessions.single.kind, SessionKind.fileTransfer);
   });
 
-  testWidgets('仪表盘 RDP 和 VNC 更多菜单保留连接和编辑，隐藏新建会话', (tester) async {
+  testWidgets('工作区 RDP 和 VNC 更多菜单保留连接和编辑，隐藏新建会话', (tester) async {
     await tester.pumpWidget(
       PagaShellApp(binding: InMemoryBinding(), platform: TargetPlatform.macOS),
     );
@@ -1010,7 +1010,7 @@ void main() {
     }
   });
 
-  testWidgets('仪表盘只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
+  testWidgets('工作区只展示最近连接，协议筛选和原位搜索互不干扰', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1092,7 +1092,7 @@ void main() {
     expect(tester.getRect(popover).width, closeTo(bar.width, 1));
     expect(
       tester.getRect(popover).top,
-      closeTo(bar.bottom + AppTheme.dashboardSuggestionGap, 1),
+      closeTo(bar.bottom + AppTheme.workbenchSuggestionGap, 1),
     );
     expect(
       tester.getTopLeft(result('new')).dy,
@@ -1115,7 +1115,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('welcome-search-clear')));
     await tester.pumpAndSettle();
     expect(result('new').hitTestable(), findsOneWidget);
-    await tester.tap(find.text('仪表盘'));
+    await tester.tap(find.text('工作区'));
     await tester.pumpAndSettle();
     expect(popover, findsNothing);
     expect(row('old'), findsNothing);
@@ -1128,7 +1128,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('仪表盘无历史时隐藏列表，有历史时可在窄窗筛选并通过更多操作编辑', (tester) async {
+  testWidgets('工作区无历史时隐藏列表，有历史时可在窄窗筛选并通过更多操作编辑', (tester) async {
     tester.view.physicalSize = const Size(800, 600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1196,7 +1196,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('仪表盘用方向键选择相邻服务，回车只连接该行', (tester) async {
+  testWidgets('工作区用方向键选择相邻服务，回车只连接该行', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1250,7 +1250,7 @@ void main() {
     expect(sessions.single.kind, SessionKind.terminal);
   });
 
-  testWidgets('仪表盘搜索跟随窗口缩放，命令面板快捷键保持独立', (tester) async {
+  testWidgets('工作区搜索跟随窗口缩放，命令面板快捷键保持独立', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1282,7 +1282,7 @@ void main() {
     expect(
       tester.getTopLeft(popover).dy,
       closeTo(
-        tester.getBottomLeft(bar).dy + AppTheme.dashboardSuggestionGap,
+        tester.getBottomLeft(bar).dy + AppTheme.workbenchSuggestionGap,
         1,
       ),
     );
@@ -1296,7 +1296,7 @@ void main() {
   });
 
   for (final method in ['键盘', '点选', '快速连接按钮', '文件传输']) {
-    testWidgets('仪表盘用$method连接搜索结果，不打开命令面板', (tester) async {
+    testWidgets('工作区用$method连接搜索结果，不打开命令面板', (tester) async {
       await tester.pumpWidget(
         PagaShellApp(
           binding: InMemoryBinding(sshEngine: _FakeEngine()),
@@ -1348,7 +1348,7 @@ void main() {
     });
   }
 
-  testWidgets('仪表盘支持临时 SSH，输入法组词不触发连接，地址不会保存到历史', (tester) async {
+  testWidgets('工作区支持临时 SSH，输入法组词不触发连接，地址不会保存到历史', (tester) async {
     await tester.pumpWidget(
       PagaShellApp(
         binding: InMemoryBinding(sshEngine: _FakeEngine()),
@@ -1387,7 +1387,7 @@ void main() {
     expect(Get.find<SettingsController>().sidebarRecentHostIds, isEmpty);
   });
 
-  testWidgets('仪表盘搜索框按 Tab 进入命令面板键帽和快速连接按钮，点击键帽关闭联想', (tester) async {
+  testWidgets('工作区搜索框按 Tab 进入命令面板键帽和快速连接按钮，点击键帽关闭联想', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);

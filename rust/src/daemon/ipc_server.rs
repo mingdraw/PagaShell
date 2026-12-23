@@ -546,7 +546,7 @@ impl DaemonHub {
             "sync.ui_delta" => {
                 let params: Value = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效的 UI 变更"))?;
-                // Absent means no focus change. Explicit null selects the dashboard.
+                // Absent means no focus change. Explicit null selects the workbench.
                 let active = match params.get("activeSessionId") {
                     None => None,
                     Some(Value::Null) => Some(None),

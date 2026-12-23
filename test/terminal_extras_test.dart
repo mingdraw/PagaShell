@@ -284,10 +284,10 @@ void main() {
       for (var i = 1; i < leftRects.length; i++) {
         expect(leftRects[i].left, leftRects[i - 1].right);
       }
-      final dashboard = find.byKey(const ValueKey('open-dashboard'));
+      final workbench = find.byKey(const ValueKey('open-workbench'));
       expect(
         leftRects.last.right,
-        lessThanOrEqualTo(tester.getRect(dashboard).left),
+        lessThanOrEqualTo(tester.getRect(workbench).left),
       );
       expect(x11.hitTestable(), findsOneWidget);
       for (var i = 1; i < rightRects.length; i++) {

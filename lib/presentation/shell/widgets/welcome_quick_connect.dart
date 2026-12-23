@@ -14,10 +14,10 @@ import '../../components/app_icon.dart';
 import '../../components/app_icon_button.dart';
 import '../../components/app_indexed_selection.dart';
 import '../../components/app_list_row.dart';
-import '../../dashboard/dashboard_icon_well.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../settings/shortcut_bindings.dart';
 import '../../theme/app_theme.dart';
+import '../../workbench/workbench_icon_well.dart';
 import '../command_palette.dart';
 import '../connect_flow.dart';
 import '../connection_search.dart';
@@ -101,7 +101,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           widthConstraint: shadcn.PopoverConstraint.flexible,
           anchorAlignment: Alignment.bottomCenter,
           alignment: Alignment.topCenter,
-          offset: const Offset(0, AppTheme.dashboardSuggestionGap),
+          offset: const Offset(0, AppTheme.workbenchSuggestionGap),
           modal: false,
           dismissBackdropFocus: false,
           consumeOutsideTaps: false,
@@ -178,7 +178,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   }
 
   double _rowHeight(BuildContext context) => math.max(
-    AppTheme.dashboardSuggestionHeight,
+    AppTheme.workbenchSuggestionHeight,
     (MediaQuery.textScalerOf(context).scale(25) * 1.4 + 10).ceilToDouble(),
   );
 
@@ -217,9 +217,9 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
 
   @override
   Widget build(BuildContext context) {
-    final accent = AppTheme.dashboardAccent(context);
-    final secondary = AppTheme.dashboardSecondary(context);
-    final border = AppTheme.dashboardBorder(context);
+    final accent = AppTheme.workbenchAccent(context);
+    final secondary = AppTheme.workbenchSecondary(context);
+    final border = AppTheme.workbenchBorder(context);
     return shadcn.OverlayAnchor(
       anchor: this,
       child: TapRegion(
@@ -231,7 +231,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           child: DecoratedBox(
             key: const ValueKey('welcome-command-bar'),
             decoration: BoxDecoration(
-              color: AppTheme.dashboardCommandSurface(context),
+              color: AppTheme.workbenchCommandSurface(context),
               border: Border.all(
                 color: _focus.hasFocus
                     ? accent
@@ -240,9 +240,9 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                     : border,
               ),
               borderRadius: BorderRadius.circular(
-                AppTheme.dashboardPanelRadius,
+                AppTheme.workbenchPanelRadius,
               ),
-              boxShadow: AppTheme.dashboardCommandShadow(
+              boxShadow: AppTheme.workbenchCommandShadow(
                 context,
                 focused: _focus.hasFocus,
               ),
@@ -317,8 +317,8 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   }
 
   Widget _connectButton(BuildContext context) {
-    final bg = AppTheme.dashboardAccent(context);
-    final fg = AppTheme.dashboardPrimaryFg(context);
+    final bg = AppTheme.workbenchAccent(context);
+    final fg = AppTheme.workbenchPrimaryFg(context);
     return shadcn.ButtonStyleOverride(
       decoration: (_, states, _) => BoxDecoration(
         color: Color.lerp(
@@ -377,7 +377,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           decoration: const BoxDecoration(),
           padding: const EdgeInsets.symmetric(vertical: 4),
           style: const TextStyle(fontSize: 13.5),
-          cursorColor: AppTheme.dashboardAccent(context),
+          cursorColor: AppTheme.workbenchAccent(context),
           hintText: hint,
           placeholder: Text(
             hint,
@@ -385,7 +385,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 13.5,
-              color: AppTheme.dashboardSecondary(context),
+              color: AppTheme.workbenchSecondary(context),
             ),
           ),
         ),
@@ -434,10 +434,10 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: AppTheme.dashboardSurfaceMuted(context),
+                        color: AppTheme.workbenchSurfaceMuted(context),
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
-                          color: AppTheme.dashboardBorder(context),
+                          color: AppTheme.workbenchBorder(context),
                         ),
                         boxShadow: dark
                             ? null
@@ -475,15 +475,15 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
     final height = _rowHeight(context);
     final rows = ((MediaQuery.sizeOf(context).height * 0.5 - 46) / height)
         .floor()
-        .clamp(1, AppTheme.dashboardSuggestionVisibleRows);
+        .clamp(1, AppTheme.workbenchSuggestionVisibleRows);
     return Container(
       key: const ValueKey('welcome-search-popover'),
       width: _anchorWidth.value,
       decoration: BoxDecoration(
-        color: AppTheme.dashboardSurface(context),
-        border: Border.all(color: AppTheme.dashboardBorder(context)),
-        borderRadius: BorderRadius.circular(AppTheme.dashboardPanelRadius),
-        boxShadow: AppTheme.dashboardPopoverShadow(context),
+        color: AppTheme.workbenchSurface(context),
+        border: Border.all(color: AppTheme.workbenchBorder(context)),
+        borderRadius: BorderRadius.circular(AppTheme.workbenchPanelRadius),
+        boxShadow: AppTheme.workbenchPopoverShadow(context),
       ),
       padding: const EdgeInsets.all(6),
       child: results.length == 0
@@ -503,7 +503,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                     data: theme.copyWith(
                       colorScheme: () => colors.copyWith(
                         accent: () =>
-                            AppTheme.dashboardTint(context, selected: true),
+                            AppTheme.workbenchTint(context, selected: true),
                       ),
                     ),
                     child: ListView.builder(
@@ -564,7 +564,7 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   Widget _resultRow(BuildContext context, _Suggestions results, int index) {
     final theme = shadcn.Theme.of(context);
     final host = results.entries.elementAtOrNull(index)?.host;
-    final muted = AppTheme.dashboardSecondary(context);
+    final muted = AppTheme.workbenchSecondary(context);
     return MouseRegion(
       onHover: (_) => _selected.value = index,
       child: AppIndexedSelection(
@@ -581,13 +581,13 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           borderRadius: BorderRadius.circular(6),
           contentPadding: const EdgeInsets.symmetric(horizontal: 8),
           leading: host == null
-              ? DashboardIconWell(
+              ? WorkbenchIconWell(
                   icon: AppIcons.terminal,
-                  color: AppTheme.dashboardAccent(context),
+                  color: AppTheme.workbenchAccent(context),
                   tinted: true,
                   size: 28,
                 )
-              : DashboardIconWell.service(
+              : WorkbenchIconWell.service(
                   context,
                   icon: AppIcons.forHost(host),
                   host: host,

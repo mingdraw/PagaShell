@@ -539,7 +539,7 @@ class _ProjectInspectorState extends State<_ProjectInspector> {
                 onPressed: _busy
                     ? null
                     : () => _detail(title, ProjectTool.gitDiff, {'path': path}),
-                child: Text('工作区'.tr),
+                child: Text('Git 工作区'.tr),
               ),
           ] else if (canRead)
             shadcn.GhostButton(

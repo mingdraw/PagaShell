@@ -189,8 +189,9 @@ bool isProtectedConfig(String path) =>
     path.startsWith('/etc/') || path.startsWith('/private/etc/');
 
 class InvalidRemoteEdit implements Exception {
-  const InvalidRemoteEdit(this.message, this.note);
+  const InvalidRemoteEdit(this.message, this.note, {this.denied = false});
   final String message, note;
+  final bool denied;
 }
 
 /// Shared preparation only. The caller controls approval, session lifetime,
@@ -246,6 +247,7 @@ class RemoteFileEdit {
           throw const InvalidRemoteEdit(
             'File preview declined or cancelled. Nothing written.',
             'cancelled',
+            denied: true,
           );
         }
         return snapshot;
@@ -308,6 +310,7 @@ class RemoteFileEdit {
       throw const InvalidRemoteEdit(
         'Possible credentials, private key, or nontext content detected. Nothing written.',
         'sensitive content blocked',
+        denied: true,
       );
     }
     return unchanged

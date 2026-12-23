@@ -30,22 +30,22 @@ import '../shell/session_presentation.dart';
 import '../shell/widgets/welcome_connections.dart';
 import '../shell/widgets/welcome_quick_connect.dart';
 import '../theme/app_theme.dart';
-import 'dashboard_icon_well.dart';
+import 'workbench_icon_well.dart';
 
-part 'dashboard_activity.dart';
-part 'dashboard_calls.dart';
-part 'dashboard_labels.dart';
-part 'dashboard_overview.dart';
-part 'dashboard_tools.dart';
+part 'workbench_activity.dart';
+part 'workbench_calls.dart';
+part 'workbench_labels.dart';
+part 'workbench_overview.dart';
+part 'workbench_tools.dart';
 
 /// 工作区首页固定在会话列表之外。返回首页时恢复列表、筛选和滚动位置。
-class DashboardPage extends StatefulWidget {
-  const DashboardPage({required this.active, super.key});
+class WorkbenchPage extends StatefulWidget {
+  const WorkbenchPage({required this.active, super.key});
 
   final bool active;
 
   @override
-  State<DashboardPage> createState() => _DashboardPageState();
+  State<WorkbenchPage> createState() => _WorkbenchPageState();
 }
 
 enum _Section {
@@ -58,7 +58,7 @@ enum _Section {
   final AppIcons icon;
 }
 
-class _DashboardPageState extends State<DashboardPage> {
+class _WorkbenchPageState extends State<WorkbenchPage> {
   final _sessionSearch = TextEditingController();
   final _labelSearch = TextEditingController();
   final _quickConnectFocus = FocusNode();
@@ -82,22 +82,22 @@ class _DashboardPageState extends State<DashboardPage> {
     // 离开首页时释放快速连接弹层、输入焦点和数据订阅，保留本页状态。
     if (!widget.active) return const SizedBox.shrink();
     return CustomPaint(
-      painter: _DashboardBackground(
-        top: AppTheme.dashboardHeader(context),
-        base: AppTheme.dashboardCanvas(context),
-        accent: AppTheme.dashboardAccent(context),
+      painter: _WorkbenchBackground(
+        top: AppTheme.workbenchHeader(context),
+        base: AppTheme.workbenchCanvas(context),
+        accent: AppTheme.workbenchAccent(context),
       ),
       child: PageStorage(
         bucket: _storage,
         child: LayoutBuilder(
           builder: (context, size) {
-            final wide = size.maxWidth >= AppTheme.dashboardTwoPaneBreakpoint;
+            final wide = size.maxWidth >= AppTheme.workbenchTwoPaneBreakpoint;
             final compact = size.maxHeight < 700 || size.maxWidth < 560;
             final scale = MediaQuery.textScalerOf(context);
             final rowHeight = math.max(
               compact
-                  ? AppTheme.dashboardCompactRowHeight
-                  : AppTheme.dashboardRowHeight,
+                  ? AppTheme.workbenchCompactRowHeight
+                  : AppTheme.workbenchRowHeight,
               (scale.scale(13) * 1.3 + scale.scale(11.5) * 1.35 + 10)
                   .ceilToDouble(),
             );
@@ -105,21 +105,21 @@ class _DashboardPageState extends State<DashboardPage> {
               key: const PageStorageKey('welcome-scroll'),
               primary: false,
               padding: EdgeInsets.fromLTRB(
-                AppTheme.dashboardHorizontalPadding(size.maxWidth),
-                AppTheme.dashboardTopPadding(size.maxWidth),
-                AppTheme.dashboardHorizontalPadding(size.maxWidth),
+                AppTheme.workbenchHorizontalPadding(size.maxWidth),
+                AppTheme.workbenchTopPadding(size.maxWidth),
+                AppTheme.workbenchHorizontalPadding(size.maxWidth),
                 size.maxWidth < 480 ? 16 : 24,
               ),
               child: Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(
-                    maxWidth: AppTheme.dashboardMaxWidth,
+                    maxWidth: AppTheme.workbenchMaxWidth,
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _DashboardHeader(),
+                      const _WorkbenchHeader(),
                       SizedBox(height: compact ? 10 : 14),
                       WelcomeQuickConnect(focusNode: _quickConnectFocus),
                       SizedBox(height: compact ? 14 : 20),
@@ -136,7 +136,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               spacing: 16,
                               children: [
                                 _Panel(
-                                  key: const ValueKey('dashboard-main'),
+                                  key: const ValueKey('workbench-main'),
                                   child: Obx(() => _mainColumn(rowHeight)),
                                 ),
                                 if (Get.isRegistered<CallStatistics>())
@@ -146,7 +146,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                           SizedBox(
                             width: wide
-                                ? AppTheme.dashboardRailWidth
+                                ? AppTheme.workbenchRailWidth
                                 : double.infinity,
                             child: const _StatusRail(),
                           ),
@@ -227,7 +227,7 @@ class _DashboardPageState extends State<DashboardPage> {
             rowHeight: rowHeight,
           ),
           _Section.sessions => Column(
-            key: const ValueKey('dashboard-sessions'),
+            key: const ValueKey('workbench-sessions'),
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (sessions.isNotEmpty)
@@ -259,8 +259,8 @@ class _DashboardPageState extends State<DashboardPage> {
 }
 
 /// 背景固定在视口上，滚动列表不会改变页头与固定标签的接缝。
-class _DashboardBackground extends CustomPainter {
-  const _DashboardBackground({
+class _WorkbenchBackground extends CustomPainter {
+  const _WorkbenchBackground({
     required this.top,
     required this.base,
     required this.accent,
@@ -316,14 +316,14 @@ class _DashboardBackground extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DashboardBackground oldDelegate) =>
+  bool shouldRepaint(_WorkbenchBackground oldDelegate) =>
       top != oldDelegate.top ||
       base != oldDelegate.base ||
       accent != oldDelegate.accent;
 }
 
-class _DashboardHeader extends StatelessWidget {
-  const _DashboardHeader();
+class _WorkbenchHeader extends StatelessWidget {
+  const _WorkbenchHeader();
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -336,7 +336,7 @@ class _DashboardHeader extends StatelessWidget {
       final narrow = width < (Get.locale?.languageCode == 'en' ? 450 : 370);
       final compact = width < (Get.locale?.languageCode == 'en' ? 650 : 570);
       final title = Text(
-        '仪表盘'.tr,
+        '工作区'.tr,
         style: const TextStyle(
           fontSize: 20,
           fontWeight: FontWeight.w600,
@@ -415,9 +415,9 @@ class _DashboardHeader extends StatelessWidget {
     required String shortcut,
     required VoidCallback onPressed,
   }) {
-    final border = AppTheme.dashboardBorder(context);
-    final surface = AppTheme.dashboardSurface(context);
-    final accent = AppTheme.dashboardAccent(context);
+    final border = AppTheme.workbenchBorder(context);
+    final surface = AppTheme.workbenchSurface(context);
+    final accent = AppTheme.workbenchAccent(context);
     return shadcn.Tooltip(
       tooltip: (_) => shadcn.TooltipContainer(
         child: Text(shortcut.isEmpty ? title : '$title  ·  $shortcut'),
@@ -439,7 +439,7 @@ class _DashboardHeader extends StatelessWidget {
                 ? Color.lerp(border, accent, 0.42)!
                 : border,
           ),
-          boxShadow: AppTheme.dashboardCardShadow(context),
+          boxShadow: AppTheme.workbenchCardShadow(context),
         ),
         child: shadcn.OutlineButton(
           key: ValueKey(key),
@@ -458,7 +458,7 @@ class _WorkspaceSummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final secondary = AppTheme.dashboardSecondary(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     return Obx(() {
       final hosts = Get.find<HostController>().hosts.length;
       final identities = Get.isRegistered<IdentityController>()
@@ -505,9 +505,9 @@ class _WorkspaceSummary extends StatelessWidget {
 }
 
 BoxDecoration _panelHeaderDecoration(BuildContext context) => BoxDecoration(
-  color: AppTheme.dashboardSurfaceMuted(context),
+  color: AppTheme.workbenchSurfaceMuted(context),
   border: Border(
-    bottom: BorderSide(color: AppTheme.dashboardSubtleBorder(context)),
+    bottom: BorderSide(color: AppTheme.workbenchSubtleBorder(context)),
   ),
 );
 
@@ -520,14 +520,14 @@ class _Count extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final secondary = AppTheme.dashboardSecondary(context);
+    final secondary = AppTheme.workbenchSecondary(context);
     return Container(
       constraints: const BoxConstraints(minWidth: 19),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(6),
         color: highlight
-            ? AppTheme.dashboardTint(context, selected: true)
+            ? AppTheme.workbenchTint(context, selected: true)
             : secondary.withValues(alpha: 0.09),
       ),
       child: Text(
@@ -535,7 +535,7 @@ class _Count extends StatelessWidget {
         key: textKey,
         textAlign: TextAlign.center,
         style: TextStyle(
-          color: highlight ? AppTheme.dashboardAccent(context) : secondary,
+          color: highlight ? AppTheme.workbenchAccent(context) : secondary,
           fontSize: 11,
           height: 1.35,
           fontWeight: FontWeight.w600,
@@ -552,18 +552,18 @@ class _Panel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(AppTheme.dashboardPanelRadius);
+    final radius = BorderRadius.circular(AppTheme.workbenchPanelRadius);
     return Container(
       padding: const EdgeInsets.all(1),
       decoration: BoxDecoration(
-        color: AppTheme.dashboardSurface(context),
+        color: AppTheme.workbenchSurface(context),
         borderRadius: radius,
-        boxShadow: AppTheme.dashboardCardShadow(context),
+        boxShadow: AppTheme.workbenchCardShadow(context),
       ),
       // 标题底色和列表悬停色都贴边绘制，让细边框最后绘制以保留完整圆角。
       foregroundDecoration: BoxDecoration(
         borderRadius: radius,
-        border: Border.all(color: AppTheme.dashboardBorder(context)),
+        border: Border.all(color: AppTheme.workbenchBorder(context)),
       ),
       clipBehavior: Clip.antiAlias,
       child: child,
