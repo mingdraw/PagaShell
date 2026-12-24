@@ -226,7 +226,8 @@ class _FirewallPanelState
                 ),
                 if (snapshot.version.isNotEmpty)
                   shadcn.Tooltip(
-                    tooltip: (_) => shadcn.TooltipContainer(
+                    tooltip: (context) => AppTheme.tooltip(
+                      context,
                       child: Text(
                         '版本 @version'.trParams({'version': snapshot.version}),
                       ),
@@ -573,7 +574,8 @@ class _FirewallPanelState
                 if (rule.priority case final priority?) ...[
                   const SizedBox(width: 4),
                   shadcn.Tooltip(
-                    tooltip: (_) => shadcn.TooltipContainer(
+                    tooltip: (context) => AppTheme.tooltip(
+                      context,
                       child: Text(
                         '优先级 @priority'.trParams({'priority': '$priority'}),
                       ),
@@ -707,7 +709,8 @@ class _FirewallPanelState
           ),
         if (overflow > 0)
           shadcn.Tooltip(
-            tooltip: (_) => shadcn.TooltipContainer(
+            tooltip: (context) => AppTheme.tooltip(
+              context,
               child: Text(processes.map((p) => p.label).join('\n')),
             ),
             child: Container(

@@ -99,7 +99,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
 
   Widget _buildAgentPanel(BuildContext context, bool isMac) {
     return ColoredBox(
-      color: AppTheme.sidebar(context),
+      color: AppTheme.shellSidebar(context),
       child: Padding(
         padding: const EdgeInsets.only(left: AppTheme.agentResizeWidth),
         child: Column(

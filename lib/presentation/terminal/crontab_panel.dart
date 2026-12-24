@@ -262,7 +262,8 @@ class _CrontabPanelState
               ),
               const SizedBox(height: 6),
               shadcn.Tooltip(
-                tooltip: (_) => shadcn.TooltipContainer(
+                tooltip: (context) => AppTheme.tooltip(
+                  context,
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 460),
                     child: Text(

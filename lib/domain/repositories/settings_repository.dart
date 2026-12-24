@@ -1,5 +1,6 @@
 import '../entities/app_proxy_settings.dart';
 import '../entities/app_theme_mode.dart';
+import '../entities/glass_style.dart';
 import '../entities/global_dynamic_proxy_config.dart';
 import '../entities/global_port_forward_config.dart';
 import '../entities/host_label_catalog.dart';
@@ -39,6 +40,10 @@ abstract interface class SettingsRepository {
   Future<AppThemeMode> readThemeMode();
 
   Future<void> saveThemeMode(AppThemeMode mode);
+
+  Future<GlassStyle> readGlassStyle();
+
+  Future<void> saveGlassStyle(GlassStyle style);
 
   Future<String?> readLanguageCode();
 

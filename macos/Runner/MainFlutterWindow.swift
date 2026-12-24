@@ -110,6 +110,27 @@ private final class MacClipboardOffer: NSObject, NSPasteboardItemDataProvider {
   }
 }
 
+// NSVisualEffectView 的系统材质不能指定半径，并且会改变窗口底色。
+// 仅在当前系统提供这些非公开符号时启用可调模糊，缺失时保留普通透景。
+enum MacWindowBlur {
+  // 全透明底色可能让首次开启的背景模糊越过系统圆角。保留微小的非零
+  // alpha 以使用窗口轮廓裁剪，在 8 位和 16 位颜色通道中仍会舍入为 0。
+  static let backgroundColor = NSColor(white: 0, alpha: 0.000_001)
+
+  private typealias MainConnection = @convention(c) () -> Int32
+  private typealias SetRadius = @convention(c) (Int32, CGWindowID, Int32) -> Int32
+
+  static let apply: ((CGWindowID, Int32) -> Bool)? = {
+    guard let process = dlopen(nil, RTLD_LAZY) else { return nil }
+    defer { dlclose(process) }
+    guard let connection = dlsym(process, "CGSMainConnectionID"),
+          let setter = dlsym(process, "CGSSetWindowBackgroundBlurRadius") else { return nil }
+    let mainConnection = unsafeBitCast(connection, to: MainConnection.self)
+    let setRadius = unsafeBitCast(setter, to: SetRadius.self)
+    return { window, radius in setRadius(mainConnection(), window, radius) == 0 }
+  }()
+}
+
 class MainFlutterWindow: NSWindow {
   private var customTitleBarLayout: (height: CGFloat, buttonCenterFromTop: CGFloat)?
   private var windowChannel: FlutterMethodChannel?
@@ -125,6 +146,7 @@ class MainFlutterWindow: NSWindow {
   private var headerMouseDownEvent: NSEvent?
   private var launchOverlay: MacLaunchOverlayView?
   private var launchRevealFallback: DispatchWorkItem?
+  private var glassBacking: (window: NSColor?, flutter: NSColor?, opaque: Bool)?
   private var contentRevealed = false
   private(set) var isHiddenInTray = false
   private(set) var exitingToDaemon = false
@@ -294,6 +316,22 @@ class MainFlutterWindow: NSWindow {
         result(nil)
         return
       }
+      if call.method == "setGlassStyle" {
+        guard let enabled = call.arguments as? Bool else {
+          result(FlutterError(code: "invalid_glass_style", message: "Expected a boolean", details: nil))
+          return
+        }
+        result(self?.setGlassStyle(enabled) ?? false)
+        return
+      }
+      if call.method == "setGlassBlur" {
+        guard let radius = call.arguments as? Int, (0...40).contains(radius) else {
+          result(FlutterError(code: "invalid_glass_blur", message: "Expected a radius from 0 to 40", details: nil))
+          return
+        }
+        result(self?.setGlassBlur(Int32(radius)) ?? false)
+        return
+      }
       if call.method == "showWindow" {
         self?.showWindowFromTray()
         result(nil)
@@ -402,6 +440,32 @@ class MainFlutterWindow: NSWindow {
     // performDrag 是应用显式拖窗，不需要重新打开标题栏的自动拖窗。
     headerMouseDownEvent = nil
     performDrag(with: event)
+  }
+
+  private func setGlassStyle(_ enabled: Bool) -> Bool {
+    guard let controller = contentViewController as? FlutterViewController else { return false }
+    // 窗口和 Flutter 视图分别绘制底色。保留动态 NSColor，关闭时仍能跟随系统外观。
+    if enabled {
+      if glassBacking == nil {
+        glassBacking = (backgroundColor, controller.backgroundColor, isOpaque)
+      }
+      isOpaque = false
+      backgroundColor = MacWindowBlur.backgroundColor
+      controller.backgroundColor = .clear
+    } else if let previous = glassBacking {
+      _ = setGlassBlur(0)
+      backgroundColor = previous.window
+      controller.backgroundColor = previous.flutter
+      isOpaque = previous.opaque
+      glassBacking = nil
+    }
+    return enabled
+  }
+
+  private func setGlassBlur(_ radius: Int32) -> Bool {
+    guard glassBacking != nil, let id = CGWindowID(exactly: windowNumber), id != 0,
+          let apply = MacWindowBlur.apply else { return false }
+    return apply(id, radius)
   }
 
   func showWindowFromTray() {

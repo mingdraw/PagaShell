@@ -267,7 +267,7 @@ Widget hostCardDragHandle({
       ),
     ),
     child: shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽调整顺序'.tr)),
+      tooltip: (context) => AppTheme.tooltip(context, child: Text('拖拽调整顺序'.tr)),
       child: handle,
     ),
   );
@@ -451,7 +451,7 @@ class _ReorderableHostCardState extends State<ReorderableHostCard> {
           : 'global-${widget.group.name}-svc-${widget.hostId}',
     );
     final border = BoxDecoration(
-      color: colors.card,
+      color: AppTheme.cardSurface(context),
       border: Border.all(color: colors.border),
       borderRadius: BorderRadius.circular(8),
     );

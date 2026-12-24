@@ -218,7 +218,7 @@ class AgentPanelState extends State<AgentPanel> {
     final colors = shadcn.Theme.of(context).colorScheme;
     return ColoredBox(
       key: const ValueKey('agent-panel'),
-      color: AppTheme.sidebar(context),
+      color: AppTheme.shellSidebar(context),
       child: AppPanelDrillDown(
         panel: _conversation(settings, colors),
         details: _showingHistory
@@ -362,7 +362,9 @@ class AgentPanelState extends State<AgentPanel> {
                   child: Center(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: AppTheme.surface(context),
+                        color: AppTheme.isGlass(context)
+                            ? shadcn.Theme.of(context).colorScheme.popover
+                            : AppTheme.surface(context),
                         borderRadius: BorderRadius.circular(16),
                         boxShadow: const [
                           BoxShadow(color: Color(0x33000000), blurRadius: 8),
@@ -891,7 +893,8 @@ class AgentPanelState extends State<AgentPanel> {
             children: [
               if (remoteCode)
                 shadcn.Tooltip(
-                  tooltip: (_) => shadcn.TooltipContainer(
+                  tooltip: (context) => AppTheme.tooltip(
+                    context,
                     child: Text(
                       RemoteCodeTool.values
                           .map((tool) => tool.label.tr)
@@ -913,7 +916,8 @@ class AgentPanelState extends State<AgentPanel> {
               ] else
                 for (final skill in AgentSkill.builtIn)
                   shadcn.Tooltip(
-                    tooltip: (_) => shadcn.TooltipContainer(
+                    tooltip: (context) => AppTheme.tooltip(
+                      context,
                       child: Text(skill.description.tr),
                     ),
                     child: shadcn.OutlineBadge(child: Text(skill.title.tr)),
@@ -1183,6 +1187,7 @@ class AgentPanelState extends State<AgentPanel> {
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: AppTheme.surface(context),
+        gradient: AppTheme.glassHighlight(context, panel: true),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
@@ -1575,9 +1580,10 @@ class _AgentModelPickerState extends State<_AgentModelPicker> {
     return shadcn.WidgetStatesProvider.boundary(
       child: SizedBox(
         width: (MediaQuery.sizeOf(context).width - 32).clamp(180.0, 260.0),
-        child: shadcn.SurfaceCard(
+        child: AppTheme.popoverCard(
+          context,
           key: const ValueKey('agent-model-popover'),
-          theme: const shadcn.CardTheme(padding: EdgeInsets.all(6)),
+          padding: 6,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -244,8 +244,8 @@ class _ProcessManagerPanelState
                 const SizedBox(width: 8),
                 Expanded(
                   child: shadcn.Tooltip(
-                    tooltip: (_) =>
-                        shadcn.TooltipContainer(child: Text(process.name)),
+                    tooltip: (context) =>
+                        AppTheme.tooltip(context, child: Text(process.name)),
                     child: Text(
                       name,
                       maxLines: 1,
@@ -362,7 +362,8 @@ class _ProcessManagerPanelState
     Color color, {
     String? detail,
   }) => shadcn.Tooltip(
-    tooltip: (_) => shadcn.TooltipContainer(
+    tooltip: (context) => AppTheme.tooltip(
+      context,
       child: Text(
         '$label ${percent.toStringAsFixed(1)}%${detail == null ? '' : ' / $detail'}',
       ),

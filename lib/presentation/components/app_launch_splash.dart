@@ -37,7 +37,7 @@ class AppLaunchSplash extends StatelessWidget {
 
   Brightness _resolveBrightness(BuildContext context) => switch (themeMode) {
     AppThemeMode.light => Brightness.light,
-    AppThemeMode.dark => Brightness.dark,
+    AppThemeMode.dark || AppThemeMode.glass => Brightness.dark,
     AppThemeMode.system =>
       MediaQuery.maybePlatformBrightnessOf(context) ??
           WidgetsBinding.instance.platformDispatcher.platformBrightness,

@@ -230,6 +230,12 @@ Win32Window::MessageHandler(HWND hwnd,
     case WM_ERASEBKGND: {
       RECT client{};
       GetClientRect(hwnd, &client);
+      if (glass_background_) {
+        // The system backdrop draws through zero-alpha black in the client area.
+        FillRect(reinterpret_cast<HDC>(wparam), &client,
+                 static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return 1;
+      }
       HBRUSH dark = IsDarkModeEnabled() ? CreateSolidBrush(RGB(9, 9, 11)) : nullptr;
       FillRect(reinterpret_cast<HDC>(wparam), &client,
                dark ? dark : GetSysColorBrush(COLOR_WINDOW));
@@ -295,6 +301,12 @@ void Win32Window::OnDestroy() {
 void Win32Window::SetDarkModeOverride(std::optional<bool> dark_mode) {
   dark_mode_override_ = dark_mode;
   if (window_handle_) UpdateTheme(window_handle_);
+}
+
+void Win32Window::SetGlassBackground(bool enabled) {
+  if (glass_background_ == enabled) return;
+  glass_background_ = enabled;
+  if (window_handle_) InvalidateRect(window_handle_, nullptr, TRUE);
 }
 
 bool Win32Window::IsDarkModeEnabled() const {

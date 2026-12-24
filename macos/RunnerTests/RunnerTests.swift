@@ -2,6 +2,7 @@ import Cocoa
 import CoreVideo
 import FlutterMacOS
 import IOSurface
+import ScreenCaptureKit
 import XCTest
 
 #if canImport(pagashell)
@@ -102,6 +103,60 @@ class RunnerTests: XCTestCase {
     // Fragmented updates keep the complete history without clipping.
     let many = Array(repeating: marker, count: 8) + [window]
     XCTAssertEqual(history.missing(on: first, replacing: many), [a, b, marker])
+  }
+
+  func testGlassBlurRespectsWindowCorners() async throws {
+    guard #available(macOS 14.4, *), let apply = MacWindowBlur.apply else {
+      throw XCTSkip("Requires per-window capture and adjustable background blur")
+    }
+    let window = MainFlutterWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.isOpaque = false
+    window.backgroundColor = MacWindowBlur.backgroundColor
+    window.contentView?.wantsLayer = true
+    window.contentView?.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    window.displayIfNeeded()
+    CATransaction.flush()
+    // 等待窗口第一次显示及每次半径切换提交给 WindowServer，避免读到前一帧。
+    let settleTime: UInt64 = 200_000_000
+    try await Task.sleep(nanoseconds: settleTime)
+
+    // 只读取本进程的测试窗口。去除系统阴影，直接检查圆角外的透明像素。
+    let id = CGWindowID(window.windowNumber)
+    for radius: Int32 in [18, 0, 18] {
+      XCTAssertTrue(apply(id, radius))
+      try await Task.sleep(nanoseconds: settleTime)
+      let content = try await SCShareableContent.currentProcess
+      let source = try XCTUnwrap(content.windows.first { $0.windowID == id })
+      let config = SCStreamConfiguration()
+      config.width = Int(source.frame.width * window.backingScaleFactor)
+      config.height = Int(source.frame.height * window.backingScaleFactor)
+      config.ignoreShadowsSingleWindow = true
+      config.showsCursor = false
+      let image = try await SCScreenshotManager.captureImage(
+        contentFilter: SCContentFilter(desktopIndependentWindow: source), configuration: config
+      )
+      let bitmap = NSBitmapImageRep(cgImage: image)
+      let center = try XCTUnwrap(bitmap.colorAt(x: image.width / 2, y: image.height / 2))
+      // 单窗口截图会把模糊背景合入图像。先验证当前帧确实反映了本次调整。
+      XCTAssertEqual(center.alphaComponent, radius == 0 ? 0.68 : 1, accuracy: 0.02)
+      for x in [0, image.width - 1] {
+        for y in [0, image.height - 1] {
+          let pixel = try XCTUnwrap(bitmap.colorAt(x: x, y: y))
+          XCTAssertEqual(pixel.alphaComponent, 0, "radius \(radius), corner (\(x), \(y))")
+        }
+      }
+    }
   }
 
   func testTitleBarLeavesContentInteractiveAndButtonsCenteredAfterResize() throws {

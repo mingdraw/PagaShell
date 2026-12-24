@@ -48,6 +48,7 @@ abstract final class AppNotice {
       builder: (context, overlay) => ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
         child: shadcn.SurfaceCard(
+          surfaceOpacity: AppTheme.overlayOpacity(context),
           borderColor: accent.withValues(alpha: 0.45),
           child: shadcn.Row(
             mainAxisSize: shadcn.MainAxisSize.min,

@@ -231,7 +231,10 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           child: DecoratedBox(
             key: const ValueKey('welcome-command-bar'),
             decoration: BoxDecoration(
-              color: AppTheme.workbenchCommandSurface(context),
+              color: AppTheme.isGlass(context)
+                  ? null
+                  : AppTheme.workbenchCommandSurface(context),
+              gradient: AppTheme.glassHighlight(context, panel: true),
               border: Border.all(
                 color: _focus.hasFocus
                     ? accent
@@ -402,7 +405,8 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
         final shortcut = bindings.label(AppShortcut.palette);
         final label = '命令面板'.tr;
         return shadcn.Tooltip(
-          tooltip: (_) => shadcn.TooltipContainer(
+          tooltip: (context) => AppTheme.tooltip(
+            context,
             child: Text(shortcut.isEmpty ? label : '$label  ·  $shortcut'),
           ),
           child: Semantics(
@@ -476,11 +480,13 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
     final rows = ((MediaQuery.sizeOf(context).height * 0.5 - 46) / height)
         .floor()
         .clamp(1, AppTheme.workbenchSuggestionVisibleRows);
-    return Container(
+    final popover = Container(
       key: const ValueKey('welcome-search-popover'),
       width: _anchorWidth.value,
       decoration: BoxDecoration(
-        color: AppTheme.workbenchSurface(context),
+        color: AppTheme.isGlass(context)
+            ? colors.card.withValues(alpha: AppTheme.overlayOpacity(context))
+            : AppTheme.workbenchSurface(context),
         border: Border.all(color: AppTheme.workbenchBorder(context)),
         borderRadius: BorderRadius.circular(AppTheme.workbenchPanelRadius),
         boxShadow: AppTheme.workbenchPopoverShadow(context),
@@ -558,6 +564,11 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
                 ),
               ],
             ),
+    );
+    return AppTheme.glassOverlay(
+      context,
+      popover,
+      radius: AppTheme.workbenchPanelRadius,
     );
   }
 

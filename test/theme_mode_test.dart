@@ -108,7 +108,7 @@ void main() {
     }
     expect(
       find.byType(shadcn.RadioCard<AppThemeMode>).hitTestable(),
-      findsNWidgets(3),
+      findsNWidgets(4),
     );
     expect(find.byType(shadcn.Select<AppThemeMode>), findsNothing);
     expect(find.byType(shadcn.Select<Locale>), findsOneWidget);
@@ -167,7 +167,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('通用设置可选择三种模式，手动模式不随系统改变，选择保存', (tester) async {
+  testWidgets('通用设置可选择四种模式，玻璃固定深色，手动模式不随系统改变', (tester) async {
     final repository = InMemorySettingsRepository();
     await pumpApp(tester, repository: repository);
     await chooseMode(tester, '深色');
@@ -179,7 +179,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(colors(tester).brightness, Brightness.dark);
 
+    await chooseMode(tester, '玻璃');
+    expect(colors(tester).brightness, Brightness.dark);
+    expect(repository.themeMode, AppThemeMode.glass);
+    expect(AppTheme.isGlass(tester.element(find.byType(Workspace))), isTrue);
     await chooseMode(tester, '浅色');
+    expect(AppTheme.isGlass(tester.element(find.byType(Workspace))), isFalse);
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
     await tester.pumpAndSettle();
     expect(colors(tester).brightness, Brightness.light);
@@ -222,6 +227,55 @@ void main() {
     expect(find.byType(AppLaunchSplash), findsNothing);
     expect(colors(tester).brightness, Brightness.dark);
     expect(windowCalls, contains('revealContent'));
+  });
+
+  testWidgets('浅色系统下玻璃启动页与 Windows 标题栏均使用深色', (tester) async {
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    await tester.pumpWidget(
+      const AppLaunchSplash(themeMode: AppThemeMode.glass),
+    );
+    expect(
+      shellBackground(tester, AppLaunchSplash),
+      AppTheme.launchCanvas(Brightness.dark),
+    );
+
+    const channel = MethodChannel('pagashell/window');
+    final brightness = <Object?>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setThemeBrightness') brightness.add(call.arguments);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var ready = false;
+    await tester.pumpWidget(
+      PagaShellApp(
+        platform: TargetPlatform.windows,
+        binding: InMemoryBinding(
+          settingsRepository: InMemorySettingsRepository(
+            themeMode: AppThemeMode.glass,
+          ),
+        ),
+        onWindowsWindowReady: () => ready = true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(ready, isTrue);
+    expect(brightness, ['dark']);
+    expect(colors(tester).brightness, Brightness.dark);
+    final settings = Get.find<SettingsController>();
+    await settings.setThemeMode(AppThemeMode.light);
+    await tester.pumpAndSettle();
+    expect(colors(tester).brightness, Brightness.light);
+    await settings.setThemeMode(AppThemeMode.glass);
+    await tester.pump();
+    expect(colors(tester).brightness, Brightness.dark);
+    await tester.pumpAndSettle();
+    await settings.setThemeMode(AppThemeMode.system);
+    await tester.pumpAndSettle();
+    expect(brightness, ['dark', 'light', 'dark', 'system']);
+    expect(colors(tester).brightness, Brightness.light);
   });
 
   testWidgets('切换主题保留主机数据、控制器和打开表单的输入', (tester) async {
@@ -288,18 +342,18 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('英文通用设置包含 Auto、Light、Dark', (tester) async {
+  testWidgets('英文通用设置包含 Auto、Light、Dark、Glass', (tester) async {
     Get.locale = AppTranslations.englishLocale;
     await pumpApp(tester);
     await tester.tap(findAppIconButton('Settings'));
     await tester.pumpAndSettle();
-    for (final label in ['Auto', 'Light', 'Dark']) {
+    for (final label in ['Auto', 'Light', 'Dark', 'Glass']) {
       expect(
         find.widgetWithText(shadcn.RadioCard<AppThemeMode>, label),
         findsOneWidget,
       );
     }
-    await tester.tap(find.text('Dark'));
+    await tester.tap(find.text('Glass'));
     await tester.pumpAndSettle();
     expect(
       tester
@@ -307,9 +361,11 @@ void main() {
             find.byType(shadcn.RadioGroup<AppThemeMode>),
           )
           .value,
-      AppThemeMode.dark,
+      AppThemeMode.glass,
     );
     expect(colors(tester).brightness, Brightness.dark);
+    expect(find.text('Opacity'), findsOneWidget);
+    expect(find.text('Blur strength'), findsOneWidget);
   });
 
   testWidgets('Windows 平台使用系统 TrueType UI 字体栈，macOS 保留 Geist 字体栈', (

@@ -58,6 +58,7 @@ class Win32Window {
 
  protected:
   void SetDarkModeOverride(std::optional<bool> dark_mode);
+  void SetGlassBackground(bool enabled);
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
   // inheriting classes can handle.
@@ -94,6 +95,7 @@ class Win32Window {
   bool IsDarkModeEnabled() const;
 
   bool quit_on_close_ = false;
+  bool glass_background_ = false;
   std::optional<bool> dark_mode_override_;
 
   // window handle for top level window.

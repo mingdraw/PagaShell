@@ -47,6 +47,9 @@ class AppTextFormField extends FormField<String> {
                    ),
                    child: shadcn.TextField(
                      controller: controller,
+                     decoration: state.hasError
+                         ? null
+                         : decoration.fieldDecoration,
                      padding: compact ? AppTheme.inputCompactPadding : null,
                      enabled: enabled,
                      autofocus: autofocus,
@@ -174,6 +177,7 @@ class AppInputDecoration {
     this.labelText,
     this.labelTrailing,
     this.inlineLabel = false,
+    this.fieldDecoration,
     this.hintText,
     this.helperText,
     this.suffixIcon,
@@ -183,6 +187,7 @@ class AppInputDecoration {
   final String? labelText;
   final Widget? labelTrailing;
   final bool inlineLabel;
+  final BoxDecoration? fieldDecoration;
   final String? hintText;
   final String? helperText;
   final Widget? suffixIcon;

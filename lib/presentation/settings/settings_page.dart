@@ -30,6 +30,7 @@ import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
 import 'app_password.dart';
 import 'data_migration_settings_section.dart';
+import 'glass_style_settings.dart';
 import 'host_labels_settings_section.dart';
 import 'mcp_settings_section.dart';
 import 'quick_commands_settings_section.dart';
@@ -1097,6 +1098,7 @@ class _GeneralSettings extends StatelessWidget {
               children: [
                 AppRadioCardField<AppThemeMode>(
                   label: '主题模式'.tr,
+                  compact: true,
                   initialValue: settings.themeMode.value,
                   items: [
                     AppRadioCardOption(
@@ -1114,6 +1116,11 @@ class _GeneralSettings extends StatelessWidget {
                       icon: AppIcons.moon,
                       child: Text('深色'.tr),
                     ),
+                    AppRadioCardOption(
+                      value: AppThemeMode.glass,
+                      icon: AppIcons.layers,
+                      child: Text('玻璃'.tr),
+                    ),
                   ],
                   onChanged: (value) async {
                     try {
@@ -1123,6 +1130,10 @@ class _GeneralSettings extends StatelessWidget {
                     }
                   },
                 ),
+                if (settings.isGlassTheme) ...[
+                  const SizedBox(height: 16),
+                  GlassStyleSettings(settings: settings),
+                ],
                 const SizedBox(height: 20),
                 AppSelectField<Locale>(
                   label: '语言'.tr,

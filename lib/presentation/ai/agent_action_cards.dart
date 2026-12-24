@@ -837,6 +837,7 @@ class _ActionFrame extends StatelessWidget {
     margin: const EdgeInsets.symmetric(vertical: 8),
     padding: const EdgeInsets.all(10),
     decoration: BoxDecoration(
+      color: AppTheme.isGlass(context) ? AppTheme.glassPanel(context) : null,
       border: Border.all(
         color: highlight?.withValues(alpha: 0.5) ?? AppTheme.border(context),
       ),
@@ -859,7 +860,7 @@ class _Target extends StatelessWidget {
     children: [
       Expanded(
         child: shadcn.Tooltip(
-          tooltip: (_) => shadcn.TooltipContainer(child: Text(title)),
+          tooltip: (context) => AppTheme.tooltip(context, child: Text(title)),
           child: Text(
             '目标：@host'.trParams({'host': title}),
             maxLines: 2,

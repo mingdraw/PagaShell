@@ -262,10 +262,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final activeFilters = find.byKey(const ValueKey('sidebar-active-filters'));
-    expect(activeFilters, findsNothing);
     expect(find.text('dev-box'), findsOneWidget);
 
+    final folder = find.text('核心集群');
+    final folderTop = tester.getTopLeft(folder).dy;
     final filter = find.byKey(const ValueKey('sidebar-filter-button'));
     expect(
       tester.getSize(filter),
@@ -281,8 +281,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('sidebar-filter-tag-prod')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(activeFilters, findsOneWidget);
-    expect(find.text('核心集群'), findsOneWidget);
+    expect(tester.getTopLeft(folder).dy, folderTop);
     expect(find.text('api-red'), findsOneWidget);
     expect(find.text('api-blue'), findsOneWidget);
     expect(find.text('dev-box'), findsNothing);
@@ -296,13 +295,21 @@ void main() {
     expect(find.text('api-red'), findsOneWidget);
     expect(find.text('api-blue'), findsNothing);
 
-    // 通过弹层右上角或点击筛选按钮收起弹层后，点结果区已选条件条上的「清空」
+    // 收起弹层后，已选条件不再占用列表上方的空间。
     await tester.tapAt(const Offset(900, 400));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('sidebar-clear-filters')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('sidebar-active-filters')), findsNothing);
+    expect(tester.getTopLeft(folder).dy, folderTop);
+    expect(find.text('清空'), findsNothing);
+
+    await tester.tap(filter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('清空筛选'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('dev-box'), findsOneWidget);
+    await tester.tapAt(const Offset(900, 400));
+    await tester.pumpAndSettle();
 
     // 搜索框输入 #gp 弹出 #tag 联想并回车添加筛选。
     final search = find.byKey(const ValueKey('sidebar-search'));
@@ -314,10 +321,7 @@ void main() {
     );
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('sidebar-active-tag-gpu')),
-      findsOneWidget,
-    );
+    expect(tester.getTopLeft(folder).dy, folderTop);
     expect(find.text('api-red'), findsOneWidget);
     expect(find.text('api-blue'), findsNothing);
   });

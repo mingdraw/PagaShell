@@ -399,7 +399,8 @@ class _LabelList extends StatelessWidget {
       button: true,
       selected: active,
       child: shadcn.Tooltip(
-        tooltip: (_) => shadcn.TooltipContainer(child: Text(group.title)),
+        tooltip: (context) =>
+            AppTheme.tooltip(context, child: Text(group.title)),
         child: AppSurfaceAction(
           key: ValueKey('workbench-${group.id}'),
           selected: active,

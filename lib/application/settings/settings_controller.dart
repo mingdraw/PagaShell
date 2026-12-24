@@ -8,6 +8,7 @@ import 'package:get/get.dart';
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
+import '../../domain/entities/glass_style.dart';
 import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
@@ -49,6 +50,13 @@ class SettingsController extends GetxController {
   final SystemFontProvider? _systemFontProvider;
   final TargetPlatform _platform;
   final themeMode = AppThemeMode.system.obs;
+  bool get isGlassTheme => themeMode.value == AppThemeMode.glass;
+
+  GlassStyle _savedGlassStyle = const GlassStyle();
+  int _glassRevision = 0;
+  late final glassStyle = _savedGlassStyle.obs;
+  // 由当前窗口报告，不能随外观偏好跨设备保存。
+  final desktopBlurSupported = false.obs;
   final languageCode = RxnString();
   final savingLanguage = false.obs;
   final _shortcutOverrides = Rx<Map<String, ShortcutChord>>(const {});
@@ -179,6 +187,11 @@ class SettingsController extends GetxController {
       ),
       repository.readLanguageCode().then<void>((saved) {
         if (!isClosed) languageCode.value = saved;
+      }, onError: (Object _) {}),
+      repository.readGlassStyle().then<void>((saved) {
+        if (isClosed) return;
+        _savedGlassStyle = saved;
+        glassStyle.value = saved;
       }, onError: (Object _) {}),
       repository.readShortcutOverrides().then<void>((saved) {
         if (!isClosed) {
@@ -636,6 +649,34 @@ class SettingsController extends GetxController {
       (_) {},
       onError: (Object error, StackTrace stackTrace) {},
     );
+    return save;
+  }
+
+  /// 拖动停顿时只预览。松手或恢复默认时保存参数，失败时恢复上次成功值。
+  void previewGlassStyle(GlassStyle style) {
+    if (isClosed) return;
+    _glassRevision++;
+    glassStyle.value = style;
+  }
+
+  Future<void> setGlassStyle(GlassStyle style) async {
+    if (!isLoaded.value) await ready;
+    if (isClosed) return;
+    previewGlassStyle(style);
+    final revision = _glassRevision;
+    final save = _pendingSave.then((_) async {
+      if (isClosed || style == _savedGlassStyle) return;
+      try {
+        await _repository.saveGlassStyle(style);
+        _savedGlassStyle = style;
+      } on Object {
+        if (!isClosed && revision == _glassRevision) {
+          glassStyle.value = _savedGlassStyle;
+        }
+        rethrow;
+      }
+    });
+    _pendingSave = save.catchError((Object _) {});
     return save;
   }
 

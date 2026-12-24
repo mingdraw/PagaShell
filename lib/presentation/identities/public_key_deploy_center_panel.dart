@@ -1224,7 +1224,7 @@ class _PublicKeyDeployCenterPanelState
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
             decoration: BoxDecoration(
-              color: colors.background,
+              color: AppTheme.insetSurface(context),
               border: Border.all(color: AppTheme.border(context)),
               borderRadius: BorderRadius.circular(8),
             ),
@@ -1399,7 +1399,7 @@ class _PublicKeyDeployCenterPanelState
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
             decoration: BoxDecoration(
-              color: colors.background,
+              color: AppTheme.insetSurface(context),
               border: Border.all(color: AppTheme.border(context)),
               borderRadius: BorderRadius.circular(8),
             ),
@@ -2001,7 +2001,9 @@ class _ModePillButton extends StatelessWidget {
       opacity: enabled ? 1.0 : 0.55,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: selected ? colors.background : const Color(0x00000000),
+          color: selected
+              ? AppTheme.insetSurface(context)
+              : const Color(0x00000000),
           border: Border.all(
             color: selected
                 ? colors.primary.withValues(alpha: 0.45)
@@ -2063,7 +2065,7 @@ class _RemotePublicKeyTile extends StatelessWidget {
       decoration: BoxDecoration(
         color: selected
             ? colors.primary.withValues(alpha: 0.08)
-            : colors.background,
+            : AppTheme.insetSurface(context),
         border: Border.all(
           color: selected ? colors.primary : AppTheme.border(context),
         ),
@@ -2154,7 +2156,7 @@ class _PolicyOptionRow extends StatelessWidget {
     final colors = shadcn.Theme.of(context).colorScheme;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: colors.background,
+        color: AppTheme.insetSurface(context),
         border: Border.all(
           color: checked
               ? colors.primary.withValues(alpha: 0.35)
@@ -2238,7 +2240,7 @@ class _TargetFolderRow extends StatelessWidget {
         ? shadcn.CheckboxState.checked
         : shadcn.CheckboxState.indeterminate;
     return ColoredBox(
-      color: colors.muted.withValues(alpha: 0.5),
+      color: colors.muted.withValues(alpha: colors.muted.a * .5),
       child: Row(
         children: [
           SizedBox(width: 14 + folder.indent),
@@ -2520,7 +2522,7 @@ class _TargetDeployRow extends StatelessWidget {
                         vertical: 5,
                       ),
                       decoration: BoxDecoration(
-                        color: colors.background,
+                        color: AppTheme.insetSurface(context),
                         border: Border.all(color: AppTheme.border(context)),
                         borderRadius: BorderRadius.circular(6),
                       ),

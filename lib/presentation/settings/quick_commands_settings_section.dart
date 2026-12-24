@@ -421,7 +421,7 @@ class _QuickCommandsSettingsSectionState
             SliverToBoxAdapter(
               child: shadcn.Card(
                 key: const ValueKey('settings-quick-commands-empty'),
-                theme: const shadcn.CardTheme(padding: EdgeInsets.all(20)),
+                theme: SettingsSectionCard.cardTheme(context, padding: 20),
                 child: Column(
                   children: [
                     AppIcon(
@@ -781,7 +781,8 @@ class _QuickCommandsSettingsSectionState
     final isGroup = data is _QuickGroupDrag;
     final kind = isGroup ? 'group' : 'cmd';
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(
+      tooltip: (context) => AppTheme.tooltip(
+        context,
         child: Text((isGroup ? '拖拽排序分组' : '拖拽排序指令').tr),
       ),
       child: Builder(

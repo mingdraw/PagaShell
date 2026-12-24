@@ -18,6 +18,10 @@ class FakeAppWindow implements AppWindow {
 
   final calls = <String>[];
   final fullscreenRequests = <bool>[];
+  final glassRequests = <bool>[];
+  final glassBlurRequests = <int>[];
+  bool glassSupported = true;
+  bool glassBlurSupported = true;
   Rectangle<double>? maximizeButtonBounds;
   bool maximized = false;
   bool fullscreen = false;
@@ -26,6 +30,18 @@ class FakeAppWindow implements AppWindow {
   bool emitFullscreenEvents = true;
   bool failEnterFullScreen = false;
   bool failExitFullScreen = false;
+
+  @override
+  Future<bool> setGlassStyle(bool enabled) async {
+    glassRequests.add(enabled);
+    return glassSupported && enabled;
+  }
+
+  @override
+  Future<bool> setGlassBlur(int radius) async {
+    glassBlurRequests.add(radius);
+    return glassBlurSupported;
+  }
 
   @override
   void addListener(AppWindowListener listener) {

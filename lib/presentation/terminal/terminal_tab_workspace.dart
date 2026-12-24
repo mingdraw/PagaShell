@@ -1074,8 +1074,8 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 7, 12, 0),
               child: shadcn.Tooltip(
-                tooltip: (_) =>
-                    shadcn.TooltipContainer(child: Text(session.address)),
+                tooltip: (context) =>
+                    AppTheme.tooltip(context, child: Text(session.address)),
                 child: Text(
                   '运维目标：@name'.trParams({'name': session.host.name}),
                   key: const ValueKey('terminal-monitoring-target'),
@@ -1198,8 +1198,8 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
               Flexible(
                 child: showFullTitle
                     ? shadcn.Tooltip(
-                        tooltip: (_) =>
-                            shadcn.TooltipContainer(child: Text(title)),
+                        tooltip: (context) =>
+                            AppTheme.tooltip(context, child: Text(title)),
                         child: titleText,
                       )
                     : titleText,
@@ -1232,8 +1232,8 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                   const SizedBox(width: 8),
                   Flexible(
                     child: shadcn.Tooltip(
-                      tooltip: (_) =>
-                          shadcn.TooltipContainer(child: Text(address)),
+                      tooltip: (context) =>
+                          AppTheme.tooltip(context, child: Text(address)),
                       child: Text(
                         address,
                         maxLines: 1,

@@ -951,7 +951,8 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
         child: shadcn.Tooltip(
-          tooltip: (_) => shadcn.TooltipContainer(
+          tooltip: (context) => AppTheme.tooltip(
+            context,
             child: Text('仅显示 Shell 已保存的历史命令，刷新可同步最新记录'.tr),
           ),
           child: Text(
@@ -1162,7 +1163,8 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
             alignment: Alignment.bottomCenter,
             anchorAlignment: Alignment.topCenter,
             waitDuration: const Duration(milliseconds: 380),
-            tooltip: (_) => shadcn.TooltipContainer(
+            tooltip: (context) => AppTheme.tooltip(
+              context,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 340),
                 child: Builder(
@@ -1173,9 +1175,7 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
                     style: widget.monoStyle.copyWith(
                       fontSize: 11,
                       height: 1.4,
-                      color: shadcn.Theme.of(tooltipContext)
-                          .colorScheme
-                          .primaryForeground,
+                      color: DefaultTextStyle.of(tooltipContext).style.color,
                     ),
                   ),
                 ),
@@ -1346,7 +1346,7 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
         '${local.year}-${_pad2(local.month)}-${_pad2(local.day)} '
         '${_pad2(local.hour)}:${_pad2(local.minute)}:${_pad2(local.second)}';
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text(full)),
+      tooltip: (context) => AppTheme.tooltip(context, child: Text(full)),
       child: Text(
         _relativeTime(local),
         style: const TextStyle(

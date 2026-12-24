@@ -5,6 +5,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../domain/proxy/proxy_tun.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../theme/app_theme.dart';
 
 Widget proxyCheckbox(
   bool checked,
@@ -137,7 +138,7 @@ Widget proxyOptions(
           if (tunBusy) progress(),
           shadcn.Tooltip(
             key: ValueKey(global ? 'global-proxy-tun-help' : 'proxy-tun-help'),
-            tooltip: (_) => shadcn.TooltipContainer(child: Text(hint)),
+            tooltip: (context) => AppTheme.tooltip(context, child: Text(hint)),
             child: AppIcon(AppIcons.circleHelp, size: 14, semanticLabel: hint),
           ),
         ],

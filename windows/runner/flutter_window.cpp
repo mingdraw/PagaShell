@@ -494,6 +494,16 @@ bool FlutterWindow::OnCreate() {
           result->Success();
           return;
         }
+        if (call.method_name() == "setGlassStyle") {
+          const auto* enabled = std::get_if<bool>(call.arguments());
+          if (!enabled) {
+            result->Error("invalid_glass_style", "Expected a boolean");
+            return;
+          }
+          SetGlassBackground(*enabled);
+          result->Success();
+          return;
+        }
         if (call.method_name() == "setThemeBrightness") {
           const auto* mode = std::get_if<std::string>(call.arguments());
           if (!mode || (*mode != "dark" && *mode != "light" && *mode != "system")) {

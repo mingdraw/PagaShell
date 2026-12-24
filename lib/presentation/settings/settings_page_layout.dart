@@ -282,9 +282,11 @@ class SettingsSectionCard extends StatelessWidget {
     return DecoratedSliver(
       key: key,
       decoration: BoxDecoration(
-        color: theme.colorScheme.card,
+        color: AppTheme.cardSurface(context),
         border: Border.all(
-          color: theme.colorScheme.muted,
+          color: AppTheme.isGlass(context)
+              ? AppTheme.workbenchBorder(context)
+              : theme.colorScheme.muted,
           width: theme.scaling,
         ),
         borderRadius: theme.borderRadiusXl,
@@ -296,9 +298,20 @@ class SettingsSectionCard extends StatelessWidget {
     );
   }
 
+  static shadcn.CardTheme cardTheme(
+    BuildContext context, {
+    double padding = 16,
+  }) => shadcn.CardTheme(
+    padding: EdgeInsets.all(padding),
+    surfaceOpacity: shadcn.Theme.of(context).surfaceOpacity,
+    borderColor: AppTheme.isGlass(context)
+        ? AppTheme.workbenchBorder(context)
+        : null,
+  );
+
   @override
   Widget build(BuildContext context) => shadcn.Card(
-    theme: const shadcn.CardTheme(padding: EdgeInsets.all(16)),
+    theme: cardTheme(context),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [if (title case final label?) ...heading(label), child],

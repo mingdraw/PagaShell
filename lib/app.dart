@@ -11,6 +11,7 @@ import 'application/settings/settings_controller.dart';
 import 'application/tray/system_tray_controller.dart';
 import 'domain/entities/app_theme_mode.dart';
 import 'domain/repositories/settings_repository.dart';
+import 'domain/window/app_window.dart';
 import 'presentation/components/app_launch_splash.dart';
 import 'presentation/localization/app_translations.dart';
 import 'presentation/navigation/app_notice.dart';
@@ -42,6 +43,11 @@ class _PagaShellAppState extends State<PagaShellApp> {
   static const _windowChannel = MethodChannel('pagashell/window');
   late final SettingsController _settings;
   Worker? _themeSync;
+  Worker? _glassSync;
+  final _nativeGlass = false.obs;
+  bool _glassRequested = false;
+  int? _requestedGlassBlur;
+  int _glassRevision = 0;
   bool _localeReady = false;
   bool _contentRevealed = false;
 
@@ -64,17 +70,19 @@ class _PagaShellAppState extends State<PagaShellApp> {
     Get.addPages(AppRoutes.pages);
     (widget.binding ?? AppBinding()).dependencies();
     _settings = Get.find<SettingsController>();
-    final localeReady = _prepareInitialLocale();
+    final preferencesReady = _prepareInitialPreferences();
     if (widget.onWindowsWindowReady case final ready?) {
       unawaited(
-        Future.wait([localeReady, _prepareWindowsWindow()]).whenComplete(ready),
+        Future.wait([preferencesReady, _prepareWindowsWindow()])
+            .whenComplete(ready),
       );
     }
   }
 
-  Future<void> _prepareInitialLocale() async {
+  Future<void> _prepareInitialPreferences() async {
     await _settings.ready;
     if (!mounted) return;
+    final glassReady = _prepareGlass();
     var locale =
         AppTranslations.localeForLanguageCode(_settings.languageCode.value) ??
         Get.locale ??
@@ -91,7 +99,89 @@ class _PagaShellAppState extends State<PagaShellApp> {
     if (Get.isRegistered<SystemTrayController>()) {
       Get.find<SystemTrayController>().refreshMenu();
     }
+    await glassReady;
+    if (!mounted) return;
     setState(() => _localeReady = true);
+  }
+
+  Future<void> _prepareGlass() async {
+    _glassSync = everAll([_settings.themeMode, _settings.glassStyle], (_) {
+      if (_settings.isGlassTheme != _glassRequested) {
+        unawaited(_syncGlass());
+      } else if (_glassRequested) {
+        unawaited(_syncGlassBlur());
+      }
+    });
+    if (_settings.isGlassTheme) await _syncGlass();
+  }
+
+  Future<void> _syncGlass() async {
+    final revision = ++_glassRevision;
+    _glassRequested = _settings.isGlassTheme;
+    if (!_glassRequested) {
+      _nativeGlass.value = false;
+      _requestedGlassBlur = null;
+      _settings.desktopBlurSupported.value = false;
+    }
+    var supported = false;
+    try {
+      supported = await Get.find<AppWindow>()
+          .setGlassStyle(_glassRequested)
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // 无合成器、旧版宿主或通道不可用时，使用不透明的应用内渐变。
+    }
+    if (mounted && revision == _glassRevision) {
+      _nativeGlass.value = _glassRequested && supported;
+      if (_nativeGlass.value) await _syncGlassBlur();
+    }
+  }
+
+  Future<void> _syncGlassBlur() async {
+    if (!_nativeGlass.value ||
+        (widget.platform ?? defaultTargetPlatform) != TargetPlatform.macOS) {
+      return;
+    }
+    // 透景初始化期间也可能有拖动，始终读取最新值。实底无需合成桌面。
+    final style = _settings.glassStyle.value;
+    final radius = style.opacityPercent == 100 ? 0 : style.blur;
+    if (_requestedGlassBlur == radius) return;
+    _requestedGlassBlur = radius;
+    final revision = _glassRevision;
+    var supported = false;
+    try {
+      supported = await Get.find<AppWindow>()
+          .setGlassBlur(radius)
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // 旧版宿主或系统不支持调节半径时，仍可透出桌面并模糊应用内弹层。
+    }
+    if (mounted &&
+        revision == _glassRevision &&
+        radius == _requestedGlassBlur) {
+      _settings.desktopBlurSupported.value = supported;
+    }
+  }
+
+  Widget _buildSurface(BuildContext context, Widget child) {
+    final base = shadcn.Theme.of(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final content = AppNotice.surfaceTheme(context, child);
+    return Obx(() {
+      final theme = _settings.isGlassTheme
+          ? AppTheme.withGlass(base, _settings.glassStyle.value)
+          : base;
+      return shadcn.Theme(
+        data: theme,
+        child: DecoratedBox(
+          decoration: AppTheme.windowDecoration(
+            theme,
+            native: _nativeGlass.value && !highContrast,
+          ),
+          child: content,
+        ),
+      );
+    });
   }
 
   Future<void> _prepareWindowsWindow() async {
@@ -108,9 +198,10 @@ class _PagaShellAppState extends State<PagaShellApp> {
   }
 
   Future<void> _syncNativeTheme(AppThemeMode mode) async {
+    final brightness = mode == AppThemeMode.glass ? AppThemeMode.dark : mode;
     try {
       await _windowChannel
-          .invokeMethod<void>('setThemeBrightness', mode.name)
+          .invokeMethod<void>('setThemeBrightness', brightness.name)
           .timeout(const Duration(seconds: 2));
     } on Exception {
       // Use the runner's system theme if the channel is unavailable.
@@ -136,6 +227,7 @@ class _PagaShellAppState extends State<PagaShellApp> {
   @override
   void dispose() {
     _themeSync?.dispose();
+    _glassSync?.dispose();
     super.dispose();
   }
 
@@ -173,13 +265,13 @@ class _PagaShellAppState extends State<PagaShellApp> {
         debugShowCheckedModeBanner: false,
         enableScrollInterception: false,
         scrollBehavior: _DesktopScrollBehavior(targetPlatform),
-        surfaceBuilder: AppNotice.surfaceTheme,
+        surfaceBuilder: _buildSurface,
         locale: Get.locale ?? AppTranslations.defaultLocale,
         supportedLocales: AppTranslations.supportedLocales,
         themeMode: switch (_settings.themeMode.value) {
           AppThemeMode.system => shadcn.ThemeMode.system,
           AppThemeMode.light => shadcn.ThemeMode.light,
-          AppThemeMode.dark => shadcn.ThemeMode.dark,
+          AppThemeMode.dark || AppThemeMode.glass => shadcn.ThemeMode.dark,
         },
         theme: AppTheme.lightFor(
           targetPlatform,

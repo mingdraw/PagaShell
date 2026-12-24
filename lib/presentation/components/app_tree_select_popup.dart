@@ -45,6 +45,7 @@ class AppTreeSelectPopup extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       shadcn.SelectPopup<String>.noVirtualization(
+        surfaceOpacity: AppTheme.overlayOpacity(context),
         items: shadcn.SelectItemList(children: [_TreeRows(popup: this)]),
       );
 
@@ -52,6 +53,7 @@ class AppTreeSelectPopup extends StatelessWidget {
   Widget buildMenu(BuildContext context, {required Key key}) =>
       shadcn.SurfaceCard(
         key: key,
+        surfaceOpacity: AppTheme.overlayOpacity(context),
         padding: const EdgeInsets.all(6),
         child: SizedBox(
           width: 240,

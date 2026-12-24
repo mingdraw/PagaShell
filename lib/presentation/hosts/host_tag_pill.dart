@@ -117,7 +117,7 @@ class HostTagPill extends StatelessWidget {
 
     if (tooltip case final message? when message.isNotEmpty) {
       return shadcn.Tooltip(
-        tooltip: (_) => shadcn.TooltipContainer(child: Text(message)),
+        tooltip: (context) => AppTheme.tooltip(context, child: Text(message)),
         child: interactive,
       );
     }
@@ -165,7 +165,8 @@ class HostTagOverflowPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = AppTheme.hostTagStyle(context, null);
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text(allTags.join(' · '))),
+      tooltip: (context) =>
+          AppTheme.tooltip(context, child: Text(allTags.join(' · '))),
       child: Container(
         height: 18,
         padding: _padding,

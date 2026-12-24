@@ -10,6 +10,7 @@ import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
+import 'package:pagashell/domain/entities/glass_style.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
@@ -38,6 +39,42 @@ class _SettingsReads extends QueryInterceptor {
 }
 
 void main() {
+  test('玻璃参数独立保存，快照恢复数值，损坏数据按字段回退', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    expect(await repository.readGlassStyle(), const GlassStyle());
+    expect(await db.select(db.appSettings).get(), isEmpty);
+    const style = GlassStyle(opacityPercent: 76, blur: 26);
+    await repository.saveGlassStyle(style);
+    await repository.saveThemeMode(AppThemeMode.dark);
+    await repository.runWithSnapshot((snapshot) async {
+      await repository.saveGlassStyle(style.copyWith(blur: 11));
+      expect(await snapshot.readGlassStyle(), style);
+      expect(await snapshot.readThemeMode(), AppThemeMode.dark);
+    });
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await restored.ready;
+    expect(restored.themeMode.value, AppThemeMode.dark);
+    expect(restored.glassStyle.value, style.copyWith(blur: 11));
+    Future<void> replace(String raw) => db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(key: 'glass_style', value: raw),
+        );
+    await replace('{"opacityPercent":999,"blur":-1}');
+    expect(
+      await repository.readGlassStyle(),
+      const GlassStyle(opacityPercent: 100, blur: 0),
+    );
+    await replace('{"opacityPercent":false,"blur":12}');
+    expect(await repository.readGlassStyle(), const GlassStyle(blur: 12));
+    await replace('{');
+    expect(await repository.readGlassStyle(), const GlassStyle());
+  });
+
   test('未设置时两个实验开关默认开启，启动快照优先使用各自保存的选择', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
@@ -412,7 +449,7 @@ void main() {
     expect(await settings.readThemeMode(), AppThemeMode.dark);
   });
 
-  test('缺失或无效偏好回退自动，三种模式均可覆盖保存', () async {
+  test('缺失或无效偏好回退自动，四种模式均可覆盖保存', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
     final repository = DriftSettingsRepository(db);
@@ -423,11 +460,7 @@ void main() {
           AppSettingsCompanion.insert(key: 'theme_mode', value: 'unknown'),
         );
     expect(await repository.readThemeMode(), AppThemeMode.system);
-    for (final mode in [
-      AppThemeMode.dark,
-      AppThemeMode.light,
-      AppThemeMode.system,
-    ]) {
+    for (final mode in AppThemeMode.values) {
       await repository.saveThemeMode(mode);
       expect(await repository.readThemeMode(), mode);
     }

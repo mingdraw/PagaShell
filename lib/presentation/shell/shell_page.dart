@@ -1284,6 +1284,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         exit: _exitFullscreen,
         closeTab: (id) => _exitFullscreen(closeSessionId: id),
         child: shadcn.Scaffold(
+          backgroundColor: AppTheme.shellBackground(context),
           child: AgentWorkspace(
             sidebar: _SidebarPanel(sidebarKey: _sidebar),
             child: WorkspaceVisibility(
@@ -1304,8 +1305,11 @@ class _SidebarPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    return ColoredBox(
-      color: AppTheme.sidebar(context),
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: AppTheme.isGlass(context) ? null : AppTheme.sidebar(context),
+        gradient: AppTheme.glassHighlight(context),
+      ),
       child: Column(
         children: [
           SizedBox(

@@ -357,9 +357,10 @@ class SidebarStateView extends State<Sidebar> {
           final colors = shadcn.Theme.of(popoverContext).colorScheme;
           return StatefulBuilder(
             builder: (context, setPopoverState) {
-              return shadcn.SurfaceCard(
+              return AppTheme.popoverCard(
+                context,
                 key: const ValueKey('sidebar-filter-popover'),
-                padding: const EdgeInsets.all(12),
+                padding: 12,
                 child: SizedBox(
                   width: 264,
                   child: Column(
@@ -683,7 +684,7 @@ class SidebarStateView extends State<Sidebar> {
   @override
   Widget build(BuildContext context) {
     return ColoredBox(
-      color: AppTheme.sidebar(context),
+      color: AppTheme.shellSidebar(context),
       child: SizedBox(
         width: double.infinity,
         child: Column(
@@ -724,6 +725,10 @@ class SidebarStateView extends State<Sidebar> {
                           focusNode: _searchFocus,
                           onChanged: _updateSearch,
                           borderRadius: AppTheme.sidebarSearchRadius,
+                          decoration: AppTheme.glassInput(
+                            context,
+                            radius: AppTheme.sidebarSearchRadius,
+                          ),
                           filled: true,
                           padding: AppTheme.sidebarSearchPadding,
                           style: const TextStyle(
@@ -825,113 +830,54 @@ class SidebarStateView extends State<Sidebar> {
             Obx(() {
               final rawQuery = _hostController.searchQuery.value;
               final hashtag = _trailingHashtagToken(rawQuery);
+              if (hashtag == null) return const SizedBox.shrink();
               final catalog = _settings.hostLabelCatalog.value;
-              final hashtagMatches = hashtag == null
-                  ? const <String>[]
-                  : _hashtagMatches(hashtag, catalog).take(6).toList();
-              if (hashtagMatches.isEmpty && !_hasActiveFilters) {
-                return const SizedBox.shrink();
-              }
-              final counts = hashtagMatches.isEmpty
-                  ? const <String, int>{}
-                  : _hostController.tagUsageCounts();
+              final hashtagMatches = _hashtagMatches(
+                hashtag,
+                catalog,
+              ).take(6).toList();
+              if (hashtagMatches.isEmpty) return const SizedBox.shrink();
+              final counts = _hostController.tagUsageCounts();
               final colors = shadcn.Theme.of(context).colorScheme;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (hashtagMatches.isNotEmpty)
-                    Container(
-                      key: const ValueKey('sidebar-hashtag-suggestions'),
-                      margin: const EdgeInsets.fromLTRB(10, 2, 10, 4),
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: AppTheme.surface(context),
-                        border: Border.all(color: AppTheme.border(context)),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
-                            child: Text(
-                              '按标签筛选（回车选择）'.tr,
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: colors.mutedForeground,
-                              ),
-                            ),
-                          ),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final tag in hashtagMatches)
-                                HostTagPill(
-                                  key: ValueKey('sidebar-hashtag-option-$tag'),
-                                  label: '#$tag',
-                                  colorValue: catalog.tagColorOf(tag),
-                                  count: counts[tag],
-                                  onTap: () => _acceptHashtagSuggestion(tag),
-                                ),
-                            ],
-                          ),
-                        ],
+              return Container(
+                key: const ValueKey('sidebar-hashtag-suggestions'),
+                margin: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: AppTheme.surface(context),
+                  border: Border.all(color: AppTheme.border(context)),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+                      child: Text(
+                        '按标签筛选（回车选择）'.tr,
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: colors.mutedForeground,
+                        ),
                       ),
                     ),
-                  if (_hasActiveFilters)
-                    Container(
-                      key: const ValueKey('sidebar-active-filters'),
-                      padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          for (final argb in _selectedFilterColors)
-                            _ActiveColorFilterChip(
-                              key: ValueKey(
-                                'sidebar-active-color-${argb.toRadixString(16)}',
-                              ),
-                              argb: argb,
-                              onRemove: () => _toggleFilterColor(argb),
-                            ),
-                          for (final tag in _selectedFilterTags)
-                            HostTagPill(
-                              key: ValueKey('sidebar-active-tag-$tag'),
-                              label: tag,
-                              colorValue: catalog.tagColorOf(tag),
-                              compact: true,
-                              selected: true,
-                              onRemove: () => _toggleFilterTag(tag),
-                            ),
-                          GestureDetector(
-                            key: const ValueKey('sidebar-clear-filters'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: _clearFilters,
-                            child: MouseRegion(
-                              cursor: SystemMouseCursors.click,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 2,
-                                ),
-                                child: Text(
-                                  '清空'.tr,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: colors.mutedForeground,
-                                  ),
-                                ),
-                              ),
-                            ),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final tag in hashtagMatches)
+                          HostTagPill(
+                            key: ValueKey('sidebar-hashtag-option-$tag'),
+                            label: '#$tag',
+                            colorValue: catalog.tagColorOf(tag),
+                            count: counts[tag],
+                            onTap: () => _acceptHashtagSuggestion(tag),
                           ),
-                        ],
-                      ),
+                      ],
                     ),
-                ],
+                  ],
+                ),
               );
             }),
             Expanded(
@@ -1510,7 +1456,7 @@ class _FilterColorDot extends StatelessWidget {
         ? const Color(0xFF111827)
         : const Color(0xFFFFFFFF);
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip)),
+      tooltip: (context) => AppTheme.tooltip(context, child: Text(tooltip)),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
@@ -1541,63 +1487,6 @@ class _FilterColorDot extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _ActiveColorFilterChip extends StatelessWidget {
-  const _ActiveColorFilterChip({
-    required this.argb,
-    required this.onRemove,
-    super.key,
-  });
-
-  final int argb;
-  final VoidCallback onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    final style = AppTheme.hostTagStyle(context, argb);
-    final label = AppTheme.hostColorPresets[argb]?.tr ?? formatHexColor(argb);
-    return Container(
-      height: 18,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      decoration: BoxDecoration(
-        color: style.background,
-        border: Border.all(color: style.border, width: 1.2),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: Color(argb),
-              shape: BoxShape.circle,
-            ),
-            child: const SizedBox.square(dimension: 6),
-          ),
-          const SizedBox(width: 4),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-              height: 1.1,
-              color: style.foreground,
-            ),
-          ),
-          const SizedBox(width: 3),
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onRemove,
-            child: Padding(
-              padding: const EdgeInsets.all(1),
-              child: AppIcon(AppIcons.x, size: 10, color: style.foreground),
-            ),
-          ),
-        ],
       ),
     );
   }

@@ -419,7 +419,8 @@ class _WorkbenchHeader extends StatelessWidget {
     final surface = AppTheme.workbenchSurface(context);
     final accent = AppTheme.workbenchAccent(context);
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(
+      tooltip: (context) => AppTheme.tooltip(
+        context,
         child: Text(shortcut.isEmpty ? title : '$title  ·  $shortcut'),
       ),
       child: shadcn.ButtonStyleOverride(
@@ -552,11 +553,18 @@ class _Panel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(AppTheme.workbenchPanelRadius);
+    final radius = BorderRadius.circular(
+      AppTheme.isGlass(context)
+          ? AppTheme.glassRadius
+          : AppTheme.workbenchPanelRadius,
+    );
     return Container(
       padding: const EdgeInsets.all(1),
       decoration: BoxDecoration(
-        color: AppTheme.workbenchSurface(context),
+        color: AppTheme.isGlass(context)
+            ? null
+            : AppTheme.workbenchSurface(context),
+        gradient: AppTheme.glassHighlight(context, panel: true),
         borderRadius: radius,
         boxShadow: AppTheme.workbenchCardShadow(context),
       ),

@@ -175,8 +175,8 @@ class _SectionHeader extends StatelessWidget {
     );
     return iconOnly
         ? shadcn.Tooltip(
-            tooltip: (_) =>
-                shadcn.TooltipContainer(child: Text('$label $count')),
+            tooltip: (context) =>
+                AppTheme.tooltip(context, child: Text('$label $count')),
             child: child,
           )
         : child;

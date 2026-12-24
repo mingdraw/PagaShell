@@ -1,6 +1,8 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../theme/app_theme.dart';
+
 enum _AppIconButtonVariant { ghost, iconGhost, text }
 
 /// 图标操作提供无障碍名称，可按需加入 shadcn 标准鼠标悬浮提示。
@@ -73,7 +75,8 @@ class AppIconButton extends StatelessWidget {
     return tooltip == null
         ? button
         : shadcn.Tooltip(
-            tooltip: (_) => shadcn.TooltipContainer(
+            tooltip: (context) => AppTheme.tooltip(
+              context,
               child: shortcutLabel.isEmpty
                   ? Text(tooltip!)
                   : Row(
@@ -83,7 +86,8 @@ class AppIconButton extends StatelessWidget {
                         Flexible(child: Text(tooltip!)),
                         Text(
                           shortcutLabel,
-                          style: const TextStyle(
+                          style: TextStyle(
+                            color: AppTheme.tooltipAccent(context),
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
                           ),

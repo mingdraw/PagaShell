@@ -554,7 +554,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: colors.card,
+        color: AppTheme.cardSurface(context),
         border: Border.all(color: colors.border),
         borderRadius: BorderRadius.circular(8),
       ),
@@ -810,7 +810,9 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
       alignment: Alignment.center,
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
-        color: selected ? colors.background : null,
+        color: selected
+            ? (AppTheme.isGlass(context) ? colors.accent : colors.background)
+            : null,
         borderRadius: BorderRadius.circular(4),
       ),
       child: Text(
@@ -1079,7 +1081,8 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
       return Padding(padding: const EdgeInsets.only(right: 8), child: badge);
     }
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text('拖拽调整优先级'.tr)),
+      tooltip: (context) =>
+          AppTheme.tooltip(context, child: Text('拖拽调整优先级'.tr)),
       child: Draggable<String>(
         key: ValueKey('global-proxy-gw-drag-${widget.host.id}'),
         data: widget.host.id,
@@ -1168,7 +1171,8 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
           Expanded(child: ProxyRuleValue(row, onChanged: _scheduleSave)),
           if (widget.conflicts[rowIndex] case final conflict?)
             shadcn.Tooltip(
-              tooltip: (_) => shadcn.TooltipContainer(
+              tooltip: (context) => AppTheme.tooltip(
+                context,
                 child: Text(
                   '已被高优先级网关「@gateway」的规则 @rule 覆盖'.trParams({
                     'gateway': conflict.shadowedByGatewayName,

@@ -405,8 +405,8 @@ class _HostDetails extends StatelessWidget {
               if (connected) ...[
                 const SizedBox(width: 4),
                 shadcn.Tooltip(
-                  tooltip: (_) =>
-                      shadcn.TooltipContainer(child: Text('已连接'.tr)),
+                  tooltip: (context) =>
+                      AppTheme.tooltip(context, child: Text('已连接'.tr)),
                   child: Container(
                     width: 10,
                     height: 10,

@@ -103,8 +103,8 @@ class _ToolsCard extends StatelessWidget {
               Obx(() {
                 final status = center.status();
                 return shadcn.Tooltip(
-                  tooltip: (_) =>
-                      shadcn.TooltipContainer(child: Text(status.tooltip)),
+                  tooltip: (context) =>
+                      AppTheme.tooltip(context, child: Text(status.tooltip)),
                   child: _Tool(
                     key: ValueKey('workbench-${center.id}'),
                     title: switch (center) {

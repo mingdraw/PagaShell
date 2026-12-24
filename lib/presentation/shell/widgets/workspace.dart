@@ -179,7 +179,7 @@ class _WorkspaceState extends State<Workspace> {
     final controller = Get.find<SessionController>();
     final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
     return ColoredBox(
-      color: AppTheme.background(context),
+      color: AppTheme.shellBackground(context),
       child: Obx(() {
         final sessions = controller.sessions.toList(growable: false);
         final tabs = controller.tabs;

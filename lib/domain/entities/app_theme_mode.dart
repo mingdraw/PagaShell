@@ -1,2 +1,2 @@
-/// 应用外观偏好；自动模式的实际亮度由界面层跟随系统解析。
-enum AppThemeMode { system, light, dark }
+/// 自动模式跟随系统，玻璃主题固定使用深色外观。
+enum AppThemeMode { system, light, dark, glass }

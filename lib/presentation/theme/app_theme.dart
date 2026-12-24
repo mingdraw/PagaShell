@@ -1,6 +1,9 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/entities/glass_style.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/sidebar_state.dart';
@@ -33,6 +36,7 @@ abstract final class AppTheme {
   static const Color serverStatusMemoryColor = Color(0xFF83A9ED);
   static const Color serverStatusDiskColor = Color(0xFFB59BE3);
   static const Color serverStatusWarningColor = Color(0xFFE3B76A);
+  static const Color _darkDanger = Color(0xFFF87171);
 
   static final shadcn.ColorScheme terminalColors = shadcn.ColorSchemes.darkZinc
       .copyWith(
@@ -55,16 +59,226 @@ abstract final class AppTheme {
       );
 
   /// 终端工作区只继承平台、字体与缩放，配色固定为终端深色。
-  static shadcn.ThemeData terminalTheme(BuildContext context) =>
-      shadcn.Theme.of(context).copyWith(colorScheme: () => terminalColors);
+  static shadcn.ThemeData terminalTheme(BuildContext context) {
+    final base = shadcn.Theme.of(context);
+    return base.copyWith(
+      colorScheme: () => terminalColors,
+      surfaceOpacity: base.surfaceOpacity == null ? null : () => 1,
+      surfaceBlur: base.surfaceBlur == null ? null : () => 0,
+    );
+  }
+
+  static shadcn.ThemeData withGlass(shadcn.ThemeData base, GlassStyle style) {
+    const card = Color(0xFF19263B);
+    const frost = Color(0xFFACD2FA);
+    final opacity = style.opacityPercent / 100;
+    final accent = launchAccent(Brightness.dark);
+    return base.copyWith(
+      surfaceOpacity: () => opacity,
+      surfaceBlur: () => style.blur.toDouble(),
+      // 切换主题的过渡帧可能仍带有浅色配色，玻璃从第一帧就使用深色。
+      colorScheme: () => shadcnDark.colorScheme.copyWith(
+        primary: () => accent,
+        primaryForeground: () => const Color(0xFF092F29),
+        card: () => card,
+        popover: () => card,
+        muted: () => frost.withValues(alpha: .09 + opacity * .10),
+        input: () => frost.withValues(alpha: .22 + opacity * .18),
+        secondary: () => frost.withValues(alpha: .16),
+        accent: () =>
+            const Color(0xFF187C71).withValues(alpha: .60 - opacity * .34),
+        destructive: () => _darkDanger,
+        border: () => const Color(0x36C7DEF8),
+        ring: () => accent,
+        mutedForeground: () => const Color(0xFFD5E2F2),
+      ),
+    );
+  }
+
+  static bool isGlass(BuildContext context) {
+    final theme = shadcn.Theme.of(context);
+    return theme.surfaceOpacity != null && theme.colorScheme != terminalColors;
+  }
+
+  static const glassPreviewGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [
+      Color(0xFF184690),
+      Color(0xFF11669D),
+      Color(0xFF7FFFE0),
+      Color(0xFF40DCCA),
+      Color(0xFF193071),
+      Color(0xFF483996),
+      Color(0xFFC1A6FF),
+      Color(0xFF7465D5),
+    ],
+    stops: [0, .35, .35, .46, .46, .62, .62, 1],
+  );
+
+  /// 仅窗口底层透景。无原生支持时在同一层绘制实底，避免露出黑底。
+  static BoxDecoration windowDecoration(
+    shadcn.ThemeData theme, {
+    required bool native,
+  }) {
+    final opacity = theme.surfaceOpacity;
+    if (opacity == null) return const BoxDecoration();
+    // GTK 的 RGBA 窗口不保证桌面合成器支持模糊，给文字保留更深的底色。
+    final tint = switch ((native, theme.platform)) {
+      (true, TargetPlatform.linux) => .60 + opacity * .40,
+      _ => .24 + opacity * .50,
+    };
+    final base = const Color(0xFF091225).withValues(alpha: tint);
+    final alpha = native ? opacity.clamp(tint, 1.0) : 1.0;
+    final colors = native
+        ? const [
+            Color(0x304F85CC),
+            Color(0x3033ABAC),
+            Color(0x150A1553),
+            Color(0x368775CE),
+          ]
+        : const [
+            Color(0xFF27467C),
+            Color(0xFF47A5AD),
+            Color(0xFF263E79),
+            Color(0xFF998ADB),
+          ];
+    return BoxDecoration(
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [
+          for (final color in colors)
+            Color.alphaBlend(base, color).withValues(alpha: alpha),
+        ],
+      ),
+    );
+  }
+
+  static Color shellSidebar(BuildContext context) =>
+      isGlass(context) ? const Color(0x00000000) : sidebar(context);
+
+  static Color shellBackground(BuildContext context) =>
+      isGlass(context) ? const Color(0x00000000) : background(context);
+
+  static Color glassPanel(BuildContext context) {
+    final theme = shadcn.Theme.of(context);
+    return const Color(0xFF20334B)
+        .withValues(alpha: (theme.surfaceOpacity ?? 1) * .62);
+  }
+
+  static LinearGradient? glassHighlight(
+    BuildContext context, {
+    bool panel = false,
+  }) {
+    if (!isGlass(context)) return null;
+    // BoxDecoration 的渐变会替代底色，先将高光与面板颜色合成。
+    final fill = panel ? glassPanel(context) : const Color(0x00000000);
+    return LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [
+        Color.alphaBlend(const Color(0x1FFFFFFF), fill),
+        fill,
+        Color.alphaBlend(const Color(0x0CFFFFFF), fill),
+      ],
+      stops: const [0, .36, 1],
+    );
+  }
+
+  static const glassRadius = 16.0;
+
+  static double? overlayOpacity(BuildContext context) {
+    final theme = shadcn.Theme.of(context);
+    final opacity = theme.surfaceOpacity;
+    if (opacity == null) return null;
+    // 没有模糊时，确保下层字形不会穿透表单和操作菜单。
+    return (theme.surfaceBlur ?? 0) < 3 ? 1 : opacity;
+  }
+
+  static shadcn.CardTheme overlayCard(
+    BuildContext context, {
+    required double padding,
+  }) {
+    final glass = isGlass(context);
+    return shadcn.CardTheme(
+      padding: EdgeInsets.all(padding),
+      surfaceOpacity: overlayOpacity(context),
+      // 仅由外层 glassOverlay 负责模糊，避免 SurfaceCard 重复采样。
+      surfaceBlur: glass ? 0 : null,
+      borderRadius: glass ? BorderRadius.circular(glassRadius) : null,
+      borderColor: glass ? workbenchBorder(context) : null,
+    );
+  }
+
+  static Widget popoverCard(
+    BuildContext context, {
+    required Key key,
+    required double padding,
+    required Widget child,
+  }) => glassOverlay(
+    context,
+    shadcn.SurfaceCard(
+      key: key,
+      theme: overlayCard(context, padding: padding),
+      child: child,
+    ),
+  );
+
+  // 半透明渲染目标用 src 替换下层像素，避免背景文字与模糊结果再次叠加。
+  static Widget glassOverlay(
+    BuildContext context,
+    Widget child, {
+    double radius = glassRadius,
+  }) {
+    final theme = shadcn.Theme.of(context);
+    final blur = theme.surfaceBlur ?? 0;
+    if (blur <= 0 || overlayOpacity(context) == 1) return child;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+        blendMode: BlendMode.src,
+        child: child,
+      ),
+    );
+  }
 
   static Color background(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.background;
 
-  static Color surface(BuildContext context) =>
-      shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
+  static Color surface(BuildContext context) => isGlass(context)
+      ? glassPanel(context)
+      : _isDark(context)
       ? const Color(0xFF18181B)
       : const Color(0xFFF4F4F5);
+
+  static Color cardSurface(BuildContext context) {
+    final theme = shadcn.Theme.of(context);
+    return theme.colorScheme.card.withValues(alpha: theme.surfaceOpacity);
+  }
+
+  static Color insetSurface(BuildContext context) =>
+      isGlass(context) ? const Color(0x66061120) : background(context);
+
+  // 直接叠在窗口上的输入框需要独立衬底。窗口越透明，衬底越深，
+  // 避免亮色桌面冲淡提示文字，同时不改变页签边线等共用的 muted 配色。
+  static BoxDecoration? glassInput(
+    BuildContext context, {
+    BorderRadius? radius,
+  }) {
+    if (!isGlass(context)) return null;
+    final theme = shadcn.Theme.of(context);
+    return BoxDecoration(
+      color: const Color(0xFF0C1F3B)
+          .withValues(alpha: .67 - theme.surfaceOpacity! * .34),
+      borderRadius: radius ?? BorderRadius.circular(theme.radiusMd),
+      border: Border.all(
+        color: theme.colorScheme.border,
+        strokeAlign: BorderSide.strokeAlignCenter,
+      ),
+    );
+  }
 
   static Color sidebar(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
@@ -86,7 +300,7 @@ abstract final class AppTheme {
 
   static Color menuDanger(BuildContext context) =>
       shadcn.Theme.of(context).colorScheme.brightness == Brightness.dark
-      ? const Color(0xFFF87171)
+      ? _darkDanger
       : const Color(0xFFB91C1C);
 
   static Color agentMentionForeground(BuildContext context) =>
@@ -208,7 +422,7 @@ abstract final class AppTheme {
     final colors = theme.colorScheme;
     if (colorValue == null) {
       return HostTagPillStyle(
-        background: colors.muted.withValues(alpha: 0.72),
+        background: colors.muted.withValues(alpha: colors.muted.a * .72),
         border: border(context),
         foreground: colors.mutedForeground,
       );
@@ -278,24 +492,40 @@ abstract final class AppTheme {
             : (selected ? 0.10 : 0.05),
       );
 
-  static Color workbenchCanvas(BuildContext context) =>
-      launchCanvas(shadcn.Theme.of(context).brightness);
+  static Color workbenchCanvas(BuildContext context) => isGlass(context)
+      ? const Color(0x45061120)
+      : launchCanvas(shadcn.Theme.of(context).brightness);
 
-  // 页头与选中的固定标签相接，交界处使用完全相同的不透明底色。
-  static Color workbenchHeader(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF152C2B) : const Color(0xFFE1F2ED);
+  // 页头与选中的固定标签相接，交界处使用相同底色。
+  static Color workbenchHeader(BuildContext context) => isGlass(context)
+      ? const Color(0x00000000)
+      : _isDark(context)
+      ? const Color(0xFF152C2B)
+      : const Color(0xFFE1F2ED);
 
-  static Color workbenchSurface(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF16191E) : const Color(0xFFFFFFFF);
+  static Color workbenchSurface(BuildContext context) => isGlass(context)
+      ? glassPanel(context)
+      : _isDark(context)
+      ? const Color(0xFF16191E)
+      : const Color(0xFFFFFFFF);
 
-  static Color workbenchCommandSurface(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF191D22) : const Color(0xFFFFFFFF);
+  static Color workbenchCommandSurface(BuildContext context) => isGlass(context)
+      ? glassPanel(context)
+      : _isDark(context)
+      ? const Color(0xFF191D22)
+      : const Color(0xFFFFFFFF);
 
-  static Color workbenchSurfaceMuted(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF1B1F25) : const Color(0xFFF9FAFC);
+  static Color workbenchSurfaceMuted(BuildContext context) => isGlass(context)
+      ? const Color(0x0DFFFFFF)
+      : _isDark(context)
+      ? const Color(0xFF1B1F25)
+      : const Color(0xFFF9FAFC);
 
-  static Color workbenchIconWell(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF252B33) : const Color(0xFFF0F3F7);
+  static Color workbenchIconWell(BuildContext context) => isGlass(context)
+      ? const Color(0x18FFFFFF)
+      : _isDark(context)
+      ? const Color(0xFF252B33)
+      : const Color(0xFFF0F3F7);
 
   static Color workbenchTrack(BuildContext context) =>
       _isDark(context) ? const Color(0xFF111419) : const Color(0xFFEBEFF3);
@@ -314,17 +544,31 @@ abstract final class AppTheme {
     ];
   }
 
-  static Color workbenchBorder(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF2C323B) : const Color(0xFFDFE5EB);
+  static const _glassBorder = Color(0x48FFFFFF);
 
-  static Color workbenchSubtleBorder(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF292F37) : const Color(0xFFE9EDF2);
+  static Color workbenchBorder(BuildContext context) => isGlass(context)
+      ? _glassBorder
+      : _isDark(context)
+      ? const Color(0xFF2C323B)
+      : const Color(0xFFDFE5EB);
 
-  static Color workbenchRowDivider(BuildContext context) =>
-      _isDark(context) ? const Color(0xFF242930) : const Color(0xFFEEF1F4);
+  static Color workbenchSubtleBorder(BuildContext context) => isGlass(context)
+      ? const Color(0x2EFFFFFF)
+      : _isDark(context)
+      ? const Color(0xFF292F37)
+      : const Color(0xFFE9EDF2);
 
-  static Color workbenchSecondary(BuildContext context) =>
-      _isDark(context) ? const Color(0xFFABB6C4) : const Color(0xFF5E6A79);
+  static Color workbenchRowDivider(BuildContext context) => isGlass(context)
+      ? const Color(0x1FFFFFFF)
+      : _isDark(context)
+      ? const Color(0xFF242930)
+      : const Color(0xFFEEF1F4);
+
+  static Color workbenchSecondary(BuildContext context) => isGlass(context)
+      ? const Color(0xFFCCD9EC)
+      : _isDark(context)
+      ? const Color(0xFFABB6C4)
+      : const Color(0xFF5E6A79);
 
   static Color workbenchPrimaryFg(BuildContext context) =>
       _isDark(context) ? const Color(0xFF092F29) : const Color(0xFFFFFFFF);
@@ -336,7 +580,16 @@ abstract final class AppTheme {
       _isDark(context) ? const Color(0xFFB1A5ED) : const Color(0xFF6555AB);
 
   static List<BoxShadow> workbenchCardShadow(BuildContext context) =>
-      _isDark(context)
+      isGlass(context)
+      ? const [
+          BoxShadow(
+            color: Color(0x14162547),
+            blurRadius: 18,
+            offset: Offset(0, 5),
+            spreadRadius: -2,
+          ),
+        ]
+      : _isDark(context)
       ? const []
       : const [
           BoxShadow(
@@ -402,6 +655,59 @@ abstract final class AppTheme {
     padding: EdgeInsets.symmetric(horizontal: 12, vertical: 9),
     borderRadius: BorderRadius.all(Radius.circular(6)),
   );
+
+  static Color? tooltipAccent(BuildContext context) =>
+      shadcn.Theme.of(context).surfaceOpacity == null
+      ? null
+      : launchAccent(Brightness.dark);
+
+  static Widget tooltip(
+    BuildContext context, {
+    Key? key,
+    shadcn.TooltipTheme? defaults,
+    required Widget child,
+  }) {
+    final opacity = overlayOpacity(context);
+    if (opacity == null) {
+      return shadcn.TooltipContainer(key: key, theme: defaults, child: child);
+    }
+    final colors = shadcn.Theme.of(context).colorScheme;
+    const radius = 10.0;
+    const corners = BorderRadius.all(Radius.circular(radius));
+    final surface = Container(
+      constraints: const BoxConstraints(maxWidth: 480),
+      padding:
+          defaults?.padding ??
+          const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        // 提示框常覆盖其他文字。保持足够深的底色，低模糊时完全遮住下层。
+        color: colors.popover.withValues(alpha: .75 + .25 * opacity),
+        borderRadius: corners,
+        border: Border.all(color: _glassBorder),
+      ),
+      // shadcn 默认取主按钮的文字色，深色提示框需使用弹层文字色。
+      child: DefaultTextStyle.merge(
+        style: TextStyle(color: colors.popoverForeground),
+        child: child,
+      ),
+    );
+    // 阴影留在裁剪区域外，只在提示框内采样一次背景。
+    return shadcn.TooltipContainer(
+      key: key,
+      theme: const shadcn.TooltipTheme(
+        backgroundColor: Color(0x00000000),
+        padding: EdgeInsets.zero,
+      ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: corners,
+          boxShadow: workbenchPopoverShadow(context),
+        ),
+        child: glassOverlay(context, surface, radius: radius),
+      ),
+    );
+  }
+
   static const double sidebarIconSize = 16;
   static const double sidebarSearchFontSize = 12;
   static const double sidebarSearchIconSize = 13;

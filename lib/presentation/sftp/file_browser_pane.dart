@@ -1203,8 +1203,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                     SizedBox(width: gap),
                   ],
                   shadcn.Tooltip(
-                    tooltip: (_) =>
-                        shadcn.TooltipContainer(child: Text('显示隐藏文件'.tr)),
+                    tooltip: (context) =>
+                        AppTheme.tooltip(context, child: Text('显示隐藏文件'.tr)),
                     child: Semantics(
                       label: '显示隐藏文件'.tr,
                       child: shadcn.Switch(
@@ -1726,7 +1726,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final labelColor = active ? colors.foreground : colors.mutedForeground;
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip)),
+      tooltip: (context) => AppTheme.tooltip(context, child: Text(tooltip)),
       child: Semantics(
         button: true,
         label: tooltip,
@@ -1979,7 +1979,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                   ),
                   if (entry.isSymlink)
                     shadcn.Tooltip(
-                      tooltip: (_) => shadcn.TooltipContainer(
+                      tooltip: (context) => AppTheme.tooltip(
+                        context,
                         child: Text(
                           entry.symlinkTarget == null
                               ? '软链接'.tr

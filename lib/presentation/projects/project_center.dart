@@ -320,6 +320,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
       key: ValueKey('project-${p.id}'),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
+        gradient: AppTheme.glassHighlight(context, panel: true),
         border: Border.all(color: AppTheme.border(context)),
         borderRadius: BorderRadius.circular(10),
       ),

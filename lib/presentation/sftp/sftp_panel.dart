@@ -1726,8 +1726,8 @@ class _TransferRow extends StatelessWidget {
                       children: [
                         Expanded(
                           child: shadcn.Tooltip(
-                            tooltip: (_) =>
-                                shadcn.TooltipContainer(child: Text(path)),
+                            tooltip: (context) =>
+                                AppTheme.tooltip(context, child: Text(path)),
                             child: Text(
                               path,
                               key: ValueKey('sftp-transfer-path-${task.id}'),
@@ -1747,7 +1747,8 @@ class _TransferRow extends StatelessWidget {
                               maxWidth: trailingWidth,
                             ),
                             child: shadcn.Tooltip(
-                              tooltip: (_) => shadcn.TooltipContainer(
+                              tooltip: (context) => AppTheme.tooltip(
+                                context,
                                 child: Text(failureMessage),
                               ),
                               child: Text(
@@ -1770,8 +1771,10 @@ class _TransferRow extends StatelessWidget {
                               maxWidth: (constraints.maxWidth - gap) * 0.7,
                             ),
                             child: shadcn.Tooltip(
-                              tooltip: (_) =>
-                                  shadcn.TooltipContainer(child: Text(detail)),
+                              tooltip: (context) => AppTheme.tooltip(
+                                context,
+                                child: Text(detail),
+                              ),
                               child: Text(
                                 detail,
                                 key: ValueKey(

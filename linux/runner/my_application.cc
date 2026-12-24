@@ -31,10 +31,57 @@ static gboolean destroy_window_idle_cb(gpointer user_data) {
   return G_SOURCE_REMOVE;
 }
 
+static GdkRGBA launch_background() {
+  gboolean prefer_dark = FALSE;
+  g_autofree gchar* theme_name = nullptr;
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark,
+                 "gtk-theme-name", &theme_name, nullptr);
+  }
+  const gboolean is_dark =
+      prefer_dark ||
+      (theme_name != nullptr &&
+       (g_str_has_suffix(theme_name, "-dark") ||
+        g_str_has_suffix(theme_name, "-Dark") ||
+        g_str_has_suffix(theme_name, ":dark")));
+  GdkRGBA background;
+  gdk_rgba_parse(&background, is_dark ? "#0E1013" : "#F7F9FB");
+  return background;
+}
+
+static bool set_glass_style(GtkWindow* window, FlView* view, bool enabled) {
+  GtkWidget* widget = GTK_WIDGET(window);
+  GdkScreen* screen = gtk_widget_get_screen(widget);
+  const bool transparent =
+      enabled && gdk_screen_is_composited(screen) &&
+      gtk_widget_get_visual(widget) == gdk_screen_get_rgba_visual(screen);
+  // GtkWindow and FlView both paint a backing. Clear only the backing, never
+  // the opacity of the window or any of its children.
+  gtk_widget_set_app_paintable(widget, transparent);
+  const GdkRGBA background =
+      transparent ? GdkRGBA{0, 0, 0, 0} : launch_background();
+  fl_view_set_background_color(view, &background);
+  gtk_widget_queue_draw(widget);
+  return transparent;
+}
+
 static void window_channel_call_cb(FlMethodChannel*, FlMethodCall* call,
                                    gpointer user_data) {
-  GtkWindow* window = GTK_WINDOW(user_data);
+  FlView* view = FL_VIEW(user_data);
+  GtkWindow* window = GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(view)));
   const gchar* method = fl_method_call_get_name(call);
+  if (g_strcmp0(method, "setGlassStyle") == 0) {
+    FlValue* args = fl_method_call_get_args(call);
+    if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
+      fl_method_call_respond_error(call, "invalid_glass_style",
+                                   "Expected a boolean", nullptr, nullptr);
+      return;
+    }
+    g_autoptr(FlValue) active = fl_value_new_bool(
+        set_glass_style(window, view, fl_value_get_bool(args)));
+    fl_method_call_respond_success(call, active, nullptr);
+    return;
+  }
   if (g_strcmp0(method, "showWindow") == 0) {
     gtk_widget_show(GTK_WIDGET(window));
     gtk_window_deiconify(window);
@@ -56,13 +103,13 @@ static void window_channel_call_cb(FlMethodChannel*, FlMethodCall* call,
   fl_method_call_respond_not_implemented(call, nullptr);
 }
 
-static void register_window_channel(FlView* view, GtkWindow* window) {
+static void register_window_channel(FlView* view) {
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   g_autoptr(FlMethodChannel) channel = fl_method_channel_new(
       fl_engine_get_binary_messenger(fl_view_get_engine(view)),
       "pagashell/window", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(channel, window_channel_call_cb,
-                                            window, nullptr);
+                                            view, nullptr);
   g_object_set_data_full(G_OBJECT(view), "pagashell-window",
                          g_object_ref(channel), g_object_unref);
 }
@@ -72,6 +119,12 @@ static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+
+  // The visual cannot be changed after realization. Keep the original opaque
+  // launch colour until Flutter has read the saved appearance preference.
+  if (GdkVisual* rgba = gdk_screen_get_rgba_visual(gtk_window_get_screen(window))) {
+    gtk_widget_set_visual(GTK_WIDGET(window), rgba);
+  }
 
   gtk_window_set_icon_name(window, APPLICATION_ID);
   // Load from the relocatable Flutter bundle even before desktop installation.
@@ -117,21 +170,8 @@ static void my_application_activate(GApplication* application) {
       project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
-  gboolean prefer_dark = FALSE;
-  g_autofree gchar* theme_name = nullptr;
-  if (GtkSettings* settings = gtk_settings_get_default()) {
-    g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark,
-                 "gtk-theme-name", &theme_name, nullptr);
-  }
-  const gboolean is_dark =
-      prefer_dark ||
-      (theme_name != nullptr &&
-       (g_str_has_suffix(theme_name, "-dark") ||
-        g_str_has_suffix(theme_name, "-Dark") ||
-        g_str_has_suffix(theme_name, ":dark")));
-  GdkRGBA background_color;
   // Match AppTheme.launchCanvas light/dark backgrounds instead of raw black.
-  gdk_rgba_parse(&background_color, is_dark ? "#0E1013" : "#F7F9FB");
+  const GdkRGBA background_color = launch_background();
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
@@ -145,7 +185,7 @@ static void my_application_activate(GApplication* application) {
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
   RegisterClipboard(view);
   RegisterRdpTextures(view);
-  register_window_channel(view, window);
+  register_window_channel(view);
   RegisterSystemTray(view, window);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));

@@ -281,8 +281,8 @@ class HostColorSwatchPicker extends StatelessWidget {
               ),
             if (allowCustomPicker)
               shadcn.Tooltip(
-                tooltip: (_) =>
-                    shadcn.TooltipContainer(child: Text('自定义颜色'.tr)),
+                tooltip: (context) =>
+                    AppTheme.tooltip(context, child: Text('自定义颜色'.tr)),
                 child: GestureDetector(
                   key: const ValueKey('host-color-picker-open'),
                   behavior: HitTestBehavior.opaque,
@@ -345,7 +345,7 @@ class _SwatchCircle extends StatelessWidget {
         ? const Color(0xFF111827)
         : const Color(0xFFFFFFFF);
     return shadcn.Tooltip(
-      tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip)),
+      tooltip: (context) => AppTheme.tooltip(context, child: Text(tooltip)),
       child: Semantics(
         button: true,
         selected: selected,

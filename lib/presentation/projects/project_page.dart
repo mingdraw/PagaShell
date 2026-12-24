@@ -25,7 +25,7 @@ class _ProjectPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ColoredBox(
-    color: AppTheme.background(context),
+    color: AppTheme.shellBackground(context),
     child: Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
@@ -136,6 +136,7 @@ class _SetupGuideState extends State<_SetupGuide> {
       key: const ValueKey('project-guide'),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
+        gradient: AppTheme.glassHighlight(context, panel: true),
         border: Border.all(color: AppTheme.border(context)),
         borderRadius: BorderRadius.circular(10),
       ),
@@ -175,7 +176,9 @@ class _SetupGuideState extends State<_SetupGuide> {
           ),
           Container(
             decoration: BoxDecoration(
-              color: AppTheme.surface(context),
+              color: AppTheme.isGlass(context)
+                  ? AppTheme.insetSurface(context)
+                  : AppTheme.surface(context),
               borderRadius: BorderRadius.circular(7),
             ),
             padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),

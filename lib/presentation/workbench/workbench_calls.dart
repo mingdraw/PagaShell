@@ -34,7 +34,8 @@ class _CallsPanel extends StatelessWidget {
                         ),
                       ),
                       shadcn.Tooltip(
-                        tooltip: (_) => shadcn.TooltipContainer(
+                        tooltip: (context) => AppTheme.tooltip(
+                          context,
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 280),
                             child: Text(
@@ -599,8 +600,65 @@ class _CallHoverCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
     final sample = hovered.sample;
+    const key = ValueKey('workbench-call-hover-card');
+    final glass = AppTheme.isGlass(context);
+    final latencyColor =
+        AppTheme.tooltipAccent(context) ??
+        (sample.outcome == CallOutcome.success
+            ? theme.colorScheme.foreground
+            : hovered.color);
+    final content = DefaultTextStyle.merge(
+      style: TextStyle(
+        color: glass ? null : theme.colorScheme.foreground,
+        fontSize: 12,
+        height: 1.3,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+      child: IntrinsicWidth(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 3,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 12,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 6,
+                  children: [
+                    _Dot(hovered.color),
+                    Text(
+                      sample.outcome.label,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+                Text(
+                  _latency(sample.durationMs),
+                  style: theme.typography.mono.copyWith(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: latencyColor,
+                  ),
+                ),
+              ],
+            ),
+            Text(
+              _clock(sample.timestamp),
+              style: TextStyle(
+                fontSize: 11,
+                color: AppTheme.workbenchSecondary(context),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (glass) return AppTheme.tooltip(context, key: key, child: content);
     return Container(
-      key: const ValueKey('workbench-call-hover-card'),
+      key: key,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
         color: AppTheme.workbenchHoverCard(context),
@@ -608,57 +666,7 @@ class _CallHoverCard extends StatelessWidget {
         border: Border.all(color: AppTheme.workbenchBorder(context)),
         boxShadow: AppTheme.workbenchPopoverShadow(context),
       ),
-      child: DefaultTextStyle.merge(
-        style: TextStyle(
-          color: theme.colorScheme.foreground,
-          fontSize: 12,
-          height: 1.3,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-        child: IntrinsicWidth(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 3,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 12,
-                children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: 6,
-                    children: [
-                      _Dot(hovered.color),
-                      Text(
-                        sample.outcome.label,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    _latency(sample.durationMs),
-                    style: theme.typography.mono.copyWith(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: sample.outcome == CallOutcome.success
-                          ? theme.colorScheme.foreground
-                          : hovered.color,
-                    ),
-                  ),
-                ],
-              ),
-              Text(
-                _clock(sample.timestamp),
-                style: TextStyle(
-                  fontSize: 11,
-                  color: AppTheme.workbenchSecondary(context),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+      child: content,
     );
   }
 

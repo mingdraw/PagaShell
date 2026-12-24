@@ -132,6 +132,44 @@ class NativeAppWindow implements AppWindow {
   }
 
   @override
+  Future<bool> setGlassStyle(bool enabled) async {
+    // macOS 的整窗材质会盖住桌面，让宿主直接清除窗口和 Flutter 视图的底色。
+    if (Platform.isMacOS || Platform.isLinux) {
+      return await _windowChannel.invokeMethod<bool>(
+            'setGlassStyle',
+            enabled,
+          ) ??
+          false;
+    }
+    final window = _window;
+    if (window == null) return false;
+    // Windows 由 window_manager 按系统版本选择 DWM/Accent。
+    // 不设置整窗 opacity，确保文字、终端和远程纹理保持清晰。
+    final effect = enabled ? VisualEffect.acrylic : VisualEffect.none;
+    final applied = _tryNative(() => window.setVisualEffect(effect)) ?? false;
+    if (Platform.isWindows) {
+      // 自定义 Win32 窗口类负责 WM_ERASEBKGND，合成区域需清成黑色。
+      try {
+        await _windowChannel.invokeMethod<void>(
+          'setGlassStyle',
+          enabled && applied,
+        );
+      } on Exception {
+        if (enabled && applied) window.setVisualEffect(VisualEffect.none);
+        rethrow;
+      }
+    }
+    return enabled && applied;
+  }
+
+  @override
+  Future<bool> setGlassBlur(int radius) async {
+    if (!Platform.isMacOS) return false;
+    return await _windowChannel.invokeMethod<bool>('setGlassBlur', radius) ??
+        false;
+  }
+
+  @override
   Future<bool> isFullScreen() async => _window?.isFullScreen ?? false;
 
   @override

@@ -286,8 +286,8 @@ class _DockerManagerPanelState
                 child: shadcn.TabItem(
                   key: ValueKey('docker-tab-${kind.name}'),
                   child: shadcn.Tooltip(
-                    tooltip: (_) =>
-                        shadcn.TooltipContainer(child: Text(kind.label)),
+                    tooltip: (context) =>
+                        AppTheme.tooltip(context, child: Text(kind.label)),
                     child: Semantics(
                       label: kind.label,
                       selected: controller.selected.value == kind,
@@ -378,8 +378,8 @@ class _DockerManagerPanelState
                 ],
                 Expanded(
                   child: shadcn.Tooltip(
-                    tooltip: (_) =>
-                        shadcn.TooltipContainer(child: Text(resource.name)),
+                    tooltip: (context) =>
+                        AppTheme.tooltip(context, child: Text(resource.name)),
                     child: Text(
                       resource.name,
                       maxLines: 1,

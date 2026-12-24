@@ -538,7 +538,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     final controller = Get.find<SessionController>();
     final activeIndex = tabs.indexWhere((tab) => tab.id == activeId);
     return ColoredBox(
-      color: AppTheme.sidebar(context),
+      color: AppTheme.shellSidebar(context),
       child: WindowDragRegion(
         height: AppTheme.windowHeaderHeight,
         child: _PaneWithWorkbenchTab(
@@ -603,7 +603,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                 },
                 backgroundColor: activeId == null
                     ? AppTheme.workbenchHeader(context)
-                    : AppTheme.background(context),
+                    : AppTheme.shellBackground(context),
                 leading: [
                   // TabPane 在 leading 前已保留左下圆角的宽度。
                   SizedBox(width: workbenchEnd - paneRadius.bottomLeft.x),
@@ -1161,7 +1161,7 @@ class _SessionTabState extends State<_SessionTab> {
           ? desktopSession
           : null;
       final entry = OverlayEntry(
-        builder: (_) => Positioned(
+        builder: (context) => Positioned(
           left: 0,
           top: 0,
           child: CompositedTransformFollower(
@@ -1176,7 +1176,8 @@ class _SessionTabState extends State<_SessionTab> {
                 constraints: BoxConstraints(
                   maxWidth: math.max(120, screenWidth - 16),
                 ),
-                child: shadcn.TooltipContainer(
+                child: AppTheme.tooltip(
+                  context,
                   child: networkSession == null
                       ? Text(_tooltipText())
                       : StreamBuilder<RdpNetworkStats>(

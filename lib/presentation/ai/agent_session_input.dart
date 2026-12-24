@@ -14,6 +14,7 @@ import '../components/app_icon_button.dart';
 import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
 import '../projects/project_center.dart';
+import '../theme/app_theme.dart';
 import 'agent_input_controller.dart';
 
 typedef _MentionOption = ({
@@ -371,9 +372,10 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   Widget _popoverContent(BuildContext context) => TextFieldTapRegion(
     child: SizedBox(
       width: (MediaQuery.sizeOf(context).width - 32).clamp(0, 300),
-      child: shadcn.SurfaceCard(
+      child: AppTheme.popoverCard(
+        context,
         key: const ValueKey('agent-mention-popover'),
-        theme: const shadcn.CardTheme(padding: EdgeInsets.all(6)),
+        padding: 6,
         child: ValueListenableBuilder(
           valueListenable: _options,
           builder: (context, options, _) {
@@ -489,7 +491,8 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
         itemBuilder: (context, index) {
           final item = items[index];
           return shadcn.Tooltip(
-            tooltip: (_) => shadcn.TooltipContainer(child: Text(tooltip(item))),
+            tooltip: (context) =>
+                AppTheme.tooltip(context, child: Text(tooltip(item))),
             child: MouseRegion(
               onEnter: (_) => _highlight.value = start + index,
               child: AppIndexedSelection(
@@ -736,6 +739,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
             minLines: 2,
             smartPunctuation: false,
             decoration: AppInputDecoration(
+              fieldDecoration: AppTheme.glassInput(context),
               hintText:
                   (project != null
                           ? '输入项目开发需求…'

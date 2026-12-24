@@ -72,10 +72,12 @@ class _HostDetails extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
-    final foreground = theme.colorScheme.primaryForeground;
+    final colors = theme.colorScheme;
+    final glass = AppTheme.isGlass(context);
     final note = host.note.trim();
-    return shadcn.TooltipContainer(
-      theme: AppTheme.hostTooltipTheme,
+    return AppTheme.tooltip(
+      context,
+      defaults: AppTheme.hostTooltipTheme,
       child: ConstrainedBox(
         constraints: const BoxConstraints(
           maxWidth: AppTheme.hostTooltipMaxWidth,
@@ -99,13 +101,17 @@ class _HostDetails extends StatelessWidget {
                 style: theme.typography.mono.copyWith(
                   fontSize: 11.5,
                   height: 1.4,
-                  color: foreground.withValues(alpha: 0.85),
+                  color:
+                      AppTheme.tooltipAccent(context) ??
+                      colors.primaryForeground.withValues(alpha: 0.85),
                 ),
               ),
               if (note.isNotEmpty) ...[
                 const SizedBox(height: 6),
                 ColoredBox(
-                  color: foreground.withValues(alpha: 0.22),
+                  color: glass
+                      ? colors.border
+                      : colors.primaryForeground.withValues(alpha: 0.22),
                   child: const SizedBox(height: 1),
                 ),
                 const SizedBox(height: 6),
@@ -113,7 +119,10 @@ class _HostDetails extends StatelessWidget {
                   note,
                   maxLines: 6,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(height: 1.45),
+                  style: TextStyle(
+                    height: 1.45,
+                    color: glass ? colors.mutedForeground : null,
+                  ),
                 ),
               ],
             ],

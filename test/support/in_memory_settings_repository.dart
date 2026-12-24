@@ -1,5 +1,6 @@
 import 'package:pagashell/domain/entities/app_proxy_settings.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
+import 'package:pagashell/domain/entities/glass_style.dart';
 import 'package:pagashell/domain/entities/global_dynamic_proxy_config.dart';
 import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/host_label_catalog.dart';
@@ -12,6 +13,7 @@ import 'package:pagashell/domain/terminal/quick_command.dart';
 class InMemorySettingsRepository implements SettingsRepository {
   InMemorySettingsRepository({
     this.themeMode = AppThemeMode.system,
+    this.glassStyle = const GlassStyle(),
     this.languageCode,
     this.shortcutOverrides = const {},
     this.recentLocalDirectories = const [],
@@ -32,6 +34,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   }) : sidebarState = sidebarState ?? SidebarState();
 
   AppThemeMode themeMode;
+  GlassStyle glassStyle;
   String? languageCode;
   Map<String, ShortcutChord> shortcutOverrides;
   List<String> recentLocalDirectories;
@@ -77,6 +80,12 @@ class InMemorySettingsRepository implements SettingsRepository {
 
   @override
   Future<void> saveThemeMode(AppThemeMode mode) async => themeMode = mode;
+
+  @override
+  Future<GlassStyle> readGlassStyle() async => glassStyle;
+
+  @override
+  Future<void> saveGlassStyle(GlassStyle style) async => glassStyle = style;
 
   @override
   Future<String?> readLanguageCode() async => languageCode;

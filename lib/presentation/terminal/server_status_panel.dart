@@ -98,7 +98,8 @@ class _ServerStatusPanelState
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: shadcn.Tooltip(
-                  tooltip: (_) => shadcn.TooltipContainer(
+                  tooltip: (context) => AppTheme.tooltip(
+                    context,
                     child: Text(AppTranslations.error(error)),
                   ),
                   child: Text(

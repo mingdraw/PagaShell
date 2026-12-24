@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
+import '../../domain/entities/glass_style.dart';
 import '../../domain/entities/global_dynamic_proxy_config.dart';
 import '../../domain/entities/global_port_forward_config.dart';
 import '../../domain/entities/host_label_catalog.dart';
@@ -36,6 +37,7 @@ class DriftSettingsRepository
   final Map<String, String>? _snapshot;
   static const _terminalFontSizeUnitPt = 'pt';
   static const _themeModeKey = 'theme_mode';
+  static const _glassStyleKey = 'glass_style';
   static const _languageCodeKey = 'language_code';
   static const _shortcutOverridesKey = 'shortcut_overrides';
   static const _recentLocalDirectoriesKey = 'recent_local_directories';
@@ -128,6 +130,7 @@ class DriftSettingsRepository
   static final _snapshotKeys = {
     ..._experimentalKeys.values,
     _themeModeKey,
+    _glassStyleKey,
     _languageCodeKey,
     _shortcutOverridesKey,
     _recentLocalDirectoriesKey,
@@ -347,6 +350,27 @@ class DriftSettingsRepository
       .into(_db.appSettings)
       .insertOnConflictUpdate(
         AppSettingsCompanion.insert(key: _themeModeKey, value: mode.name),
+      );
+
+  @override
+  Future<GlassStyle> readGlassStyle() async {
+    final saved = await _readSetting(_glassStyleKey);
+    if (saved == null) return const GlassStyle();
+    try {
+      return GlassStyle.fromJson(jsonDecode(saved));
+    } on FormatException {
+      return const GlassStyle();
+    }
+  }
+
+  @override
+  Future<void> saveGlassStyle(GlassStyle style) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(
+          key: _glassStyleKey,
+          value: jsonEncode(style),
+        ),
       );
 
   @override

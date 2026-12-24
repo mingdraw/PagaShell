@@ -130,23 +130,26 @@ class AppSelectField<T> extends FormField<T> {
     int count,
     AppSelectOption<V> Function(int) itemAt, {
     bool compact = false,
-  }) => shadcn.SelectPopup<V>(
-    items: shadcn.SelectItemBuilder(
-      childCount: count,
-      builder: (_, index) {
-        final item = itemAt(index);
-        return shadcn.SelectItemButton<V>(
-          value: item.value,
-          child: DefaultTextStyle.merge(
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: compact
-                ? const TextStyle(fontSize: AppTheme.inputCompactFontSize)
-                : null,
-            child: item.child,
-          ),
-        );
-      },
+  }) => Builder(
+    builder: (context) => shadcn.SelectPopup<V>(
+      surfaceOpacity: AppTheme.overlayOpacity(context),
+      items: shadcn.SelectItemBuilder(
+        childCount: count,
+        builder: (_, index) {
+          final item = itemAt(index);
+          return shadcn.SelectItemButton<V>(
+            value: item.value,
+            child: DefaultTextStyle.merge(
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: compact
+                  ? const TextStyle(fontSize: AppTheme.inputCompactFontSize)
+                  : null,
+              child: item.child,
+            ),
+          );
+        },
+      ),
     ),
   );
 

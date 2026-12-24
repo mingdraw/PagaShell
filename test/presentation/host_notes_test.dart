@@ -7,6 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/entities/app_theme_mode.dart';
+import 'package:pagashell/domain/entities/glass_style.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
@@ -14,6 +17,7 @@ import 'package:pagashell/presentation/hosts/host_edit_dialog.dart';
 import 'package:pagashell/presentation/shell/connection_search.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../support/glass_tooltip.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_settings_repository.dart';
 
@@ -43,6 +47,19 @@ Future<HostController> _start(WidgetTester tester, Host host) async {
   await hosts.save(host);
   await tester.pumpAndSettle();
   return hosts;
+}
+
+Future<void> _hoverName(
+  WidgetTester tester,
+  TestGesture mouse,
+  Finder row,
+  String name,
+) async {
+  final title = find.descendant(of: row, matching: find.text(name));
+  await mouse.moveTo(tester.getTopLeft(title) + const Offset(4, 6));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 600));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -103,18 +120,11 @@ void main() {
     final tooltip = find.byType(shadcn.TooltipContainer);
     final sidebar = find.byKey(const ValueKey('sidebar-host-row-db'));
     final recent = find.byKey(const ValueKey('welcome-host-db'));
-    Future<void> hoverName(Finder row) async {
-      final title = find.descendant(of: row, matching: find.text(host.name));
-      await mouse.moveTo(tester.getTopLeft(title) + const Offset(4, 6));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 600));
-      await tester.pumpAndSettle();
-    }
 
     for (final row in [sidebar, recent]) {
       final height = tester.getSize(row).height;
       expect(find.text(host.note), findsNothing);
-      await hoverName(row);
+      await _hoverName(tester, mouse, row, host.name);
       expect(tester.getSize(row).height, height);
       for (final text in [host.name, host.address, host.note]) {
         expect(
@@ -128,7 +138,7 @@ void main() {
     }
     await hosts.save(host.copyWith(note: '  '));
     await tester.pumpAndSettle();
-    await hoverName(sidebar);
+    await _hoverName(tester, mouse, sidebar, host.name);
     expect(
       find.descendant(of: tooltip, matching: find.byType(Text)),
       findsNWidgets(2),
@@ -142,7 +152,7 @@ void main() {
     final longNote = List.filled(20, '备份期间请勿重启服务。').join('\n');
     await hosts.save(host.copyWith(note: longNote));
     await tester.pumpAndSettle();
-    await hoverName(recent);
+    await _hoverName(tester, mouse, recent, host.name);
     final body = tester.widget<Text>(find.text(longNote));
     expect(body.maxLines, 6);
     expect(body.overflow, TextOverflow.ellipsis);
@@ -150,6 +160,37 @@ void main() {
     await mouse.moveTo(Offset.zero);
     await tester.pumpAndSettle();
     expect(tooltip, findsNothing);
+  });
+
+  testWidgets('玻璃主题服务悬浮框的名称、地址和备注均清晰，低模糊时遮住下层文字', (tester) async {
+    final host = _host.copyWith(note: '订单主库，每晚备份');
+    await _start(tester, host);
+    final settings = Get.find<SettingsController>();
+    await settings.setThemeMode(AppThemeMode.glass);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    final tooltip = find.byType(shadcn.TooltipContainer);
+    const min = GlassStyle.minOpacity;
+    for (final (row, style, blurred) in const [
+      ('welcome-host-db', GlassStyle(), true),
+      ('sidebar-host-row-db', GlassStyle(opacityPercent: min, blur: 3), true),
+      ('welcome-host-db', GlassStyle(opacityPercent: min, blur: 2), false),
+      ('welcome-host-db', GlassStyle(opacityPercent: min, blur: 0), false),
+      ('sidebar-host-row-db', GlassStyle(opacityPercent: 100), false),
+    ]) {
+      await settings.setGlassStyle(style);
+      await tester.pumpAndSettle();
+      await _hoverName(tester, mouse, find.byKey(ValueKey(row)), host.name);
+      expectGlassTooltip(tester, [
+        find.text(host.name),
+        find.text(host.address),
+        find.text(host.note),
+      ], blurred: blurred);
+      await mouse.moveTo(Offset.zero);
+      await tester.pumpAndSettle();
+      expect(tooltip, findsNothing);
+    }
   });
 
   testWidgets('侧栏、快速连接与命令面板优先展示命中的长备注片段，清空搜索后恢复地址', (tester) async {

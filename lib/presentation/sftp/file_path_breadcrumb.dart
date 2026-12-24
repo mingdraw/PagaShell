@@ -7,6 +7,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../components/app_icon.dart';
 import '../components/app_menu.dart';
+import '../theme/app_theme.dart';
 
 /// 远程路径使用 POSIX 规则；本地路径同时支持盘符和 UNC 共享根目录。
 class FilePathBreadcrumb extends StatelessWidget {
@@ -124,8 +125,8 @@ class FilePathBreadcrumb extends StatelessWidget {
             width: overflowWidth,
             child: Builder(
               builder: (anchor) => shadcn.Tooltip(
-                tooltip: (_) =>
-                    shadcn.TooltipContainer(child: Text('其他上级目录'.tr)),
+                tooltip: (context) =>
+                    AppTheme.tooltip(context, child: Text('其他上级目录'.tr)),
                 child: Semantics(
                   label: '其他上级目录'.tr,
                   child: shadcn.TextButton(

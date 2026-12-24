@@ -23,6 +23,12 @@ abstract interface class AppWindow {
   void addListener(AppWindowListener listener);
   void removeListener(AppWindowListener listener);
 
+  /// 返回窗口是否已启用原生透景。不可用时由 Flutter 绘制完整底色。
+  Future<bool> setGlassStyle(bool enabled);
+
+  /// 只调整窗口背后的模糊半径。0 恢复清晰，返回宿主是否支持调节。
+  Future<bool> setGlassBlur(int radius);
+
   Future<bool> isFullScreen();
   Future<void> setFullScreen(bool fullScreen);
 

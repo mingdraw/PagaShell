@@ -178,7 +178,10 @@ class AppMenuButton<T> extends StatelessWidget {
               onMenuVisibilityChanged?.call(true);
               final overlay = shadcn.showDropdown<void>(
                 context: anchorContext,
-                builder: (_) => shadcn.DropdownMenu(
+                builder: (context) => shadcn.DropdownMenu(
+                  theme: shadcn.DropdownMenuTheme(
+                    surfaceOpacity: AppTheme.overlayOpacity(context),
+                  ),
                   children: [
                     if (items.isEmpty && emptyLabel != null)
                       shadcn.MenuLabel(child: Text(emptyLabel!)),

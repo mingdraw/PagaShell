@@ -431,8 +431,8 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
                 ),
                 const SizedBox(width: 8),
                 shadcn.Tooltip(
-                  tooltip: (_) =>
-                      shadcn.TooltipContainer(child: Text('为新标签选择淡色'.tr)),
+                  tooltip: (context) =>
+                      AppTheme.tooltip(context, child: Text('为新标签选择淡色'.tr)),
                   child: GestureDetector(
                     key: const ValueKey('settings-new-tag-tint-button'),
                     behavior: HitTestBehavior.opaque,

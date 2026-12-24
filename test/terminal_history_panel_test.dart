@@ -10,6 +10,7 @@ import 'package:pagashell/app.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/entities/glass_style.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -23,6 +24,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_sftp_session.dart';
 import 'support/fixture_terminal.dart';
+import 'support/glass_tooltip.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
 import 'support/settings_page_driver.dart';
@@ -642,28 +644,25 @@ void main() {
       ),
     );
 
-    await tester.pumpWidget(
-      ShadcnTestApp(
-        home: shadcn.Scaffold(
-          child: Builder(
-            builder: (context) => shadcn.Theme(
-              data: AppTheme.terminalTheme(context),
-              child: SizedBox(
-                width: 300,
-                height: 400,
-                child: TerminalHistoryPanel(
-                  source: source,
-                  active: true,
-                  inputSyncEnabled: false,
-                  searchFocusNode: searchFocus,
-                  onSelectCommand: selected.add,
-                ),
-              ),
+    final panel = shadcn.Scaffold(
+      child: Builder(
+        builder: (context) => shadcn.Theme(
+          data: AppTheme.terminalTheme(context),
+          child: SizedBox(
+            width: 300,
+            height: 400,
+            child: TerminalHistoryPanel(
+              source: source,
+              active: true,
+              inputSyncEnabled: false,
+              searchFocusNode: searchFocus,
+              onSelectCommand: selected.add,
             ),
           ),
         ),
       ),
     );
+    await tester.pumpWidget(ShadcnTestApp(home: panel));
     await tester.pumpAndSettle();
 
     // 静止与点击填入后均无边框或聚焦框。
@@ -681,12 +680,15 @@ void main() {
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);
     addTearDown(mouse.removePointer);
-    await mouse.moveTo(
-      tester.getCenter(find.byKey(const ValueKey('terminal-history-item-0'))),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
+    Future<void> hoverCommand() async {
+      await mouse.moveTo(
+        tester.getCenter(find.byKey(const ValueKey('terminal-history-item-0'))),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
 
+    await hoverCommand();
     final tooltip = find.byType(shadcn.TooltipContainer);
     expect(tooltip, findsOneWidget);
     final tooltipText = tester.widget<Text>(
@@ -715,6 +717,19 @@ void main() {
           .border,
       isNull,
     );
+
+    // 玻璃主题下终端仍使用不透明面板，长命令应继承深色提示框的浅色文字。
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        theme: AppTheme.withGlass(AppTheme.shadcnDark, const GlassStyle()),
+        home: panel,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await hoverCommand();
+    expectGlassTooltip(tester, [find.text(longCommand)], blurred: false);
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
   });
 
   testWidgets(

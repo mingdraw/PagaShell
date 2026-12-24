@@ -184,7 +184,7 @@ class _RecordingPageState extends State<RecordingPage> {
   Widget build(BuildContext context) {
     final player = _player;
     return ColoredBox(
-      color: AppTheme.background(context),
+      color: AppTheme.shellBackground(context),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(

@@ -478,7 +478,8 @@ class _QuickCommandBadge extends StatelessWidget {
       alignment: Alignment.bottomCenter,
       anchorAlignment: Alignment.topCenter,
       waitDuration: const Duration(milliseconds: 220),
-      tooltip: (context) => shadcn.TooltipContainer(
+      tooltip: (context) => AppTheme.tooltip(
+        context,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 340),
           child: Builder(
