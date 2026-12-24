@@ -50,7 +50,7 @@ class AppTreeSelectPopup extends StatelessWidget {
       );
 
   /// Shares the tree rows with button menus that return an ID through their overlay.
-  Widget buildMenu(BuildContext context, {required Key key}) =>
+  Widget buildMenu(BuildContext context, {required Key key, Widget? header}) =>
       shadcn.SurfaceCard(
         key: key,
         surfaceOpacity: AppTheme.overlayOpacity(context),
@@ -67,13 +67,22 @@ class AppTreeSelectPopup extends StatelessWidget {
                     unawaited(shadcn.closeOverlay<String>(context)),
               },
               child: Focus(
-                autofocus: true,
-                child: SingleChildScrollView(
-                  child: _TreeRows(
-                    popup: this,
-                    onSelected: (id) =>
-                        unawaited(shadcn.closeOverlay<String>(context, id)),
-                  ),
+                autofocus: header == null,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ?header,
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: _TreeRows(
+                          popup: this,
+                          onSelected: (id) => unawaited(
+                            shadcn.closeOverlay<String>(context, id),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

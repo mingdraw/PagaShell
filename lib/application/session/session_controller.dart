@@ -32,6 +32,7 @@ import 'session.dart';
 import 'session_layout.dart';
 
 part 'session_runtime.dart';
+part 'session_file_peers.dart';
 part 'session_tabs.dart';
 
 enum TerminalInsertResult {
@@ -118,7 +119,7 @@ class SessionController extends GetxController {
   late final StreamSubscription<String?> _activeChanged;
   final _totals = <_HostKey, _HostTotals>{};
   List<Session> _previousSessions = const [];
-  _HostKey? _activeHost;
+  _HostKey? _activeHost, _activeFilePeer;
 
   static Object hostActivityUpdateId(String hostId, {required bool gateway}) =>
       ('session-host-activity', hostId, gateway);
@@ -127,7 +128,7 @@ class SessionController extends GetxController {
     final key = (hostId, gateway);
     final totals = _totals[key];
     return (
-      active: _activeHost == key,
+      active: _activeHost == key || _activeFilePeer == key,
       count: totals?.count ?? 0,
       ready: (totals?.ready ?? 0) > 0,
       connecting: (totals?.connecting ?? 0) > 0,
@@ -142,23 +143,18 @@ class SessionController extends GetxController {
     SessionKind.remoteCode ||
     SessionKind.localTerminal ||
     SessionKind.publicKeyDeploy => null,
+    SessionKind.fileTransfer when session!.isFileWorkspace => null,
     _ => (session!.host.id, session.kind.usesGatewayEndpoint),
   };
 
-  // 单纯切换标签只改变两处高亮。关闭的标签和容器终端仍可定位，但不计入连接数。
+  // 切换标签只更新关联服务的高亮。关闭的标签和容器终端仍可定位，但不计入连接数。
   void _updateHostActivity(String? active, [List<Session>? snapshot]) {
     final before = <_HostKey, HostSessionActivity>{};
     void track(_HostKey key) {
       before[key] ??= hostActivity(key.$1, gateway: key.$2);
     }
 
-    void adjust(Session session, int delta) {
-      final key = _hostKey(session);
-      if (key == null ||
-          session.kind == SessionKind.containerTerminal ||
-          session.phase == SessionPhase.closed) {
-        return;
-      }
+    void adjustHost(_HostKey key, SessionPhase phase, int delta) {
       track(key);
       final totals = _totals[key] ?? (count: 0, ready: 0, connecting: 0);
       if (totals.count + delta == 0) {
@@ -166,10 +162,22 @@ class SessionController extends GetxController {
       } else {
         _totals[key] = (
           count: totals.count + delta,
-          ready:
-              totals.ready + (session.phase == SessionPhase.ready ? delta : 0),
-          connecting: totals.connecting + (session.phase.isBusy ? delta : 0),
+          ready: totals.ready + (phase == SessionPhase.ready ? delta : 0),
+          connecting: totals.connecting + (phase.isBusy ? delta : 0),
         );
+      }
+    }
+
+    void adjust(Session session, int delta) {
+      if (session.kind == SessionKind.containerTerminal ||
+          session.phase == SessionPhase.closed) {
+        return;
+      }
+      if (_hostKey(session) case final key?) {
+        adjustHost(key, session.phase, delta);
+      }
+      for (final id in session.connectedFilePeers) {
+        adjustHost((id, false), SessionPhase.ready, delta);
       }
     }
 
@@ -188,11 +196,20 @@ class SessionController extends GetxController {
       _previousSessions = List.of(snapshot, growable: false);
       if (reindex) _tabState.indexSessions(snapshot);
     }
-    final key = active == null ? null : _hostKey(_find(active));
+    final selected = active == null ? null : _find(active);
+    final right = selected?.fileEndpoints?.right;
+    final left = selected?.fileEndpoints?.left;
+    final key = right == null ? _hostKey(selected) : (right.id, false);
+    final peer = left == null ? null : (left.id, false);
     if (key != _activeHost) {
       if (_activeHost case final previous?) track(previous);
       if (key != null) track(key);
       _activeHost = key;
+    }
+    if (peer != _activeFilePeer) {
+      if (_activeFilePeer case final previous?) track(previous);
+      if (peer != null) track(peer);
+      _activeFilePeer = peer;
     }
     final changed = [
       for (final (id, gateway) in before.keys)
@@ -2528,6 +2545,7 @@ class SessionController extends GetxController {
 
       if (terminal == null) {
         if (_find(id)?.kind == SessionKind.fileTransfer) {
+          _transfers?.registerService(id, host.id);
           _transfers?.bindSession(id, engineSession);
         }
         _update(
@@ -2888,7 +2906,8 @@ class SessionController extends GetxController {
     bool? moshEnabled,
   }) {
     for (final s in sessions) {
-      if (s.host.id == hostId &&
+      if (!s.isFileWorkspace &&
+          s.host.id == hostId &&
           s.kind == kind &&
           (moshEnabled == null || s.host.moshEnabled == moshEnabled)) {
         return s;
@@ -3188,6 +3207,10 @@ class SessionController extends GetxController {
         ?.cancelOutputSubscription();
     await Future.wait([
       ?outputCancellation,
+      for (final peer
+          in _runtimes[session.id]?.filePeers.values ??
+              const <FileTransferPeer>[])
+        peer.close(),
       () async {
         try {
           if (session.engineSession case final engine?) await engine.close();

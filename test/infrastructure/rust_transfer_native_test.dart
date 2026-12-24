@@ -1,10 +1,17 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
 import 'package:pagashell/src/rust/api/ssh.dart' as rust;
+import 'package:pagashell/src/rust/api/ssh_keys.dart' as keys;
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 // 指定 cargo build --lib 生成的库，核验实际 FRB 错误通道。
@@ -18,6 +25,187 @@ void main() {
   tearDownAll(() {
     if (library != null) RustLib.dispose();
   });
+
+  for (final (route, method) in [
+    (SftpCopyRoute.relayUnsupported, 'native'),
+    if (Platform.isMacOS || Platform.isLinux) ...[
+      (SftpCopyRoute.directPush, 'native'),
+      (SftpCopyRoute.directPull, 'native'),
+      (SftpCopyRoute.directPush, 'ed25519'),
+      (SftpCopyRoute.directPush, 'rsa_3072'),
+      (SftpCopyRoute.directPush, 'ecdsa_p256'),
+      (SftpCopyRoute.directPull, 'agent'),
+      (SftpCopyRoute.relayManual, 'manual'),
+      (SftpCopyRoute.relayUnreachable, 'disabled'),
+      (SftpCopyRoute.directPush, 'password'),
+      (SftpCopyRoute.directPull, 'password'),
+    ],
+  ]) {
+    test(
+      '真实 Flutter 和 Rust 经 SSH ${route.name} $method 传输并核对接收内容',
+      () async {
+        final random = Random.secure();
+        final secret = base64UrlEncode(
+          List.generate(32, (_) => random.nextInt(256)),
+        );
+        final identity =
+            const {'ed25519', 'rsa_3072', 'ecdsa_p256'}.contains(method)
+            ? await keys.sshGenerateKeyPair(
+                algorithm: method,
+                comment: 'fixture',
+                passphrase: secret,
+              )
+            : null;
+        final process = await Process.start(
+          'cargo',
+          [
+            'test',
+            '--manifest-path',
+            'rust/Cargo.toml',
+            '--locked',
+            'flutter_sftp_copy_fixture',
+            '--',
+            '--ignored',
+            '--nocapture',
+          ],
+          environment: {
+            'PAGASHELL_COPY_FIXTURE_SECRET': secret,
+            'PAGASHELL_COPY_FIXTURE_ROUTE': route.name,
+            'PAGASHELL_COPY_FIXTURE_LOGIN': identity == null
+                ? method
+                : 'private',
+            if (identity != null)
+              'PAGASHELL_COPY_FIXTURE_PUBLIC': identity.publicKeyOpenssh,
+          },
+        );
+        final errors = utf8.decoder.bind(process.stderr).join();
+        final ready = Completer<void>();
+        late final String agentEndpoint;
+        var username = 'fixture';
+        final endpoints = <String, (int, String)>{};
+        final paths = <String, String>{};
+        final marker = RegExp(
+          r'COPY_FIXTURE (source|target) (\d+) (SHA256:\S+)(?: (.+))?',
+        );
+        final output = utf8.decoder
+            .bind(process.stdout)
+            .transform(const LineSplitter())
+            .forEach((line) {
+              if (line.startsWith('COPY_USER ')) {
+                username =
+                    jsonDecode(line.substring('COPY_USER '.length)) as String;
+              }
+              if (line.startsWith('COPY_AGENT ')) {
+                agentEndpoint =
+                    jsonDecode(line.substring('COPY_AGENT '.length)) as String;
+              }
+              if (marker.firstMatch(line) case final match?) {
+                endpoints[match[1]!] = (int.parse(match[2]!), match[3]!);
+                paths[match[1]!] = match[4] == null
+                    ? '/${match[1]}'
+                    : jsonDecode(match[4]!) as String;
+                if (endpoints.length == 2 && !ready.isCompleted) {
+                  ready.complete();
+                }
+              }
+            });
+        unawaited(
+          output.then((_) async {
+            if (!ready.isCompleted) {
+              ready.completeError(StateError(await errors));
+            }
+          }),
+        );
+        addTearDown(() async {
+          final code = await process.exitCode.timeout(
+            const Duration(seconds: 5),
+            onTimeout: () {
+              process.kill();
+              return -1;
+            },
+          );
+          expect(code, 0, reason: await errors);
+        });
+        await ready.future.timeout(const Duration(minutes: 2));
+        Future<SshEngineSession> connect(String name) async {
+          final (port, fingerprint) = endpoints[name]!;
+          final host = Host(
+            id: name,
+            name: name,
+            hostname: '127.0.0.1',
+            username: username,
+            port: port,
+          );
+          final credentials = switch ((name, method)) {
+            ('target', _) when identity != null => SshCredentials.privateKey(
+              identity.privateKeyPem,
+              passphrase: secret,
+            ),
+            ('source', 'agent') => const SshCredentials.agent(),
+            _ => SshCredentials.password(secret),
+          };
+          final session =
+              await RustSshEngine(readAgentEndpoint: () async => agentEndpoint)
+                  .connect(
+                    host,
+                    credentials,
+                    verifyHostKey: (key) async =>
+                        key.fingerprint == fingerprint && key.port == port,
+                  );
+          addTearDown(session.close);
+          expect(
+            (session as RemoteCopySession).passwordUsername,
+            credentials.password == null ? null : username,
+          );
+          return session;
+        }
+
+        final source = await connect('source');
+        final target = await connect('target');
+        final link = source as RemoteCopySession;
+        final prepared = await link.prepareCopyTo(target).first;
+        expect(prepared, switch (method) {
+          'manual' => SftpCopyRoute.directPush,
+          'password' => SftpCopyRoute.relayUnreachable,
+          _ => route,
+        });
+        if (prepared.direct) {
+          expect(
+            await (target as RemoteCopySession).prepareCopyTo(source).first,
+            prepared == SftpCopyRoute.directPush
+                ? SftpCopyRoute.directPull
+                : SftpCopyRoute.directPush,
+          );
+        }
+        final push = route == SftpCopyRoute.directPush;
+        final progress = await link
+            .copyTo(
+              target,
+              paths['source']!,
+              paths['target']!,
+              resume: false,
+              relayOnly: method == 'manual',
+              passwordGrant: method == 'password'
+                  ? SftpPasswordGrant(
+                      owner: push ? target : source,
+                      recipient: push ? source : target,
+                    )
+                  : null,
+            )
+            .toList();
+        expect(progress.first.route, route);
+        expect(progress.first.transferred, 0);
+        expect(progress.last.route, route);
+        expect(progress.last.transferred, 1024 * 1024 + 77);
+        expect(progress.last.total, progress.last.transferred);
+        // Both client sessions close before the Rust fixture checks every byte.
+      },
+      timeout: const Timeout(Duration(minutes: 3)),
+      skip: library == null
+          ? '设置 PAGASHELL_TEST_NATIVE_LIBRARY 后执行真实 FFI 回归'
+          : false,
+    );
+  }
 
   for (final upload in [true, false]) {
     for (final resume in [true, false]) {

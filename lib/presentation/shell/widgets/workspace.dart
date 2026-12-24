@@ -326,7 +326,7 @@ class _SessionView extends StatelessWidget {
       return DynamicProxyPanel(session: session, active: active);
     }
     if (session.kind == SessionKind.fileTransfer &&
-        session.engineSession != null) {
+        (session.isFileWorkspace || session.engineSession != null)) {
       // 认证期间保留两侧浏览器；指纹确认仍覆盖在原面板之上。
       return Stack(
         fit: StackFit.expand,
@@ -336,8 +336,11 @@ class _SessionView extends StatelessWidget {
             session: session,
             active: active && !session.phase.isBusy,
             localFiles: Get.find<LocalFileRepository>(),
-            onReconnect: () =>
-                Get.find<SessionController>().reconnectFileTransfer(session.id),
+            onReconnect: session.isFileWorkspace
+                ? null
+                : () => Get.find<SessionController>().reconnectFileTransfer(
+                    session.id,
+                  ),
           ),
           if (session.phase == SessionPhase.hostKeyPending &&
               session.hostKeyReview != null)

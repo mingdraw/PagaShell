@@ -157,10 +157,13 @@ class _CommandPaletteState extends State<_CommandPalette> {
     final tabs = sessionController?.tabs ?? const [];
     final sessionsById = {for (final s in sessions) s.id: s};
     final connectedHostIds = {
-      for (final s in sessions)
-        if (s.phase == SessionPhase.ready &&
+      for (final s in sessions) ...[
+        ...s.connectedFilePeers,
+        if (!s.isFileWorkspace &&
+            s.phase == SessionPhase.ready &&
             s.kind != SessionKind.containerTerminal)
           s.host.id,
+      ],
     };
     final tokens = HostSearchIndex.tokens(_query);
     bool matches(String haystack) =>
@@ -187,7 +190,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
         if (session == null || session.kind.isToolPage) continue;
         final tabEntry = _TabPaletteEntry(tab: tab, session: session);
         final searchTarget =
-            '${session.title} ${session.address} '
+            '${session.isFileWorkspace ? session.fileTransferTitle : session.title} ${session.address} '
             '${session.kindLabel} ${session.host.serviceType.label}';
         if (matches(searchTarget.toLowerCase())) {
           entries.tabs.add(tabEntry);
@@ -714,7 +717,11 @@ class _CommandPaletteState extends State<_CommandPalette> {
             : session.phase.statusColor;
         final title =
             center?.title.tr ??
-            (session.isLocalShell ? '本地终端'.tr : session.title);
+            (session.isLocalShell
+                ? '本地终端'.tr
+                : session.isFileWorkspace
+                ? session.fileTransferTitle
+                : session.title);
         return row(
           session.id == tab.selectedSessionId
               ? 'palette-tab-${tab.id}'

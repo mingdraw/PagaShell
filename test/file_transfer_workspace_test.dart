@@ -10,7 +10,9 @@ import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
+import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -23,7 +25,7 @@ import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
-import 'support/fake_sftp_session.dart';
+import 'support/fake_remote_copy_session.dart';
 import 'support/fake_terminal_tools.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
@@ -36,6 +38,7 @@ class _Engine implements SshEngine {
 
   final InMemoryLocalFileRepository localFiles;
   final sessions = <_TransferSession>[];
+  Stream<SftpCopyRoute> Function()? prepare;
 
   @override
   Future<SshEngineSession> connect(
@@ -45,13 +48,17 @@ class _Engine implements SshEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
   }) async {
-    final session = _TransferSession(localFiles: localFiles);
+    final session = _TransferSession(localFiles: localFiles)
+      ..prepare = prepare
+      ..passwordUsername = credentials.password == null
+          ? null
+          : credentials.username ?? host.username;
     sessions.add(session);
     return session;
   }
 }
 
-class _TransferSession extends FakeSftpSession {
+class _TransferSession extends FakeRemoteCopySession {
   _TransferSession({required super.localFiles});
 
   StreamController<SftpTransferProgress>? pendingDownload;
@@ -198,6 +205,270 @@ void main() {
     expect(tester.takeException(), isNull);
   }
 
+  Finder control(String id) => find.byKey(ValueKey(id));
+
+  Future<void> tapControl(WidgetTester tester, String id) async {
+    await tester.tap(control(id));
+    await tester.pump();
+    if (id.endsWith('-selector')) {
+      await tester.pump(const Duration(milliseconds: 350));
+    } else {
+      await tester.pumpAndSettle();
+    }
+  }
+
+  Future<void> addTransferHosts(WidgetTester tester) async {
+    final hosts = Get.find<HostController>();
+    final identity = hosts.sorted.single.identityId;
+    for (final (id, name) in [('h2', 'db-02'), ('h3', 'backup-03')]) {
+      await hosts.save(
+        Host(id: id, name: name, hostname: '$name.test', identityId: identity),
+      );
+    }
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> dragService(
+    WidgetTester tester,
+    String id, {
+    bool right = false,
+  }) async {
+    final start = tester.getCenter(control('sidebar-host-row-$id'));
+    final gesture = await tester.startGesture(
+      start,
+      kind: PointerDeviceKind.mouse,
+    );
+    await gesture.moveBy(const Offset(18, 0));
+    await tester.pump();
+    final target = right ? 'sftp-right-service-drop' : 'sftp-service-drop';
+    await gesture.moveTo(tester.getCenter(control(target)));
+    await tester.pump();
+    await gesture.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+  }
+
+  testWidgets('顶栏新建文件传输，先选左侧后选右侧，切换服务和标签保留各自任务', (tester) async {
+    final (engine, key) = await pumpApp(tester, tools: FakeTerminalTools());
+    await addTransferHosts(tester);
+    await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
+    await tester.pumpAndSettle();
+    final sessions = Get.find<SessionController>();
+    final queue = Get.find<TransferController>();
+    Future<void> tap(String id) => tapControl(tester, id);
+    await tap('open-file-transfer');
+    final tab = sessions.activeSession!;
+    expect(tab.isFileWorkspace, isTrue);
+    expect(tab.address, isEmpty);
+    expect(sessions.recentHostIds, isEmpty);
+    expect(engine.sessions, isEmpty);
+    expect(find.byType(FileBrowserPane), findsNothing);
+    expect(control('sftp-service-selector'), findsOneWidget);
+    expect(control('sftp-right-service-selector'), findsOneWidget);
+    await captureWidget(tester, key, 'sftp-transfer-new');
+    await tap('sftp-service-selector');
+    await tap('sftp-service-option-h2');
+    final left = engine.sessions.single;
+    expect(left.preparations, isEmpty);
+    expect(control('sftp-local-/home/test/readme.txt'), findsOneWidget);
+    expect(control('sftp-local-transfer-selected'), findsNothing);
+    await tap('sftp-right-service-selector');
+    expect(control('sftp-right-service-quick-local'), findsNothing);
+    expect(control('sftp-right-service-option-h2'), findsNothing);
+    await tap('sftp-right-service-option-h1');
+    final right = engine.sessions.last;
+    expect(left.preparations, [(right, false)]);
+    expect(find.text('db-02 ↔ web-01'), findsOneWidget);
+    expect(find.text('直连'), findsOneWidget);
+    expect(find.text('SFTP'), findsNothing);
+    expect(sessions.findByHost('h1', kind: SessionKind.fileTransfer), isNull);
+    for (final id in ['h1', 'h2']) {
+      final activity = sessions.hostActivity(id, gateway: false);
+      expect(activity.active, isTrue);
+      expect(activity.ready, isTrue);
+      expect(activity.count, 1);
+      expect(sessions.hasFileTransferFor(id), isTrue);
+    }
+    expect(sessions.hostActivity(tab.host.id, gateway: false).count, 0);
+    await captureWidget(tester, key, 'sftp-transfer-services');
+    await tap('sftp-route-selector');
+    await tester.tap(find.text('仅通过 PagaShell 中转'));
+    await tester.pumpAndSettle();
+    final source = control('sftp-local-/home/test/readme.txt');
+    final target = control('sftp-remote-/home/test/logs');
+    await tester.tap(control('sftp-remote-/home/test/readme.txt'));
+    await tester.pumpAndSettle();
+    final oldDrag = tester.widget<Draggable<FileTransferDrag>>(source).data!;
+    final active = StreamController<SftpTransferProgress>();
+    left.openCopy = () => active.stream;
+    await tester.drag(
+      source,
+      tester.getCenter(target) - tester.getCenter(source),
+    );
+    await tester.pump();
+    final first = queue.tasksOf(tab.id).single;
+    expect(first.rightService?.id, 'h1');
+    expect(first.remoteScope, TransferController.serviceScope('h1'));
+    expect(left.relayRequests, [true]);
+    expect(left.copies.single.$1, same(right));
+    await dragService(tester, 'h3', right: true);
+    expect(first.status.value, TransferStatus.running);
+    expect(engine.sessions, hasLength(3));
+    final backup = engine.sessions.last;
+    expect(left.preparations.last, (backup, false));
+    expect(find.text('db-02 ↔ backup-03'), findsOneWidget);
+    expect(sessions.hostActivity('h1', gateway: false).active, isFalse);
+    expect(sessions.hostActivity('h1', gateway: false).ready, isTrue);
+    expect(sessions.hostActivity('h3', gateway: false).active, isTrue);
+    expect(sessions.hasFileTransferFor('h1'), isTrue);
+    expect(find.text('直连'), findsOneWidget);
+    expect(control('sftp-remote-selection-clear'), findsNothing);
+    tester
+        .widget<FileBrowserPane>(find.byType(FileBrowserPane).last)
+        .onDrop(oldDrag, '/home/test/logs');
+    await tester.pump();
+    expect(left.copies, hasLength(1));
+    left.openCopy = null;
+    await tester.drag(
+      source,
+      tester.getCenter(target) - tester.getCenter(source),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(queue.tasksOf(tab.id), hasLength(2));
+    expect(left.relayRequests, [true, false]);
+    expect(left.copies.last.$1, same(backup));
+    expect(first.status.value, TransferStatus.running);
+    active.add(const SftpTransferProgress(transferred: 12, total: 42));
+    await tester.tap(control('sftp-transfer-header-toggle'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await captureWidget(tester, key, 'sftp-file-transfer');
+    active.add(const SftpTransferProgress(transferred: 42, total: 42));
+    unawaited(active.close());
+    await tester.pumpAndSettle();
+    expect(first.status.value, TransferStatus.done);
+    await tap('sftp-right-service-selector');
+    await tap('sftp-right-service-quick-h1');
+    expect(find.text('中转'), findsOneWidget);
+    expect(engine.sessions, hasLength(3));
+    await tap('open-file-transfer');
+    final second = sessions.activeSessionId.value!;
+    expect(second, isNot(tab.id));
+    expect(sessions.tabs, hasLength(2));
+    expect(queue.tasksOf(second), isEmpty);
+    expect(find.byType(FileBrowserPane), findsNothing);
+    await sessions.close(second);
+    await tester.pumpAndSettle();
+    expect(sessions.activeSessionId.value, tab.id);
+    expect(find.text('中转'), findsOneWidget);
+    expect(engine.sessions.every((end) => end.closes == 0), isTrue);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(engine.sessions.every((end) => end.closes == 1), isTrue);
+    for (final id in ['h1', 'h2', 'h3']) {
+      expect(sessions.hostActivity(id, gateway: false).count, 0);
+      expect(sessions.hasFileTransferFor(id), isFalse);
+    }
+    expect(queue.tasks, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('顶栏文件传输支持先拖入右侧，左侧可选本机或服务，右侧重连后反向传输', (tester) async {
+    final (engine, key) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    final sessions = Get.find<SessionController>();
+    Future<void> tap(String id) => tapControl(tester, id);
+    await tap('open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    await tester.pumpAndSettle();
+    final right = engine.sessions.single;
+    expect(control('sftp-remote-transfer-selected'), findsNothing);
+    expect(control('sftp-route-selector'), findsNothing);
+    await tap('sftp-service-selector');
+    expect(control('sftp-service-option-h1'), findsNothing);
+    await tap('sftp-service-quick-local');
+    expect(find.text('本机 ↔ web-01'), findsOneWidget);
+    await tap('sftp-local-/local/upload.txt');
+    await tap('sftp-local-transfer-selected');
+    expect(right.uploads, [('/local/upload.txt', '/home/test/upload.txt')]);
+    await dragService(tester, 'h2');
+    await tester.pumpAndSettle();
+    final left = engine.sessions.last;
+    expect(left.preparations, [(right, false)]);
+    right.listFailure = const SshEngineException('Channel send error');
+    await tap('sftp-remote-refresh');
+    final reconnected = engine.sessions.last;
+    expect(engine.sessions, hasLength(3));
+    expect(right.closes, 1);
+    expect(sessions.hostActivity('h1', gateway: false).ready, isTrue);
+    expect(left.preparations, [(right, false), (reconnected, false)]);
+    final item = control('sftp-remote-/home/test/readme.txt');
+    final folder = control('sftp-local-/home/test/logs');
+    await tester.drag(item, tester.getCenter(folder) - tester.getCenter(item));
+    await tester.pumpAndSettle();
+    expect(reconnected.copies.single.$1, same(left));
+    await tap('sftp-transfer-header-toggle');
+    expect(find.textContaining('本机 → web-01'), findsOneWidget);
+    expect(find.textContaining('web-01 → db-02'), findsOneWidget);
+    tester.view.physicalSize = const Size(800, 600);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, key, 'sftp-transfer-services-narrow');
+    expect(tester.takeException(), isNull);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('右侧下载断线不影响其他服务，切回后仅在原服务续传', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    final sessions = Get.find<SessionController>();
+    final queue = Get.find<TransferController>();
+    Future<void> tap(String id) => tapControl(tester, id);
+    await tap('open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    await tester.pumpAndSettle();
+    await tap('sftp-service-selector');
+    await tap('sftp-service-quick-local');
+    final first = engine.sessions.single;
+    final progress = StreamController<SftpTransferProgress>(
+      onCancel: () async {},
+    );
+    first.pendingDownload = progress;
+    await tap('sftp-remote-/home/test/readme.txt');
+    await tap('sftp-remote-transfer-selected');
+    final task = queue.tasks.single;
+    progress.add(const SftpTransferProgress(transferred: 12, total: 42));
+    progress.addError(const SshEngineException('Channel send error'));
+    await tester.pumpAndSettle();
+    unawaited(progress.close());
+    expect(task.connectionInterrupted, isTrue);
+    expect(sessions.hostActivity('h1', gateway: false).ready, isFalse);
+
+    await dragService(tester, 'h2', right: true);
+    await tester.pumpAndSettle();
+    final other = engine.sessions.last;
+    await tap('sftp-local-/local/upload.txt');
+    await tap('sftp-local-transfer-selected');
+    expect(other.uploads, [('/local/upload.txt', '/home/test/upload.txt')]);
+    expect(task.status.value, TransferStatus.failed);
+    expect(other.resumedDownloads, isEmpty);
+
+    await dragService(tester, 'h1', right: true);
+    expect(sessions.activeSession?.fileEndpoints?.right?.id, 'h1');
+    await tester.pumpAndSettle();
+    expect(first.closes, 1);
+    expect(engine.sessions, hasLength(3));
+    expect(engine.sessions.last.resumedDownloads, [
+      (task.remotePath, task.localPath),
+    ]);
+    expect(task.status.value, TransferStatus.done);
+    expect(sessions.hostActivity('h1', gateway: false).ready, isTrue);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('服务右键文件传输菜单创建双栏标签，重复操作聚焦原标签', (tester) async {
     final (engine, key) = await pumpApp(tester);
     await menuAction(tester, '文件传输');
@@ -213,8 +484,10 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(TerminalView), findsNothing);
-    expect(find.text('本地文件'), findsOneWidget);
+    expect(find.text('本机'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sftp-service-selector')), findsOneWidget);
     expect(find.text('远程文件'), findsOneWidget);
+    expect(find.text('SFTP'), findsNothing);
     await captureWidget(tester, key, 'sftp-workspace');
     final transferState = tester.state(find.byType(SftpPanel));
     tester.view.physicalSize = const Size(800, 600);
@@ -244,6 +517,445 @@ void main() {
     expect(tester.takeException(), isNull);
     await controller.closeAll();
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('左栏下拉搜索服务，双向传输并保留本机和远程目录', (tester) async {
+    final (engine, key) = await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    final base = hosts.sorted.single;
+    await hosts.save(
+      Host(
+        id: 'h2',
+        name: 'db-02',
+        hostname: 'db.test',
+        identityId: base.identityId,
+      ),
+    );
+    await hosts.save(
+      const Host(
+        id: 'h3',
+        name: 'desktop',
+        hostname: 'desktop.test',
+        serviceType: ServiceType.rdp,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await menuAction(tester, '文件传输');
+    final sessions = Get.find<SessionController>();
+    final owner = sessions.activeSessionId.value!;
+    final right = engine.sessions.single;
+    final transfers = Get.find<TransferController>();
+    Finder byKey(String value) => find.byKey(ValueKey(value));
+    Future<void> tap(String value) async {
+      await tester.tap(byKey(value));
+      await tester.pump();
+      if (value == 'sftp-service-selector') {
+        await tester.pump(const Duration(milliseconds: 350));
+      } else {
+        await tester.pumpAndSettle();
+      }
+    }
+
+    await tap('sftp-service-selector');
+    expect(byKey('sftp-service-option-h1'), findsNothing);
+    expect(byKey('sftp-service-option-h3'), findsNothing);
+    await captureWidget(tester, key, 'sftp-peer-selector');
+    await tester.enterText(
+      find.descendant(
+        of: byKey('sftp-service-search'),
+        matching: find.byType(EditableText),
+      ),
+      'db.test',
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tap('sftp-service-option-h2');
+    expect(sessions.activeSessionId.value, owner);
+    expect(sessions.sessions, hasLength(1));
+    expect(engine.sessions, hasLength(2));
+    final left = engine.sessions.last;
+    expect(left.shellStarts, 0);
+    expect(left.preparations, [(right, false)]);
+    expect(left.copies, isEmpty);
+    expect(find.text('直连'), findsOneWidget);
+    final logs = byKey('sftp-local-/home/test/logs');
+    await tester.tap(logs);
+    await tester.pump(const Duration(milliseconds: 70));
+    await tester.tap(logs);
+    await tester.pumpAndSettle();
+    expect(byKey('sftp-local-/home/test/logs/app.log'), findsOneWidget);
+    right.route = SftpCopyRoute.relayUnreachable;
+    await tap('sftp-remote-/home/test/readme.txt');
+    await tap('sftp-remote-transfer-selected');
+    expect(right.copies, [
+      (left, '/home/test/readme.txt', '/home/test/logs/readme.txt', false),
+    ]);
+    expect(right.grants.single, isNull);
+    expect(byKey('sftp-local-/home/test/logs/readme.txt'), findsOneWidget);
+    final log = byKey('sftp-local-/home/test/logs/app.log');
+    final goal =
+        tester.getRect(byKey('sftp-remote-file-list')).bottomCenter -
+        const Offset(0, 20);
+    await tester.drag(log, goal - tester.getCenter(log));
+    await tester.pumpAndSettle();
+    expect(left.copies, [
+      (right, '/home/test/logs/app.log', '/home/test/app.log', false),
+    ]);
+    expect(left.grants.single, isNull);
+    expect(byKey('sftp-remote-/home/test/app.log'), findsOneWidget);
+    expect(right.uploads, isEmpty);
+    expect(left.downloads, isEmpty);
+    expect(transfers.tasksOf(owner), hasLength(2));
+    await tap('sftp-transfer-header-toggle');
+    expect(find.text('直连'), findsNWidgets(2));
+    expect(find.text('PagaShell 中转'), findsOneWidget);
+    expect(find.textContaining('db-02 → web-01'), findsOneWidget);
+    expect(find.textContaining('web-01 → db-02'), findsOneWidget);
+    await captureWidget(tester, key, 'sftp-peer-transfer');
+    tester.view.physicalSize = const Size(800, 600);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tap('sftp-service-selector');
+    await tap('sftp-service-quick-local');
+    expect(find.text('downloads'), findsOneWidget);
+    await tap('sftp-service-selector');
+    await tap('sftp-service-quick-h2');
+    expect(engine.sessions, hasLength(2));
+    expect(left.preparations, [(right, false), (right, false)]);
+    expect(byKey('sftp-local-/home/test/logs/app.log'), findsOneWidget);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(left.closes, 1);
+    expect(right.closes, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('选择服务立即连接，悬浮包含服务图标，手动中转不使用密码且可切回直连', (tester) async {
+    final (engine, key) = await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      Host(
+        id: 'h2',
+        name: 'Oracle',
+        hostname: 'db.test',
+        identityId: hosts.sorted.single.identityId,
+      ),
+    );
+    await Get.find<SettingsController>().setThemeMode(AppThemeMode.dark);
+    await tester.pumpAndSettle();
+    await menuAction(tester, '文件传输');
+    final routes = StreamController<SftpCopyRoute>();
+    engine.prepare = () => routes.stream;
+    Finder byKey(String id) => find.byKey(ValueKey(id));
+    final selector = byKey('sftp-service-selector');
+    final mode = byKey('sftp-route-selector');
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      if (finder == mode) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        return;
+      }
+      await tester.pumpAndSettle();
+    }
+
+    expect(mode, findsNothing);
+    await tester.tap(selector);
+    await tester.pump(const Duration(milliseconds: 350));
+    await tap(byKey('sftp-service-option-h2'));
+    final left = engine.sessions.last;
+    final right = engine.sessions.first;
+    expect(left.preparations, [(right, false)]);
+    expect(find.text('检测中…'), findsOneWidget);
+    expect(Get.find<TransferController>().tasks, isEmpty);
+    routes.add(SftpCopyRoute.directPull);
+    await tester.pumpAndSettle();
+    expect(find.text('直连'), findsOneWidget);
+    expect(find.text('SFTP'), findsNothing);
+    final icon = find.descendant(
+      of: selector,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is AppIcon && widget.icon == AppIcons.server,
+      ),
+    );
+    expect(icon, findsOneWidget);
+    final before = tester.getRect(selector);
+    final previous = FocusManager.instance.highlightStrategy;
+    FocusManager.instance.highlightStrategy =
+        FocusHighlightStrategy.alwaysTraditional;
+    addTearDown(() => FocusManager.instance.highlightStrategy = previous);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(icon));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(tester.getRect(selector), before);
+    expect(before.right, lessThan(tester.getRect(mode).left));
+    await captureWidget(tester, key, 'sftp-peer-hover');
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    await tap(mode);
+    await captureWidget(tester, key, 'sftp-peer-mode');
+    await tap(find.text('自动（优先直连）'));
+    await tap(byKey('sftp-local-password-grant'));
+    await tap(byKey('sftp-confirm-password-grant'));
+    await tap(mode);
+    await tap(find.text('仅通过 PagaShell 中转'));
+    expect(find.text('中转'), findsOneWidget);
+    expect(routes.hasListener, isFalse);
+    unawaited(routes.close());
+    expect(byKey('sftp-local-password-grant'), findsNothing);
+    expect(byKey('sftp-remote-password-grant'), findsNothing);
+    final source = byKey('sftp-remote-/home/test/readme.txt');
+    final folder = byKey('sftp-local-/home/test/logs');
+    await tester.drag(
+      source,
+      tester.getCenter(folder) - tester.getCenter(source),
+    );
+    await tester.pumpAndSettle();
+    expect(right.relayRequests, [true]);
+    expect(right.grants, [null]);
+    expect(
+      Get.find<TransferController>().tasks.single.route.value,
+      SftpCopyRoute.relayManual,
+    );
+    final observed = StreamController<SftpCopyRoute>();
+    left.prepare = () => observed.stream;
+    await tap(mode);
+    await tap(find.text('自动（优先直连）'));
+    observed.add(SftpCopyRoute.directPull);
+    await tester.pumpAndSettle();
+    expect(find.text('直连'), findsOneWidget);
+    expect(left.preparations, [(right, false), (right, true)]);
+    expect(
+      tester
+          .widget<FileBrowserPane>(find.byType(FileBrowserPane).first)
+          .passwordGranted,
+      isFalse,
+    );
+    observed.add(SftpCopyRoute.relayInterrupted);
+    await tester.pumpAndSettle();
+    expect(find.text('中转'), findsOneWidget);
+    await observed.close();
+    left.prepare = () => Stream.value(SftpCopyRoute.directPush);
+    await tap(mode);
+    await tap(find.text('重新检测直连'));
+    expect(left.preparations, [(right, false), (right, true), (right, true)]);
+    expect(find.text('直连'), findsOneWidget);
+    tester.view.physicalSize = const Size(800, 600);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, key, 'sftp-peer-narrow');
+    expect(find.text('直连'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await Get.find<SessionController>().closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('服务间预连接随两端的实际会话更新，普通刷新不重复连接', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      Host(
+        id: 'h2',
+        name: 'db',
+        hostname: 'db.test',
+        identityId: hosts.sorted.single.identityId,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await menuAction(tester, '文件传输');
+    Finder byKey(String id) => find.byKey(ValueKey(id));
+    await tester.tap(byKey('sftp-service-selector'));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.tap(byKey('sftp-service-option-h2'));
+    await tester.pumpAndSettle();
+    final left = engine.sessions.last;
+    final right = engine.sessions.first;
+    await tester.tap(byKey('sftp-local-refresh'));
+    await tester.pumpAndSettle();
+    expect(left.preparations, [(right, false)]);
+    left.listFailure = const SshEngineException('Channel send error');
+    await tester.tap(byKey('sftp-local-refresh'));
+    await tester.pumpAndSettle();
+    final replacement = engine.sessions.last;
+    expect(replacement, isNot(same(left)));
+    expect(replacement.preparations, [(right, false)]);
+    right.listFailure = const SshEngineException('Channel send error');
+    await tester.tap(byKey('sftp-remote-refresh'));
+    await tester.pumpAndSettle();
+    expect(engine.sessions, hasLength(4));
+    expect(replacement.preparations, [
+      (right, false),
+      (engine.sessions.last, false),
+    ]);
+    expect(find.text('直连'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await Get.find<SessionController>().closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('密码传递须确认接收方，仅授权一批，切换会话或撤销后不保留', (tester) async {
+    final (engine, key) = await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      Host(
+        id: 'h2',
+        name: 'db-02',
+        hostname: 'db.test',
+        port: 2222,
+        identityId: hosts.sorted.single.identityId,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await menuAction(tester, '文件传输');
+    Finder byKey(String id) => find.byKey(ValueKey(id));
+    Future<void> tap(String id) async {
+      await tester.tap(byKey(id));
+      await tester.pump();
+      if (id == 'sftp-service-selector') {
+        await tester.pump(const Duration(milliseconds: 350));
+      } else {
+        await tester.pumpAndSettle();
+      }
+    }
+
+    const grant = 'sftp-local-password-grant';
+    const confirm = 'sftp-confirm-password-grant';
+    expect(byKey(grant), findsNothing);
+    await tap('sftp-service-selector');
+    await tap('sftp-service-option-h2');
+    final left = engine.sessions.last;
+    final right = engine.sessions.first;
+    bool active() => tester
+        .widget<FileBrowserPane>(find.byType(FileBrowserPane).first)
+        .passwordGranted;
+    expect(active(), isFalse);
+    await tap(grant);
+    expect(find.text('db-02 · test@db.test:2222'), findsOneWidget);
+    expect(find.text('web-01 · example.test:22'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+    await captureWidget(tester, key, 'sftp-peer-password');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(active(), isFalse);
+    await tap(grant);
+    await tap(confirm);
+    expect(active(), isTrue);
+    await tap(grant);
+    expect(active(), isFalse);
+    await tap(grant);
+    await tap(confirm);
+    await tap('sftp-service-selector');
+    await tap('sftp-service-quick-local');
+    await tap('sftp-service-selector');
+    await tap('sftp-service-quick-h2');
+    expect(active(), isFalse);
+    await tap(grant);
+    await tap(confirm);
+    final stopped = Completer<void>();
+    final failing = StreamController<SftpTransferProgress>(
+      onCancel: () => stopped.future,
+    );
+    right.openCopy = () => failing.stream;
+    final item = byKey('sftp-remote-/home/test/readme.txt');
+    final folder = byKey('sftp-local-/home/test/logs');
+    await tester.drag(item, tester.getCenter(folder) - tester.getCenter(item));
+    await tester.pump();
+    failing.addError(const SshEngineException('传输失败'));
+    await tester.pumpAndSettle();
+    unawaited(failing.close());
+    expect(active(), isFalse);
+    expect(right.grants.single!.permits(left, right), isTrue);
+    expect(right.grants.single!.permits(right, left), isFalse);
+    right.openCopy = null;
+    await tap(grant);
+    await tap(confirm);
+    expect(active(), isTrue);
+    await tap('sftp-transfer-header-toggle');
+    await tester.tap(findAppIconButton('重试传输'));
+    await tester.pump();
+    expect(active(), isFalse);
+    expect(right.grants, hasLength(1));
+    stopped.complete();
+    await tester.pumpAndSettle();
+    expect(right.grants, hasLength(2));
+    expect(right.grants.last, isNull);
+    expect(Get.find<TransferController>().tasks.single.retrying.value, isFalse);
+    expect(
+      Get.find<TransferController>().tasks.single.status.value,
+      TransferStatus.done,
+    );
+    await Get.find<SessionController>().closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('从侧栏拖入服务，传输中切换第三台服务不改变目标或中止任务', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    final identity = hosts.sorted.single.identityId;
+    for (final id in ['second', 'third']) {
+      await hosts.save(
+        Host(id: id, name: id, hostname: '$id.test', identityId: identity),
+      );
+    }
+    await tester.pumpAndSettle();
+    await menuAction(tester, '文件传输');
+    final controller = Get.find<SessionController>();
+    final right = engine.sessions.single;
+    Finder key(String value) => find.byKey(ValueKey(value));
+    await dragService(tester, 'second');
+    await tester.pumpAndSettle();
+    expect(engine.sessions, hasLength(2));
+    final left = engine.sessions.last;
+    final active = StreamController<SftpTransferProgress>();
+    right.openCopy = () => active.stream;
+    final item = key('sftp-remote-/home/test/readme.txt');
+    final directory = key('sftp-local-/home/test/logs');
+    await tester.drag(
+      item,
+      tester.getCenter(directory) - tester.getCenter(item),
+    );
+    await tester.pump();
+    expect(right.copies, [
+      (left, '/home/test/readme.txt', '/home/test/logs/readme.txt', false),
+    ]);
+    final task = Get.find<TransferController>().tasks.single;
+    active.add(
+      const SftpTransferProgress(
+        transferred: 12,
+        total: 42,
+        route: SftpCopyRoute.directPush,
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await dragService(tester, 'third');
+    expect(engine.sessions, hasLength(3));
+    expect(left.closes, 0);
+    expect(task.status.value, TransferStatus.running);
+    expect(task.copy?.peerId, 'second');
+    expect(task.destinationPath, '/home/test/logs/readme.txt');
+    expect(controller.sessions, hasLength(1));
+    expect(
+      tester.widget<FileBrowserPane>(find.byType(FileBrowserPane).first).peerId,
+      'third',
+    );
+    active.add(
+      const SftpTransferProgress(
+        transferred: 42,
+        total: 42,
+        route: SftpCopyRoute.relayInterrupted,
+      ),
+    );
+    unawaited(active.close());
+    await tester.pumpAndSettle();
+    expect(task.route.value, SftpCopyRoute.relayInterrupted);
+    expect(task.status.value, TransferStatus.done);
+    await controller.closeAll();
+    await tester.pumpAndSettle();
+    expect(engine.sessions.every((session) => session.closes == 1), isTrue);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('从终端右键打开已有传输标签保留目录，关闭终端不影响文件传输', (tester) async {

@@ -9,9 +9,14 @@ import 'directory_listing.dart';
 
 /// 每个文件传输标签独立的本地浏览状态。
 class LocalFileController extends GetxController {
-  LocalFileController({required this.files, this.onRecordDirectory});
+  LocalFileController({
+    required this.files,
+    this.onRecordDirectory,
+    this.loadOnInit = true,
+  });
 
   final LocalFileRepository files;
+  final bool loadOnInit;
   final void Function(String path)? onRecordDirectory;
   final cwd = ''.obs;
   final roots = <String>[].obs;
@@ -39,6 +44,11 @@ class LocalFileController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    if (!loadOnInit) {
+      loading.value = false;
+      initialNavigation = Future.value();
+      return;
+    }
     initialNavigation = refreshDirectory();
     unawaited(initialNavigation);
   }

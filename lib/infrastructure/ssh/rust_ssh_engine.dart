@@ -373,6 +373,8 @@ class RustSshEngine
       gateway: gateway,
       directAddresses: directAddresses,
     ),
+    credentials.username ?? host.username,
+    credentials.password,
   );
 
   @override
@@ -1679,6 +1681,7 @@ class _RustEngineSession
     implements
         SshEngineSession,
         ResumableSftpSession,
+        RemoteCopySession,
         TransferTargetSource,
         SftpPermissionsSource,
         SmallTextFileAccess,
@@ -1704,7 +1707,22 @@ class _RustEngineSession
         TerminalHistorySource,
         X11TerminalSource,
         TerminalScreenSource {
-  _RustEngineSession(this._sessionId);
+  _RustEngineSession(this._sessionId, this._username, String? password) {
+    // The one-line askpass protocol cannot represent all SSH passwords.
+    // Check once, never encode or inspect a password while building a pane.
+    if (password != null &&
+        password.isNotEmpty &&
+        !password.contains(RegExp(r'[\x00\r\n]')) &&
+        utf8.encode(password).length <= 1024) {
+      _password = password;
+    }
+  }
+
+  final String _username;
+  String? _password;
+
+  @override
+  String? get passwordUsername => _password == null ? null : _username;
 
   @override
   int get recordingId => _sessionId;
@@ -2457,6 +2475,81 @@ class _RustEngineSession
   }
 
   @override
+  Stream<SftpCopyRoute> prepareCopyTo(
+    SshEngineSession destination, {
+    bool refresh = false,
+  }) {
+    if (destination is! _RustEngineSession) {
+      return Stream.value(SftpCopyRoute.relayUnsupported);
+    }
+    if (_closed || destination._closed) {
+      return Stream.error(
+        const SshEngineException(SshEngineException.connectionClosedMessage),
+      );
+    }
+    final observerId = _nextTransferId++;
+    return rustCopyRouteStream(
+      open: () => rust.sftpPrepareCopy(
+        sourceId: _sessionId,
+        destinationId: destination._sessionId,
+        observerId: observerId,
+        refresh: refresh,
+      ),
+      cancel: () => rust
+          .sftpCancelTransfer(transferId: observerId)
+          .catchError((Object _) {}),
+    );
+  }
+
+  @override
+  Stream<SftpTransferProgress> copyTo(
+    SshEngineSession destination,
+    String sourcePath,
+    String destinationPath, {
+    required bool resume,
+    bool relayOnly = false,
+    SftpPasswordGrant? passwordGrant,
+  }) {
+    if (destination is! _RustEngineSession) {
+      throw const SshEngineException('当前连接不支持服务间传输');
+    }
+    if (_closed || destination._closed) {
+      throw const SshEngineException(
+        SshEngineException.connectionClosedMessage,
+      );
+    }
+    rust.SftpCopyPassword? authorization;
+    if (!relayOnly && passwordGrant != null) {
+      final owner = passwordGrant.permits(this, destination)
+          ? this
+          : passwordGrant.permits(destination, this)
+          ? destination
+          : null;
+      if (owner != null && owner.passwordUsername != null) {
+        authorization = rust.SftpCopyPassword(
+          ownerId: owner._sessionId,
+          password: owner._password!,
+        );
+      }
+    }
+    final transferId = _nextTransferId++;
+    return _wrapTransfer(
+      transferId,
+      rust.sftpCopyBetween(
+        sourceId: _sessionId,
+        destinationId: destination._sessionId,
+        authorization: authorization,
+        relayOnly: relayOnly,
+        transferId: transferId,
+        sourcePath: sourcePath,
+        destinationPath: destinationPath,
+        resume: resume,
+      ),
+      waitForRegistration: true,
+    );
+  }
+
+  @override
   Future<void> createDir(String path) =>
       _guard(() => rust.sftpMkdir(sessionId: _sessionId, path: path));
 
@@ -2537,9 +2630,11 @@ class _RustEngineSession
   /// Rust 侧停止传输并保留已写入文件；错误统一转成 [SshEngineException]。
   Stream<SftpTransferProgress> _wrapTransfer(
     int transferId,
-    Stream<rust.TransferProgress> inner,
-  ) => rustTransferStream(
+    Stream<rust.TransferProgress> inner, {
+    bool waitForRegistration = false,
+  }) => rustTransferStream(
     inner,
+    waitForRegistration: waitForRegistration,
     cancel: () => rust
         .sftpCancelTransfer(transferId: transferId)
         .catchError((Object _) {}),
@@ -2558,6 +2653,7 @@ class _RustEngineSession
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _password = null;
     try {
       await rust.sshDisconnect(sessionId: _sessionId);
     } on Object {

@@ -140,13 +140,7 @@ class HostController extends DirectoryController<Host> {
       if (hasActiveForwarding?.call(host.id) == true) {
         throw StateError('请先停止该服务的端口转发和 X11 转发，再启用 Mosh。');
       }
-      if (_sessions?.sessions.any(
-            (s) =>
-                s.host.id == host.id &&
-                s.kind == SessionKind.fileTransfer &&
-                s.phase.isAlive,
-          ) ==
-          true) {
+      if (_sessions?.hasFileTransferFor(host.id) == true) {
         throw StateError('请先关闭该服务的文件传输会话，再启用 Mosh。');
       }
     }

@@ -256,6 +256,7 @@ void main() {
     final agent = find.byKey(const ValueKey('agent-toggle'));
     final code = find.byKey(const ValueKey('open-code-projects'));
     final local = find.byKey(const ValueKey('open-local-terminal'));
+    final transfer = find.byKey(const ValueKey('open-file-transfer'));
     final playback = find.byKey(const ValueKey('open-playback'));
     final appSettings = find.byKey(const ValueKey('app-settings-button'));
     final menu = find.byKey(const ValueKey('workspace-header-overflow'));
@@ -273,6 +274,7 @@ void main() {
         agent,
         code,
         local,
+        transfer,
         playback,
         appSettings,
       ].map(tester.getRect).toList();

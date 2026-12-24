@@ -1317,6 +1317,130 @@ void main() {
       await controller.closeAll();
     });
 
+    test('左栏复用已登录服务的凭据和网关，连接生命周期跟随文件标签', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.onClose);
+      const login = SshCredentials.password('session-only', username: 'alice');
+      const gateway = SshGateway(
+        host: Host(id: 'gw', name: 'Jump', hostname: 'jump.test'),
+        credentials: SshCredentials.password('gateway-only'),
+      );
+      const db = Host(
+        id: 'db',
+        name: 'DB',
+        hostname: 'db.test',
+        gatewayId: 'gw',
+      );
+      final terminal = await controller.open(db, login, gateway: gateway);
+      final owner = await controller.open(
+        _host,
+        _credentials,
+        kind: SessionKind.fileTransfer,
+      );
+      Future<FileTransferPeer?> select(Host host) =>
+          controller.openFileTransferPeer(
+            owner,
+            host,
+            prepare: () => fail('不应重新要求凭据'),
+            review: (_) async => false,
+          );
+      expect(await select(_host), isNull);
+      expect(await select(db.copyWith(serviceType: ServiceType.rdp)), isNull);
+      expect(await select(db.copyWith(moshEnabled: true)), isNull);
+      final peer = (await select(db))!;
+      final initial = engine.created.last;
+      expect(peer.session, same(initial));
+      expect(await select(db), same(peer));
+      expect(engine.logins.last, same(login));
+      expect(engine.gateways.last, same(gateway));
+      expect(engine.created, hasLength(3));
+      expect(initial.shellStarts, 0);
+      expect(controller.activeSessionId.value, owner);
+      await controller.close(terminal);
+      expect(initial.closed, isFalse);
+      expect(controller.sessions, hasLength(1));
+      await expectLater(
+        select(db.copyWith(hostname: 'other.test')),
+        throwsA(isA<SshEngineException>()),
+      );
+      await peer.connect((_) async => false, reconnect: true);
+      expect(initial.closed, isTrue);
+      expect(engine.created.last.closed, isFalse);
+      expect(engine.logins.last, same(login));
+      expect(engine.gateways.last, same(gateway));
+      await controller.close(owner);
+      expect(engine.created.every((entry) => entry.closed), isTrue);
+    });
+
+    test('左栏独立核验首次指纹，拒绝变更指纹，右栏仍保持就绪', () async {
+      final engine = _FakeEngine(hostKey: _key);
+      final known = _KnownHosts()..stored = _key;
+      final controller = SessionController(engine: engine, knownHosts: known);
+      addTearDown(controller.onClose);
+      final owner = await controller.open(
+        _host,
+        _credentials,
+        kind: SessionKind.fileTransfer,
+      );
+      const host = Host(id: 'db', name: 'db', hostname: 'db.test');
+      final reviews = <HostKeyReview>[];
+      Future<bool> review(HostKeyReview value) async {
+        reviews.add(value);
+        return true;
+      }
+
+      Future<FileTransferPeer?> select() => controller.openFileTransferPeer(
+        owner,
+        host,
+        prepare: () async =>
+            (host: host, credentials: _credentials, gateway: null),
+        review: review,
+      );
+      known.stored = _changedKey;
+      await expectLater(select(), throwsA(isA<SshEngineException>()));
+      expect(reviews.single.hasChanged, isTrue);
+      expect(engine.authentications, 1);
+      expect(known.stored, same(_changedKey));
+      expect(controller.activeSession!.phase, SessionPhase.ready);
+      known.stored = null;
+      expect(await select(), isNotNull);
+      expect(reviews.last.hasChanged, isFalse);
+      expect(known.stored, same(_key));
+      expect(engine.authentications, 2);
+      await controller.closeAll();
+    });
+
+    test('左栏登录未结束关闭标签，不留下迟到的 SSH 连接', () async {
+      final engine = _FakeEngine();
+      final controller = SessionController(engine: engine);
+      addTearDown(controller.onClose);
+      final owner = await controller.open(
+        _host,
+        _credentials,
+        kind: SessionKind.fileTransfer,
+      );
+      const host = Host(id: 'db', name: 'db', hostname: 'db.test');
+      final gate = engine.connectGate = Completer<void>();
+      final opening = controller.openFileTransferPeer(
+        owner,
+        host,
+        prepare: () async =>
+            (host: host, credentials: _credentials, gateway: null),
+        review: (_) async => true,
+      );
+      final rejected = expectLater(opening, throwsA(isA<SshEngineException>()));
+      await _flush();
+      final closing = controller.close(owner);
+      await _flush();
+      gate.complete();
+      await rejected;
+      await closing;
+      expect(controller.sessions, isEmpty);
+      expect(engine.created, hasLength(2));
+      expect(engine.created.every((entry) => entry.closed), isTrue);
+    });
+
     test('终端重复打开文件传输聚焦连接中的原标签', () async {
       final engine = _FakeEngine();
       final controller = SessionController(engine: engine);

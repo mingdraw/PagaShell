@@ -3061,7 +3061,8 @@ void main() {
     expect(controller.tabs, hasLength(2));
     expect(controller.tabs.first.sessionIds, [first, split]);
     expect(engine.sessions.map((session) => session.shellStarts), [1, 1, 0]);
-    expect(find.text('本地文件'), findsOneWidget);
+    expect(find.text('本机'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sftp-service-selector')), findsOneWidget);
     expect(find.text('远程文件'), findsOneWidget);
     final remote = find.byWidgetPredicate(
       (widget) =>

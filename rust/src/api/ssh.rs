@@ -189,9 +189,21 @@ async fn save_small_text(
     file.shutdown().await.context("写入文本失败")
 }
 
+/// 服务间复制使用的实际数据路径，普通上传、下载不设置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpCopyRoute {
+    DirectPush,
+    DirectPull,
+    RelayUnsupported,
+    RelayUnreachable,
+    RelayInterrupted,
+    RelayManual,
+}
+
 /// 传输进度事件。校验阶段单独上报已核对字节和断点，不计入传输量。
 #[derive(Clone, Debug)]
 pub struct TransferProgress {
+    pub route: Option<SftpCopyRoute>,
     pub transferred: u64,
     pub total: u64,
     pub verifying: bool,
@@ -311,6 +323,9 @@ struct IncomingRemoteForward {
 type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
 
 struct SessionEntry {
+    peer: sftp_copy::Peer,
+    copy_links: HashMap<u32, Arc<sftp_copy::Link>>,
+    copy_sockets: sftp_auth::Gate,
     mosh: Option<(SocketAddr, CancellationToken)>,
     x11: ssh_x11::Gate,
     recorder: Arc<crate::terminal::recording::Recorder>,
@@ -351,6 +366,10 @@ pub struct SshHandshake {
 }
 
 struct PendingSession {
+    host: String,
+    port: u16,
+    key: PublicKey,
+    copy_sockets: sftp_auth::Gate,
     mosh_peer: Option<SocketAddr>,
     x11: ssh_x11::Gate,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
@@ -366,6 +385,7 @@ static PENDING_SESSIONS: LazyLock<Mutex<HashMap<u32, PendingSession>>> =
 
 struct PinningHandler {
     x11: ssh_x11::Gate,
+    copy_sockets: sftp_auth::Gate,
     key: Arc<Mutex<Option<PublicKey>>>,
     remote_forwards: RemoteForwardSink,
 }
@@ -406,6 +426,17 @@ impl client::Handler for PinningHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         self.x11.incoming(channel, reply);
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.copy_sockets.incoming(socket_path, channel, reply);
         Ok(())
     }
 
@@ -571,10 +602,12 @@ async fn handshake(
     let key = Arc::new(Mutex::new(None));
     let x11 = ssh_x11::Gate::default();
     let remote_forwards: RemoteForwardSink = Arc::new(std::sync::RwLock::new(None));
+    let copy_sockets = sftp_auth::Gate::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let handle = tokio::time::timeout_at(deadline, async {
         let handler = PinningHandler {
             x11: x11.clone(),
+            copy_sockets: copy_sockets.clone(),
             key: key.clone(),
             remote_forwards: remote_forwards.clone(),
         };
@@ -635,6 +668,10 @@ async fn handshake(
     PENDING_SESSIONS.lock().await.insert(
         result.session_id,
         PendingSession {
+            host,
+            port,
+            key: key.clone(),
+            copy_sockets,
             mosh_peer,
             x11,
             handle: Arc::new(RwLock::new(handle)),
@@ -794,12 +831,14 @@ async fn negotiate_rsa_sha2(handle: &Handle<PinningHandler>) -> Result<Option<Ha
         .unwrap_or(Some(HashAlg::Sha256)))
 }
 
+type LoginResult = (client::AuthResult, Option<sftp_auth::Identity>);
+
 async fn authenticate_with_agent(
     handle: &mut Handle<PinningHandler>,
     username: String,
     endpoint: Option<&str>,
     key_fingerprint: Option<&str>,
-) -> Result<client::AuthResult> {
+) -> Result<LoginResult> {
     let (mut agent, mut keys) = crate::ssh_agent::load(endpoint).await?;
     anyhow::ensure!(!keys.is_empty(), "SSH Agent 中没有可用密钥");
     if let Some(fingerprint) = key_fingerprint {
@@ -829,21 +868,29 @@ async fn authenticate_with_agent(
             None
         };
         attempted += 1;
-        let result = match identity {
+        let result = match &identity {
             AgentIdentity::PublicKey { key, .. } => {
                 handle
-                    .authenticate_publickey_with(&username, key, hash, &mut agent)
+                    .authenticate_publickey_with(&username, key.clone(), hash, &mut agent)
                     .await
             }
             AgentIdentity::Certificate { certificate, .. } => {
                 handle
-                    .authenticate_certificate_with(&username, certificate, hash, &mut agent)
+                    .authenticate_certificate_with(&username, certificate.clone(), hash, &mut agent)
                     .await
             }
         }
         .map_err(|_| anyhow!("SSH Agent 无法完成签名或连接已关闭"))?;
         match result {
-            client::AuthResult::Success => return Ok(result),
+            client::AuthResult::Success => {
+                return Ok((
+                    result,
+                    Some(sftp_auth::Identity::Agent {
+                        endpoint: endpoint.map(str::to_owned),
+                        identity: Box::new(identity),
+                    }),
+                ));
+            }
             client::AuthResult::Failure {
                 partial_success: true,
                 ..
@@ -854,7 +901,7 @@ async fn authenticate_with_agent(
                 ref remaining_methods,
                 ..
             } if !remaining_methods.contains(&MethodKind::PublicKey) => {
-                return Ok(result);
+                return Ok((result, None));
             }
             _ => {}
         }
@@ -869,17 +916,18 @@ async fn authenticate_inner(
     handle: &mut Handle<PinningHandler>,
     username: String,
     credentials: Credentials,
-) -> Result<client::AuthResult> {
+) -> Result<LoginResult> {
     match credentials {
         Credentials::Password(password) => handle
             .authenticate_password(username, password)
             .await
+            .map(|auth| (auth, None))
             .map_err(|_| anyhow!("密码认证过程出错")),
         Credentials::PrivateKey {
             encoded,
             passphrase,
         } => {
-            let key = load_private_key(encoded, passphrase).await?;
+            let key = Arc::new(load_private_key(encoded, passphrase).await?);
             let hash = if key.algorithm().is_rsa() {
                 Some(negotiate_rsa_sha2(handle).await?.ok_or_else(|| {
                     anyhow!("服务器不支持 RSA SHA-2 签名，请使用 Ed25519 或 ECDSA 私钥")
@@ -888,8 +936,9 @@ async fn authenticate_inner(
                 None
             };
             handle
-                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), hash))
                 .await
+                .map(|auth| (auth, Some(sftp_auth::Identity::Private(key))))
                 .map_err(|_| anyhow!("私钥认证过程出错"))
         }
         Credentials::Agent {
@@ -949,10 +998,10 @@ async fn authenticate(
         tokio::select! {
             biased;
             _ = cancelled.notified() => None,
-            result = tokio::time::timeout(Duration::from_secs(timeout), authenticate_inner(&mut guard, username, credentials)) => Some(result),
+            result = tokio::time::timeout(Duration::from_secs(timeout), authenticate_inner(&mut guard, username.clone(), credentials)) => Some(result),
         }
     };
-    let auth = match auth {
+    let (auth, signer) = match auth {
         Some(Ok(Ok(auth))) => auth,
         Some(Ok(Err(error))) => {
             ssh_disconnect(session_id).await?;
@@ -976,6 +1025,9 @@ async fn authenticate(
     SESSIONS.lock().await.insert(
         session_id,
         SessionEntry {
+            peer: sftp_copy::Peer::new(entry.host, entry.port, username, entry.key, signer),
+            copy_links: HashMap::new(),
+            copy_sockets: entry.copy_sockets,
             mosh: entry.mosh_peer.map(|peer| (peer, CancellationToken::new())),
             x11: entry.x11,
             recorder: Arc::default(),
@@ -1964,7 +2016,19 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
             Box::pin(ssh_disconnect(id)).await?;
         }
     }
-    let entry = SESSIONS.lock().await.remove(&session_id);
+    let entry = {
+        let mut sessions = SESSIONS.lock().await;
+        let entry = sessions.remove(&session_id);
+        if let Some(session) = &entry {
+            for (id, link) in &session.copy_links {
+                link.retire();
+                if let Some(other) = sessions.get_mut(id) {
+                    other.copy_links.remove(&session_id);
+                }
+            }
+        }
+        entry
+    };
     if let Some(entry) = entry {
         if let Some((_, cancel)) = entry.mosh {
             cancel.cancel();
@@ -1989,6 +2053,8 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
             let _ = task.await;
         }
         let _ = entry.recorder.stop().await;
+        futures_util::future::join_all(entry.copy_links.values().map(|link| link.wait_closed()))
+            .await;
         disconnect_handle(&entry.handle).await;
         if let Some(id) = entry.gateway_id {
             Box::pin(ssh_disconnect(id)).await?;
@@ -3073,6 +3139,7 @@ async fn download_inner(
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
         progress(TransferProgress {
+            route: None,
             transferred: offset,
             total,
             verifying: false,
@@ -3124,6 +3191,7 @@ async fn download_inner(
                 last_emit = transferred;
                 last_emit_at = tokio::time::Instant::now();
                 progress(TransferProgress {
+                    route: None,
                     transferred,
                     total,
                     verifying: false,
@@ -3150,6 +3218,7 @@ async fn download_inner(
         .await
         .context("关闭远程文件失败")?;
     progress(TransferProgress {
+        route: None,
         transferred,
         total,
         verifying: false,
@@ -3265,6 +3334,7 @@ async fn upload_inner(
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
         progress(TransferProgress {
+            route: None,
             transferred: offset,
             total,
             verifying: false,
@@ -3314,6 +3384,7 @@ async fn upload_inner(
                 last_emit = transferred;
                 last_emit_at = tokio::time::Instant::now();
                 progress(TransferProgress {
+                    route: None,
                     transferred,
                     total,
                     verifying: false,
@@ -3350,6 +3421,7 @@ async fn upload_inner(
         return Err(anyhow!("本地文件已变化，上传未完成"));
     }
     progress(TransferProgress {
+        route: None,
         transferred,
         total,
         verifying: false,
@@ -3412,6 +3484,88 @@ fn is_missing_remote_file(error: &anyhow::Error) -> bool {
     )
 }
 
+#[path = "sftp_auth.rs"]
+mod sftp_auth;
+
+#[path = "sftp_copy.rs"]
+mod sftp_copy;
+
+/// 仅供用户明确授权的这次复制。owner_id 标识密码所属的已验证会话。
+pub struct SftpCopyPassword {
+    pub owner_id: u32,
+    pub password: String,
+}
+
+/// 两栏就绪后建立一条可双向使用的原生 SFTP 连接。只有手动重新检测才刷新已失败的路径。
+pub async fn sftp_prepare_copy(
+    source_id: u32,
+    destination_id: u32,
+    observer_id: u32,
+    refresh: bool,
+    updates: StreamSink<Option<SftpCopyRoute>>,
+) {
+    let cancel = register_transfer(observer_id).await;
+    // Acknowledge registration even when login takes a long time. Cancelling
+    // this observer never cancels a file job that is using the same client.
+    if updates.add(None).is_ok() {
+        let result = sftp_copy::Link::watch(source_id, destination_id, refresh, cancel, |route| {
+            updates.add(Some(route)).is_ok()
+        })
+        .await;
+        if let Err(error) = result {
+            let _ = updates.add_error(error);
+        }
+    }
+    drop(updates);
+    unregister_transfer(observer_id).await;
+}
+
+/// 两个已登录的 SSH 服务之间复制。只把任务和进度传到界面。
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_copy_between(
+    source_id: u32,
+    destination_id: u32,
+    transfer_id: u32,
+    source_path: String,
+    destination_path: String,
+    resume: bool,
+    relay_only: bool,
+    authorization: Option<SftpCopyPassword>,
+    progress: StreamSink<TransferProgress>,
+) {
+    let password = authorization.map(|p| (p.owner_id, zeroize::Zeroizing::new(p.password)));
+    let cancel = register_transfer(transfer_id).await;
+    let report = |event| {
+        if progress.add(event).is_err() {
+            cancel.cancel();
+        }
+    };
+    // FRB schedules stream setup and cancellation independently. Acknowledge
+    // registration before any I/O so an immediate cancel cannot miss this ID.
+    report(TransferProgress {
+        route: None,
+        transferred: 0,
+        total: 0,
+        verifying: false,
+        completed: false,
+    });
+    let result = sftp_copy::copy_between(
+        (source_id, &source_path),
+        (destination_id, &destination_path),
+        resume,
+        relay_only,
+        password,
+        &cancel,
+        &report,
+    )
+    .await;
+    let result = match result {
+        Err(error) => Err(sftp_transfer_error(source_id, error).await),
+        ok => ok,
+    };
+    finish_transfer(destination_id, transfer_id, progress, result).await;
+}
+
 #[path = "sftp_resume.rs"]
 mod sftp_resume;
 use sftp_resume::ResumeCheck;
@@ -3440,6 +3594,10 @@ async fn finish_transfer(
     }
     // StreamSink 析构时发送关闭消息，必须在唤醒取消方、释放 Dart 接收端之前完成。
     drop(progress);
+    unregister_transfer(transfer_id).await;
+}
+
+async fn unregister_transfer(transfer_id: u32) {
     if let Some(transfer) = TRANSFER_CANCELS.lock().await.remove(&transfer_id) {
         transfer.finished.cancel();
     }
@@ -3664,7 +3822,7 @@ pub(super) mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(36));
     }
 
-    fn test_key(seed: u8) -> PrivateKey {
+    pub(super) fn test_key(seed: u8) -> PrivateKey {
         PrivateKey::new(
             KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
             "test-only",
@@ -7627,7 +7785,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
     }
 
     #[cfg(unix)]
-    mod ssh_agent_auth {
+    pub(super) mod ssh_agent_auth {
         use super::*;
         use russh::keys::agent::{
             client::AgentClient,
@@ -7651,15 +7809,19 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             }
         }
 
-        struct TestAgent {
+        pub(in crate::api::ssh) struct TestAgent {
             _directory: tempfile::TempDir,
-            endpoint: String,
+            pub(in crate::api::ssh) endpoint: String,
             requests: Requests,
             task: tokio::task::JoinHandle<()>,
         }
 
         impl TestAgent {
-            async fn start(keys: &[PrivateKey]) -> Self {
+            pub(in crate::api::ssh) fn signatures(&self) -> u32 {
+                self.requests.signs.load(Ordering::SeqCst)
+            }
+
+            pub(in crate::api::ssh) async fn start(keys: &[PrivateKey]) -> Self {
                 let directory = tempfile::tempdir().unwrap();
                 let path = directory.path().join("agent");
                 let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -8194,6 +8356,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         let replacement = test_key(2).public_key().clone().into();
         let mut handler = PinningHandler {
             x11: Default::default(),
+            copy_sockets: sftp_auth::Gate::new(),
             key: Arc::new(Mutex::new(None)),
             remote_forwards: Default::default(),
         };

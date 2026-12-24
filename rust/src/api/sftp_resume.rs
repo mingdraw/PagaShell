@@ -42,6 +42,7 @@ impl<'a> ResumeCheck<'a> {
         if checked < total && (checked == 0 || self.last.elapsed() >= PROGRESS_EMIT_INTERVAL) {
             self.last = tokio::time::Instant::now();
             (self.progress)(TransferProgress {
+                route: None,
                 transferred: checked,
                 total,
                 verifying: true,

@@ -435,7 +435,7 @@ class _TransferRow extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    session.host.name,
+                    session.fileTransferTitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(

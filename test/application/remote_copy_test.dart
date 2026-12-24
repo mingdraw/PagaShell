@@ -1,0 +1,381 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/transfer/directory_transfer.dart';
+import 'package:pagashell/application/transfer/transfer_controller.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
+
+import '../support/fake_remote_copy_session.dart';
+
+Future<void> _until(bool Function() test) async {
+  for (var i = 0; i < 80 && !test(); i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+  expect(test(), isTrue);
+}
+
+void main() {
+  late TransferController queue;
+  late FakeRemoteCopySession right;
+  late FakeRemoteCopySession left;
+
+  setUp(() {
+    queue = TransferController(maxConcurrentFiles: 1)
+      ..registerService('tab', 'right')
+      ..registerService('other', 'left');
+    right = FakeRemoteCopySession();
+    left = FakeRemoteCopySession();
+  });
+  tearDown(() async {
+    await queue.cancelSession('tab');
+    await queue.cancelSession('other');
+    queue.onClose();
+  });
+
+  TransferTask start({
+    bool fromPeer = true,
+    bool directory = false,
+    bool relayOnly = false,
+    String peerId = 'left',
+    FakeRemoteCopySession? peer,
+    FakeRemoteCopySession? destination,
+    String? rightId,
+    String leftPath = '/home/test/readme.txt',
+    String rightPath = '/home/test/logs/readme.txt',
+    SftpPasswordGrant? passwordGrant,
+    DirectoryConflictResolver? onConflict,
+  }) => queue.startRemoteCopy(
+    sessionId: 'tab',
+    engineSession: destination ?? right,
+    rightService: rightId == null ? null : (id: rightId, name: rightId),
+    peerSession: peer ?? left,
+    passwordGrant: passwordGrant,
+    copy: RemoteCopy(
+      peerId: peerId,
+      peerName: peerId,
+      ownerName: rightId ?? 'right',
+      peerPath: leftPath,
+      fromPeer: fromPeer,
+      relayOnly: relayOnly,
+    ),
+    remotePath: rightPath,
+    isDirectory: directory,
+    onConflict: onConflict,
+  );
+
+  test('服务间排队保留两端，切换服务后同名目标互不覆盖，结束时沿用真实路由', () async {
+    final firstStream = StreamController<SftpTransferProgress>();
+    right.openCopy = () => firstStream.stream;
+    final first = start(fromPeer: false, rightPath: '/home/test/readme.txt');
+    final third = FakeRemoteCopySession();
+    final second = start(
+      fromPeer: false,
+      rightPath: '/home/test/readme.txt',
+      peerId: 'third',
+      peer: third,
+    );
+    expect(queue.tasks, [second, first]);
+    expect(second.status.value, TransferStatus.queued);
+    expect(right.copies.single.$1, same(left));
+    bool conflicts(String source, String? from, String target, String? to) =>
+        queue.transferBusy(
+          sourcePath: source,
+          sourceScope: from,
+          destinationPath: target,
+          destinationScope: to,
+          isDirectory: false,
+          replaceFile: true,
+        );
+    // 同一源可以并行读取，同一目标可以按原规则替换。不能反向覆盖正在读的源。
+    expect(conflicts(first.sourcePath, 'tab', '/local/new', null), isFalse);
+    expect(
+      conflicts('/local/new', null, first.destinationPath, 'other'),
+      isFalse,
+    );
+    expect(conflicts('/local/new', null, first.sourcePath, 'tab'), isTrue);
+    expect(
+      conflicts(first.destinationPath, 'other', '/local/new', null),
+      isTrue,
+    );
+    expect(
+      queue.pathBusy(
+        TransferPath.remote,
+        '/home/test/readme.txt',
+        sessionId: 'other',
+      ),
+      isTrue,
+    );
+    expect(
+      queue.pathBusy(
+        TransferPath.remote,
+        '/home/test',
+        sessionId: 'tab',
+        isDirectory: true,
+      ),
+      isTrue,
+    );
+    expect(
+      queue.pathBusy(
+        TransferPath.local,
+        '/home/test/readme.txt',
+        sessionId: 'tab',
+      ),
+      isFalse,
+    );
+    expect(
+      queue.pathBusy(
+        TransferPath.uploadTarget,
+        '/home/test/readme.txt',
+        sessionId: 'other',
+      ),
+      isTrue,
+    );
+    expect(
+      queue.pathBusy(
+        TransferPath.uploadTarget,
+        '/home/test/readme.txt',
+        sessionId: 'tab',
+      ),
+      isFalse,
+    );
+    right.openCopy = null;
+    right.route = SftpCopyRoute.directPull;
+    firstStream.add(
+      const SftpTransferProgress(
+        transferred: 10,
+        total: 42,
+        route: SftpCopyRoute.directPush,
+      ),
+    );
+    firstStream.add(
+      const SftpTransferProgress(
+        transferred: 42,
+        total: 42,
+        route: SftpCopyRoute.relayInterrupted,
+      ),
+    );
+    await firstStream.close();
+    await _until(() => second.status.value == TransferStatus.done);
+    expect(first.route.value, SftpCopyRoute.relayInterrupted);
+    expect(second.route.value, SftpCopyRoute.directPull);
+    expect(right.copies.last.$1, same(third));
+    expect(right.uploads, isEmpty);
+    expect(right.downloads, isEmpty);
+  });
+
+  test('左栏连接中断只重试对应服务，未启动的文件不续传', () async {
+    final stalled = StreamController<SftpTransferProgress>();
+    left.openCopy = () => stalled.stream;
+    final grant = SftpPasswordGrant(owner: right, recipient: left);
+    final first = start(passwordGrant: grant);
+    final second = start(rightPath: '/home/test/retry2', passwordGrant: grant);
+    final unaffected = start(
+      peer: FakeRemoteCopySession(),
+      peerId: 'third',
+      rightPath: '/home/test/third',
+    );
+    await _until(() => left.copies.isNotEmpty);
+    await queue.interruptPeer('tab', 'left');
+    expect(stalled.hasListener, isFalse);
+    expect(first.connectionInterrupted, isTrue);
+    expect(second.connectionInterrupted, isTrue);
+    await _until(() => unaffected.status.value == TransferStatus.done);
+    final replacement = FakeRemoteCopySession();
+    expect(left.grants.single, same(grant));
+    expect(grant.permits(right, replacement), isFalse);
+    queue.bindPeer('tab', 'left', replacement);
+    await _until(() => second.status.value == TransferStatus.done);
+    expect(first.status.value, TransferStatus.done);
+    expect(replacement.grants, [null, null]);
+    expect(replacement.copies, [
+      (right, '/home/test/readme.txt', '/home/test/logs/readme.txt', true),
+      (right, '/home/test/readme.txt', '/home/test/retry2', false),
+    ]);
+    await stalled.close();
+  });
+
+  test('同一标签可切换右栏，原右端断线重试不会改写另一台同路径的目标', () async {
+    final stalled = StreamController<SftpTransferProgress>();
+    left.openCopy = () => stalled.stream;
+    final original = start(rightId: 'right');
+    final other = FakeRemoteCopySession();
+    final next = start(rightId: 'backup', destination: other);
+    expect(queue.tasks, [next, original]);
+    expect(original.destinationScope, TransferController.serviceScope('right'));
+    expect(next.destinationScope, TransferController.serviceScope('backup'));
+    expect(next.status.value, TransferStatus.queued);
+    await _until(() => left.copies.isNotEmpty);
+    left.openCopy = null;
+    await queue.interruptPeer('tab', 'right');
+    expect(original.connectionInterrupted, isTrue);
+    await _until(() => next.status.value == TransferStatus.done);
+    expect(left.copies.last.$1, same(other));
+    final replacement = FakeRemoteCopySession();
+    queue.bindPeer('tab', 'right', replacement);
+    await _until(() => original.status.value == TransferStatus.done);
+    expect(left.copies.last, (
+      replacement,
+      original.sourcePath,
+      original.destinationPath,
+      true,
+    ));
+    expect(left.copies.map((copy) => copy.$1), [right, other, replacement]);
+    await stalled.close();
+  });
+
+  test('切换过左右位置的服务重连，所有关联任务按原方向恢复且等待两端就绪', () async {
+    final stalled = StreamController<SftpTransferProgress>();
+    left.openCopy = () => stalled.stream;
+    final forward = start(rightId: 'right');
+    final reverse = start(
+      peer: right,
+      peerId: 'right',
+      destination: left,
+      rightId: 'left',
+    );
+    await _until(() => left.copies.isNotEmpty);
+    await queue.interruptPeer('tab', 'right');
+    await queue.interruptPeer('tab', 'left');
+    final newRight = FakeRemoteCopySession();
+    final newLeft = FakeRemoteCopySession();
+    queue.bindPeer('tab', 'right', newRight);
+    await Future<void>.delayed(Duration.zero);
+    expect(newRight.copies, isEmpty);
+    expect(left.copies, hasLength(1));
+    queue.bindPeer('tab', 'left', newLeft);
+    await _until(
+      () =>
+          forward.status.value == TransferStatus.done &&
+          reverse.status.value == TransferStatus.done,
+    );
+    expect(newLeft.copies.single.$1, same(newRight));
+    expect(newRight.copies.single.$1, same(newLeft));
+    expect(newLeft.copies.single.$4, isTrue);
+    expect(newRight.copies.single.$4, isFalse);
+    await stalled.close();
+  });
+
+  test('服务间传输失败后立即重试，原账号的密码授权不会沿用', () async {
+    final grant = SftpPasswordGrant(owner: left, recipient: right);
+    left.openCopy = () => Stream.error(const SshEngineException('传输失败'));
+    final task = start(passwordGrant: grant);
+    await _until(() => task.status.value == TransferStatus.failed);
+    left.openCopy = null;
+    await queue.retry(task.id).timeout(const Duration(seconds: 2));
+    await _until(() => task.status.value == TransferStatus.done);
+    expect(left.grants, [grant, null]);
+  });
+
+  test('右栏重连仅更换右端，取消任务释放两侧目录占用', () async {
+    final original = StreamController<SftpTransferProgress>();
+    left.openCopy = () => original.stream;
+    final task = start();
+    await _until(() => left.copies.isNotEmpty);
+    await queue.interruptSession('tab');
+    final replacement = FakeRemoteCopySession();
+    final resumed = StreamController<SftpTransferProgress>();
+    left.openCopy = () => resumed.stream;
+    queue.bindSession('tab', replacement);
+    await _until(() => left.copies.length == 2);
+    expect(left.copies.last, (
+      replacement,
+      task.sourcePath,
+      task.destinationPath,
+      true,
+    ));
+    await queue.cancel(task.id);
+    expect(task.status.value, TransferStatus.cancelled);
+    expect(resumed.hasListener, isFalse);
+    for (final tab in ['tab', 'other']) {
+      expect(
+        queue.pathBusy(
+          TransferPath.remote,
+          '/home/test',
+          sessionId: tab,
+          isDirectory: true,
+        ),
+        isFalse,
+      );
+    }
+    await original.close();
+    await resumed.close();
+  });
+
+  test('跨服务目录递归创建空目录，跳过同名文件，传输隐藏文件并汇总进度', () async {
+    await left.createDir('/home/test/logs/sub');
+    await left.createDir('/home/test/logs/empty');
+    left.fs['/home/test/logs/sub']!.add(
+      const SftpDirEntry(name: '.hidden', isDir: false, size: 8),
+    );
+    final conflicts = <String>[];
+    final grant = SftpPasswordGrant(owner: left, recipient: right);
+    final task = start(
+      directory: true,
+      passwordGrant: grant,
+      leftPath: '/home/test/logs',
+      rightPath: '/home/test/logs',
+      onConflict: (name) async {
+        conflicts.add(name);
+        return DirectoryConflictAction.skip;
+      },
+    );
+    await _until(() => !task.status.value.active);
+    expect(task.status.value, TransferStatus.done);
+    expect(conflicts, ['app.log']);
+    expect(left.grants.single, same(grant));
+    expect(task.transferred.value, 8);
+    expect(task.total.value, 8);
+    expect(task.route.value, SftpCopyRoute.directPush);
+    expect(right.fs['/home/test/logs/empty'], isEmpty);
+    expect(left.copies, [
+      (
+        right,
+        '/home/test/logs/sub/.hidden',
+        '/home/test/logs/sub/.hidden',
+        false,
+      ),
+    ]);
+  });
+
+  test('手动中转批次的目录子项使用相同路径，不传递单批密码授权', () async {
+    await left.createDir('/home/test/logs/nested');
+    left.fs['/home/test/logs/nested']!.add(
+      const SftpDirEntry(name: 'more.txt', isDir: false, size: 3),
+    );
+    final task = start(
+      directory: true,
+      relayOnly: true,
+      passwordGrant: SftpPasswordGrant(owner: left, recipient: right),
+      leftPath: '/home/test/logs',
+      rightPath: '/home/test/copied',
+    );
+    await _until(() => !task.status.value.active);
+    expect(task.status.value, TransferStatus.done);
+    expect(left.relayRequests, [true, true]);
+    expect(left.grants, [null, null]);
+    expect(task.route.value, SftpCopyRoute.relayManual);
+  });
+
+  test('跨服务目录拒绝符号链接和异常名称，不写入目标', () async {
+    for (final name in ['link', '../file']) {
+      left.fs['/home/test/logs']!.add(
+        SftpDirEntry(
+          name: name,
+          isDir: false,
+          size: 1,
+          isSymlink: name == 'link',
+        ),
+      );
+      final task = start(
+        directory: true,
+        leftPath: '/home/test/logs',
+        rightPath: '/home/test/new',
+      );
+      await _until(() => !task.status.value.active);
+      expect(task.status.value, TransferStatus.failed);
+      expect(task.error.value, contains(name == 'link' ? '符号链接' : '路径无效'));
+      expect(right.fs.containsKey('/home/test/new'), isFalse);
+      left.fs['/home/test/logs']!.removeLast();
+    }
+  });
+}

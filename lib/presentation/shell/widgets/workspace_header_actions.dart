@@ -68,7 +68,7 @@ class WorkspaceHeaderActions extends StatelessWidget {
   }
 }
 
-/// 顶栏右侧无状态工具槽位（本地终端、会话回放），位于 AI Agent 与设置按钮之间。
+/// 顶栏右侧工具槽位，位于 AI Agent 与设置按钮之间。
 class WorkspaceHeaderTrailingActions extends StatelessWidget {
   WorkspaceHeaderTrailingActions({super.key}) {
     final sessions = Get.isRegistered<SessionController>()
@@ -89,7 +89,8 @@ class WorkspaceHeaderTrailingActions extends StatelessWidget {
 
   double get width =>
       AppTheme.windowToolbarButtonSize *
-      ((_showLocalTerminal ? 1 : 0) +
+      ((_sessions != null ? 1 : 0) +
+          (_showLocalTerminal ? 1 : 0) +
           (_showPlayback ? 1 : 0) +
           (_showProjects ? 1 : 0));
 
@@ -115,6 +116,16 @@ class WorkspaceHeaderTrailingActions extends StatelessWidget {
             tooltip: '打开本地终端'.tr,
             icon: const AppIcon(AppIcons.terminal, size: 16),
             onPressed: () => unawaited(_sessions!.openLocalTerminal()),
+          ),
+        ),
+      if (_sessions != null)
+        WindowHeaderButton(
+          child: AppIconButton(
+            key: const ValueKey('open-file-transfer'),
+            semanticLabel: '新建文件传输'.tr,
+            tooltip: '新建文件传输'.tr,
+            icon: const AppIcon(AppIcons.folderOpen, size: 16),
+            onPressed: _sessions.openFileTransferWorkspace,
           ),
         ),
       if (_showPlayback)

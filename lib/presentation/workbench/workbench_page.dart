@@ -183,8 +183,12 @@ class _WorkbenchPageState extends State<WorkbenchPage> {
     final labels = _LabelDirectory(hosts, settings.hostLabelCatalog.value);
     // 与侧栏共用在线状态，容器终端等附属窗格不会被当成主机连接。
     final connected = {
-      for (final s in sessions)
-        if (controller.hostActivity(s.host.id, gateway: false).ready) s.host.id,
+      for (final s in sessions) ...[
+        ...s.connectedFilePeers,
+        if (!s.isFileWorkspace &&
+            controller.hostActivity(s.host.id, gateway: false).ready)
+          s.host.id,
+      ],
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

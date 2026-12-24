@@ -67,6 +67,9 @@ enum SessionKind {
   bool get usesGatewayEndpoint => this == dynamicProxy;
 }
 
+/// 从顶栏新建的传输标签没有固定主机。左栏可选本机，空栏不建立连接。
+typedef FileTransferEndpoints = ({Host? left, Host? right, bool local});
+
 /// 工作区标签或窗格对应的会话快照（不可变）。
 class Session {
   const Session({
@@ -88,10 +91,17 @@ class Session {
     this.passwordRequest,
     this.dockerTarget,
     this.fileTransferDirectory,
+    this.fileEndpoints,
+    this.connectedFilePeers = const {},
   });
 
   final String id;
   final Host host;
+  final FileTransferEndpoints? fileEndpoints;
+
+  /// 由传输标签独立持有的 SSH 连接，包含切换后仍为任务保留的服务。
+  final Set<String> connectedFilePeers;
+  bool get isFileWorkspace => fileEndpoints != null;
   bool get isLocalShell => kind == SessionKind.localTerminal;
   bool get isTelnet =>
       kind == SessionKind.terminal && host.serviceType == ServiceType.telnet;
@@ -107,6 +117,7 @@ class Session {
 
   String get address {
     if (kind == SessionKind.localTerminal ||
+        isFileWorkspace ||
         kind.isToolPage ||
         kind == SessionKind.publicKeyDeploy) {
       return '';
@@ -179,6 +190,8 @@ class Session {
     RdpEngineSession? desktopSession,
     RdpPasswordRequest? passwordRequest,
     Future<String?>? fileTransferDirectory,
+    FileTransferEndpoints? fileEndpoints,
+    Set<String>? connectedFilePeers,
   }) {
     final nextPhase = phase ?? this.phase;
     return Session(
@@ -213,6 +226,8 @@ class Session {
       dockerTarget: dockerTarget,
       fileTransferDirectory:
           fileTransferDirectory ?? this.fileTransferDirectory,
+      fileEndpoints: fileEndpoints ?? this.fileEndpoints,
+      connectedFilePeers: connectedFilePeers ?? this.connectedFilePeers,
     );
   }
 
@@ -232,6 +247,8 @@ class Session {
       other.hostKeyReview == hostKeyReview &&
       other.hostKeyFailure == hostKeyFailure &&
       other.passwordRequest == passwordRequest &&
+      other.fileEndpoints == fileEndpoints &&
+      identical(other.connectedFilePeers, connectedFilePeers) &&
       identical(other.fileTransferDirectory, fileTransferDirectory);
 
   @override
@@ -248,6 +265,8 @@ class Session {
     hostKeyReview,
     hostKeyFailure,
     passwordRequest,
+    fileEndpoints,
+    identityHashCode(connectedFilePeers),
     identityHashCode(fileTransferDirectory),
     dockerTarget,
   );

@@ -32,8 +32,11 @@ import 'settings_menu_button.dart';
 import 'window_controls.dart';
 import 'workspace_header_actions.dart';
 
-String? _centerTitle(Session session) =>
-    session.kind.isToolPage ? session.kindLabel : session.center?.title.tr;
+String? _centerTitle(Session session) => session.isFileWorkspace
+    ? session.fileTransferTitle
+    : session.kind.isToolPage
+    ? session.kindLabel
+    : session.center?.title.tr;
 
 String _displayTitle(Session session) => session.x11Active
     ? 'X11 · ${session.title}'
@@ -674,7 +677,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
                       session.center != null || session.kind.isToolPage;
                   final isLogs = session.kind == SessionKind.containerLogs;
                   final isLocal = session.kind == SessionKind.localTerminal;
-                  final hosts = isGlobalCenterTab
+                  final hosts = isGlobalCenterTab || session.isFileWorkspace
                       ? null
                       : savedHostControllerForSession(
                           session,
@@ -1091,6 +1094,7 @@ class _SessionTabState extends State<_SessionTab> {
   }
 
   String _tooltipText([RdpNetworkStats? overrideNetworkStats]) {
+    if (widget.session.isFileWorkspace) return widget.session.fileTransferTitle;
     if (widget.session.kind == SessionKind.settings) return '应用设置'.tr;
     if (widget.session.kind.isToolPage && widget.session.center == null) {
       return widget.session.kindLabel;
@@ -1330,7 +1334,10 @@ class _SessionTabState extends State<_SessionTab> {
                   : AppIcon(
                       session.sessionIcon,
                       size: 14,
-                      color: session.kind.isToolPage
+                      color:
+                          session.kind.isToolPage ||
+                              (session.isFileWorkspace &&
+                                  session.fileEndpoints?.right == null)
                           ? (widget.active
                                 ? colors.foreground
                                 : colors.mutedForeground)

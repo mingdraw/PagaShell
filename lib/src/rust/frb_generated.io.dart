@@ -121,6 +121,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_StreamSink_opt_box_autoadd_desktop_frame_Dco(dynamic raw);
 
   @protected
+  RustStreamSink<SftpCopyRoute?>
+  dco_decode_StreamSink_opt_box_autoadd_sftp_copy_route_Sse(dynamic raw);
+
+  @protected
   RustStreamSink<PortForwardEvent> dco_decode_StreamSink_port_forward_event_Sse(
     dynamic raw,
   );
@@ -208,6 +212,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RemoteWriteRequest dco_decode_box_autoadd_remote_write_request(dynamic raw);
+
+  @protected
+  SftpCopyPassword dco_decode_box_autoadd_sftp_copy_password(dynamic raw);
+
+  @protected
+  SftpCopyRoute dco_decode_box_autoadd_sftp_copy_route(dynamic raw);
 
   @protected
   SftpTextFile dco_decode_box_autoadd_sftp_text_file(dynamic raw);
@@ -447,6 +457,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProxyTraffic? dco_decode_opt_box_autoadd_proxy_traffic(dynamic raw);
 
   @protected
+  SftpCopyPassword? dco_decode_opt_box_autoadd_sftp_copy_password(dynamic raw);
+
+  @protected
+  SftpCopyRoute? dco_decode_opt_box_autoadd_sftp_copy_route(dynamic raw);
+
+  @protected
   SshX11Status? dco_decode_opt_box_autoadd_ssh_x_11_status(dynamic raw);
 
   @protected
@@ -526,6 +542,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustSshPublicKeyInfo dco_decode_rust_ssh_public_key_info(dynamic raw);
+
+  @protected
+  SftpCopyPassword dco_decode_sftp_copy_password(dynamic raw);
+
+  @protected
+  SftpCopyRoute dco_decode_sftp_copy_route(dynamic raw);
 
   @protected
   SftpEntry dco_decode_sftp_entry(dynamic raw);
@@ -664,6 +686,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  RustStreamSink<SftpCopyRoute?>
+  sse_decode_StreamSink_opt_box_autoadd_sftp_copy_route_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<PortForwardEvent> sse_decode_StreamSink_port_forward_event_Sse(
     SseDeserializer deserializer,
   );
@@ -769,6 +797,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RemoteWriteRequest sse_decode_box_autoadd_remote_write_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SftpCopyPassword sse_decode_box_autoadd_sftp_copy_password(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SftpCopyRoute sse_decode_box_autoadd_sftp_copy_route(
     SseDeserializer deserializer,
   );
 
@@ -1088,6 +1126,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SftpCopyPassword? sse_decode_opt_box_autoadd_sftp_copy_password(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SftpCopyRoute? sse_decode_opt_box_autoadd_sftp_copy_route(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SshX11Status? sse_decode_opt_box_autoadd_ssh_x_11_status(
     SseDeserializer deserializer,
   );
@@ -1189,6 +1237,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustSshPublicKeyInfo sse_decode_rust_ssh_public_key_info(
     SseDeserializer deserializer,
   );
+
+  @protected
+  SftpCopyPassword sse_decode_sftp_copy_password(SseDeserializer deserializer);
+
+  @protected
+  SftpCopyRoute sse_decode_sftp_copy_route(SseDeserializer deserializer);
 
   @protected
   SftpEntry sse_decode_sftp_entry(SseDeserializer deserializer);
@@ -1348,6 +1402,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_opt_box_autoadd_sftp_copy_route_Sse(
+    RustStreamSink<SftpCopyRoute?> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_port_forward_event_Sse(
     RustStreamSink<PortForwardEvent> self,
     SseSerializer serializer,
@@ -1476,6 +1536,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_remote_write_request(
     RemoteWriteRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_sftp_copy_password(
+    SftpCopyPassword self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_sftp_copy_route(
+    SftpCopyRoute self,
     SseSerializer serializer,
   );
 
@@ -1882,6 +1954,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_sftp_copy_password(
+    SftpCopyPassword? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_sftp_copy_route(
+    SftpCopyRoute? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_ssh_x_11_status(
     SshX11Status? self,
     SseSerializer serializer,
@@ -2003,6 +2087,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     RustSshPublicKeyInfo self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_sftp_copy_password(
+    SftpCopyPassword self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_sftp_copy_route(SftpCopyRoute self, SseSerializer serializer);
 
   @protected
   void sse_encode_sftp_entry(SftpEntry self, SseSerializer serializer);

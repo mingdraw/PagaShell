@@ -9,6 +9,9 @@ use russh_sftp::protocol::{
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Mutex as StdMutex;
 
+#[path = "sftp_copy_tests.rs"]
+mod sftp_copy_tests;
+
 #[derive(Default)]
 struct Options {
     delay: Duration,
@@ -411,6 +414,7 @@ struct HashServer {
     hashes: String,
     received_path: bool,
     deny_exec: bool,
+    fixture_secret: Option<String>,
 }
 
 impl russh::server::Handler for HashServer {
@@ -418,9 +422,14 @@ impl russh::server::Handler for HashServer {
 
     async fn auth_password(
         &mut self,
-        _: &str,
-        _: &str,
+        user: &str,
+        password: &str,
     ) -> Result<russh::server::Auth, Self::Error> {
+        if let Some(secret) = &self.fixture_secret {
+            if user != "fixture" || password != secret {
+                return Ok(russh::server::Auth::reject());
+            }
+        }
         Ok(russh::server::Auth::Accept)
     }
 
@@ -457,14 +466,14 @@ impl russh::server::Handler for HashServer {
         command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
-        assert_eq!(
-            command,
-            server_status_command(include_str!("sftp_resume.sh")).as_bytes()
-        );
         if self.deny_exec {
             session.channel_failure(id)?;
             return Ok(());
         }
+        assert_eq!(
+            command,
+            server_status_command(include_str!("sftp_resume.sh")).as_bytes()
+        );
         session.channel_success(id)?;
         session.data(id, b"PAGA_HASH_1\n".to_vec())?;
         Ok(())
@@ -565,6 +574,7 @@ async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
             hashes: output,
             received_path: false,
             deny_exec: mode == "denied",
+            fixture_secret: None,
         })
         .await;
         let cancel = CancellationToken::new();

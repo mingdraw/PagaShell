@@ -25,6 +25,7 @@ class _SessionRuntime {
   Future<void>? localOpening;
   LocalTerminalProcess? localTerminal;
   Future<SshEngineSession>? fileTransferReconnect;
+  late final filePeers = <String, FileTransferPeer>{};
   Future<void>? dockerLogsOpening;
   _DockerLogsConnection? dockerLogs;
   Future<void>? proxyCleanup;
@@ -39,6 +40,9 @@ class _SessionRuntime {
   bool get hasNetworkProxy => systemProxyLease != null || tunLease != null;
 
   void cancelPending() {
+    for (final peer in filePeers.values) {
+      peer.cancelConnecting();
+    }
     final cancellation = connectionCancel;
     connectionCancel = null;
     if (cancellation != null && !cancellation.isCompleted) {

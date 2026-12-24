@@ -6,33 +6,82 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
 import '../../domain/ssh/ssh_engine.dart';
 import '../../src/rust/api/ssh.dart' as rust;
 
+SftpCopyRoute rustCopyRoute(rust.SftpCopyRoute route) => switch (route) {
+  rust.SftpCopyRoute.directPush => SftpCopyRoute.directPush,
+  rust.SftpCopyRoute.directPull => SftpCopyRoute.directPull,
+  rust.SftpCopyRoute.relayUnsupported => SftpCopyRoute.relayUnsupported,
+  rust.SftpCopyRoute.relayUnreachable => SftpCopyRoute.relayUnreachable,
+  rust.SftpCopyRoute.relayInterrupted => SftpCopyRoute.relayInterrupted,
+  rust.SftpCopyRoute.relayManual => SftpCopyRoute.relayManual,
+};
+
 /// 进度流关闭不代表远端写入成功，必须收到 Rust 在最终确认后发出的完成标记。
 Stream<SftpTransferProgress> rustTransferStream(
   Stream<rust.TransferProgress> inner, {
   required Future<void> Function() cancel,
+  bool waitForRegistration = false,
+}) => _rustSftpStream(
+  open: () => inner,
+  cancel: cancel,
+  waitForRegistration: waitForRegistration,
+  confirmed: (progress) =>
+      !progress.verifying &&
+      progress.completed &&
+      (progress.total == BigInt.zero || progress.transferred == progress.total),
+  convert: (progress) => SftpTransferProgress(
+    transferred: progress.transferred.toInt(),
+    total: progress.total.toInt(),
+    verifying: progress.verifying,
+    route: switch (progress.route) {
+      final route? => rustCopyRoute(route),
+      null => null,
+    },
+  ),
+);
+
+/// 路径观察也要显式撤销，否则空闲的原生流会一直等下一次断开事件。
+Stream<SftpCopyRoute> rustCopyRouteStream({
+  required Stream<rust.SftpCopyRoute?> Function() open,
+  required Future<void> Function() cancel,
+}) => _rustSftpStream(
+  open: open,
+  cancel: cancel,
+  waitForRegistration: true,
+  convert: (route) => rustCopyRoute(route!),
+);
+
+Stream<T> _rustSftpStream<R, T>({
+  required Stream<R> Function() open,
+  required Future<void> Function() cancel,
+  required bool waitForRegistration,
+  required T Function(R) convert,
+  bool Function(R)? confirmed,
 }) {
-  final controller = StreamController<SftpTransferProgress>();
-  StreamSubscription<rust.TransferProgress>? sub;
+  final controller = StreamController<T>();
+  StreamSubscription<R>? sub;
+  // 服务间传输在登记任务后先发一个空进度。即时取消时等它到达，
+  // 避免另一条 FRB 调用先完成，导致 Rust 继续写入已取消的目标。
+  var registration = waitForRegistration ? Completer<void>() : null;
+  void registered() {
+    registration?.complete();
+    registration = null;
+  }
+
   var finished = false;
-  var confirmed = false;
+  var complete = confirmed == null;
   controller.onListen = () {
-    sub = inner.listen(
+    sub = open().listen(
       (progress) {
+        if (registration != null) {
+          registered();
+          return;
+        }
         if (finished) return;
-        confirmed =
-            !progress.verifying &&
-            progress.completed &&
-            (progress.total == BigInt.zero ||
-                progress.transferred == progress.total);
-        controller.add(
-          SftpTransferProgress(
-            transferred: progress.transferred.toInt(),
-            total: progress.total.toInt(),
-            verifying: progress.verifying,
-          ),
-        );
+        complete = confirmed?.call(progress) ?? true;
+        controller.add(convert(progress));
       },
       onError: (Object error, StackTrace stack) {
+        registered();
         if (finished) return;
         finished = true;
         controller.addError(
@@ -44,7 +93,8 @@ Stream<SftpTransferProgress> rustTransferStream(
         unawaited(controller.close());
       },
       onDone: () {
-        if (!finished && !confirmed) {
+        registered();
+        if (!finished && !complete) {
           controller.addError(const SshEngineException('传输未完成，请检查连接后重试'));
         }
         finished = true;
@@ -57,6 +107,7 @@ Stream<SftpTransferProgress> rustTransferStream(
     try {
       if (!finished) {
         finished = true;
+        if (registration case final pending?) await pending.future;
         await cancel();
       }
     } finally {

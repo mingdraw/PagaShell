@@ -29,21 +29,37 @@ class DirectoryTransferState {
 }
 
 Stream<SftpTransferProgress> openSftpFile({
-  required SshEngineSession engine,
-  required String localPath,
-  required String remotePath,
-  required bool upload,
+  required SshEngineSession? source,
+  required SshEngineSession? destination,
+  SftpPasswordGrant? passwordGrant,
+  bool relayOnly = false,
+  required String sourcePath,
+  required String destinationPath,
   required bool resume,
 }) {
+  if (source != null && destination != null) {
+    if (source case final RemoteCopySession peer) {
+      return peer.copyTo(
+        destination,
+        sourcePath,
+        destinationPath,
+        resume: resume,
+        passwordGrant: passwordGrant,
+        relayOnly: relayOnly,
+      );
+    }
+    return Stream.error(const SshEngineException('当前连接不支持服务间传输'));
+  }
+  final engine = source ?? destination!;
   if (!resume) {
-    return upload
-        ? engine.upload(localPath, remotePath)
-        : engine.download(remotePath, localPath);
+    return source == null
+        ? engine.upload(sourcePath, destinationPath)
+        : engine.download(sourcePath, destinationPath);
   }
   if (engine case final ResumableSftpSession resumable) {
-    return upload
-        ? resumable.uploadResuming(localPath, remotePath)
-        : resumable.downloadResuming(remotePath, localPath);
+    return source == null
+        ? resumable.uploadResuming(sourcePath, destinationPath)
+        : resumable.downloadResuming(sourcePath, destinationPath);
   }
   return Stream.error(const SshEngineException('当前引擎不支持断点续传，请重新发起传输'));
 }
@@ -152,9 +168,9 @@ class _DirectoryCancellation {
 }
 
 class _Entry {
-  const _Entry(this.localPath, this.remotePath, [this.size = 0]);
-  final String localPath;
-  final String remotePath;
+  const _Entry(this.sourcePath, this.destinationPath, [this.size = 0]);
+  final String sourcePath;
+  final String destinationPath;
   final int size;
 }
 
@@ -171,7 +187,38 @@ Stream<SftpTransferProgress> transferDirectory({
   bool resume = false,
   DirectoryFileScheduler? scheduleFile,
   int maxPendingFiles = 12,
+}) => copyDirectory(
+  source: upload ? null : engine,
+  destination: upload ? engine : null,
+  localFiles: localFiles,
+  sourcePath: upload ? localPath : remotePath,
+  destinationPath: upload ? remotePath : localPath,
+  onConflict: onConflict,
+  authorizeLocalDirectory: authorizeLocalDirectory,
+  state: state,
+  resume: resume,
+  scheduleFile: scheduleFile,
+  maxPendingFiles: maxPendingFiles,
+);
+
+/// null 端点表示本机。两端都是远程时，所有路径都使用 POSIX 语义。
+Stream<SftpTransferProgress> copyDirectory({
+  required SshEngineSession? source,
+  required SshEngineSession? destination,
+  SftpPasswordGrant? passwordGrant,
+  bool relayOnly = false,
+  required LocalFileRepository? localFiles,
+  required String sourcePath,
+  required String destinationPath,
+  DirectoryConflictResolver? onConflict,
+  DirectoryAccessRequest? authorizeLocalDirectory,
+  DirectoryTransferState? state,
+  bool resume = false,
+  DirectoryFileScheduler? scheduleFile,
+  int maxPendingFiles = 12,
 }) {
+  assert(source != null || destination != null);
+  assert(localFiles != null || (source != null && destination != null));
   final cancellation = _DirectoryCancellation();
   StreamSubscription<SftpTransferProgress>? subscription;
   var completed = false;
@@ -180,11 +227,13 @@ Stream<SftpTransferProgress> transferDirectory({
     onListen: () {
       subscription =
           _transferDirectory(
-            engine: engine,
+            sourceEngine: source,
+            destination: destination,
+            passwordGrant: passwordGrant,
+            relayOnly: relayOnly,
             localFiles: localFiles,
-            localPath: localPath,
-            remotePath: remotePath,
-            upload: upload,
+            sourcePath: sourcePath,
+            destinationPath: destinationPath,
             onConflict: onConflict,
             authorizeLocalDirectory: authorizeLocalDirectory,
             state: state,
@@ -223,11 +272,13 @@ Stream<SftpTransferProgress> transferDirectory({
 }
 
 Stream<SftpTransferProgress> _transferDirectory({
-  required SshEngineSession engine,
-  required LocalFileRepository localFiles,
-  required String localPath,
-  required String remotePath,
-  required bool upload,
+  required SshEngineSession? sourceEngine,
+  required SshEngineSession? destination,
+  SftpPasswordGrant? passwordGrant,
+  required bool relayOnly,
+  required LocalFileRepository? localFiles,
+  required String sourcePath,
+  required String destinationPath,
   required _DirectoryCancellation cancellation,
   DirectoryConflictResolver? onConflict,
   DirectoryAccessRequest? authorizeLocalDirectory,
@@ -238,13 +289,13 @@ Stream<SftpTransferProgress> _transferDirectory({
 }) async* {
   Future<List<LocalFileEntry>> listLocal(String path) async {
     try {
-      return await cancellation.wait(localFiles.listDirectory(path));
+      return await cancellation.wait(localFiles!.listDirectory(path));
     } on LocalDirectoryAccessDenied {
       if (authorizeLocalDirectory == null ||
           !await cancellation.wait(authorizeLocalDirectory(path))) {
         rethrow;
       }
-      return cancellation.wait(localFiles.listDirectory(path));
+      return cancellation.wait(localFiles!.listDirectory(path));
     }
   }
 
@@ -253,52 +304,59 @@ Stream<SftpTransferProgress> _transferDirectory({
         name == '.' ||
         name == '..' ||
         name.contains('/') ||
-        (!upload && Platform.isWindows && name.contains('\\'))) {
+        (destination == null && Platform.isWindows && name.contains('\\'))) {
       throw const SshEngineException('文件传输路径无效');
     }
   }
 
   String targetNameKey(String name) =>
-      !upload && Platform.isWindows ? name.toLowerCase() : name;
+      destination == null && Platform.isWindows ? name.toLowerCase() : name;
 
-  final root = _Entry(localPath, remotePath);
+  final root = _Entry(sourcePath, destinationPath);
   final directories = <_Entry>[root];
   final pending = Queue<_Entry>()..add(root);
   final files = <_Entry>[];
   var total = 0;
   var transferred = 0;
-  String sourceOf(_Entry entry) => upload ? entry.localPath : entry.remotePath;
+  SftpCopyRoute? lastRoute;
   SftpTransferProgress progress(String path) => SftpTransferProgress(
+    route: lastRoute,
     transferred: transferred,
     total: total,
     currentPath: path,
   );
 
   // 扫描时保持可取消；不把目录自身的文件系统大小计入传输字节。
-  yield progress(sourceOf(root));
+  yield progress(root.sourcePath);
   while (pending.isNotEmpty) {
     final directory = pending.removeFirst();
-    final entries = upload
-        ? await listLocal(directory.localPath)
-        : await cancellation.wait(engine.listDir(directory.remotePath));
+    final entries = sourceEngine == null
+        ? await listLocal(directory.sourcePath)
+        : await cancellation.wait(sourceEngine.listDir(directory.sourcePath));
     for (final entry in entries) {
-      if (upload
+      if (sourceEngine == null
           ? entry.isSymlink && entry.isDir
           : entry.name == '.' || entry.name == '..') {
         continue;
       }
+      if (entry.isSymlink && sourceEngine != null && destination != null) {
+        throw const SshEngineException('服务间传输不支持符号链接');
+      }
       validateName(entry.name);
-      final String targetLocalPath;
+      final _Entry child;
       try {
-        targetLocalPath = localFiles.pathOf(directory.localPath, entry.name);
+        child = _Entry(
+          sourceEngine == null
+              ? localFiles!.pathOf(directory.sourcePath, entry.name)
+              : p.posix.join(directory.sourcePath, entry.name),
+          destination == null
+              ? localFiles!.pathOf(directory.destinationPath, entry.name)
+              : p.posix.join(directory.destinationPath, entry.name),
+          math.max(0, entry.size),
+        );
       } on ArgumentError {
         throw const SshEngineException('文件名包含当前系统不支持的字符');
       }
-      final child = _Entry(
-        targetLocalPath,
-        p.posix.join(directory.remotePath, entry.name),
-        math.max(0, entry.size),
-      );
       if (entry.isDir) {
         directories.add(child);
         pending.add(child);
@@ -311,18 +369,18 @@ Stream<SftpTransferProgress> _transferDirectory({
     yield SftpTransferProgress(
       transferred: 0,
       total: 0,
-      currentPath: sourceOf(root),
+      currentPath: root.sourcePath,
     );
   }
-  yield progress(sourceOf(root));
+  yield progress(root.sourcePath);
 
   final targetDirectories = <String, Map<String, bool>>{};
   Future<Map<String, bool>> targetEntries(String directory) async {
     if (targetDirectories[directory] case final entries?) return entries;
-    final entries = upload
+    final entries = destination != null
         ? {
             for (final entry in await cancellation.wait(
-              engine.listDir(directory),
+              destination.listDir(directory),
             ))
               entry.name: entry.isDir,
           }
@@ -335,25 +393,27 @@ Stream<SftpTransferProgress> _transferDirectory({
   }
 
   for (final directory in directories) {
-    final target = upload ? directory.remotePath : directory.localPath;
-    final parent = upload
+    final target = directory.destinationPath;
+    final parent = destination != null
         ? p.posix.dirname(target)
-        : localFiles.parentOf(target);
-    final name = upload ? p.posix.basename(target) : p.basename(target);
+        : localFiles!.parentOf(target);
+    final name = destination != null
+        ? p.posix.basename(target)
+        : p.basename(target);
     final nameKey = targetNameKey(name);
     final entries = await targetEntries(parent);
-    yield progress(sourceOf(directory));
+    yield progress(directory.sourcePath);
     if (entries.containsKey(nameKey)) {
       if (!entries[nameKey]!) {
         throw const SshEngineException('目标文件与目录类型不一致');
       }
     } else {
-      if (upload) {
-        await cancellation.writeDirectory(() => engine.createDir(target));
+      if (destination != null) {
+        await cancellation.writeDirectory(() => destination.createDir(target));
       } else {
         try {
           await cancellation.writeDirectory(
-            () => localFiles.createDirectory(target),
+            () => localFiles!.createDirectory(target),
           );
         } on LocalDirectoryAccessDenied catch (error) {
           if (cancellation.cancelled) throw const DirectoryTransferCancelled();
@@ -362,14 +422,14 @@ Stream<SftpTransferProgress> _transferDirectory({
             rethrow;
           }
           await cancellation.writeDirectory(
-            () => localFiles.createDirectory(target),
+            () => localFiles!.createDirectory(target),
           );
         }
       }
       state?._hasCopiedEntries = true;
       entries[nameKey] = true;
     }
-    yield progress(sourceOf(directory));
+    yield progress(directory.sourcePath);
   }
 
   Stream<SftpTransferProgress> runFiles() {
@@ -401,10 +461,12 @@ Stream<SftpTransferProgress> _transferDirectory({
         schedule(() {
           state?._started.add(target);
           return openSftpFile(
-            engine: engine,
-            localPath: file.localPath,
-            remotePath: file.remotePath,
-            upload: upload,
+            source: sourceEngine,
+            destination: destination,
+            passwordGrant: passwordGrant,
+            relayOnly: relayOnly,
+            sourcePath: file.sourcePath,
+            destinationPath: file.destinationPath,
             resume: resumeFile,
           );
         }),
@@ -417,6 +479,7 @@ Stream<SftpTransferProgress> _transferDirectory({
         while (await current.moveNext()) {
           cancellation.check();
           final event = current.current;
+          lastRoute = event.route ?? lastRoute;
           if (event.verifying) {
             output.add(
               SftpTransferProgress(
@@ -464,12 +527,14 @@ Stream<SftpTransferProgress> _transferDirectory({
       try {
         for (final file in files) {
           cancellation.check();
-          final source = sourceOf(file);
-          final target = upload ? file.remotePath : file.localPath;
-          final parent = upload
+          final source = file.sourcePath;
+          final target = file.destinationPath;
+          final parent = destination != null
               ? p.posix.dirname(target)
-              : localFiles.parentOf(target);
-          final name = upload ? p.posix.basename(target) : p.basename(target);
+              : localFiles!.parentOf(target);
+          final name = destination != null
+              ? p.posix.basename(target)
+              : p.basename(target);
           final nameKey = targetNameKey(name);
           final entries = await targetEntries(parent);
           cancellation.check();

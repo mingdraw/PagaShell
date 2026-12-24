@@ -32,6 +32,42 @@ rust.TransferProgress progress(
 );
 
 void main() {
+  test('预连接观察隐藏登记消息，直连断开时更新中转，结束不误报传输失败', () async {
+    final routes = rustCopyRouteStream(
+      open: () => Stream.fromIterable([
+        null,
+        rust.SftpCopyRoute.directPull,
+        rust.SftpCopyRoute.relayInterrupted,
+      ]),
+      cancel: () async => fail('已结束的观察不应再次取消'),
+    );
+    expect(await routes.toList(), [
+      SftpCopyRoute.directPull,
+      SftpCopyRoute.relayInterrupted,
+    ]);
+  });
+
+  test('服务切换发生在登记前，登记后释放原生观察，不接收迟到的状态', () async {
+    final input = StreamController<rust.SftpCopyRoute?>();
+    var cancelled = false;
+    final events = <SftpCopyRoute>[];
+    final sub = rustCopyRouteStream(
+      open: () => input.stream,
+      cancel: () async {
+        cancelled = true;
+      },
+    ).listen(events.add);
+    final stopping = sub.cancel();
+    expect(cancelled, isFalse);
+    input.add(null);
+    input.add(rust.SftpCopyRoute.directPush);
+    await stopping;
+    expect(cancelled, isTrue);
+    expect(events, isEmpty);
+    expect(input.hasListener, isFalse);
+    await input.close();
+  });
+
   test('校验断点与传输使用独立进度，校验结束不等于写入完成', () async {
     final result = rustTransferStream(
       Stream.value(progress(20, 20, verifying: true, completed: true)),
@@ -130,6 +166,48 @@ void main() {
     await sub.cancel();
     await input.close();
     expect(cancellations, 1);
+  });
+
+  test('服务间复制刚启动就取消，等待 Rust 登记任务再发出取消', () async {
+    final input = StreamController<rust.TransferProgress>();
+    var cancellations = 0;
+    final observed = <Object>[];
+    final sub = rustTransferStream(
+      input.stream,
+      waitForRegistration: true,
+      cancel: () async {
+        cancellations++;
+      },
+    ).listen(observed.add, onError: observed.add);
+    final stopping = sub.cancel();
+    await Future<void>.delayed(Duration.zero);
+    expect(cancellations, 0);
+    expect(input.hasListener, isTrue);
+    input.add(progress(0, 0));
+    await stopping;
+    expect(cancellations, 1);
+    expect(input.hasListener, isFalse);
+    expect(observed, isEmpty);
+    await input.close();
+  });
+
+  test('服务间传输隐藏登记消息，仍能确认空文件且启动失败不会卡住取消', () async {
+    final empty = await rustTransferStream(
+      Stream.fromIterable([progress(0, 0), progress(0, 0, completed: true)]),
+      waitForRegistration: true,
+      cancel: () async {},
+    ).toList();
+    expect(empty.single.total, 0);
+    final input = StreamController<rust.TransferProgress>();
+    final sub = rustTransferStream(
+      input.stream,
+      waitForRegistration: true,
+      cancel: () async {},
+    ).listen((_) {});
+    final stopping = sub.cancel();
+    input.addError(AnyhowException('连接已断开'));
+    await stopping;
+    await input.close();
   });
 
   test('取消等待原生确认期间保持进度端口打开并丢弃迟到的事件', () async {

@@ -178,6 +178,57 @@ abstract interface class ResumableSftpSession {
   );
 }
 
+/// 服务间复制的实际数据路径，直连的发起方向不改变文件的复制方向。
+enum SftpCopyRoute {
+  directPush,
+  directPull,
+  relayUnsupported,
+  relayUnreachable,
+  relayInterrupted,
+  relayManual;
+
+  bool get direct => this == directPush || this == directPull;
+}
+
+/// 单批复制的单向授权。只绑定当前两条连接，不保留登录秘密或延长会话寿命。
+final class SftpPasswordGrant {
+  SftpPasswordGrant({
+    required SshEngineSession owner,
+    required SshEngineSession recipient,
+  }) : _owner = WeakReference(owner),
+       _recipient = WeakReference(recipient);
+
+  final WeakReference<SshEngineSession> _owner;
+  final WeakReference<SshEngineSession> _recipient;
+
+  bool permits(SshEngineSession owner, SshEngineSession recipient) =>
+      !identical(owner, recipient) &&
+      identical(_owner.target, owner) &&
+      identical(_recipient.target, recipient);
+}
+
+abstract interface class RemoteCopySession {
+  /// 仅可显式授权的密码登录返回实际用户名。私钥口令不参与密码传递。
+  String? get passwordUsername;
+
+  /// 两栏建立后主动登录。方向相对于当前会话，后续断线会通知观察者。
+  /// 取消观察不打断正在复制的文件，闲置或任一 SSH 会话关闭时释放直连。
+  Stream<SftpCopyRoute> prepareCopyTo(
+    SshEngineSession destination, {
+    bool refresh = false,
+  });
+
+  /// 复用两条已验证的连接，取消订阅时等待写入端收尾。
+  Stream<SftpTransferProgress> copyTo(
+    SshEngineSession destination,
+    String sourcePath,
+    String destinationPath, {
+    required bool resume,
+    bool relayOnly = false,
+    SftpPasswordGrant? passwordGrant,
+  });
+}
+
 /// POSIX mode changes via SFTP SETSTAT, for a single file or directory.
 abstract interface class SftpPermissionsSource {
   Future<void> changeMode(String path, int mode);
@@ -210,10 +261,12 @@ class SftpTransferProgress {
     required this.total,
     this.currentPath,
     this.verifying = false,
+    this.route,
   });
 
   /// 校验事件的 transferred / total 为已核对字节 / 断点，不能累加到传输进度。
   final bool verifying;
+  final SftpCopyRoute? route;
   final int transferred;
 
   /// 总字节数；0 表示大小未知。

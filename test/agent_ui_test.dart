@@ -1646,8 +1646,12 @@ ss -lntp
       final projectsButtonBounds = tester.getRect(
         find.byKey(const ValueKey('open-code-projects')),
       );
+      final transferButtonBounds = tester.getRect(
+        find.byKey(const ValueKey('open-file-transfer')),
+      );
       expect(agentButtonBounds.right, projectsButtonBounds.left);
-      expect(projectsButtonBounds.right, settingsButtonBounds.left);
+      expect(projectsButtonBounds.right, transferButtonBounds.left);
+      expect(transferButtonBounds.right, settingsButtonBounds.left);
       expect(
         settingsButtonBounds.right,
         windowButtons?.left ??
@@ -1676,6 +1680,10 @@ ss -lntp
       expect(tester.getRect(panel).top, AppTheme.windowHeaderHeight);
       final collapse = find.byKey(const ValueKey('agent-toggle'));
       expect(tester.getRect(collapse), agentButtonBounds);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('open-file-transfer'))),
+        transferButtonBounds,
+      );
       expect(
         find.descendant(of: collapse, matching: findAppIcon(AppIcons.bot)),
         findsOneWidget,

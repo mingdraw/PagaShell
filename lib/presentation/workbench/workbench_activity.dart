@@ -434,24 +434,25 @@ class _EmptyActivity extends StatelessWidget {
 
 extension on Session {
   String get activityType => switch (kind) {
-    SessionKind.fileTransfer => 'SFTP',
+    SessionKind.fileTransfer => isFileWorkspace ? kindLabel : 'SFTP',
     SessionKind.localTerminal => '本地工作区'.tr,
     SessionKind.terminal || SessionKind.remoteDesktop => host.serviceType.label,
     _ => kindLabel,
   };
 
-  String get activityStatus => isLocalShell && phase == SessionPhase.ready
+  String get activityStatus =>
+      (isLocalShell || isFileWorkspace) && phase == SessionPhase.ready
       ? '运行中'.tr
       : phase.labelFor(kind);
 
   bool matches(List<String> terms) {
     if (terms.isEmpty) return true;
     final text = [
-      title,
+      isFileWorkspace ? fileTransferTitle : title,
       kindLabel,
       activityType,
       activityStatus,
-      if (!isLocalShell) '${host.searchText} ${host.port}',
+      if (!isLocalShell && !isFileWorkspace) '${host.searchText} ${host.port}',
     ].join(' ').toLowerCase();
     return terms.every(text.contains);
   }
@@ -479,7 +480,7 @@ class _SessionRow extends StatelessWidget {
         controller.tabForSession(session.id)?.sessionIds.toList() ?? [];
     final details = [
       session.activityType,
-      if (!session.isLocalShell) session.endpoint,
+      if (!session.isLocalShell && !session.isFileWorkspace) session.endpoint,
       if (panes.length > 1)
         '窗格 @index/@total'.trParams({
           'index': '${panes.indexOf(session.id) + 1}',
@@ -529,7 +530,11 @@ class _SessionRow extends StatelessWidget {
                         spacing: 2,
                         children: [
                           Text(
-                            session.isLocalShell ? '本地终端'.tr : session.title,
+                            session.isLocalShell
+                                ? '本地终端'.tr
+                                : session.isFileWorkspace
+                                ? session.fileTransferTitle
+                                : session.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(

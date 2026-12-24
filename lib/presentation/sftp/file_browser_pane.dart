@@ -24,6 +24,7 @@ import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 import 'file_path_breadcrumb.dart';
 
+/// 固定表示左、右栏。左栏可以从本机切换到另一台 SSH 服务。
 enum FileBrowserSide { local, remote }
 
 enum _FileSortField { name, size, modified }
@@ -94,6 +95,8 @@ class _FileSelection extends UnmodifiableListView<FileEntry> {
 class FileTransferDrag {
   const FileTransferDrag({
     required this.sessionId,
+    this.peerId,
+    this.rightId,
     required this.source,
     required this.path,
     required this.name,
@@ -102,6 +105,8 @@ class FileTransferDrag {
   });
 
   final String sessionId;
+  final String? peerId;
+  final String? rightId;
   final FileBrowserSide source;
   final String path;
   final String name;
@@ -116,6 +121,14 @@ class FileTransferDrag {
 class FileBrowserPane extends StatefulWidget {
   const FileBrowserPane({
     required this.sessionId,
+    this.peerId,
+    this.rightId,
+    this.serviceName,
+    this.transferService,
+    this.transferEnabled = true,
+    this.endpointSelector,
+    this.onPasswordGrant,
+    this.passwordGranted = false,
     required this.side,
     required this.cwd,
     required this.entries,
@@ -150,6 +163,13 @@ class FileBrowserPane extends StatefulWidget {
   });
 
   final String sessionId;
+  final String? peerId;
+  final String? rightId;
+  final String? serviceName;
+  final String? transferService;
+  final Widget? endpointSelector;
+  final VoidCallback? onPasswordGrant;
+  final bool passwordGranted;
   final FileBrowserSide side;
   final String cwd;
   final List<FileBrowserEntry> entries;
@@ -160,6 +180,7 @@ class FileBrowserPane extends StatefulWidget {
   final VoidCallback onRefresh;
   final VoidCallback? onDismissError;
   final ValueChanged<FileBrowserEntry> onOpen;
+  final bool transferEnabled;
   final ValueChanged<List<FileBrowserEntry>> onTransfer;
   final void Function(FileTransferDrag data, String directory) onDrop;
   final VoidCallback? onUp;
@@ -211,7 +232,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   int? _collapseSelectionPointer;
   String? _externalHoverPath;
   final _fileListDropKey = GlobalKey();
-  (String, FileBrowserSide, bool, bool, bool, String?)? _listLayout;
+  (String, FileBrowserSide, bool, bool, bool, String?, String?, String?)?
+  _listLayout;
   late Widget _listView;
   int? _selectionPointer;
   Offset? _selectionOrigin;
@@ -227,12 +249,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
 
   String get sessionId => widget.sessionId;
   FileBrowserSide get side => widget.side;
+  bool get _remote => side == FileBrowserSide.remote || widget.peerId != null;
+  String? get _copyLabel => widget.transferService == null
+      ? null
+      : '传输到 @service'.trParams({'service': widget.transferService!});
   String get cwd => widget.cwd;
   bool get loading => widget.loading;
   String? get error => widget.error;
   VoidCallback get onRefresh => widget.onRefresh;
   ValueChanged<FileBrowserEntry> get onOpen => widget.onOpen;
-  ValueChanged<List<FileBrowserEntry>> get onTransfer => widget.onTransfer;
+  ValueChanged<List<FileBrowserEntry>>? get onTransfer =>
+      widget.transferEnabled ? widget.onTransfer : null;
   void Function(FileTransferDrag, String) get onDrop => widget.onDrop;
   VoidCallback? get onBrowse => widget.onBrowse;
   VoidCallback? get onAuthorize => widget.onAuthorize;
@@ -901,7 +928,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       if (entry.isDir) {
         onOpen(entry);
       } else {
-        onTransfer([entry]);
+        onTransfer?.call([entry]);
       }
     } else if (key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.arrowUp ||
@@ -956,10 +983,13 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   }
 
   bool _accepts(FileTransferDrag data) =>
+      onTransfer != null &&
       !loading &&
       error == null &&
       cwd.isNotEmpty &&
       data.sessionId == sessionId &&
+      data.peerId == widget.peerId &&
+      data.rightId == widget.rightId &&
       data.source != side;
 
   bool _acceptsDirectory(FileTransferDrag data, FileBrowserEntry directory) {
@@ -968,10 +998,12 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         loading ||
         error != null ||
         data.sessionId != sessionId ||
+        data.peerId != widget.peerId ||
+        data.rightId != widget.rightId ||
         data.source != side) {
       return false;
     }
-    final paths = side == FileBrowserSide.remote ? p.posix : p.context;
+    final paths = _remote ? p.posix : p.context;
     return data.files.every(
       (entry) =>
           !paths.equals(entry.path, directory.path) &&
@@ -1007,6 +1039,18 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     final local = side == FileBrowserSide.local;
     final canTransfer = !loading && error == null;
     return [
+      if (widget.onPasswordGrant != null)
+        _FileToolbarAction(
+          'password-grant',
+          widget.passwordGranted
+              ? '撤销下一批传输的密码授权'.tr
+              : '允许向「@name」传递本服务的登录密码'.trParams({
+                  'name': widget.transferService!,
+                }),
+          widget.passwordGranted ? AppIcons.shieldAlert : AppIcons.shieldKey,
+          widget.onPasswordGrant,
+          active: widget.passwordGranted,
+        ),
       if (widget.onUploadDirectory != null)
         _FileToolbarAction(
           'upload-directory',
@@ -1036,14 +1080,17 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           _canMkdir ? onMkdir : null,
         ),
       _FileToolbarAction('refresh', '刷新'.tr, AppIcons.refreshCw, onRefresh),
-      _FileToolbarAction(
-        'transfer-selected',
-        (local ? '上传所选文件' : '下载所选文件').tr,
-        local ? AppIcons.upload : AppIcons.download,
-        canTransfer && _selected.isNotEmpty
-            ? () => onTransfer(_selected)
-            : null,
-      ),
+      if (onTransfer case final transfer?)
+        _FileToolbarAction(
+          'transfer-selected',
+          _copyLabel ?? (local ? '上传所选文件' : '下载所选文件').tr,
+          widget.peerId != null
+              ? (local ? AppIcons.arrowRight : AppIcons.arrowLeft)
+              : (local ? AppIcons.upload : AppIcons.download),
+          canTransfer && _selected.isNotEmpty
+              ? () => transfer(_selected)
+              : null,
+        ),
       _FileToolbarAction(
         'filter-toggle',
         '筛选当前目录'.tr,
@@ -1074,8 +1121,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     final colors = theme.colorScheme;
     final iconColor = colors.mutedForeground;
     final disabledIconColor = iconColor.withValues(alpha: 0.55);
-    final local = side == FileBrowserSide.local;
-    final title = (local ? '本地文件' : '远程文件').tr;
+    final local = !_remote;
+    final title = widget.serviceName ?? (local ? '本地文件' : '远程文件').tr;
     const titleStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.w600);
     final hiddenLabel = '隐藏文件'.tr;
     final hiddenStyle = TextStyle(fontSize: 11, color: colors.mutedForeground);
@@ -1084,7 +1131,12 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     return SizedBox(
       height: AppTheme.fileBrowserToolbarRowHeight,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+        padding: EdgeInsets.only(
+          left: widget.endpointSelector == null
+              ? 12
+              : 12 - AppTheme.fileEndpointInset,
+          right: 12,
+        ),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
@@ -1096,12 +1148,22 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                 ? AppTheme.fileToolbarCompactButtonSize
                 : AppTheme.fileToolbarButtonSize;
             final switchWidth = 36 * theme.scaling;
-            final badgeWidth = AppTheme.fileToolbarBadgeWidth * theme.scaling;
-            final showTitleIcon = width >= 120;
-            final gap = showTitleIcon ? 8.0 : 4.0;
+            final selectable = widget.endpointSelector != null;
+            final showTitleIcon = !selectable && width >= 120;
+            final gap = width >= 120 ? 8.0 : 4.0;
             const titleIconSize = 15.0;
             final reservedWidth =
-                _toolbarTextWidth(context, title, titleStyle) +
+                min(
+                  _toolbarTextWidth(context, title, titleStyle) +
+                      (selectable ? 48 : 0),
+                  selectable ? 164.0 : 140.0,
+                ) +
+                (selectable &&
+                        widget.peerId != null &&
+                        side == FileBrowserSide.local &&
+                        onTransfer != null
+                    ? AppTheme.fileRouteWidth
+                    : 0) +
                 gap +
                 (showTitleIcon ? titleIconSize + gap : 0) +
                 (showHiddenChanged != null ? switchWidth + gap : 0);
@@ -1117,10 +1179,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                 _toolbarTextWidth(context, hiddenLabel, hiddenStyle) + gap;
             final showHiddenLabel =
                 showHiddenChanged != null && detailWidth >= hiddenLabelWidth;
-            final showBadge =
-                !local &&
-                detailWidth - (showHiddenLabel ? hiddenLabelWidth : 0) >=
-                    badgeWidth + gap;
             return Row(
               children: [
                 if (showTitleIcon) ...[
@@ -1132,12 +1190,14 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                   SizedBox(width: gap),
                 ],
                 Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: titleStyle,
-                  ),
+                  child:
+                      widget.endpointSelector ??
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: titleStyle,
+                      ),
                 ),
                 SizedBox(width: gap),
                 for (final action in actions.take(directCount))
@@ -1153,6 +1213,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                         size: 16,
                         color: action.onPressed == null
                             ? disabledIconColor
+                            : action.id == 'password-grant' && action.active
+                            ? colors.destructive
                             : action.active
                             ? colors.foreground
                             : iconColor,
@@ -1186,16 +1248,6 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                       onSelected: (action) => action.onPressed?.call(),
                     ),
                   ),
-                if (showBadge) ...[
-                  SizedBox(width: gap),
-                  SizedBox(
-                    width: badgeWidth,
-                    child: const FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: shadcn.OutlineBadge(child: Text('SFTP')),
-                    ),
-                  ),
-                ],
                 if (showHiddenChanged != null) ...[
                   SizedBox(width: gap),
                   if (showHiddenLabel) ...[
@@ -1289,7 +1341,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       return Row(
         spacing: 4,
         children: [
-          if (side == FileBrowserSide.local && widget.roots.length > 1)
+          if (!_remote && widget.roots.length > 1)
             AppMenuButton<String>(
               key: const ValueKey('sftp-local-drive-switcher'),
               items: [for (final root in widget.roots) (root, root)],
@@ -1316,7 +1368,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           Expanded(
             child: FilePathBreadcrumb(
               path: cwd,
-              remote: side == FileBrowserSide.remote,
+              remote: _remote,
               onNavigate: loading ? null : _navigateFromPathBar,
               onTapEmpty: loading || cwd.isEmpty ? null : _startPathEdit,
             ),
@@ -1365,6 +1417,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       showModified,
       error != null,
       _externalHoverPath,
+      widget.peerId,
+      widget.rightId,
     );
     if (_listLayout != layout) {
       _listLayout = layout;
@@ -1854,10 +1908,11 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           entry.permissions != null &&
           widget.onEditPermissions != null)
         ('permissions', '权限设置…'.tr),
-      (
-        side == FileBrowserSide.local ? 'upload' : 'download',
-        (side == FileBrowserSide.local ? '上传' : '下载').tr,
-      ),
+      if (onTransfer != null)
+        (
+          side == FileBrowserSide.local ? 'upload' : 'download',
+          _copyLabel ?? (side == FileBrowserSide.local ? '上传' : '下载').tr,
+        ),
       if (!multi && onRename != null) ('rename', '重命名'.tr),
       ('copy-path', '复制路径'.tr),
       if (!multi) ('copy-name', '复制名称'.tr),
@@ -1873,7 +1928,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           widget.onEditPermissions?.call(entry);
         case 'upload':
         case 'download':
-          onTransfer(targets);
+          onTransfer?.call(targets);
         case 'rename':
           onRename?.call(entry);
         case 'copy-path':
@@ -1955,7 +2010,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
             } else if (entry.isDir) {
               onOpen(entry);
             } else {
-              onTransfer([entry]);
+              onTransfer?.call([entry]);
             }
           },
           child: AppSurfaceAction(
@@ -2086,6 +2141,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           onDragStarted: () => _collapseSelectionPointer = null,
           data: FileTransferDrag(
             sessionId: sessionId,
+            peerId: widget.peerId,
+            rightId: widget.rightId,
             source: side,
             path: entry.path,
             name: entry.name,

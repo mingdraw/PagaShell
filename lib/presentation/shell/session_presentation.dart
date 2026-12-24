@@ -15,6 +15,15 @@ import '../components/app_text_badge.dart';
 import '../theme/app_theme.dart';
 
 extension SessionPresentation on Session {
+  String get fileTransferTitle {
+    final ends = fileEndpoints;
+    if (ends == null) return title;
+    final left = ends.local ? '本机'.tr : ends.left?.name;
+    final right = ends.right?.name;
+    if (left != null && right != null) return '$left ↔ $right';
+    return left ?? right ?? kindLabel;
+  }
+
   WorkspaceCenter? get center => switch (id) {
     SessionController.globalPortForwardSessionId => WorkspaceCenter.forward,
     SessionController.globalX11SessionId => WorkspaceCenter.x11,

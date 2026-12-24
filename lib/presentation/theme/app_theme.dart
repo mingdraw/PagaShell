@@ -395,7 +395,12 @@ abstract final class AppTheme {
   static const double fileToolbarButtonSize = 28;
   static const double fileToolbarCompactButtonSize = 22;
   static const double filePathRecentLabelMinWidth = 220;
-  static const double fileToolbarBadgeWidth = 40;
+  static const double fileEndpointHeight = 26;
+  static const double fileEndpointInset = 6;
+  static const double fileRouteWidth = 76;
+  static Color fileToolbarHover(BuildContext context) =>
+      shadcn.Theme.of(context).colorScheme.foreground
+          .withValues(alpha: _isDark(context) ? .09 : .065);
   static const double fileBrowserMinHeight = 180;
   static const double fileSelectionGutter = 8;
   static const double fileSelectionDragThreshold = 4;

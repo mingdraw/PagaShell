@@ -11,13 +11,39 @@ import '../../domain/ssh/ssh_engine.dart';
 import 'directory_transfer.dart';
 import 'transfer_limiter.dart';
 
-enum TransferKind { upload, download }
+enum TransferKind { upload, download, remoteCopy }
+
+/// 可切换的右栏需要按任务保留服务身份，标签 ID 只用于任务分组和关闭。
+typedef TransferService = ({String id, String name});
+
+/// 服务切换后，队列仍然持有入队时的两端和方向。
+class RemoteCopy {
+  const RemoteCopy({
+    required this.peerId,
+    required this.peerName,
+    required this.ownerName,
+    required this.peerPath,
+    required this.fromPeer,
+    this.relayOnly = false,
+  });
+
+  final String peerId;
+  final String peerName;
+  final String ownerName;
+  final String peerPath;
+  final bool fromPeer;
+  final bool relayOnly;
+  String get peerScope => TransferController.serviceScope(peerId);
+  String get sourceName => fromPeer ? peerName : ownerName;
+  String get destinationName => fromPeer ? ownerName : peerName;
+}
 
 /// 移动和编辑检查传输两端。本地文件跨会话共享，远程路径按会话隔离。
-/// 上传、下载和重试只检查相同接收端、同一方向的目标。
+/// 上传和服务间复制共用远程接收端索引。
 enum TransferPath {
   local(true),
   remote(false),
+  _peer(false),
   uploadTarget(false, TransferKind.upload),
   downloadTarget(true, TransferKind.download);
 
@@ -26,7 +52,24 @@ enum TransferPath {
   final TransferKind? _kind;
 
   String? _scope(String id) => _local ? null : id;
-  String _path(TransferTask task) => _local ? task.localPath : task.remotePath;
+  bool _includes(TransferTask task) => switch (this) {
+    local => task.copy == null,
+    _peer => task.copy != null,
+    uploadTarget => task.kind != TransferKind.download,
+    _ => _kind == null || task.kind == _kind,
+  };
+  String? _taskScope(TransferTask task) => switch (this) {
+    local || downloadTarget => null,
+    _peer => task.copy!.peerScope,
+    uploadTarget => task.destinationScope,
+    remote => task.remoteScope,
+  };
+  String _path(TransferTask task) => switch (this) {
+    local || downloadTarget => task.localPath,
+    _peer => task.copy!.peerPath,
+    uploadTarget => task.destinationPath,
+    remote => task.remotePath,
+  };
   p.Context _style(TransferTask task) => switch (this) {
     local => p.context,
     downloadTarget => task._paths,
@@ -52,7 +95,7 @@ class _PathIndex {
     late List<TransferTask> siblings;
     for (var i = max(added, group) - 1; i >= 0; i--) {
       final task = tasks[i];
-      if (side._kind != null && task.kind != side._kind) continue;
+      if (!side._includes(task)) continue;
       // 失败任务可重试，完成或取消的任务不会再启动。
       if (task.status.value.finished && task._retrying?.value != true) continue;
       final path = side._path(task);
@@ -60,7 +103,7 @@ class _PathIndex {
         if (i < added) unindexed.add(task);
         continue;
       }
-      final scope = side._scope(task.sessionId);
+      final scope = side._taskScope(task);
       final paths = side._style(task);
       if (i < added) {
         (exact[(scope, paths.hash(path))] ??= []).add(task);
@@ -122,9 +165,18 @@ typedef TransferSourceAccess = Future<Future<void> Function()> Function();
 typedef _FileTarget = ({String? remoteSession, String path});
 
 class _TransferRequest {
-  _TransferRequest(this.task, this.engine, this.acquireSource, this.directory);
+  _TransferRequest(
+    this.task,
+    this.engine,
+    this.acquireSource,
+    this.directory,
+    this.peer,
+  );
   final TransferTask task;
   SshEngineSession engine;
+  SshEngineSession? peer;
+  SshEngineSession? get source => task.toRight ? peer : engine;
+  SshEngineSession? get destination => task.toRight ? engine : peer;
   final TransferSourceAccess? acquireSource;
   final ({
     DirectoryTransferState state,
@@ -149,9 +201,15 @@ class TransferTask {
     required this.kind,
     required this.fileName,
     required this.remotePath,
-    required this.localPath,
+    this.localPath = '',
+    this.copy,
+    this.rightService,
+    String? remoteScope,
     this.isDirectory = false,
-  });
+  }) : remoteScope = rightService == null
+           ? remoteScope ?? sessionId
+           : TransferController.serviceScope(rightService.id),
+       assert((kind == TransferKind.remoteCopy) == (copy != null));
 
   final String id;
   final String sessionId;
@@ -159,12 +217,21 @@ class TransferTask {
   final String fileName;
   final String remotePath;
   final String localPath;
+  final RemoteCopy? copy;
+  final TransferService? rightService;
+  final String remoteScope;
+  bool get toRight => copy?.fromPeer ?? kind == TransferKind.upload;
+  String get sourcePath => toRight ? copy?.peerPath ?? localPath : remotePath;
+  String get destinationPath =>
+      toRight ? remotePath : copy?.peerPath ?? localPath;
+  String? get destinationScope => toRight ? remoteScope : copy?.peerScope;
+  String? get sourceScope => toRight ? copy?.peerScope : remoteScope;
+  late final Rxn<SftpCopyRoute> route = Rxn<SftpCopyRoute>();
   final bool isDirectory;
   final Rx<TransferStatus> status = TransferStatus.running.obs;
 
   // 排队期间可能只显示计数，等到传输开始或展开任务行再分配各字段的通知流。
-  late final RxString currentPath =
-      (kind == TransferKind.upload ? localPath : remotePath).obs;
+  late final RxString currentPath = sourcePath.obs;
   late final RxInt transferred = 0.obs;
   late final RxInt total = 0.obs;
   RxDouble? _bytesPerSecond;
@@ -197,13 +264,10 @@ class TransferTask {
   late final _FileTarget? _target = isDirectory ? null : _fileTarget();
 
   _FileTarget _fileTarget() {
-    final upload = kind == TransferKind.upload;
     final paths = _paths;
-    final path = paths.normalize(
-      paths.absolute(upload ? remotePath : localPath),
-    );
+    final path = paths.normalize(paths.absolute(destinationPath));
     return (
-      remoteSession: upload ? sessionId : null,
+      remoteSession: destinationScope,
       path: paths == p.windows ? path.toLowerCase() : path,
     );
   }
@@ -323,6 +387,7 @@ class TransferController extends GetxController {
         _groups.clear();
         _files.clear();
         _directories.clear();
+        _hasCopies = false;
         rows.reversed.forEach(_record);
       }
     });
@@ -364,7 +429,11 @@ class TransferController extends GetxController {
   final Map<String, Future<void>> _cleanup = {};
   final Map<String, Object> _retryAttempts = {};
   final Set<String> _disconnectedSessions = {};
+  final _disconnectedPeers = <(String, String)>{};
   final Map<String, TransferLimiter> _limiters = {};
+  final _serviceScopes = <String, String>{};
+  final _peerLimiters = <String, TransferLimiter>{};
+  bool _hasCopies = false;
   final Map<String, Completer<void>> _pendingInitialAccess = {};
   final Map<String, _TransferAcquisition> _acquiring = {};
   final Set<String> _closingSessions = {};
@@ -375,6 +444,13 @@ class TransferController extends GetxController {
     sessionId,
     () => TransferLimiter(maxConcurrentFiles),
   );
+
+  static String serviceScope(String hostId) => 'ssh:$hostId';
+
+  /// 同一保存服务可能同时出现在自己的右栏和其他标签的左栏。
+  void registerService(String sessionId, String hostId) {
+    _serviceScopes[sessionId] = serviceScope(hostId);
+  }
 
   // 先读取响应式列表，空历史也能订阅首项。关闭控制器后分组已清空，
   // 尚在进行的连接清理仍以实际列表为准。
@@ -387,6 +463,7 @@ class TransferController extends GetxController {
       : [];
 
   void _record(TransferTask task) {
+    _hasCopies |= task.copy != null;
     (_groups[task.sessionId] ??= _TransferGroup()).add(task);
     if (task._target case final target?) {
       _files[target] = task;
@@ -428,6 +505,7 @@ class TransferController extends GetxController {
   }
 
   void _onProgress(TransferTask task, SftpTransferProgress progress) {
+    if (progress.route case final route?) task.route.value = route;
     if (progress.currentPath case final path?) task.currentPath.value = path;
     // Rust 已对校验事件节流，不能让它们覆盖待提交的传输进度或参与测速。
     if (progress.verifying) {
@@ -488,6 +566,7 @@ class TransferController extends GetxController {
 
   TransferTask startDownload({
     required String sessionId,
+    TransferService? rightService,
     required SshEngineSession engineSession,
     required String remotePath,
     required String localPath,
@@ -497,6 +576,7 @@ class TransferController extends GetxController {
     DirectoryAccessRequest? authorizeLocalDirectory,
   }) => _start(
     sessionId: sessionId,
+    rightService: rightService,
     engineSession: engineSession,
     kind: TransferKind.download,
     remotePath: remotePath,
@@ -509,6 +589,7 @@ class TransferController extends GetxController {
 
   TransferTask startUpload({
     required String sessionId,
+    TransferService? rightService,
     required SshEngineSession engineSession,
     required String localPath,
     required String remotePath,
@@ -520,6 +601,7 @@ class TransferController extends GetxController {
     DirectoryAccessRequest? authorizeLocalDirectory,
   }) => _start(
     sessionId: sessionId,
+    rightService: rightService,
     engineSession: engineSession,
     kind: TransferKind.upload,
     localPath: localPath,
@@ -532,11 +614,38 @@ class TransferController extends GetxController {
     authorizeLocalDirectory: authorizeLocalDirectory,
   );
 
+  TransferTask startRemoteCopy({
+    required String sessionId,
+    TransferService? rightService,
+    required SshEngineSession engineSession,
+    required SshEngineSession peerSession,
+    required RemoteCopy copy,
+    SftpPasswordGrant? passwordGrant,
+    required String remotePath,
+    bool isDirectory = false,
+    DirectoryConflictResolver? onConflict,
+  }) => _start(
+    sessionId: sessionId,
+    rightService: rightService,
+    engineSession: engineSession,
+    peerSession: peerSession,
+    kind: TransferKind.remoteCopy,
+    copy: copy,
+    passwordGrant: copy.relayOnly ? null : passwordGrant,
+    remotePath: remotePath,
+    isDirectory: isDirectory,
+    onConflict: onConflict,
+  );
+
   TransferTask _start({
     required String sessionId,
+    required TransferService? rightService,
     required SshEngineSession engineSession,
     required TransferKind kind,
-    required String localPath,
+    String localPath = '',
+    RemoteCopy? copy,
+    SshEngineSession? peerSession,
+    SftpPasswordGrant? passwordGrant,
     required String remotePath,
     required bool isDirectory,
     LocalFileRepository? localFiles,
@@ -545,12 +654,16 @@ class TransferController extends GetxController {
     Future<void> Function()? releaseSource,
     TransferSourceAccess? acquireSource,
   }) {
-    final upload = kind == TransferKind.upload;
     final task = TransferTask(
       id: 'tx-${_nextId++}',
       sessionId: sessionId,
       kind: kind,
-      fileName: _baseName(upload ? localPath : remotePath),
+      fileName: copy != null
+          ? p.posix.basename(copy.fromPeer ? copy.peerPath : remotePath)
+          : _baseName(kind == TransferKind.upload ? localPath : remotePath),
+      copy: copy,
+      rightService: rightService,
+      remoteScope: _serviceScopes[sessionId],
       remotePath: remotePath,
       localPath: localPath,
       isDirectory: isDirectory,
@@ -567,6 +680,7 @@ class TransferController extends GetxController {
               authorize: authorizeLocalDirectory,
             )
           : null,
+      peerSession,
     );
     final target = task._target;
     final previous = _files[target];
@@ -600,9 +714,9 @@ class TransferController extends GetxController {
     _tasks.prepend(task, previous);
     if (!_stops.containsKey(task.id)) return task;
     if (closing == null) {
-      _launch(request, resume: false);
+      _launch(request, resume: false, grant: passwordGrant);
     } else {
-      unawaited(_launchAfterClose(request, closing));
+      unawaited(_launchAfterClose(request, closing, passwordGrant));
     }
     return task;
   }
@@ -611,6 +725,7 @@ class TransferController extends GetxController {
   Future<void> _launchAfterClose(
     _TransferRequest request,
     Future<void> closing,
+    SftpPasswordGrant? grant,
   ) async {
     final task = request.task;
     Future<void> stop() => closing;
@@ -627,7 +742,7 @@ class TransferController extends GetxController {
     }
     if (_stops[task.id] != stop) return;
     _stops.remove(task.id);
-    _launch(request, resume: false);
+    _launch(request, resume: false, grant: grant);
   }
 
   /// 源文件的临时访问权限覆盖整个流，包括取消时引擎的收尾过程。
@@ -657,23 +772,42 @@ class TransferController extends GetxController {
     }).ignore();
   }
 
-  void _launch(_TransferRequest request, {required bool resume}) {
+  // The grant is never stored on a task or reused after a retry/reconnect.
+  void _launch(
+    _TransferRequest request, {
+    required bool resume,
+    SftpPasswordGrant? grant,
+  }) {
     final task = request.task;
+    Stream<SftpTransferProgress> withPeer(
+      Stream<SftpTransferProgress> Function() openFile,
+    ) {
+      final copy = task.copy;
+      if (copy == null) return openFile();
+      final limiter = _peerLimiters.putIfAbsent(
+        copy.peerId,
+        () => TransferLimiter(maxConcurrentFiles),
+      );
+      return limiter.schedule(openFile);
+    }
+
     Stream<SftpTransferProgress> open() {
-      task._waitingForFirstOpen = false;
       if (request.directory case final directory?) {
-        return transferDirectory(
-          engine: request.engine,
-          localFiles:
-              directory.files ?? (throw ArgumentError.notNull('localFiles')),
-          localPath: task.localPath,
-          remotePath: task.remotePath,
-          upload: task.kind == TransferKind.upload,
+        task._waitingForFirstOpen = false;
+        return copyDirectory(
+          source: request.source,
+          destination: request.destination,
+          passwordGrant: grant,
+          relayOnly: task.copy?.relayOnly ?? false,
+          localFiles: directory.files,
+          sourcePath: task.sourcePath,
+          destinationPath: task.destinationPath,
           onConflict: directory.onConflict,
           authorizeLocalDirectory: directory.authorize,
           state: directory.state,
           resume: resume,
-          scheduleFile: (open) => _limiter(task.sessionId).schedule(open),
+          scheduleFile: (open) =>
+              _limiter(task.sessionId).schedule(() => withPeer(open)),
           maxPendingFiles: maxConcurrentFiles,
         );
       }
@@ -681,13 +815,18 @@ class TransferController extends GetxController {
         _finishRate(task);
         task.verifyingResume.value = true;
       }
-      return openSftpFile(
-        engine: request.engine,
-        localPath: task.localPath,
-        remotePath: task.remotePath,
-        upload: task.kind == TransferKind.upload,
-        resume: resume,
-      );
+      return withPeer(() {
+        task._waitingForFirstOpen = false;
+        return openSftpFile(
+          source: request.source,
+          destination: request.destination,
+          passwordGrant: grant,
+          relayOnly: task.copy?.relayOnly ?? false,
+          sourcePath: task.sourcePath,
+          destinationPath: task.destinationPath,
+          resume: resume,
+        );
+      });
     }
 
     Stream<SftpTransferProgress> openWithAccess() {
@@ -756,8 +895,15 @@ class TransferController extends GetxController {
         _requests.remove(task.id);
       } else {
         if (e is SshEngineException && e.isConnectionClosed) {
-          _disconnectedSessions.add(task.sessionId);
-          _limiters[task.sessionId]?.pause();
+          // Only a fixed right connection owns the entire tab's queue.
+          if (task.copy == null) {
+            if (task.rightService case final service?) {
+              _disconnectedPeers.add((task.sessionId, service.id));
+            } else {
+              _disconnectedSessions.add(task.sessionId);
+              _limiters[task.sessionId]?.pause();
+            }
+          }
           task.error.value = SshEngineException.connectionClosedMessage;
         } else {
           task.error.value = _errorMessage(e);
@@ -846,8 +992,22 @@ class TransferController extends GetxController {
   Future<void> interruptSession(String sessionId) async {
     _disconnectedSessions.add(sessionId);
     _limiters[sessionId]?.pause();
+    await _interrupt(tasksOf(sessionId));
+  }
+
+  Future<void> interruptPeer(String sessionId, String peerId) async {
+    _disconnectedPeers.add((sessionId, peerId));
+    await _interrupt(
+      tasksOf(sessionId).where(
+        (task) =>
+            task.copy?.peerId == peerId || task.rightService?.id == peerId,
+      ),
+    );
+  }
+
+  Future<void> _interrupt(Iterable<TransferTask> interrupted) async {
     final pending = <Future<void>>[];
-    for (final task in tasksOf(sessionId)) {
+    for (final task in interrupted) {
       final initialAccess = _pendingInitialAccess[task.id];
       _retryAttempts.remove(task.id);
       _acquiring[task.id]?.cancelled = true;
@@ -868,6 +1028,21 @@ class TransferController extends GetxController {
     await Future.wait(pending);
   }
 
+  void bindPeer(String sessionId, String peerId, SshEngineSession engine) {
+    if (_disposed || _closingSessions.contains(sessionId)) return;
+    final interrupted = _disconnectedPeers.remove((sessionId, peerId));
+    for (final task in tasksOf(sessionId).reversed) {
+      if (task.copy?.peerId == peerId) {
+        _requests[task.id]?.peer = engine;
+      } else if (task.rightService?.id == peerId) {
+        _requests[task.id]?.engine = engine;
+      } else {
+        continue;
+      }
+      if (interrupted && task.connectionInterrupted) unawaited(retry(task.id));
+    }
+  }
+
   void bindSession(String sessionId, SshEngineSession engine) {
     if (_disposed || _closingSessions.contains(sessionId)) return;
     final sessionTasks = tasksOf(sessionId);
@@ -882,6 +1057,35 @@ class TransferController extends GetxController {
     }
   }
 
+  /// 允许多个任务读同一文件，但不能覆盖别的任务正在读取的文件或目录。
+  /// null 表示本地文件系统，远端使用服务或会话作用域。
+  bool transferBusy({
+    required String sourcePath,
+    required String? sourceScope,
+    required String destinationPath,
+    required String? destinationScope,
+    required bool isDirectory,
+    bool replaceFile = false,
+    String? exceptId,
+  }) =>
+      pathBusy(
+        sourceScope == null
+            ? TransferPath.downloadTarget
+            : TransferPath.uploadTarget,
+        sourcePath,
+        sessionId: sourceScope ?? '',
+        isDirectory: isDirectory,
+        exceptId: exceptId,
+      ) ||
+      pathBusy(
+        destinationScope == null ? TransferPath.local : TransferPath.remote,
+        destinationPath,
+        sessionId: destinationScope ?? '',
+        isDirectory: isDirectory,
+        exceptId: exceptId,
+        replaceFile: replaceFile,
+      );
+
   /// 子树索引只缩小候选范围，仍核对路径及任务状态。
   bool pathBusy(
     TransferPath side,
@@ -891,16 +1095,35 @@ class TransferController extends GetxController {
     String? exceptId,
     bool replaceFile = false,
   }) {
-    final scope = side._scope(sessionId);
+    if (_hasCopies &&
+        side == TransferPath.remote &&
+        pathBusy(
+          TransferPath._peer,
+          path,
+          sessionId: sessionId,
+          isDirectory: isDirectory,
+          exceptId: exceptId,
+          replaceFile: replaceFile,
+        )) {
+      return true;
+    }
+    final scope = side._scope(_serviceScopes[sessionId] ?? sessionId);
     bool conflicts(TransferTask task) {
       if (task.id == exceptId ||
-          side._scope(task.sessionId) != scope ||
-          (side._kind != null && side._kind != task.kind) ||
+          !side._includes(task) ||
+          side._taskScope(task) != scope ||
           !(task.status.value.active || task._retrying?.value == true)) {
         return false;
       }
       final active = side._path(task);
       final paths = side._style(task);
+      if (replaceFile &&
+          !isDirectory &&
+          !task.isDirectory &&
+          task.destinationScope == scope &&
+          paths.equals(task.destinationPath, path)) {
+        return false;
+      }
       return paths.equals(active, path) ||
           (task.isDirectory && paths.isWithin(active, path)) ||
           (isDirectory && paths.isWithin(path, active));
@@ -943,16 +1166,18 @@ class TransferController extends GetxController {
     if (_disposed || request == null) return;
     final task = request.task;
     if (_disconnectedSessions.contains(task.sessionId) ||
+        _disconnectedPeers.contains((task.sessionId, task.copy?.peerId)) ||
+        _disconnectedPeers.contains((task.sessionId, task.rightService?.id)) ||
         _closingSessions.contains(task.sessionId) ||
         task.status.value != TransferStatus.failed ||
         task.retrying.value) {
       return;
     }
-    final upload = task.kind == TransferKind.upload;
-    bool busy() => pathBusy(
-      upload ? TransferPath.uploadTarget : TransferPath.downloadTarget,
-      upload ? task.remotePath : task.localPath,
-      sessionId: task.sessionId,
+    bool busy() => transferBusy(
+      sourcePath: task.sourcePath,
+      sourceScope: task.sourceScope,
+      destinationPath: task.destinationPath,
+      destinationScope: task.destinationScope,
       isDirectory: task.isDirectory,
       exceptId: taskId,
     );
@@ -983,9 +1208,8 @@ class TransferController extends GetxController {
         task.transferred.value = 0;
         task.total.value = 0;
       }
-      task.currentPath.value = task.kind == TransferKind.upload
-          ? task.localPath
-          : task.remotePath;
+      task.currentPath.value = task.sourcePath;
+      if (task.copy != null) task.route.value = null;
       task.bytesPerSecond.value = 0;
       task.error.value = null;
       task.status.value = TransferStatus.running;
@@ -1044,6 +1268,8 @@ class TransferController extends GetxController {
 
   /// 关闭文件传输标签时，只取消该连接的在途任务。
   Future<void> cancelSession(String sessionId) async {
+    _serviceScopes.remove(sessionId);
+    _disconnectedPeers.removeWhere((entry) => entry.$1 == sessionId);
     // 已清空历史的连接仍可能持有限流器或等待重连，需继续清理。
     if (!_hasTasks(sessionId) &&
         !_limiters.containsKey(sessionId) &&
@@ -1106,6 +1332,9 @@ class TransferController extends GetxController {
       limiter.pause();
     }
     _limiters.clear();
+    _peerLimiters.clear();
+    _disconnectedPeers.clear();
+    _serviceScopes.clear();
     _retryAttempts.clear();
     for (final acquisition in _acquiring.values) {
       acquisition.cancelled = true;

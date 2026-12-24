@@ -98,6 +98,7 @@ void main() {
       );
       final agentButton = find.byKey(const ValueKey('agent-toggle'));
       final codeButton = find.byKey(const ValueKey('open-code-projects'));
+      final transferButton = find.byKey(const ValueKey('open-file-transfer'));
       final workbench = find.byKey(const ValueKey('open-workbench'));
       final workbenchBounds = tester.getRect(workbench);
       expect(
@@ -111,6 +112,7 @@ void main() {
       );
       final agentBounds = tester.getRect(agentButton);
       final codeBounds = tester.getRect(codeButton);
+      final transferBounds = tester.getRect(transferButton);
       final settingsBounds = tester.getRect(settingsButton);
       final leftButtons = [sidebarToggle, forward, x11, proxy, deploy];
       final leftBounds = leftButtons.map(tester.getRect).toList();
@@ -118,6 +120,7 @@ void main() {
         ...leftBounds,
         agentBounds,
         codeBounds,
+        transferBounds,
         settingsBounds,
       ]) {
         expect(bounds.top, 4);
@@ -137,13 +140,15 @@ void main() {
         deploy,
         workbench,
         codeButton,
+        transferButton,
         settingsButton,
       ]) {
         expect(button, findsOneWidget);
         await tester.drag(button, const Offset(40, 0));
       }
       expect(agentBounds.right, codeBounds.left);
-      expect(codeBounds.right, settingsBounds.left);
+      expect(codeBounds.right, transferBounds.left);
+      expect(transferBounds.right, settingsBounds.left);
       expect(settingsBounds.right, switch (platform) {
         TargetPlatform.macOS => 1280 - 4,
         TargetPlatform.windows => 1280 - 46 * 3,
@@ -500,8 +505,12 @@ void main() {
         final codeButton = tester.getRect(
           find.byKey(const ValueKey('open-code-projects')),
         );
+        final transferButton = tester.getRect(
+          find.byKey(const ValueKey('open-file-transfer')),
+        );
         expect(agentToggle.right, codeButton.left);
-        expect(codeButton.right, settingsButton.left);
+        expect(codeButton.right, transferButton.left);
+        expect(transferButton.right, settingsButton.left);
         if (platform == TargetPlatform.macOS) {
           expect(settingsButton.right, width - 4);
           expect(find.byType(WindowButtons), findsNothing);
@@ -925,12 +934,20 @@ void main() {
       final agent = find.byKey(const ValueKey('agent-toggle'));
       final code = find.byKey(const ValueKey('open-code-projects'));
       final local = find.byKey(const ValueKey('open-local-terminal'));
+      final transfer = find.byKey(const ValueKey('open-file-transfer'));
       final playback = find.byKey(const ValueKey('open-playback'));
       final appSettings = find.byKey(const ValueKey('app-settings-button'));
       final workbench = find.byKey(const ValueKey('open-workbench'));
 
       final leftButtons = [toggle, forward, x11, proxy, deploy];
-      final rightButtons = [agent, code, local, playback, appSettings];
+      final rightButtons = [
+        agent,
+        code,
+        local,
+        transfer,
+        playback,
+        appSettings,
+      ];
       final expectedLeft = leftButtons.map(tester.getRect).toList();
       final expectedRight = rightButtons.map(tester.getRect).toList();
 
@@ -958,7 +975,7 @@ void main() {
         _ => 1280 - 44 * 3,
       });
 
-      for (final button in [code, local, playback]) {
+      for (final button in [code, local, transfer, playback]) {
         await tester.drag(button, const Offset(40, 0));
       }
       await tester.pumpAndSettle();
