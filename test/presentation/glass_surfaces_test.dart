@@ -98,14 +98,10 @@ Future<SessionController> _pump(
   return Get.find<SessionController>();
 }
 
-// 按控件实际位置采样合成结果，避开字体、光标和图标造成的少量不透明像素。
-Future<void> _checkSurfaces(
+Future<ByteData> _framePixels(
   WidgetTester tester,
-  List<Finder> areas, {
-  bool glass = true,
-}) async {
-  await tester.pumpAndSettle();
-  final frame = tester.renderObject<RenderRepaintBoundary>(find.byKey(_frame));
+  RenderRepaintBoundary frame,
+) async {
   final pixels = await tester.runAsync(() async {
     final image = await frame.toImage();
     try {
@@ -114,6 +110,18 @@ Future<void> _checkSurfaces(
       image.dispose();
     }
   });
+  return pixels!;
+}
+
+// 按控件实际位置采样合成结果，避开字体、光标和图标造成的少量不透明像素。
+Future<void> _checkSurfaces(
+  WidgetTester tester,
+  List<Finder> areas, {
+  bool glass = true,
+}) async {
+  await tester.pumpAndSettle();
+  final frame = tester.renderObject<RenderRepaintBoundary>(find.byKey(_frame));
+  final pixels = await _framePixels(tester, frame);
   for (final area in areas) {
     final rect = tester.getRect(area).intersect(frame.paintBounds).deflate(2);
     expect(rect.isEmpty, isFalse, reason: area.toString());
@@ -121,7 +129,7 @@ Future<void> _checkSurfaces(
     var translucent = 0;
     for (var y = rect.top.ceil(); y < rect.bottom; y += 3) {
       for (var x = rect.left.ceil(); x < rect.right; x += 3) {
-        final alpha = pixels!.getUint8(
+        final alpha = pixels.getUint8(
           (y * frame.size.width.toInt() + x) * 4 + 3,
         );
         if (alpha > 0 && alpha < 255) translucent++;
@@ -271,6 +279,35 @@ void main() {
     TargetPlatform.windows,
     TargetPlatform.linux,
   ]) {
+    testWidgets('$platform 玻璃背景在两侧栏与工作区的交界处连续', (tester) async {
+      final sessions = await _pump(tester, platform: platform);
+      sessions.openSettings();
+      await Get.find<AiSettingsController>().setPanel(visible: true);
+      await tester.pumpAndSettle();
+      final frame = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(_frame),
+      );
+      final pixels = await _framePixels(tester, frame);
+      final width = frame.size.width.toInt();
+      int sample(int x, int y, int channel) =>
+          pixels.getUint8((y * width + x) * 4 + channel);
+
+      final left = tester.getRect(_key('sidebar-viewport')).right.round();
+      final right = tester.getRect(_key('agent-sidebar-viewport')).left.round();
+      // 标题栏空白处和圆角外侧应只透出同一层窗口渐变，避开工作区描边。
+      for (final x in [left, right]) {
+        for (final y in [6, frame.size.height.toInt() - 3]) {
+          for (var channel = 0; channel < 4; channel++) {
+            expect(
+              sample(x - 2, y, channel),
+              closeTo(sample(x + 1, y, channel), 2),
+              reason: '($x, $y) 通道 $channel',
+            );
+          }
+        }
+      }
+    });
+
     testWidgets('$platform 工具栏与会话页签提示跟随玻璃样式，切换主题恢复默认提示', (tester) async {
       final sessions = await _pump(tester, platform: platform);
       final settings = Get.find<SettingsController>();

@@ -171,7 +171,8 @@ void main() {
     expect(theme(tester).brightness, Brightness.dark);
     expect(window.glassRequests, [true]);
     expect(window.glassBlurRequests, [18]);
-    expect(find.text('模糊强度同时影响窗口背后的内容和应用内弹层。'), findsOneWidget);
+    expect(find.text('模糊强度同时影响窗口背后的内容和应用内弹层。'), findsNothing);
+    expect(find.textContaining('模糊强度仅影响应用内弹层'), findsNothing);
     expect(repo.writes, isEmpty);
     expect(theme(tester).surfaceOpacity, .68);
     expect(theme(tester).surfaceBlur, 18);

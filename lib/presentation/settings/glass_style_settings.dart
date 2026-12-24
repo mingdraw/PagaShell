@@ -187,12 +187,13 @@ class GlassStyleSettings extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final style = settings.glassStyle.value;
-    final description = style.opacityPercent == 100
-        ? '降低不透明度后才能看到模糊效果。'.tr
-        : settings.desktopBlurSupported.value &&
-              !MediaQuery.highContrastOf(context)
-        ? '模糊强度同时影响窗口背后的内容和应用内弹层。'.tr
-        : '窗口透明效果取决于系统支持，模糊强度仅影响应用内弹层。'.tr;
+    String? description;
+    if (style.opacityPercent == 100) {
+      description = '降低不透明度后才能看到模糊效果。'.tr;
+    } else if (!settings.desktopBlurSupported.value ||
+        MediaQuery.highContrastOf(context)) {
+      description = '窗口透明效果取决于系统支持，模糊强度仅影响应用内弹层。'.tr;
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 10,
@@ -242,13 +243,14 @@ class GlassStyleSettings extends StatelessWidget {
             ),
           ],
         ),
-        Text(
-          description,
-          style: TextStyle(
-            fontSize: 12,
-            color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+        if (description != null)
+          Text(
+            description,
+            style: TextStyle(
+              fontSize: 12,
+              color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+            ),
           ),
-        ),
       ],
     );
   });

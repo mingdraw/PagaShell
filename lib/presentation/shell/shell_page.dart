@@ -1305,11 +1305,8 @@ class _SidebarPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: AppTheme.isGlass(context) ? null : AppTheme.sidebar(context),
-        gradient: AppTheme.glassHighlight(context),
-      ),
+    return ColoredBox(
+      color: AppTheme.shellSidebar(context),
       child: Column(
         children: [
           SizedBox(
