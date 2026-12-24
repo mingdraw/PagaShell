@@ -23,6 +23,12 @@ void main() {
   testWidgets('原生窗口恢复深色玻璃主题，调节参数后切换普通主题能回到实色', (tester) async {
     final window = WindowManager.instance.getCurrent()!;
     final host = NativeAppWindow(window: window);
+    if (Platform.isWindows) {
+      // 与 main.dart 一致，让 Flutter 页签覆盖原生标题栏区域。
+      final originalStyle = window.titleBarStyle;
+      window.titleBarStyle = TitleBarStyle.hidden;
+      addTearDown(() => window.titleBarStyle = originalStyle);
+    }
     final originalBackground = Platform.isMacOS
         ? window.backgroundColor.toColor()
         : null;
@@ -32,6 +38,8 @@ void main() {
     const initial = GlassStyle();
     await tester.pumpWidget(
       PagaShellApp(
+        // 启用生产环境的 Windows 原生明暗模式同步。
+        onWindowsWindowReady: Platform.isWindows ? () {} : null,
         binding: InMemoryBinding(
           appWindow: host,
           settingsRepository: InMemorySettingsRepository(
@@ -57,6 +65,8 @@ void main() {
     } else if (Platform.isWindows &&
         Window.isVisualEffectSupported(VisualEffect.acrylic)) {
       expect(window.visualEffect, VisualEffect.acrylic);
+      expect(window.titleBarStyle, TitleBarStyle.hidden);
+      expect(window.opacity, 1);
     }
     final canBlur = settings.desktopBlurSupported.value;
     settings.previewGlassStyle(initial.copyWith(blur: GlassStyle.maxBlur));
@@ -82,6 +92,9 @@ void main() {
     expect(settings.desktopBlurSupported.value, isFalse);
     expect(window.visualEffect, VisualEffect.none);
     expect(window.opacity, 1);
+    if (Platform.isWindows) {
+      expect(window.titleBarStyle, TitleBarStyle.hidden);
+    }
     if (originalBackground != null) {
       expect(window.backgroundColor.toColor(), originalBackground);
       expect(await host.setGlassBlur(18), isFalse);

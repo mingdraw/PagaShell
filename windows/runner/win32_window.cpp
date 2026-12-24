@@ -18,6 +18,27 @@ namespace {
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
+// Use the numeric values so runners built with a Windows 10 SDK still work.
+constexpr DWORD kCaptionColor = 35;        // DWMWA_CAPTION_COLOR
+constexpr DWORD kSystemBackdropType = 38;  // DWMWA_SYSTEMBACKDROP_TYPE
+constexpr int kDesktopAcrylic = 3;         // DWMSBT_TRANSIENTWINDOW
+constexpr COLORREF kColorNone = 0xFFFFFFFEu;
+constexpr COLORREF kColorDefault = 0xFFFFFFFFu;
+
+void SetGlassCaption(HWND window, bool enabled) {
+  // window_manager hides the title bar but keeps WS_CAPTION for snapping and
+  // maximizing. DWM can still tint that strip over the full-window acrylic.
+  // Older Windows versions use a client-only accent and need the default frame.
+  int backdrop = 0;
+  if (FAILED(DwmGetWindowAttribute(window, kSystemBackdropType, &backdrop,
+                                   sizeof(backdrop))) ||
+      (enabled && backdrop != kDesktopAcrylic)) {
+    return;
+  }
+  const COLORREF color = enabled ? kColorNone : kColorDefault;
+  DwmSetWindowAttribute(window, kCaptionColor, &color, sizeof(color));
+}
+
 /// Registry key for app theme preference.
 ///
 /// A value of 0 indicates apps should use dark mode. A non-zero or missing
@@ -306,7 +327,10 @@ void Win32Window::SetDarkModeOverride(std::optional<bool> dark_mode) {
 void Win32Window::SetGlassBackground(bool enabled) {
   if (glass_background_ == enabled) return;
   glass_background_ = enabled;
-  if (window_handle_) InvalidateRect(window_handle_, nullptr, TRUE);
+  if (!window_handle_) return;
+  SetGlassCaption(window_handle_, enabled);
+  RedrawWindow(window_handle_, nullptr, nullptr,
+               RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
 bool Win32Window::IsDarkModeEnabled() const {
@@ -331,4 +355,5 @@ void Win32Window::UpdateTheme(HWND window) {
   const BOOL enable_dark_mode = IsDarkModeEnabled();
   DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                         &enable_dark_mode, sizeof(enable_dark_mode));
+  if (glass_background_) SetGlassCaption(window, true);
 }

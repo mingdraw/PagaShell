@@ -279,7 +279,7 @@ void main() {
     TargetPlatform.windows,
     TargetPlatform.linux,
   ]) {
-    testWidgets('$platform 玻璃背景在两侧栏与工作区的交界处连续', (tester) async {
+    testWidgets('$platform 玻璃背景在标题栏、两侧栏与工作区的交界处连续', (tester) async {
       final sessions = await _pump(tester, platform: platform);
       sessions.openSettings();
       await Get.find<AiSettingsController>().setPanel(visible: true);
@@ -302,6 +302,18 @@ void main() {
               sample(x - 2, y, channel),
               closeTo(sample(x + 1, y, channel), 2),
               reason: '($x, $y) 通道 $channel',
+            );
+          }
+        }
+      }
+      // 沿侧栏的空白边缘纵向检查标题栏，避开页签下方的工作区描边。
+      for (final x in [left - 2, right + 1]) {
+        for (var y = 6; y <= AppTheme.windowHeaderHeight + 4; y++) {
+          for (var channel = 0; channel < 4; channel++) {
+            expect(
+              sample(x, y, channel),
+              closeTo(sample(x, y - 1, channel), 2),
+              reason: '标题栏 ($x, $y) 通道 $channel',
             );
           }
         }
