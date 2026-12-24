@@ -1814,6 +1814,23 @@ class SessionController extends GetxController {
   /// 在原标签和窗格中重新连接，允许用户主动替换仍存活的连接。
   Future<void> reconnect(String id) => _reconnect(id, allowReady: true);
 
+  /// Keep the negotiated audio choice local to this reconnect, including
+  /// credential retries. A later ordinary connection reads the global default.
+  Future<void> reconnectDesktopAudio(
+    String id, {
+    required RdpEngineSession source,
+    required bool enabled,
+  }) async {
+    final session = _find(id);
+    if (session == null ||
+        !session.host.isRdp ||
+        session.phase != SessionPhase.ready ||
+        !identical(session.desktopSession, source)) {
+      return;
+    }
+    await _reconnect(id, allowReady: true, audioPlaybackOverride: enabled);
+  }
+
   Future<void> retryTerminalService(String id, Host host) async {
     final session = _find(id);
     if (session == null ||
@@ -1867,6 +1884,7 @@ class SessionController extends GetxController {
     String id, {
     required bool allowReady,
     Host? updatedHost,
+    bool? audioPlaybackOverride,
   }) async {
     if (!(allowReady ? canReconnect(id) : canRetry(id))) return;
     final session = _find(id);
@@ -1929,6 +1947,7 @@ class SessionController extends GetxController {
       host,
       credentials,
       passwordRequest: updatedHost == null ? session.passwordRequest : null,
+      audioPlaybackOverride: audioPlaybackOverride,
     );
   }
 
@@ -2162,6 +2181,7 @@ class SessionController extends GetxController {
     Host host,
     SshCredentials credentials, {
     RdpPasswordRequest? passwordRequest,
+    bool? audioPlaybackOverride,
   }) async {
     if (passwordRequest != null &&
         !await _replaceRdpPassword(id, passwordRequest)) {
@@ -2172,6 +2192,7 @@ class SessionController extends GetxController {
         id,
         host,
         _runtimes[id]?.credentials ?? credentials,
+        audioPlaybackOverride: audioPlaybackOverride,
       );
       final session = _find(id);
       if (failure == null || _disposed || session == null) return;
@@ -2267,8 +2288,9 @@ class SessionController extends GetxController {
   Future<DesktopAuthenticationException?> _connectOnce(
     String id,
     Host host,
-    SshCredentials credentials,
-  ) async {
+    SshCredentials credentials, {
+    bool? audioPlaybackOverride,
+  }) async {
     final effective = connectionHost(host);
     if (!identical(effective, host)) {
       host = effective;
@@ -2373,6 +2395,7 @@ class SessionController extends GetxController {
         final desktop = await engine.connectDesktop(
           desktopHost,
           credentials,
+          audioPlaybackOverride: audioPlaybackOverride,
           verifyHostKey: (key) => _verifyHostKey(
             id,
             key,

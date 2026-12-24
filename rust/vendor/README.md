@@ -79,6 +79,11 @@ build dependencies and the UDP driver's SHA-2 version.
       rectangle above a configurable size threshold. CopyRect, metadata and
       multi-rectangle updates are excluded. FrameComplete still follows all
       decoded pixels and remains the boundary for changing pixel format.
+- `0026-vnc-rs-qemu-audio.patch` (after patch 0025)
+    - Discovers QEMU audio support with pseudo-encoding -259 and sends
+      SetFormat, Enable and Disable on demand. A dedicated callback delivers
+      bounded stereo PCM blocks and bells independently of frame consumption.
+      Repeated standalone capability replies preserve pending video requests.
 
 ## Local `netstack-smoltcp` patches (`rust/vendor/netstack-smoltcp/`)
 

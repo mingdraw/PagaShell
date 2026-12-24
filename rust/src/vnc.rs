@@ -21,6 +21,7 @@ use crate::api::desktop::{
 };
 use crate::api::vnc::VncInputEvent;
 use crate::desktop::{ImageLease, Transport};
+use crate::desktop_audio::SessionAudio;
 use crate::desktop_frame::{FrameEncoder, OpaquePixels};
 use crate::desktop_frame_stream::ProducerVisibility;
 use crate::desktop_network::{
@@ -319,6 +320,8 @@ impl VncClipboard {
 
 struct Session {
     client: VncClient,
+    audio: SessionAudio,
+    audio_confirmed: Mutex<bool>,
     frames: mpsc::Sender<FrameRequest>,
     inputs: mpsc::Sender<InputRequest>,
     network_stats: watch::Sender<DesktopNetworkStats>,
@@ -890,11 +893,12 @@ pub(crate) async fn connect(
     port: u16,
     username: String,
     password: String,
+    audio_playback: bool,
     ssh_gateway: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
 ) -> Result<u32> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    connect_inner(username, password, deadline, async move {
+    connect_inner(username, password, audio_playback, deadline, async move {
         if let Some(gateway) = page_gateway {
             Ok(Transport::Page(Box::new(
                 crate::page::connect(gateway, &host, port, deadline).await?,
@@ -920,10 +924,14 @@ pub(crate) async fn connect(
 pub(crate) async fn connect_transport(
     username: String,
     password: String,
+    audio_playback: bool,
     stream: Transport,
 ) -> Result<u32> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    connect_inner(username, password, deadline, async move { Ok(stream) }).await
+    connect_inner(username, password, audio_playback, deadline, async move {
+        Ok(stream)
+    })
+    .await
 }
 
 struct TelemetryContext {
@@ -936,10 +944,14 @@ struct TelemetryContext {
 async fn connect_inner(
     username: String,
     password: String,
+    audio_playback: bool,
     deadline: tokio::time::Instant,
     open_stream: impl std::future::Future<Output = Result<Transport>>,
 ) -> Result<u32> {
     let used_ard_username = !username.trim().is_empty();
+    let audio = SessionAudio::default();
+    audio.set_enabled(audio_playback);
+    let sink = audio.clone();
     let rx_bytes = Arc::new(AtomicU64::new(0));
     let metered_rx = Arc::clone(&rx_bytes);
     let (client, transport_kind, tcp_probe, handshake_rtt) =
@@ -980,6 +992,11 @@ async fn connect_inner(
                 .emit_pixel_payload_start(128 * 128)
                 .emit_fills(true)
                 .measure_frame_bytes(crate::desktop_diagnostics::frame_metrics_enabled())
+                .set_audio_handler(move |event| match event {
+                    ::vnc::AudioEvent::Pcm(data) => sink.stereo_pcm(::vnc::QEMU_AUDIO_RATE, data),
+                    ::vnc::AudioEvent::End => sink.end(),
+                    ::vnc::AudioEvent::Bell => sink.bell(),
+                })
                 .output_channel_capacity(8)
                 .allow_shared(true)
                 .set_encodings(initial.encodings())
@@ -1011,6 +1028,8 @@ async fn connect_inner(
     let (finished, _) = watch::channel(false);
     let session = Arc::new(Session {
         client: client.clone(),
+        audio,
+        audio_confirmed: Mutex::new(false),
         frames,
         inputs,
         network_stats,
@@ -1592,6 +1611,7 @@ async fn run(
         })
         .await;
     }
+    session.audio.set_enabled(false);
     let _ = client.close().await;
     session.finished.send_replace(true);
 }
@@ -1645,6 +1665,20 @@ async fn accept_event(
     event: VncEvent,
 ) -> Result<bool> {
     match event {
+        VncEvent::QemuAudioSupported => {
+            // Serialize the initial response with toolbar changes. The peer
+            // may advertise support after a user has already toggled audio.
+            let mut confirmed = session.audio_confirmed.lock().await;
+            if !*confirmed && session.audio.enabled() {
+                update_control(session, session.client.set_qemu_audio(true)).await?;
+            }
+            *confirmed = true;
+            return Ok(false);
+        }
+        VncEvent::Bell => {
+            session.audio.bell();
+            return Ok(false);
+        }
         VncEvent::PixelPayloadStart => {
             if let Pull::Incremental(sent) = refresh.pull {
                 refresh.pull = Pull::Receiving { sent, next: None };
@@ -1761,6 +1795,18 @@ pub(crate) async fn network_stats(id: u32) -> Result<DesktopNetworkStats> {
     let session = get(id).await?;
     let stats = *session.network_stats.borrow();
     Ok(stats)
+}
+
+pub(crate) async fn set_audio_playback(id: u32, enabled: bool) -> Result<()> {
+    let session = get(id).await?;
+    let confirmed = session.audio_confirmed.lock().await;
+    if session.audio.enabled() != enabled {
+        if *confirmed {
+            update_control(&session, session.client.set_qemu_audio(enabled)).await?;
+        }
+        session.audio.set_enabled(enabled);
+    }
+    Ok(())
 }
 
 pub(crate) async fn set_quality_mode(id: u32, mode: u8) -> Result<()> {

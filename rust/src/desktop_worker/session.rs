@@ -277,12 +277,14 @@ impl Worker {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn vnc_connect(
         &self,
         host: String,
         port: u16,
         username: String,
         password: String,
+        audio_playback: bool,
         ssh_gateway_id: Option<u32>,
         page_gateway: Option<PageGateway>,
     ) -> Result<()> {
@@ -295,6 +297,7 @@ impl Worker {
                         version: VERSION,
                         username,
                         password,
+                        audio_playback,
                         tunnel_handle: 0,
                     },
                     move |request| {
@@ -315,6 +318,7 @@ impl Worker {
                 port,
                 username,
                 password,
+                audio_playback,
                 page_gateway,
             };
             let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
@@ -652,6 +656,10 @@ impl Worker {
             Reply::NetworkStats(stats) => Ok(stats),
             _ => Err(self.protocol_error()),
         }
+    }
+
+    pub(crate) async fn set_audio_playback(&self, enabled: bool) -> Result<()> {
+        self.done(Request::SetAudioPlayback(enabled)).await
     }
 
     pub(crate) async fn set_quality_mode(&self, mode: u8) -> Result<()> {

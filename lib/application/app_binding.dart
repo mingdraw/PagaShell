@@ -207,6 +207,7 @@ class AppBinding extends Bindings {
         savedServices: hostRepository,
         moshAllowed: settings.experimentalMosh,
         vncEngine: RustVncEngine(
+          preferences: settings.readRdpPreferences,
           readAgentEndpoint: settingsRepository.readSshAgentEndpoint,
         ),
         knownHosts: knownHosts,

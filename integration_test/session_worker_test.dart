@@ -82,6 +82,7 @@ void main() {
         port: listener.port,
         username: '',
         password: '',
+        audioPlayback: true,
       ),
       throwsA(_nativeError('VNC 会话进程无响应')),
     );
@@ -104,6 +105,7 @@ void main() {
         port: listener2.port,
         username: '',
         password: '',
+        audioPlayback: false,
       ),
       throwsA(_nativeError('VNC 会话进程已退出')),
     );

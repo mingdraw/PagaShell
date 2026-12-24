@@ -58,6 +58,7 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
     for payload in [
         rect_header(rect, 12345),
         rect_header(rect, VncEncoding::Tight.into()), // not negotiated
+        rect_header(rect, VncEncoding::QemuAudioPseudo.into()),
         rect_header(Rect { x: 64, ..rect }, 0),
         rect_header(
             Rect {
@@ -102,6 +103,178 @@ async fn invalid_rectangles_and_lengths_are_rejected_before_payload_reads() {
         .await
         .unwrap();
         assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn qemu_audio_ack_and_pcm_do_not_complete_a_pending_video_request() {
+    let ack = rect_header(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        },
+        VncEncoding::QemuAudioPseudo.into(),
+    );
+    let mut message = ack.clone();
+    message.extend(&ack);
+    // Joining an active capture need not trigger a new Begin.
+    let data = [255, 1, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4];
+    message.extend(data);
+    message.extend([255, 1, 0, 0]); // End
+    message.extend(data); // No playback outside a stream.
+    message.extend([255, 1, 0, 1]);
+    message.extend(data);
+    message.push(2); // Bell
+    message.extend([255, 1, 0, 2, 0, 1, 0, 4]); // 64 KiB + one frame
+    message.extend(vec![0; 65540]);
+    message.extend([0, 0, 0, 0]); // The actual (empty) framebuffer response.
+    message.push(254); // Stop at a known message boundary.
+    let (mut input, mut sender) = duplex(127);
+    let writer = tokio::spawn(async move { sender.write_all(&message).await.unwrap() });
+    let events = std::sync::Mutex::new(Vec::new());
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+    let (_stop, mut stopped) = oneshot::channel();
+    let result = asycn_vnc_read_loop_with_options(
+        &mut input,
+        &std::sync::Mutex::new(PixelFormat::rgba()),
+        &|event| async {
+            events.lock().unwrap().push(event);
+            Ok(())
+        },
+        &mut stopped,
+        &[VncEncoding::QemuAudioPseudo],
+        &AtomicU32::new(pack_screen((2, 1))),
+        &DesktopState::default(),
+        DecodeOptions {
+            audio_handler: Some(Box::new(move |event| audio_tx.send(event).unwrap())),
+            audio_subscription: Arc::new(AtomicU32::new(1)),
+            emit_frame_complete: true,
+            ..DecodeOptions::default()
+        },
+    )
+    .await;
+    writer.await.unwrap();
+    assert!(matches!(result, Err(VncError::WrongServerMessage)));
+    assert!(matches!(
+        events.into_inner().unwrap().as_slice(),
+        [VncEvent::QemuAudioSupported, VncEvent::FrameComplete(_),]
+    ));
+    use crate::AudioEvent::{Bell, End, Pcm};
+    let audio: Vec<_> = audio_rx.try_iter().collect();
+    assert!(matches!(&audio[..4], [
+        Pcm(a), End, Pcm(b), Bell,
+    ] if a == &[1, 2, 3, 4] && a == b));
+    assert_eq!(
+        audio[4..]
+            .iter()
+            .map(|event| {
+                let Pcm(data) = event else {
+                    panic!("expected PCM")
+                };
+                assert!(data.len() <= 16 * 1024);
+                data.len()
+            })
+            .sum::<usize>(),
+        65540
+    );
+}
+
+#[tokio::test]
+async fn qemu_audio_drops_a_partial_packet_after_disable_and_reenable() {
+    let ack = rect_header(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        },
+        VncEncoding::QemuAudioPseudo.into(),
+    );
+    let subscription = Arc::new(AtomicU32::new(1));
+    let epoch = Arc::clone(&subscription);
+    let (mut input, mut sender) = duplex(1);
+    let writer = tokio::spawn(async move {
+        sender.write_all(&ack).await.unwrap();
+        // Capacity one ensures the first header has been consumed at the switch.
+        sender
+            .write_all(&[255, 1, 0, 2, 0, 0, 0, 4, 1, 2])
+            .await
+            .unwrap();
+        epoch.store(2, Ordering::Release);
+        epoch.store(3, Ordering::Release);
+        sender.write_all(&[3, 4]).await.unwrap();
+        sender
+            .write_all(&[255, 1, 0, 2, 0, 0, 0, 4, 5, 6, 7, 8, 254])
+            .await
+            .unwrap();
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (_stop, mut stopped) = oneshot::channel();
+    let result = asycn_vnc_read_loop_with_options(
+        &mut input,
+        &std::sync::Mutex::new(PixelFormat::rgba()),
+        &|_| async { Ok(()) },
+        &mut stopped,
+        &[VncEncoding::QemuAudioPseudo],
+        &AtomicU32::new(pack_screen((2, 1))),
+        &DesktopState::default(),
+        DecodeOptions {
+            audio_handler: Some(Box::new(move |event| {
+                if let crate::AudioEvent::Pcm(data) = event {
+                    tx.send(data).unwrap();
+                }
+            })),
+            audio_subscription: subscription,
+            ..DecodeOptions::default()
+        },
+    )
+    .await;
+    writer.await.unwrap();
+    assert!(matches!(result, Err(VncError::WrongServerMessage)));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [vec![5, 6, 7, 8]]);
+}
+
+#[tokio::test]
+async fn qemu_audio_rejects_invalid_operations_and_lengths_before_reading_body() {
+    let ack = rect_header(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        },
+        VncEncoding::QemuAudioPseudo.into(),
+    );
+    for invalid in [
+        vec![255, 0],
+        vec![255, 1, 0, 3],
+        vec![255, 1, 0, 2, 0, 0, 0, 3],
+        vec![255, 1, 0, 2, 255, 255, 255, 252],
+    ] {
+        let (mut client, mut server) = duplex(256);
+        server.write_all(&ack).await.unwrap();
+        server.write_all(&invalid).await.unwrap();
+        let (_stop, mut stopped) = oneshot::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            asycn_vnc_read_loop(
+                &mut client,
+                &PixelFormat::rgba(),
+                &|_| async { Ok(()) },
+                &mut stopped,
+                &[VncEncoding::QemuAudioPseudo],
+                &AtomicU32::new(pack_screen((2, 1))),
+                &DesktopState::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(VncError::InvalidImageData | VncError::WrongServerMessage)
+        ));
     }
 }
 
@@ -291,6 +464,7 @@ async fn full_input_queue_does_not_hold_the_client_lock_during_close() {
         net_conn_stop: Some(network_stop),
     }));
     let client = VncClient {
+        audio_subscription: Arc::default(),
         screen: Arc::clone(&screen),
         pixel_format: Arc::clone(&pixel_format),
         closed: Arc::clone(&closed),

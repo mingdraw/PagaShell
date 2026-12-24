@@ -11,31 +11,32 @@ pub async fn vnc_worker_open() -> Result<DesktopWorkerStarted> {
     crate::desktop_worker::open_vnc().await
 }
 
+#[allow(clippy::too_many_arguments)] // Named arguments in Dart.
 pub async fn vnc_worker_connect(
     session_id: u32,
     host: String,
     port: u16,
     username: String,
     password: String,
+    audio_playback: bool,
     ssh_gateway_id: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
 ) -> Result<()> {
     if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         worker
-            .vnc_connect(host, port, username, password, ssh_gateway_id, page_gateway)
+            .vnc_connect(
+                host,
+                port,
+                username,
+                password,
+                audio_playback,
+                ssh_gateway_id,
+                page_gateway,
+            )
             .await?;
         worker.forward_vnc_visibility(session_id);
         return Ok(());
     }
-    let _ = (
-        session_id,
-        host,
-        port,
-        username,
-        password,
-        ssh_gateway_id,
-        page_gateway,
-    );
     anyhow::bail!("VNC 会话进程已关闭");
 }
 
@@ -111,6 +112,14 @@ pub async fn vnc_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
         return worker.set_quality_mode(mode).await;
     }
     crate::vnc::set_quality_mode(session_id, mode).await
+}
+
+/// Controls local bells and requests or stops audio on supporting VNC servers.
+pub async fn vnc_set_audio_playback(session_id: u32, enabled: bool) -> Result<()> {
+    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
+        return worker.set_audio_playback(enabled).await;
+    }
+    crate::vnc::set_audio_playback(session_id, enabled).await
 }
 
 /// Requests a VNC ExtendedDesktopSize resize. False means the server does not support it.

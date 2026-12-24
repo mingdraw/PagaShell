@@ -388,6 +388,16 @@ class _SessionView extends StatelessWidget {
           onCloseFullscreenTab: fullscreen == null
               ? null
               : () => unawaited(fullscreen.closeTab(session.id)),
+          onReconnectAudio:
+              session.host.isRdp &&
+                  Get.find<SessionController>().canReconnect(session.id)
+              ? (enabled) =>
+                    Get.find<SessionController>().reconnectDesktopAudio(
+                      session.id,
+                      source: session.desktopSession!,
+                      enabled: enabled,
+                    )
+              : null,
           onError: (message) => Get.find<SessionController>().desktopFailed(
             session.id,
             message,

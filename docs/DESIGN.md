@@ -87,6 +87,7 @@
 
 - **RDP**：基于补丁版 `IronRDP` 实现，支持 NLA / TLS 证书指纹核验、网络 RTT/丢包采样与自适应画质、可选硬件加速（`ironrdp-egfx-native`：GPU 合成 + OpenH264 解码）、性能模式、动态分辨率、本机输入法 / 远端键盘切换、延迟按需文件剪贴板（`ironrdp-cliprdr`），以及每服务最多 16 个**本机文件夹磁盘映射**（`ironrdp-rdpdr`）。详见 [RDP 远程桌面](rdp-service.md)。
 - **VNC**：基于补丁版 `vnc-rs` 实现，支持 RFB 3.3/3.7/3.8 与 **macOS 屏幕共享 / 远程管理（Apple ARD 安全类型 30）**、Tight/JPEG、ZRLE、RFB Zlib、Hextile 编码、网络延迟监测与自适应画质（含 RGB565 动态切换）、`ExtendedDesktopSize` 动态分辨率、双向文本剪贴板及 macOS `Option`/`Command` 键位映射。详见 [VNC 远程桌面](vnc-service.md)。
+- **远端声音**由各自的 `desktop_worker` 处理。RDP 注册 RDPSND 和音频动态通道，VNC 在服务端确认 QEMU Audio 扩展后按需订阅，两者复用 Rust 有界队列、解码和本机播放线程。Flutter 只传递连接首选项与会话控制指令。RDP 静音可即时生效，修改通道协商需重连。
 - **原生渲染与进程隔离**：两类桌面均支持 macOS/Linux/Windows 原生纹理直出（可回退 Flutter 绘制）；直连与网关 RDP/VNC 会话在 macOS、Windows、Linux 都运行于独立子进程 `desktop_worker`，桌面会话的卡死或异常退出不会阻塞主界面。SSH 网络、终端解析、SFTP 与运维通道继续由主 Rust 进程统一管理，保证终端工具和文件传输的会话状态一致。
 
 ### 2.6 全局动态代理中心 & 端口转发中心
@@ -244,7 +245,7 @@ Flutter 负责界面渲染、交互状态与引擎接口适配。核心计算由
 
 ### `AppSettings` 存储范围与加密边界
 
-- **应用偏好与中心配置**涵盖主题/语言/关闭行为、侧栏显隐与面板尺寸、终端外观（字体/字号/配色/光标）、RDP 性能与全屏偏好、常用指令自定义分组、自定义快捷键覆盖、窗口位置尺寸、`GlobalDynamicProxyConfig`（含已加入网关列表、优先级顺序与各网关规则）、`GlobalPortForwardConfig`（按服务保存本地和远程转发规则）、应用网络代理设置、AI 非敏感配置（协议/地址/模型/缓存列表/MCP 配置）及最近本地目录列表。
+- **应用偏好与中心配置**涵盖主题/语言/关闭行为、侧栏显隐与面板尺寸、终端外观（字体/字号/配色/光标）、RDP 性能偏好和 RDP/VNC 共用的全屏与声音偏好、常用指令自定义分组、自定义快捷键覆盖、窗口位置尺寸、`GlobalDynamicProxyConfig`（含已加入网关列表、优先级顺序与各网关规则）、`GlobalPortForwardConfig`（按服务保存本地和远程转发规则）、应用网络代理设置、AI 非敏感配置（协议/地址/模型/缓存列表/MCP 配置）及最近本地目录列表。
 - **独立加密的 Agent 对话记录**：摘要（`agent.chat.summary.v1.<id>`）与正文（`agent.chat.v1.<id>`）分别使用 AES-256-GCM 加密后写入 `AppSettings`，其 256 位数据密钥通过 `SecretStore` 保管，列表页仅解密摘要以提升加载速度。
 - **绝不入库的敏感数据**　密码、私钥、私钥口令、Page 访问令牌、应用代理密码与 AI API Key 全部经 `SecretStore` 存入本机保险库或系统钥匙串。
 - **关键 Schema 演进**：v11 引入按协议隔离凭证与自动拆分迁移；v13/14 增加代理与 RDP 域字段；v20/21 引入 `rdpDriveMappingsJson` 并规范化映射名称（移除旧 `Paga-` 前缀）。

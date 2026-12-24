@@ -32,6 +32,17 @@ class RdpSettingsSection extends StatelessWidget {
           const SizedBox(height: 20),
           SettingsSwitch(
             error: 'RDP 设置保存失败，请重试',
+            id: 'rdp-audio-playback',
+            label: '接收远端声音'.tr,
+            description: '在本机播放 RDP 和支持音频扩展的 VNC 会话声音。关闭可节省带宽和处理开销。'.tr,
+            value: settings.rdpAudioPlayback.value,
+            onChanged: loading || settings.savingRdpAudioPlayback.value
+                ? null
+                : settings.setRdpAudioPlayback,
+          ),
+          const SizedBox(height: 20),
+          SettingsSwitch(
+            error: 'RDP 设置保存失败，请重试',
             id: 'rdp-performance-mode',
             label: 'RDP 性能模式'.tr,
             description: '请求远端关闭壁纸、主题特效、光标阴影和菜单动画，并在拖动时仅显示窗口轮廓。'.tr,

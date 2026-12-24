@@ -356,6 +356,7 @@ pub struct VncClient {
     is_apple_server: bool,
     rect_buffers: codec::RectanglePool,
     encodings: Arc<[VncEncoding]>,
+    audio_subscription: Arc<AtomicU32>,
 }
 
 impl VncClient {
@@ -397,6 +398,7 @@ impl VncClient {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let rect_buffers = options.rect_buffers.clone();
+        let audio_subscription = Arc::clone(&options.audio_subscription);
         let preferences = preferences.into();
         let encodings = Arc::from(preferences.order.as_slice());
         let inner = VncInner::new(
@@ -420,6 +422,7 @@ impl VncClient {
             is_apple_server,
             rect_buffers,
             encodings,
+            audio_subscription,
         })
     }
 
@@ -477,6 +480,29 @@ impl VncClient {
         let _ = hints.wire_values()?;
         self.queue_message(ClientMsg::SetEncodings(order, hints))
             .await
+    }
+
+    /// Call only after QemuAudioSupported, never speculatively on an RFB connection.
+    pub async fn set_qemu_audio(&self, enabled: bool) -> Result<(), VncError> {
+        if !self.encodings.contains(&VncEncoding::QemuAudioPseudo) {
+            return Err(VncError::WrongServerMessage);
+        }
+        let permit = self.input_ch.reserve().await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(VncError::ClientNotRunning);
+        }
+        // Odd generations are subscribed. A block spanning a disable/re-enable
+        // must not reach the new subscription, even when its read finishes later.
+        if self
+            .audio_subscription
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                ((epoch & 1 != 0) != enabled).then_some(epoch.wrapping_add(1))
+            })
+            .is_ok()
+        {
+            permit.send(ClientMsg::SetQemuAudio(enabled));
+        }
+        Ok(())
     }
 
     /// Call only after the peer has sent EndOfContinuousUpdates to advertise support.
@@ -599,6 +625,7 @@ impl Clone for VncClient {
             is_apple_server: self.is_apple_server,
             rect_buffers: self.rect_buffers.clone(),
             encodings: Arc::clone(&self.encodings),
+            audio_subscription: Arc::clone(&self.audio_subscription),
         }
     }
 }
@@ -740,6 +767,8 @@ where
 
 #[derive(Default)]
 pub(super) struct DecodeOptions {
+    pub(super) audio_handler: Option<Box<dyn Fn(crate::AudioEvent) + Send + Sync>>,
+    audio_subscription: Arc<AtomicU32>,
     pub(super) emit_frame_complete: bool,
     pub(super) payload_start_pixels: Option<u32>,
     pub(super) measure_frame_bytes: bool,
@@ -790,6 +819,8 @@ where
     let mut hextile_decoder = codec::HextileDecoder::new(options.rect_buffers, options.emit_fills);
     let mut trle_decoder = codec::TrleDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
+    let mut audio_confirmed = false;
+    let mut ended_subscription = None;
     let mut screen = unpack_screen(shared_screen.load(Ordering::Acquire));
     let mut active_pf = *shared_pf
         .lock()
@@ -816,6 +847,7 @@ where
                 let pf = &active_pf;
                 let mut updates = crate::desktop::UpdateBatch::default();
                 let mut framebuffer_changed = false;
+                let mut audio_acks = 0;
                 let mut stats = FrameStats::default();
                 for _ in 0..rect_num {
                     let rect_start = stream.bytes.unwrap_or(0);
@@ -828,6 +860,7 @@ where
                         VncEncoding::DesktopSizePseudo
                             | VncEncoding::ExtendedDesktopSizePseudo
                             | VncEncoding::LastRectPseudo
+                            | VncEncoding::QemuAudioPseudo
                             | VncEncoding::CursorPseudo
                     ) {
                         crate::limits::rectangle(&rect.rect, screen)?;
@@ -836,6 +869,7 @@ where
                         rect.encoding,
                         VncEncoding::CursorPseudo
                             | VncEncoding::ExtendedDesktopSizePseudo
+                            | VncEncoding::QemuAudioPseudo
                             | VncEncoding::LastRectPseudo
                     ) {
                         if !updates.is_empty() {
@@ -932,6 +966,14 @@ where
                             ))
                             .await?;
                         }
+                        VncEncoding::QemuAudioPseudo => {
+                            // QEMU sends another acknowledgement after each SetEncodings.
+                            audio_acks += 1;
+                            if !audio_confirmed {
+                                audio_confirmed = true;
+                                output_func(VncEvent::QemuAudioSupported).await?;
+                            }
+                        }
                         VncEncoding::LastRectPseudo => {}
                         VncEncoding::ExtendedClipboardPseudo
                         | VncEncoding::ContinuousUpdatesPseudo
@@ -980,14 +1022,63 @@ where
                     desktop.observe(&update);
                     output_func(VncEvent::DesktopUpdate(update)).await?;
                 }
-                if options.emit_frame_complete {
+                // The standalone pseudo-rectangle answers SetEncodings, not a
+                // pending framebuffer request. Empty framebuffer replies still count.
+                if options.emit_frame_complete && (rect_num == 0 || audio_acks != rect_num) {
                     stats.rx_bytes = stream.bytes.unwrap_or(0) - message_start;
                     output_func(VncEvent::FrameComplete(stats)).await?;
                 }
             }
             ServerMsg::SetColorMapEntries => {}
             ServerMsg::Bell => {
-                output_func(VncEvent::Bell).await?;
+                if let Some(handler) = &options.audio_handler {
+                    handler(crate::AudioEvent::Bell);
+                } else {
+                    output_func(VncEvent::Bell).await?;
+                }
+            }
+            ServerMsg::Qemu => {
+                let subscription = options.audio_subscription.load(Ordering::Acquire);
+                if !audio_confirmed || stream.read_u8().await? != 1 {
+                    return Err(VncError::WrongServerMessage);
+                }
+                let subscribed = || {
+                    subscription & 1 != 0
+                        && options.audio_subscription.load(Ordering::Acquire) == subscription
+                };
+                match stream.read_u16().await? {
+                    0 => {
+                        ended_subscription = Some(subscription);
+                        if let Some(handler) =
+                            options.audio_handler.as_ref().filter(|_| subscribed())
+                        {
+                            handler(crate::AudioEvent::End);
+                        }
+                    }
+                    1 => ended_subscription = None,
+                    2 => {
+                        let mut len = stream.read_u32().await? as usize;
+                        // Validate before allocating. Read large replies in bounded
+                        // chunks comprising whole S16 stereo frames.
+                        if len > 1024 * 1024 || !len.is_multiple_of(4) {
+                            return Err(VncError::InvalidImageData);
+                        }
+                        while len > 0 {
+                            let count = len.min(16 * 1024);
+                            let mut data = vec![0; count];
+                            stream.read_exact(&mut data).await?;
+                            // An already active shared QEMU capture may deliver
+                            // data to a new subscriber without another Begin.
+                            if let Some(handler) = options.audio_handler.as_ref().filter(|_| {
+                                ended_subscription != Some(subscription) && subscribed()
+                            }) {
+                                handler(crate::AudioEvent::Pcm(data));
+                            }
+                            len -= count;
+                        }
+                    }
+                    _ => return Err(VncError::WrongServerMessage),
+                }
             }
             ServerMsg::ServerCutText(text) => {
                 output_func(VncEvent::Text(text)).await?;

@@ -23,6 +23,7 @@ Future<void> vncWorkerConnect({
   required int port,
   required String username,
   required String password,
+  required bool audioPlayback,
   int? sshGatewayId,
   PageGateway? pageGateway,
 }) => RustLib.instance.api.crateApiVncVncWorkerConnect(
@@ -31,6 +32,7 @@ Future<void> vncWorkerConnect({
   port: port,
   username: username,
   password: password,
+  audioPlayback: audioPlayback,
   sshGatewayId: sshGatewayId,
   pageGateway: pageGateway,
 );
@@ -73,6 +75,15 @@ Future<void> vncSetQualityMode({required int sessionId, required int mode}) =>
       sessionId: sessionId,
       mode: mode,
     );
+
+/// Controls local bells and requests or stops audio on supporting VNC servers.
+Future<void> vncSetAudioPlayback({
+  required int sessionId,
+  required bool enabled,
+}) => RustLib.instance.api.crateApiVncVncSetAudioPlayback(
+  sessionId: sessionId,
+  enabled: enabled,
+);
 
 /// Requests a VNC ExtendedDesktopSize resize. False means the server does not support it.
 Future<bool> vncResize({

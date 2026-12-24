@@ -5,7 +5,24 @@ import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 
-class FakeRdpSession implements RdpEngineSession {
+class FakeRdpSession implements RdpAudioSession {
+  FakeRdpSession({bool audioPlayback = true})
+    : audioMode = audioPlayback
+          ? DesktopAudioMode.playing
+          : DesktopAudioMode.disabled;
+
+  @override
+  DesktopAudioMode audioMode;
+  final audioChanges = <bool>[];
+  Future<void> Function(bool)? onAudioChange;
+
+  @override
+  Future<void> setAudioPlayback(bool enabled) async {
+    audioChanges.add(enabled);
+    await onAudioChange?.call(enabled);
+    audioMode = enabled ? DesktopAudioMode.playing : DesktopAudioMode.muted;
+  }
+
   final output = StreamController<RdpFrame>.broadcast();
   final keys = <(int, bool, bool)>[];
   final pointers = <(int, int, int, int)>[];
@@ -56,6 +73,7 @@ class FakeRdpEngine implements RdpEngine {
   final gateways = <SshGateway?>[];
   final connectedHosts = <Host>[];
   final attempts = <SshCredentials>[];
+  final audioOverrides = <bool?>[];
   int authentications = 0;
   Future<void>? cancellation;
   @override
@@ -65,7 +83,9 @@ class FakeRdpEngine implements RdpEngine {
     required HostKeyVerifier verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+    bool? audioPlaybackOverride,
   }) async {
+    audioOverrides.add(audioPlaybackOverride);
     gateways.add(gateway);
     connectedHosts.add(host);
     cancellation = cancelled;
@@ -77,7 +97,9 @@ class FakeRdpEngine implements RdpEngine {
     final error = authenticationError?.call(credentials, gateway);
     if (error != null) throw error;
     if (pending != null) return pending!.future;
-    final session = FakeRdpSession();
+    final session = FakeRdpSession(
+      audioPlayback: audioPlaybackOverride ?? true,
+    );
     created.add(session);
     return session;
   }

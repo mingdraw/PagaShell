@@ -104,12 +104,21 @@ where
             port,
             username,
             password,
+            audio_playback,
             page_gateway,
         } if version == VERSION => {
             connect_vnc(
                 &mut output,
                 first.id,
-                vnc::connect(host, port, username, password, None, page_gateway),
+                vnc::connect(
+                    host,
+                    port,
+                    username,
+                    password,
+                    audio_playback,
+                    None,
+                    page_gateway,
+                ),
             )
             .await?
         }
@@ -117,13 +126,19 @@ where
             version,
             username,
             password,
+            audio_playback,
             tunnel_handle,
         } if version == VERSION => match accept_tunnel(tunnel_handle) {
             Ok(pipe) => {
                 connect_vnc(
                     &mut output,
                     first.id,
-                    vnc::connect_transport(username, password, desktop::Transport::Pipe(pipe)),
+                    vnc::connect_transport(
+                        username,
+                        password,
+                        audio_playback,
+                        desktop::Transport::Pipe(pipe),
+                    ),
                 )
                 .await?
             }
@@ -464,6 +479,12 @@ async fn invoke(
         }
         (SessionKind::Vnc(session_id), Request::NetworkStats) => {
             return Ok(Reply::NetworkStats(vnc::network_stats(session_id).await?));
+        }
+        (SessionKind::Rdp(session_id), Request::SetAudioPlayback(enabled)) => {
+            desktop::set_audio_playback(session_id, enabled).await?;
+        }
+        (SessionKind::Vnc(session_id), Request::SetAudioPlayback(enabled)) => {
+            vnc::set_audio_playback(session_id, enabled).await?;
         }
         (SessionKind::Rdp(session_id), Request::SetQualityMode { mode }) => {
             desktop::set_quality_mode(session_id, mode).await?;

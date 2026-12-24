@@ -291,7 +291,7 @@ void main() {
     expect(restored.expandedFolders(SidebarSection.services), {'opened'});
     expect(restored.recentHostIds, ['host-1']);
   });
-  test('RDP 保留旧性能模式，重开后恢复硬件加速和默认全屏偏好', () async {
+  test('RDP 默认接收声音，重开后保留已关闭的声音及其他独立偏好', () async {
     final directory = await Directory.systemTemp.createTemp('pagashell-rdp-');
     addTearDown(() => directory.delete(recursive: true));
     final file = File('${directory.path}/test.sqlite');
@@ -314,8 +314,10 @@ void main() {
       final initial = await controller.readRdpPreferences();
       expect(initial.performanceMode, isTrue);
       expect(initial.hardwareAcceleration, isTrue);
+      expect(initial.audioPlayback, isTrue);
       expect(controller.rdpStartFullscreen.value, isFalse);
       await controller.setRdpHardwareAcceleration(false);
+      await controller.setRdpAudioPlayback(false);
       await controller.setRdpStartFullscreen(true);
     } finally {
       controller.onClose();
@@ -332,6 +334,12 @@ void main() {
     final saved = await restored.readRdpPreferences();
     expect(saved.performanceMode, isTrue);
     expect(saved.hardwareAcceleration, isFalse);
+    expect(saved.audioPlayback, isFalse);
+    await restored.setRdpAudioPlayback(true);
+    expect(
+      await DriftSettingsRepository(reopened).readRdpAudioPlayback(),
+      isTrue,
+    );
     expect(restored.rdpStartFullscreen.value, isTrue);
   });
 

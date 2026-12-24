@@ -2,6 +2,7 @@ pub mod api;
 mod call_log;
 pub(crate) mod daemon;
 mod desktop;
+mod desktop_audio;
 mod desktop_bitmap_cache;
 mod desktop_clipboard;
 mod desktop_diagnostics;

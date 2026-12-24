@@ -209,6 +209,7 @@ pub async fn desktop_authenticate(
     domain: String,
     keyboard_layout: Option<u32>,
     performance_mode: bool,
+    audio_playback: bool,
     gpu_compositing: bool,
     h264_hardware_decoding: bool,
     rdp_drive_mappings: Vec<DesktopDriveMapping>,
@@ -217,6 +218,7 @@ pub async fn desktop_authenticate(
     let preferences = crate::rdp::ClientPreferences {
         keyboard_layout,
         performance_mode,
+        audio_playback,
         h264_hardware_decoding,
         rdp_drive_mappings,
         bitmap_cache,
@@ -493,6 +495,12 @@ pub async fn desktop_network_stats(session_id: u32) -> Result<DesktopNetworkStat
 pub async fn desktop_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
     route_worker!(session_id, set_quality_mode(mode));
     crate::desktop::set_quality_mode(session_id, mode).await
+}
+
+/// Mute or resume an already negotiated RDP audio channel.
+pub async fn desktop_set_audio_playback(session_id: u32, enabled: bool) -> Result<()> {
+    route_worker!(session_id, set_audio_playback(enabled));
+    crate::desktop::set_audio_playback(session_id, enabled).await
 }
 
 pub async fn desktop_disconnect(session_id: u32) -> Result<()> {

@@ -6,7 +6,7 @@
 
 - Flutter stable ≥ 3.47 / Dart ≥ 3.13（`flutter --version`）；shadcn_flutter 组件需要此工具链
 - Rust stable（`cargo --version`）；cargokit 随 Flutter 构建编译 SSH 引擎
-- 平台工具链：Windows 需 Visual Studio C++ 工作负载；macOS 需 Xcode；Linux 需 `ninja-build libgtk-3-dev`
+- 平台工具链包括 Windows 的 Visual Studio C++ 工作负载、macOS 的 Xcode 和 Linux 的 `ninja-build libgtk-3-dev libasound2-dev`。
 - 桌面构建使用 Rust（Cargo）与 Flutter 内置 Dart SDK 编译打包虚拟网卡组件（`rust/virtual_adapter/`）
 
 ```bash

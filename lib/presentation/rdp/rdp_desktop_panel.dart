@@ -26,6 +26,7 @@ import '../settings/shortcut_bindings.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import '../vnc/vnc_keyboard.dart';
+import 'rdp_audio_menu.dart';
 import 'rdp_fullscreen_toolbar.dart';
 import 'rdp_input_queue.dart';
 import 'rdp_local_text_input.dart';
@@ -47,6 +48,7 @@ class RdpDesktopPanel extends StatefulWidget {
     this.fullscreenBusy = false,
     this.onToggleFullscreen,
     this.onCloseFullscreenTab,
+    this.onReconnectAudio,
     this.protocolLabel = 'RDP',
     this.dynamicResolution = true,
   });
@@ -57,6 +59,7 @@ class RdpDesktopPanel extends StatefulWidget {
   final bool fullscreenBusy;
   final VoidCallback? onToggleFullscreen;
   final VoidCallback? onCloseFullscreenTab;
+  final Future<void> Function(bool enabled)? onReconnectAudio;
   final String protocolLabel;
   final bool dynamicResolution;
   @override
@@ -1092,7 +1095,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     setState(() => _openMenus = math.max(0, _openMenus + (open ? 1 : -1)));
     if (open) _release();
     _syncRemoteKeyboard();
-    if (!open && widget.active) _focus.requestFocus();
+    if (_openMenus == 0 && widget.active) _focus.requestFocus();
   }
 
   Widget _toolbar(BuildContext context) => Container(
@@ -1192,6 +1195,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           ],
         ),
       ),
+      if (widget.session case final RdpAudioSession audio)
+        RdpAudioMenu(
+          key: ObjectKey(audio),
+          session: audio,
+          enabled: widget.active && !_failed && !widget.fullscreenBusy,
+          onMenuVisibilityChanged: _menuVisibilityChanged,
+          onReconnect: widget.onReconnectAudio,
+        ),
       shadcn.OutlineButton(
         onPressed: _secureAttention,
         size: widget.fullscreen

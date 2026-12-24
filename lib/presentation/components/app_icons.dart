@@ -133,6 +133,9 @@ enum AppIcons {
   triangleAlert(Mdi.alert),
   unplug(Mdi.power_plug_off),
   upload(Mdi.upload),
+  volumeHigh(Mdi.volume_high),
+  volumeMute(Mdi.volume_mute),
+  volumeOff(Mdi.volume_off),
   windowMaximize(Mdi.window_maximize),
   wrench(Mdi.wrench),
   x(Mdi.close);

@@ -85,6 +85,10 @@ abstract interface class SettingsRepository {
 
   Future<void> saveRdpHardwareAcceleration(bool enabled);
 
+  Future<bool?> readRdpAudioPlayback();
+
+  Future<void> saveRdpAudioPlayback(bool enabled);
+
   Future<bool> readRdpStartFullscreen();
 
   Future<void> saveRdpStartFullscreen(bool enabled);

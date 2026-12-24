@@ -104,6 +104,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 
 ### 9. 原生远程桌面（RDP & VNC）
 
+- **远端声音**可在「设置 → RDP」统一开关，也可在普通或全屏工具栏临时调整当前连接。RDP 支持本机静音和重连停收，支持 QEMU 音频扩展的 VNC 可直接切换接收状态。标准 VNC 仅提供响铃提示。
 - **RDP（Windows 远程桌面）**：基于升级后的 **IronRDP 0.19** 内核，支持证书指纹核验、网络延迟与丢包帧率监测、**自适应画质**（切换不重连）、**硬件加速**（GPU 合成 + H.264 硬件解码）、动态分辨率、**本机输入法切换**、按需延迟传输双向文字/文件剪贴板与**本机文件夹磁盘映射**；在 **macOS、Windows 和 Linux 三平台** 均支持通过独立子进程隔离运行单会话。详见 [RDP 使用说明](docs/rdp-service.md)。
 - **VNC（含 macOS 屏幕共享）**：支持标准 RFB 与 **macOS 屏幕共享 / 远程管理（Apple ARD 认证）**、Tight/JPEG、ZRLE、Zlib、Hextile 编码与局部低延迟刷新、自适应画质、动态分辨率、双向文本剪贴板与 macOS `Option` / `Command` 键位映射；支持 RDP/VNC 共用「连接默认全屏」与跨平台独立子进程隔离。详见 [VNC 使用说明](docs/vnc-service.md)。
 
@@ -123,7 +124,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 | --- | --- |
 | **macOS** | 打开 `.dmg`，将 `PagaShell.app` 拖入「应用程序」。 |
 | **Windows** | 将 `.zip` 完整解压到独立文件夹，运行 `pagashell.exe`，保留同目录 DLL 与 `data` 目录。 |
-| **Linux** | 解压 `.tar.gz` 后运行 `./pagashell`，系统需安装 GTK 3 与 `libsecret`。 |
+| **Linux** | 解压 `.tar.gz` 后运行 `./pagashell`，系统需安装 GTK 3、`libsecret` 与 ALSA 运行库（`libasound.so.2`）。 |
 
 > **校验与安全提示**：发布页提供 `checksums.txt`，可用于核对安装包 SHA-256。macOS 发布包尚未公证，Windows 发布包未签名；Windows 首次运行若出现 SmartScreen 提示，请先核对下载来源与校验和，再选择「更多信息 → 仍要运行」。已安装版本可在「设置 → 关于」检查并安装更新（详见 [软件更新](docs/software-updates.md)）。
 

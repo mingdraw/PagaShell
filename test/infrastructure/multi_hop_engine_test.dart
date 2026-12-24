@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
+import 'package:pagashell/domain/rdp/rdp_engine.dart';
+import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
@@ -18,6 +20,8 @@ class _MultiHopRustApi extends RustLibApi {
   final disconnectedSsh = <int>[];
   final disconnectedDesktop = <int>[];
   final disconnectedVnc = <int>[];
+  final vncAudio = <bool>[];
+  final vncAudioChanges = <(int, bool)>[];
   final stoppedProxies = <int>[];
   Completer<void>? stallNextViaGateway;
   Stream<agent_ops.SshExecEvent>? nextExecStream;
@@ -190,6 +194,7 @@ class _MultiHopRustApi extends RustLibApi {
     required String domain,
     int? keyboardLayout,
     required bool performanceMode,
+    required bool audioPlayback,
     required bool gpuCompositing,
     required bool h264HardwareDecoding,
     required List<DesktopDriveMapping> rdpDriveMappings,
@@ -204,6 +209,14 @@ class _MultiHopRustApi extends RustLibApi {
   }) async {
     disconnectedDesktop.add(sessionId);
     events.add('rdpDisconnect($sessionId)');
+  }
+
+  @override
+  Future<void> crateApiVncVncSetAudioPlayback({
+    required int sessionId,
+    required bool enabled,
+  }) async {
+    vncAudioChanges.add((sessionId, enabled));
   }
 
   @override
@@ -223,9 +236,11 @@ class _MultiHopRustApi extends RustLibApi {
     required int port,
     required String username,
     required String password,
+    required bool audioPlayback,
     int? sshGatewayId,
     PageGateway? pageGateway,
   }) async {
+    vncAudio.add(audioPlayback);
     events.add(
       'vncConnect(ssh=$sshGatewayId,page=${pageGateway?.clientId}):$host:$port',
     );
@@ -614,12 +629,23 @@ void main() {
         gatewayId: 'page-ssh',
       );
 
-      final session = await const RustVncEngine().connectDesktop(
-        vncHost,
-        _creds,
-        gateway: jump,
-        verifyHostKey: (_) async => true,
-      );
+      final session =
+          await RustVncEngine(
+            preferences: () async => const RdpPreferences(audioPlayback: false),
+          ).connectDesktop(
+            vncHost,
+            _creds,
+            gateway: jump,
+            verifyHostKey: (_) async => true,
+          );
+      expect(api.vncAudio, [false]);
+      final audio = session as RdpAudioSession;
+      expect(audio.audioMode, DesktopAudioMode.disabled);
+      await audio.setAudioPlayback(true);
+      expect(audio.audioMode, DesktopAudioMode.playing);
+      await audio.setAudioPlayback(false);
+      expect(audio.audioMode, DesktopAudioMode.disabled);
+      expect(api.vncAudioChanges, [(900, true), (900, false)]);
       expect(api.events, [
         'viaPage(relay.example:site-a):jump.lan:2222->101',
         'auth(101:jump-user)',
@@ -681,6 +707,7 @@ void main() {
         gateway: hop2,
         verifyHostKey: (_) async => true,
       );
+      expect(api.vncAudio, [true]);
       expect(api.events, [
         'ssh:hop1.internal:2201->103',
         'auth(103:u1)',

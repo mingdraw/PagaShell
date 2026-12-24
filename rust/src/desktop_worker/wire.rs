@@ -60,6 +60,8 @@ pub(super) enum Request {
         #[serde(default)]
         username: String,
         password: String,
+        #[serde(default)]
+        audio_playback: bool,
         page_gateway: Option<crate::api::page::PageGateway>,
     },
     VncConnectTunnel {
@@ -67,6 +69,8 @@ pub(super) enum Request {
         #[serde(default)]
         username: String,
         password: String,
+        #[serde(default)]
+        audio_playback: bool,
         tunnel_handle: u64,
     },
     Authenticate {
@@ -110,6 +114,7 @@ pub(super) enum Request {
         height: u16,
     },
     NetworkStats,
+    SetAudioPlayback(bool),
     SetQualityMode {
         mode: u8,
     },
@@ -665,6 +670,7 @@ mod tests {
                     preferences: crate::rdp::ClientPreferences {
                         keyboard_layout: Some(0x0804),
                         performance_mode: true,
+                        audio_playback: true,
                         h264_hardware_decoding: true,
                         rdp_drive_mappings: vec![
                             crate::api::desktop::DesktopDriveMapping {
@@ -689,6 +695,7 @@ mod tests {
             Request::Authenticate { preferences, gpu_adapter_luid: None, .. }
                 if preferences.keyboard_layout == Some(0x0804)
                     && preferences.performance_mode && preferences.h264_hardware_decoding
+                    && preferences.audio_playback
                     && matches!(preferences.rdp_drive_mappings.as_slice(), [first, second]
                         if first.name == "Exchange"
                             && first.local_path == r"C:\Users\test\Exchange"
@@ -726,12 +733,14 @@ mod tests {
                 port: 5900,
                 username: "mac-user".into(),
                 password: "pw".into(),
+                audio_playback: true,
                 page_gateway: Some(gateway),
             },
             Request::VncConnectTunnel {
                 version: VERSION,
                 username: "mac-user".into(),
                 password: "pw".into(),
+                audio_playback: false,
                 tunnel_handle: 0x5678,
             },
             Request::VncInput {
@@ -776,6 +785,7 @@ mod tests {
             read::<Request>(&mut reader).await.unwrap().body,
             Request::VncConnect {
                 port: 5900,
+                audio_playback: true,
                 page_gateway: Some(_),
                 ..
             }
@@ -784,6 +794,7 @@ mod tests {
             read::<Request>(&mut reader).await.unwrap().body,
             Request::VncConnectTunnel {
                 tunnel_handle: 0x5678,
+                audio_playback: false,
                 ..
             }
         ));
@@ -850,7 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_stats_and_quality_mode_round_trip_over_pipe() {
+    async fn network_stats_quality_and_audio_round_trip_over_pipe() {
         let (mut writer, mut reader) = tokio::io::duplex(2048);
         write(
             &mut writer,
@@ -878,6 +889,22 @@ mod tests {
             read::<Request>(&mut reader).await.unwrap().body,
             Request::SetQualityMode { mode: 2 }
         ));
+
+        for enabled in [false, true] {
+            write(
+                &mut writer,
+                Packet {
+                    id: 13,
+                    body: Request::SetAudioPlayback(enabled),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read::<Request>(&mut reader).await.unwrap().body,
+                Request::SetAudioPlayback(value) if value == enabled
+            ));
+        }
 
         let expected = DesktopNetworkStats {
             rtt_ms: Some(42),

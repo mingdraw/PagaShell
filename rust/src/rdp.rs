@@ -137,6 +137,8 @@ pub(crate) struct ClientPreferences {
     pub keyboard_layout: Option<u32>,
     pub performance_mode: bool,
     #[serde(default)]
+    pub audio_playback: bool,
+    #[serde(default)]
     pub h264_hardware_decoding: bool,
     #[serde(default)]
     pub rdp_drive_mappings: Vec<crate::api::desktop::DesktopDriveMapping>,
@@ -147,6 +149,11 @@ pub(crate) struct ClientPreferences {
 impl ClientPreferences {
     pub fn apply_to(&self, config: &mut connector::Config) {
         use pdu::rdp::client_info::PerformanceFlags;
+        config.audio_playback_mode = Some(if self.audio_playback {
+            connector::AudioPlaybackMode::Client
+        } else {
+            connector::AudioPlaybackMode::Disabled
+        });
         if let Some(layout) = self.keyboard_layout {
             config.keyboard_layout = layout;
         }

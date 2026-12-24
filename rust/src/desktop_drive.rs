@@ -46,8 +46,12 @@ pub(crate) fn attach(
                 .collect(),
         )),
     );
-    // Windows requires RDPSND to be present before issuing RDPDR requests.
-    connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+    // Windows expects RDPSND alongside RDPDR. Only use the empty-format
+    // placeholder when playback is disabled. The real channel is attached
+    // with the audio DVCs whether or not there are drives.
+    if connector.config.audio_playback_mode() != ironrdp::connector::AudioPlaybackMode::Client {
+        connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+    }
     Ok(())
 }
 

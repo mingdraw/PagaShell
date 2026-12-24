@@ -15,6 +15,8 @@ class _RdpApi extends RustLibApi {
   String? username;
   String? domain;
   bool? performanceMode;
+  bool? audioPlayback;
+  final audioChanges = <(int, bool)>[];
   bool? gpuCompositing;
   bool? h264HardwareDecoding;
   List<DesktopDriveMapping> rdpDriveMappings = const [];
@@ -46,6 +48,7 @@ class _RdpApi extends RustLibApi {
     required String domain,
     int? keyboardLayout,
     required bool performanceMode,
+    required bool audioPlayback,
     required bool gpuCompositing,
     required bool h264HardwareDecoding,
     required List<DesktopDriveMapping> rdpDriveMappings,
@@ -55,9 +58,18 @@ class _RdpApi extends RustLibApi {
     this.username = username;
     this.domain = domain;
     this.performanceMode = performanceMode;
+    this.audioPlayback = audioPlayback;
     this.gpuCompositing = gpuCompositing;
     this.h264HardwareDecoding = h264HardwareDecoding;
     this.rdpDriveMappings = rdpDriveMappings;
+  }
+
+  @override
+  Future<void> crateApiDesktopDesktopSetAudioPlayback({
+    required int sessionId,
+    required bool enabled,
+  }) async {
+    audioChanges.add((sessionId, enabled));
   }
 
   @override
@@ -181,6 +193,40 @@ void main() {
     }
   });
 
+  test('RDP 临时重连覆盖和本地静音互相独立，关闭的通道只能通过重连开启', () async {
+    final engine = RustRdpEngine(
+      preferences: () async => const RdpPreferences(audioPlayback: false),
+    );
+    const credentials = SshCredentials.password('test-password');
+    final session = await engine.connectDesktop(
+      host,
+      credentials,
+      verifyHostKey: (_) async => true,
+      audioPlaybackOverride: true,
+    ) as RdpAudioSession;
+    expect(api.audioPlayback, isTrue);
+    expect(session.audioMode, DesktopAudioMode.playing);
+    await session.setAudioPlayback(false);
+    await session.setAudioPlayback(false);
+    expect(session.audioMode, DesktopAudioMode.muted);
+    await session.setAudioPlayback(true);
+    await session.close();
+    await session.setAudioPlayback(false);
+    final next = await engine.connectDesktop(
+      host,
+      credentials,
+      verifyHostKey: (_) async => true,
+    ) as RdpAudioSession;
+    expect(api.audioPlayback, isFalse);
+    expect(next.audioMode, DesktopAudioMode.disabled);
+    await expectLater(
+      next.setAudioPlayback(true),
+      throwsA(isA<SshEngineException>()),
+    );
+    expect(api.audioChanges, [(1, false), (1, true)]);
+    await next.close();
+  });
+
   test('默认请求外部纹理，硬件开关独立控制 GPU 合成和 H.264 硬解', () async {
     const textureChannel = MethodChannel('pagashell/rdpTexture');
     final messenger = binding.defaultBinaryMessenger;
@@ -211,9 +257,13 @@ void main() {
       },
     );
     expect(api.performanceMode, isTrue);
+    expect(api.audioPlayback, isTrue);
     expect(api.gpuCompositing, isFalse);
     expect(api.h264HardwareDecoding, isFalse);
-    options = const RdpPreferences(hardwareAcceleration: true);
+    options = const RdpPreferences(
+      hardwareAcceleration: true,
+      audioPlayback: false,
+    );
     expect((await session.frames.first).rgba, [0, 0, 0, 255]);
     expect(textureAttaches, [0]);
     await session.close();
@@ -224,6 +274,7 @@ void main() {
       verifyHostKey: (_) async => true,
     );
     expect(api.performanceMode, isFalse);
+    expect(api.audioPlayback, isFalse);
     expect(api.gpuCompositing, isTrue);
     expect(api.h264HardwareDecoding, isTrue);
     expect(textureAttaches, [0, 1]);

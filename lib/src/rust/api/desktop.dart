@@ -102,6 +102,7 @@ Future<void> desktopAuthenticate({
   required String domain,
   int? keyboardLayout,
   required bool performanceMode,
+  required bool audioPlayback,
   required bool gpuCompositing,
   required bool h264HardwareDecoding,
   required List<DesktopDriveMapping> rdpDriveMappings,
@@ -114,6 +115,7 @@ Future<void> desktopAuthenticate({
   domain: domain,
   keyboardLayout: keyboardLayout,
   performanceMode: performanceMode,
+  audioPlayback: audioPlayback,
   gpuCompositing: gpuCompositing,
   h264HardwareDecoding: h264HardwareDecoding,
   rdpDriveMappings: rdpDriveMappings,
@@ -222,6 +224,15 @@ Future<void> desktopSetQualityMode({
 }) => RustLib.instance.api.crateApiDesktopDesktopSetQualityMode(
   sessionId: sessionId,
   mode: mode,
+);
+
+/// Mute or resume an already negotiated RDP audio channel.
+Future<void> desktopSetAudioPlayback({
+  required int sessionId,
+  required bool enabled,
+}) => RustLib.instance.api.crateApiDesktopDesktopSetAudioPlayback(
+  sessionId: sessionId,
+  enabled: enabled,
 );
 
 Future<void> desktopDisconnect({required int sessionId}) =>

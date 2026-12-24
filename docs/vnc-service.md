@@ -19,6 +19,14 @@ macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可
 
 支持 [Extended Clipboard](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#extended-clipboard-pseudo-encoding) 的服务端在复制时只通告有新文本，读取时才传输文本。对仅支持旧版剪贴板的服务端，请在远程画面内使用粘贴快捷键发送本机文本；对端仍可能在复制时主动推送文本。VNC 剪贴板只支持文字。
 
+## 远端声音
+
+「设置 → RDP → 接收远端声音」决定新连接的默认行为。点击当前 VNC 工具栏的扬声器，在「接收并播放」和「不接收」之间切换，无需断开。普通和全屏模式共用同一个状态，其他标签与保存的设置保持不变。
+
+远端系统声音需要服务端提供 [QEMU 音频扩展](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#qemu-audio-pseudo-encoding)。标准 RFB 只提供 [Bell 响铃事件](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.6.3)，Apple ARD 登录成功也不代表支持音频扩展。关闭接收同时关闭本机响铃提示。Linux 响铃使用可选的 `/usr/bin/canberra-gtk-play`。
+
+如果 QEMU 虚拟机有画面但没有声音，请检查虚拟机内选用的输出设备。启动 QEMU 时若显式指定了 `-audiodev`，请确认虚拟声卡与 [VNC 的 `audiodev` 选项](https://www.qemu.org/docs/master/system/invocation.html) 使用同一个音频后端 ID。
+
 ## 支持范围
 
 - 支持 [RFB 3.3 / 3.7 / 3.8](https://www.rfc-editor.org/rfc/rfc6143) 与 macOS 屏幕共享（`RFB 3.889`）。
@@ -34,6 +42,7 @@ macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可
 ### 协议实现
 
 - Rust 引擎基于本地补丁版 `vnc-rs 0.6.0`（见 `rust/vendor/vnc-rs`），经 flutter_rust_bridge 接入。
+- 客户端通过 `-259` 探测音频能力。只有收到服务端确认且用户开启接收后，才会请求 48 kHz、16 位双声道 PCM 并启用传输。关闭时发送 Disable 并释放播放缓冲。音频数据直接送入会话播放队列，单独的音频能力确认不消耗画面请求。
 - 兼容 `RFB 003.889` 握手并协商 `RFB 003.008`，实现 Apple ARD 安全类型 `30`（DH + MD5 + AES-128-ECB）、原生 32 位像素格式直通（含 LE BGRA / BE xRGB）、16 位 RGB565 动态切换（含光标解码）、`SetColorMapEntries` 忽略及 macOS `Option` / `Command` 键位映射。切换像素格式时会等待当前更新结束，再请求全量刷新。
 - VNC 与 RDP 共享持久帧流。VNC 逐次请求时最多预取两次未交付的有效更新；支持 [ContinuousUpdates](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#enablecontinuousupdates) 的服务端确认能力后可主动推送。后台、前端消费不及时或要切换像素格式时暂停推送，已在途的更新仍合并进帧缓冲。切换像素格式前等待推送停止的确认，并响应服务端的 [Fence](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#serverfence) 请求。
 - 逐次请求时，高画质档对小范围更新缩短等待。窗口可见、显示端已准备好接收且仅有一次已完成的有效更新时，若累计变化不超过 16,384 个像素，下一次增量请求可提前 8 毫秒。空闲期最多保留两个刷新间隔的余量。可见且等待收帧时，高画质增量请求对最多 4 毫秒的唤醒延迟沿用原计划时间，避免延迟累积。积压、降档和连续推送沿用各自的节奏。持续小更新可能增加请求频率和带宽占用。

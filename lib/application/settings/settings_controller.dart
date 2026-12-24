@@ -43,6 +43,7 @@ class SettingsController extends GetxController {
     RdpPreferences rdpDefaults = const RdpPreferences(),
   }) : _platform = defaultTargetPlatform,
        rdpPerformanceMode = rdpDefaults.performanceMode.obs,
+       rdpAudioPlayback = rdpDefaults.audioPlayback.obs,
        rdpHardwareAcceleration = rdpDefaults.hardwareAcceleration.obs;
 
   final SettingsRepository _repository;
@@ -109,9 +110,11 @@ class SettingsController extends GetxController {
   final savingExperimentalRemoteCode = false.obs;
   final RxBool rdpPerformanceMode;
   final RxBool rdpHardwareAcceleration;
+  final RxBool rdpAudioPlayback;
   final rdpStartFullscreen = false.obs;
   final savingRdpPerformanceMode = false.obs;
   final savingRdpHardwareAcceleration = false.obs;
+  final savingRdpAudioPlayback = false.obs;
   final savingRdpStartFullscreen = false.obs;
   final isLoaded = false.obs;
   final automaticUpdates = true.obs;
@@ -265,6 +268,14 @@ class SettingsController extends GetxController {
       repository.readRdpHardwareAcceleration().then<void>((saved) {
         if (!isClosed && saved != null) rdpHardwareAcceleration.value = saved;
       }, onError: (Object _) {}),
+      repository.readRdpAudioPlayback().then<void>(
+        (saved) {
+          if (!isClosed && saved != null) rdpAudioPlayback.value = saved;
+        },
+        onError: (Object _) {
+          if (!isClosed) rdpAudioPlayback.value = false;
+        },
+      ),
       repository.readRdpStartFullscreen().then<void>((saved) {
         if (!isClosed) rdpStartFullscreen.value = saved;
       }, onError: (Object _) {}),
@@ -564,6 +575,7 @@ class SettingsController extends GetxController {
     return RdpPreferences(
       performanceMode: rdpPerformanceMode.value,
       hardwareAcceleration: rdpHardwareAcceleration.value,
+      audioPlayback: rdpAudioPlayback.value,
     );
   }
 
@@ -597,6 +609,13 @@ class SettingsController extends GetxController {
     rdpHardwareAcceleration,
     savingRdpHardwareAcceleration,
     _repository.saveRdpHardwareAcceleration,
+  );
+
+  Future<void> setRdpAudioPlayback(bool enabled) => _setFlag(
+    enabled,
+    rdpAudioPlayback,
+    savingRdpAudioPlayback,
+    _repository.saveRdpAudioPlayback,
   );
 
   Future<void> setRdpStartFullscreen(bool enabled) => _setFlag(

@@ -615,6 +615,7 @@ class RustRdpEngine implements RdpEngine {
     required HostKeyVerifier verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+    bool? audioPlaybackOverride,
   }) async {
     if (credentials.authType != AuthType.password) {
       throw const SshEngineException('RDP 仅支持密码认证，请修改所选凭证');
@@ -723,6 +724,7 @@ class RustRdpEngine implements RdpEngine {
       checkCancelled();
       final keyboardState = await _windowsRdpKeyboardState();
       final options = await preferences?.call() ?? startupPreferences;
+      final audioPlayback = audioPlaybackOverride ?? options.audioPlayback;
       final useGpuCompositing =
           options.hardwareAcceleration &&
           _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_GPU']);
@@ -743,6 +745,7 @@ class RustRdpEngine implements RdpEngine {
         domain: credentials.rdpDomain ?? host.rdpDomain,
         keyboardLayout: keyboardState?['layout'],
         performanceMode: options.performanceMode,
+        audioPlayback: audioPlayback,
         gpuCompositing: textureAttached && useGpuCompositing,
         h264HardwareDecoding: useH264HardwareDecoding,
         bitmapCache: cache,
@@ -759,6 +762,7 @@ class RustRdpEngine implements RdpEngine {
       return _RustRdpDesktopSession(
         id,
         sshGateway,
+        audioPlayback: audioPlayback,
         preAttachedTexture: textureAttached,
       );
     } on AnyhowException catch (e) {
@@ -772,8 +776,9 @@ class RustRdpEngine implements RdpEngine {
 }
 
 class RustVncEngine implements VncEngine {
-  const RustVncEngine({this.readAgentEndpoint});
+  const RustVncEngine({this.preferences, this.readAgentEndpoint});
 
+  final Future<RdpPreferences> Function()? preferences;
   final Future<String?> Function()? readAgentEndpoint;
 
   @override
@@ -783,6 +788,7 @@ class RustVncEngine implements VncEngine {
     required HostKeyVerifier verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+    bool? audioPlaybackOverride,
   }) async {
     if (credentials.authType != AuthType.password) {
       throw const SshEngineException('VNC 仅支持密码认证，请修改所选凭证');
@@ -850,6 +856,9 @@ class RustVncEngine implements VncEngine {
       final pageGateway = gateway?.host.gatewayType == GatewayType.page
           ? _pageSettings(gateway!)
           : null;
+      final options = await preferences?.call() ?? const RdpPreferences();
+      final audioPlayback = audioPlaybackOverride ?? options.audioPlayback;
+      checkCancelled();
       final worker = await vnc.vncWorkerOpen();
       id = worker.sessionId;
       checkCancelled();
@@ -859,6 +868,7 @@ class RustVncEngine implements VncEngine {
         port: host.port,
         username: username,
         password: credentials.password ?? '',
+        audioPlayback: audioPlayback,
         sshGatewayId: sshGateway?._sessionId,
         pageGateway: pageGateway,
       );
@@ -871,6 +881,7 @@ class RustVncEngine implements VncEngine {
       return _RustVncDesktopSession(
         id,
         sshGateway,
+        audioPlayback: audioPlayback,
         preAttachedTexture: textureAttached,
       );
     } on AnyhowException catch (e) {
@@ -917,6 +928,7 @@ class _RustRdpDesktopSession extends _RustDesktopSession
   _RustRdpDesktopSession(
     super.id,
     super.gateway, {
+    required super.audioPlayback,
     super.preAttachedTexture = false,
   });
 
@@ -963,6 +975,7 @@ class _RustVncDesktopSession extends _RustDesktopSession
   _RustVncDesktopSession(
     super.id,
     super.gateway, {
+    required super.audioPlayback,
     super.preAttachedTexture = false,
   }) : super(isVnc: true);
 
@@ -1006,15 +1019,19 @@ class _RustDesktopSession
     implements
         RdpEngineSession,
         RdpNetworkSession,
+        RdpAudioSession,
         RdpClipboardSession,
         RdpFrameVisibilitySession,
         RdpPresentationSession {
   _RustDesktopSession(
     this.id,
     this.gateway, {
+    required bool audioPlayback,
     this.isVnc = false,
     bool preAttachedTexture = false,
-  }) {
+  }) : _audioMode = audioPlayback
+           ? DesktopAudioMode.playing
+           : DesktopAudioMode.disabled {
     _textureWanted = preAttachedTexture;
     if (preAttachedTexture) {
       _textureRegistration = Future<bool>.value(true);
@@ -1153,6 +1170,32 @@ class _RustDesktopSession
       // Transient IPC/shutdown errors are handled by the primary frame stream.
     } finally {
       _networkPolling = false;
+    }
+  }
+
+  DesktopAudioMode _audioMode;
+  @override
+  DesktopAudioMode get audioMode => _audioMode;
+
+  @override
+  Future<void> setAudioPlayback(bool enabled) async {
+    if (_closed || enabled == (_audioMode == DesktopAudioMode.playing)) return;
+    if (!isVnc && _audioMode == DesktopAudioMode.disabled) {
+      throw const SshEngineException('需要重新连接以启用远端声音');
+    }
+    try {
+      await (isVnc ? vnc.vncSetAudioPlayback : desktop.desktopSetAudioPlayback)(
+        sessionId: id,
+        enabled: enabled,
+      );
+      if (_closed) return;
+      _audioMode = enabled
+          ? DesktopAudioMode.playing
+          : isVnc
+          ? DesktopAudioMode.disabled
+          : DesktopAudioMode.muted;
+    } on AnyhowException catch (error) {
+      throw _runtimeError(error);
     }
   }
 

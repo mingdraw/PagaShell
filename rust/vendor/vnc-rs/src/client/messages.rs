@@ -9,6 +9,7 @@ const MAX_FENCE_PAYLOAD: usize = 64;
 pub(super) enum ClientMsg {
     SetPixelFormat(PixelFormat),
     SetEncodings(Vec<VncEncoding>, EncodingHints),
+    SetQemuAudio(bool),
     FramebufferUpdateRequest(Rect, u8),
     ContinuousUpdates {
         enable: bool,
@@ -46,6 +47,17 @@ impl ClientMsg {
                 for hint in hints {
                     payload.extend_from_slice(&hint.to_be_bytes());
                 }
+                Ok(())
+            }
+            ClientMsg::SetQemuAudio(true) => {
+                // SetFormat (S16, stereo) must precede Enable on the wire.
+                payload.extend_from_slice(&[255, 1, 0, 2, 3, 2]);
+                payload.extend_from_slice(&crate::QEMU_AUDIO_RATE.to_be_bytes());
+                payload.extend_from_slice(&[255, 1, 0, 0]);
+                Ok(())
+            }
+            ClientMsg::SetQemuAudio(false) => {
+                payload.extend_from_slice(&[255, 1, 0, 1]);
                 Ok(())
             }
             ClientMsg::FramebufferUpdateRequest(rect, incremental) => {
@@ -134,6 +146,7 @@ pub(super) enum ServerMsg {
     FramebufferUpdate(u16),
     SetColorMapEntries,
     Bell,
+    Qemu,
     ServerCutText(String),
     Clipboard(Option<ExtendedClipboard>),
     EndOfContinuousUpdates,
@@ -232,6 +245,7 @@ impl ServerMsg {
                 reader.read_exact(&mut payload).await?;
                 Ok(Self::Fence { flags, payload })
             }
+            255 => Ok(Self::Qemu),
             _ => Err(VncError::WrongServerMessage),
         }
     }

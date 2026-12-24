@@ -10,6 +10,7 @@ use crate::api::desktop::DesktopFrame;
 use crate::api::desktop::{
     DesktopCursor, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
 };
+use crate::desktop_audio::SessionAudio;
 use crate::desktop_clipboard::{Clipboard, Command as ClipboardCommand};
 use crate::desktop_display::{DisplayControl, PreparedResize, ResizeRequest};
 use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest};
@@ -138,6 +139,7 @@ struct Pending {
 
 struct SessionChannels {
     display: DisplayControl,
+    audio: SessionAudio,
     clipboard: Clipboard,
     graphics: GraphicsEvents,
     decode: GraphicsDecode,
@@ -148,6 +150,7 @@ struct SessionChannels {
 }
 struct Desktop {
     fingerprint: String,
+    audio: std::sync::OnceLock<SessionAudio>,
     pending: Mutex<Option<Pending>>,
     cancel: watch::Sender<bool>,
     gpu_disable: watch::Sender<bool>,
@@ -377,17 +380,18 @@ fn graphics_pipeline(
         .with_h264_decoder_factory(Box::new(new_decoder))
 }
 
-fn attach_graphics_channel(
+fn attach_dynamic_channels(
     connector: &mut ClientConnector,
     display: &DisplayControl,
     channel: impl DvcClientProcessor + 'static,
+    audio: &SessionAudio,
 ) {
     connector.config.support_dyn_vc_gfx_protocol = true;
-    connector.attach_static_channel(
-        DrdynvcClient::new()
-            .with_dynamic_channel(channel)
-            .with_dynamic_channel(display.client()),
-    );
+    let channels = DrdynvcClient::new()
+        .with_dynamic_channel(channel)
+        .with_dynamic_channel(display.client());
+    let channels = crate::desktop_audio::attach(connector, channels, audio);
+    connector.attach_static_channel(channels);
 }
 
 #[cfg(test)]
@@ -397,13 +401,14 @@ fn configure_graphics(
     graphics: &GraphicsEvents,
     h264_hardware_decoding: bool,
 ) {
-    attach_graphics_channel(
+    attach_dynamic_channels(
         connector,
         display,
         graphics_pipeline(graphics.clone(), h264_hardware_decoding)
             .with_deferred_frame_acks()
             .with_direct_output()
             .with_opaque_surface_base(),
+        &SessionAudio::default(),
     );
 }
 
@@ -570,6 +575,7 @@ async fn prepare_inner(
         DesktopNetworkTracker::new(pending.0.transport_kind, pending.0.handshake_rtt).snapshot();
     let entry = Arc::new(Desktop {
         fingerprint: fingerprint.clone(),
+        audio: Default::default(),
         pending: Mutex::new(Some(pending.0)),
         cancel: watch::channel(false).0,
         gpu_disable: watch::channel(false).0,
@@ -645,6 +651,11 @@ pub(crate) async fn authenticate_with_gpu(
         .context("RDP 会话已经认证或已关闭")?;
     let mut cancel = entry.cancel.subscribe();
     let gpu_disable = entry.gpu_disable.subscribe();
+    let audio = SessionAudio::default();
+    if preferences.audio_playback {
+        audio.set_enabled(true);
+        let _ = entry.audio.set(audio.clone());
+    }
     if *cancel.borrow() {
         bail!("连接已取消");
     }
@@ -694,7 +705,7 @@ pub(crate) async fn authenticate_with_gpu(
             gpu_adapter_luid,
             preferences.h264_hardware_decoding,
         );
-        attach_graphics_channel(&mut connector, &display, ingress.clone());
+        attach_dynamic_channels(&mut connector, &display, ingress.clone(), &audio);
         let decode = GraphicsDecode::new(
             ingress,
             pipeline,
@@ -777,6 +788,7 @@ pub(crate) async fn authenticate_with_gpu(
             requests,
             SessionChannels {
                 display,
+                audio,
                 clipboard,
                 graphics,
                 decode,
@@ -795,6 +807,16 @@ pub(crate) async fn network_stats(id: u32) -> Result<DesktopNetworkStats> {
     let entry = session(id).await?;
     let stats = *entry.network_stats.borrow();
     Ok(stats)
+}
+
+pub(crate) async fn set_audio_playback(id: u32, enabled: bool) -> Result<()> {
+    let entry = session(id).await?;
+    let audio = entry
+        .audio
+        .get()
+        .context("更改 RDP 声音重定向需要重新连接")?;
+    audio.set_enabled(enabled);
+    Ok(())
 }
 
 pub(crate) async fn set_quality_mode(id: u32, mode: u8) -> Result<()> {
@@ -824,6 +846,9 @@ fn start_session(
             // Do not expose panic payloads, which may contain arbitrary data.
             Err(_) => "RDP 会话处理异常，请重新连接".into(),
         };
+        if let Some(audio) = entry.audio.get() {
+            audio.set_enabled(false);
+        }
         entry.clipboard.cancel();
         entry.finished.send_replace(Some(reason));
     });
@@ -1477,6 +1502,7 @@ async fn run_stage(
 ) -> Result<()> {
     let SessionChannels {
         display,
+        audio,
         clipboard,
         graphics,
         mut decode,
@@ -2148,6 +2174,7 @@ async fn run_stage(
                         )
                     })?;
                 }
+                ActiveStageOutput::PlaySound(_) => audio.bell(),
                 ActiveStageOutput::MultitransportRequest(request) => {
                     let id = request.request_id;
                     if let Some(attempt) = udp.begin_connect(request, soft_sync) {
@@ -3249,6 +3276,7 @@ mod tests {
         let (resizes, resize_receiver) = mpsc::channel(4);
         let entry = Arc::new(Desktop {
             fingerprint: "trusted-cert".into(),
+            audio: Default::default(),
             clipboard: Clipboard::new(),
             pending: Mutex::new(None),
             cancel: watch::channel(false).0,

@@ -12,7 +12,7 @@ import 'fake_rdp_engine.dart';
 
 class FakeVncSession extends FakeRdpSession
     implements VncEngineSession, RdpNetworkSession, RdpClipboardSession {
-  FakeVncSession() {
+  FakeVncSession({super.audioPlayback}) {
     onResize = (_, _) async => false;
   }
 
@@ -63,6 +63,12 @@ class FakeVncSession extends FakeRdpSession
 
   @override
   Future<void> cancelClipboardTransfer() async {}
+
+  @override
+  Future<void> setAudioPlayback(bool enabled) async {
+    await super.setAudioPlayback(enabled);
+    if (!enabled) audioMode = DesktopAudioMode.disabled;
+  }
 
   @override
   Future<void> setQualityMode(RdpQualityMode mode) async {
@@ -123,6 +129,7 @@ class FakeVncEngine implements VncEngine {
     required HostKeyVerifier verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+    bool? audioPlaybackOverride,
   }) async {
     hosts.add(host);
     attempts.add(credentials);
@@ -132,7 +139,9 @@ class FakeVncEngine implements VncEngine {
       throw error;
     }
     if (pending != null) return pending!.future;
-    final session = FakeVncSession();
+    final session = FakeVncSession(
+      audioPlayback: audioPlaybackOverride ?? true,
+    );
     created.add(session);
     return session;
   }

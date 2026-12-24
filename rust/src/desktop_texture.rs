@@ -711,6 +711,7 @@ mod tests {
                 port,
                 String::new(),
                 String::new(),
+                true,
                 None,
                 None,
             )

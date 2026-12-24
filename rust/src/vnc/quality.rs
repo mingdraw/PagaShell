@@ -64,6 +64,9 @@ impl WireQuality {
                 ExtendedDesktopSizePseudo,
                 LastRectPseudo,
                 ExtendedClipboardPseudo,
+                // This probes support only. Capture requires a separate Enable,
+                // which the toolbar can also send later on a muted connection.
+                QemuAudioPseudo,
                 FencePseudo,
                 ContinuousUpdatesPseudo,
             ])

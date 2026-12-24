@@ -23,6 +23,7 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.trayIdleExitMinutes = 5,
     this.rdpPerformanceMode,
     this.rdpHardwareAcceleration,
+    this.rdpAudioPlayback,
     this.rdpStartFullscreen = false,
     this.proxySettings = const AppProxySettings(),
     this.customQuickCommandGroups = const [],
@@ -58,6 +59,7 @@ class InMemorySettingsRepository implements SettingsRepository {
 
   bool? rdpPerformanceMode;
   bool? rdpHardwareAcceleration;
+  bool? rdpAudioPlayback;
   bool rdpStartFullscreen;
   AppProxySettings proxySettings;
   List<QuickCommandCategory> customQuickCommandGroups;
@@ -160,6 +162,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) async =>
       rdpHardwareAcceleration = enabled;
+
+  @override
+  Future<bool?> readRdpAudioPlayback() async => rdpAudioPlayback;
+
+  @override
+  Future<void> saveRdpAudioPlayback(bool enabled) async =>
+      rdpAudioPlayback = enabled;
 
   @override
   Future<bool> readRdpStartFullscreen() async => rdpStartFullscreen;

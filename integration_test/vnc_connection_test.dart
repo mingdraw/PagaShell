@@ -38,7 +38,7 @@ void main() {
     );
   });
 
-  testWidgets('原生 VNC 首帧、局部更新、键鼠及断开', (tester) async {
+  testWidgets('原生 VNC 首帧、音频开关、局部更新、键鼠及断开', (tester) async {
     const width = 1280;
     const height = 800;
     final textureSetting =
@@ -55,6 +55,9 @@ void main() {
     final inputReceived = Completer<List<List<int>>>();
     final disconnected = Completer<void>();
     final prefetched = Completer<void>();
+    final audioStopped = Completer<void>();
+    final audioResumed = Completer<void>();
+    const audioStart = [255, 1, 0, 2, 3, 2, 0, 0, 187, 128, 255, 1, 0, 0];
     var incrementalRequests = 0;
     final worker = () async {
       peer = await listener.first;
@@ -93,8 +96,22 @@ void main() {
         ]);
         expect(await reader.read(2), [2, 0]); // SetEncodings.
         final count = ByteData.sublistView(await reader.read(2)).getUint16(0);
-        await reader.read(count * 4);
+        final encodings = ByteData.sublistView(await reader.read(count * 4));
+        expect([
+          for (var i = 0; i < count; i++) encodings.getInt32(i * 4),
+        ], contains(-259));
         expect((await reader.read(10)).sublist(0, 2), [3, 0]);
+        peer!.add([
+          0, 0, 0, 1, // QEMU Audio capability acknowledgment.
+          0, 0, 0, 0, width >> 8, width & 255, height >> 8, height & 255,
+          255, 255, 254, 253,
+        ]);
+        expect(await reader.read(audioStart.length), audioStart);
+        peer!.add([
+          255, 1, 0, 1, // Begin, one block of silence, End.
+          255, 1, 0, 2, 0, 0, 15, 0, ...Uint8List(3840),
+          255, 1, 0, 0,
+        ]);
         peer!.add([
           0, 0, 0, 1, // FramebufferUpdate: one Raw rectangle.
           0, 0, 0, 0, width >> 8, width & 255, height >> 8, height & 255,
@@ -108,6 +125,19 @@ void main() {
         final inputs = <List<int>>[];
         while (true) {
           final kind = (await reader.read(1)).single;
+          if (kind == 255) {
+            if (!audioStopped.isCompleted) {
+              expect(await reader.read(3), [1, 0, 1]);
+              audioStopped.complete();
+            } else {
+              expect(
+                await reader.read(audioStart.length - 1),
+                audioStart.sublist(1),
+              );
+              audioResumed.complete();
+            }
+            continue;
+          }
           final length = switch (kind) {
             3 => 9, // FramebufferUpdateRequest.
             4 => 7, // KeyEvent.
@@ -211,8 +241,16 @@ void main() {
       }
       // VNC can request the next update before the viewer releases its frame.
       await prefetched.future.timeout(const Duration(seconds: 5));
+      final audio = desktop as RdpAudioSession;
+      expect(audio.audioMode, DesktopAudioMode.playing);
+      await audio.setAudioPlayback(false);
+      await audioStopped.future.timeout(const Duration(seconds: 5));
+      expect(audio.audioMode, DesktopAudioMode.disabled);
       final visibility = desktop as RdpFrameVisibilitySession;
       visibility.setFramesVisible(false);
+      await audio.setAudioPlayback(true);
+      await audioResumed.future.timeout(const Duration(seconds: 5));
+      expect(audio.audioMode, DesktopAudioMode.playing);
       final nextFrame = frames.moveNext();
       peer!.add([
         0, 0, 0, 1, // Raw rectangle at (0, 0), 1 × 1 pixel.

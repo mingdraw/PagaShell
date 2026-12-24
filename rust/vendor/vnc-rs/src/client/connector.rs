@@ -311,6 +311,16 @@ where
         self
     }
 
+    /// Route audio straight to a non-blocking sink on the decoder task.
+    /// Unlike pixel updates, PCM must not wait for a viewer to consume a frame.
+    pub fn set_audio_handler(
+        mut self,
+        handler: impl Fn(crate::AudioEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.decode.audio_handler = Some(Box::new(handler));
+        self
+    }
+
     /// Override the decoder event channel capacity (clamped to at least 2).
     pub fn output_channel_capacity(mut self, capacity: usize) -> Self {
         self.output_channel_capacity = Some(capacity.max(2));

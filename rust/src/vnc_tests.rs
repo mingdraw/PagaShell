@@ -47,7 +47,7 @@ async fn initialize(stream: &mut TcpStream, minor: u8, password: bool) {
     stream.write_all(b"test").await.unwrap();
     let encodings = read_encodings(stream).await;
     assert_eq!(&encodings[..4], &[7, 16, 6, 5]);
-    for expected in [0, 1, -312, -313, -254, -23] {
+    for expected in [0, 1, -312, -313, -254, -23, -259] {
         assert!(encodings.contains(&expected));
     }
 }
@@ -86,6 +86,7 @@ async fn read_client_body(stream: &mut TcpStream, kind: u8) -> std::io::Result<V
         4 => 7,
         5 => 5,
         248 => 8,
+        255 => 3,
         _ => panic!("unexpected input type {kind}"),
     };
     let mut bytes = vec![kind; 1 + static_size];
@@ -93,6 +94,7 @@ async fn read_client_body(stream: &mut TcpStream, kind: u8) -> std::io::Result<V
     let extra = match kind {
         2 => 4 * usize::from(u16::from_be_bytes([bytes[2], bytes[3]])),
         248 => usize::from(bytes[8]),
+        255 if bytes[1..] == [1, 0, 2] => 6,
         _ => 0,
     };
     bytes.resize(bytes.len() + extra, 0);
@@ -172,6 +174,7 @@ async fn rfb_versions_password_frame_pointer_keyboard_and_disconnect() {
             port,
             String::new(),
             "secret".into(),
+            true,
             None,
             None,
         )
@@ -223,6 +226,83 @@ async fn rfb_versions_password_frame_pointer_keyboard_and_disconnect() {
 }
 
 #[tokio::test]
+async fn qemu_audio_only_starts_after_ack_and_stops_on_the_wire_without_reconnecting() {
+    for initially_on in [false, true] {
+        let (port, commands, mut events, worker) = server(8, false).await;
+        let id = connect(
+            "127.0.0.1".into(),
+            port,
+            String::new(),
+            String::new(),
+            initially_on,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let session = get(id).await.unwrap();
+        assert_eq!(&next_rfb_message(&mut events).await[..2], &[3, 0]);
+        // A standard RFB peer that never acknowledges audio sees no QEMU command.
+        set_audio_playback(id, !initially_on).await.unwrap();
+        set_audio_playback(id, initially_on).await.unwrap();
+        let fence = vec![248, 0, 0, 0, 128, 0, 0, 1, 1, 42];
+        commands.send(fence.clone()).unwrap();
+        assert_eq!(
+            next_rfb_message(&mut events).await,
+            [248, 0, 0, 0, 0, 0, 0, 1, 1, 42]
+        );
+        let ack = encoded_frame(-259, 0, 2, &[]);
+        commands.send(ack.clone()).unwrap();
+        if !initially_on {
+            commands.send(fence.clone()).unwrap();
+            assert_eq!(next_rfb_message(&mut events).await[0], 248);
+            assert!(!session.audio.output_started());
+            set_audio_playback(id, true).await.unwrap();
+        }
+        for generation in 0..2 {
+            // SetFormat S16 stereo 48000 Hz, followed by Enable.
+            assert_eq!(
+                next_rfb_message(&mut events).await,
+                [255, 1, 0, 2, 3, 2, 0, 0, 187, 128]
+            );
+            assert_eq!(next_rfb_message(&mut events).await, [255, 1, 0, 0]);
+            let captured = session.audio.record_pcm();
+            set_audio_playback(id, true).await.unwrap();
+            commands.send(ack.clone()).unwrap();
+            let mut audio = vec![255, 1, 0, 1];
+            // More blocks than the entire frame event queue. No viewer is polling.
+            let block = [255, 1, 0, 2, 0, 0, 0, 4, generation, 2, 3, 4];
+            audio.extend(block.repeat(16));
+            commands.send(audio).unwrap();
+            commands.send(fence.clone()).unwrap();
+            assert_eq!(next_rfb_message(&mut events).await[0], 248);
+            assert_eq!(captured(), vec![vec![generation, 2, 3, 4]; 16]);
+            set_audio_playback(id, false).await.unwrap();
+            set_audio_playback(id, false).await.unwrap();
+            assert_eq!(next_rfb_message(&mut events).await, [255, 1, 0, 1]);
+            // A packet already in flight and an RFB Bell must stay silent.
+            commands.send(block.to_vec()).unwrap();
+            commands.send(vec![2, 255, 1, 0, 0]).unwrap();
+            commands.send(fence.clone()).unwrap();
+            assert_eq!(next_rfb_message(&mut events).await[0], 248);
+            assert!(captured().is_empty());
+            assert!(!session.audio.output_started());
+            if generation == 0 {
+                set_audio_playback(id, true).await.unwrap();
+            }
+        }
+        commands
+            .send(raw_frame(0, 2, &[0, 0, 255, 0, 0, 255, 0, 0]))
+            .unwrap();
+        next_frame(id, 0, &[255, 0, 0, 255, 0, 255, 0, 255]).await;
+        disconnect(id).await;
+        assert!(set_audio_playback(id, true).await.is_err());
+        drop(commands);
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn legacy_frame_polls_only_request_updates_on_demand() {
     let (port, commands, mut events, worker) = server(8, false).await;
     let id = connect(
@@ -230,6 +310,7 @@ async fn legacy_frame_polls_only_request_updates_on_demand() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -271,6 +352,7 @@ async fn raw_copyrect_and_persistent_zrle_share_the_same_framebuffer() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -528,6 +610,7 @@ async fn visible_stream_prefetches_two_updates_and_coalesces_damage_when_paused(
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -602,6 +685,7 @@ async fn payload_can_overlap_one_pull_but_both_must_finish_before_rgb565() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -659,6 +743,7 @@ async fn prefetched_update_finishes_before_a_pixel_format_change() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -703,6 +788,7 @@ async fn continuous_updates_stop_on_backpressure_hide_and_before_rgb565() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -787,6 +873,7 @@ async fn negotiated_hextile_zlib_and_tight_render_and_accept_live_quality_hints(
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -847,6 +934,7 @@ async fn unsupported_authentication_and_untrusted_server_strings_are_sanitized()
         port,
         String::new(),
         "private-password".into(),
+        true,
         None,
         None,
     )
@@ -1360,6 +1448,7 @@ async fn macos_screen_sharing_rfb_3889_ard_auth_xrgb_and_option_key_remapping() 
         port,
         String::new(),
         "mac-pass".into(),
+        true,
         None,
         None,
     )
@@ -1373,6 +1462,7 @@ async fn macos_screen_sharing_rfb_3889_ard_auth_xrgb_and_option_key_remapping() 
         port,
         "alice".into(),
         "wrong".into(),
+        true,
         None,
         None,
     )
@@ -1386,6 +1476,7 @@ async fn macos_screen_sharing_rfb_3889_ard_auth_xrgb_and_option_key_remapping() 
         port,
         "alice".into(),
         "mac-pass".into(),
+        true,
         None,
         None,
     )
@@ -1471,6 +1562,7 @@ async fn macos_server_with_legacy_vnc_password_allows_password_only_login() {
         port,
         String::new(),
         "secret".into(),
+        true,
         None,
         None,
     )
@@ -1501,6 +1593,7 @@ async fn vnc_input_batch_and_shared_desktop_session_ids() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -1632,6 +1725,7 @@ async fn vnc_network_stats_and_quality_mode_switch_rgb565_and_back() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -1796,6 +1890,7 @@ async fn vnc_extended_desktop_resize_and_bidirectional_clipboard() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )
@@ -1933,6 +2028,7 @@ async fn vnc_extended_clipboard_only_sends_and_reads_text_on_request() {
         port,
         String::new(),
         String::new(),
+        true,
         None,
         None,
     )

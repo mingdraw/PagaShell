@@ -35,6 +35,7 @@ import 'support/shadcn_test_app.dart';
 
 const _imageKey = ValueKey('rdp-desktop-image');
 const _menuKey = ValueKey('rdp-resolution-menu');
+const _audioKey = ValueKey('rdp-audio-menu');
 const _fallbackKey = ValueKey('rdp-resolution-fallback');
 const _enterKey = ValueKey('rdp-enter-fullscreen');
 const _exitKey = ValueKey('rdp-exit-fullscreen');
@@ -95,6 +96,15 @@ Future<void> _choose(WidgetTester tester, String label) async {
   await tester.tap(find.text(label).last);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
+}
+
+Future<void> _chooseAudio(WidgetTester tester, String label) async {
+  await tester.tap(find.byKey(_audioKey).hitTestable());
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 250));
+  await tester.tap(find.text(label).last);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 350));
 }
 
 Future<FakeRdpSession> _panel(
@@ -211,6 +221,126 @@ void main() {
     expect(large.width, inInclusiveRange(200, 8192));
     expect(large.height, inInclusiveRange(200, 8192));
     expect(RdpResolution.presets, contains(const RdpResolution(3840, 2160)));
+  });
+
+  testWidgets('RDP 临时静音立即生效，取消重连保持原状，确认仅改变本次连接', (tester) async {
+    final engine = FakeRdpEngine();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      rdpEngine: engine,
+    );
+    final id = await sessions.open(
+      _desktopHost(ServiceType.rdp),
+      const SshCredentials.password('test'),
+    );
+    await tester.pump();
+    final first = engine.created.single;
+    await _frame(tester, first, 1280, 800);
+    await _chooseAudio(tester, '临时静音（仍接收）');
+    expect(first.audioChanges, [false]);
+    expect(first.audioMode, DesktopAudioMode.muted);
+    expect(first.closes, 0);
+    await _chooseAudio(tester, '接收并播放');
+    expect(first.audioChanges, [false, true]);
+    expect(first.audioMode, DesktopAudioMode.playing);
+    await _chooseAudio(tester, '停止接收（需重连）');
+    expect(find.text('重新连接以停止接收远端声音？'), findsOneWidget);
+    await tester.tap(find.text('取消').last);
+    await tester.pumpAndSettle();
+    expect(first.closes, 0);
+    expect(engine.audioOverrides, [null]);
+
+    await _chooseAudio(tester, '停止接收（需重连）');
+    await tester.tap(find.byKey(const ValueKey('rdp-audio-reconnect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(first.closes, 1);
+    expect(engine.audioOverrides, [null, false]);
+    expect(sessions.activeSessionId.value, id);
+    final second = engine.created.last;
+    expect(second.audioMode, DesktopAudioMode.disabled);
+    expect(Get.find<SettingsController>().rdpAudioPlayback.value, isTrue);
+    await sessions.reconnectDesktopAudio(id, source: first, enabled: true);
+    expect(second.closes, 0);
+    await _frame(tester, second, 1280, 800);
+    await _chooseAudio(tester, '接收并播放（需重连）');
+    expect(find.text('重新连接以接收远端声音？'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('rdp-audio-reconnect')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(second.closes, 1);
+    expect(engine.audioOverrides, [null, false, true]);
+    await sessions.reconnect(id);
+    expect(engine.audioOverrides, [null, false, true, null]);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('VNC 在全屏和普通工具栏直接停收与恢复，不影响其他会话', (tester) async {
+    final engine = FakeVncEngine();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      appWindow: FakeAppWindow(),
+      vncEngine: engine,
+    );
+    final host = _desktopHost(ServiceType.vnc);
+    const credentials = SshCredentials.password('test');
+    final id = await sessions.open(host, credentials);
+    await tester.pump();
+    final first = engine.created.single;
+    await _frame(tester, first, 1280, 800, protocolLabel: 'VNC');
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    await _chooseAudio(tester, '不接收');
+    expect(first.audioMode, DesktopAudioMode.disabled);
+    expect(first.audioChanges, [false]);
+    expect(
+      find.byKey(const ValueKey('rdp-audio-reconnect-dialog')),
+      findsNothing,
+    );
+    await tester.tap(find.byKey(_exitKey));
+    await tester.pumpAndSettle();
+    await sessions.open(host, credentials);
+    await tester.pump();
+    final second = engine.created.last;
+    expect(second, isNot(same(first)));
+    expect(second.audioMode, DesktopAudioMode.playing);
+    sessions.activate(id);
+    await tester.pump();
+    expect(
+      tester
+          .widget<AppMenuButton<DesktopAudioMode>>(find.byKey(_audioKey))
+          .selectedValue,
+      DesktopAudioMode.disabled,
+    );
+    await _chooseAudio(tester, '接收并播放');
+    expect(first.audioChanges, [false, true]);
+    expect(first.closes, 0);
+    expect(second.audioChanges, isEmpty);
+    expect(Get.find<SettingsController>().rdpAudioPlayback.value, isTrue);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('临时音频操作失败不影响当前图像和后续重试', (tester) async {
+    final errors = <String>[];
+    final session = await _panel(tester, errors: errors);
+    session.onAudioChange = (_) async => throw StateError('audio');
+    await _chooseAudio(tester, '临时静音（仍接收）');
+    expect(session.audioMode, DesktopAudioMode.playing);
+    expect(session.closes, 0);
+    expect(errors, isEmpty);
+    expect(find.byKey(_imageKey), findsOneWidget);
+    session.onAudioChange = null;
+    await _chooseAudio(tester, '临时静音（仍接收）');
+    expect(session.audioMode, DesktopAudioMode.muted);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('分辨率菜单请求远端调整并等待实际尺寸帧，保留连接', (tester) async {
@@ -977,6 +1107,7 @@ void main() {
     expect(desktop.resizes.last, (800, 600));
     await _frame(tester, desktop, 800, 600);
     expect(find.text('Exit full screen').hitTestable(), findsOneWidget);
+    expect(find.byKey(_audioKey).hitTestable(), findsOneWidget);
     await tester.tap(find.byKey(_exitKey));
     await tester.pumpAndSettle();
     await tester.pump(const Duration(milliseconds: 400));

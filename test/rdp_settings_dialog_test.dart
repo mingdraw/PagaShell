@@ -20,7 +20,7 @@ void main() {
     Get.clearTranslations();
   });
 
-  testWidgets('RDP 在终端之后，三个开关在 RDP 页中独立保存', (tester) async {
+  testWidgets('RDP 在终端之后，声音、全屏、性能和硬件加速独立保存', (tester) async {
     tester.view.physicalSize = const Size(960, 540);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -55,12 +55,15 @@ void main() {
     final performance = find.byKey(const ValueKey('rdp-performance-mode'));
     final hardware = find.byKey(const ValueKey('rdp-hardware-acceleration'));
     final fullscreen = find.byKey(const ValueKey('rdp-start-fullscreen'));
+    final audio = find.byKey(const ValueKey('rdp-audio-playback'));
+    expect(audio, findsNothing);
     expect(performance, findsNothing);
     expect(hardware, findsNothing);
     expect(fullscreen, findsNothing);
 
     await tapSettingsNav(tester, SettingsTab.rdp);
     expect(find.text('Start in full screen'), findsOneWidget);
+    expect(find.text('Receive remote audio'), findsOneWidget);
     expect(find.text('Hardware acceleration'), findsOneWidget);
     expect(find.byKey(const ValueKey('rdp-gpu-acceleration')), findsNothing);
     expect(
@@ -70,6 +73,11 @@ void main() {
     expect(tester.widget<shadcn.Switch>(performance).value, isTrue);
     expect(tester.widget<shadcn.Switch>(hardware).value, isFalse);
     expect(tester.widget<shadcn.Switch>(fullscreen).value, isFalse);
+    expect(tester.widget<shadcn.Switch>(audio).value, isTrue);
+    await tester.tap(audio);
+    await tester.pumpAndSettle();
+    expect(tester.widget<shadcn.Switch>(audio).value, isFalse);
+    expect(repository.rdpAudioPlayback, isFalse);
 
     await tester.tap(fullscreen);
     await tester.pumpAndSettle();
@@ -88,6 +96,7 @@ void main() {
     await tester.tap(hardware);
     await tester.pumpAndSettle();
     expect(repository.rdpHardwareAcceleration, isFalse);
+    expect(repository.rdpAudioPlayback, isFalse);
     expect(tester.widget<shadcn.Switch>(performance).value, isFalse);
     expect(tester.widget<shadcn.Switch>(fullscreen).value, isTrue);
 

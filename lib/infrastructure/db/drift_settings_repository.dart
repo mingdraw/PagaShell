@@ -52,6 +52,7 @@ class DriftSettingsRepository
   };
   static const _rdpPerformanceModeKey = 'rdp_performance_mode';
   static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
+  static const _rdpAudioPlaybackKey = 'rdp_audio_playback';
   static const _rdpStartFullscreenKey = 'rdp_start_fullscreen';
   static const _sshAgentEndpointKey = 'ssh_agent_endpoint';
   static const _legacyRdpGpuAccelerationKey = 'rdp_gpu_acceleration';
@@ -141,6 +142,7 @@ class DriftSettingsRepository
     _trayIdleExitMinutesKey,
     _rdpPerformanceModeKey,
     _rdpHardwareAccelerationKey,
+    _rdpAudioPlaybackKey,
     _rdpStartFullscreenKey,
     _sshAgentEndpointKey,
     _legacyRdpGpuAccelerationKey,
@@ -296,6 +298,13 @@ class DriftSettingsRepository
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) =>
       _saveFlag(_rdpHardwareAccelerationKey, enabled);
+
+  @override
+  Future<bool?> readRdpAudioPlayback() => _readFlag(_rdpAudioPlaybackKey);
+
+  @override
+  Future<void> saveRdpAudioPlayback(bool enabled) =>
+      _saveFlag(_rdpAudioPlaybackKey, enabled);
 
   @override
   Future<bool> readRdpStartFullscreen() async =>

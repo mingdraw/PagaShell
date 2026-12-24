@@ -12,6 +12,7 @@ abstract interface class RdpEngine {
     required HostKeyVerifier verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
+    bool? audioPlaybackOverride,
   });
 }
 
@@ -139,6 +140,17 @@ abstract interface class RdpNetworkSession implements RdpEngineSession {
   RdpNetworkStats? get latestNetworkStats;
   Stream<RdpNetworkStats> get networkStats;
   Future<void> setQualityMode(RdpQualityMode mode);
+}
+
+/// A muted RDP stream still receives and acknowledges audio packets.
+enum DesktopAudioMode { playing, muted, disabled }
+
+abstract interface class RdpAudioSession implements RdpEngineSession {
+  DesktopAudioMode get audioMode;
+
+  /// Controls local RDP playback or the live VNC audio subscription.
+  /// Changing RDP channel negotiation requires a new connection.
+  Future<void> setAudioPlayback(bool enabled);
 }
 
 /// 远程桌面拒绝了可重新输入的凭据；账号状态或协议错误不属于此类。
