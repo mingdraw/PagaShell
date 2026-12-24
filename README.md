@@ -152,10 +152,6 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 - **零遥测与本地日志边界**：不收集任何使用遥测，不依赖云端账号。Agent 与 MCP 的调用记录和统计日志保存在用户主目录 `PagaShell/logs` 下（每类保留最近 50 条）供本地查看与跨重启恢复，系统会自动遮盖可识别凭据，但对话、命令输出与代码片段仍可能以明文保存，分享前请自行检查。
 - **AI 与 MCP 数据边界**：仅在你主动使用内置 Agent 时，将当前对话与显式引用的会话 / 项目片段发送至你配置的模型 API；外部工具经本机 `--mcp-stdio` 标准输入输出按需通信，默认只读且遵循已设定的权限边界。
 
-## 社区
-
-- 欢迎前往 [LINUX DO](https://linux.do/) 社区分享与交流使用体验，或通过 [GitHub Issues](https://github.com/mingdraw/PagaShell/issues) 提交缺陷报告与功能建议。
-
 ## 许可证与致谢
 
 ### 开源许可证
@@ -168,4 +164,7 @@ PagaShell 基于 [MIT License](LICENSE) 开源。
 - **Mosh 客户端实现与依赖许可**：[Rust Mosh 客户端](rust/src/mosh/) 根据 [Mosh 公开协议](https://mosh.org/mosh-paper.pdf)与[消息定义](https://github.com/mobile-shell/mosh/tree/mosh-1.4.0/src/protobufs)独立实现，使用通用的加密、压缩和序列化库；应用随附[相关依赖许可声明](assets/licenses/mosh-dependencies.txt)与 [Apache 2.0 许可全文](assets/licenses/Apache-2.0.txt)。
 - **远程桌面协议与本地补丁**：RDP 与 VNC 协议栈分别基于 [IronRDP](https://github.com/Devolutions/IronRDP) 与 [vnc-rs](https://github.com/HsuJv/vnc-rs) 并结合本地性能与协议补丁构建（详见 [依赖补丁说明](rust/vendor/README.md)）。
 - **内置字体**：随附 [Cascadia Mono](assets/fonts/LICENSE.CascadiaMono)（SIL OFL 1.1）、[JetBrains Mono](assets/fonts/LICENSE.JetBrainsMono)（SIL OFL 1.1）与 [Symbols Nerd Font](assets/fonts/LICENSE.SymbolsNerdFont)（详见 [内置字体说明](assets/fonts/README.md)）。
-- **核心技术栈与生态**：感谢 Flutter、Rust、[shadcn_flutter](https://pub.dev/packages/shadcn_flutter)、[flutter_rust_bridge](https://github.com/fzyzcjy/flutter_rust_bridge) 与 [russh](https://github.com/Eugeny/russh) 等开源项目及社区的支持。
+
+## 社区
+
+欢迎前往 [LINUX DO](https://linux.do/) 社区分享与交流使用体验，或通过 [GitHub Issues](https://github.com/mingdraw/PagaShell/issues) 提交缺陷报告与功能建议。
