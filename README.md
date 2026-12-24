@@ -163,3 +163,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 [MIT](LICENSE)
 
 PagaShell 的 [Rust Mosh 客户端](rust/src/mosh/) 根据 [Mosh 公开协议](https://mosh.org/mosh-paper.pdf)和[消息定义](https://github.com/mobile-shell/mosh/tree/mosh-1.4.0/src/protobufs)独立实现，使用通用的加密、压缩和序列化库。应用随附[相关依赖的许可声明](assets/licenses/mosh-dependencies.txt)及 [Apache 2.0 许可全文](assets/licenses/Apache-2.0.txt)。
+
+## 社区
+
+项目也在 [LINUX DO](https://linux.do/) 社区分享与交流，欢迎前往反馈使用体验或通过 [GitHub Issues](https://github.com/mingdraw/PagaShell/issues) 提交问题与建议。
