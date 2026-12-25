@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:path/path.dart' as p;
 
+import '../../domain/entities/file_entry.dart';
 import '../../domain/entities/local_file_entry.dart';
 import '../../domain/repositories/local_file_repository.dart';
 import '../../domain/ssh/ssh_engine.dart';
@@ -64,6 +65,9 @@ Stream<SftpTransferProgress> openSftpFile({
   return Stream.error(const SshEngineException('当前引擎不支持断点续传，请重新发起传输'));
 }
 
+const _remoteScanConcurrency = 8;
+const _remoteMkdirConcurrency = 8;
+
 class DirectoryTransferCancelled implements Exception {
   const DirectoryTransferCancelled();
 }
@@ -75,7 +79,7 @@ class _DirectoryCancellation {
   final currentFiles = <StreamIterator<SftpTransferProgress>>{};
   final _fileCancellations =
       <StreamIterator<SftpTransferProgress>, Future<void>>{};
-  Future<void>? currentDirectoryWrite;
+  final Set<Future<void>> currentDirectoryWrites = {};
   Completer<Never>? _interrupt;
 
   bool get stopped => cancelled || failure != null;
@@ -157,21 +161,27 @@ class _DirectoryCancellation {
   Future<void> writeDirectory(Future<void> Function() write) async {
     check();
     final pending = write();
-    currentDirectoryWrite = pending;
+    currentDirectoryWrites.add(pending);
     try {
       await pending;
     } finally {
-      currentDirectoryWrite = null;
+      currentDirectoryWrites.remove(pending);
     }
     check();
   }
 }
 
 class _Entry {
-  const _Entry(this.sourcePath, this.destinationPath, [this.size = 0]);
+  const _Entry(
+    this.sourcePath,
+    this.destinationPath, [
+    this.size = 0,
+    this.depth = 0,
+  ]);
   final String sourcePath;
   final String destinationPath;
   final int size;
+  final int depth;
 }
 
 /// 一个目录对应一个进度流；重试时重新扫描，保留空目录并合并已有目录。
@@ -260,10 +270,11 @@ Stream<SftpTransferProgress> copyDirectory({
       // async* 在等待下一块数据时不会自行取消内层流，显式唤醒全部文件。
       await cancellation.stopFiles();
       // mkdir 接口无法中断；已发出的创建请求收尾后才释放源目录权限。
-      try {
-        await cancellation.currentDirectoryWrite;
-      } on Object {
-        // 取消中的目录写入错误不再变更任务状态。
+      if (cancellation.currentDirectoryWrites.isNotEmpty) {
+        await Future.wait([
+          for (final pending in cancellation.currentDirectoryWrites.toList())
+            pending.catchError((Object _) {}),
+        ]);
       }
       await subscription?.cancel();
     },
@@ -328,11 +339,7 @@ Stream<SftpTransferProgress> _transferDirectory({
 
   // 扫描时保持可取消；不把目录自身的文件系统大小计入传输字节。
   yield progress(root.sourcePath);
-  while (pending.isNotEmpty) {
-    final directory = pending.removeFirst();
-    final entries = sourceEngine == null
-        ? await listLocal(directory.sourcePath)
-        : await cancellation.wait(sourceEngine.listDir(directory.sourcePath));
+  void collectEntries(_Entry directory, List<DirectoryEntry> entries) {
     for (final entry in entries) {
       if (sourceEngine == null
           ? entry.isSymlink && entry.isDir
@@ -353,6 +360,7 @@ Stream<SftpTransferProgress> _transferDirectory({
               ? localFiles!.pathOf(directory.destinationPath, entry.name)
               : p.posix.join(directory.destinationPath, entry.name),
           math.max(0, entry.size),
+          directory.depth + 1,
         );
       } on ArgumentError {
         throw const SshEngineException('文件名包含当前系统不支持的字符');
@@ -363,6 +371,28 @@ Stream<SftpTransferProgress> _transferDirectory({
       } else {
         files.add(child);
         total += child.size;
+      }
+    }
+  }
+
+  while (pending.isNotEmpty) {
+    if (sourceEngine == null) {
+      final directory = pending.removeFirst();
+      final entries = await listLocal(directory.sourcePath);
+      collectEntries(directory, entries);
+    } else {
+      final batch = <_Entry>[];
+      while (pending.isNotEmpty && batch.length < _remoteScanConcurrency) {
+        batch.add(pending.removeFirst());
+      }
+      final results = await cancellation.wait(
+        Future.wait([
+          for (final directory in batch)
+            sourceEngine.listDir(directory.sourcePath),
+        ]),
+      );
+      for (var i = 0; i < batch.length; i++) {
+        collectEntries(batch[i], results[i]);
       }
     }
     // 大小扫描结束前保持不定进度，并给取消订阅一个检查点。
@@ -392,28 +422,23 @@ Stream<SftpTransferProgress> _transferDirectory({
     return entries;
   }
 
-  for (final directory in directories) {
-    final target = directory.destinationPath;
-    final parent = destination != null
-        ? p.posix.dirname(target)
-        : localFiles!.parentOf(target);
-    final name = destination != null
-        ? p.posix.basename(target)
-        : p.basename(target);
-    final nameKey = targetNameKey(name);
-    final entries = await targetEntries(parent);
-    yield progress(directory.sourcePath);
-    if (entries.containsKey(nameKey)) {
-      if (!entries[nameKey]!) {
-        throw const SshEngineException('目标文件与目录类型不一致');
-      }
-    } else {
-      if (destination != null) {
-        await cancellation.writeDirectory(() => destination.createDir(target));
+  if (destination == null) {
+    final local = localFiles!;
+    for (final directory in directories) {
+      final target = directory.destinationPath;
+      final parent = local.parentOf(target);
+      final name = p.basename(target);
+      final nameKey = targetNameKey(name);
+      final entries = await targetEntries(parent);
+      yield progress(directory.sourcePath);
+      if (entries.containsKey(nameKey)) {
+        if (!entries[nameKey]!) {
+          throw const SshEngineException('目标文件与目录类型不一致');
+        }
       } else {
         try {
           await cancellation.writeDirectory(
-            () => localFiles!.createDirectory(target),
+            () => local.createDirectory(target),
           );
         } on LocalDirectoryAccessDenied catch (error) {
           if (cancellation.cancelled) throw const DirectoryTransferCancelled();
@@ -422,14 +447,94 @@ Stream<SftpTransferProgress> _transferDirectory({
             rethrow;
           }
           await cancellation.writeDirectory(
-            () => localFiles!.createDirectory(target),
+            () => local.createDirectory(target),
           );
         }
+        state?._hasCopiedEntries = true;
+        entries[nameKey] = true;
+        targetDirectories[target] = <String, bool>{};
       }
-      state?._hasCopiedEntries = true;
-      entries[nameKey] = true;
+      yield progress(directory.sourcePath);
     }
-    yield progress(directory.sourcePath);
+  } else {
+    var index = 0;
+    while (index < directories.length) {
+      final depth = directories[index].depth;
+      final levelStart = index;
+      while (index < directories.length && directories[index].depth == depth) {
+        index++;
+      }
+      final levelDirs = directories.sublist(levelStart, index);
+      final missingParents = <String>[];
+      final seenParents = <String>{};
+      for (final directory in levelDirs) {
+        final parent = p.posix.dirname(directory.destinationPath);
+        if (!targetDirectories.containsKey(parent) && seenParents.add(parent)) {
+          missingParents.add(parent);
+        }
+      }
+      for (var i = 0; i < missingParents.length; i += _remoteScanConcurrency) {
+        final end = math.min(i + _remoteScanConcurrency, missingParents.length);
+        final batch = missingParents.sublist(i, end);
+        final results = await cancellation.wait(
+          Future.wait([
+            for (final parent in batch) destination.listDir(parent),
+          ]),
+        );
+        for (var j = 0; j < batch.length; j++) {
+          targetDirectories[batch[j]] = {
+            for (final entry in results[j]) entry.name: entry.isDir,
+          };
+        }
+      }
+      final toCreate =
+          <
+            ({
+              _Entry dir,
+              String target,
+              String nameKey,
+              Map<String, bool> entries,
+            })
+          >[];
+      final pendingTargets = <String>{};
+      for (final directory in levelDirs) {
+        final target = directory.destinationPath;
+        final parent = p.posix.dirname(target);
+        final name = p.posix.basename(target);
+        final entries = targetDirectories[parent]!;
+        if (entries.containsKey(name)) {
+          if (!entries[name]!) {
+            throw const SshEngineException('目标文件与目录类型不一致');
+          }
+        } else if (pendingTargets.add(target)) {
+          toCreate.add((
+            dir: directory,
+            target: target,
+            nameKey: name,
+            entries: entries,
+          ));
+        }
+      }
+      for (var i = 0; i < toCreate.length; i += _remoteMkdirConcurrency) {
+        cancellation.check();
+        final end = math.min(i + _remoteMkdirConcurrency, toCreate.length);
+        final batch = toCreate.sublist(i, end);
+        yield progress(batch.first.dir.sourcePath);
+        await Future.wait([
+          for (final item in batch)
+            cancellation.writeDirectory(() async {
+              await destination.createDir(item.target);
+              state?._hasCopiedEntries = true;
+              item.entries[item.nameKey] = true;
+              targetDirectories[item.target] = <String, bool>{};
+            }),
+        ]);
+        yield progress(batch.last.dir.sourcePath);
+      }
+      if (toCreate.isEmpty) {
+        yield progress(levelDirs.last.sourcePath);
+      }
+    }
   }
 
   Stream<SftpTransferProgress> runFiles() {

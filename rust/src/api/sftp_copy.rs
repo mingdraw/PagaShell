@@ -136,8 +136,8 @@ pub(super) async fn copy_between(
         }
     };
     let (mut src, mut dst) = tokio::try_join!(
-        TransferSftp::connect(src_id, cancel),
-        TransferSftp::connect(dst_id, cancel),
+        TransferSftp::acquire(src_id, cancel),
+        TransferSftp::acquire(dst_id, cancel),
     )?;
     let result = transfer(
         (&mut src, src_path),
@@ -148,8 +148,12 @@ pub(super) async fn copy_between(
         progress,
     )
     .await;
-    let _ = src.session.close_session();
-    let _ = dst.session.close_session();
+    if result.is_ok() {
+        tokio::join!(src.release(), dst.release());
+    } else {
+        let _ = src.session.close_session();
+        let _ = dst.session.close_session();
+    }
     result
 }
 
@@ -177,6 +181,28 @@ impl File<'_> {
     }
 }
 
+async fn lstat_retry_reused(
+    sftp: &mut TransferSftp,
+    path: &str,
+    queue_deadline: u64,
+    cancel: &CancellationToken,
+) -> std::result::Result<FileAttributes, anyhow::Error> {
+    let first = transfer_io(cancel, sftp.session.lstat(path)).await;
+    match first {
+        Ok(meta) => Ok(meta.attrs),
+        Err(error) if sftp.reused && sftp_channel_failed(&error) => {
+            let Some(id) = sftp.ssh_session else {
+                return Err(error);
+            };
+            let _ = sftp.session.close_session();
+            *sftp = TransferSftp::connect(id, cancel).await?;
+            sftp.session.set_timeout(queue_deadline);
+            Ok(transfer_io(cancel, sftp.session.lstat(path)).await?.attrs)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) async fn transfer(
     (src, src_path): (&mut TransferSftp, &str),
     (dst, dst_path): (&mut TransferSftp, &str),
@@ -191,118 +217,136 @@ pub(super) async fn transfer(
     let queue_deadline = TRANSFER_STALL.as_secs() * relay::MAX_WINDOW as u64;
     src.session.set_timeout(queue_deadline);
     dst.session.set_timeout(queue_deadline);
-    let initial = transfer_io(cancel, src.session.lstat(src_path))
-        .await
-        .context("读取源文件信息失败")?
-        .attrs;
-    anyhow::ensure!(
-        initial.file_type().is_file(),
-        "服务间仅支持复制普通文件和目录"
-    );
-    let total = initial.size.context("无法确认源文件大小")?;
-    let source = File {
-        handle: transfer_io(
+    let (src_initial, before) = tokio::try_join!(
+        async {
+            let attrs = lstat_retry_reused(src, src_path, queue_deadline, cancel)
+                .await
+                .context("读取源文件信息失败")?;
+            anyhow::ensure!(
+                attrs.file_type().is_file(),
+                "服务间仅支持复制普通文件和目录"
+            );
+            let total = attrs.size.context("无法确认源文件大小")?;
+            Ok::<_, anyhow::Error>((attrs, total))
+        },
+        async {
+            match lstat_retry_reused(dst, dst_path, queue_deadline, cancel).await {
+                Ok(attrs) => {
+                    anyhow::ensure!(attrs.file_type().is_file(), "目标路径不是普通文件");
+                    Ok(Some(attrs))
+                }
+                Err(error) if is_missing_remote_file(&error) => Ok(None),
+                Err(error) => Err(error).context("读取目标文件信息失败"),
+            }
+        }
+    )?;
+    let (initial, total) = src_initial;
+    // Never truncate before reading the source. Different SSH services can
+    // point at a shared filesystem or even at the same inode.
+    let mut flags = OpenFlags::WRITE;
+    if before.is_none() {
+        flags |= OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    }
+    if resume && before.is_some() {
+        flags |= OpenFlags::READ;
+    }
+    let (src_open, dst_open) = tokio::join!(
+        transfer_io(
             cancel,
             src.session
                 .open(src_path, OpenFlags::READ, FileAttributes::empty()),
-        )
-        .await
-        .context("打开源文件失败")?
-        .handle,
+        ),
+        transfer_io(
+            cancel,
+            dst.session.open(dst_path, flags, FileAttributes::empty())
+        ),
+    );
+    let (src_handle, dst_handle) = match (src_open, dst_open) {
+        (Ok(source), Ok(target)) => (source.handle, target.handle),
+        (Err(error), Ok(target)) => {
+            transfer_cleanup(async {
+                let _ = dst.session.close(&target.handle).await;
+                if before.is_none() {
+                    let _ = dst.session.remove(dst_path).await;
+                }
+            })
+            .await;
+            return Err(error).context("打开源文件失败");
+        }
+        (Ok(source), Err(error)) => {
+            transfer_cleanup(src.session.close(&source.handle)).await;
+            return Err(error).context("打开目标文件失败");
+        }
+        (Err(error), Err(_)) => return Err(error).context("打开源文件失败"),
+    };
+    let source = File {
+        handle: src_handle,
         transport: src,
         path: src_path,
         initial,
     };
-    let result = async {
-        let before = match transfer_io(cancel, dst.session.lstat(dst_path)).await {
-            Ok(meta) => {
-                anyhow::ensure!(meta.attrs.file_type().is_file(), "目标路径不是普通文件");
-                Some(meta.attrs)
+    let dst_initial = match before {
+        Some(attrs) => attrs,
+        None => FileAttributes {
+            size: Some(0),
+            ..FileAttributes::empty()
+        },
+    };
+    let target = File {
+        transport: dst,
+        handle: dst_handle,
+        path: dst_path,
+        initial: dst_initial,
+    };
+    let copy = CopyJob {
+        source: &source,
+        target: &target,
+        total,
+        cancel,
+        progress,
+    };
+    let route = match copy.run(plan, resume).await {
+        Err(error) => {
+            let (closed, _) = tokio::join!(
+                tokio::time::timeout(TRANSFER_CLEANUP_TIMEOUT, dst.session.close(&target.handle),),
+                transfer_cleanup(src.session.close(&source.handle)),
+            );
+            // If the previous writer may still have pending requests, retire
+            // this SSH transport before opening a new writer on the same file.
+            if !matches!(closed, Ok(Ok(_))) {
+                // Cancellation suppresses the error stream, so the next
+                // task must also see this even when it uses a new ID.
+                if let Some(id) = dst.ssh_session {
+                    if let Some(session) = SESSIONS.lock().await.get_mut(&id) {
+                        session.unconfirmed_copy_targets.insert(dst_path.to_owned());
+                    }
+                }
+                if interrupted(&error) {
+                    return Err(error.context(UnconfirmedTarget));
+                }
             }
-            Err(error) if is_missing_remote_file(&error) => None,
-            Err(error) => return Err(error).context("读取目标文件信息失败"),
-        };
-        // Never truncate before reading the source. Different SSH services can
-        // point at a shared filesystem or even at the same inode.
-        let mut flags = OpenFlags::WRITE;
-        if before.is_none() {
-            flags |= OpenFlags::CREATE | OpenFlags::EXCLUDE;
+            return Err(error);
         }
-        if resume && before.is_some() {
-            flags |= OpenFlags::READ;
-        }
-        let handle = transfer_io(
-            cancel,
-            dst.session.open(dst_path, flags, FileAttributes::empty()),
-        )
-        .await
-        .context("打开目标文件失败")?
-        .handle;
-        let initial = match before {
-            Some(attrs) => attrs,
-            None => FileAttributes {
-                size: Some(0),
-                ..FileAttributes::empty()
-            },
-        };
-        let target = File {
-            transport: dst,
-            handle,
-            path: dst_path,
-            initial,
-        };
-        let copy = CopyJob {
-            source: &source,
-            target: &target,
-            total,
-            cancel,
-            progress,
-        };
-        match copy.run(plan, resume).await {
-            Err(error) => {
-                let closed = tokio::time::timeout(
-                    TRANSFER_CLEANUP_TIMEOUT,
-                    dst.session.close(&target.handle),
-                )
-                .await;
-                // If the previous writer may still have pending requests, retire
-                // this SSH transport before opening a new writer on the same file.
-                if !matches!(closed, Ok(Ok(_))) {
-                    // Cancellation suppresses the error stream, so the next
-                    // task must also see this even when it uses a new ID.
+        Ok(route) => {
+            let (dst_close, src_close) = tokio::join!(
+                transfer_io(cancel, dst.session.close(&target.handle)),
+                transfer_io(cancel, src.session.close(&source.handle)),
+            );
+            if let Err(error) = dst_close {
+                if interrupted(&error) {
                     if let Some(id) = dst.ssh_session {
                         if let Some(session) = SESSIONS.lock().await.get_mut(&id) {
                             session.unconfirmed_copy_targets.insert(dst_path.to_owned());
                         }
                     }
-                    if interrupted(&error) {
-                        return Err(error.context(UnconfirmedTarget));
-                    }
+                    return Err(error.context(UnconfirmedTarget));
                 }
-                Err(error)
+                return Err(error).context("关闭远程文件失败");
             }
-            Ok(route) => {
-                if let Err(error) = transfer_io(cancel, dst.session.close(&target.handle)).await {
-                    if interrupted(&error) {
-                        return Err(error.context(UnconfirmedTarget));
-                    }
-                    return Err(error).context("关闭远程文件失败");
-                }
-                Ok(route)
-            }
-        }
-    }
-    .await;
-    let route = match result {
-        Ok(route) => route,
-        Err(error) => {
-            transfer_cleanup(src.session.close(&source.handle)).await;
-            return Err(error);
+            src_close.context("关闭远程文件失败")?;
+            route
         }
     };
-    transfer_io(cancel, src.session.close(&source.handle))
-        .await
-        .context("关闭远程文件失败")?;
     progress(TransferProgress {
         route,
         transferred: total,
@@ -412,8 +456,8 @@ impl<'a> CopyJob<'a> {
                 self.relay(offset, selected).await?;
             }
         }
-        self.source.unchanged(self.cancel).await?;
         if size > self.total {
+            self.source.unchanged(self.cancel).await?;
             transfer_io(
                 self.cancel,
                 self.target.transport.session.fsetstat(
@@ -426,11 +470,20 @@ impl<'a> CopyJob<'a> {
             )
             .await
             .context("截断目标文件失败")?;
+            anyhow::ensure!(
+                self.target.stat(self.cancel).await?.size == Some(self.total),
+                "目标文件大小不一致，传输未完成"
+            );
+        } else {
+            let (_, target_meta) = tokio::try_join!(
+                self.source.unchanged(self.cancel),
+                self.target.stat(self.cancel),
+            )?;
+            anyhow::ensure!(
+                target_meta.size == Some(self.total),
+                "目标文件大小不一致，传输未完成"
+            );
         }
-        anyhow::ensure!(
-            self.target.stat(self.cancel).await?.size == Some(self.total),
-            "目标文件大小不一致，传输未完成"
-        );
         Ok(route)
     }
 }

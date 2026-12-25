@@ -213,6 +213,7 @@ pub struct TransferProgress {
 
 /// 传输块大小与进度上报节流阈值。
 const TRANSFER_CHUNK: usize = 128 * 1024;
+const TRANSFER_MAX_ADVERTISED_CHUNK: u64 = 256 * 1024;
 const TRANSFER_FILE_BUFFER: usize = 1024 * 1024;
 // 保持有界的写入流水线；较高 RTT 下允许最多约 2 MiB 的数据等待确认。
 const TRANSFER_MAX_CONCURRENT_WRITES: usize = 16;
@@ -221,6 +222,8 @@ const TRANSFER_MAX_CONCURRENT_READS: usize = 16;
 const VERIFY_MAX_CONCURRENT_READS: usize = 64;
 // A conservative fallback for servers which do not advertise a read limit.
 const SFTP_DEFAULT_READ_LEN: u32 = 32 * 1024;
+const TRANSFER_SFTP_POOL_MAX: usize = 3;
+const TRANSFER_SFTP_IDLE_TTL: Duration = Duration::from_secs(60);
 const PROGRESS_EMIT_EVERY: u64 = 512 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -345,6 +348,8 @@ struct SessionEntry {
     forwards_starting: bool,
     remote_forwards: RemoteForwardSink,
     sftp_metadata: Arc<Mutex<Option<Arc<SftpSession>>>>,
+    transfer_sftp_pool: Vec<PooledTransferSftp>,
+    transfer_sftp_reaper: Option<JoinHandle<()>>,
     status_cache: Arc<Mutex<StatusSampleCache>>,
     sudo_probe_after: [Option<tokio::time::Instant>; 2],
 }
@@ -589,6 +594,23 @@ pub(crate) async fn desktop_tunnel(
     .context("网关隧道连接超时")?
 }
 
+fn hardware_aes_available() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
 async fn handshake(
     host: String,
     port: u16,
@@ -601,7 +623,17 @@ async fn handshake(
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(30));
     config.nodelay = true;
-    config.window_size = 8 * 1024 * 1024;
+    config.window_size = 16 * 1024 * 1024;
+    if hardware_aes_available() {
+        config.preferred.cipher = std::borrow::Cow::Borrowed(&[
+            russh::cipher::AES_256_GCM,
+            russh::cipher::AES_128_GCM,
+            russh::cipher::CHACHA20_POLY1305,
+            russh::cipher::AES_256_CTR,
+            russh::cipher::AES_192_CTR,
+            russh::cipher::AES_128_CTR,
+        ]);
+    }
     let config = Arc::new(config);
 
     let key = Arc::new(Mutex::new(None));
@@ -1046,6 +1078,8 @@ async fn authenticate(
             forwards_starting: false,
             remote_forwards: entry.remote_forwards,
             sftp_metadata: Arc::default(),
+            transfer_sftp_pool: Vec::new(),
+            transfer_sftp_reaper: None,
             status_cache: Arc::default(),
             sudo_probe_after: [None; 2],
         },
@@ -2058,6 +2092,12 @@ pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
             task.abort();
             let _ = task.await;
         }
+        if let Some(reaper) = entry.transfer_sftp_reaper {
+            reaper.abort();
+        }
+        for pooled in entry.transfer_sftp_pool {
+            let _ = pooled.transport.session.close_session();
+        }
         let _ = entry.recorder.stop().await;
         futures_util::future::join_all(entry.copy_links.values().map(|link| link.wait_closed()))
             .await;
@@ -2974,12 +3014,47 @@ pub async fn sftp_download(
     finish_transfer(session_id, transfer_id, progress, result).await;
 }
 
+struct PooledTransferSftp {
+    transport: TransferSftp,
+    idle_since: tokio::time::Instant,
+}
+
+fn prune_expired_transfer_sftp(pool: &mut Vec<PooledTransferSftp>) {
+    let now = tokio::time::Instant::now();
+    pool.retain(|entry| {
+        if now.saturating_duration_since(entry.idle_since) >= TRANSFER_SFTP_IDLE_TTL {
+            let _ = entry.transport.session.close_session();
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn spawn_transfer_sftp_reaper(session_id: u32) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TRANSFER_SFTP_IDLE_TTL).await;
+            let mut sessions = SESSIONS.lock().await;
+            let Some(entry) = sessions.get_mut(&session_id) else {
+                break;
+            };
+            prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
+            if entry.transfer_sftp_pool.is_empty() {
+                entry.transfer_sftp_reaper = None;
+                break;
+            }
+        }
+    })
+}
+
 struct TransferSftp {
     session: RawSftpSession,
     read_len: u32,
     packet_len: u64,
     write_len: u64,
     ssh_session: Option<u32>,
+    reused: bool,
 }
 
 impl TransferSftp {
@@ -2987,6 +3062,51 @@ impl TransferSftp {
         let mut sftp = transfer_io(cancel, new_sftp_session(id, Self::new)).await?;
         sftp.ssh_session = Some(id);
         Ok(sftp)
+    }
+
+    async fn acquire(id: u32, cancel: &CancellationToken) -> Result<Self> {
+        anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
+        let cached = {
+            let mut sessions = SESSIONS.lock().await;
+            let entry = sessions.get_mut(&id).context(SSH_CONNECTION_CLOSED)?;
+            prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
+            entry.transfer_sftp_pool.pop()
+        };
+        if let Some(pooled) = cached {
+            let mut transport = pooled.transport;
+            transport.session.set_timeout(TRANSFER_STALL.as_secs());
+            transport.reused = true;
+            return Ok(transport);
+        }
+        Self::connect(id, cancel).await
+    }
+
+    async fn release(mut self) {
+        let Some(id) = self.ssh_session else {
+            let _ = self.session.close_session();
+            return;
+        };
+        self.reused = false;
+        self.session.set_timeout(TRANSFER_STALL.as_secs());
+        let mut sessions = SESSIONS.lock().await;
+        if let Some(entry) = sessions.get_mut(&id) {
+            prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
+            if entry.transfer_sftp_pool.len() < TRANSFER_SFTP_POOL_MAX {
+                entry.transfer_sftp_pool.push(PooledTransferSftp {
+                    transport: self,
+                    idle_since: tokio::time::Instant::now(),
+                });
+                if entry
+                    .transfer_sftp_reaper
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+                {
+                    entry.transfer_sftp_reaper = Some(spawn_transfer_sftp_reaper(id));
+                }
+                return;
+            }
+        }
+        let _ = self.session.close_session();
     }
 
     async fn new(
@@ -3001,6 +3121,7 @@ impl TransferSftp {
         let mut packet_len = u64::from(config.max_packet_len);
         let mut read_len = u64::from(SFTP_DEFAULT_READ_LEN);
         let mut write_len = TRANSFER_CHUNK as u64;
+        let mut max_chunk = TRANSFER_CHUNK as u64;
         let mut session = RawSftpSession::new_with_config(stream, config);
         let version = session.init().await.context("SFTP 子系统初始化失败")?;
         if version
@@ -3010,20 +3131,25 @@ impl TransferSftp {
         {
             let limits =
                 SftpLimits::from(session.limits().await.context("无法读取 SFTP 子系统限制")?);
+            max_chunk = TRANSFER_MAX_ADVERTISED_CHUNK;
             packet_len = packet_len.min(limits.packet_len.unwrap_or(packet_len));
             read_len = limits.read_len.unwrap_or(read_len);
-            write_len = limits.write_len.unwrap_or(write_len).min(write_len);
+            write_len = limits
+                .write_len
+                .unwrap_or(TRANSFER_CHUNK as u64)
+                .min(max_chunk);
             session.set_limits(limits);
         }
         // A DATA packet has a type, request id and a length field before its bytes.
         anyhow::ensure!(packet_len > 9 && read_len > 0, "SFTP 子系统数据包限制过小");
-        let read_len = read_len.min(packet_len - 9).min(TRANSFER_CHUNK as u64) as u32;
+        let read_len = read_len.min(packet_len - 9).min(max_chunk) as u32;
         Ok(Self {
             session,
             read_len,
             packet_len,
             write_len,
             ssh_session: None,
+            reused: false,
         })
     }
 

@@ -495,11 +495,13 @@ async fn relay_handles_different_limits_empty_files_and_shrinking_overwrites() {
     }
 }
 
+const OPENSSH_CHUNK: usize = 261_120;
+
 #[tokio::test(start_paused = true)]
 async fn relay_survives_a_slow_vpn_on_either_or_both_sides() {
     // The server processes one request at a time. A 2 s delay on each block
     // is continuous progress, even if a full window takes over 30 s to drain.
-    let bytes = payload(TRANSFER_CHUNK * 32 + 77);
+    let bytes = payload(OPENSSH_CHUNK * 32 + 77);
     for (read, write) in [(0, 2), (2, 0), (2, 2)] {
         let options = |seconds| Options {
             openssh_limits: true,
@@ -581,11 +583,11 @@ async fn relay_never_reports_more_than_the_destination_acknowledged() {
                 openssh_limits: true,
                 ..Default::default()
             },
-            payload(TRANSFER_CHUNK * 20),
+            payload(OPENSSH_CHUNK * 20),
         ),
         (
             Options {
-                fail_write_after: Some(TRANSFER_CHUNK),
+                fail_write_after: Some(OPENSSH_CHUNK),
                 ..Default::default()
             },
             vec![],
@@ -596,7 +598,7 @@ async fn relay_never_reports_more_than_the_destination_acknowledged() {
     .await;
     assert!(result.is_err());
     let written = dst.bytes.lock().unwrap().len() as u64;
-    assert_eq!(written, TRANSFER_CHUNK as u64);
+    assert_eq!(written, OPENSSH_CHUNK as u64);
     assert!(events
         .iter()
         .all(|event| !event.completed && event.transferred <= written));
@@ -795,4 +797,299 @@ async fn relay_cancels_blocked_read_without_writing_target() {
     assert!(result.is_err());
     assert!(events.iter().all(|event| !event.completed));
     assert_eq!(*dst.bytes.lock().unwrap(), vec![8; 5]);
+}
+
+#[tokio::test]
+async fn relay_uses_advertised_openssh_255kib_chunks() {
+    let size = OPENSSH_CHUNK * 3 + 77;
+    let bytes = payload(size);
+    let (result, src, dst, events) = run_relay(
+        (
+            Options {
+                openssh_limits: true,
+                ..Default::default()
+            },
+            bytes.clone(),
+        ),
+        (
+            Options {
+                openssh_limits: true,
+                ..Default::default()
+            },
+            Vec::new(),
+        ),
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(src.max_read.load(Ordering::Relaxed), OPENSSH_CHUNK);
+    assert_eq!(dst.max_write.load(Ordering::Relaxed), OPENSSH_CHUNK);
+    assert_eq!(*dst.bytes.lock().unwrap(), bytes);
+    assert!(events.last().unwrap().completed);
+
+    // Asymmetric 255 KiB read -> 4 KiB write splitting must preserve every byte.
+    let (result, src, dst, events) = run_relay(
+        (
+            Options {
+                openssh_limits: true,
+                ..Default::default()
+            },
+            bytes.clone(),
+        ),
+        (
+            Options {
+                limited: true,
+                ..Default::default()
+            },
+            Vec::new(),
+        ),
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(src.max_read.load(Ordering::Relaxed), OPENSSH_CHUNK);
+    assert_eq!(dst.max_write.load(Ordering::Relaxed), 4096);
+    assert_eq!(*dst.bytes.lock().unwrap(), bytes);
+    assert!(events.last().unwrap().completed);
+}
+
+struct PooledSftpServer {
+    channels: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+    state: Arc<FileState>,
+    subsystems: Arc<AtomicUsize>,
+    fail_write: Arc<AtomicBool>,
+    kill_next_subsystem: Arc<AtomicBool>,
+    subsystem_stops: Arc<StdMutex<Vec<CancellationToken>>>,
+}
+
+impl russh::server::Handler for PooledSftpServer {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        _: &str,
+        _: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        let channel = self.channels.remove(&id).unwrap();
+        session.channel_success(id)?;
+        self.subsystems.fetch_add(1, Ordering::SeqCst);
+        let stop = CancellationToken::new();
+        self.subsystem_stops.lock().unwrap().push(stop.clone());
+        let state = self.state.clone();
+        let options = Options {
+            openssh_limits: true,
+            fail_write_flag: Some(self.fail_write.clone()),
+            ..Default::default()
+        };
+        let kill_immediately = self.kill_next_subsystem.swap(false, Ordering::SeqCst);
+        let stream = channel.into_stream();
+        let handle = session.handle();
+        tokio::spawn(async move {
+            if kill_immediately {
+                let _ = handle.close(id).await;
+                return;
+            }
+            russh_sftp::server::run(stream, FileServer { state, options }).await;
+            stop.cancelled().await;
+            let _ = handle.close(id).await;
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_stale() {
+    let bytes = payload(TRANSFER_CHUNK + 19);
+    let src_state = Arc::new(FileState {
+        exists: AtomicBool::new(true),
+        bytes: StdMutex::new(bytes.clone()),
+        ..Default::default()
+    });
+    let dst_state = Arc::new(FileState {
+        exists: AtomicBool::new(false),
+        ..Default::default()
+    });
+    let src_subsystems = Arc::new(AtomicUsize::new(0));
+    let dst_subsystems = Arc::new(AtomicUsize::new(0));
+    let dst_fail = Arc::new(AtomicBool::new(false));
+    let src_stops = Arc::new(StdMutex::new(Vec::new()));
+    let dst_stops = Arc::new(StdMutex::new(Vec::new()));
+    let source = PooledSftpServer {
+        channels: HashMap::new(),
+        state: src_state.clone(),
+        subsystems: src_subsystems.clone(),
+        fail_write: Arc::new(AtomicBool::new(false)),
+        kill_next_subsystem: Arc::new(AtomicBool::new(false)),
+        subsystem_stops: src_stops.clone(),
+    };
+    let target = PooledSftpServer {
+        channels: HashMap::new(),
+        state: dst_state.clone(),
+        subsystems: dst_subsystems.clone(),
+        fail_write: dst_fail.clone(),
+        kill_next_subsystem: Arc::new(AtomicBool::new(false)),
+        subsystem_stops: dst_stops.clone(),
+    };
+    let (a, first) = tests::process_test_connection(source).await;
+    let (b, second) = tests::process_test_connection(target).await;
+    let cancel = CancellationToken::new();
+
+    // Three clean relay copies should reuse the single pooled channel on each side.
+    for _ in 0..3 {
+        sftp_copy::copy_between(
+            (a, "/source"),
+            (b, "/target"),
+            false,
+            true,
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(*dst_state.bytes.lock().unwrap(), bytes);
+    }
+    assert_eq!(src_subsystems.load(Ordering::SeqCst), 1);
+    assert_eq!(dst_subsystems.load(Ordering::SeqCst), 1);
+
+    // Kill the pooled server-side channels to simulate stale idle channels;
+    // the next copy must transparently reconnect on lstat and succeed.
+    for stop in src_stops.lock().unwrap().drain(..) {
+        stop.cancel();
+    }
+    for stop in dst_stops.lock().unwrap().drain(..) {
+        stop.cancel();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sftp_copy::copy_between(
+        (a, "/source"),
+        (b, "/target"),
+        false,
+        true,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(src_subsystems.load(Ordering::SeqCst), 2);
+    assert_eq!(dst_subsystems.load(Ordering::SeqCst), 2);
+    assert_eq!(*dst_state.bytes.lock().unwrap(), bytes);
+
+    // An errored transfer must NOT return channels to the pool.
+    dst_fail.store(true, Ordering::SeqCst);
+    assert!(sftp_copy::copy_between(
+        (a, "/source"),
+        (b, "/target"),
+        false,
+        true,
+        None,
+        &cancel,
+        &|_| {}
+    )
+    .await
+    .is_err());
+    dst_fail.store(false, Ordering::SeqCst);
+    sftp_copy::copy_between(
+        (a, "/source"),
+        (b, "/target"),
+        false,
+        true,
+        None,
+        &cancel,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(src_subsystems.load(Ordering::SeqCst), 3);
+    assert_eq!(dst_subsystems.load(Ordering::SeqCst), 3);
+
+    // Disconnect must clean up pooled channels and session entries.
+    {
+        let sessions = SESSIONS.lock().await;
+        assert_eq!(sessions[&a].transfer_sftp_pool.len(), 1);
+        assert_eq!(sessions[&b].transfer_sftp_pool.len(), 1);
+    }
+    let _ = ssh_disconnect(a).await;
+    let _ = ssh_disconnect(b).await;
+    assert!(!SESSIONS.lock().await.contains_key(&a));
+    assert!(!SESSIONS.lock().await.contains_key(&b));
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "manual multi-file relay latency benchmark"]
+async fn measure_relay_many_small_files() {
+    let files = 60usize;
+    let size = 16 * 1024;
+    let bytes = payload(size);
+    let rtt = Duration::from_millis(40);
+    let cancel = CancellationToken::new();
+
+    // Baseline: fresh SFTP channel per file (no pooling).
+    let start_unpooled = tokio::time::Instant::now();
+    for _ in 0..files {
+        let (mut src, _) = delayed_relay_leg(bytes.clone(), rtt.as_millis() as u64).await;
+        let (mut dst, dst_state) = delayed_relay_leg(Vec::new(), rtt.as_millis() as u64).await;
+        sftp_copy::transfer(
+            (&mut src, "/source"),
+            (&mut dst, "/target"),
+            sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
+            false,
+            &cancel,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(dst_state.bytes.lock().unwrap().len(), size);
+    }
+    let unpooled = start_unpooled.elapsed();
+
+    // Pooled: reuse the same pair of SFTP channels across all 60 files.
+    let (mut src, _) = delayed_relay_leg(bytes.clone(), rtt.as_millis() as u64).await;
+    let (mut dst, dst_state) = delayed_relay_leg(Vec::new(), rtt.as_millis() as u64).await;
+    let start_pooled = tokio::time::Instant::now();
+    for _ in 0..files {
+        sftp_copy::transfer(
+            (&mut src, "/source"),
+            (&mut dst, "/target"),
+            sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
+            false,
+            &cancel,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(dst_state.bytes.lock().unwrap().len(), size);
+    }
+    let pooled = start_pooled.elapsed();
+    eprintln!(
+        "60 x 16 KiB relay, simulated RTT 40 ms: unpooled={unpooled:?} ({:.1} ms/file), pooled={pooled:?} ({:.1} ms/file)",
+        unpooled.as_secs_f64() * 1000.0 / files as f64,
+        pooled.as_secs_f64() * 1000.0 / files as f64
+    );
 }

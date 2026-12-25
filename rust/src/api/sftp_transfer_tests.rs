@@ -19,6 +19,7 @@ struct Options {
     hash_path: Option<String>,
     limited: bool,
     fail_write: bool,
+    fail_write_flag: Option<Arc<AtomicBool>>,
     fail_close: bool,
     fail_open: bool,
     file_missing: bool,
@@ -196,6 +197,11 @@ impl russh_sftp::server::Handler for FileServer {
             .max_write
             .fetch_max(data.len(), Ordering::Relaxed);
         if self.options.fail_write
+            || self
+                .options
+                .fail_write_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
             || self
                 .options
                 .fail_write_after
@@ -646,10 +652,10 @@ fn delayed_requests(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     delay: Duration,
 ) -> tokio::io::DuplexStream {
-    let (client, proxy) = tokio::io::duplex(4 * 1024 * 1024);
+    let (client, proxy) = tokio::io::duplex(20 * 1024 * 1024);
     let (mut requests, mut responses) = tokio::io::split(proxy);
     let (mut incoming, mut outgoing) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel(128);
+    let (tx, mut rx) = mpsc::channel(256);
     tokio::spawn(async move {
         while let Ok(size) = requests.read_u32().await {
             let mut data = vec![0u8; size as usize + 4];

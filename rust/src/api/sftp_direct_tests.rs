@@ -1380,6 +1380,14 @@ async fn openssh_push_and_pull_use_existing_ssh_ports_and_skip_relay() {
             assert_eq!(events.last().unwrap().route, Some(route), "{events:?}");
             let connected = if push { &b } else { &a };
             let direct = std::mem::take(&mut *connected.stats.direct.lock().unwrap());
+            if prefix == 0 {
+                // -B 258048 should send 2 MiB in ~9 requests instead of ~65 at default 32 KiB.
+                assert!(
+                    direct.len() <= 16,
+                    "expected large sftp buffer, got {} requests",
+                    direct.len()
+                );
+            }
             assert_eq!(direct.into_iter().min(), Some(prefix as u64));
             assert!(b.stats.app_writes.lock().unwrap().is_empty());
             if prefix == 0 {

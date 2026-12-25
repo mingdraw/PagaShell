@@ -12,14 +12,20 @@ matches_file() {
     parent=${local_file%/*}
     physical=$(cd -P "${parent:-/}" 2>/dev/null && pwd -P) || return 1
     [ "${physical%/}/${local_file##*/}" = "$canonical" ] || return 1
-    actual=$(stat -c '%s %Y' "$local_file" 2>/dev/null ||
-             stat -f '%z %m' "$local_file" 2>/dev/null) || return 1
+    actual=$(stat "$stat_flag" "$stat_fmt" "$local_file" 2>/dev/null) || return 1
     [ "$actual" = "$expected" ]
 }
 
 work=$(mktemp -d /tmp/pagashell-sftp.XXXXXXXXXX) || exit 125
 trap 'rm -f "$work/peer" "$work/batch" "$work"/agent-* "$work/askpass" "$work/answer"; rmdir "$work"' EXIT
 printf 'pagashell-peer %s\n' "$hostkey" >"$work/peer" || exit 125
+if stat -c '%s %Y' "$work/peer" >/dev/null 2>&1; then
+    stat_flag=-c
+    stat_fmt='%s %Y'
+else
+    stat_flag=-f
+    stat_fmt='%z %m'
+fi
 mkfifo "$work/batch" || exit 125
 printf 'PAGA_SFTP_WORK %s\n' "${work##*.}"
 
@@ -53,7 +59,7 @@ esac
 # This private pipe carries only batch commands. The SSH session remains a
 # separate control channel so EOF also stops a client blocked in a data copy.
 exec 3<&0
-sftp -F /dev/null "$@" -b - -P "$port" \
+sftp -F /dev/null "$@" -B 258048 -R 64 -b - -P "$port" \
     -o ForwardAgent=no -o ClearAllForwardings=yes \
     -o ConnectTimeout=4 -o ConnectionAttempts=1 \
     -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \

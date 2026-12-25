@@ -607,4 +607,199 @@ void main() {
       left.fs['/home/test/logs']!.removeLast();
     }
   });
+
+  test('远端多级目录并行扫描与创建，且新建目录不再重复 listDir', () async {
+    final source = _TrackedRemoteCopySession();
+    final destination = _TrackedRemoteCopySession();
+    source.fs['/src'] = [
+      const SftpDirEntry(name: 'a', isDir: true, size: 0),
+      const SftpDirEntry(name: 'b', isDir: true, size: 0),
+      const SftpDirEntry(name: 'c', isDir: true, size: 0),
+    ];
+    source.fs['/src/a'] = [
+      const SftpDirEntry(name: 'sub', isDir: true, size: 0),
+      const SftpDirEntry(name: 'a.txt', isDir: false, size: 5),
+    ];
+    source.fs['/src/b'] = [
+      const SftpDirEntry(name: 'b.txt', isDir: false, size: 7),
+    ];
+    source.fs['/src/c'] = [];
+    source.fs['/src/a/sub'] = [
+      const SftpDirEntry(name: 'leaf.txt', isDir: false, size: 3),
+    ];
+    destination.fs['/'] = [];
+    source.listDirDelay = const Duration(milliseconds: 10);
+    destination.createDirDelay = const Duration(milliseconds: 10);
+
+    final task = queue.startRemoteCopy(
+      sessionId: 'tab',
+      engineSession: destination,
+      peerSession: source,
+      copy: const RemoteCopy(
+        peerId: 'left',
+        peerName: 'left',
+        ownerName: 'right',
+        peerPath: '/src',
+        fromPeer: true,
+      ),
+      remotePath: '/dst',
+      isDirectory: true,
+    );
+    await task.status.stream
+        .firstWhere((status) => !status.active)
+        .timeout(const Duration(seconds: 5));
+    expect(task.status.value, TransferStatus.done, reason: task.error.value);
+    expect(task.transferred.value, 15);
+    expect(task.total.value, 15);
+    expect(source.maxInFlightListDir, greaterThan(1));
+    expect(destination.maxInFlightCreateDir, greaterThan(1));
+    // Only the pre-existing parent '/' should be listed on the destination;
+    // newly created '/dst', '/dst/a', '/dst/b', '/dst/c', '/dst/a/sub' must not be listed.
+    expect(destination.listDirCalls, ['/']);
+    expect(destination.fs.containsKey('/dst/a/sub'), isTrue);
+    expect(destination.fs['/dst/c'], isEmpty);
+  });
+
+  test('远端复制到已存在目录仍检查目标条目并触发冲突回调', () async {
+    final source = _TrackedRemoteCopySession();
+    final destination = _TrackedRemoteCopySession();
+    source.fs['/src'] = [
+      const SftpDirEntry(name: 'nested', isDir: true, size: 0),
+      const SftpDirEntry(name: 'item.txt', isDir: false, size: 9),
+    ];
+    source.fs['/src/nested'] = [
+      const SftpDirEntry(name: 'keep.txt', isDir: false, size: 4),
+    ];
+    destination.fs['/'] = [
+      const SftpDirEntry(name: 'dst', isDir: true, size: 0),
+    ];
+    destination.fs['/dst'] = [
+      const SftpDirEntry(name: 'nested', isDir: true, size: 0),
+      const SftpDirEntry(name: 'item.txt', isDir: false, size: 1),
+    ];
+    destination.fs['/dst/nested'] = [
+      const SftpDirEntry(name: 'keep.txt', isDir: false, size: 1),
+    ];
+    final conflicts = <String>[];
+    final task = queue.startRemoteCopy(
+      sessionId: 'tab',
+      engineSession: destination,
+      peerSession: source,
+      copy: const RemoteCopy(
+        peerId: 'left',
+        peerName: 'left',
+        ownerName: 'right',
+        peerPath: '/src',
+        fromPeer: true,
+      ),
+      remotePath: '/dst',
+      isDirectory: true,
+      onConflict: (name) async {
+        conflicts.add(name);
+        return DirectoryConflictAction.skip;
+      },
+    );
+    await task.status.stream
+        .firstWhere((status) => !status.active)
+        .timeout(const Duration(seconds: 5));
+    expect(task.status.value, TransferStatus.done);
+    expect(destination.listDirCalls, containsAll(['/', '/dst', '/dst/nested']));
+    expect(conflicts, ['item.txt', 'keep.txt']);
+    expect(source.copies, isEmpty);
+  });
+
+  test('并行 createDir 期间取消会等待所有在途创建完成，且不启动下级目录或文件', () async {
+    final source = _TrackedRemoteCopySession();
+    final destination = _TrackedRemoteCopySession();
+    source.fs['/src'] = [
+      const SftpDirEntry(name: 'a', isDir: true, size: 0),
+      const SftpDirEntry(name: 'b', isDir: true, size: 0),
+      const SftpDirEntry(name: 'file.txt', isDir: false, size: 4),
+    ];
+    source.fs['/src/a'] = [
+      const SftpDirEntry(name: 'deep', isDir: true, size: 0),
+    ];
+    source.fs['/src/b'] = [];
+    source.fs['/src/a/deep'] = [];
+    destination.fs['/'] = [
+      const SftpDirEntry(name: 'dst', isDir: true, size: 0),
+    ];
+    destination.fs['/dst'] = [];
+    final releaseCreate = Completer<void>();
+    destination.onCreateDir = (path) async {
+      if (path == '/dst/a' || path == '/dst/b') {
+        await releaseCreate.future;
+      }
+    };
+    final task = queue.startRemoteCopy(
+      sessionId: 'tab',
+      engineSession: destination,
+      peerSession: source,
+      copy: const RemoteCopy(
+        peerId: 'left',
+        peerName: 'left',
+        ownerName: 'right',
+        peerPath: '/src',
+        fromPeer: true,
+      ),
+      remotePath: '/dst',
+      isDirectory: true,
+    );
+    await _until(() => destination.inFlightCreateDir == 2);
+    var cancelFinished = false;
+    final cancelling = queue.cancel(task.id).then((_) => cancelFinished = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(task.status.value, TransferStatus.cancelled);
+    expect(cancelFinished, isFalse);
+    releaseCreate.complete();
+    await cancelling.timeout(const Duration(seconds: 2));
+    expect(cancelFinished, isTrue);
+    expect(destination.fs.containsKey('/dst/a/deep'), isFalse);
+    expect(source.copies, isEmpty);
+  });
+}
+
+class _TrackedRemoteCopySession extends FakeRemoteCopySession {
+  final listDirCalls = <String>[];
+  int inFlightListDir = 0;
+  int maxInFlightListDir = 0;
+  int inFlightCreateDir = 0;
+  int maxInFlightCreateDir = 0;
+  Duration listDirDelay = Duration.zero;
+  Duration createDirDelay = Duration.zero;
+  Future<void> Function(String path)? onCreateDir;
+
+  @override
+  Future<List<SftpDirEntry>> listDir(String path) async {
+    listDirCalls.add(path);
+    inFlightListDir++;
+    if (inFlightListDir > maxInFlightListDir) {
+      maxInFlightListDir = inFlightListDir;
+    }
+    try {
+      if (listDirDelay > Duration.zero) {
+        await Future<void>.delayed(listDirDelay);
+      }
+      return List<SftpDirEntry>.of(fs[path] ?? const []);
+    } finally {
+      inFlightListDir--;
+    }
+  }
+
+  @override
+  Future<void> createDir(String path) async {
+    inFlightCreateDir++;
+    if (inFlightCreateDir > maxInFlightCreateDir) {
+      maxInFlightCreateDir = inFlightCreateDir;
+    }
+    try {
+      if (createDirDelay > Duration.zero) {
+        await Future<void>.delayed(createDirDelay);
+      }
+      await onCreateDir?.call(path);
+      await super.createDir(path);
+    } finally {
+      inFlightCreateDir--;
+    }
+  }
 }
