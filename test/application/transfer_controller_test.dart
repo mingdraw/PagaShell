@@ -129,6 +129,30 @@ class _DisconnectOnOpen extends _RetrySession {
 }
 
 void main() {
+  test('中转取消后同路径上传保留待确认原因，不暂停其他路径的上传', () async {
+    final controller = TransferController(maxConcurrentFiles: 1);
+    final session = _RetrySession();
+    addTearDown(controller.onClose);
+    addTearDown(session.dispose);
+    TransferTask upload(String name) => controller.startUpload(
+      sessionId: 's1',
+      engineSession: session,
+      localPath: '/local/$name',
+      remotePath: '/remote/$name',
+    );
+    final blocked = upload('blocked');
+    final other = upload('other');
+    final reason = SftpCopyInterruption.targetUnconfirmed.message;
+    session.attempts.single.addError(SshEngineException(reason));
+    await Future<void>.delayed(Duration.zero);
+    expect(blocked.status.value, TransferStatus.failed);
+    expect(blocked.error.value, reason);
+    expect(blocked.connectionInterrupted, isTrue);
+    expect(session.targets.last, ('/local/other', '/remote/other'));
+    await session.attempts.last.close();
+    expect(other.status.value, TransferStatus.done);
+  });
+
   for (final upload in [true, false]) {
     test('${upload ? '上传' : '下载'}重连等待旧任务收尾，再用新连接续传原任务', () async {
       final controller = TransferController();

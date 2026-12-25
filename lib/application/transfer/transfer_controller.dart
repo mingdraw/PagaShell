@@ -16,6 +16,13 @@ enum TransferKind { upload, download, remoteCopy }
 /// 可切换的右栏需要按任务保留服务身份，标签 ID 只用于任务分组和关闭。
 typedef TransferService = ({String id, String name});
 
+typedef CopyRecovery = Future<void> Function(
+  TransferTask task,
+  SftpCopyInterruption cause,
+  SshEngineSession peer,
+  SshEngineSession right,
+);
+
 /// 服务切换后，队列仍然持有入队时的两端和方向。
 class RemoteCopy {
   const RemoteCopy({
@@ -171,10 +178,13 @@ class _TransferRequest {
     this.acquireSource,
     this.directory,
     this.peer,
+    this.recover,
   );
   final TransferTask task;
   SshEngineSession engine;
   SshEngineSession? peer;
+  final CopyRecovery? recover;
+  int recoveryAttempts = 0;
   SshEngineSession? get source => task.toRight ? peer : engine;
   SshEngineSession? get destination => task.toRight ? engine : peer;
   final TransferSourceAccess? acquireSource;
@@ -227,6 +237,7 @@ class TransferTask {
   String? get destinationScope => toRight ? remoteScope : copy?.peerScope;
   String? get sourceScope => toRight ? copy?.peerScope : remoteScope;
   late final Rxn<SftpCopyRoute> route = Rxn<SftpCopyRoute>();
+  late final recovery = Rxn<({int attempt, SftpCopyInterruption cause})>();
   final bool isDirectory;
   final Rx<TransferStatus> status = TransferStatus.running.obs;
 
@@ -244,8 +255,13 @@ class TransferTask {
   Rxn<SftpTransferProgress> get verification =>
       _verification ??= Rxn<SftpTransferProgress>();
 
-  bool get connectionInterrupted =>
-      error.value == SshEngineException.connectionClosedMessage;
+  bool get connectionInterrupted {
+    final reason = error.value;
+    return reason == SshEngineException.connectionClosedMessage ||
+        reason == SftpCopyInterruption.targetUnconfirmed.message ||
+        (copy != null &&
+            SftpCopyInterruption.values.any((c) => c.message == reason));
+  }
 
   // 只有由控制器新提交、且引擎尚未打开的任务确定没有进度。
   bool _waitingForFirstOpen = false;
@@ -405,6 +421,12 @@ class TransferController extends GetxController {
   /// 进度写入 Rx 的最小间隔。引擎每 512KB 上报一次，高吞吐时可达每秒数百次，
   /// 逐条写入会让绑定进度的 Obx 跟着重建；首个事件立即生效，之后合并到该间隔。
   static const progressInterval = Duration(milliseconds: 200);
+  static const _recoveryDelays = [
+    Duration(seconds: 1),
+    Duration(seconds: 3),
+    Duration(seconds: 8),
+  ];
+  static int get maxRecoveryAttempts => _recoveryDelays.length;
   final Map<String, SftpTransferProgress> _pendingProgress = {};
   final Map<String, Timer> _progressTimers = {};
   final Map<TransferTask, ListQueue<({Duration time, int bytes})>>
@@ -620,6 +642,7 @@ class TransferController extends GetxController {
     required SshEngineSession engineSession,
     required SshEngineSession peerSession,
     required RemoteCopy copy,
+    CopyRecovery? recover,
     SftpPasswordGrant? passwordGrant,
     required String remotePath,
     bool isDirectory = false,
@@ -631,6 +654,7 @@ class TransferController extends GetxController {
     peerSession: peerSession,
     kind: TransferKind.remoteCopy,
     copy: copy,
+    recover: recover,
     passwordGrant: copy.relayOnly ? null : passwordGrant,
     remotePath: remotePath,
     isDirectory: isDirectory,
@@ -644,6 +668,7 @@ class TransferController extends GetxController {
     required TransferKind kind,
     String localPath = '',
     RemoteCopy? copy,
+    CopyRecovery? recover,
     SshEngineSession? peerSession,
     SftpPasswordGrant? passwordGrant,
     required String remotePath,
@@ -681,6 +706,7 @@ class TransferController extends GetxController {
             )
           : null,
       peerSession,
+      recover,
     );
     final target = task._target;
     final previous = _files[target];
@@ -890,6 +916,14 @@ class TransferController extends GetxController {
     void onData(SftpTransferProgress p) => _onProgress(task, p);
     void onError(Object e, StackTrace _) {
       _flushProgress(task);
+      final cause = task.copy == null ? null : SftpCopyInterruption.from(e);
+      if (cause != null &&
+          request.recover != null &&
+          task.route.value?.direct != true &&
+          request.recoveryAttempts < maxRecoveryAttempts) {
+        _recoverCopy(request, cause);
+        return;
+      }
       if (e is DirectoryTransferCancelled) {
         task.status.value = TransferStatus.cancelled;
         _requests.remove(task.id);
@@ -983,6 +1017,76 @@ class TransferController extends GetxController {
     );
   }
 
+  // Keep the same task and target reservation, but release both transfer
+  // slots while the VPN comes back. A newer transfer or cancellation owns
+  // the target as soon as stop() runs, even if a login is still in flight.
+  void _recoverCopy(_TransferRequest request, SftpCopyInterruption cause) {
+    final task = request.task;
+    final peer = request.peer!;
+    final right = request.engine;
+    _finishRate(task);
+    final cleanup = _stopTransfer(task.id) ?? Future<void>.value();
+    _trackClose(task, cleanup);
+    Timer? timer;
+    var stopped = false;
+    bool current() =>
+        !stopped &&
+        !_disposed &&
+        identical(_requests[task.id], request) &&
+        !_closingSessions.contains(task.sessionId) &&
+        task.status.value.active;
+    if (!current()) return;
+    _stops[task.id] = () {
+      stopped = true;
+      timer?.cancel();
+      task.recovery.value = null;
+      return cleanup;
+    };
+
+    late void Function() schedule;
+    Future<void> run() async {
+      try {
+        await cleanup;
+        if (!current()) return;
+        await request.recover!(task, cause, peer, right);
+        if (!current()) return;
+        if (_offline(task)) {
+          throw const SshEngineException(
+            SshEngineException.connectionClosedMessage,
+          );
+        }
+        task.recovery.value = null;
+        if (!current()) return;
+        unawaited(_cleanup.remove(task.id));
+        _stops.remove(task.id);
+        _launch(request, resume: !task._waitingForFirstOpen);
+      } on Object catch (error) {
+        if (!current()) return;
+        final temporary = SftpCopyInterruption.temporaryLoginFailure(error);
+        if (temporary && request.recoveryAttempts < maxRecoveryAttempts) {
+          schedule();
+          return;
+        }
+        _stops.remove(task.id);
+        task.recovery.value = null;
+        task.error.value = temporary ? cause.message : _errorMessage(error);
+        task.status.value = TransferStatus.failed;
+      }
+    }
+
+    schedule = () {
+      final delay = _recoveryDelays[request.recoveryAttempts++];
+      timer = Timer(delay, run);
+      task.recovery.value = (attempt: request.recoveryAttempts, cause: cause);
+    };
+    schedule();
+  }
+
+  bool _offline(TransferTask task) =>
+      _disconnectedSessions.contains(task.sessionId) ||
+      _disconnectedPeers.contains((task.sessionId, task.copy?.peerId)) ||
+      _disconnectedPeers.contains((task.sessionId, task.rightService?.id));
+
   bool canRetry(TransferTask task, {bool canReconnect = false}) =>
       !_disposed &&
       (canReconnect || !_disconnectedSessions.contains(task.sessionId)) &&
@@ -1012,7 +1116,8 @@ class TransferController extends GetxController {
       _retryAttempts.remove(task.id);
       _acquiring[task.id]?.cancelled = true;
       task._retrying?.value = false;
-      if (task.status.value.active) {
+      if (task.status.value.active &&
+          !(task.copy != null && task.recovery.value != null)) {
         _flushProgress(task);
         task.error.value = SshEngineException.connectionClosedMessage;
         task.status.value = TransferStatus.failed;
@@ -1165,9 +1270,7 @@ class TransferController extends GetxController {
     final request = _requests[taskId];
     if (_disposed || request == null) return;
     final task = request.task;
-    if (_disconnectedSessions.contains(task.sessionId) ||
-        _disconnectedPeers.contains((task.sessionId, task.copy?.peerId)) ||
-        _disconnectedPeers.contains((task.sessionId, task.rightService?.id)) ||
+    if (_offline(task) ||
         _closingSessions.contains(task.sessionId) ||
         task.status.value != TransferStatus.failed ||
         task.retrying.value) {
@@ -1191,7 +1294,7 @@ class TransferController extends GetxController {
         !_disposed &&
         identical(_retryAttempts[taskId], attempt) &&
         !acquisition.cancelled &&
-        !_disconnectedSessions.contains(task.sessionId) &&
+        !_offline(task) &&
         _requests.containsKey(taskId);
     Future<void> Function()? release;
     try {
@@ -1204,6 +1307,7 @@ class TransferController extends GetxController {
       if (request.acquireSource case final acquire?) release = await acquire();
       if (!current() || busy()) return;
       final resume = !task._waitingForFirstOpen;
+      request.recoveryAttempts = 0;
       if (!resume) {
         task.transferred.value = 0;
         task.total.value = 0;

@@ -38,6 +38,8 @@ class _Engine implements SshEngine {
 
   final InMemoryLocalFileRepository localFiles;
   final sessions = <_TransferSession>[];
+  final logins = <String>[];
+  Future<void> Function(Host)? beforeConnect;
   Stream<SftpCopyRoute> Function()? prepare;
 
   @override
@@ -48,6 +50,8 @@ class _Engine implements SshEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
   }) async {
+    logins.add(host.id);
+    await beforeConnect?.call(host);
     final session = _TransferSession(localFiles: localFiles)
       ..prepare = prepare
       ..passwordUsername = credentials.password == null
@@ -63,6 +67,22 @@ class _TransferSession extends FakeRemoteCopySession {
 
   StreamController<SftpTransferProgress>? pendingDownload;
   final resumedDownloads = <(String, String)>[];
+  int listings = 0;
+  int probes = 0;
+  Object? probeError;
+
+  @override
+  Future<String> canonicalize(String path) {
+    probes++;
+    if (probeError case final error?) return Future.error(error);
+    return super.canonicalize(path);
+  }
+
+  @override
+  Future<List<SftpDirEntry>> listDir(String path) {
+    listings++;
+    return super.listDir(path);
+  }
 
   @override
   Stream<SftpTransferProgress> download(String remotePath, String localPath) =>
@@ -246,6 +266,127 @@ void main() {
     await gesture.up();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
+  }
+
+  for (final (scenario, failure, label) in [
+    ('双端错峰恢复', SftpCopyInterruption.both, '两端连接断开'),
+    ('仅文件通道中断', SftpCopyInterruption.channel, '文件通道中断'),
+    ('通道超时', SftpCopyInterruption.timeout, '等待响应超时'),
+    ('源端掉线', SftpCopyInterruption.source, '源端连接断开'),
+    ('反向传输目标掉线', SftpCopyInterruption.destination, '目标端连接断开'),
+    ('目标写入未确认', SftpCopyInterruption.targetUnconfirmed, '目标端写入待确认'),
+    ('双端探测失败', SftpCopyInterruption.unknown, null),
+  ]) {
+    testWidgets('手动中转$scenario，自动恢复原任务并保留方向', (tester) async {
+      final (engine, _) = await pumpApp(tester);
+      await addTransferHosts(tester);
+      final workspace = failure == SftpCopyInterruption.unknown;
+      if (workspace) {
+        await tapControl(tester, 'open-file-transfer');
+        await dragService(tester, 'h1', right: true);
+      } else {
+        await menuAction(tester, '文件传输');
+      }
+      await dragService(tester, 'h2');
+      await tapControl(tester, 'sftp-route-selector');
+      await tester.tap(find.text('仅通过 PagaShell 中转'));
+      await tester.pumpAndSettle();
+      final right = engine.sessions.first;
+      final left = engine.sessions.last;
+      final reverse = failure == SftpCopyInterruption.destination;
+      final source = reverse ? right : left;
+      final from = reverse ? 'remote' : 'local';
+      final to = reverse ? 'local' : 'remote';
+      final file = control('sftp-$from-/home/test/readme.txt');
+      final folder = control('sftp-$to-/home/test/logs');
+      final probes = (left.probes, right.probes);
+      if (workspace) {
+        right.probeError = left.probeError = const SshEngineException(
+          'Channel send error',
+        );
+      }
+      var holdRight = failure == SftpCopyInterruption.both;
+      engine.beforeConnect = (host) async {
+        if (host.id == 'h1' && holdRight) {
+          holdRight = false;
+          throw const SshEngineException('连接超时: SSH');
+        }
+      };
+      source.openCopy = () async* {
+        yield const SftpTransferProgress(
+          transferred: 12,
+          total: 42,
+          route: SftpCopyRoute.relayManual,
+        );
+        throw SshEngineException(failure.message);
+      };
+      await tester.drag(
+        file,
+        tester.getCenter(folder) - tester.getCenter(file),
+      );
+      await tester.pump();
+      final task = Get.find<TransferController>().tasks.single;
+      expect(task.recovery.value?.cause, failure);
+      final listings = (left.listings, right.listings);
+      source.openCopy = null;
+      await tester.tap(control('sftp-transfer-header-toggle'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.textContaining('正在恢复中转'), findsOneWidget);
+      if (label != null) {
+        expect(find.textContaining(label), findsOneWidget);
+      } else {
+        expect(find.textContaining('两端连接断开'), findsNothing);
+      }
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      if (failure == SftpCopyInterruption.both) {
+        expect(task.recovery.value?.attempt, 2, reason: task.error.value);
+        expect(engine.sessions.last.copies, isEmpty);
+        expect(engine.logins.where((id) => id == 'h2'), hasLength(2));
+        await tester.pump(const Duration(seconds: 3));
+      }
+      await tester.pumpAndSettle();
+      expect(task.status.value, TransferStatus.done, reason: task.error.value);
+      expect(task.route.value, SftpCopyRoute.relayManual);
+      final attempts = engine.sessions.expand((s) => s.copies).toList();
+      expect(attempts.map((c) => c.$4), [false, true]);
+      expect(attempts.last.$2, task.sourcePath);
+      expect(attempts.last.$3, task.destinationPath);
+      expect(engine.sessions.expand((s) => s.relayRequests), [true, true]);
+      if (failure == SftpCopyInterruption.channel ||
+          failure == SftpCopyInterruption.timeout) {
+        expect(engine.logins, ['h1', 'h2']);
+        expect((left.probes, right.probes), (probes.$1 + 1, probes.$2 + 1));
+        expect((left.listings, right.listings), (listings.$1, listings.$2 + 1));
+      } else if (reverse || failure == SftpCopyInterruption.source) {
+        expect(engine.logins, ['h1', 'h2', 'h2']);
+        if (reverse) {
+          expect(right.copies.last.$1, same(engine.sessions.last));
+        } else {
+          expect(engine.sessions.last.copies.single.$1, same(right));
+        }
+        expect(right.closes, 0);
+        expect(left.closes, 1);
+      } else if (failure == SftpCopyInterruption.targetUnconfirmed) {
+        expect(engine.logins, ['h1', 'h2', 'h1']);
+        expect(left.copies.last.$1, same(engine.sessions.last));
+        expect(left.closes, 0);
+        expect(right.closes, greaterThanOrEqualTo(1));
+      } else {
+        expect(right.closes, greaterThanOrEqualTo(1));
+        expect(left.closes, 1);
+        expect(
+          engine.logins.where((id) => id == 'h1'),
+          hasLength(workspace ? 2 : 3),
+        );
+        expect(engine.logins.where((id) => id == 'h2'), hasLength(2));
+        expect(attempts.last.$1, isNot(same(right)));
+      }
+      await Get.find<SessionController>().closeAll();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
   }
 
   testWidgets('顶栏新建文件传输，先选左侧后选右侧，切换服务和标签保留各自任务', (tester) async {

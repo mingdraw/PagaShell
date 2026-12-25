@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../entities/file_entry.dart';
 import '../entities/forward_port.dart';
 import '../entities/host.dart';
@@ -283,10 +285,50 @@ class SftpTransferProgress {
 /// SFTP 目录条目（domain 层数据结构）。
 typedef SftpDirEntry = DirectoryEntry;
 
+/// Only these transport failures can resume a server-to-server transfer.
+/// A file channel can fail while both authenticated SSH sessions are healthy.
+enum SftpCopyInterruption {
+  source('源端 SSH 连接已断开，请重试'),
+  destination('目标端 SSH 连接已断开，请重试'),
+  both('两端 SSH 连接均已断开，请重试'),
+  targetUnconfirmed('目标端 SFTP 未确认关闭，请重试'),
+  timeout('SFTP 中转等待响应超时，请重试'),
+  channel('SFTP 传输通道已中断，请重试'),
+  unknown(SshEngineException.connectionClosedMessage);
+
+  const SftpCopyInterruption(this.message);
+  final String message;
+
+  bool get sourceClosed => this == source || this == both;
+  bool get reconnectTarget =>
+      this == destination || this == both || this == targetUnconfirmed;
+
+  static bool temporaryLoginFailure(Object error) {
+    if (error is TimeoutException) return true;
+    if (error is! SshEngineException || error is HostKeyChangedException) {
+      return false;
+    }
+    return error.isConnectionClosed ||
+        error.message.startsWith('连接超时:') ||
+        error.message.startsWith('无法连接 ') ||
+        error.message == '网关隧道连接超时';
+  }
+
+  static SftpCopyInterruption? from(Object error) {
+    if (error is! SshEngineException) return null;
+    if (error.isConnectionClosed) return unknown;
+    for (final cause in values) {
+      if (error.message == cause.message) return cause;
+    }
+    return null;
+  }
+}
+
 class SshEngineException implements Exception {
   const SshEngineException(this.message, [this.cause]);
 
   static const connectionClosedMessage = 'SSH连接已断开，请刷新重新连接';
+  static const probeTimeoutMessage = 'SFTP 连接探测超时，请重试';
   static const moshChannelsMessage = 'Mosh 模式不支持端口转发、X11 转发和文件传输。';
 
   SshEngineException.unsupportedChannels(Host host)

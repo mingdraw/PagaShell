@@ -18,12 +18,56 @@ fn sftp_only(data: Vec<u8>) -> (HashServer, Arc<FileState>) {
         channels: HashMap::new(),
         size: 0,
         prefix: 0,
+        expected_path: HASH_PATH,
         hashes: String::new(),
         received_path: false,
         deny_exec: true,
         fixture_secret: None,
     };
     (server, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual SSH relay benchmark, loopback encryption and simulated network latency"]
+async fn measure_relay_over_ssh() {
+    let size = 64 * 1024 * 1024 + 77;
+    for (read_ms, write_ms) in [(80, 80), (30, 160), (160, 30)] {
+        let (mut source, src) = sftp_only(payload(size));
+        let (mut target, dst) = sftp_only(Vec::new());
+        for endpoint in [&mut source, &mut target] {
+            endpoint.files.as_mut().unwrap().options.openssh_limits = true;
+        }
+        let (a, first) = tests::process_test_connection(source).await;
+        let (b, second) = tests::process_test_connection(target).await;
+        let open = |id, ms| {
+            new_sftp_session(id, move |stream| {
+                TransferSftp::new(delayed_requests(stream, Duration::from_millis(ms)))
+            })
+        };
+        let (mut from, mut to) = tokio::try_join!(open(a, read_ms), open(b, write_ms)).unwrap();
+        let started = std::time::Instant::now();
+        sftp_copy::transfer(
+            (&mut from, "/source"),
+            (&mut to, "/target"),
+            sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
+            false,
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(*src.bytes.lock().unwrap() == *dst.bytes.lock().unwrap());
+        assert_eq!(src.read_bytes.load(Ordering::Relaxed), size);
+        eprintln!(
+            "64 MiB over loopback SSH, added RTT {read_ms}/{write_ms} ms: {elapsed:?}, {:.2} MiB/s",
+            64.0 / elapsed.as_secs_f64()
+        );
+        let _ = ssh_disconnect(a).await;
+        let _ = ssh_disconnect(b).await;
+        first.abort();
+        second.abort();
+    }
 }
 
 #[tokio::test]
@@ -59,6 +103,170 @@ async fn ssh_servers_with_exec_disabled_fall_back_to_two_sftp_streams() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_writer_without_close_ack_cannot_overlap_a_new_job() {
+    let (source, _) = sftp_only(payload(TRANSFER_CHUNK * 2));
+    let (mut target, state) = sftp_only(vec![]);
+    let started = Arc::new(Notify::new());
+    let blocked = Arc::new(Notify::new());
+    let options = &mut target.files.as_mut().unwrap().options;
+    options.write_started = Some(started.clone());
+    options.write_gate = Some(blocked.clone());
+    let (a, first) = tests::process_test_connection(source).await;
+    let (b, second) = tests::process_test_connection(target).await;
+    let cancel = CancellationToken::new();
+    let run = |cancel| {
+        sftp_copy::copy_between(
+            (a, "/source"),
+            (b, "/target"),
+            false,
+            true,
+            None,
+            cancel,
+            &|_| {},
+        )
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(run(&cancel), async {
+            started.notified().await;
+            cancel.cancel();
+        })
+    })
+    .await
+    .unwrap();
+    // Either half of the relay can observe cancellation first.
+    assert_eq!(result.unwrap_err().root_cause().to_string(), "传输已取消");
+    assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+    {
+        let sessions = SESSIONS.lock().await;
+        let destination = sessions.get(&b).unwrap();
+        destination.check_write_target("/another-file").unwrap();
+        assert!(destination.check_write_target("/target").is_err());
+    }
+    assert!(ssh_session_is_alive(b).await);
+    let next = CancellationToken::new();
+    let retry = tokio::time::timeout(Duration::from_secs(5), run(&next))
+        .await
+        .expect("an unconfirmed writer should block a retry before opening a channel");
+    assert_eq!(
+        retry.unwrap_err().to_string(),
+        "目标端 SFTP 未确认关闭，请重试"
+    );
+    assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+    blocked.notify_one();
+    let _ = ssh_disconnect(a).await;
+    let _ = ssh_disconnect(b).await;
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test]
+async fn copy_error_preserves_file_errors_even_after_both_ssh_sessions_disappear() {
+    let (source, target) = (u32::MAX, u32::MAX - 1);
+    for message in ["Permission denied", "目标文件前缀与源文件不一致"] {
+        let error = sftp_copy::copy_error(source, target, anyhow::anyhow!(message)).await;
+        assert_eq!(error.to_string(), message);
+    }
+    let error = sftp_copy::copy_error(source, target, anyhow::anyhow!(SSH_CONNECTION_CLOSED)).await;
+    assert_eq!(error.to_string(), "两端 SSH 连接均已断开，请重试");
+}
+
+#[tokio::test]
+async fn real_ssh_disconnects_mid_relay_identify_failed_legs_and_resume_from_the_target() {
+    let bytes = payload(3 * 1024 * 1024 + 53);
+    for (lose_source, lose_target, reason) in [
+        (true, true, "两端 SSH 连接均已断开，请重试"),
+        (true, false, "源端 SSH 连接已断开，请重试"),
+        (false, true, "目标端 SSH 连接已断开，请重试"),
+    ] {
+        let (mut source, _) = sftp_only(bytes.clone());
+        let (mut target, dst) = sftp_only(Vec::new());
+        for endpoint in [&mut source, &mut target] {
+            endpoint.files.as_mut().unwrap().options.delay = Duration::from_millis(4);
+        }
+        let (a, first) = tests::process_test_connection(source).await;
+        let (b, second) = tests::process_test_connection(target).await;
+        let written = Notify::new();
+        let confirmed = AtomicUsize::new(0);
+        let on_progress = |p: TransferProgress| {
+            assert!(!p.completed);
+            confirmed.store(p.transferred as usize, Ordering::Relaxed);
+            if p.transferred >= PROGRESS_EMIT_EVERY {
+                written.notify_one();
+            }
+        };
+        let cancel = CancellationToken::new();
+        let copy = sftp_copy::copy_between(
+            (a, "/source"),
+            (b, "/target"),
+            false,
+            true,
+            None,
+            &cancel,
+            &on_progress,
+        );
+        let disconnect = async {
+            written.notified().await;
+            let start = tokio::time::Instant::now();
+            tokio::join!(
+                async {
+                    if lose_source {
+                        ssh_disconnect(a).await.unwrap();
+                    }
+                },
+                async {
+                    if lose_target {
+                        ssh_disconnect(b).await.unwrap();
+                    }
+                },
+            );
+            start
+        };
+        let (result, start) = tokio::time::timeout(Duration::from_secs(40), async {
+            tokio::join!(copy, disconnect)
+        })
+        .await
+        .unwrap();
+        let error = sftp_copy::copy_error(a, b, result.unwrap_err()).await;
+        eprintln!(
+            "relay disconnect {lose_source}/{lose_target} detected in {:?}: {error:#}",
+            start.elapsed()
+        );
+        let _ = ssh_disconnect(a).await;
+        let _ = ssh_disconnect(b).await;
+        first.abort();
+        second.abort();
+        assert_eq!(error.to_string(), reason);
+        let partial = dst.bytes.lock().unwrap().clone();
+        assert!((confirmed.load(Ordering::Relaxed)..bytes.len()).contains(&partial.len()));
+        assert!(partial == bytes[..partial.len()]);
+        let (source, _) = sftp_only(bytes.clone());
+        let (target, completed) = sftp_only(partial.clone());
+        let (a, first) = tests::process_test_connection(source).await;
+        let (b, second) = tests::process_test_connection(target).await;
+        sftp_copy::copy_between(
+            (a, "/source"),
+            (b, "/target"),
+            true,
+            true,
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let _ = ssh_disconnect(a).await;
+        let _ = ssh_disconnect(b).await;
+        first.abort();
+        second.abort();
+        assert_eq!(
+            completed.write_offsets.lock().unwrap()[0],
+            partial.len() as u64
+        );
+        assert!(*completed.bytes.lock().unwrap() == bytes);
+    }
+}
+
 // Disposable SSH endpoints for the optional Flutter -> FRB -> SFTP smoke test.
 // The default fixture allows SFTP only. The optional Unix fixture exercises
 // the production OpenSSH client against disposable files and a test agent.
@@ -69,7 +277,14 @@ async fn flutter_sftp_copy_fixture() {
     use std::io::Write;
     let secret = std::env::var("PAGASHELL_COPY_FIXTURE_SECRET").unwrap();
     assert!(secret.len() >= 32);
-    let bytes = payload(1024 * 1024 + 77);
+    let mib = 1024 * 1024;
+    let (size, disconnect_at) = match std::env::var("PAGASHELL_COPY_FIXTURE_LOGIN").as_deref() {
+        Ok("reconnect") => (4 * mib + 77, mib),
+        Ok("reconnect-large") => (186 * mib + 77, 176 * mib / 10),
+        _ => (mib + 77, 0),
+    };
+    let reconnect = disconnect_at != 0;
+    let bytes = payload(size);
     #[cfg(unix)]
     match std::env::var("PAGASHELL_COPY_FIXTURE_ROUTE").as_deref() {
         Ok("directPush") => return direct_tests::flutter_fixture(secret, bytes, false).await,
@@ -79,11 +294,20 @@ async fn flutter_sftp_copy_fixture() {
         }
         _ => {}
     }
-    let (source, _) = sftp_only(bytes.clone());
+    let (source, original) = sftp_only(bytes);
     let (target, state) = sftp_only(Vec::new());
     let mut servers = Vec::new();
+    let (connections, mut sockets) = mpsc::channel(2);
     for (label, mut handler) in [("source", source), ("target", target)] {
         handler.fixture_secret = Some(secret.clone());
+        let next = reconnect.then(|| {
+            let (mut next, _) = sftp_only(Vec::new());
+            next.fixture_secret = Some(secret.clone());
+            let file = handler.files.as_mut().unwrap();
+            file.options.delay = Duration::from_millis(4);
+            next.files.as_mut().unwrap().state = file.state.clone();
+            next
+        });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut seed = [0; 32];
@@ -96,23 +320,45 @@ async fn flutter_sftp_copy_fixture() {
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
         println!("COPY_FIXTURE {label} {port} {fingerprint}");
         let config = Arc::new(test_server_config(key));
+        let sockets = connections.clone();
         servers.push(tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let session = russh::server::run_stream(config, socket, handler)
-                .await
-                .unwrap();
-            let _ = session.await;
+            for (attempt, handler) in std::iter::once(handler).chain(next).enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if reconnect && attempt == 0 {
+                    let stream = socket.into_std().unwrap();
+                    sockets.send(stream.try_clone().unwrap()).await.unwrap();
+                    socket = tokio::net::TcpStream::from_std(stream).unwrap();
+                }
+                let session = russh::server::run_stream(config.clone(), socket, handler)
+                    .await
+                    .unwrap();
+                let _ = session.await;
+            }
         }));
     }
     std::io::stdout().flush().unwrap();
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(Duration::from_secs(100), async {
+        if reconnect {
+            let first = sockets.recv().await.unwrap();
+            let second = sockets.recv().await.unwrap();
+            while state.bytes.lock().unwrap().len() < disconnect_at {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            first.shutdown(std::net::Shutdown::Both).unwrap();
+            second.shutdown(std::net::Shutdown::Both).unwrap();
+        }
         for server in servers {
             server.await.unwrap();
         }
     })
     .await
     .unwrap();
-    assert!(*state.bytes.lock().unwrap() == bytes);
+    assert!(*state.bytes.lock().unwrap() == *original.bytes.lock().unwrap());
+    if reconnect {
+        let writes = state.write_offsets.lock().unwrap();
+        assert!(writes.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(state.read_bytes.load(Ordering::Relaxed) >= disconnect_at);
+    }
 }
 
 async fn run_relay(
@@ -141,6 +387,74 @@ async fn run_relay(
     )
     .await;
     (result, source, target, events.into_inner().unwrap())
+}
+
+#[tokio::test]
+#[ignore = "manual relay throughput measurement, two local SFTP subsystems"]
+async fn measure_relay_large_file() {
+    let size = 186 * 1024 * 1024 + 77;
+    for (read_ms, write_ms) in [(0, 0), (2, 2), (1, 5)] {
+        let options = |ms| Options {
+            openssh_limits: true,
+            delay: Duration::from_millis(ms),
+            ..Default::default()
+        };
+        let bytes = payload(size);
+        let started = std::time::Instant::now();
+        let (result, src, dst, events) = run_relay(
+            (options(read_ms), bytes),
+            (options(write_ms), vec![]),
+            false,
+            &CancellationToken::new(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        result.unwrap();
+        assert!(*src.bytes.lock().unwrap() == *dst.bytes.lock().unwrap());
+        assert!(events.last().unwrap().completed);
+        eprintln!(
+            "186 MiB relay, delay {read_ms}/{write_ms} ms per request: {elapsed:?}, {:.2} MiB/s",
+            186.0 / elapsed.as_secs_f64()
+        );
+    }
+}
+
+async fn delayed_relay_leg(data: Vec<u8>, rtt_ms: u64) -> (TransferSftp, Arc<FileState>) {
+    let options = Options {
+        openssh_limits: true,
+        ..Default::default()
+    };
+    let (server, state) = transfer_fixture(options, data).await;
+    let client = delayed_requests(server, Duration::from_millis(rtt_ms));
+    (TransferSftp::new(client).await.unwrap(), state)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "manual 186 MiB SFTP relay measurement, simulated RTT, no SSH or disk"]
+async fn measure_relay_round_trip_latency() {
+    let size = 186 * 1024 * 1024 + 77;
+    for (read_ms, write_ms) in [(80, 80), (30, 160), (160, 30)] {
+        let (mut source, src) = delayed_relay_leg(payload(size), read_ms).await;
+        let (mut target, dst) = delayed_relay_leg(Vec::new(), write_ms).await;
+        let started = tokio::time::Instant::now();
+        sftp_copy::transfer(
+            (&mut source, "/source"),
+            (&mut target, "/target"),
+            sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
+            false,
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(*src.bytes.lock().unwrap() == *dst.bytes.lock().unwrap());
+        assert_eq!(src.read_bytes.load(Ordering::Relaxed), size);
+        eprintln!(
+            "186 MiB, simulated RTT {read_ms}/{write_ms} ms: {elapsed:?}, {:.2} MiB/s",
+            186.0 / elapsed.as_secs_f64()
+        );
+    }
 }
 
 #[tokio::test]
@@ -177,6 +491,207 @@ async fn relay_handles_different_limits_empty_files_and_shrinking_overwrites() {
         assert_eq!(events.last().unwrap().transferred, size as u64);
         if size > 0 {
             assert_eq!(events[0].route, Some(SftpCopyRoute::RelayUnsupported));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_survives_a_slow_vpn_on_either_or_both_sides() {
+    // The server processes one request at a time. A 2 s delay on each block
+    // is continuous progress, even if a full window takes over 30 s to drain.
+    let bytes = payload(TRANSFER_CHUNK * 32 + 77);
+    for (read, write) in [(0, 2), (2, 0), (2, 2)] {
+        let options = |seconds| Options {
+            openssh_limits: true,
+            delay: Duration::from_secs(seconds),
+            ..Default::default()
+        };
+        let (result, _, dst, events) = run_relay(
+            (options(read), bytes.clone()),
+            (options(write), vec![]),
+            false,
+            &CancellationToken::new(),
+        )
+        .await;
+        result.unwrap_or_else(|e| panic!("read={read}s write={write}s: {e:#}"));
+        assert!(*dst.bytes.lock().unwrap() == bytes);
+        assert!(events.last().unwrap().completed);
+        assert_eq!(dst.writes.load(Ordering::Relaxed), 33);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_read_replies_reset_the_stall_deadline() {
+    let options = Options {
+        openssh_limits: true,
+        short_read: Some(TRANSFER_CHUNK / 4),
+        delay: Duration::from_secs(9),
+        ..Default::default()
+    };
+    let bytes = payload(TRANSFER_CHUNK);
+    let (result, src, dst, _) = run_relay(
+        (options, bytes.clone()),
+        (Options::default(), vec![]),
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(src.reads.load(Ordering::Relaxed), 4);
+    assert!(*dst.bytes.lock().unwrap() == bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_stops_when_either_end_makes_no_progress() {
+    for read in [true, false] {
+        let paused = Arc::new(Notify::new());
+        let from = Options {
+            read_gate: read.then(|| paused.clone()),
+            ..Default::default()
+        };
+        let to = Options {
+            write_gate: (!read).then(|| paused.clone()),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let (result, _, dst, progress) = run_relay(
+            (from, payload(TRANSFER_CHUNK * 6)),
+            (to, vec![]),
+            false,
+            &CancellationToken::new(),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.is::<TransferTimeout>(), "{error:#}");
+        assert_eq!(error.to_string() == "目标端 SFTP 未确认关闭，请重试", !read);
+        assert!(
+            (TRANSFER_STALL..=TRANSFER_STALL + Duration::from_secs(7)).contains(&start.elapsed())
+        );
+        assert!(progress.iter().all(|event| !event.completed));
+        assert_eq!(dst.writes.load(Ordering::Relaxed), 0);
+        paused.notify_waiters();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_never_reports_more_than_the_destination_acknowledged() {
+    let (result, _, dst, events) = run_relay(
+        (
+            Options {
+                openssh_limits: true,
+                ..Default::default()
+            },
+            payload(TRANSFER_CHUNK * 20),
+        ),
+        (
+            Options {
+                fail_write_after: Some(TRANSFER_CHUNK),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(result.is_err());
+    let written = dst.bytes.lock().unwrap().len() as u64;
+    assert_eq!(written, TRANSFER_CHUNK as u64);
+    assert!(events
+        .iter()
+        .all(|event| !event.completed && event.transferred <= written));
+}
+
+#[tokio::test]
+async fn relay_verifies_remote_prefixes_before_resuming_without_relaying_them_twice() {
+    use sha2::{Digest, Sha256};
+    let block = sftp_resume::HASH_BLOCK as usize;
+    let offset = 2 * block + 177;
+    let bytes = payload(offset + 1024 * 1024 + 77);
+    let digest = |data: &[u8]| {
+        data[..offset]
+            .chunks(block)
+            .map(|chunk| format!("{}  -\n", hex::encode(Sha256::digest(chunk))))
+            .collect::<String>()
+    };
+    let hashes = digest(&bytes);
+    for mode in [
+        "ok",
+        "mismatch",
+        "changed",
+        "incomplete",
+        "denied",
+        "wrong-root",
+    ] {
+        let mut partial = bytes[..offset].to_vec();
+        if mode == "mismatch" || mode == "wrong-root" {
+            partial[offset - 1] ^= 1;
+        }
+        let (mut source, src) = sftp_only(bytes.clone());
+        let (mut target, dst) = sftp_only(partial.clone());
+        for (server, path, size) in [
+            (&mut source, "/source", bytes.len()),
+            (&mut target, "/target", offset),
+        ] {
+            server.expected_path = path;
+            server.size = size;
+            server.prefix = offset;
+            server.hashes = format!("{hashes}PAGA_OK\n");
+            server.deny_exec = false;
+            server.files.as_mut().unwrap().options.hash_path = Some(path.into());
+            server.files.as_mut().unwrap().options.openssh_limits = true;
+        }
+        match mode {
+            "mismatch" => target.hashes = format!("{}PAGA_OK\n", digest(&partial)),
+            "changed" => source.hashes = format!("{hashes}PAGA_CHANGED\n"),
+            "incomplete" => target.hashes = hashes.clone(),
+            "denied" => target.deny_exec = true,
+            "wrong-root" => {
+                source.files.as_mut().unwrap().options.hash_path = Some("/other".into())
+            }
+            _ => {}
+        }
+        let (a, first) = tests::process_test_connection(source).await;
+        let (b, second) = tests::process_test_connection(target).await;
+        let result = sftp_copy::copy_between(
+            (a, "/source"),
+            (b, "/target"),
+            true,
+            true,
+            None,
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await;
+        let _ = ssh_disconnect(a).await;
+        let _ = ssh_disconnect(b).await;
+        first.abort();
+        second.abort();
+        let source_reads = src.read_bytes.load(Ordering::Relaxed);
+        let target_reads = dst.read_bytes.load(Ordering::Relaxed);
+        eprintln!("resume {mode}, prefix={offset}, SFTP read bytes source={source_reads}, destination={target_reads}");
+        if matches!(mode, "mismatch" | "changed" | "wrong-root") {
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(dst.writes.load(Ordering::Relaxed), 0);
+            assert!(*dst.bytes.lock().unwrap() == partial);
+        } else {
+            result.unwrap();
+            assert_eq!(dst.write_offsets.lock().unwrap()[0], offset as u64);
+            assert!(*dst.bytes.lock().unwrap() == bytes);
+        }
+        if matches!(mode, "ok" | "mismatch" | "changed") {
+            assert_eq!(target_reads, 0);
+            assert_eq!(
+                source_reads,
+                if mode == "ok" {
+                    bytes.len() - offset
+                } else {
+                    0
+                }
+            );
+        } else {
+            assert_eq!(target_reads, offset);
+            assert!(source_reads >= offset);
         }
     }
 }

@@ -7,6 +7,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
@@ -28,6 +29,9 @@ void main() {
 
   for (final (route, method) in [
     (SftpCopyRoute.relayUnsupported, 'native'),
+    (SftpCopyRoute.relayUnsupported, 'reconnect'),
+    if (Platform.environment['PAGASHELL_TEST_LARGE_RELAY'] == '1')
+      (SftpCopyRoute.relayUnsupported, 'reconnect-large'),
     if (Platform.isMacOS || Platform.isLinux) ...[
       (SftpCopyRoute.directPush, 'native'),
       (SftpCopyRoute.directPull, 'native'),
@@ -162,6 +166,53 @@ void main() {
 
         final source = await connect('source');
         final target = await connect('target');
+        if (method == 'reconnect' || method == 'reconnect-large') {
+          final large = method == 'reconnect-large';
+          final queue = TransferController()..registerService('test', 'target');
+          addTearDown(() async {
+            await queue.cancelSession('test');
+            queue.onClose();
+          });
+          final recoveries = <(SftpCopyInterruption, int)>[];
+          final task = queue.startRemoteCopy(
+            sessionId: 'test',
+            engineSession: target,
+            peerSession: source,
+            remotePath: paths['target']!,
+            copy: RemoteCopy(
+              peerId: 'source',
+              peerName: 'source',
+              ownerName: 'target',
+              peerPath: paths['source']!,
+              fromPeer: true,
+              relayOnly: true,
+            ),
+            recover: (task, cause, peer, right) async {
+              recoveries.add((cause, task.transferred.value));
+              await Future.wait([
+                queue.interruptSession('test'),
+                queue.interruptPeer('test', 'source'),
+              ]);
+              await Future.wait([peer.close(), right.close()]);
+              final (a, b) = await (connect('source'), connect('target')).wait;
+              queue.bindPeer('test', 'source', a);
+              queue.bindSession('test', b);
+            },
+          );
+          await task.status.stream
+              .firstWhere((s) => !s.active)
+              .timeout(Duration(seconds: large ? 90 : 40));
+          expect(
+            task.status.value,
+            TransferStatus.done,
+            reason: task.error.value,
+          );
+          expect(task.route.value, SftpCopyRoute.relayManual);
+          expect(task.transferred.value, (large ? 186 : 4) * 1024 * 1024 + 77);
+          expect(recoveries.single.$2, inExclusiveRange(0, task.total.value));
+          expect(queue.tasks.single, same(task));
+          return;
+        }
         final link = source as RemoteCopySession;
         final prepared = await link.prepareCopyTo(target).first;
         expect(prepared, switch (method) {

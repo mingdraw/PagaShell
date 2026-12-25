@@ -21,6 +21,16 @@ bool _sameFileService(Host a, Host b) =>
     a.sshAgentFingerprint == b.sshAgentFingerprint;
 
 extension FileTransferPeers on SessionController {
+  /// 后台恢复不能把原任务重定向到刚编辑的主机或凭据。
+  Future<void> checkFileTransferService(String sessionId, Host host) async {
+    final services = _savedServices;
+    if (services == null || isTemporarySession(sessionId)) return;
+    final saved = await services.getById(host.id);
+    if (saved == null || !_sameFileService(host, connectionHost(saved))) {
+      throw const SshEngineException('服务配置已变更，请重新打开文件传输标签');
+    }
+  }
+
   bool hasFileTransferFor(String hostId) => sessions.any(
     (s) =>
         s.kind == SessionKind.fileTransfer &&

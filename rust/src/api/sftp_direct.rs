@@ -421,8 +421,8 @@ async fn connect(
     remote: &Peer,
     login: Login,
     cancel: &CancellationToken,
+    deadline: Instant,
 ) -> std::result::Result<Client, Unavailable> {
-    let deadline = Instant::now() + PROBE;
     let (mut client, header) = cancel
         .run_until_cancelled(timeout_at(deadline, prepare(initiator, remote)))
         .await
@@ -520,7 +520,15 @@ pub(super) async fn attempt(
         } else {
             (destination, DirectPull)
         };
-        let Ok(mut client) = connect(initiator, &peer, Login::Password, job.cancel).await else {
+        let Ok(mut client) = connect(
+            initiator,
+            &peer,
+            Login::Password,
+            job.cancel,
+            Instant::now() + PROBE,
+        )
+        .await
+        else {
             anyhow::ensure!(!job.cancel.is_cancelled(), "传输已取消");
             return Ok((selected, offset));
         };

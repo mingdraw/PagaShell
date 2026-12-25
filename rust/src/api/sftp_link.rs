@@ -6,6 +6,10 @@ use SftpCopyRoute::*;
 
 const IDLE_CHECK: Duration = Duration::from_secs(20);
 const UNUSED_TIMEOUT: Duration = Duration::from_secs(60);
+// Give the preferred direction a head start. A blocked VPN endpoint must not
+// consume a separate full timeout for each direction and authentication mode.
+const REVERSE_DELAY: Duration = Duration::from_millis(450);
+const AUTO_PROBE: Duration = Duration::from_secs(3);
 
 pub(crate) struct Link {
     first: u32,
@@ -66,7 +70,7 @@ impl Link {
             .unwrap()
             .copy_links
             .insert(first, link.clone());
-        tokio::spawn(link.clone().run(second, peers));
+        tokio::spawn(link.clone().run(second, peers, refresh));
         Ok(link.lease())
     }
 
@@ -185,9 +189,10 @@ impl Link {
         Ok((link, route?))
     }
 
-    async fn run(self: Arc<Self>, second: u32, peers: (Peer, Peer)) {
+    async fn run(self: Arc<Self>, second: u32, peers: (Peer, Peer), refresh: bool) {
         let _closed = self.closed.clone().drop_guard();
-        let result = self.dial(second, &peers).await;
+        let budget = if refresh { PROBE } else { AUTO_PROBE };
+        let result = self.dial(second, &peers, Instant::now() + budget).await;
         drop(peers);
         let (client, route) = match result {
             Ok(opened) => opened,
@@ -245,32 +250,51 @@ impl Link {
         &self,
         second: u32,
         peers: &(Peer, Peer),
+        deadline: Instant,
     ) -> std::result::Result<(Client, SftpCopyRoute), SftpCopyRoute> {
-        let mut fallback = RelayUnsupported;
-        let mut blocked = [false; 2];
-        for login in [Login::Sign, Login::Native] {
-            for (index, (initiator, remote, route)) in [
-                (self.first, &peers.1, DirectPush),
-                (second, &peers.0, DirectPull),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if self.retired.is_cancelled() {
-                    return Err(fallback);
-                }
-                if blocked[index] || (login == Login::Sign && remote.signer.is_none()) {
-                    continue;
-                }
-                match connect(initiator, remote, login, &self.retired).await {
-                    Ok(client) => return Ok((client, route)),
-                    Err(Unavailable::Network) => fallback = RelayUnreachable,
-                    Err(Unavailable::Signing) => {}
-                    Err(Unavailable::Unsupported | Unavailable::Namespace) => blocked[index] = true,
+        let stop = self.retired.child_token();
+        let mut directions = [
+            (self.first, &peers.1, DirectPush),
+            (second, &peers.0, DirectPull),
+        ];
+        if peers.1.signer.is_none() && peers.0.signer.is_some() {
+            directions.swap(0, 1);
+        }
+        let attempt = |(id, peer, route)| dial_direction(id, peer, route, &stop, deadline);
+        let mut first = Box::pin(attempt(directions[0]));
+        let mut second = Box::pin(attempt(directions[1]));
+        let result = tokio::select! {
+            biased;
+            result = &mut first => result,
+            _ = tokio::time::sleep(REVERSE_DELAY) => {
+                tokio::select! {
+                    biased;
+                    result = &mut first => result,
+                    result = &mut second => {
+                        std::mem::swap(&mut first, &mut second);
+                        result
+                    }
                 }
             }
+        };
+        match result {
+            Ok(winner) => {
+                // Do not drop a running login: revoke its one-shot signing
+                // socket and let its remote guard reap the unused sftp client.
+                stop.cancel();
+                if let Ok((mut other, _)) = second.await {
+                    other.stop().await;
+                }
+                Ok(winner)
+            }
+            Err(reason) => second.await.map_err(|other| {
+                if reason == RelayUnreachable {
+                    reason
+                } else {
+                    other
+                }
+            }),
         }
-        Err(fallback)
     }
 
     fn lost(&self) {
@@ -328,4 +352,32 @@ impl Link {
         self.lost();
         result
     }
+}
+
+async fn dial_direction(
+    initiator: u32,
+    remote: &Peer,
+    route: SftpCopyRoute,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> std::result::Result<(Client, SftpCopyRoute), SftpCopyRoute> {
+    let mut fallback = RelayUnsupported;
+    for login in [Login::Sign, Login::Native] {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(RelayUnreachable);
+        }
+        if login == Login::Sign && remote.signer.is_none() {
+            continue;
+        }
+        match connect(initiator, remote, login, cancel, deadline).await {
+            Ok(client) => return Ok((client, route)),
+            Err(Unavailable::Network) => fallback = RelayUnreachable,
+            Err(Unavailable::Signing) => {}
+            Err(Unavailable::Unsupported | Unavailable::Namespace) => break,
+        }
+    }
+    Err(fallback)
 }

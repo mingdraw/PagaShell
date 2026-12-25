@@ -16,12 +16,16 @@ class _Session implements SshEngineSession {
   List<SftpDirEntry> result = [];
   Object? error;
   Object? canonicalizeError;
+  int probes = 0;
+  Completer<String>? probeGate;
   final removeFailures = <String, Object>{};
   Completer<void>? removeGate;
   bool canonicalizeFails = false;
 
   @override
   Future<String> canonicalize(String path) async {
+    probes++;
+    if (probeGate case final gate?) return gate.future;
     if (canonicalizeError case final failure?) throw failure;
     if (canonicalizeFails) throw StateError('server-error');
     return '/home/test';
@@ -262,6 +266,126 @@ void main() {
     engine.error = StateError('sensitive-server-error');
     await controller.initialize();
     expect(controller.error.value, '无法读取远程目录，请重试');
+  });
+
+  test('同一端并发中转失败只探测和重连一次，旧任务不能关闭替换后的连接', () async {
+    var logins = 0;
+    final next = _Session();
+    controller.onClose();
+    controller = SftpController(
+      engine: engine,
+      reconnect: () async {
+        logins++;
+        return next;
+      },
+    );
+    engine.probeGate = Completer<String>();
+    Future<void> recover({bool closed = false}) => controller.recoverTransfer(
+      failed: engine,
+      closed: closed,
+      active: () => true,
+    );
+    final jobs = [recover(), recover(), recover()];
+    expect(engine.probes, 1);
+    engine.probeGate!.completeError(
+      const SshEngineException('Channel send error'),
+    );
+    await Future.wait(jobs);
+    await recover(closed: true);
+    expect(controller.engine, same(next));
+    expect(logins, 1);
+    expect(next.requests, ['/home/test']);
+    expect(controller.needsReconnect.value, isFalse);
+  });
+
+  test('轻量探测不会刷新目录，区分目录权限与原生 SFTP 响应超时', () async {
+    engine.canonicalizeError = const SshEngineException('解析路径失败');
+    await controller.probeTransferConnection();
+    expect(controller.needsReconnect.value, isFalse);
+    engine.canonicalizeError = const SshEngineException(
+      SshEngineException.probeTimeoutMessage,
+    );
+    await controller.probeTransferConnection();
+    expect(controller.needsReconnect.value, isTrue);
+    expect(engine.requests, isEmpty);
+  });
+
+  testWidgets('VPN 没有返回任何数据时，恢复检查也有时间上限', (tester) async {
+    engine.probeGate = Completer<String>();
+    final check = controller.probeTransferConnection();
+    await tester.pump(const Duration(seconds: 12));
+    await check;
+    expect(controller.needsReconnect.value, isTrue);
+    engine.probeGate!.complete('/home/test');
+    await tester.pump();
+    expect(controller.needsReconnect.value, isTrue);
+  });
+
+  test('超时不能掩盖另一端的认证失败，其他任务也不能再次自动登录', () async {
+    var logins = 0;
+    final next = _Session();
+    controller.onClose();
+    controller = SftpController(
+      engine: engine,
+      reconnect: () async {
+        if (++logins == 1) {
+          await Future<void>.delayed(Duration.zero);
+          throw const SshEngineException('认证失败：用户名或密码错误');
+        }
+        return next;
+      },
+    );
+    Future<void> recover() => controller.recoverTransfer(
+      failed: engine,
+      closed: true,
+      active: () => true,
+    );
+    final denied = throwsA(
+      isA<SshEngineException>().having(
+        (e) => e.message,
+        'message',
+        contains('认证失败'),
+      ),
+    );
+    await expectLater(
+      SftpController.recoverPair(
+        Future<void>.error(TimeoutException('timeout')),
+        recover(),
+      ),
+      denied,
+    );
+    await expectLater(recover(), denied);
+    expect(logins, 1);
+    await controller.refreshDirectory();
+    expect(logins, 2);
+    expect(controller.engine, same(next));
+  });
+
+  test('取消中的任务不重新登录，旧连接探测结果不会改变新连接状态', () async {
+    var logins = 0;
+    controller.onClose();
+    controller = SftpController(
+      engine: engine,
+      reconnect: () async {
+        logins++;
+        return _Session();
+      },
+    );
+    var active = true;
+    engine.probeGate = Completer<String>();
+    final recovery = controller.recoverTransfer(
+      failed: engine,
+      closed: false,
+      active: () => active,
+    );
+    active = false;
+    controller.replaceEngine(_Session());
+    engine.probeGate!.completeError(
+      const SshEngineException('Channel send error'),
+    );
+    await recovery;
+    expect(logins, 0);
+    expect(controller.needsReconnect.value, isFalse);
   });
 
   test('连接失效后刷新重建连接并保留当前目录，重复刷新不重复连接', () async {

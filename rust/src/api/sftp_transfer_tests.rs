@@ -23,10 +23,12 @@ struct Options {
     fail_open: bool,
     file_missing: bool,
     fail_read_after: Option<usize>,
+    short_read: Option<usize>,
     fail_write_after: Option<usize>,
     read_gate: Option<Arc<Notify>>,
     change_on_stat: Option<usize>,
     write_gate: Option<Arc<Notify>>,
+    write_started: Option<Arc<Notify>>,
 }
 
 #[derive(Default)]
@@ -163,7 +165,8 @@ impl russh_sftp::server::Handler for FileServer {
         if offset >= bytes.len() {
             return Err(StatusCode::Eof);
         }
-        let end = (offset + len as usize).min(bytes.len());
+        let len = (len as usize).min(self.options.short_read.unwrap_or(usize::MAX));
+        let end = (offset + len).min(bytes.len());
         self.state
             .read_bytes
             .fetch_add(end - offset, Ordering::Relaxed);
@@ -181,6 +184,9 @@ impl russh_sftp::server::Handler for FileServer {
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         assert_eq!(handle.as_bytes(), FILE_HANDLE);
+        if let Some(started) = self.options.write_started.take() {
+            started.notify_one();
+        }
         if let Some(gate) = self.options.write_gate.take() {
             gate.notified().await;
         }
@@ -411,6 +417,7 @@ struct HashServer {
     files: Option<FileServer>,
     size: usize,
     prefix: usize,
+    expected_path: &'static str,
     hashes: String,
     received_path: bool,
     deny_exec: bool,
@@ -489,7 +496,7 @@ impl russh::server::Handler for HashServer {
             return Ok(());
         }
         if !self.received_path {
-            assert_eq!(data, format!("{HASH_PATH}\n").as_bytes());
+            assert_eq!(data, format!("{}\n", self.expected_path).as_bytes());
             self.received_path = true;
             session.data(id, format!("12345 {} 0\n", self.size).into_bytes())?;
         } else {
@@ -571,6 +578,7 @@ async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
             }),
             size: remote.len(),
             prefix: offset,
+            expected_path: HASH_PATH,
             hashes: output,
             received_path: false,
             deny_exec: mode == "denied",
@@ -634,7 +642,10 @@ async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
 }
 
 // Delay packets in transit, not the server handler: independent READs can overlap.
-fn delayed_requests(stream: tokio::io::DuplexStream, delay: Duration) -> tokio::io::DuplexStream {
+fn delayed_requests(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    delay: Duration,
+) -> tokio::io::DuplexStream {
     let (client, proxy) = tokio::io::duplex(4 * 1024 * 1024);
     let (mut requests, mut responses) = tokio::io::split(proxy);
     let (mut incoming, mut outgoing) = tokio::io::split(stream);
@@ -660,6 +671,7 @@ fn delayed_requests(stream: tokio::io::DuplexStream, delay: Duration) -> tokio::
                 break;
             }
         }
+        let _ = outgoing.shutdown().await;
     });
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut incoming, &mut responses).await;

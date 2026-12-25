@@ -6,6 +6,9 @@ use super::*;
 mod direct;
 pub(super) use direct::Link;
 
+#[path = "sftp_relay.rs"]
+mod relay;
+
 #[derive(Clone)]
 pub(super) struct Peer {
     host: String,
@@ -20,6 +23,54 @@ pub(super) struct Peer {
 pub(super) enum Plan {
     Auto(Option<(u32, Box<Peer>)>),
     Relay(SftpCopyRoute),
+}
+
+#[derive(Debug)]
+struct UnconfirmedTarget;
+
+impl std::error::Error for UnconfirmedTarget {}
+
+impl std::fmt::Display for UnconfirmedTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目标端 SFTP 未确认关闭，请重试")
+    }
+}
+
+impl SessionEntry {
+    pub(super) fn check_write_target(&self, path: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.unconfirmed_copy_targets.contains(path),
+            UnconfirmedTarget
+        );
+        Ok(())
+    }
+}
+
+fn interrupted(error: &anyhow::Error) -> bool {
+    error.is::<TransferTimeout>()
+        || sftp_channel_failed(error)
+        || error.to_string() == SSH_CONNECTION_CLOSED
+}
+
+// Do not turn a lost file channel into two lost SSH transports. In particular,
+// a permission error, changed file, or an unconfirmed direct client exit must
+// never become a retryable network error just because a host also went away.
+pub(super) async fn copy_error(src: u32, dst: u32, error: anyhow::Error) -> anyhow::Error {
+    let timeout = error.is::<TransferTimeout>()
+        || matches!(error.downcast_ref::<SftpError>(), Some(SftpError::Timeout));
+    if !interrupted(&error) {
+        return error;
+    }
+    let alive = tokio::join!(ssh_session_is_alive(src), ssh_session_is_alive(dst));
+    let reason = match alive {
+        (false, false) => "两端 SSH 连接均已断开，请重试",
+        (_, true) if error.is::<UnconfirmedTarget>() => return error,
+        (false, true) => "源端 SSH 连接已断开，请重试",
+        (true, false) => "目标端 SSH 连接已断开，请重试",
+        _ if timeout => "SFTP 中转等待响应超时，请重试",
+        _ => "SFTP 传输通道已中断，请重试",
+    };
+    error.context(reason)
 }
 
 impl Peer {
@@ -53,13 +104,10 @@ pub(super) async fn copy_between(
     anyhow::ensure!(src_id != dst_id, "请选择另一台 SSH 服务");
     let plan = {
         let sessions = SESSIONS.lock().await;
-        let peer = |id| {
-            sessions
-                .get(&id)
-                .map(|s| &s.peer)
-                .context(SSH_CONNECTION_CLOSED)
-        };
-        let (src, dst) = (peer(src_id)?, peer(dst_id)?);
+        let src = &sessions.get(&src_id).context(SSH_CONNECTION_CLOSED)?.peer;
+        let destination = sessions.get(&dst_id).context(SSH_CONNECTION_CLOSED)?;
+        destination.check_write_target(dst_path)?;
+        let dst = &destination.peer;
         if src.key.key_data() == dst.key.key_data() && src_path == dst_path {
             anyhow::bail!("源文件与目标文件相同");
         }
@@ -137,11 +185,12 @@ pub(super) async fn transfer(
     cancel: &CancellationToken,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    // Two equal block sizes make a full prefix comparison independent of the
-    // peers' advertised limits and of short reads on either side.
-    let common = src.read_len.min(dst.read_len);
-    src.read_len = common;
-    dst.read_len = common;
+    // These are private channels. Window::next enforces 30 s without
+    // head-of-queue progress. A queued reply may have up to MAX_WINDOW-1 older
+    // requests ahead of it, each making progress within that interval.
+    let queue_deadline = TRANSFER_STALL.as_secs() * relay::MAX_WINDOW as u64;
+    src.session.set_timeout(queue_deadline);
+    dst.session.set_timeout(queue_deadline);
     let initial = transfer_io(cancel, src.session.lstat(src_path))
         .await
         .context("读取源文件信息失败")?
@@ -209,15 +258,39 @@ pub(super) async fn transfer(
             cancel,
             progress,
         };
-        let result = copy.run(plan, resume).await;
-        if result.is_err() {
-            transfer_cleanup(dst.session.close(&target.handle)).await;
-        } else {
-            transfer_io(cancel, dst.session.close(&target.handle))
-                .await
-                .context("关闭远程文件失败")?;
+        match copy.run(plan, resume).await {
+            Err(error) => {
+                let closed = tokio::time::timeout(
+                    TRANSFER_CLEANUP_TIMEOUT,
+                    dst.session.close(&target.handle),
+                )
+                .await;
+                // If the previous writer may still have pending requests, retire
+                // this SSH transport before opening a new writer on the same file.
+                if !matches!(closed, Ok(Ok(_))) {
+                    // Cancellation suppresses the error stream, so the next
+                    // task must also see this even when it uses a new ID.
+                    if let Some(id) = dst.ssh_session {
+                        if let Some(session) = SESSIONS.lock().await.get_mut(&id) {
+                            session.unconfirmed_copy_targets.insert(dst_path.to_owned());
+                        }
+                    }
+                    if interrupted(&error) {
+                        return Err(error.context(UnconfirmedTarget));
+                    }
+                }
+                Err(error)
+            }
+            Ok(route) => {
+                if let Err(error) = transfer_io(cancel, dst.session.close(&target.handle)).await {
+                    if interrupted(&error) {
+                        return Err(error.context(UnconfirmedTarget));
+                    }
+                    return Err(error).context("关闭远程文件失败");
+                }
+                Ok(route)
+            }
         }
-        result
     }
     .await;
     let route = match result {
@@ -274,22 +347,43 @@ impl<'a> CopyJob<'a> {
             })
         };
         report(0);
-        let reads = |file: &'a File<'a>| {
-            file.transport.read_range(
+        let check = |file: &'a File<'a>| {
+            ResumeCheck::new(
+                file.transport,
                 self.cancel,
                 &file.handle,
-                0,
-                offset,
-                TRANSFER_MAX_CONCURRENT_READS,
+                file.path,
+                &file.initial,
+                self.progress,
             )
         };
-        let source = reads(self.source);
-        let target = reads(self.target);
-        tokio::pin!(source, target);
+        if !check(self.source)
+            .verify_pair(check(self.target), offset)
+            .await?
+        {
+            self.compare_prefix(offset, report).await?;
+        }
+        tokio::try_join!(
+            self.source.unchanged(self.cancel),
+            self.target.unchanged(self.cancel)
+        )?;
+        Ok(())
+    }
+
+    async fn compare_prefix(&self, offset: u64, report: impl Fn(u64)) -> Result<()> {
+        // Only comparison requires equal blocks. A destination's small read
+        // limit must not reduce the source's regular transfer window.
+        let common = self
+            .source
+            .transport
+            .read_len
+            .min(self.target.transport.read_len);
+        let mut source = relay::Reader::new(self.source, 0, offset, common);
+        let mut target = relay::Reader::new(self.target, 0, offset, common);
         let mut checked = 0;
         let mut last = tokio::time::Instant::now();
         while checked < offset {
-            let (a, b) = tokio::try_join!(source.try_next(), target.try_next())?;
+            let (a, b) = tokio::try_join!(source.next(self.cancel), target.next(self.cancel))?;
             let bytes = a.ok_or_else(resume_mismatch)?;
             anyhow::ensure!(b.as_ref() == Some(&bytes), resume_mismatch());
             checked += bytes.len() as u64;
@@ -298,10 +392,6 @@ impl<'a> CopyJob<'a> {
                 last = tokio::time::Instant::now();
             }
         }
-        tokio::try_join!(
-            self.source.unchanged(self.cancel),
-            self.target.unchanged(self.cancel)
-        )?;
         Ok(())
     }
 
@@ -342,67 +432,5 @@ impl<'a> CopyJob<'a> {
             "目标文件大小不一致，传输未完成"
         );
         Ok(route)
-    }
-
-    async fn relay(&self, mut offset: u64, route: SftpCopyRoute) -> Result<()> {
-        let target = self.target.transport;
-        let handle = &self.target.handle;
-        let chunk = target.write_len.min(
-            target
-                .packet_len
-                .saturating_sub(25 + handle.as_bytes().len() as u64),
-        ) as usize;
-        anyhow::ensure!(chunk > 0, "SFTP 子系统数据包限制过小");
-        let reads = self.source.transport.read_range(
-            self.cancel,
-            &self.source.handle,
-            offset,
-            self.total,
-            TRANSFER_MAX_CONCURRENT_READS,
-        );
-        tokio::pin!(reads);
-        let mut pending = VecDeque::with_capacity(TRANSFER_MAX_CONCURRENT_WRITES);
-        let result: Result<()> = async {
-            let mut last_emit = offset;
-            let mut last = tokio::time::Instant::now();
-            while let Some(block) = reads.try_next().await.context("读取源文件失败")? {
-                for data in block.chunks(chunk) {
-                    if pending.len() == TRANSFER_MAX_CONCURRENT_WRITES {
-                        wait_for_write(self.cancel, &mut pending).await?;
-                    }
-                    anyhow::ensure!(!self.cancel.is_cancelled(), "传输已取消");
-                    let mut write = Box::pin(target.session.write(handle, offset, data.to_vec()));
-                    match futures_util::poll!(&mut write) {
-                        std::task::Poll::Ready(result) => {
-                            result.context("写入远程文件失败")?;
-                        }
-                        std::task::Poll::Pending => pending.push_back(write),
-                    }
-                    offset += data.len() as u64;
-                }
-                if offset - last_emit >= PROGRESS_EMIT_EVERY
-                    || last.elapsed() >= PROGRESS_EMIT_INTERVAL
-                {
-                    self.report(route, offset);
-                    last_emit = offset;
-                    last = tokio::time::Instant::now();
-                }
-            }
-            while !pending.is_empty() {
-                wait_for_write(self.cancel, &mut pending).await?;
-            }
-            anyhow::ensure!(offset == self.total, "源文件已变化，传输未完成");
-            Ok(())
-        }
-        .await;
-        if result.is_err() {
-            transfer_cleanup(async {
-                for write in pending {
-                    let _ = write.await;
-                }
-            })
-            .await;
-        }
-        result
     }
 }

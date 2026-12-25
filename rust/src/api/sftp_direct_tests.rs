@@ -802,6 +802,36 @@ async fn preconnect(a: &Service, b: &Service, refresh: bool) -> SftpCopyRoute {
 }
 
 #[tokio::test]
+async fn preconnect_slow_route_does_not_serialize_two_login_timeouts() {
+    for (source, expected) in [
+        (Mode::Normal, SftpCopyRoute::DirectPull),
+        (Mode::StalledLogin, SftpCopyRoute::RelayUnreachable),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = pair(
+            dir.path().join("a"),
+            dir.path().join("b"),
+            source,
+            Mode::StalledLogin,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let route = preconnect(&a, &b, false).await;
+        let elapsed = started.elapsed();
+        eprintln!("stalled forward, reverse {source:?}: {route:?} in {elapsed:?}");
+        assert_eq!(route, expected);
+        assert!(elapsed < Duration::from_secs(if source == Mode::Normal { 3 } else { 6 }));
+        assert_eq!(a.stats.clients.load(Ordering::SeqCst), 0);
+        assert!(!a.path.exists() && !b.path.exists());
+        assert_eq!(preconnect(&a, &b, false).await, expected);
+        assert_eq!(a.stats.execs.load(Ordering::SeqCst), 1);
+        assert_eq!(b.stats.execs.load(Ordering::SeqCst), 1);
+        b.close().await;
+        a.close().await;
+    }
+}
+
+#[tokio::test]
 async fn preconnect_opens_one_transport_before_files_exist_and_reuses_the_subsystem() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = pair(

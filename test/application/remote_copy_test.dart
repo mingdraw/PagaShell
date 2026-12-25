@@ -43,6 +43,7 @@ void main() {
     String leftPath = '/home/test/readme.txt',
     String rightPath = '/home/test/logs/readme.txt',
     SftpPasswordGrant? passwordGrant,
+    CopyRecovery? recover,
     DirectoryConflictResolver? onConflict,
   }) => queue.startRemoteCopy(
     sessionId: 'tab',
@@ -50,6 +51,7 @@ void main() {
     rightService: rightId == null ? null : (id: rightId, name: rightId),
     peerSession: peer ?? left,
     passwordGrant: passwordGrant,
+    recover: recover,
     copy: RemoteCopy(
       peerId: peerId,
       peerName: peerId,
@@ -264,6 +266,233 @@ void main() {
     await queue.retry(task.id).timeout(const Duration(seconds: 2));
     await _until(() => task.status.value == TransferStatus.done);
     expect(left.grants, [grant, null]);
+  });
+
+  void recoveryTest(String name, WidgetTesterCallback callback) {
+    testWidgets(name, (tester) async {
+      try {
+        await callback(tester);
+      } finally {
+        // 在测试的虚拟时钟内释放传输流和计时器。
+        await queue.cancelSession('tab');
+        queue.clearFinished();
+      }
+    });
+  }
+
+  recoveryTest('中转两端先后恢复，只在都就绪后续传一次，不重放密码授权', (tester) async {
+    final nextLeft = FakeRemoteCopySession();
+    final nextRight = FakeRemoteCopySession();
+    final ready = Completer<void>();
+    final checks =
+        <(SftpCopyInterruption, SshEngineSession, SshEngineSession)>[];
+    left.openCopy = () async* {
+      yield const SftpTransferProgress(
+        transferred: 17,
+        total: 186,
+        route: SftpCopyRoute.relayUnreachable,
+      );
+      throw const SshEngineException('两端 SSH 连接均已断开，请重试');
+    };
+    final grant = SftpPasswordGrant(owner: right, recipient: left);
+    final task = start(
+      passwordGrant: grant,
+      recover: (job, cause, peer, owner) async {
+        checks.add((cause, peer, owner));
+        await Future.wait([
+          queue.interruptPeer('tab', 'left'),
+          queue.interruptSession('tab'),
+        ]);
+        queue.bindPeer('tab', 'left', nextLeft);
+        await ready.future;
+        queue.bindSession('tab', nextRight);
+      },
+    );
+    await tester.pump();
+    expect(task.recovery.value?.attempt, 1);
+    expect(task.transferred.value, 17);
+    expect(task.status.value, TransferStatus.running);
+    await tester.pump(const Duration(seconds: 2));
+    expect(checks, [(SftpCopyInterruption.both, left, right)]);
+    expect(nextLeft.copies, isEmpty);
+    expect(task.status.value, TransferStatus.running, reason: task.error.value);
+    ready.complete();
+    await tester.pump();
+    expect(task.recovery.value, isNull);
+    expect(task.status.value, TransferStatus.done);
+    expect(queue.tasks.single, same(task));
+    expect(left.grants, [grant]);
+    expect(nextLeft.grants, [null]);
+    expect(nextLeft.copies.single, (
+      nextRight,
+      task.sourcePath,
+      task.destinationPath,
+      true,
+    ));
+  });
+
+  recoveryTest('通道超时后沿用手动中转，连接恢复失败有限退避，仍允许手动重试', (tester) async {
+    left.openCopy = () async* {
+      throw const SshEngineException('SFTP 中转等待响应超时，请重试');
+    };
+    var attempts = 0;
+    final causes = <SftpCopyInterruption>[];
+    final task = start(
+      relayOnly: true,
+      recover: (_, cause, _, _) async {
+        causes.add(cause);
+        if (++attempts == 1) throw const SshEngineException('连接超时: SSH');
+      },
+    );
+    await tester.pump();
+    for (final delay in [1, 3, 8]) {
+      expect(task.recovery.value?.attempt, attempts + 1);
+      await tester.pump(Duration(seconds: delay));
+    }
+    expect(task.status.value, TransferStatus.failed);
+    expect(task.recovery.value, isNull);
+    expect(task.connectionInterrupted, isTrue);
+    expect(attempts, 3);
+    expect(causes, everyElement(SftpCopyInterruption.timeout));
+    expect(left.relayRequests, [true, true, true]);
+    expect(left.copies.map((record) => record.$4), [false, true, true]);
+    left.openCopy = null;
+    await queue.retry(task.id);
+    await tester.pump();
+    expect(task.status.value, TransferStatus.done);
+  });
+
+  recoveryTest('中转恢复等待、登录中取消或关闭标签后不再启动写入', (tester) async {
+    for (final when in ['delay', 'dial', 'close']) {
+      final wait = Completer<void>();
+      var dials = 0;
+      left.openCopy = () async* {
+        throw const SshEngineException('Channel send error');
+      };
+      final task = start(
+        rightPath: '/home/test/logs/$when',
+        recover: (_, _, _, _) async {
+          dials++;
+          await wait.future;
+        },
+      );
+      await tester.pump();
+      if (when != 'delay') await tester.pump(const Duration(seconds: 1));
+      if (when == 'close') {
+        await queue.cancelSession('tab');
+      } else {
+        await queue.cancel(task.id);
+      }
+      wait.complete();
+      await tester.pump(const Duration(seconds: 16));
+      expect(dials, when == 'delay' ? 0 : 1);
+      expect(task.status.value, TransferStatus.cancelled);
+      expect(task.recovery.value, isNull);
+    }
+    expect(left.copies, hasLength(3));
+  });
+
+  recoveryTest('同名新任务可以替换恢复中的任务，旧登录完成后不会重复写入', (tester) async {
+    final active = Completer<void>();
+    left.openCopy = () async* {
+      throw const SshEngineException('SFTP 传输通道已中断，请重试');
+    };
+    final first = start(recover: (_, _, _, _) => active.future);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(first.recovery.value?.attempt, 1);
+    left.openCopy = null;
+    final second = start(relayOnly: true);
+    await tester.pump();
+    expect(first.status.value, TransferStatus.cancelled);
+    expect(second.status.value, TransferStatus.done);
+    active.complete();
+    await tester.pump(const Duration(seconds: 12));
+    expect(queue.tasks.single, same(second));
+    expect(left.copies.map((c) => c.$4), [false, false]);
+  });
+
+  test('中转目录中断后只续传已开始的子文件，后续文件从头开始', () async {
+    left.fs['/home/test/logs']!.add(
+      const SftpDirEntry(name: 'z.txt', isDir: false, size: 42),
+    );
+    left.openCopy = () async* {
+      yield const SftpTransferProgress(
+        transferred: 10,
+        total: 2048,
+        route: SftpCopyRoute.relayManual,
+      );
+      throw const SshEngineException('SFTP 传输通道已中断，请重试');
+    };
+    final task = start(
+      directory: true,
+      relayOnly: true,
+      leftPath: '/home/test/logs',
+      rightPath: '/home/test/copy',
+      recover: (_, _, _, _) async {
+        left.openCopy = null;
+      },
+    );
+    await _until(
+      () => task.recovery.value != null || !task.status.value.active,
+    );
+    expect(task.recovery.value?.attempt, 1);
+    await task.status.stream
+        .firstWhere((status) => !status.active)
+        .timeout(const Duration(seconds: 6));
+    expect(task.status.value, TransferStatus.done, reason: task.error.value);
+    expect(left.copies.map((c) => (c.$2, c.$4)), [
+      ('/home/test/logs/app.log', false),
+      ('/home/test/logs/app.log', true),
+      ('/home/test/logs/z.txt', false),
+    ]);
+    expect(left.relayRequests, [true, true, true]);
+    expect(task.total.value, 2048 + 42);
+  });
+
+  recoveryTest('权限、校验、认证和直连失败不会触发中转重试循环', (tester) async {
+    var attempts = 0;
+    for (final reason in ['目标文件内容不一致', '权限不足', '直连', '认证失败']) {
+      left.openCopy = () async* {
+        if (reason == '直连') {
+          yield const SftpTransferProgress(
+            transferred: 1,
+            total: 100,
+            route: SftpCopyRoute.directPush,
+          );
+        }
+        throw SshEngineException(
+          reason == '直连' || reason == '认证失败' ? 'Channel send error' : reason,
+        );
+      };
+      final task = start(
+        rightPath: '/home/test/logs/$reason',
+        recover: (_, _, _, _) async {
+          attempts++;
+          throw const SshEngineException('认证失败');
+        },
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(task.status.value, TransferStatus.failed);
+      expect(task.recovery.value, isNull);
+    }
+    expect(attempts, 1);
+    expect(left.copies, hasLength(4));
+  });
+
+  test('通道立即报错时等待清理后才恢复同一任务', () async {
+    left.openCopy = () =>
+        Stream.error(const SshEngineException('Channel send error'));
+    final task = start(
+      relayOnly: true,
+      recover: (_, _, _, _) async => left.openCopy = null,
+    );
+    await task.status.stream
+        .firstWhere((status) => !status.active)
+        .timeout(const Duration(seconds: 5));
+    expect(task.status.value, TransferStatus.done);
+    expect(left.copies.map((c) => c.$4), [false, true]);
   });
 
   test('右栏重连仅更换右端，取消任务释放两侧目录占用', () async {

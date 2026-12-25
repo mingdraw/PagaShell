@@ -226,6 +226,8 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSFER_RESPONSE_ATTEMPTS: usize = 3;
+const TRANSFER_STALL: Duration =
+    Duration::from_secs(TRANSFER_IO_TIMEOUT.as_secs() * TRANSFER_RESPONSE_ATTEMPTS as u64);
 const SSH_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn sftp_client_config() -> SftpConfig {
@@ -325,6 +327,9 @@ type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemot
 struct SessionEntry {
     peer: sftp_copy::Peer,
     copy_links: HashMap<u32, Arc<sftp_copy::Link>>,
+    // A cancelled relay can lose the CLOSE acknowledgement. Do not open
+    // another writer for that path until this connection has been retired.
+    unconfirmed_copy_targets: HashSet<String>,
     copy_sockets: sftp_auth::Gate,
     mosh: Option<(SocketAddr, CancellationToken)>,
     x11: ssh_x11::Gate,
@@ -1027,6 +1032,7 @@ async fn authenticate(
         SessionEntry {
             peer: sftp_copy::Peer::new(entry.host, entry.port, username, entry.key, signer),
             copy_links: HashMap::new(),
+            unconfirmed_copy_targets: HashSet::new(),
             copy_sockets: entry.copy_sockets,
             mosh: entry.mosh_peer.map(|peer| (peer, CancellationToken::new())),
             x11: entry.x11,
@@ -2870,7 +2876,11 @@ pub async fn sftp_chmod(session_id: u32, path: String, mode: u32) -> Result<()> 
 /// 规范化远程路径（解析 `.`/`..`/符号链接）；用「.」可取得家目录。
 pub async fn sftp_canonicalize(session_id: u32, path: String) -> Result<String> {
     with_metadata_sftp(session_id, false, |sftp| async move {
-        sftp.canonicalize(&path).await.context("解析路径失败")
+        let result = sftp.canonicalize(&path).await;
+        if path == "." && matches!(result, Err(SftpError::Timeout)) {
+            return result.context("SFTP 连接探测超时，请重试");
+        }
+        result.context("解析路径失败")
     })
     .await
 }
@@ -2982,7 +2992,12 @@ impl TransferSftp {
     async fn new(
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<Self> {
-        let config = sftp_client_config();
+        // A transfer waits up to 30 s for progress. Do not let the SFTP
+        // library's 10 s default cut short the very same pending request.
+        let config = SftpConfig {
+            request_timeout_secs: TRANSFER_STALL.as_secs(),
+            ..sftp_client_config()
+        };
         let mut packet_len = u64::from(config.max_packet_len);
         let mut read_len = u64::from(SFTP_DEFAULT_READ_LEN);
         let mut write_len = TRANSFER_CHUNK as u64;
@@ -3012,27 +3027,41 @@ impl TransferSftp {
         })
     }
 
-    async fn read(
+    async fn read(&self, handle: &SftpHandle, offset: u64, len: u32) -> Result<Vec<u8>> {
+        match self.session.read(handle, offset, len).await {
+            Ok(data) => {
+                anyhow::ensure!(data.data.len() <= len as usize, "SFTP 读取响应超出请求长度");
+                Ok(data.data)
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // A short read is progress. Each follow-up request gets its own stall
+    // deadline while keeping the original offset and total block length.
+    async fn finish_block(
         &self,
         cancel: &CancellationToken,
         handle: &SftpHandle,
         offset: u64,
         len: u32,
+        mut data: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        match transfer_io(cancel, self.session.read(handle, offset, len)).await {
-            Ok(data) => {
-                anyhow::ensure!(data.data.len() <= len as usize, "SFTP 读取响应超出请求长度");
-                Ok(data.data)
-            }
-            Err(error)
-                if matches!(error.downcast_ref::<SftpError>(),
-                    Some(SftpError::Status(status)) if status.status_code == StatusCode::Eof
-                ) =>
-            {
-                Ok(Vec::new())
-            }
-            Err(error) => Err(error),
+        while data.len() < len as usize {
+            anyhow::ensure!(!data.is_empty(), "远程文件已变化，下载未完成");
+            let filled = data.len();
+            let more = transfer_io(
+                cancel,
+                self.read(handle, offset + filled as u64, len - filled as u32),
+            )
+            .await?;
+            anyhow::ensure!(!more.is_empty(), "远程文件已变化，下载未完成");
+            data.extend_from_slice(&more);
         }
+        Ok(data)
     }
 
     fn read_range<'a>(
@@ -3046,17 +3075,8 @@ impl TransferSftp {
         stream::iter((start..end).step_by(self.read_len as usize))
             .map(move |offset| async move {
                 let len = (end - offset).min(u64::from(self.read_len)) as u32;
-                let mut data = self.read(cancel, handle, offset, len).await?;
-                // A server may return less than requested without reaching EOF.
-                while data.len() < len as usize {
-                    let filled = data.len();
-                    let more = self
-                        .read(cancel, handle, offset + filled as u64, len - filled as u32)
-                        .await?;
-                    anyhow::ensure!(!more.is_empty(), "远程文件已变化，下载未完成");
-                    data.extend_from_slice(&more);
-                }
-                Ok(data)
+                let data = transfer_io(cancel, self.read(handle, offset, len)).await?;
+                self.finish_block(cancel, handle, offset, len, data).await
             })
             .buffered(window)
     }
@@ -3164,7 +3184,7 @@ async fn download_inner(
         None => futures_util::future::Either::Right(stream::try_unfold(
             transferred,
             |offset| async move {
-                let bytes = sftp.read(cancel, remote, offset, sftp.read_len).await?;
+                let bytes = transfer_io(cancel, sftp.read(remote, offset, sftp.read_len)).await?;
                 let next = offset + bytes.len() as u64;
                 Ok((!bytes.is_empty()).then_some((bytes, next)))
             },
@@ -3240,6 +3260,12 @@ pub async fn sftp_upload(
 ) {
     let cancel = register_transfer(transfer_id).await;
     let result = async {
+        SESSIONS
+            .lock()
+            .await
+            .get(&session_id)
+            .context(SSH_CONNECTION_CLOSED)?
+            .check_write_target(&remote_path)?;
         let sftp = TransferSftp::connect(session_id, &cancel).await?;
         transfer_upload(
             &sftp,
@@ -3453,16 +3479,7 @@ async fn sftp_transfer_error(session_id: u32, error: anyhow::Error) -> anyhow::E
     if error.is::<TransferTimeout>() || sftp_channel_failed(&error) {
         return error.context(SSH_CONNECTION_CLOSED);
     }
-    let handle = SESSIONS
-        .lock()
-        .await
-        .get(&session_id)
-        .map(|session| session.handle.clone());
-    let closed = match handle {
-        Some(handle) => handle.read().await.is_closed(),
-        None => true,
-    };
-    if closed {
+    if !ssh_session_is_alive(session_id).await {
         return error.context(SSH_CONNECTION_CLOSED);
     }
     error
@@ -3559,11 +3576,11 @@ pub async fn sftp_copy_between(
         &report,
     )
     .await;
-    let result = match result {
-        Err(error) => Err(sftp_transfer_error(source_id, error).await),
-        ok => ok,
-    };
-    finish_transfer(destination_id, transfer_id, progress, result).await;
+    if let Err(error) = result {
+        let _ = progress.add_error(sftp_copy::copy_error(source_id, destination_id, error).await);
+    }
+    drop(progress);
+    unregister_transfer(transfer_id).await;
 }
 
 #[path = "sftp_resume.rs"]

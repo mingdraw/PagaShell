@@ -1189,6 +1189,7 @@ class _SftpPanelState extends State<SftpPanel> {
               rightService: right?.service,
               engineSession: engine,
               peerSession: peerEngine!,
+              recover: _recoverTransfer,
               passwordGrant: batch.passwordGrant,
               copy: RemoteCopy(
                 peerId: peer.host.id,
@@ -1289,14 +1290,16 @@ class _SftpPanelState extends State<SftpPanel> {
     void finish(TransferStatus status) {
       if (!_current(browser, local)) return;
       if (status == TransferStatus.failed && task.connectionInterrupted) {
-        if (peer == null) {
+        if (task.error.value ==
+            SftpCopyInterruption.targetUnconfirmed.message) {
+          (task.toRight ? browser : peer?.browser)?.markConnectionClosed(
+            reason: task.error.value,
+          );
+        } else if (peer == null) {
           browser.markConnectionClosed();
-        } else {
-          // 双端传输的错误不能直接归到右栏。各自刷新只探测连接，不自动登录。
-          for (final end in [browser, peer.browser]) {
-            _pendingRefresh[end] = (end.navigationRevision, end.error.value);
-          }
         }
+        // 独立的传输通道中断无需重刷两栏。重连失败的一侧保留自己的错误。
+        if (peer != null) return;
       }
       final completed = status == TransferStatus.done && task.didTransfer;
       final remote = task.toRight ? browser : peer?.browser;
@@ -1343,6 +1346,49 @@ class _SftpPanelState extends State<SftpPanel> {
       ? _fixed
       : _peers[task.rightService!.id]?.browser;
 
+  Future<void> _recoverTransfer(
+    TransferTask task,
+    SftpCopyInterruption cause,
+    SshEngineSession failedPeer,
+    SshEngineSession failedRight,
+  ) async {
+    final copy = task.copy!;
+    final left = _peers[copy.peerId]?.browser;
+    final right = _taskRight(task);
+    if (!mounted || left == null || right == null) {
+      throw const SshEngineException('文件传输标签已关闭');
+    }
+    bool active() =>
+        mounted &&
+        task.status.value.active &&
+        widget.session.id == task.sessionId &&
+        _peers[copy.peerId]?.browser == left &&
+        _taskRight(task) == right;
+    if (!active()) throw const SshEngineException('文件传输标签已关闭');
+    if (_pendingPasswordGrant != null) {
+      setState(() => _pendingPasswordGrant = null);
+    }
+    if (task.rightService == null && Get.isRegistered<SessionController>()) {
+      await Get.find<SessionController>().checkFileTransferService(
+        task.sessionId,
+        widget.session.host,
+      );
+    }
+    await SftpController.recoverPair(
+      left.recoverTransfer(
+        failed: failedPeer,
+        closed: copy.fromPeer ? cause.sourceClosed : cause.reconnectTarget,
+        active: active,
+      ),
+      right.recoverTransfer(
+        failed: failedRight,
+        closed: copy.fromPeer ? cause.reconnectTarget : cause.sourceClosed,
+        active: active,
+      ),
+    );
+    if (!active()) throw const SshEngineException('文件传输标签已关闭');
+  }
+
   bool _canRetryTransfer(TransferTask task) =>
       !widget.session.phase.isBusy &&
       _taskRight(task)?.reconnecting.value == false &&
@@ -1374,15 +1420,11 @@ class _SftpPanelState extends State<SftpPanel> {
         probe.addAll([left, right]);
       }
     }
-    for (final end in probe) {
-      if (!end.needsReconnect.value) {
-        await end.refreshDirectory(reconnectIfNeeded: false);
-      }
-      if (!_current(end, local)) return;
-    }
-    for (final end in ends) {
-      if (!end.needsReconnect.value) continue;
-      await end.refreshDirectory();
+    await Future.wait(probe.map((end) => end.probeTransferConnection()));
+    if (ends.any((end) => !_current(end, local))) return;
+    final reconnect = ends.where((end) => end.needsReconnect.value).toList();
+    await Future.wait(reconnect.map((end) => end.refreshDirectory()));
+    for (final end in reconnect) {
       if (!_current(end, local)) return;
       // bindPeer / bindSession 已恢复断线任务，避免同一次操作重复启动。
       pending.removeWhere(
@@ -2335,6 +2377,23 @@ class _TransferRow extends StatelessWidget {
         final total = task.total.value;
         String? runningDetail() {
           if (status != TransferStatus.running) return null;
+          if (task.copy != null && task.recovery.value != null) {
+            final recovery = task.recovery.value!;
+            final label = '正在恢复中转（@attempt/@max）'.trParams({
+              'attempt': recovery.attempt.toString(),
+              'max': TransferController.maxRecoveryAttempts.toString(),
+            });
+            final reason = switch (recovery.cause) {
+              SftpCopyInterruption.source => '源端连接断开'.tr,
+              SftpCopyInterruption.destination => '目标端连接断开'.tr,
+              SftpCopyInterruption.both => '两端连接断开'.tr,
+              SftpCopyInterruption.channel => '文件通道中断'.tr,
+              SftpCopyInterruption.timeout => '等待响应超时'.tr,
+              SftpCopyInterruption.targetUnconfirmed => '目标端写入待确认'.tr,
+              SftpCopyInterruption.unknown => null,
+            };
+            return reason == null ? label : '$label · $reason';
+          }
           if (task.verifyingResume.value) {
             final check = task.verification.value;
             final label = '正在校验断点'.tr;

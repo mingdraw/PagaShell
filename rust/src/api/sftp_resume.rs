@@ -121,12 +121,62 @@ impl<'a> ResumeCheck<'a> {
             && !self.path.split('/').any(|part| matches!(part, "." | ".."))
     }
 
-    async fn hash_prefix(
-        &mut self,
-        channel: &mut russh::Channel<client::Msg>,
-        local: &mut tokio::fs::File,
-        offset: u64,
-    ) -> Result<bool> {
+    /// Compare the complete prefix on the two authenticated hosts, transferring
+    /// only per-block digests. Missing or unverified helpers use SFTP instead.
+    pub(super) async fn verify_pair(mut self, target: Self, offset: u64) -> Result<bool> {
+        let (Some(src), Some(dst)) = (self.sftp.ssh_session, target.sftp.ssh_session) else {
+            return Ok(false);
+        };
+        if !self.can_hash(offset) || !target.can_hash(offset) {
+            return Ok(false);
+        }
+        let open = |id| async move {
+            tokio::time::timeout(PROBE_TIMEOUT, open_agent_channel(id))
+                .await
+                .ok()?
+                .ok()
+        };
+        let (mut source, mut destination) = self
+            .cancel
+            .run_until_cancelled(async { tokio::join!(open(src), open(dst)) })
+            .await
+            .context("传输已取消")?;
+        let cancel = self.cancel;
+        let verify = async {
+            let (Some(a), Some(b)) = (&mut source, &mut destination) else {
+                return Ok(false);
+            };
+            let ready = tokio::join!(self.start_hash(a, offset), target.start_hash(b, offset));
+            if ready != (true, true) {
+                return Ok(false);
+            }
+            let mut first = BufReader::new(a.make_reader());
+            let mut second = BufReader::new(b.make_reader());
+            let mut checked = 0;
+            while checked < offset {
+                let (Some(left), Some(right)) =
+                    tokio::join!(next_digest(&mut first), next_digest(&mut second))
+                else {
+                    return Ok(false);
+                };
+                anyhow::ensure!(left.eq_ignore_ascii_case(&right), resume_mismatch());
+                checked += HASH_BLOCK.min(offset - checked);
+                self.report(checked, offset);
+            }
+            let (left, right) = tokio::try_join!(trailer(&mut first), trailer(&mut second))?;
+            Ok(left && right)
+        };
+        let result = cancel.run_until_cancelled(verify).await;
+        let close = |channel: Option<russh::Channel<client::Msg>>| async move {
+            if let Some(channel) = channel {
+                let _ = tokio::time::timeout(SSH_CLEANUP_TIMEOUT, channel.close()).await;
+            }
+        };
+        tokio::join!(close(source), close(destination));
+        result.context("传输已取消")?
+    }
+
+    async fn start_hash(&self, channel: &mut russh::Channel<client::Msg>, offset: u64) -> bool {
         let probe = async {
             let command = server_status_command(include_str!("sftp_resume.sh"));
             channel.exec(true, command).await.ok()?;
@@ -180,10 +230,19 @@ impl<'a> ResumeCheck<'a> {
             channel.eof().await.ok()?;
             Some(())
         };
-        if !matches!(
+        matches!(
             tokio::time::timeout(PROBE_TIMEOUT, probe).await,
             Ok(Some(()))
-        ) {
+        )
+    }
+
+    async fn hash_prefix(
+        &mut self,
+        channel: &mut russh::Channel<client::Msg>,
+        local: &mut tokio::fs::File,
+        offset: u64,
+    ) -> Result<bool> {
+        if !self.start_hash(channel, offset).await {
             return Ok(false);
         }
         let mut reader = BufReader::new(channel.make_reader());
@@ -200,29 +259,37 @@ impl<'a> ResumeCheck<'a> {
             })
             .await?;
             buffer = buf;
-            let Ok(Some(reply)) =
-                tokio::time::timeout(TRANSFER_IO_TIMEOUT, line(&mut reader)).await
-            else {
+            let Some(hash) = next_digest(&mut reader).await else {
                 return Ok(false);
             };
-            let Some(hash) = reply
-                .strip_suffix("  -")
-                .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            else {
-                return Ok(false);
-            };
-            anyhow::ensure!(digest.eq_ignore_ascii_case(hash), resume_mismatch());
+            anyhow::ensure!(digest.eq_ignore_ascii_case(&hash), resume_mismatch());
             checked += len as u64;
             self.report(checked, offset);
         }
-        // A complete trailer is mandatory, even after receiving every digest.
-        match tokio::time::timeout(PROBE_TIMEOUT, line(&mut reader)).await {
-            Ok(Some(line)) if line == "PAGA_OK" => Ok(true),
-            Ok(Some(line)) if line == "PAGA_CHANGED" => {
-                anyhow::bail!("续传期间文件已变化，请重新发起传输")
-            }
-            _ => Ok(false),
+        trailer(&mut reader).await
+    }
+}
+
+async fn next_digest(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Option<String> {
+    let mut reply = tokio::time::timeout(TRANSFER_IO_TIMEOUT, line(reader))
+        .await
+        .ok()??;
+    let hash = reply.strip_suffix("  -")?;
+    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    reply.truncate(64);
+    Some(reply)
+}
+
+// A complete trailer is mandatory, even after receiving every digest.
+async fn trailer(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<bool> {
+    match tokio::time::timeout(PROBE_TIMEOUT, line(reader)).await {
+        Ok(Some(line)) if line == "PAGA_OK" => Ok(true),
+        Ok(Some(line)) if line == "PAGA_CHANGED" => {
+            anyhow::bail!("续传期间文件已变化，请重新发起传输")
         }
+        _ => Ok(false),
     }
 }
 

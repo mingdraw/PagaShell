@@ -27,6 +27,9 @@ class SftpController extends GetxController {
   int _request = 0;
   bool _disposed = false;
   Future<String?>? _terminalDirectory;
+  Future<Object?>? _reconnecting;
+  bool _manualReconnectRequired = false;
+  ({SshEngineSession engine, Future<void> pending})? _probe;
 
   /// 确认或批量操作期间检查是否发生过目录导航或连接更替。
   int get navigationRevision => _request;
@@ -101,7 +104,7 @@ class SftpController extends GetxController {
     await (cwd.value.isEmpty ? initialize() : _load(cwd.value));
   }
 
-  /// 只有用户主动刷新才尝试重连；传输完成后的后台刷新不发起连接。
+  /// 传输完成后的后台刷新不发起连接。
   Future<void> refreshDirectory({bool reconnectIfNeeded = true}) async {
     if (_disposed ||
         reconnecting.value ||
@@ -120,40 +123,133 @@ class SftpController extends GetxController {
     if (_disposed || identical(engine, replacement)) return;
     _request++;
     engine = replacement;
+    _manualReconnectRequired = false;
     needsReconnect.value = false;
     error.value = null;
     loading.value = false;
   }
 
   /// 传输可能先于目录请求检测到连接中断。
-  void markConnectionClosed() {
+  void markConnectionClosed({String? reason}) {
     if (_disposed || needsReconnect.value || reconnecting.value) return;
     _request++;
     needsReconnect.value = true;
-    error.value = SshEngineException.connectionClosedMessage;
+    error.value = reason ?? SshEngineException.connectionClosedMessage;
     loading.value = false;
   }
 
-  Future<void> _reconnect() async {
+  /// 两端可以同时失败，不能让先返回的网络超时掩盖另一端认证或主机密钥失败。
+  static Future<void> recoverPair(
+    Future<void> first,
+    Future<void> second,
+  ) async {
+    Object? failure;
+    Future<void> collect(Future<void> operation) async {
+      try {
+        await operation;
+      } on Object catch (error) {
+        if (failure == null ||
+            SftpCopyInterruption.temporaryLoginFailure(failure!)) {
+          failure = error;
+        }
+      }
+    }
+
+    await Future.wait([collect(first), collect(second)]);
+    if (failure case final error?) throw error;
+  }
+
+  /// 中转用独立的文件通道。用一次 REALPATH 检查原连接，避免重新列出两边的目录。
+  /// 同一连接上并发失败的任务共享检查和重连，迟到的失败不能关闭替换后的连接。
+  Future<void> recoverTransfer({
+    required SshEngineSession failed,
+    required bool closed,
+    required bool Function() active,
+  }) async {
+    if (_disposed || !active()) return;
+    if (identical(engine, failed) &&
+        !needsReconnect.value &&
+        !reconnecting.value) {
+      if (closed) {
+        markConnectionClosed();
+      } else {
+        await probeTransferConnection();
+      }
+    }
+    if (_disposed || !active()) return;
+    if (needsReconnect.value || reconnecting.value) {
+      if (_manualReconnectRequired && !reconnecting.value) {
+        throw SshEngineException(error.value ?? '重新连接失败，请刷新重试');
+      }
+      final failure = await _reconnect();
+      if (failure != null) throw failure;
+      if (needsReconnect.value) {
+        throw const SshEngineException(
+          SshEngineException.connectionClosedMessage,
+        );
+      }
+    }
+  }
+
+  Future<void> probeTransferConnection() async {
+    if (_disposed || needsReconnect.value || reconnecting.value) return;
+    final failed = engine;
+    final check = _probe;
+    if (check != null && identical(check.engine, failed)) return check.pending;
+    final pending = _checkConnection(failed);
+    _probe = (engine: failed, pending: pending);
+    try {
+      await pending;
+    } finally {
+      if (identical(_probe?.pending, pending)) _probe = null;
+    }
+  }
+
+  Future<void> _checkConnection(SshEngineSession failed) async {
+    try {
+      await failed.canonicalize('.').timeout(const Duration(seconds: 12));
+    } on Object catch (error) {
+      if (identical(engine, failed) &&
+          (error is TimeoutException ||
+              (error is SshEngineException &&
+                  (error.isConnectionClosed ||
+                      error.message ==
+                          SshEngineException.probeTimeoutMessage)))) {
+        markConnectionClosed();
+      }
+    }
+  }
+
+  Future<Object?> _reconnect() =>
+      _reconnecting ??= _connect().whenComplete(() => _reconnecting = null);
+
+  Future<Object?> _connect() async {
     final connect = reconnect;
-    if (connect == null || reconnecting.value) return;
+    if (connect == null) {
+      return const SshEngineException('无法重新连接，请关闭文件传输标签后重试');
+    }
     reconnecting.value = true;
     loading.value = true;
     error.value = null;
     _request++;
     try {
       final replacement = await connect();
-      if (_disposed) return;
+      if (_disposed) return null;
       replaceEngine(replacement);
     } on Object catch (e) {
-      if (_disposed) return;
+      if (_disposed) return null;
       needsReconnect.value = true;
+      _manualReconnectRequired = !SftpCopyInterruption.temporaryLoginFailure(e);
       _recordError(e, '重新连接失败，请刷新重试');
       loading.value = false;
+      return e is SshEngineException || e is TimeoutException
+          ? e
+          : const SshEngineException('重新连接失败，请刷新重试');
     } finally {
       if (!_disposed) reconnecting.value = false;
     }
     if (!_disposed && !needsReconnect.value) await _loadCurrentDirectory();
+    return null;
   }
 
   Future<void> enter(String name) => navigate(pathOf(name));
