@@ -198,42 +198,6 @@ void main() {
     await fallback.ready;
     expect(fallback.minimizeToTrayOnClose.value, isFalse);
   });
-
-  test('最小化释放 UI 引擎时间默认 5 分钟，持久化成功才更新且读取失败回退 5 分钟', () async {
-    final repository = InMemorySettingsRepository();
-    final controller = SettingsController(repository: repository);
-    await controller.ready;
-    expect(controller.trayIdleExitMinutes.value, 5);
-
-    await controller.setTrayIdleExitMinutes(15);
-    expect(controller.trayIdleExitMinutes.value, 15);
-    expect(repository.trayIdleExitMinutes, 15);
-
-    await controller.setTrayIdleExitMinutes(0);
-    expect(controller.trayIdleExitMinutes.value, 0);
-    expect(repository.trayIdleExitMinutes, 0);
-
-    await controller.setTrayIdleExitMinutes(-1);
-    expect(controller.trayIdleExitMinutes.value, -1);
-    expect(repository.trayIdleExitMinutes, -1);
-
-    await controller.setTrayIdleExitMinutes(7);
-    expect(controller.trayIdleExitMinutes.value, 5);
-    expect(repository.trayIdleExitMinutes, 5);
-
-    final failing = _FailingTrayIdleSettingRepository(trayIdleExitMinutes: 15);
-    final guarded = SettingsController(repository: failing);
-    await guarded.ready;
-    expect(guarded.trayIdleExitMinutes.value, 15);
-    await expectLater(guarded.setTrayIdleExitMinutes(30), throwsStateError);
-    expect(guarded.trayIdleExitMinutes.value, 15);
-    expect(failing.trayIdleExitMinutes, 15);
-
-    final unreadable = _UnreadableTrayIdleSettingRepository();
-    final fallback = SettingsController(repository: unreadable);
-    await fallback.ready;
-    expect(fallback.trayIdleExitMinutes.value, 5);
-  });
 }
 
 class _UnreadableSidebarRepository extends InMemorySettingsRepository {
@@ -304,19 +268,5 @@ class _FailingTraySettingRepository extends InMemorySettingsRepository {
 class _UnreadableTraySettingRepository extends InMemorySettingsRepository {
   @override
   Future<bool> readMinimizeToTrayOnClose() async =>
-      throw StateError('read failed');
-}
-
-class _FailingTrayIdleSettingRepository extends InMemorySettingsRepository {
-  _FailingTrayIdleSettingRepository({super.trayIdleExitMinutes});
-
-  @override
-  Future<void> saveTrayIdleExitMinutes(int minutes) async =>
-      throw StateError('write failed');
-}
-
-class _UnreadableTrayIdleSettingRepository extends InMemorySettingsRepository {
-  @override
-  Future<int> readTrayIdleExitMinutes() async =>
       throw StateError('read failed');
 }

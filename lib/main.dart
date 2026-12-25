@@ -89,21 +89,16 @@ Future<void> main() async {
   DaemonClient? daemonClient;
   if (isDesktop) {
     final client = RustDaemonClient();
-    final info = await client.tryConnectExisting();
-    if (info != null) {
-      if (info.uiAlreadyAttached) {
+    try {
+      // 重复启动只唤醒原窗口，所有业务请求都留在本进程。
+      if (!await client.connectForLaunch()) {
         await client.dispose();
         exit(0);
       }
       daemonClient = client;
-    } else {
-      client.startAndConnectInBackground(
-        onAlreadyAttached: () async {
-          await client.dispose();
-          exit(0);
-        },
-      );
-      daemonClient = client;
+    } on DaemonException {
+      // 本机通信目录不可用时仍可使用直接接入引擎的桌面功能。
+      await client.dispose();
     }
   }
 

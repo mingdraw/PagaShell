@@ -28,7 +28,7 @@ import 'host_secret_callback.dart';
 
 export 'daemon_secret_sync.dart';
 
-/// 负责 Flutter UI 与 Rust 守护进程之间的状态快照、活动会话、凭据及系统托盘通知双向同步。
+/// 在主进程内同步 Flutter 界面和 Rust 服务的工作区状态、凭据和托盘菜单。
 class DaemonSyncService extends GetxController {
   DaemonSyncService({
     required this._daemon,
@@ -187,7 +187,7 @@ class DaemonSyncService extends GetxController {
     await syncSnapshotNow();
   }
 
-  /// 在桌面壳层完成托盘与对话回调注册后调用，通知守护进程可以安全投递排队指令。
+  /// 在桌面壳层完成托盘与对话回调注册后调用，通知本地服务可以安全投递排队指令。
   Future<void> markUiReady() async {
     if (_disposed || _uiAttachRequested) return;
     _uiAttachRequested = true;
@@ -198,12 +198,14 @@ class DaemonSyncService extends GetxController {
     }
     if (_disposed) return;
     try {
-      final attached = await _daemon.request('ui.attach');
+      final attached = await _daemon.request('ui.attach', {
+        'trayUpdates': true,
+      });
       _supportsUiDelta = attached['uiDelta'] == true;
-      // 首次快照和附着之间的会话变更可能被守护进程忽略，附着后补发最新列表。
+      // 首次快照和附着之间的会话变更可能被本地服务忽略，附着后补发最新列表。
       await syncUiSessionsNow();
     } on Object {
-      // 守护进程不可达时保持降级运行。
+      // 本地服务不可达时保持降级运行。
     }
   }
 
@@ -281,36 +283,11 @@ class DaemonSyncService extends GetxController {
     });
   }
 
-  /// 无交互页签最小化到托盘时，刷盘并移交控制权给纯原生守护进程后断开 UI 连接。
-  Future<bool> detachToTray() async {
-    if (_disposed) return false;
-    _snapshotTimer?.cancel();
-    _snapshotTimer = null;
-    _sessionsTimer?.cancel();
-    _sessionsTimer = null;
-    try {
-      await syncSnapshotNow().timeout(const Duration(seconds: 2));
-    } on Object {
-      // 尽快完成退入托盘；非致命同步超时不阻断脱离。
-    }
-    if (_disposed) return false;
-    try {
-      await _daemon
-          .request('ui.detach_to_tray')
-          .timeout(const Duration(seconds: 2));
-    } on Object {
-      return false;
-    }
-    try {
-      await _daemon.disconnect().timeout(const Duration(seconds: 1));
-    } on Object {
-      // 守护进程已接管托盘，断开收尾超时或异常不影响 UI 退出。
-    }
-    return true;
-  }
-
-  /// 应用彻底退出时通知守护进程停止后台服务并清理套接字。
+  /// 仅在应用退出时停止进程内服务，并释放 MCP 和单实例端点。
   Future<void> shutdownDaemonForExit() async {
+    // 在等待服务清理前拦住已排队的同步，避免退出时再次读凭据或提交快照。
+    _disposed = true;
+    _secretSync.dispose();
     _snapshotTimer?.cancel();
     _snapshotTimer = null;
     _sessionsTimer?.cancel();
@@ -320,7 +297,7 @@ class DaemonSyncService extends GetxController {
           .request('daemon.shutdown')
           .timeout(const Duration(seconds: 5));
     } on Object {
-      // 守护进程可能已先行响应并断开连接。
+      // 本地服务可能已先行响应并断开连接。
     } finally {
       try {
         await _daemon.dispose().timeout(const Duration(seconds: 1));
@@ -405,7 +382,7 @@ class DaemonSyncService extends GetxController {
         'uiSessions': _encodeUiSessions(),
       });
     } on Object {
-      // 守护进程暂未连接或已断开时忽略后台同步错误。
+      // 本地服务暂未连接或已断开时忽略后台同步错误。
     }
   }
 

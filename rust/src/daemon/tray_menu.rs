@@ -1,4 +1,4 @@
-//! Localized tray menu model builder and detached UI process launcher.
+//! Localized tray menu state for the desktop window's native tray.
 use serde::{Deserialize, Serialize};
 
 use super::state::DaemonState;

@@ -11,8 +11,11 @@ import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/x11_forwarding.dart';
+import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
+import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
 import 'package:pagashell/infrastructure/tray/native_system_tray.dart';
 import 'package:pagashell/infrastructure/window/native_app_window.dart';
+import 'package:pagashell/src/rust/frb_generated.dart';
 
 import '../test/support/in_memory_binding.dart';
 
@@ -23,10 +26,32 @@ void main() {
 
   testWidgets('无后台服务或 X11 运行时，原生关闭可隐藏和恢复窗口', (tester) async {
     final appWindow = NativeAppWindow();
-    final systemTray = NativeSystemTray();
+    final native = NativeSystemTray();
+    final dir = Platform.environment['PAGASHELL_DAEMON_DIR'];
+    final client = dir == null ? null : RustDaemonClient();
+    if (client != null) {
+      final runtime = Directory(dir!);
+      expect(runtime.isAbsolute && runtime.listSync().isEmpty, isTrue);
+      await RustLib.init();
+      expect(await client.connectForLaunch(), isTrue);
+      addTearDown(() async {
+        try {
+          await client.request('daemon.shutdown');
+        } finally {
+          await client.dispose();
+          RustLib.dispose();
+        }
+      });
+    }
     await tester.pumpWidget(
       PagaShellApp(
-        binding: InMemoryBinding(appWindow: appWindow, systemTray: systemTray),
+        binding: InMemoryBinding(
+          appWindow: appWindow,
+          daemon: client,
+          systemTray: client == null
+              ? native
+              : DaemonSystemTray(client, native),
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -42,11 +67,24 @@ void main() {
       expect(tray.windowHiddenInTray.value, isTrue);
       expect(await appWindow.isVisible(), isFalse);
 
-      await tray.handleMenuAction(SystemTrayController.actionShowWindow);
+      if (client == null) {
+        await tray.handleMenuAction(SystemTrayController.actionShowWindow);
+      } else {
+        final status = await client.request('daemon.status');
+        expect(status['pid'], pid);
+        expect(status['uiAttached'], isTrue);
+        expect(status['uiVisible'], isFalse);
+        await client.request('tray.action', {
+          'id': SystemTrayController.actionShowWindow,
+        });
+      }
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await tester.pumpAndSettle();
       expect(tray.windowHiddenInTray.value, isFalse);
       expect(await appWindow.isVisible(), isTrue);
+      if (client != null) {
+        expect((await client.request('daemon.status'))['uiVisible'], isTrue);
+      }
     }
 
     expect(tray.runningServices, isEmpty);

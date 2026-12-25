@@ -1,4 +1,4 @@
-//! Authenticated local IPC server and reverse-callback hub for the Rust daemon.
+//! Service requests and callbacks within the app, plus the local MCP endpoint.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -54,24 +54,11 @@ struct ClientPacket {
     error: Option<IpcError>,
 }
 
-pub(crate) trait DaemonHostCallbacks: Send + Sync + 'static {
-    fn update_tray(&self, state: &TrayMenuState);
-    fn set_background_mode(&self, active: bool);
-    fn exit_loop(&self);
-}
-
-pub(crate) struct NoopHostCallbacks;
-
-impl DaemonHostCallbacks for NoopHostCallbacks {
-    fn update_tray(&self, _state: &TrayMenuState) {}
-    fn set_background_mode(&self, _active: bool) {}
-    fn exit_loop(&self) {}
-}
-
 struct ActiveUiConnection {
     conn_id: u64,
     tx: mpsc::Sender<IpcMessage>,
     callbacks: Arc<UiCallbacks>,
+    tray_updates: bool,
 }
 
 type UiReply = oneshot::Sender<Result<Value, IpcError>>;
@@ -97,12 +84,12 @@ impl Drop for PendingUiCallback {
 
 pub(crate) struct DaemonHub {
     pub state: RwLock<DaemonState>,
-    callbacks: Arc<dyn DaemonHostCallbacks>,
-    last_tray: Mutex<Option<TrayMenuState>>,
+    last_tray: Mutex<Option<(u64, TrayMenuState)>>,
     pub ops_mcp: Arc<OpsMcpManager>,
     // An unlocked UI supplies the first settings snapshot. Starting a
     // command alone must never initialize or unlock a workspace.
     workspace_ready: AtomicBool,
+    shutting_down: AtomicBool,
     pub projects: Arc<ProjectsManager>,
     pub forward: Arc<PortForwardManager>,
     pub x11: Arc<X11Manager>,
@@ -116,10 +103,7 @@ pub(crate) struct DaemonHub {
 }
 
 impl DaemonHub {
-    pub(crate) fn new(
-        callbacks: Arc<dyn DaemonHostCallbacks>,
-        shutdown_tx: oneshot::Sender<()>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(shutdown_tx: oneshot::Sender<()>) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             let ops_mcp = OpsMcpManager::new(weak.clone());
             let projects = ProjectsManager::new(weak.clone());
@@ -128,10 +112,10 @@ impl DaemonHub {
             let proxy = DynamicProxyManager::new(weak.clone());
             Self {
                 state: RwLock::new(DaemonState::default()),
-                callbacks,
                 last_tray: Mutex::new(None),
                 ops_mcp,
                 workspace_ready: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
                 projects,
                 forward,
                 x11,
@@ -147,15 +131,35 @@ impl DaemonHub {
     }
 
     pub(crate) async fn refresh_tray(&self) {
-        // Serialize publications so a delayed update cannot overwrite a newer menu.
+        // Only the attached Flutter window owns a tray. Send its initial menu
+        // once per connection and suppress identical subsequent updates.
         let mut last = self.last_tray.lock().await;
+        let (id, tx) = {
+            let ui = self.ui_conn.lock().await;
+            let Some(ui) = ui.as_ref().filter(|ui| ui.tray_updates) else {
+                return;
+            };
+            (ui.conn_id, ui.tx.clone())
+        };
         let menu = {
             let guard = self.state.read().await;
             tray_menu::build_tray_menu(&guard)
         };
-        if last.as_ref() != Some(&menu) {
-            self.callbacks.update_tray(&menu);
-            *last = Some(menu);
+        if last
+            .as_ref()
+            .is_some_and(|(old_id, old)| *old_id == id && old == &menu)
+        {
+            return;
+        }
+        if tx
+            .send(IpcMessage::Event {
+                event: "tray.state".into(),
+                data: json!(&menu),
+            })
+            .await
+            .is_ok()
+        {
+            *last = Some((id, menu));
         }
     }
 
@@ -174,21 +178,31 @@ impl DaemonHub {
         }
     }
 
-    pub(crate) async fn trigger_shutdown(&self) {
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    async fn shutdown_services(&self) -> Result<Value, IpcError> {
+        // Only one caller owns the shutdown reply and the endpoint cleanup.
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return Err(IpcError::new("daemon_stopped", "本地服务正在退出"));
+        }
+        self.workspace_ready.store(false, Ordering::Release);
+        // Release pending approvals before waiting for services to finish.
+        self.ui_conn.lock().await.take();
+        self.ui_attached_notify.notify_waiters();
+        tokio::join!(
+            self.proxy.shutdown(),
+            self.x11.shutdown(),
+            self.forward.shutdown(),
+            self.projects.shutdown(),
+            self.ops_mcp.shutdown()
+        );
+        self.clear_secrets().await;
         if let Some(tx) = self.shutdown_tx.lock().await.take() {
             let _ = tx.send(());
         }
-        self.callbacks.exit_loop();
-    }
-
-    pub(crate) async fn shutdown_services(&self) {
-        self.workspace_ready.store(false, Ordering::Release);
-        self.proxy.shutdown().await;
-        self.x11.shutdown().await;
-        self.forward.shutdown().await;
-        self.projects.shutdown().await;
-        self.ops_mcp.shutdown().await;
-        self.clear_secrets().await;
+        Ok(json!({ "shuttingDown": true }))
     }
 
     pub(crate) async fn clear_secrets(&self) {
@@ -229,7 +243,6 @@ impl DaemonHub {
         id: u64,
         reply: UiReply,
     ) -> Result<(mpsc::Sender<IpcMessage>, PendingUiCallback), IpcError> {
-        let mut launched = false;
         let deadline = tokio::time::Instant::now() + UI_WAKE_TIMEOUT;
         loop {
             let attached = self.ui_attached_notify.notified();
@@ -244,13 +257,8 @@ impl DaemonHub {
                 };
                 return Ok((ui.tx.clone(), pending));
             }
-            if !wake_ui {
+            if !wake_ui || self.is_shutting_down() {
                 return Err(IpcError::new("ui_unavailable", "UI 未连接"));
-            }
-            if !launched {
-                super::paths::spawn_detached_self("--pagashell-ui", "PagaShell 界面")
-                    .map_err(|e| IpcError::new("ui_launch_failed", e.to_string()))?;
-                launched = true;
             }
             if tokio::time::timeout_at(deadline, attached).await.is_err() {
                 return Err(IpcError::new("ui_unavailable", "等待 UI 启动超时"));
@@ -258,36 +266,28 @@ impl DaemonHub {
         }
     }
 
-    pub(crate) async fn handle_tray_activated(&self) {
-        self.focus_or_launch_ui(Some(tray_menu::ACTION_SHOW_WINDOW))
-            .await;
-    }
-
-    pub(crate) async fn handle_reopen_requested(&self) {
-        self.focus_or_launch_ui(Some(tray_menu::ACTION_SHOW_WINDOW))
-            .await;
-    }
-
     pub(crate) async fn handle_tray_menu_selected(&self, action_id: &str) {
         match action_id {
             tray_menu::ACTION_SHOW_WINDOW
+            | tray_menu::ACTION_HIDE_WINDOW
+            | tray_menu::ACTION_QUIT
             | tray_menu::ACTION_QUICK_CONNECT
             | tray_menu::ACTION_SETTINGS
             | tray_menu::ACTION_GLOBAL_FORWARD_OPEN_CENTER
             | tray_menu::ACTION_OPEN_X11_CENTER
             | tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER => {
-                self.focus_or_launch_ui(Some(action_id)).await;
+                self.send_ui_action(action_id).await;
             }
             id if id.starts_with(tray_menu::SESSION_FOCUS_PREFIX) => {
-                self.focus_or_launch_ui(Some(id)).await;
+                self.send_ui_action(id).await;
             }
             tray_menu::ACTION_STOP_ALL_FORWARDS => {
-                self.forward.stop_all().await;
+                self.forward.stop_all(None).await;
             }
             id if id.starts_with(tray_menu::GLOBAL_FORWARD_SERVICE_PREFIX) => {
                 let host_id = &id[tray_menu::GLOBAL_FORWARD_SERVICE_PREFIX.len()..];
                 if !self.forward.handle_tray_toggle(host_id).await {
-                    self.focus_or_launch_ui(Some(id)).await;
+                    self.send_ui_action(id).await;
                 }
             }
             tray_menu::ACTION_STOP_ALL_X11 => {
@@ -310,31 +310,31 @@ impl DaemonHub {
             id if id.starts_with(tray_menu::X11_START_PREFIX) => {
                 let host_id = &id[tray_menu::X11_START_PREFIX.len()..];
                 if !self.x11.handle_tray_start(host_id).await {
-                    self.focus_or_launch_ui(Some(id)).await;
+                    self.send_ui_action(id).await;
                 }
             }
             tray_menu::ACTION_GLOBAL_PROXY_TOGGLE => {
                 if !self.proxy.handle_tray_toggle().await {
-                    self.focus_or_launch_ui(Some(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER))
+                    self.send_ui_action(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER)
                         .await;
                 }
             }
             tray_menu::ACTION_GLOBAL_PROXY_TOGGLE_SYSTEM_PROXY => {
                 if !self.proxy.handle_tray_toggle_system_proxy().await {
-                    self.focus_or_launch_ui(Some(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER))
+                    self.send_ui_action(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER)
                         .await;
                 }
             }
             tray_menu::ACTION_GLOBAL_PROXY_TOGGLE_TUN => {
                 if !self.proxy.handle_tray_toggle_tun().await {
-                    self.focus_or_launch_ui(Some(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER))
+                    self.send_ui_action(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER)
                         .await;
                 }
             }
             id if id.starts_with(tray_menu::GLOBAL_PROXY_GATEWAY_PREFIX) => {
                 let gw_id = &id[tray_menu::GLOBAL_PROXY_GATEWAY_PREFIX.len()..];
                 if !self.proxy.handle_tray_toggle_gateway(gw_id).await {
-                    self.focus_or_launch_ui(Some(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER))
+                    self.send_ui_action(tray_menu::ACTION_GLOBAL_PROXY_OPEN_CENTER)
                         .await;
                 }
             }
@@ -344,16 +344,6 @@ impl DaemonHub {
                     self.send_event_to_ui(
                         "ui.command",
                         json!({ "action": tray_menu::ACTION_STOP_ALL_PROXIES }),
-                    )
-                    .await;
-                }
-            }
-            tray_menu::ACTION_HIDE_WINDOW => {
-                let attached = self.ui_conn.lock().await.is_some();
-                if attached {
-                    self.send_event_to_ui(
-                        "ui.command",
-                        json!({ "action": tray_menu::ACTION_HIDE_WINDOW }),
                     )
                     .await;
                 }
@@ -372,19 +362,6 @@ impl DaemonHub {
                 )
                 .await;
             }
-            tray_menu::ACTION_QUIT => {
-                let has_ui = self.ui_conn.lock().await.is_some();
-                if has_ui {
-                    self.send_event_to_ui(
-                        "ui.command",
-                        json!({ "action": tray_menu::ACTION_QUIT }),
-                    )
-                    .await;
-                } else {
-                    self.shutdown_services().await;
-                    self.trigger_shutdown().await;
-                }
-            }
             other => {
                 self.send_event_to_ui("tray.action", json!({ "id": other }))
                     .await;
@@ -392,32 +369,25 @@ impl DaemonHub {
         }
     }
 
-    async fn focus_or_launch_ui(&self, action: Option<&str>) {
-        let sender = {
-            let guard = self.ui_conn.lock().await;
-            guard.as_ref().map(|c| c.tx.clone())
-        };
-        if let Some(tx) = sender {
-            if let Some(action) = action {
-                let _ = tx
-                    .send(IpcMessage::Event {
-                        event: "ui.command".to_owned(),
-                        data: json!({ "action": action }),
-                    })
-                    .await;
-            }
-            return;
-        }
-        if let Some(action) = action {
+    async fn send_ui_action(&self, action: &str) {
+        let data = json!({ "action": action });
+        let guard = self.ui_conn.lock().await;
+        let Some(tx) = guard.as_ref().map(|ui| ui.tx.clone()) else {
+            // Publish the command before attach_ui can drain the queue.
             let mut queue = self.pending_ui_commands.lock().await;
             if queue.len() >= 16 {
                 queue.pop_front();
             }
-            queue.push_back(json!({ "action": action }));
-        }
-        if let Err(err) = super::paths::spawn_detached_self("--pagashell-ui", "PagaShell 界面") {
-            tracing::warn!("failed to launch UI process: {err:#}");
-        }
+            queue.push_back(data);
+            return;
+        };
+        drop(guard);
+        let _ = tx
+            .send(IpcMessage::Event {
+                event: "ui.command".into(),
+                data,
+            })
+            .await;
     }
 
     async fn attach_ui(
@@ -425,10 +395,11 @@ impl DaemonHub {
         conn_id: u64,
         tx: mpsc::Sender<IpcMessage>,
         conn_cancel: &CancellationToken,
+        tray_updates: bool,
     ) -> Result<Value, IpcError> {
         {
             let mut ui_guard = self.ui_conn.lock().await;
-            if conn_cancel.is_cancelled() {
+            if conn_cancel.is_cancelled() || self.is_shutting_down() {
                 return Err(IpcError::new("ui_unavailable", "UI 连接已关闭"));
             }
             let mut guard = self.state.write().await;
@@ -440,12 +411,12 @@ impl DaemonHub {
                     conn_id,
                     tx: tx.clone(),
                     callbacks: Arc::default(),
+                    tray_updates,
                 });
             }
             guard.ui_attached = true;
             guard.ui_visible = true;
             drop(guard);
-            self.callbacks.set_background_mode(false);
         }
         self.ui_attached_notify.notify_waiters();
         self.refresh_tray().await;
@@ -474,7 +445,6 @@ impl DaemonHub {
             guard.ui_visible = false;
             guard.ui_sessions.clear();
             drop(guard);
-            self.callbacks.set_background_mode(true);
         }
         self.proxy.on_snapshot_updated().await;
         self.x11.refresh_tray_summary().await;
@@ -489,7 +459,10 @@ impl DaemonHub {
         conn_cancel: &CancellationToken,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, DaemonState>, IpcError> {
         let ui = self.ui_conn.lock().await;
-        if ui.as_ref().is_some_and(|c| c.conn_id != conn_id) || conn_cancel.is_cancelled() {
+        if ui.as_ref().is_some_and(|c| c.conn_id != conn_id)
+            || conn_cancel.is_cancelled()
+            || self.is_shutting_down()
+        {
             return Err(IpcError::new("ui_unavailable", "UI 连接已失效"));
         }
         Ok(self.state.write().await)
@@ -539,7 +512,8 @@ impl DaemonHub {
                 }
                 self.x11.sync_config(x11_ids).await;
                 self.proxy.on_snapshot_updated().await;
-                self.workspace_ready.store(true, Ordering::Release);
+                self.workspace_ready
+                    .store(!self.is_shutting_down(), Ordering::Release);
                 self.refresh_tray().await;
                 Ok(json!({ "ok": true }))
             }
@@ -637,6 +611,9 @@ impl DaemonHub {
         method: &str,
         raw: &str,
     ) -> Result<Value, IpcError> {
+        if self.is_shutting_down() {
+            return Err(IpcError::new("daemon_stopped", "本地服务正在退出"));
+        }
         if method.starts_with("sync.") {
             return self
                 .handle_sync_request(conn_id, conn_cancel, method, raw)
@@ -670,16 +647,14 @@ impl DaemonHub {
                     "services": guard.services,
                 }))
             }
-            "daemon.shutdown" => {
-                self.shutdown_services().await;
-                self.trigger_shutdown().await;
-                Ok(json!({ "shuttingDown": true }))
-            }
+            "daemon.shutdown" => self.shutdown_services().await,
             "ui.attach" => {
                 if role != ClientRole::Ui {
                     return Err(IpcError::new("forbidden", "仅 UI 客户端可执行 ui.attach"));
                 }
-                self.attach_ui(conn_id, tx.clone(), conn_cancel).await
+                let tray_updates = params.get("trayUpdates") == Some(&Value::Bool(true));
+                self.attach_ui(conn_id, tx.clone(), conn_cancel, tray_updates)
+                    .await
             }
             "ui.set_visible" => {
                 if role != ClientRole::Ui {
@@ -696,7 +671,6 @@ impl DaemonHub {
                     let ui_guard = self.ui_conn.lock().await;
                     if ui_guard.as_ref().is_some_and(|c| c.conn_id == conn_id) {
                         self.state.write().await.ui_visible = visible;
-                        self.callbacks.set_background_mode(!visible);
                         true
                     } else {
                         false
@@ -706,16 +680,6 @@ impl DaemonHub {
                     self.refresh_tray().await;
                 }
                 Ok(json!({ "visible": visible }))
-            }
-            "ui.detach_to_tray" => {
-                if role != ClientRole::Ui {
-                    return Err(IpcError::new(
-                        "forbidden",
-                        "仅 UI 客户端可执行 ui.detach_to_tray",
-                    ));
-                }
-                self.detach_ui(conn_id).await;
-                Ok(json!({ "detached": true }))
             }
             "tray.action" => {
                 let action = params
@@ -852,7 +816,13 @@ impl DaemonHub {
                     })?),
                 };
                 self.forward
-                    .start(host_id, ports, allow_prompt, override_chain)
+                    .start(
+                        host_id,
+                        ports,
+                        allow_prompt,
+                        override_chain,
+                        params.get("commandId").and_then(Value::as_u64),
+                    )
                     .await
                     .map_err(map_forward_ipc_error)
             }
@@ -861,9 +831,15 @@ impl DaemonHub {
                     .get("hostId")
                     .and_then(Value::as_str)
                     .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
-                Ok(self.forward.stop(host_id).await)
+                Ok(self
+                    .forward
+                    .stop(host_id, params.get("commandId").and_then(Value::as_u64))
+                    .await)
             }
-            "forward.stop_all" => Ok(self.forward.stop_all().await),
+            "forward.stop_all" => Ok(self
+                .forward
+                .stop_all(params.get("commandId").and_then(Value::as_u64))
+                .await),
             "forward.clear_host_key_failure" => {
                 let host_id = params
                     .get("hostId")
@@ -1210,42 +1186,44 @@ impl DaemonHub {
     }
 }
 
-pub(crate) async fn serve_ipc(
+/// Wait for the socket/pipe to be bound before making the workspace available.
+pub(crate) async fn start_listener(
+    hub: Arc<DaemonHub>,
+    paths: DaemonPaths,
+    token: String,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    let (ready, started) = oneshot::channel();
+    let task = tokio::spawn(serve_ipc(hub, paths, token, shutdown_rx, ready));
+    if started.await.is_err() {
+        task.await??;
+        anyhow::bail!("本地服务未启动");
+    }
+    Ok(task)
+}
+
+#[cfg(unix)]
+async fn serve_ipc(
     hub: Arc<DaemonHub>,
     paths: DaemonPaths,
     token: String,
     mut shutdown_rx: oneshot::Receiver<()>,
-) -> Result<()> {
-    #[cfg(unix)]
-    {
-        serve_unix(hub, paths, token, &mut shutdown_rx).await
-    }
-    #[cfg(windows)]
-    {
-        serve_windows(hub, paths, token, &mut shutdown_rx).await
-    }
-}
-
-#[cfg(unix)]
-async fn serve_unix(
-    hub: Arc<DaemonHub>,
-    paths: DaemonPaths,
-    token: String,
-    shutdown_rx: &mut oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
     paths.ensure_secure_dir()?;
     let _ = std::fs::remove_file(&paths.endpoint);
-    let listener = UnixListener::bind(&paths.endpoint).context("无法绑定守护进程 Unix 套接字")?;
+    let listener = UnixListener::bind(&paths.endpoint).context("无法绑定本地服务 Unix 套接字")?;
     std::fs::set_permissions(&paths.endpoint, std::fs::Permissions::from_mode(0o600))
-        .context("无法设置守护进程套接字权限")?;
+        .context("无法设置本地服务套接字权限")?;
 
     let expected_uid = unsafe { libc::geteuid() };
+    let _ = ready.send(());
     loop {
         tokio::select! {
-            _ = &mut *shutdown_rx => break,
+            _ = &mut shutdown_rx => break,
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
@@ -1258,7 +1236,7 @@ async fn serve_unix(
                         let hub_clone = hub.clone();
                         let token_clone = token.clone();
                         tokio::spawn(async move {
-                            handle_client_stream(hub_clone, token_clone, stream).await;
+                            handle_client_stream(hub_clone, Some(token_clone), stream).await;
                         });
                     }
                     Err(err) => {
@@ -1273,11 +1251,12 @@ async fn serve_unix(
 }
 
 #[cfg(windows)]
-async fn serve_windows(
+async fn serve_ipc(
     hub: Arc<DaemonHub>,
     paths: DaemonPaths,
     token: String,
-    shutdown_rx: &mut oneshot::Receiver<()>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    ready: oneshot::Sender<()>,
 ) -> Result<()> {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
@@ -1289,14 +1268,15 @@ async fn serve_windows(
         let server = unsafe {
             opts.create_with_security_attributes_raw(&paths.endpoint, (&raw mut attrs).cast())
         }
-        .context("无法创建守护进程命名管道")?;
+        .context("无法创建本地服务命名管道")?;
         Ok(server)
     };
 
     let mut server = create_instance(true)?;
+    let _ = ready.send(());
     loop {
         tokio::select! {
-            _ = &mut *shutdown_rx => break,
+            _ = &mut shutdown_rx => break,
             connected = server.connect() => {
                 match connected {
                     Ok(()) => {
@@ -1305,7 +1285,7 @@ async fn serve_windows(
                         let hub_clone = hub.clone();
                         let token_clone = token.clone();
                         tokio::spawn(async move {
-                            handle_client_stream(hub_clone, token_clone, client).await;
+                            handle_client_stream(hub_clone, Some(token_clone), client).await;
                         });
                     }
                     Err(err) => {
@@ -1438,7 +1418,15 @@ impl CurrentUserSecurityDescriptor {
     }
 }
 
-async fn handle_client_stream<S>(hub: Arc<DaemonHub>, expected_token: String, stream: S)
+/// The UI command channel never leaves this process. External endpoints accept
+/// only authenticated MCP and an activation handshake from a second launch.
+pub(super) fn open_ui_stream(hub: Arc<DaemonHub>) -> tokio::io::DuplexStream {
+    let (ui, services) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(handle_client_stream(hub, None, services));
+    ui
+}
+
+async fn handle_client_stream<S>(hub: Arc<DaemonHub>, external_token: Option<String>, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1450,8 +1438,11 @@ where
             project_id,
         }))) => {
             if version != IPC_PROTOCOL_VERSION
-                || !constant_time_eq(&token, &expected_token)
+                || !external_token
+                    .as_ref()
+                    .is_some_and(|expected| constant_time_eq(&token, expected))
                 || !hub.workspace_ready.load(Ordering::Acquire)
+                || hub.is_shutting_down()
             {
                 return;
             }
@@ -1477,7 +1468,28 @@ where
         _ => return,
     };
     let (token, role, version) = hello;
-    if version != IPC_PROTOCOL_VERSION || !constant_time_eq(&token, &expected_token) {
+    if hub.is_shutting_down()
+        || version != IPC_PROTOCOL_VERSION
+        || external_token
+            .as_ref()
+            .is_some_and(|expected| !constant_time_eq(&token, expected))
+    {
+        return;
+    }
+
+    if external_token.is_some() {
+        if role == ClientRole::Ui {
+            hub.send_ui_action(tray_menu::ACTION_SHOW_WINDOW).await;
+        }
+        let _ = write_frame(
+            &mut writer,
+            &IpcMessage::HelloOk {
+                pid: std::process::id(),
+                version: IPC_PROTOCOL_VERSION,
+                ui_already_attached: true,
+            },
+        )
+        .await;
         return;
     }
 
@@ -1532,10 +1544,7 @@ where
                 let cancel_req = conn_cancel.clone();
                 let ui_lock_req = conn_ui_lock.clone();
                 tokio::spawn(async move {
-                    let is_ui_lifecycle = matches!(
-                        method.as_str(),
-                        "ui.attach" | "ui.set_visible" | "ui.detach_to_tray"
-                    );
+                    let is_ui_lifecycle = matches!(method.as_str(), "ui.attach" | "ui.set_visible");
                     let _ui_lifecycle = if is_ui_lifecycle {
                         Some(ui_lock_req.lock().await)
                     } else {
@@ -1618,9 +1627,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ui_callback_cleanup_covers_cancel_timeout_and_replacement() {
         let (shutdown, _) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), shutdown);
+        let hub = DaemonHub::new(shutdown);
         let (tx, mut rx) = mpsc::channel(1);
-        hub.attach_ui(1, tx, &CancellationToken::new())
+        hub.attach_ui(1, tx, &CancellationToken::new(), false)
             .await
             .unwrap();
         let callback =
@@ -1639,7 +1648,7 @@ mod tests {
         let mut pending = Box::pin(callback());
         assert!(futures_util::poll!(&mut pending).is_pending());
         let (tx2, _rx2) = mpsc::channel(1);
-        hub.attach_ui(2, tx2, &CancellationToken::new())
+        hub.attach_ui(2, tx2, &CancellationToken::new(), false)
             .await
             .unwrap();
         assert_eq!(pending.await.unwrap_err().code, "ui_unavailable");
@@ -1648,12 +1657,12 @@ mod tests {
     #[tokio::test]
     async fn broken_writer_detaches_ui_even_if_client_keeps_sending() {
         let (shutdown, _) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), shutdown);
+        let hub = DaemonHub::new(shutdown);
         let (mut client_tx, server_rx) = tokio::io::duplex(4096);
         let (server_tx, mut client_rx) = tokio::io::duplex(4096);
         let server = tokio::spawn(handle_client_stream(
             hub.clone(),
-            "test-token".into(),
+            None,
             tokio::io::join(server_rx, server_tx),
         ));
         write_frame(
@@ -1696,45 +1705,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_ipc_serves_ping_snapshot_attach_detach_and_callbacks() {
+    async fn only_the_in_process_ui_can_control_services_and_receive_callbacks() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ipc");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
+        let paths = DaemonPaths::in_directory(temp.path().join("ipc")).unwrap();
         let _lock = paths.acquire_lock().unwrap();
         let token = paths.write_auth_token().unwrap();
         let (tx, rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
-        let srv_paths = paths.clone();
-        let srv_hub = hub.clone();
-        let srv_token = token.clone();
-        let server_task = tokio::spawn(async move {
-            serve_ipc(srv_hub, srv_paths, srv_token, rx).await.unwrap();
-        });
-
-        // Give listener a brief moment to bind before connecting.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let hub = DaemonHub::new(tx);
+        let server_task = start_listener(hub.clone(), paths.clone(), token.clone(), rx)
+            .await
+            .unwrap();
 
         let wrong =
             IpcClient::connect_with(&paths.endpoint, &"0".repeat(64), ClientRole::Control).await;
         assert!(wrong.is_err());
 
-        let (ui_client, mut ui_events) =
-            IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
-                .await
-                .unwrap();
+        let (ui_client, mut ui_events) = IpcClient::connect_local(&hub, ClientRole::Ui)
+            .await
+            .unwrap();
 
         let ping = ui_client.request("daemon.ping", json!({})).await.unwrap();
         assert_eq!(ping["version"], IPC_PROTOCOL_VERSION);
 
-        ui_client.request("ui.attach", json!({})).await.unwrap();
+        ui_client
+            .request("ui.attach", json!({"trayUpdates": true}))
+            .await
+            .unwrap();
+        let Some(IpcMessage::Event { event, data }) = ui_events.recv().await else {
+            panic!("missing initial tray menu");
+        };
+        assert_eq!(event, "tray.state");
+        assert_eq!(data["items"][0]["id"], tray_menu::ACTION_HIDE_WINDOW);
         let status = ui_client.request("daemon.status", json!({})).await.unwrap();
         assert_eq!(status["uiAttached"], true);
         assert_eq!(status["uiVisible"], true);
+        let (external, _events) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+            .await
+            .unwrap();
+        assert!(external.hello_ok.ui_already_attached);
+        assert_eq!(external.hello_ok.pid, std::process::id());
+        assert!(external
+            .request("daemon.shutdown", json!({}))
+            .await
+            .is_err());
+        let Some(IpcMessage::Event { event, data }) = ui_events.recv().await else {
+            panic!("second launch did not activate the existing window");
+        };
+        assert_eq!(event, "ui.command");
+        assert_eq!(data["action"], tray_menu::ACTION_SHOW_WINDOW);
 
         // Toggle minimize-to-tray via tray action and check tray menu state + event.
         ui_client
@@ -1784,17 +1802,15 @@ mod tests {
         assert_eq!(cb_task.await.unwrap().unwrap()["approved"], true);
 
         ui_client
-            .request("ui.detach_to_tray", json!({}))
+            .request("ui.set_visible", json!({"visible": false}))
             .await
             .unwrap();
-        let detached_menu = ui_client
+        assert!(hub.state.read().await.ui_attached);
+        let hidden_menu = ui_client
             .request("tray.menu_state", json!({}))
             .await
             .unwrap();
-        assert_eq!(
-            detached_menu["items"][0]["id"],
-            tray_menu::ACTION_SHOW_WINDOW
-        );
+        assert_eq!(hidden_menu["items"][0]["id"], tray_menu::ACTION_SHOW_WINDOW);
 
         let _ = ui_client.request("daemon.shutdown", json!({})).await;
         let _ = server_task.await;
@@ -1806,26 +1822,16 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ipc_mcp");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
+        let paths = DaemonPaths::in_directory(temp.path().join("ipc_mcp")).unwrap();
         let _lock = paths.acquire_lock().unwrap();
         let token = paths.write_auth_token().unwrap();
         let (tx, rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
-        let server_task = tokio::spawn({
-            let hub = hub.clone();
-            let paths = paths.clone();
-            let token = token.clone();
-            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let hub = DaemonHub::new(tx);
+        let server_task = start_listener(hub.clone(), paths.clone(), token.clone(), rx)
+            .await
+            .unwrap();
 
-        let (client, _rx) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+        let (client, _rx) = IpcClient::connect_local(&hub, ClientRole::Ui)
             .await
             .unwrap();
         client.request("ui.attach", json!({})).await.unwrap();
@@ -2009,27 +2015,10 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_ignores_legacy_mcp_port_and_does_not_publish_tray_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ipc_mcp_cfg");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
-        let _lock = paths.acquire_lock().unwrap();
-        let token = paths.write_auth_token().unwrap();
-        let (tx, rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
-        let server_task = tokio::spawn({
-            let hub = hub.clone();
-            let paths = paths.clone();
-            let token = token.clone();
-            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
 
-        let (client, _rx) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+        let (client, _rx) = IpcClient::connect_local(&hub, ClientRole::Ui)
             .await
             .unwrap();
         client.request("ui.attach", json!({})).await.unwrap();
@@ -2068,33 +2057,14 @@ mod tests {
         assert!(!menu.to_string().to_lowercase().contains("mcp"));
 
         let _ = client.request("daemon.shutdown", json!({})).await;
-        let _ = server_task.await;
-        paths.cleanup_runtime_files();
     }
 
     #[tokio::test]
     async fn ui_detach_and_set_visible_guard_against_stale_or_non_ui_conns() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ipc_stale_ui");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
-        let _lock = paths.acquire_lock().unwrap();
-        let token = paths.write_auth_token().unwrap();
-        let (tx, rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
-        let server_task = tokio::spawn({
-            let hub = hub.clone();
-            let paths = paths.clone();
-            let token = token.clone();
-            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
 
-        let (ui1, _rx1) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+        let (ui1, _rx1) = IpcClient::connect_local(&hub, ClientRole::Ui)
             .await
             .unwrap();
         ui1.request("sync.secrets", json!({ "entries": { "startup": "ready" } }))
@@ -2112,16 +2082,15 @@ mod tests {
         assert!(hub.state.read().await.secrets.contains("startup"));
         assert_eq!(hub.state.read().await.ui_sessions[0].id, "s-old");
 
-        let (ctl, _rx_ctl) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Control)
+        let (ctl, _rx_ctl) = IpcClient::connect_local(&hub, ClientRole::Control)
             .await
             .unwrap();
         assert!(ctl
             .request("ui.set_visible", json!({ "visible": false }))
             .await
             .is_err());
-        assert!(ctl.request("ui.detach_to_tray", json!({})).await.is_err());
 
-        let (ui2, mut rx2) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+        let (ui2, mut rx2) = IpcClient::connect_local(&hub, ClientRole::Ui)
             .await
             .unwrap();
         let attached = ui2.request("ui.attach", json!({})).await.unwrap();
@@ -2178,7 +2147,7 @@ mod tests {
             .unwrap();
         assert!(!hub.state.read().await.ui_sessions[0].active);
 
-        // Start a pending callback targeting ui2, then have stale ui1 call ui.detach_to_tray and ui.set_visible.
+        // A stale UI disconnecting or hiding must not affect the current UI.
         let hub_cb = hub.clone();
         let cb_task = tokio::spawn(async move {
             hub_cb
@@ -2215,7 +2184,6 @@ mod tests {
         ui1.request("ui.set_visible", json!({ "visible": false }))
             .await
             .unwrap();
-        ui1.request("ui.detach_to_tray", json!({})).await.unwrap();
         drop(ui1);
         assert!(!cb_task.is_finished());
 
@@ -2243,7 +2211,5 @@ mod tests {
         .expect("UI remained attached after disconnect");
         assert!(hub.state.read().await.ui_sessions.is_empty());
         let _ = ctl.request("daemon.shutdown", json!({})).await;
-        let _ = server_task.await;
-        paths.cleanup_runtime_files();
     }
 }

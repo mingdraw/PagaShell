@@ -82,7 +82,7 @@ class McpCommand {
 
 enum McpAuditStatus { success, denied, error }
 
-/// 单次外部 MCP 工具调用的脱敏摘要，完整日志由守护进程滚动保存。
+/// 单次外部 MCP 工具调用的脱敏摘要，完整日志由本地服务滚动保存。
 class McpAuditEntry {
   const McpAuditEntry({
     required this.timestamp,

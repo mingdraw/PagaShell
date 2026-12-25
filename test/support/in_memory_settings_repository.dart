@@ -20,7 +20,6 @@ class InMemorySettingsRepository implements SettingsRepository {
     this.automaticUpdates = true,
     this.closeTerminalOnDisconnect = false,
     this.minimizeToTrayOnClose = false,
-    this.trayIdleExitMinutes = 5,
     this.rdpPerformanceMode,
     this.rdpHardwareAcceleration,
     this.rdpAudioPlayback,
@@ -42,7 +41,6 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool automaticUpdates;
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
-  int trayIdleExitMinutes;
   final experimental = <ExperimentalFeature, bool>{};
 
   @override
@@ -141,13 +139,6 @@ class InMemorySettingsRepository implements SettingsRepository {
   @override
   Future<void> saveMinimizeToTrayOnClose(bool enabled) async =>
       minimizeToTrayOnClose = enabled;
-
-  @override
-  Future<int> readTrayIdleExitMinutes() async => trayIdleExitMinutes;
-
-  @override
-  Future<void> saveTrayIdleExitMinutes(int minutes) async =>
-      trayIdleExitMinutes = minutes < 0 ? -1 : minutes;
 
   @override
   Future<bool?> readRdpPerformanceMode() async => rdpPerformanceMode;

@@ -29,6 +29,7 @@ import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/fake_system_tray.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_daemon_client.dart';
 import '../support/in_memory_settings_repository.dart';
@@ -87,7 +88,7 @@ void main() {
   tearDown(Get.reset);
 
   group('DaemonSyncService & DaemonSystemTray', () {
-    test('syncs service and gateway secrets and MCP permissions, attaches after ready, handles tray events, detaches and shuts down', () async {
+    test('syncs service and gateway secrets and MCP permissions and stays connected when hidden', () async {
       Get.reset();
       final secretStore = InMemorySecretStore();
       final knownHosts = _MemoryKnownHosts();
@@ -336,16 +337,13 @@ void main() {
         isTrue,
       );
 
-      // detachToTray flushes, requests ui.detach_to_tray, and disconnects.
-      expect(await sync.detachToTray(), isTrue);
+      expect(daemon.connected, isTrue);
       expect(
-        daemon.requests.any((r) => r.method == 'ui.detach_to_tray'),
+        daemon.requests
+            .singleWhere((r) => r.method == 'ui.attach')
+            .params['trayUpdates'],
         isTrue,
       );
-      expect(daemon.connected, isFalse);
-
-      // Reconnect for shutdownDaemonForExit test.
-      await daemon.connect();
       await sync.shutdownDaemonForExit();
       expect(daemon.requests.any((r) => r.method == 'daemon.shutdown'), isTrue);
       expect(daemon.connected, isFalse);
@@ -444,14 +442,94 @@ void main() {
       await daemon.dispose();
     });
 
+    test('tray is usable before the initial workspace sync finishes', () async {
+      final daemon = InMemoryDaemonClient(
+        onRequest: (method, _) async => {
+          'tooltip': 'PagaShell',
+          'items': [
+            {'id': 'window.show', 'label': '打开'},
+            {'id': 'app.quit', 'label': '退出'},
+          ],
+        },
+      );
+      await daemon.connect();
+      final native = FakeSystemTray();
+      final tray = DaemonSystemTray(daemon, native);
+      final actions = <String>[];
+      tray.setEventHandler(onMenuItemSelected: actions.add);
+      await tray.initialize();
+      await Future<void>.delayed(Duration.zero);
+      expect(native.latestState?.items.last.id, 'app.quit');
+      native.emitMenuItemSelected('app.quit');
+      expect(actions, ['app.quit']);
+      expect(daemon.requests.single.method, 'tray.menu_state');
+      await tray.dispose();
+      await daemon.dispose();
+    });
+
+    test(
+      'an early hide survives attach and late menu replies are ignored',
+      () async {
+        final menu = Completer<Map<String, dynamic>>();
+        final daemon = InMemoryDaemonClient(
+          onRequest: (method, _) async {
+            if (method == 'tray.menu_state') return menu.future;
+            return const {};
+          },
+        );
+        await daemon.connect();
+        final native = FakeSystemTray();
+        final tray = DaemonSystemTray(daemon, native);
+        await tray.initialize();
+        await tray.setBackgroundMode(true);
+        daemon.emitEvent('tray.state', {
+          'tooltip': 'Live',
+          'items': <Object>[],
+        });
+        await Future<void>.delayed(Duration.zero);
+        menu.complete({'tooltip': 'Old', 'items': <Object>[]});
+        await Future<void>.delayed(Duration.zero);
+        expect(native.latestState?.tooltip, 'Live');
+        expect(
+          daemon.requests
+              .where((r) => r.method == 'ui.set_visible')
+              .map((r) => r.params['visible']),
+          [false, false],
+        );
+        await tray.dispose();
+        await daemon.dispose();
+      },
+    );
+
     test('DaemonSystemTray buffers early commands until handler is wired and initialize runs', () async {
       final daemon = InMemoryDaemonClient();
       await daemon.ensureStarted();
       await daemon.connect();
 
-      final tray = DaemonSystemTray(daemon);
+      final native = FakeSystemTray();
+      final tray = DaemonSystemTray(daemon, native);
       await tray.initialize();
+      expect(native.initialized, isTrue);
 
+      daemon.emitEvent('tray.state', {
+        'tooltip': 'PagaShell',
+        'hasActiveServices': true,
+        'items': [
+          {
+            'kind': 'submenu',
+            'label': '映射',
+            'children': [
+              {
+                'kind': 'checkbox',
+                'id': 'forward.global.service:h1',
+                'checked': true,
+              },
+            ],
+          },
+          {'kind': 'separator', 'enabled': false},
+          {'kind': 'normal', 'id': 'app.quit', 'label': '退出'},
+        ],
+      });
       daemon.emitEvent('ui.focus');
       daemon.emitEvent('ui.command', {'action': 'action.settings'});
       await Future<void>.delayed(Duration.zero);
@@ -459,43 +537,78 @@ void main() {
       final received = <String>[];
       tray.setEventHandler(onMenuItemSelected: received.add);
       expect(received, ['window.show', 'action.settings']);
+      final state = native.latestState!;
+      expect(state.hasActiveServices, isTrue);
+      expect(state.items.first.kind, SystemTrayMenuItemKind.submenu);
+      expect(state.items.first.children.single.checked, isTrue);
+      expect(state.items[1].enabled, isFalse);
+      await tray.setBackgroundMode(true);
+      expect(native.backgroundModes, [true]);
+      native.emitMenuItemSelected('app.quit');
+      expect(received.last, 'app.quit');
+      expect(daemon.requests.any((r) => r.method == 'tray.action'), isFalse);
 
       await tray.dispose();
+      expect(native.disposed, isTrue);
       // Dispose does not close or disconnect DaemonClient.
       expect(daemon.connected, isTrue);
       await daemon.dispose();
     });
 
-    test('detachToTray and shutdownDaemonForExit tolerate disconnect failures and stalls', () async {
-      for (final hang in [false, true]) {
-        Get.reset();
-        final daemon = _ThrowingDisconnectDaemonClient(hang: hang);
-        await daemon.ensureStarted();
-        await daemon.connect();
-
-        InMemoryBinding(
-          settingsRepository: InMemorySettingsRepository(),
-          daemon: daemon,
-        ).dependencies();
-
-        final sync = Get.find<DaemonSyncService>();
-        await sync.ready;
-
-        expect(await sync.detachToTray(), isTrue);
-        expect(
-          daemon.requests.any((r) => r.method == 'ui.detach_to_tray'),
-          isTrue,
-        );
-        expect(daemon.disconnectCalls, 1);
-
-        await daemon.connect();
-        await sync.shutdownDaemonForExit();
-        expect(
-          daemon.requests.any((r) => r.method == 'daemon.shutdown'),
-          isTrue,
-        );
-        expect(daemon.disconnectCalls, 2);
-      }
+    test('shutdown discards queued workspace and session updates', () async {
+      final shutdown = Completer<Map<String, dynamic>>();
+      final daemon = InMemoryDaemonClient(
+        onRequest: (method, _) async {
+          if (method == 'daemon.shutdown') return shutdown.future;
+          return const {};
+        },
+      );
+      await daemon.connect();
+      InMemoryBinding(daemon: daemon).dependencies();
+      final sync = Get.find<DaemonSyncService>();
+      await sync.ready;
+      await sync.markUiReady();
+      final snapshot = sync.syncSnapshotNow();
+      final exiting = sync.shutdownDaemonForExit();
+      await snapshot;
+      await sync.syncUiSessionsNow();
+      shutdown.complete(const {});
+      await exiting;
+      final methods = daemon.requests.map((r) => r.method).toList();
+      expect(methods, contains('daemon.shutdown'));
+      expect(
+        methods
+            .skip(methods.indexOf('daemon.shutdown') + 1)
+            .where((method) => method.startsWith('sync.')),
+        isEmpty,
+      );
     });
+
+    test(
+      'shutdownDaemonForExit tolerates disconnect failures and stalls',
+      () async {
+        for (final hang in [false, true]) {
+          Get.reset();
+          final daemon = _ThrowingDisconnectDaemonClient(hang: hang);
+          await daemon.ensureStarted();
+          await daemon.connect();
+
+          InMemoryBinding(
+            settingsRepository: InMemorySettingsRepository(),
+            daemon: daemon,
+          ).dependencies();
+
+          final sync = Get.find<DaemonSyncService>();
+          await sync.ready;
+
+          await sync.shutdownDaemonForExit();
+          expect(
+            daemon.requests.any((r) => r.method == 'daemon.shutdown'),
+            isTrue,
+          );
+          expect(daemon.disconnectCalls, 1);
+        }
+      },
+    );
   });
 }

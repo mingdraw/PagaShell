@@ -1,4 +1,4 @@
-// Opt-in real daemon benchmark. See docs/performance.md for the isolated launch.
+// Opt-in in-process service benchmark. See docs/performance.md for the isolated launch.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -118,16 +118,6 @@ class _Client extends RustDaemonClient {
   }
 }
 
-Future<void> _until(bool Function() ready) async {
-  final watch = Stopwatch()..start();
-  while (!ready()) {
-    if (watch.elapsed > const Duration(seconds: 8)) {
-      fail('daemon did not acknowledge change');
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 2));
-  }
-}
-
 void _report(String name, List<int> samples) {
   samples.sort();
   // ignore: avoid_print
@@ -173,7 +163,7 @@ Future<void> _measureMcp(String app, int count) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  test('independent daemon with synthetic host, trust and session data', () async {
+  test('in-process services with synthetic host, trust and session data', () async {
     final env = Platform.environment;
     final dir = Directory(env['PAGASHELL_DAEMON_DIR']!);
     expect(dir.isAbsolute && dir.listSync().isEmpty, isTrue);
@@ -185,9 +175,6 @@ void main() {
         env['PAGASHELL_TEST_NATIVE_LIBRARY']!,
       ),
     );
-    final child = await Process.start(app, ['--pagashell-daemon']);
-    unawaited(child.stdout.drain<void>());
-    unawaited(child.stderr.drain<void>());
     final client = _Client();
     var connected = false;
     addTearDown(() async {
@@ -202,18 +189,11 @@ void main() {
       }
       Get.reset();
       await client.dispose();
-      await child.exitCode.timeout(
-        const Duration(seconds: 2),
-        onTimeout: () {
-          child.kill();
-          return child.exitCode;
-        },
-      );
       RustLib.dispose();
     });
-    await _until(() => File('${dir.path}/d.sock').existsSync());
+    expect(await client.ensureStarted(), pid);
     final info = await client.connect();
-    expect(info.pid, child.pid);
+    expect(info.pid, pid);
     connected = true;
     final records = List.generate(
       count,

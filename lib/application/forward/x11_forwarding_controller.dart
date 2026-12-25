@@ -81,7 +81,7 @@ class X11ForwardingController extends GetxController {
     daemonRuntimes,
   ], (_) => refresh());
 
-  /// 只把用户配置传回守护进程，避免运行时事件触发下一轮配置同步。
+  /// 只把用户配置传回本地服务，避免运行时事件触发下一轮配置同步。
   Worker watchServiceIds(void Function() refresh) =>
       ever(_ids, (_) => refresh());
 
@@ -221,7 +221,7 @@ class X11ForwardingController extends GetxController {
           });
           if (!isClosed) _applyDaemonState(status);
         } on Object {
-          // 守护进程未连接时不阻断本地配置保存。
+          // 本地服务未连接时不阻断本地配置保存。
         }
       }
     });

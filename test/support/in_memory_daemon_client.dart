@@ -65,7 +65,7 @@ class InMemoryDaemonClient implements DaemonClient {
     Map<String, dynamic> params = const {},
   ]) async {
     if (!connected) {
-      throw const DaemonException('daemon_disconnected', '尚未连接守护进程');
+      throw const DaemonException('daemon_disconnected', '尚未连接本地服务');
     }
     final snapshot = Map<String, dynamic>.from(params);
     requests.add((method: method, params: snapshot));

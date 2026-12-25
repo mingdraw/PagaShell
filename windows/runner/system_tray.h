@@ -7,7 +7,6 @@
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,10 +26,6 @@ class WindowsSystemTray {
   WindowsSystemTray(
       HWND hwnd,
       flutter::MethodChannel<flutter::EncodableValue>* channel);
-  WindowsSystemTray(
-      HWND hwnd,
-      std::function<void()> on_icon_activated,
-      std::function<void(const std::string&)> on_menu_item_selected);
   ~WindowsSystemTray();
 
   WindowsSystemTray(const WindowsSystemTray&) = delete;
@@ -62,8 +57,6 @@ class WindowsSystemTray {
 
   HWND hwnd_ = nullptr;
   flutter::MethodChannel<flutter::EncodableValue>* channel_ = nullptr;
-  std::function<void()> on_icon_activated_;
-  std::function<void(const std::string&)> on_menu_item_selected_;
   NOTIFYICONDATAW nid_{};
   HICON icon_ = nullptr;
   bool owns_icon_ = false;

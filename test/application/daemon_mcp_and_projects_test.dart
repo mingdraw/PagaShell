@@ -234,7 +234,7 @@ void main() {
       await daemon.dispose();
     });
 
-    test('交互终端转发保留只读拒绝和执行错误，统计只计守护进程回传的一条审计', () async {
+    test('交互终端转发保留只读拒绝和执行错误，统计只计本地服务回传的一条审计', () async {
       await setUpDeps(remoteCodeEnabled: true);
       final daemon = InMemoryDaemonClient();
       addTearDown(daemon.dispose);

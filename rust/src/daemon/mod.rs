@@ -1,4 +1,4 @@
-//! Standalone Rust background daemon modules and native tray C ABI exports.
+//! Background services hosted by the desktop application's Rust runtime.
 pub(crate) mod forward;
 pub(crate) mod ipc_client;
 pub(crate) mod ipc_server;
@@ -15,8 +15,8 @@ pub(crate) mod protocol;
 pub(crate) mod proxy;
 pub(crate) mod proxy_os;
 pub(crate) mod proxy_tun;
+pub(crate) mod runtime;
 pub(crate) mod ssh_connect;
 pub(crate) mod state;
-pub(crate) mod tray_bridge;
 pub(crate) mod tray_menu;
 pub(crate) mod x11;

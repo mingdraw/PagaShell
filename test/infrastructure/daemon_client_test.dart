@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show pid;
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -243,33 +244,30 @@ void main() {
     );
 
     test(
-      'startAndConnectInBackground gates requests until connected',
+      'launch waits for in-process services before attaching the window',
       () async {
         const closeSentinel = Object();
         final receivePort = ReceivePort();
         addTearDown(receivePort.close);
         final startedGate = Completer<void>();
-        var requestCalls = 0;
+        var connectCalls = 0;
 
         final client = RustDaemonClient(
           ensureStartedFn: () async {
             await startedGate.future;
-            return 9002;
+            return pid;
           },
           connectStreamFn: () {
+            connectCalls++;
             receivePort.sendPort.send(
               jsonEncode({
                 'type': 'hello_ok',
-                'pid': 9002,
+                'pid': pid,
                 'version': 1,
                 'ui_already_attached': false,
               }),
             );
             return buildFrbLikeStream(receivePort, closeSentinel);
-          },
-          requestFn: ({required method, required paramsJson}) async {
-            requestCalls++;
-            return jsonEncode({'ok': true, 'method': method});
           },
           disconnectFn: () async {
             receivePort.sendPort.send(closeSentinel);
@@ -277,43 +275,41 @@ void main() {
         );
         addTearDown(client.dispose);
 
-        client.startAndConnectInBackground();
-        final replyFuture = client.request('ui.attach');
-        await Future<void>.delayed(Duration.zero);
-        expect(requestCalls, 0);
-
-        startedGate.complete();
-        final reply = await replyFuture;
-        expect(requestCalls, 1);
-        expect(reply['method'], 'ui.attach');
-      },
-    );
-
-    test(
-      'disconnect during startAndConnectInBackground aborts before connecting',
-      () async {
-        final startedGate = Completer<void>();
-        var connectCalls = 0;
-        final client = RustDaemonClient(
-          ensureStartedFn: () async {
-            await startedGate.future;
-            return 9003;
-          },
-          connectStreamFn: () {
-            connectCalls++;
-            return const Stream<String>.empty();
-          },
-          disconnectFn: () async {},
-        );
-        addTearDown(client.dispose);
-
-        client.startAndConnectInBackground();
-        await client.disconnect();
-        startedGate.complete();
+        final launch = client.connectForLaunch();
         await Future<void>.delayed(Duration.zero);
         expect(connectCalls, 0);
+
+        startedGate.complete();
+        expect(await launch, isTrue);
+        expect(connectCalls, 1);
       },
     );
+
+    test('disconnect during launch aborts before connecting', () async {
+      final startedGate = Completer<void>();
+      var connectCalls = 0;
+      final client = RustDaemonClient(
+        ensureStartedFn: () async {
+          await startedGate.future;
+          return pid;
+        },
+        connectStreamFn: () {
+          connectCalls++;
+          return const Stream<String>.empty();
+        },
+        disconnectFn: () async {},
+      );
+      addTearDown(client.dispose);
+
+      final launch = expectLater(
+        client.connectForLaunch(),
+        throwsA(isA<DaemonException>()),
+      );
+      await client.disconnect();
+      startedGate.complete();
+      await launch;
+      expect(connectCalls, 0);
+    });
 
     test('concurrent connect shares a handshake and waits for the previous disconnect', () async {
       final streams = <StreamController<String>>[];
@@ -402,70 +398,49 @@ void main() {
       },
     );
 
-    test('dispose during onAlreadyAttached does not deadlock and rejects subsequent calls', () async {
-      const closeSentinel = Object();
-      final receivePort = ReceivePort();
-      addTearDown(receivePort.close);
-      final callbackDone = Completer<void>();
+    test(
+      'a second launch only activates the owner and never attaches to it',
+      () async {
+        final client = RustDaemonClient(
+          ensureStartedFn: () async => pid + 1,
+          connectStreamFn: () => fail('must not open a service connection'),
+          disconnectFn: () async {},
+        );
+        expect(await client.connectForLaunch(), isFalse);
+        await client.dispose().timeout(const Duration(milliseconds: 500));
 
-      final client = RustDaemonClient(
-        ensureStartedFn: () async => 9004,
-        connectStreamFn: () {
-          receivePort.sendPort.send(
-            jsonEncode({
-              'type': 'hello_ok',
-              'pid': 9004,
-              'version': 1,
-              'ui_already_attached': true,
-            }),
-          );
-          return buildFrbLikeStream(receivePort, closeSentinel);
-        },
-        disconnectFn: () async {
-          receivePort.sendPort.send(closeSentinel);
-        },
-      );
-      addTearDown(client.dispose);
-
-      client.startAndConnectInBackground(
-        onAlreadyAttached: () async {
-          await client.dispose();
-          if (!callbackDone.isCompleted) callbackDone.complete();
-        },
-      );
-      await callbackDone.future.timeout(const Duration(milliseconds: 500));
-
-      expect(await client.tryConnectExisting(), isNull);
-      await expectLater(
-        client.connect(),
-        throwsA(
-          isA<DaemonException>().having(
-            (e) => e.code,
-            'code',
-            'daemon_disconnected',
+        expect(await client.tryConnectExisting(), isNull);
+        await expectLater(
+          client.connect(),
+          throwsA(
+            isA<DaemonException>().having(
+              (e) => e.code,
+              'code',
+              'daemon_disconnected',
+            ),
           ),
-        ),
-      );
-      await expectLater(
-        client.request('ui.attach'),
-        throwsA(
-          isA<DaemonException>().having(
-            (e) => e.code,
-            'code',
-            'daemon_disconnected',
+        );
+        await expectLater(
+          client.request('ui.attach'),
+          throwsA(
+            isA<DaemonException>().having(
+              (e) => e.code,
+              'code',
+              'daemon_disconnected',
+            ),
           ),
-        ),
-      );
-      await expectLater(
-        client.replyCallback(1, result: const {'ok': true}),
-        throwsA(
-          isA<DaemonException>().having(
-            (e) => e.code,
-            'code',
-            'daemon_disconnected',
+        );
+        await expectLater(
+          client.replyCallback(1, result: const {'ok': true}),
+          throwsA(
+            isA<DaemonException>().having(
+              (e) => e.code,
+              'code',
+              'daemon_disconnected',
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
   });
 }

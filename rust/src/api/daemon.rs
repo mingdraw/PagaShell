@@ -1,4 +1,4 @@
-//! FRB bridge allowing the Flutter UI isolate to communicate with the local Rust daemon.
+//! FRB bridge to the desktop application's in-process Rust services.
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -14,13 +14,11 @@ use tokio::sync::Mutex;
 use crate::{
     daemon::{
         ipc_client::IpcClient,
-        paths::{spawn_detached_self, DaemonPaths},
         protocol::{ClientRole, IpcError, IpcMessage, MAX_IPC_FRAME_BYTES},
+        runtime,
     },
     frb_generated::StreamSink,
 };
-
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct ActiveClientEntry {
     seq: u64,
@@ -34,20 +32,7 @@ static ACTIVE_CLIENT: ActiveClientSlot = LazyLock::new(|| Mutex::new(None));
 static CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub async fn daemon_ensure_started() -> Result<u32> {
-    if let Ok(pid) = ping_existing().await {
-        return Ok(pid);
-    }
-    spawn_detached_self("--pagashell-daemon", "PagaShell 后台守护进程")?;
-    let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
-    loop {
-        if let Ok(pid) = ping_existing().await {
-            return Ok(pid);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("后台守护进程启动超时");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    runtime::ensure_started().await
 }
 
 pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
@@ -56,7 +41,9 @@ pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
     let seq = CLIENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     // FRB returns the stream to Dart and does not await the setup future.
     // Report a failed cold-start probe to the listener that handles reconnects.
-    let (client, mut incoming) = match IpcClient::connect_default(ClientRole::Ui).await {
+    let connection =
+        async { IpcClient::connect_local(&runtime::hub().await?, ClientRole::Ui).await };
+    let (client, mut incoming) = match connection.await {
         Ok(connection) => connection,
         Err(error) => {
             let _ = events.add_error(error);
@@ -118,7 +105,7 @@ pub async fn daemon_request(method: String, params_json: String) -> Result<Strin
         .await
         .as_ref()
         .map(|entry| entry.client.clone())
-        .context("daemon_disconnected:尚未连接后台守护进程")?;
+        .context("daemon_disconnected:尚未连接本地服务")?;
     if params_json.len() > MAX_IPC_FRAME_BYTES || method.len() > MAX_IPC_FRAME_BYTES {
         bail!("frame_too_large:IPC 请求超出大小限制");
     }
@@ -149,6 +136,9 @@ pub async fn daemon_request(method: String, params_json: String) -> Result<Strin
     let result = client
         .request_with_timeout(&method, params, timeout)
         .await?;
+    if method == "daemon.shutdown" {
+        runtime::finish_shutdown().await;
+    }
     serde_json::to_string(&result).context("序列化 IPC 响应失败")
 }
 
@@ -163,7 +153,7 @@ pub async fn daemon_reply_callback(
         .await
         .as_ref()
         .map(|entry| entry.client.clone())
-        .context("daemon_disconnected:尚未连接后台守护进程")?;
+        .context("daemon_disconnected:尚未连接本地服务")?;
     let result = match result_json {
         Some(raw) if !raw.trim().is_empty() => {
             Some(serde_json::from_str(&raw).context("无效的回调响应 JSON")?)
@@ -183,12 +173,4 @@ pub async fn daemon_disconnect() -> Result<()> {
         entry.forward_abort.abort();
     }
     Ok(())
-}
-
-async fn ping_existing() -> Result<u32> {
-    let paths = DaemonPaths::resolve()?;
-    let token = paths.read_auth_token()?;
-    let (client, _rx) =
-        IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Control).await?;
-    Ok(client.hello_ok.pid)
 }

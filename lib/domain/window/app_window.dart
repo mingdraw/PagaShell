@@ -48,6 +48,5 @@ abstract interface class AppWindow {
   Future<void> hide();
 
   Future<void> close();
-  Future<void> exitToTray();
   Future<void> destroy();
 }

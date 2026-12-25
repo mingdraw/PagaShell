@@ -2,7 +2,6 @@
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
-#include <glib-unix.h>
 #include <glib.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -13,13 +12,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -245,38 +240,7 @@ bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
   return g_strstr_len(lower, -1, needle) != nullptr;
 }
 
-bool ShouldUseDarkTrayIconFromPortal(GDBusConnection* connection) {
-  if (!connection) return false;
-  GError* error = nullptr;
-  GVariant* reply = g_dbus_connection_call_sync(
-      connection, "org.freedesktop.portal.Desktop",
-      "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings",
-      "Read", g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
-      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 200, nullptr, &error);
-  if (error) {
-    g_error_free(error);
-  }
-  if (!reply) return false;
-  GVariant* outer = nullptr;
-  g_variant_get(reply, "(v)", &outer);
-  g_variant_unref(reply);
-  if (!outer) return false;
-  guint32 scheme = 0;
-  if (g_variant_is_of_type(outer, G_VARIANT_TYPE_VARIANT)) {
-    GVariant* inner = g_variant_get_variant(outer);
-    if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
-      scheme = g_variant_get_uint32(inner);
-    }
-    if (inner) g_variant_unref(inner);
-  } else if (g_variant_is_of_type(outer, G_VARIANT_TYPE_UINT32)) {
-    scheme = g_variant_get_uint32(outer);
-  }
-  g_variant_unref(outer);
-  // 1 == prefer dark -> light tray icon (return false); otherwise dark icon (true).
-  return scheme != 1;
-}
-
-bool ShouldUseDarkTrayIcon(bool daemon_mode, GDBusConnection* connection) {
+bool ShouldUseDarkTrayIcon() {
   const gchar* desktop = g_getenv("XDG_CURRENT_DESKTOP");
   if (desktop && (ContainsCaseInsensitive(desktop, "gnome") ||
                   ContainsCaseInsensitive(desktop, "ubuntu") ||
@@ -284,9 +248,6 @@ bool ShouldUseDarkTrayIcon(bool daemon_mode, GDBusConnection* connection) {
                   ContainsCaseInsensitive(desktop, "sway") ||
                   ContainsCaseInsensitive(desktop, "i3"))) {
     return false;
-  }
-  if (daemon_mode) {
-    return ShouldUseDarkTrayIconFromPortal(connection);
   }
   GtkSettings* settings = gtk_settings_get_default();
   if (!settings) return false;
@@ -300,8 +261,7 @@ bool ShouldUseDarkTrayIcon(bool daemon_mode, GDBusConnection* connection) {
   return true;
 }
 
-bool IsX11Display(bool daemon_mode) {
-  if (daemon_mode) return false;
+bool IsX11Display() {
 #ifdef GDK_WINDOWING_X11
   GdkDisplay* display = gdk_display_get_default();
   return display != nullptr && GDK_IS_X11_DISPLAY(display);
@@ -322,14 +282,7 @@ void AssignDbusIds(std::vector<MenuItem>* items, gint32* next_id) {
 class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
  public:
   explicit LinuxSystemTray(FlMethodChannel* channel)
-      : channel_(channel), daemon_mode_(false), tooltip_("PagaShell") {}
-
-  LinuxSystemTray(std::function<void()> on_icon_activated,
-                  std::function<void(const std::string&)> on_menu_item_selected)
-      : daemon_mode_(true),
-        on_icon_activated_(std::move(on_icon_activated)),
-        on_menu_item_selected_(std::move(on_menu_item_selected)),
-        tooltip_("PagaShell") {}
+      : channel_(channel), tooltip_("PagaShell") {}
 
   ~LinuxSystemTray() { Dispose(); }
 
@@ -437,22 +390,12 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
     items_.clear();
     node_by_id_.clear();
     channel_ = nullptr;
-    on_icon_activated_ = nullptr;
-    on_menu_item_selected_ = nullptr;
   }
 
  private:
   void Initialize() {
     if (disposed_ || initialized_) return;
     initialized_ = true;
-    if (daemon_mode_) {
-      const bool sni_ok = InitSniDbus();
-      LoadIcons();
-      if (!sni_ok) {
-        EnsureFallbackIcon();
-      }
-      return;
-    }
     LoadIcons();
     WatchThemeChanges();
     if (!InitSniDbus()) {
@@ -469,7 +412,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
 
   void LoadIcons() {
     ClearIcons();
-    using_dark_icon_ = ShouldUseDarkTrayIcon(daemon_mode_, connection_);
+    using_dark_icon_ = ShouldUseDarkTrayIcon();
     const std::string prefix = std::string("tray_icon_") +
                                (using_dark_icon_ ? "dark" : "light") +
                                (has_active_services_ ? "_active_" : "_");
@@ -493,7 +436,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
   }
 
   void WatchThemeChanges() {
-    if (daemon_mode_ || settings_) return;
+    if (settings_) return;
     GtkSettings* settings = gtk_settings_get_default();
     if (!settings) return;
     settings_ = GTK_SETTINGS(g_object_ref(settings));
@@ -508,8 +451,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
   static void OnThemeSettingChanged(GObject*, GParamSpec*, gpointer data) {
     auto* self = static_cast<LinuxSystemTray*>(data);
     if (!self || self->disposed_) return;
-    if (ShouldUseDarkTrayIcon(self->daemon_mode_, self->connection_) ==
-            self->using_dark_icon_ &&
+    if (ShouldUseDarkTrayIcon() == self->using_dark_icon_ &&
         !self->icon_pixbufs_.empty()) {
       return;
     }
@@ -749,10 +691,6 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
 
   void EmitIconActivated() {
     if (disposed_) return;
-    if (on_icon_activated_) {
-      on_icon_activated_();
-      return;
-    }
     if (!channel_) return;
     fl_method_channel_invoke_method(channel_, "onIconActivated", nullptr,
                                     nullptr, nullptr, nullptr);
@@ -760,10 +698,6 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
 
   void EmitMenuItemSelected(const std::string& action_id) {
     if (disposed_ || action_id.empty()) return;
-    if (on_menu_item_selected_) {
-      on_menu_item_selected_(action_id);
-      return;
-    }
     if (!channel_) return;
     g_autoptr(FlValue) args = fl_value_new_map();
     fl_value_set_string_take(args, "id",
@@ -790,9 +724,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
     }
     if (g_strcmp0(method_name, "ContextMenu") == 0) {
       g_dbus_method_invocation_return_value(invocation, nullptr);
-      if (!self->daemon_mode_) {
-        self->ShowGtkPopupMenu(0, gtk_get_current_event_time());
-      }
+      self->ShowGtkPopupMenu(0, gtk_get_current_event_time());
       return;
     }
     if (g_strcmp0(method_name, "SecondaryActivate") == 0 ||
@@ -1128,7 +1060,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
   // Fallback X11 tray icon for desktop environments without StatusNotifierWatcher.
   void EnsureFallbackIcon() {
     if (disposed_ || sni_registered_ || fallback_icon_ ||
-        !IsX11Display(daemon_mode_)) {
+        !IsX11Display()) {
       return;
     }
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -1240,7 +1172,7 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
   }
 
   void ShowGtkPopupMenu(guint button, guint32 activate_time) {
-    if (disposed_ || items_.empty() || !IsX11Display(daemon_mode_)) return;
+    if (disposed_ || items_.empty() || !IsX11Display()) return;
     ClosePopupMenu();
     popup_menu_ = BuildGtkMenu(items_);
     g_object_ref_sink(popup_menu_);
@@ -1251,9 +1183,6 @@ class LinuxSystemTray : public std::enable_shared_from_this<LinuxSystemTray> {
   }
 
   FlMethodChannel* channel_ = nullptr;
-  bool daemon_mode_ = false;
-  std::function<void()> on_icon_activated_;
-  std::function<void(const std::string&)> on_menu_item_selected_;
   std::string tooltip_;
   std::vector<MenuItem> items_;
   std::unordered_map<gint32, const MenuItem*> node_by_id_;
@@ -1332,318 +1261,4 @@ void RegisterSystemTray(FlView* view, GtkWindow* window) {
                           new std::weak_ptr<LinuxSystemTray>(tray),
                           FreeWeakTray, static_cast<GConnectFlags>(0));
   }
-}
-
-extern "C" {
-struct PagaTrayItemC {
-  int32_t parent_index;
-  const char* id;
-  const char* label;
-  uint8_t kind;
-  bool enabled;
-  bool checked;
-};
-
-struct PagaTrayStateC {
-  const char* tooltip;
-  bool has_active_services;
-  const PagaTrayItemC* items;
-  size_t item_count;
-};
-
-struct PagaDaemonCallbacksC {
-  void* ctx;
-  void (*update_tray)(void*, const PagaTrayStateC*);
-  void (*set_background_mode)(void*, bool);
-  bool (*copy_text)(void*, const char*);
-  void (*exit_loop)(void*);
-};
-
-void* pagashell_daemon_start(const PagaDaemonCallbacksC* callbacks);
-void pagashell_daemon_stop(void* handle);
-void pagashell_daemon_tray_activated(void* handle);
-void pagashell_daemon_tray_menu_selected(void* handle, const char* action_id);
-void pagashell_daemon_request_quit(void* handle);
-}  // extern "C"
-
-namespace {
-struct PendingLinuxTrayUpdate {
-  std::string tooltip;
-  bool has_active_services = false;
-  std::vector<MenuItem> items;
-};
-
-struct PendingCopyRequest {
-  explicit PendingCopyRequest(const char* value) : text(value) {}
-
-  void Complete(bool copied) {
-    {
-      std::lock_guard<std::mutex> lock(mu);
-      if (done) return;
-      done = true;
-      ok = copied;
-    }
-    cv.notify_one();
-  }
-
-  bool Wait() {
-    std::unique_lock<std::mutex> lock(mu);
-    if (!cv.wait_for(lock, std::chrono::seconds(2), [this] { return done; })) {
-      done = true;
-    }
-    return ok;
-  }
-
-  std::mutex mu;
-  std::condition_variable cv;
-  bool done = false;
-  bool ok = false;
-  const std::string text;
-};
-
-struct LinuxDaemonHost : public std::enable_shared_from_this<LinuxDaemonHost> {
-  GMainLoop* loop = nullptr;
-  void* daemon = nullptr;
-  std::shared_ptr<LinuxSystemTray> tray;
-  std::mutex mu;
-  bool has_pending = false;
-  PendingLinuxTrayUpdate pending;
-  bool update_scheduled = false;
-  std::vector<std::shared_ptr<PendingCopyRequest>> pending_copies;
-  bool alive = true;
-};
-
-bool CopyTextOnMainThread(const char* text) {
-  if (!text) return false;
-  if (!gtk_init_check(nullptr, nullptr)) return false;
-  if (!gdk_display_get_default()) return false;
-  GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-  if (!clipboard) return false;
-  gtk_clipboard_set_text(clipboard, text, -1);
-  return true;
-}
-
-std::vector<MenuItem> ConvertLinuxTrayItems(const PagaTrayItemC* items,
-                                            size_t count) {
-  if (!items || count == 0) return {};
-  struct Node {
-    MenuItem item;
-    int32_t parent_index = -1;
-    std::vector<size_t> child_indices;
-  };
-  std::vector<Node> nodes;
-  nodes.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    Node node;
-    node.item.action_id =
-        items[i].id ? std::string(items[i].id) : std::string();
-    node.item.label =
-        items[i].label ? std::string(items[i].label) : std::string();
-    switch (items[i].kind) {
-      case 1: node.item.kind = "checkbox"; break;
-      case 2: node.item.kind = "separator"; break;
-      case 3: node.item.kind = "submenu"; break;
-      default: node.item.kind = "normal"; break;
-    }
-    node.item.enabled = items[i].enabled;
-    node.item.checked = items[i].checked;
-    node.parent_index = items[i].parent_index;
-    nodes.push_back(std::move(node));
-  }
-  std::vector<size_t> roots;
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    const int32_t p = nodes[i].parent_index;
-    if (p >= 0 && static_cast<size_t>(p) < i) {
-      nodes[static_cast<size_t>(p)].child_indices.push_back(i);
-    } else {
-      roots.push_back(i);
-    }
-  }
-  auto build = [&](auto& self, size_t idx) -> MenuItem {
-    MenuItem out = nodes[idx].item;
-    out.children.reserve(nodes[idx].child_indices.size());
-    for (size_t child_idx : nodes[idx].child_indices) {
-      out.children.push_back(self(self, child_idx));
-    }
-    return out;
-  };
-  std::vector<MenuItem> result;
-  result.reserve(roots.size());
-  for (size_t idx : roots) {
-    result.push_back(build(build, idx));
-  }
-  return result;
-}
-}  // namespace
-
-int RunLinuxDaemonTray() {
-  auto host = std::make_shared<LinuxDaemonHost>();
-  host->loop = g_main_loop_new(nullptr, FALSE);
-  std::weak_ptr<LinuxDaemonHost> weak_host = host;
-
-  host->tray = std::make_shared<LinuxSystemTray>(
-      [weak_host]() {
-        auto h = weak_host.lock();
-        if (h && h->daemon) {
-          pagashell_daemon_tray_activated(h->daemon);
-        }
-      },
-      [weak_host](const std::string& id) {
-        auto h = weak_host.lock();
-        if (h && h->daemon) {
-          pagashell_daemon_tray_menu_selected(h->daemon, id.c_str());
-        }
-      });
-
-  PagaDaemonCallbacksC callbacks{};
-  callbacks.ctx = host.get();
-  callbacks.update_tray = [](void* raw, const PagaTrayStateC* state) {
-    if (!raw || !state) return;
-    auto* h = static_cast<LinuxDaemonHost*>(raw);
-    PendingLinuxTrayUpdate next;
-    next.tooltip = state->tooltip ? std::string(state->tooltip) : "PagaShell";
-    next.has_active_services = state->has_active_services;
-    next.items = ConvertLinuxTrayItems(state->items, state->item_count);
-    bool schedule = false;
-    {
-      std::lock_guard<std::mutex> lock(h->mu);
-      if (!h->alive) return;
-      h->pending = std::move(next);
-      h->has_pending = true;
-      if (!h->update_scheduled) {
-        h->update_scheduled = true;
-        schedule = true;
-      }
-    }
-    if (schedule) {
-      g_idle_add_full(
-          G_PRIORITY_DEFAULT_IDLE,
-          +[](gpointer data) -> gboolean {
-            auto* ptr = static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-            auto locked = ptr->lock();
-            if (locked) {
-              bool has_update = false;
-              PendingLinuxTrayUpdate update;
-              {
-                std::lock_guard<std::mutex> lock(locked->mu);
-                locked->update_scheduled = false;
-                if (!locked->alive) return G_SOURCE_REMOVE;
-                if (locked->has_pending) {
-                  update = std::move(locked->pending);
-                  locked->pending = PendingLinuxTrayUpdate{};
-                  locked->has_pending = false;
-                  has_update = true;
-                }
-              }
-              if (has_update && locked->tray) {
-                locked->tray->ApplyState(update.tooltip,
-                                         update.has_active_services,
-                                         std::move(update.items));
-              }
-            }
-            return G_SOURCE_REMOVE;
-          },
-          new std::weak_ptr<LinuxDaemonHost>(h->shared_from_this()),
-          +[](gpointer data) {
-            delete static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-          });
-    }
-  };
-  callbacks.set_background_mode = nullptr;
-  callbacks.copy_text = [](void* raw, const char* text) -> bool {
-    auto* h = static_cast<LinuxDaemonHost*>(raw);
-    if (!h || !text) return false;
-    if (g_main_context_is_owner(g_main_context_default())) {
-      return CopyTextOnMainThread(text);
-    }
-    auto req = std::make_shared<PendingCopyRequest>(text);
-    {
-      std::lock_guard<std::mutex> lock(h->mu);
-      if (!h->alive) return false;
-      h->pending_copies.push_back(req);
-    }
-    // Always queue GTK work on the main loop. An idle source must not keep
-    // clipboard contents alive after a timeout or a daemon shutdown.
-    using WeakRequest = std::weak_ptr<PendingCopyRequest>;
-    g_idle_add_full(
-        G_PRIORITY_DEFAULT,
-        +[](gpointer data) -> gboolean {
-          auto pending = static_cast<WeakRequest*>(data)->lock();
-          if (!pending) return G_SOURCE_REMOVE;
-          {
-            std::lock_guard<std::mutex> lock(pending->mu);
-            if (pending->done) return G_SOURCE_REMOVE;
-          }
-          pending->Complete(CopyTextOnMainThread(pending->text.c_str()));
-          return G_SOURCE_REMOVE;
-        },
-        new WeakRequest(req),
-        +[](gpointer data) { delete static_cast<WeakRequest*>(data); });
-    const bool result = req->Wait();
-    {
-      std::lock_guard<std::mutex> lock(h->mu);
-      auto& copies = h->pending_copies;
-      copies.erase(std::remove(copies.begin(), copies.end(), req), copies.end());
-    }
-    return result;
-  };
-  callbacks.exit_loop = [](void* raw) {
-    auto* h = static_cast<LinuxDaemonHost*>(raw);
-    if (!h || !h->loop) return;
-    g_idle_add_full(
-        G_PRIORITY_DEFAULT_IDLE,
-        +[](gpointer data) -> gboolean {
-          auto* ptr = static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-          auto locked = ptr->lock();
-          if (locked && locked->loop) {
-            g_main_loop_quit(locked->loop);
-          }
-          return G_SOURCE_REMOVE;
-        },
-        new std::weak_ptr<LinuxDaemonHost>(h->shared_from_this()),
-        +[](gpointer data) {
-          delete static_cast<std::weak_ptr<LinuxDaemonHost>*>(data);
-        });
-  };
-
-  host->daemon = pagashell_daemon_start(&callbacks);
-  if (!host->daemon) {
-    host->tray->Dispose();
-    g_main_loop_unref(host->loop);
-    return 1;
-  }
-
-  const auto on_signal = +[](gpointer data) -> gboolean {
-    auto* h = static_cast<LinuxDaemonHost*>(data);
-    if (h && h->daemon) {
-      pagashell_daemon_request_quit(h->daemon);
-    }
-    return G_SOURCE_CONTINUE;
-  };
-  const guint sigint_id = g_unix_signal_add(SIGINT, on_signal, host.get());
-  const guint sigterm_id = g_unix_signal_add(SIGTERM, on_signal, host.get());
-
-  g_main_loop_run(host->loop);
-
-  g_source_remove(sigint_id);
-  g_source_remove(sigterm_id);
-  std::vector<std::shared_ptr<PendingCopyRequest>> cancelled_copies;
-  {
-    std::lock_guard<std::mutex> lock(host->mu);
-    host->alive = false;
-    host->has_pending = false;
-    host->pending = PendingLinuxTrayUpdate{};
-    cancelled_copies.swap(host->pending_copies);
-  }
-  for (const auto& req : cancelled_copies) {
-    req->Complete(false);
-  }
-  void* daemon_ptr = host->daemon;
-  host->daemon = nullptr;
-  pagashell_daemon_stop(daemon_ptr);
-  host->tray->Dispose();
-  host->tray.reset();
-  g_main_loop_unref(host->loop);
-  host->loop = nullptr;
-  return 0;
 }

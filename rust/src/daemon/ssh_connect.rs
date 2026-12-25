@@ -142,6 +142,19 @@ pub(crate) struct ConnectedChain {
     pub newly_trusted: Vec<SyncedKnownHost>,
 }
 
+// The caller may drop the connect future while waiting for an agent or a
+// host-key decision. Disconnect any hops not yet handed off to the target.
+#[derive(Default)]
+struct PendingSessions(Vec<u32>);
+
+impl Drop for PendingSessions {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            tokio::spawn(cleanup_sessions(std::mem::take(&mut self.0)));
+        }
+    }
+}
+
 pub(crate) async fn connect_chain(
     request: ConnectChainRequest,
     policy: HostKeyPolicy,
@@ -149,26 +162,26 @@ pub(crate) async fn connect_chain(
 ) -> std::result::Result<ConnectedChain, ConnectError> {
     validate_chain(&request)?;
 
-    let mut owned_ids: Vec<u32> = Vec::new();
+    let mut pending = PendingSessions::default();
     let mut newly_trusted: Vec<SyncedKnownHost> = Vec::new();
 
     let result = connect_chain_inner(
         &request,
         &policy,
         cancel,
-        &mut owned_ids,
+        &mut pending.0,
         &mut newly_trusted,
     )
     .await;
 
     if let Err(err) = result {
-        cleanup_sessions(owned_ids).await;
+        // Cleanup continues even if this request is cancelled in the meantime.
+        let _ = tokio::spawn(cleanup_sessions(std::mem::take(&mut pending.0))).await;
         return Err(err);
     }
     let session_id = result.unwrap();
     if cancel.is_cancelled() {
         let _ = ssh_disconnect(session_id).await;
-        cleanup_sessions(owned_ids).await;
         return Err(ConnectError::other("cancelled", "连接已取消"));
     }
     Ok(ConnectedChain {
@@ -778,10 +791,12 @@ pub(crate) enum OverrideAuth {
         password: String,
     },
     PrivateKey {
+        #[serde(alias = "privateKey")]
         private_key: String,
         passphrase: Option<String>,
     },
     Agent {
+        #[serde(alias = "keyFingerprint")]
         key_fingerprint: Option<String>,
     },
 }
@@ -937,6 +952,49 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn override_auth_accepts_flutter_and_legacy_fields_at_every_hop() {
+        for (private_field, fingerprint_field) in [
+            ("privateKey", "keyFingerprint"),
+            ("private_key", "key_fingerprint"),
+        ] {
+            let key = serde_json::json!({
+                "type": "privateKey", (private_field): "fixture", "passphrase": "phrase"
+            });
+            let endpoint = |id: &str, auth: serde_json::Value| {
+                serde_json::json!({
+                    "hostId":id, "hostname":"localhost", "port":22, "username":"user",
+                    "gatewayType":"ssh", "auth":auth
+                })
+            };
+            let chain: OverrideConnectChain = serde_json::from_value(serde_json::json!({
+                "target": endpoint("target", key.clone()),
+                "gateways": [
+                    endpoint("jump", key),
+                    endpoint("agent", serde_json::json!({
+                        "type":"agent", (fingerprint_field):"SHA256:fixture"
+                    })),
+                ]
+            }))
+            .unwrap();
+            let request =
+                build_connect_chain_from_override(&DaemonState::default(), chain).unwrap();
+            for ep in [&request.target, &request.gateway_chain[0]] {
+                assert!(matches!(&ep.auth,
+                    Some(ConnectAuth::PrivateKey { private_key, passphrase: Some(phrase) })
+                        if private_key.as_str() == "fixture" && phrase.as_str() == "phrase"
+                ));
+            }
+            assert!(matches!(&request.gateway_chain[1].auth,
+                Some(ConnectAuth::Agent { key_fingerprint: Some(fp), .. }) if fp == "SHA256:fixture"
+            ));
+        }
+        assert!(serde_json::from_value::<OverrideAuth>(serde_json::json!({
+            "type":"privateKey"
+        }))
+        .is_err());
+    }
 
     fn sample_endpoint(id: &str, port: u16) -> ConnectEndpointSpec {
         ConnectEndpointSpec {

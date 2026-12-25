@@ -105,7 +105,7 @@ class CodeProjectsController extends GetxController {
         final snap = await _syncProjectsToDaemon();
         if (!isClosed && snap != null) _applyDaemonState(snap);
       } on Object {
-        // 守护进程暂未连接时保留已加载项目列表，待后续连接后再同步。
+        // 本地服务暂未连接时保留已加载项目列表，待后续连接后再同步。
       }
     }
   }

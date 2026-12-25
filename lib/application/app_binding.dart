@@ -490,9 +490,10 @@ class AppBinding extends Bindings {
       ),
       fenix: true,
     );
+    final nativeTray = NativeSystemTray();
     final SystemTray systemTray = daemon != null
-        ? DaemonSystemTray(daemon)
-        : NativeSystemTray();
+        ? DaemonSystemTray(daemon, nativeTray)
+        : nativeTray;
     Get.put<SystemTray>(systemTray, permanent: true);
     Get.put<SystemTrayController>(
       SystemTrayController(

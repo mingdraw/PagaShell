@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use super::{
-    paths::DaemonPaths,
+    ipc_server::{open_ui_stream, DaemonHub},
     protocol::{
         encode_frame, read_frame, write_frame, ClientRole, IpcError, IpcMessage,
         IPC_PROTOCOL_VERSION,
@@ -55,7 +55,7 @@ fn drain_pending_with_disconnect(pending: &PendingReplies) {
     for tx in waiters {
         let _ = tx.send(Err(IpcError::new(
             "daemon_disconnected",
-            "守护进程连接已断开",
+            "本地服务连接已断开",
         )));
     }
 }
@@ -68,12 +68,11 @@ pub(crate) struct HelloMetadata {
 }
 
 impl IpcClient {
-    pub(crate) async fn connect_default(
+    pub(crate) async fn connect_local(
+        hub: &Arc<DaemonHub>,
         role: ClientRole,
     ) -> Result<(Arc<Self>, mpsc::Receiver<IpcMessage>)> {
-        let paths = DaemonPaths::resolve()?;
-        let token = paths.read_auth_token()?;
-        Self::connect_with(&paths.endpoint, &token, role).await
+        Self::handshake_stream(open_ui_stream(hub.clone()), "", role).await
     }
 
     pub(crate) async fn open_stream(
@@ -84,8 +83,8 @@ impl IpcClient {
             let stream =
                 tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(endpoint))
                     .await
-                    .context("连接守护进程超时")?
-                    .context("无法连接守护进程套接字")?;
+                    .context("连接本地服务超时")?
+                    .context("无法连接本地服务套接字")?;
             Ok(stream)
         }
         #[cfg(windows)]
@@ -103,7 +102,7 @@ impl IpcClient {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     Err(err) => {
-                        return Err(anyhow::Error::new(err).context("无法连接守护进程命名管道"));
+                        return Err(anyhow::Error::new(err).context("无法连接本地服务命名管道"));
                     }
                 }
             };
@@ -141,8 +140,8 @@ impl IpcClient {
 
         let hello_ok = match tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut reader))
             .await
-            .context("等待守护进程握手超时")?
-            .context("读取守护进程握手失败")?
+            .context("等待本地服务握手超时")?
+            .context("读取本地服务握手失败")?
         {
             Some(IpcMessage::HelloOk {
                 pid,
@@ -153,7 +152,7 @@ impl IpcClient {
                 version,
                 ui_already_attached,
             },
-            _ => bail!("守护进程拒绝了连接或令牌无效"),
+            _ => bail!("本地服务拒绝了连接或令牌无效"),
         };
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
@@ -234,7 +233,7 @@ impl IpcClient {
         timeout: Duration,
     ) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst) {
-            bail!("daemon_disconnected:守护进程连接已关闭");
+            bail!("daemon_disconnected:本地服务连接已关闭");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // RawValue is validated once by the bridge. Pass it through unchanged.
@@ -251,6 +250,13 @@ impl IpcClient {
             method,
             params,
         })?;
+        // A stalled writer must not let requests wait forever just to enter
+        // the queue. Reserve before registering a reply sender.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let permit = tokio::time::timeout_at(deadline, self.tx.reserve())
+            .await
+            .context("daemon_timeout:请求本地服务超时")?
+            .context("daemon_disconnected:本地服务连接已关闭")?;
         let (wait_tx, wait_rx) = oneshot::channel();
         {
             self.pending
@@ -263,25 +269,19 @@ impl IpcClient {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
-            bail!("daemon_disconnected:守护进程连接已关闭");
+            bail!("daemon_disconnected:本地服务连接已关闭");
         }
-        if self.tx.send(frame).await.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            bail!("daemon_disconnected:守护进程连接已关闭");
-        }
-        match tokio::time::timeout(timeout, wait_rx).await {
+        permit.send(frame);
+        match tokio::time::timeout_at(deadline, wait_rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(err))) => Err(anyhow!("{}:{}", err.code, err.message)),
-            Ok(Err(_)) => Err(anyhow!("daemon_disconnected:守护进程连接已断开")),
+            Ok(Err(_)) => Err(anyhow!("daemon_disconnected:本地服务连接已断开")),
             Err(_) => {
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
-                Err(anyhow!("daemon_timeout:请求守护进程超时"))
+                Err(anyhow!("daemon_timeout:请求本地服务超时"))
             }
         }
     }
@@ -293,7 +293,7 @@ impl IpcClient {
         error: Option<IpcError>,
     ) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
-            bail!("daemon_disconnected:守护进程连接已关闭");
+            bail!("daemon_disconnected:本地服务连接已关闭");
         }
         self.tx
             .send(encode_frame(&IpcMessage::CallbackReply {
@@ -302,7 +302,7 @@ impl IpcClient {
                 error,
             })?)
             .await
-            .map_err(|_| anyhow!("daemon_disconnected:守护进程连接已关闭"))
+            .map_err(|_| anyhow!("daemon_disconnected:本地服务连接已关闭"))
     }
 }
 
@@ -331,7 +331,7 @@ mod tests {
             )
             .await
             .unwrap();
-            // 保持连接与写入端开启，模拟 ui.detach_to_tray 后守护进程不主动关停套接字的场景。
+            // 保持写入端开启，验证客户端可以主动结束等待中的读取。
             while let Ok(Some(_)) = read_frame(&mut reader).await {}
             drop(writer);
         });
@@ -339,6 +339,22 @@ mod tests {
             .await
             .unwrap();
         (client, incoming, server_task)
+    }
+
+    #[tokio::test]
+    async fn a_full_write_queue_respects_the_request_deadline() {
+        let (client, _incoming, _server) = connect_open_duplex().await;
+        let _held = client
+            .tx
+            .reserve_many(client.tx.max_capacity())
+            .await
+            .unwrap();
+        let err = client
+            .request_with_timeout("daemon.ping", json!({}), Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("daemon_timeout"));
+        assert!(client.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

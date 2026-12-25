@@ -167,63 +167,12 @@ void main() {
     expect(tester.widget<shadcn.Switch>(toggleFinder).value, isTrue);
     expect(repo.minimizeToTrayOnClose, isTrue);
     expect(Get.find<SettingsController>().minimizeToTrayOnClose.value, isTrue);
+    expect(find.byKey(const ValueKey('tray-idle-exit-minutes')), findsNothing);
 
     final menuItem = systemTray.latestState!.items.firstWhere(
       (i) => i.id == SystemTrayController.actionToggleMinimizeToTray,
     );
     expect(menuItem.checked, isTrue);
-  });
-
-  testWidgets('通用设置勾选最小化到托盘才显示释放 UI 引擎选项，默认 5 分钟且支持更改持久化', (tester) async {
-    final repo = InMemorySettingsRepository();
-    await pumpShell(tester, settingsRepository: repo);
-
-    await tester.tap(findAppIconButton('设置'));
-    await tester.pumpAndSettle();
-
-    final toggleFinder = find.byKey(
-      const ValueKey('minimize-to-tray-on-close'),
-    );
-    final idleSelectFinder = find.byKey(
-      const ValueKey('tray-idle-exit-minutes'),
-    );
-    expect(idleSelectFinder, findsNothing);
-    expect(find.text('最小化后释放 UI 引擎'), findsNothing);
-
-    await tester.ensureVisible(toggleFinder);
-    await tester.pumpAndSettle();
-    await tester.tap(toggleFinder);
-    await tester.pumpAndSettle();
-
-    expect(idleSelectFinder, findsOneWidget);
-    expect(find.text('最小化后释放 UI 引擎'), findsOneWidget);
-    expect(Get.find<SettingsController>().trayIdleExitMinutes.value, 5);
-
-    await tester.ensureVisible(idleSelectFinder);
-    await tester.pumpAndSettle();
-    expect(find.text('5 分钟'), findsWidgets);
-
-    await tester.tap(idleSelectFinder);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('15 分钟').last);
-    await tester.pumpAndSettle();
-
-    expect(repo.trayIdleExitMinutes, 15);
-    expect(Get.find<SettingsController>().trayIdleExitMinutes.value, 15);
-
-    await tester.ensureVisible(toggleFinder);
-    await tester.pumpAndSettle();
-    await tester.tap(toggleFinder);
-    await tester.pumpAndSettle();
-
-    expect(idleSelectFinder, findsNothing);
-    expect(find.text('最小化后释放 UI 引擎'), findsNothing);
-    expect(repo.trayIdleExitMinutes, 15);
-
-    await tester.tap(toggleFinder);
-    await tester.pumpAndSettle();
-    expect(idleSelectFinder, findsOneWidget);
-    expect(find.text('15 分钟'), findsWidgets);
   });
 
   const closePrompt = ValueKey('window-close-confirmation');

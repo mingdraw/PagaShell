@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show pid;
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException;
@@ -7,7 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import '../../domain/daemon/daemon_client.dart';
 import '../../src/rust/api/daemon.dart' as rust;
 
-/// 解析后的守护进程下行帧类型。
+/// 解析后的本地服务下行帧类型。
 sealed class DaemonIncomingFrame {
   const DaemonIncomingFrame();
 }
@@ -27,7 +28,7 @@ final class DaemonCallbackFrame extends DaemonIncomingFrame {
   final DaemonCallback callback;
 }
 
-/// 基于 FRB 本地管道/Unix 套接字通道的 [DaemonClient] 实现。
+/// 通过 FRB 访问主进程内的 Rust 服务。窗口隐藏时连接保持有效。
 class RustDaemonClient implements DaemonClient {
   RustDaemonClient({
     Future<int> Function()? ensureStartedFn,
@@ -77,7 +78,6 @@ class RustDaemonClient implements DaemonClient {
   Completer<DaemonConnectInfo>? _pendingHello;
   Future<DaemonConnectInfo>? _connecting;
   Future<void>? _closing;
-  Future<void>? _pendingStartup;
   Future<void>? _disposeFuture;
   int _disconnectEpoch = 0;
   bool _disconnected = false;
@@ -89,11 +89,11 @@ class RustDaemonClient implements DaemonClient {
   @override
   Stream<DaemonCallback> get callbacks => _callbacks.stream;
 
-  /// 解析一条守护进程发送的 JSON 帧（供客户端接收与单测共用）。
+  /// 解析一条本地服务发送的 JSON 帧（供客户端接收与单测共用）。
   static DaemonIncomingFrame? parseIncomingFrame(String raw) {
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('守护进程帧格式无效');
+      throw const FormatException('本地服务帧格式无效');
     }
     switch (decoded['type']) {
       case 'hello_ok':
@@ -101,7 +101,7 @@ class RustDaemonClient implements DaemonClient {
         final version = decoded['version'];
         final already = decoded['ui_already_attached'];
         if (pid is! int || version is! int || already is! bool) {
-          throw const FormatException('守护进程握手信息无效');
+          throw const FormatException('本地服务握手信息无效');
         }
         return DaemonHelloFrame(
           DaemonConnectInfo(
@@ -154,7 +154,7 @@ class RustDaemonClient implements DaemonClient {
   Future<DaemonConnectInfo> connect() {
     if (_disposed) {
       return Future.error(
-        const DaemonException('daemon_disconnected', '守护进程连接已释放'),
+        const DaemonException('daemon_disconnected', '本地服务连接已释放'),
       );
     }
     if (_connecting case final pending?) return pending;
@@ -170,7 +170,7 @@ class RustDaemonClient implements DaemonClient {
       await _closeConnection();
     }
     if (_disposed || _disconnectEpoch != entryEpoch) {
-      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
+      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
     }
     _disconnected = false;
     final hello = Completer<DaemonConnectInfo>();
@@ -210,7 +210,7 @@ class RustDaemonClient implements DaemonClient {
           if (entryEpoch == _disconnectEpoch) _disconnected = true;
           if (!hello.isCompleted) {
             hello.completeError(
-              const DaemonException('daemon_disconnected', '守护进程连接已断开'),
+              const DaemonException('daemon_disconnected', '本地服务连接已断开'),
             );
           }
         },
@@ -219,7 +219,7 @@ class RustDaemonClient implements DaemonClient {
       _pendingHello = hello;
       final info = await hello.future.timeout(const Duration(seconds: 5));
       if (_disposed || _disconnected || _disconnectEpoch != entryEpoch) {
-        throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
+        throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
       }
       return info;
     } on Object {
@@ -234,8 +234,7 @@ class RustDaemonClient implements DaemonClient {
     }
   }
 
-  /// Attempts to connect to an already-running daemon without spawning one.
-  /// Returns `null` when no daemon is listening yet.
+  /// 仅探测本进程中已启动的服务。
   Future<DaemonConnectInfo?> tryConnectExisting() async {
     if (_disposed) return null;
     try {
@@ -245,37 +244,19 @@ class RustDaemonClient implements DaemonClient {
     }
   }
 
-  /// Spawns (if needed) and connects to the background daemon without blocking
-  /// initial UI rendering. Pending requests await this startup automatically.
-  void startAndConnectInBackground({
-    Future<void> Function()? onAlreadyAttached,
-  }) {
-    if (_disposed || _pendingStartup != null) return;
-    _disconnected = false;
-    _pendingStartup = _bootAndConnect(onAlreadyAttached: onAlreadyAttached);
-  }
-
-  Future<void> _bootAndConnect({
-    Future<void> Function()? onAlreadyAttached,
-  }) async {
+  /// 返回 false 表示本次启动只唤醒了已经运行的窗口。
+  Future<bool> connectForLaunch() async {
+    if (_disposed) {
+      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
+    }
     final epoch = _disconnectEpoch;
-    var alreadyAttached = false;
-    try {
-      if (_disconnected || _disposed) return;
-      await ensureStarted();
-      if (_disconnected || _disposed || _disconnectEpoch != epoch) return;
-      final info = await connect();
-      if (_disconnected || _disposed || _disconnectEpoch != epoch) return;
-      alreadyAttached = info.uiAlreadyAttached;
-    } on Object {
-      // Background startup failures keep the UI running in degraded mode.
-      if (_disconnectEpoch == epoch) _disconnected = true;
-    } finally {
-      _pendingStartup = null;
+    final owner = await ensureStarted();
+    if (_disposed || _disconnectEpoch != epoch) {
+      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
     }
-    if (alreadyAttached && !_disposed && !_disconnected) {
-      await onAlreadyAttached?.call();
-    }
+    if (owner != pid) return false;
+    await connect();
+    return true;
   }
 
   @override
@@ -284,13 +265,10 @@ class RustDaemonClient implements DaemonClient {
     Map<String, dynamic> params = const {},
   ]) async {
     if (_disposed) {
-      throw const DaemonException('daemon_disconnected', '守护进程连接已释放');
+      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
     }
-    if (_pendingStartup case final pending?) {
-      await pending;
-    }
-    if (_disposed || _disconnected) {
-      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
+    if (_disconnected) {
+      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
     }
     try {
       final raw = await _requestFn(
@@ -312,13 +290,10 @@ class RustDaemonClient implements DaemonClient {
     String? errorMessage,
   }) async {
     if (_disposed) {
-      throw const DaemonException('daemon_disconnected', '守护进程连接已释放');
+      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
     }
-    if (_pendingStartup case final pending?) {
-      await pending;
-    }
-    if (_disposed || _disconnected) {
-      throw const DaemonException('daemon_disconnected', '守护进程连接已断开');
+    if (_disconnected) {
+      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
     }
     try {
       await _replyCallbackFn(
@@ -341,7 +316,7 @@ class RustDaemonClient implements DaemonClient {
     _pendingHello = null;
     if (pendingHello != null && !pendingHello.isCompleted) {
       pendingHello.completeError(
-        const DaemonException('daemon_disconnected', '守护进程连接已断开'),
+        const DaemonException('daemon_disconnected', '本地服务连接已断开'),
       );
     }
     final sub = _subscription;
@@ -355,7 +330,7 @@ class RustDaemonClient implements DaemonClient {
       try {
         await sub.cancel().timeout(cancelTimeout);
       } on Object {
-        // 防御性超时兜底：防止未收到关闭帧的 StreamSink 阻断退入托盘或退出。
+        // 未收到关闭帧时也要允许应用退出。
       }
     }
   }
@@ -377,12 +352,6 @@ class RustDaemonClient implements DaemonClient {
     _disposed = true;
     _disconnected = true;
     await _closeConnection();
-    if (_pendingStartup case final pending?) {
-      await pending;
-    }
-    if (_subscription != null || _pendingHello != null) {
-      await _closeConnection();
-    }
     await _events.close();
     await _callbacks.close();
   }

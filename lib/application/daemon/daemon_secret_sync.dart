@@ -7,7 +7,7 @@ import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/vault/secret_store.dart';
 
-/// 保险库适配层只跟踪守护进程需要的引用。密文不驻留在 Flutter 缓存中。
+/// 保险库适配层只跟踪本地服务需要的引用。密文不驻留在 Flutter 缓存中。
 class DaemonSecretSync {
   DaemonSecretSync({
     required this._daemon,

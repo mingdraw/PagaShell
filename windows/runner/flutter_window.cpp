@@ -548,8 +548,7 @@ bool FlutterWindow::OnCreate() {
           return;
         }
         if (call.method_name() != "destroy" &&
-            call.method_name() != "destroyWindow" &&
-            call.method_name() != "exitUiToTray") {
+            call.method_name() != "destroyWindow") {
           result->NotImplemented();
           return;
         }

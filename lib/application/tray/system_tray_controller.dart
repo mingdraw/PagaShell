@@ -821,8 +821,12 @@ class SystemTrayController extends GetxController {
 
   Future<void> _stopAllForwards() async {
     final global = _globalForward;
-    if (global != null && global.hasActiveOrCleaningUp) {
+    if (global == null || !global.hasActiveOrCleaningUp) return;
+    try {
       await global.stopAll();
+    } on SshEngineException catch (error) {
+      await _invokeAsync(() async => onShowWindow?.call());
+      onNoticeError?.call(error.message);
     }
   }
 

@@ -149,7 +149,6 @@ class MainFlutterWindow: NSWindow {
   private var glassBacking: (window: NSColor?, flutter: NSColor?, opaque: Bool)?
   private var contentRevealed = false
   private(set) var isHiddenInTray = false
-  private(set) var exitingToDaemon = false
 
   deinit {
     NotificationCenter.default.removeObserver(
@@ -342,11 +341,6 @@ class MainFlutterWindow: NSWindow {
         result(nil)
         return
       }
-      if call.method == "exitUiToTray" {
-        self?.exitUiToTray()
-        result(nil)
-        return
-      }
       if call.method == "revealContent" {
         self?.revealContent()
         result(nil)
@@ -484,17 +478,6 @@ class MainFlutterWindow: NSWindow {
     isHiddenInTray = true
     orderOut(nil)
     NSApp.setActivationPolicy(.accessory)
-  }
-
-  func exitUiToTray() {
-    launchRevealFallback?.cancel()
-    launchRevealFallback = nil
-    exitingToDaemon = true
-    isHiddenInTray = false
-    orderOut(nil)
-    DispatchQueue.main.async {
-      NSApp.terminate(nil)
-    }
   }
 
   func destroyWindowForExit() {

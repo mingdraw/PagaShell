@@ -3,11 +3,10 @@
 //! preparation (without network). The same file also runs on commit 5601e78.
 use super::{DaemonHub, McpDelegate, OpsMcpDelegate};
 use crate::daemon::{
-    ipc_server::NoopHostCallbacks,
     ssh_connect::build_connect_chain_from_state,
     state::{DaemonSnapshot, SyncedHost, SyncedKnownHost},
 };
-use std::{hint::black_box, sync::Arc, time::Instant};
+use std::{hint::black_box, time::Instant};
 
 fn catalog(count: usize) -> DaemonSnapshot {
     let mut data = DaemonSnapshot::default();
@@ -50,7 +49,7 @@ fn report(count: usize, name: &str, samples: &mut [u128]) {
 async fn daemon_catalog_cost() {
     for count in [32, 512, 4096] {
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         let delegate = OpsMcpDelegate {
             manager: hub.ops_mcp.clone(),
         };

@@ -94,8 +94,7 @@ static void window_channel_call_cb(FlMethodChannel*, FlMethodCall* call,
     fl_method_call_respond_success(call, nullptr, nullptr);
     return;
   }
-  if (g_strcmp0(method, "destroyWindow") == 0 ||
-      g_strcmp0(method, "exitUiToTray") == 0) {
+  if (g_strcmp0(method, "destroyWindow") == 0) {
     fl_method_call_respond_success(call, nullptr, nullptr);
     g_idle_add(destroy_window_idle_cb, g_object_ref(window));
     return;

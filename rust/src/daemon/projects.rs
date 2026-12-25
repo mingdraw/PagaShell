@@ -1301,8 +1301,6 @@ impl ProjectsManager {
 mod tests {
     use super::*;
     use crate::daemon::ipc_client::IpcClient;
-    use crate::daemon::ipc_server::{serve_ipc, NoopHostCallbacks};
-    use crate::daemon::paths::DaemonPaths;
     use crate::daemon::protocol::{ClientRole, IpcMessage};
     use tokio::sync::oneshot;
 
@@ -1395,30 +1393,12 @@ mod tests {
 
     #[tokio::test]
     async fn project_client_narrows_caps_caches_reads_and_runs_review_callback() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ipc");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
-        let _lock = paths.acquire_lock().unwrap();
-        let token = paths.write_auth_token().unwrap();
-        let (stx, srx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), stx);
-        let srv = tokio::spawn({
-            let hub = hub.clone();
-            let paths = paths.clone();
-            let tok = token.clone();
-            async move { serve_ipc(hub, paths, tok, srx).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
 
-        let (ui_client, mut ui_events) =
-            IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
-                .await
-                .unwrap();
+        let (ui_client, mut ui_events) = IpcClient::connect_local(&hub, ClientRole::Ui)
+            .await
+            .unwrap();
         ui_client.request("ui.attach", json!({})).await.unwrap();
 
         let saw_if_sha = Arc::new(AtomicBool::new(false));
@@ -1537,8 +1517,6 @@ mod tests {
 
         mgr.shutdown().await;
         let _ = ui_client.request("daemon.shutdown", json!({})).await;
-        let _ = srv.await;
-        paths.cleanup_runtime_files();
     }
 
     #[tokio::test]
@@ -1635,7 +1613,7 @@ mod tests {
             release: release.clone(),
         });
         let (tx, _) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         let mgr = ProjectsManager::with_transport(Arc::downgrade(&hub), transport);
         let p_view = SyncedCodeProject {
             access: "view".into(),

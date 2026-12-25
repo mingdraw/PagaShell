@@ -1085,7 +1085,6 @@ class _GeneralSettings extends StatelessWidget {
     final settings = Get.find<SettingsController>();
     final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
     final trayLabel = '关闭时最小化到托盘'.tr;
-    final idleExitLabel = '最小化后释放 UI 引擎'.tr;
     return Obx(
       () => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1233,66 +1232,6 @@ class _GeneralSettings extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (settings.minimizeToTrayOnClose.value) ...[
-                  const SizedBox(height: 16),
-                  const shadcn.Divider(),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              idleExitLabel,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '窗口隐藏到托盘且无活动交互会话后，等待指定时间再退出界面进程以降低内存占用，后台服务不受影响。'
-                                  .tr,
-                              style: TextStyle(fontSize: 12, color: muted),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 16),
-                      SizedBox(
-                        width: 156,
-                        child: AppSelectField<int>(
-                          key: const ValueKey('tray-idle-exit-minutes'),
-                          label: idleExitLabel,
-                          showLabel: false,
-                          compact: true,
-                          initialValue: settings.trayIdleExitMinutes.value,
-                          items: [
-                            for (final minutes
-                                in SettingsController.trayIdleExitOptions)
-                              AppSelectOption(
-                                value: minutes,
-                                child: Text(_trayIdleExitLabel(minutes).tr),
-                              ),
-                          ],
-                          onChanged: settings.savingTrayIdleExitMinutes.value
-                              ? null
-                              : (value) async {
-                                  if (value == null) return;
-                                  try {
-                                    await settings.setTrayIdleExitMinutes(
-                                      value,
-                                    );
-                                  } on Object {
-                                    AppNotice.error('保存失败，请重试');
-                                  }
-                                },
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
               ],
             ),
           ),
@@ -1301,13 +1240,3 @@ class _GeneralSettings extends StatelessWidget {
     );
   }
 }
-
-String _trayIdleExitLabel(int minutes) => switch (minutes) {
-  0 => '立即',
-  1 => '1 分钟',
-  5 => '5 分钟',
-  15 => '15 分钟',
-  30 => '30 分钟',
-  -1 => '从不',
-  _ => '5 分钟',
-};

@@ -1,6 +1,6 @@
 # PagaShell
 
-PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SSH / SFTP 与远程桌面运维工作台（Flutter 界面 + Rust 协议、守护进程与终端内核）。在一个无需账号、纯本机加密存储的工作台中集成 **工作区与调用统计、多机分屏同步输入、六合一运维工具箱、远端代码开发（PagaCode）、内置 AI 助手与原生 stdio MCP、SSH 免密部署与 Agent、双栏 SFTP（支持 SHA-256 快速校验续传）、RDP / VNC 远程桌面、端口转发（`-L` / `-R`）、X11 转发与全局动态代理**。
+PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SSH / SFTP 与远程桌面运维工作台（Flutter 界面 + Rust 协议与终端内核）。在一个无需账号、纯本机加密存储的工作台中集成 **工作区与调用统计、多机分屏同步输入、六合一运维工具箱、远端代码开发（PagaCode）、内置 AI 助手与原生 stdio MCP、SSH 免密部署与 Agent、双栏 SFTP（支持 SHA-256 快速校验续传）、RDP / VNC 远程桌面、端口转发（`-L` / `-R`）、X11 转发与全局动态代理**。
 
 [下载最新版](https://github.com/mingdraw/PagaShell/releases/latest) · [使用指南](docs/user-guide.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/mingdraw/PagaShell/issues)
 
@@ -10,11 +10,11 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 
 ## 核心特性
 
-### 1. 工作区首页、Rust 守护进程与轻量驻留
+### 1. 工作区首页与系统托盘
 
 - **统一工作区**：集中展示服务规模、凭证与网关统计，内置「最近连接」（支持按 `全部协议 / SSH / RDP / VNC / Telnet` 筛选）、「会话」与「标签列表」三个页签；顶部搜寻框与 `⌘K` / `Ctrl+Shift+K` 一键检索服务、切换窗格或发起 `user@host:port` 临时连接。
 - **调用统计热图与后台概览**：右侧栏实时呈现端口转发、X11 转发、动态代理、免密部署及当前 SFTP 传输状态；下方实时统计最近 50 次 **Agent 模型**与 **MCP** 调用次数、成功率、耗时分布与峰值耗时。
-- **独立 Rust 守护进程与 UI 按需释放**：后台转发、代理、系统托盘与 MCP 路由由独立 Rust 守护进程维护；开启「关闭时最小化到托盘」后，可在「设置 → 通用 → 最小化后释放 UI 引擎」配置空闲等待时间，到期自动退出界面引擎以释放内存，后台服务与托盘持续在线。
+- **最小化到托盘**　开启「关闭时最小化到托盘」后，关闭窗口会保留原有标签、连接和传输任务。主窗口、托盘和 Rust 后台服务在同一进程中运行。退出应用时转发、代理和 MCP 连接一并结束。
 - **多主题与三语本地化**：支持 **自动 / 浅色 / 深色** 三套外观及 **简体中文、繁體中文、English** 实时切换。
 
 ### 2. 多主机分屏、同步输入与多协议终端
@@ -111,7 +111,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 
 ### 10. 安全防护、标签色标与 16+ 客户端迁移
 
-- **[应用主密码（Argon2id）](docs/user-guide.md#应用主密码)**：可在「设置 → 安全」启用基于 Argon2id 的应用主密码保护（默认关闭），下次启动及界面重新拉起时需先解锁；系统安全存储未解锁前不读取敏感凭据或开放 MCP。
+- **[应用主密码（Argon2id）](docs/user-guide.md#应用主密码)** 可在「设置 → 安全」启用主密码保护（默认关闭）。重新启动应用时需要解锁，从托盘恢复原窗口无需再次解锁。系统安全存储未解锁前不读取敏感凭据或开放 MCP。
 - **服务标签与自定义色标**：在「设置 → 通用 → 标签与色标」维护调色板、标签淡色、重命名合并与删除；支持表单/右键快速打标及 `#tag` + 色标组合检索。
 - **16+ 客户端导入与加密备份**：在「设置 → 数据与迁移」支持预览导入 **OpenSSH（`~/.ssh/config`）、Xshell、FinalShell、PuTTY / KiTTY、MobaXterm、Termius、Tabby / Terminus、Royal TSX / Royal TS、SecureCRT、WindTerm、Electerm、FileZilla、WinSCP、mRemoteNG、SuperPuTTY、Remmina** 及通用 CSV / JSON（保留文件夹与最多 5 级跳板链）；支持全量或单项导出 `.pagashell`（可选 PBKDF2 + AES-256-GCM 加密）与原格式私钥导出。
 
@@ -146,7 +146,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 | 内网代理与网关部署 | [全局动态代理](docs/dynamic-proxy.md) · [Page 网关部署](docs/page-gateway.md) |
 | AI、远端开发与 MCP | [Agent 配置、会话引用与本机 MCP](docs/ai-agent.md) · [远端代码开发](docs/remote-code-projects.md) |
 | 备份迁移、安全与更新 | [配置导入导出与私钥导出](docs/configuration-transfer.md) · [软件更新](docs/software-updates.md) · [macOS 钥匙串](docs/macos-keychain.md) |
-| 终端内核与架构设计 | [终端前端组件](docs/terminal-component.md) · [Rust 终端内核](docs/terminal-rust-core.md) · [Rust 守护进程与跨进程性能](docs/daemon-performance.md) · [性能验证记录](docs/performance.md) · [架构设计](docs/DESIGN.md) |
+| 终端内核与架构设计 | [终端前端组件](docs/terminal-component.md) · [Rust 终端内核](docs/terminal-rust-core.md) · [Rust 服务性能测试记录](docs/daemon-performance.md) · [性能验证记录](docs/performance.md) · [架构设计](docs/DESIGN.md) |
 
 ## 数据与隐私
 

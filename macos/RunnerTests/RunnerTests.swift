@@ -13,8 +13,7 @@ import XCTest
 class RunnerTests: XCTestCase {
 
   func testDockVisibilityFromLaunchThroughMinimizeAndTrayRestore() {
-    // The daemon uses this same bundle. A foreground default makes its icon
-    // appear before applicationDidFinishLaunching can change the policy.
+    // MCP stdio and remote desktop workers also use this bundle.
     XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool, true)
     XCTAssertEqual(NSApp.activationPolicy(), .regular)
 
@@ -38,8 +37,11 @@ class RunnerTests: XCTestCase {
     wait(for: [restored], timeout: 3)
 
     window.hideWindowToTray()
+    XCTAssertTrue(window.isHiddenInTray)
+    XCTAssertFalse(window.isVisible)
     XCTAssertEqual(NSApp.activationPolicy(), .accessory)
     window.showWindowFromTray()
+    XCTAssertFalse(window.isHiddenInTray)
     XCTAssertEqual(NSApp.activationPolicy(), .regular)
     XCTAssertTrue(window.isVisible)
   }

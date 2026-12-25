@@ -94,7 +94,9 @@ class InMemoryBinding extends Bindings {
        appWindow = appWindow ?? FakeAppWindow(),
        systemTray =
            systemTray ??
-           (daemon != null ? DaemonSystemTray(daemon) : FakeSystemTray()),
+           (daemon != null
+               ? DaemonSystemTray(daemon, FakeSystemTray())
+               : FakeSystemTray()),
        secretStore = secretStore ?? InMemorySecretStore(),
        localFiles = localFiles ?? InMemoryLocalFileRepository();
 

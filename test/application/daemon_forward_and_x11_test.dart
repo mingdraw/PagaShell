@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
@@ -55,6 +57,191 @@ void main() {
   tearDown(Get.reset);
 
   group('GlobalPortForwardController daemon adapter', () {
+    const localHost = Host(
+      id: 'h1',
+      name: 'Test',
+      hostname: 'localhost',
+      port: 22,
+      username: 'test',
+    );
+    const keyTarget = (
+      host: localHost,
+      credentials: SshCredentials.privateKey('fixture', passphrase: 'phrase'),
+      gateway: SshGateway(
+        host: Host(
+          id: 'jump',
+          name: 'Jump',
+          hostname: 'jump.invalid',
+          port: 22,
+          username: 'test',
+        ),
+        credentials: SshCredentials.agent(agentFingerprint: 'SHA256:fixture'),
+      ),
+    );
+    const idle = <String, dynamic>{'runtimes': <String, dynamic>{}};
+    const running = <String, dynamic>{
+      'runtimes': {
+        'h1': {'phase': 'ready'},
+      },
+    };
+
+    late InMemoryDaemonClient daemon;
+    Future<GlobalPortForwardController> createController(
+      InMemoryRequestHandler handler,
+    ) async {
+      final settings = InMemorySettingsRepository()
+        ..globalPortForwardConfig = const GlobalPortForwardConfig(
+          services: [
+            GlobalPortForwardServiceEntry(
+              hostId: 'h1',
+              ports: [ForwardPort.local(localPort: 10458, targetPort: 10458)],
+            ),
+          ],
+        );
+      InMemoryBinding(settingsRepository: settings).dependencies();
+      final hosts = Get.find<HostController>();
+      await hosts.save(localHost);
+      daemon = InMemoryDaemonClient(onRequest: handler);
+      await daemon.connect();
+      final controller = GlobalPortForwardController(
+        engine: Get.find<SshEngine>(),
+        settingsRepository: settings,
+        hosts: hosts,
+        daemon: daemon,
+      )..onInit();
+      await controller.ready;
+      addTearDown(() async {
+        controller.onClose();
+        await daemon.dispose();
+      });
+      return controller;
+    }
+
+    test(
+      'rejected overrides unlock the service and allow a private key retry',
+      () async {
+        var attempts = 0;
+        final controller = await createController((method, params) async {
+          if (method != 'forward.start') return idle;
+          final chain = params['overrideChain'] as Map<String, dynamic>;
+          final target = chain['target'] as Map<String, dynamic>;
+          final jumps = chain['gateways'] as List<dynamic>;
+          expect(target['auth'], {
+            'type': 'privateKey',
+            'private_key': 'fixture',
+            'passphrase': 'phrase',
+          });
+          expect((jumps.single as Map<String, dynamic>)['auth'], {
+            'type': 'agent',
+            'key_fingerprint': 'SHA256:fixture',
+          });
+          if (++attempts == 1) {
+            throw const DaemonException('invalid_params', '无效连接链参数');
+          }
+          return running;
+        });
+        await expectLater(
+          controller.startService('h1', resolvedTarget: keyTarget),
+          throwsA(isA<SshEngineException>()),
+        );
+        final failed = controller.runtimeOf('h1');
+        expect(failed.phase, PortForwardServicePhase.failed);
+        expect(failed.error, '无效连接链参数');
+        expect(failed.activePorts, isEmpty);
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+        await controller.startService('h1', resolvedTarget: keyTarget);
+        expect(controller.runtimeOf('h1').phase, PortForwardServicePhase.ready);
+        await controller.stopService('h1');
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+      },
+    );
+
+    test(
+      'a late start reply cannot reset the live listener to connecting',
+      () async {
+        final reply = Completer<Map<String, dynamic>>();
+        final controller = await createController((method, _) async {
+          if (method == 'forward.start') return reply.future;
+          return idle;
+        });
+        final start = controller.startService('h1', resolvedTarget: keyTarget);
+        daemon.emitEvent('forward.state', running);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.runtimeOf('h1').phase, PortForwardServicePhase.ready);
+        reply.complete({
+          'runtimes': {
+            'h1': {'phase': 'connecting'},
+          },
+        });
+        await start;
+        expect(controller.runtimeOf('h1').phase, PortForwardServicePhase.ready);
+        await controller.stopAll();
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+      },
+    );
+
+    test(
+      'cancel and stop all invalidate late starts and credential prompts',
+      () async {
+        final pending = Completer<Map<String, dynamic>>();
+        var attempts = 0;
+        final order = <int>[];
+        final controller = await createController((method, params) async {
+          if (method == 'forward.start' ||
+              method == 'forward.stop' ||
+              method == 'forward.stop_all') {
+            order.add(params['commandId'] as int);
+          }
+          if (method != 'forward.start') return idle;
+          attempts++;
+          return pending.future;
+        });
+        final start = controller.startService('h1', resolvedTarget: keyTarget);
+        expect(controller.runtimeOf('h1').isBusy, isTrue);
+        await controller.stopService('h1');
+        pending.complete(running);
+        await start;
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+
+        final prompt = Completer<PortForwardTarget?>();
+        final retry = controller.startService(
+          'h1',
+          resolveTarget: (_) => prompt.future,
+        );
+        expect(controller.hasActiveOrCleaningUp, isTrue);
+        await controller.stopAll();
+        prompt.complete(keyTarget);
+        await retry;
+        expect(attempts, 1);
+        expect(order, hasLength(3));
+        expect(order[0], lessThan(order[1]));
+        expect(order[1], lessThan(order[2]));
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+      },
+    );
+
+    test(
+      'failed stop remains retryable without hiding a live listener',
+      () async {
+        var first = true;
+        final controller = await createController((method, _) async {
+          if (method == 'forward.stop') {
+            if (!first) return idle;
+            first = false;
+            throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
+          }
+          return running;
+        });
+        await expectLater(
+          controller.stopService('h1'),
+          throwsA(isA<Exception>()),
+        );
+        expect(controller.runtimeOf('h1').phase, PortForwardServicePhase.ready);
+        await controller.stopService('h1');
+        expect(controller.hasActiveOrCleaningUp, isFalse);
+      },
+    );
+
     test('syncs config, hydrates runtimes, handles host key review/clear retry, encodes overrides, and keeps daemon alive on onClose', () async {
       Get.reset();
       final settingsRepo = InMemorySettingsRepository()
@@ -177,9 +364,14 @@ void main() {
         isTrue,
       );
 
-      Future<bool> waitCallback(int id, String fingerprint) async {
+      Future<bool> waitCallback(
+        int id,
+        String fingerprint, {
+        int? commandId,
+      }) async {
         await daemon.sendCallback(id, 'ui.forward_host_key_review', {
           'hostId': 'h1',
+          'commandId': ?commandId,
           'endpointHostId': 'h1',
           'hostname': '10.0.0.10',
           'port': 22,
@@ -196,7 +388,39 @@ void main() {
         fail('timed out waiting for callback $id');
       }
 
-      // First start uses inline confirmHostKey while forward.state event updates.
+      var reviewCount = 0;
+      onStartHook = (params) async {
+        final id = params['commandId'] as int;
+        expect(
+          await waitCallback(98, 'SHA256:stale', commandId: id - 1),
+          isFalse,
+        );
+        expect(
+          await waitCallback(99, 'SHA256:unconfirmed', commandId: id),
+          isFalse,
+        );
+        throw const DaemonException('ssh_host_key_untrusted', '未确认主机指纹');
+      };
+      await expectLater(
+        controller.startService(
+          'h1',
+          resolvedTarget: (
+            host: host,
+            credentials: const SshCredentials.password('pw'),
+            gateway: null,
+          ),
+          reviewHostKey: (_, review) async {
+            reviewCount++;
+            throw StateError('review unavailable');
+          },
+        ),
+        throwsA(isA<SshEngineException>()),
+      );
+      expect(reviewCount, 1);
+      expect(controller.hasActiveOrCleaningUp, isFalse);
+      expect(await knownHosts.find('10.0.0.10', 22), isNull);
+
+      // Confirm inline while forward.state updates.
       onStartHook = (params) async {
         expect(params['overrideChain'], isNotNull);
         final chain = params['overrideChain'] as Map<String, dynamic>;

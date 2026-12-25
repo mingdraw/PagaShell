@@ -122,7 +122,7 @@ flutter test --no-pub test/application/code_projects_test.dart test/application/
 
 第一组使用本机回环 SSH 和真实助手。第二组覆盖 Drift、项目工具权限、内置 Agent、审批和界面。设置 `PAGACODE_BIN` 后额外启动真实助手进程，默认通过进程管道验证助手的 JSON Lines 协议。
 
-以下命令在 macOS 上验证发布包的命令入口、Rust 守护进程、SSH 和真实助手。沿用上面的变量，每次运行都创建独立的空目录以隔离日常使用的守护进程。Linux 可将应用和原生库路径替换为发布包内的可执行文件和 `.so` 文件。
+以下命令在 macOS 上验证发布包的命令入口、进程内 Rust 服务、SSH 和真实助手。沿用上面的变量，每次运行都创建独立的空目录以隔离日常使用的工作区。Linux 可将应用和原生库路径替换为发布包内的可执行文件和 `.so` 文件。
 
 ```sh
 flutter build macos --release --no-pub

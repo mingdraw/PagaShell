@@ -396,7 +396,7 @@ class McpToolExecutor implements McpServerDelegate {
     return call.result;
   }
 
-  /// 转发给守护进程时由它统一记录，保留本次调用的拒绝判定。
+  /// 转发给本地服务时由它统一记录，保留本次调用的拒绝判定。
   Future<({McpToolResult result, McpAuditEntry audit})> callToolWithAudit(
     String name,
     Map<String, dynamic> arguments, {

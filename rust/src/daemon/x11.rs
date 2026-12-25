@@ -213,6 +213,10 @@ impl X11Manager {
 
     pub(crate) async fn status_snapshot(&self) -> Value {
         let inner = self.inner.read().await;
+        Self::snapshot(&inner)
+    }
+
+    fn snapshot(inner: &X11Inner) -> Value {
         let tunnels: serde_json::Map<String, Value> = inner
             .tunnels
             .iter()
@@ -235,15 +239,13 @@ impl X11Manager {
         override_chain: Option<OverrideConnectChain>,
     ) -> std::result::Result<Value, String> {
         let Some(hub) = self.hub.upgrade() else {
-            return Err("守护进程未就绪".into());
+            return Err("本地服务未就绪".into());
         };
 
         {
             let inner = self.inner.read().await;
-            if let Some(existing) = inner.tunnels.get(host_id) {
-                if existing.active {
-                    return Ok(self.status_snapshot().await);
-                }
+            if inner.tunnels.get(host_id).is_some_and(|rt| rt.active) {
+                return Ok(Self::snapshot(&inner));
             }
         }
 
@@ -296,10 +298,11 @@ impl X11Manager {
         let cancel = CancellationToken::new();
         let gen = {
             let mut inner = self.inner.write().await;
-            if let Some(existing) = inner.tunnels.get(host_id) {
-                if existing.active {
-                    return Ok(self.status_snapshot().await);
-                }
+            if hub.is_shutting_down() {
+                return Err("本地服务正在退出".into());
+            }
+            if inner.tunnels.get(host_id).is_some_and(|rt| rt.active) {
+                return Ok(Self::snapshot(&inner));
             }
             inner.generation_seq += 1;
             let gen = inner.generation_seq;
@@ -569,7 +572,7 @@ impl X11Manager {
         let session_id = {
             let mut inner = self.inner.write().await;
             let Some(mut rt) = inner.tunnels.remove(host_id) else {
-                return self.status_snapshot().await;
+                return Self::snapshot(&inner);
             };
             rt.stopping = true;
             rt.cancel.cancel();
@@ -963,10 +966,7 @@ fn tr_lang<'a>(code: &str, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{
-        ipc_server::NoopHostCallbacks,
-        state::{SyncedHost, SyncedSettings},
-    };
+    use crate::daemon::state::{SyncedHost, SyncedSettings};
     use tokio::sync::{oneshot, Mutex};
 
     struct FakeX11Backend {
@@ -1049,7 +1049,7 @@ mod tests {
     #[tokio::test]
     async fn manages_probe_tunnel_display_interruption_tray_and_shutdown() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         {
             let mut state = hub.state.write().await;
             state.settings = SyncedSettings::default();
@@ -1090,6 +1090,7 @@ mod tests {
         assert_eq!(started["tunnels"]["h1"]["status"], "ready");
         assert_eq!(started["tunnels"]["h1"]["display"], "localhost:10.0");
         assert_eq!(started["tunnels"]["h1"]["active"], true);
+        assert_eq!(mgr.start("h1", false, None).await.unwrap(), started);
         assert_eq!(hub.state.read().await.services.x11_running, 1);
 
         // Local X connection interrupted updates tray state.
@@ -1099,6 +1100,10 @@ mod tests {
 
         // Tray stop directly stops daemon tunnel.
         assert!(mgr.handle_tray_stop("h1").await);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), mgr.stop("h1"))
+            .await
+            .expect("stopping an already removed tunnel must not relock its state");
+        assert_eq!(stopped["tunnels"], json!({}));
         assert!(!backend.stopped_sessions.lock().await.is_empty());
         assert!(!backend.disconnected_sessions.lock().await.is_empty());
         assert_eq!(hub.state.read().await.services.x11_running, 0);

@@ -45,7 +45,6 @@ class DriftSettingsRepository
   static const _terminalAppearanceKey = 'terminal_appearance';
   static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
   static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
-  static const _trayIdleExitMinutesKey = 'tray_idle_exit_minutes';
   static const _experimentalKeys = {
     ExperimentalFeature.mosh: 'experimental_mosh',
     ExperimentalFeature.remoteCode: 'experimental_remote_code',
@@ -139,7 +138,6 @@ class DriftSettingsRepository
     _terminalAppearanceKey,
     _closeTerminalOnDisconnectKey,
     _minimizeToTrayOnCloseKey,
-    _trayIdleExitMinutesKey,
     _rdpPerformanceModeKey,
     _rdpHardwareAccelerationKey,
     _rdpAudioPlaybackKey,
@@ -250,25 +248,6 @@ class DriftSettingsRepository
         AppSettingsCompanion.insert(
           key: _minimizeToTrayOnCloseKey,
           value: enabled.toString(),
-        ),
-      );
-
-  @override
-  Future<int> readTrayIdleExitMinutes() async {
-    final raw = await _readSetting(_trayIdleExitMinutesKey);
-    if (raw == null) return 5;
-    final parsed = int.tryParse(raw.trim());
-    if (parsed == null) return 5;
-    return parsed < 0 ? -1 : parsed;
-  }
-
-  @override
-  Future<void> saveTrayIdleExitMinutes(int minutes) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _trayIdleExitMinutesKey,
-          value: (minutes < 0 ? -1 : minutes).toString(),
         ),
       );
 

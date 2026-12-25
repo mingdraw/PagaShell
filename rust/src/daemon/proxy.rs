@@ -1139,8 +1139,11 @@ impl DynamicProxyManager {
         }
 
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
         };
+        if hub.is_shutting_down() {
+            return Err(DaemonProxyError::new("daemon_stopped", "本地服务正在退出"));
+        }
         let all_gateways = hub.state.read().await.gateways.clone();
         let (cfg, targets) = {
             let inner = self.inner.lock().await;
@@ -1679,7 +1682,7 @@ impl DynamicProxyManager {
         }
 
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
         };
         let all_gateways = hub.state.read().await.gateways.clone();
         let target_hosts = targets_for_config(&next, &all_gateways);
@@ -1782,7 +1785,7 @@ impl DynamicProxyManager {
             }
         }
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
         };
         let host = {
             let state = hub.state.read().await;
@@ -1971,7 +1974,7 @@ impl DynamicProxyManager {
         if enabled {
             let host = {
                 let Some(hub) = self.hub.upgrade() else {
-                    return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+                    return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
                 };
                 let state = hub.state.read().await;
                 state.gateways.get(gateway_id).cloned()
@@ -2020,7 +2023,7 @@ impl DynamicProxyManager {
     ) -> Result<Value, DaemonProxyError> {
         let _op = self.op_lock.lock().await;
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
         };
         let all_gateways = hub.state.read().await.gateways.clone();
         let (is_running, has_proxy, prev, host) = {
@@ -2419,7 +2422,7 @@ impl DynamicProxyManager {
                 ));
             }
             let Some(hub) = self.hub.upgrade() else {
-                return Err(DaemonProxyError::new("daemon_stopped", "守护进程已停止"));
+                return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
             };
             let all_gateways = hub.state.read().await.gateways.clone();
             let targets = targets_for_config(&current, &all_gateways);
@@ -3072,7 +3075,7 @@ impl DynamicProxyManager {
         gateway_id: &str,
     ) -> Result<Option<OverrideConnectChain>, String> {
         let Some(hub) = self.hub.upgrade() else {
-            return Err("守护进程已停止".into());
+            return Err("本地服务已停止".into());
         };
         let reply = hub
             .call_ui_callback(
@@ -3795,7 +3798,6 @@ mod tests {
     use super::*;
     use crate::api::proxy::ProxyGatewayTraffic;
     use crate::daemon::{
-        ipc_server::NoopHostCallbacks,
         proxy_os::{SystemProxyError, UpstreamProxyEndpoint, UpstreamProxyProtocol},
         ssh_connect::HostKeyReviewPrompt,
         state::{SyncedKnownHost, SyncedSettings},
@@ -4199,7 +4201,7 @@ mod tests {
     #[tokio::test]
     async fn live_tun_rule_edits_and_mode_changes_roll_back_without_restarting() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         {
             let mut state = hub.state.write().await;
             for (id, hostname) in [("a", "192.0.2.1"), ("b", "192.0.2.2")] {
@@ -4319,7 +4321,7 @@ mod tests {
     #[tokio::test]
     async fn manages_multi_gateway_lifecycle_restore_failure_tun_and_tray() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         {
             let mut state = hub.state.write().await;
             state.settings = SyncedSettings::default();

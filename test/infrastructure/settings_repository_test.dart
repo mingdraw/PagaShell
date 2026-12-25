@@ -521,35 +521,6 @@ void main() {
     expect(await settings.readMinimizeToTrayOnClose(), isFalse);
   });
 
-  test('最小化释放 UI 引擎时间默认 5 分钟，支持立即与从不且重开数据库后恢复', () async {
-    final directory = await Directory.systemTemp.createTemp(
-      'pagashell-tray-idle-settings-',
-    );
-    addTearDown(() => directory.delete(recursive: true));
-    final file = File('${directory.path}/test.sqlite');
-    final db = AppDatabase.forTesting(NativeDatabase(file));
-    final repository = DriftSettingsRepository(db);
-    try {
-      expect(await repository.readTrayIdleExitMinutes(), 5);
-      await repository.saveTrayIdleExitMinutes(0);
-      expect(await repository.readTrayIdleExitMinutes(), 0);
-      await repository.saveTrayIdleExitMinutes(-5);
-      expect(await repository.readTrayIdleExitMinutes(), -1);
-      await repository.saveTrayIdleExitMinutes(15);
-    } finally {
-      await db.close();
-    }
-
-    final reopened = AppDatabase.forTesting(NativeDatabase(file));
-    addTearDown(reopened.close);
-    final settings = DriftSettingsRepository(reopened);
-    expect(await settings.readTrayIdleExitMinutes(), 15);
-    await reopened.customStatement(
-      "UPDATE app_settings SET value = 'invalid' "
-      "WHERE key = 'tray_idle_exit_minutes'",
-    );
-    expect(await settings.readTrayIdleExitMinutes(), 5);
-  });
 
   test('版本 2 升级保留主机和指纹，主题选择关闭重开后恢复', () async {
     final directory = await Directory.systemTemp.createTemp(

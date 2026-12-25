@@ -46,7 +46,10 @@ pub(crate) struct DaemonLock {
 
 impl DaemonPaths {
     pub(crate) fn resolve() -> Result<Self> {
-        let runtime_dir = resolve_runtime_dir()?;
+        Self::in_directory(resolve_runtime_dir()?)
+    }
+
+    pub(crate) fn in_directory(runtime_dir: PathBuf) -> Result<Self> {
         let endpoint = resolve_endpoint(&runtime_dir)?;
         let token_file = runtime_dir.join("daemon.token");
         let lock_file = runtime_dir.join("daemon.lock");
@@ -59,19 +62,19 @@ impl DaemonPaths {
     }
 
     pub(crate) fn ensure_secure_dir(&self) -> Result<()> {
-        fs::create_dir_all(&self.runtime_dir).context("无法创建守护进程运行目录")?;
+        fs::create_dir_all(&self.runtime_dir).context("无法创建本地服务运行目录")?;
         #[cfg(unix)]
         {
-            let meta = fs::symlink_metadata(&self.runtime_dir).context("无法校验守护进程目录")?;
+            let meta = fs::symlink_metadata(&self.runtime_dir).context("无法校验本地服务目录")?;
             anyhow::ensure!(
                 !meta.file_type().is_symlink(),
-                "守护进程运行目录不能为符号链接"
+                "本地服务运行目录不能为符号链接"
             );
-            anyhow::ensure!(meta.is_dir(), "守护进程运行路径必须为目录");
+            anyhow::ensure!(meta.is_dir(), "本地服务运行路径必须为目录");
             let uid = unsafe { libc::geteuid() };
-            anyhow::ensure!(meta.uid() == uid, "守护进程运行目录归属异常");
+            anyhow::ensure!(meta.uid() == uid, "本地服务运行目录归属异常");
             fs::set_permissions(&self.runtime_dir, fs::Permissions::from_mode(0o700))
-                .context("无法设置守护进程运行目录权限")?;
+                .context("无法设置本地服务运行目录权限")?;
         }
         Ok(())
     }
@@ -93,7 +96,7 @@ impl DaemonPaths {
     pub(crate) fn write_auth_token(&self) -> Result<String> {
         self.ensure_secure_dir()?;
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|_| anyhow!("无法生成守护进程认证令牌"))?;
+        getrandom::fill(&mut raw).map_err(|_| anyhow!("无法生成本地服务认证令牌"))?;
         let token = hex_encode(&raw);
         let pid = std::process::id();
         let tmp = self.runtime_dir.join(format!("daemon.token.tmp.{pid}"));
@@ -103,14 +106,14 @@ impl DaemonPaths {
             opts.create_new(true).write(true);
             #[cfg(unix)]
             opts.mode(0o600);
-            let mut file = opts.open(&tmp).context("无法创建守护进程令牌文件")?;
+            let mut file = opts.open(&tmp).context("无法创建本地服务令牌文件")?;
             file.write_all(token.as_bytes())
-                .context("无法写入守护进程令牌")?;
-            file.flush().context("无法刷盘守护进程令牌")?;
+                .context("无法写入本地服务令牌")?;
+            file.flush().context("无法刷盘本地服务令牌")?;
             #[cfg(unix)]
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                .context("无法设置守护进程令牌权限")?;
-            fs::rename(&tmp, &self.token_file).context("无法提交守护进程令牌")?;
+                .context("无法设置本地服务令牌权限")?;
+            fs::rename(&tmp, &self.token_file).context("无法提交本地服务令牌")?;
             Ok(())
         })();
         if write_result.is_err() {
@@ -123,16 +126,16 @@ impl DaemonPaths {
     pub(crate) fn read_auth_token(&self) -> Result<String> {
         #[cfg(unix)]
         {
-            let meta = fs::symlink_metadata(&self.token_file).context("守护进程令牌不存在")?;
-            anyhow::ensure!(!meta.file_type().is_symlink(), "守护进程令牌不能为符号链接");
+            let meta = fs::symlink_metadata(&self.token_file).context("本地服务令牌不存在")?;
+            anyhow::ensure!(!meta.file_type().is_symlink(), "本地服务令牌不能为符号链接");
             let uid = unsafe { libc::geteuid() };
-            anyhow::ensure!(meta.uid() == uid, "守护进程令牌归属异常");
+            anyhow::ensure!(meta.uid() == uid, "本地服务令牌归属异常");
         }
-        let token = fs::read_to_string(&self.token_file).context("无法读取守护进程令牌")?;
+        let token = fs::read_to_string(&self.token_file).context("无法读取本地服务令牌")?;
         let trimmed = token.trim().to_owned();
         anyhow::ensure!(
             trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
-            "守护进程令牌格式无效"
+            "本地服务令牌格式无效"
         );
         Ok(trimmed)
     }
@@ -223,11 +226,11 @@ fn resolve_endpoint(runtime_dir: &Path) -> Result<String> {
         let sock = runtime_dir.join("d.sock");
         let s = sock
             .to_str()
-            .context("守护进程套接字路径包含非 UTF-8 字符")?
+            .context("本地服务套接字路径包含非 UTF-8 字符")?
             .to_owned();
         anyhow::ensure!(
             s.len() < 104,
-            "守护进程套接字路径过长（{} 字节），请缩短 PAGASHELL_DAEMON_DIR",
+            "本地服务套接字路径过长（{} 字节），请缩短 PAGASHELL_DAEMON_DIR",
             s.len()
         );
         Ok(s)
@@ -255,40 +258,11 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn spawn_detached_self(arg: &str, label: &str) -> Result<()> {
-    let exe = std::env::current_exe().with_context(|| format!("无法定位 {label}"))?;
-    if exe.file_stem().is_some_and(|s| s == "flutter_tester") {
-        anyhow::bail!("测试宿主无法启动独立进程: {label}");
-    }
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg(arg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
-    cmd.spawn().with_context(|| format!("无法启动 {label}"))?;
-    Ok(())
-}
-
 #[cfg(unix)]
 fn acquire_unix_lock(lock_file: &Path) -> std::result::Result<DaemonLock, LockError> {
     if let Ok(meta) = fs::symlink_metadata(lock_file) {
         if meta.file_type().is_symlink() {
-            return Err(LockError::Other(anyhow!("守护进程锁文件不能为符号链接")));
+            return Err(LockError::Other(anyhow!("本地服务锁文件不能为符号链接")));
         }
     }
     let file = OpenOptions::new()
@@ -298,7 +272,7 @@ fn acquire_unix_lock(lock_file: &Path) -> std::result::Result<DaemonLock, LockEr
         .write(true)
         .mode(0o600)
         .open(lock_file)
-        .map_err(|e| LockError::Other(anyhow::Error::new(e).context("无法打开守护进程锁文件")))?;
+        .map_err(|e| LockError::Other(anyhow::Error::new(e).context("无法打开本地服务锁文件")))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc < 0 {
         let err = io::Error::last_os_error();
@@ -309,7 +283,7 @@ fn acquire_unix_lock(lock_file: &Path) -> std::result::Result<DaemonLock, LockEr
             return Err(LockError::AlreadyRunning);
         }
         return Err(LockError::Other(
-            anyhow::Error::new(err).context("无法锁定守护进程"),
+            anyhow::Error::new(err).context("无法锁定本地服务"),
         ));
     }
     Ok(DaemonLock { _file: file })
@@ -328,7 +302,7 @@ fn acquire_windows_lock(runtime_dir: &Path) -> std::result::Result<DaemonLock, L
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
     if handle.is_null() {
         return Err(LockError::Other(
-            anyhow::Error::new(io::Error::last_os_error()).context("无法创建守护进程互斥锁"),
+            anyhow::Error::new(io::Error::last_os_error()).context("无法创建本地服务互斥锁"),
         ));
     }
     let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -372,13 +346,7 @@ mod tests {
     #[test]
     fn custom_daemon_dir_isolates_paths_and_tokens() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("rt");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
+        let paths = DaemonPaths::in_directory(temp.path().join("rt")).unwrap();
         let _lock = paths.acquire_lock().expect("first lock should succeed");
         assert!(matches!(
             paths.acquire_lock(),

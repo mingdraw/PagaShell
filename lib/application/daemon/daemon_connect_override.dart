@@ -2,7 +2,7 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
 import '../../domain/ssh/ssh_engine.dart';
 
-/// 将 UI 交互解析得到的目标主机凭据与跳板链路编码为守护进程瞬时连接参数（仅存内存 IPC 传输）。
+/// 将目标主机凭据与跳板链路编码为进程内临时连接参数。
 Map<String, Object?> encodeDaemonConnectOverride(
   Host host,
   SshCredentials credentials,
@@ -17,7 +17,7 @@ Map<String, Object?> encodeDaemonConnectOverride(
   };
 }
 
-/// 将已解析的全局动态代理网关（SSH 多级跳板或 Page 网关）编码为守护进程瞬时连接参数。
+/// 将已解析的全局动态代理网关（SSH 多级跳板或 Page 网关）编码为本地服务瞬时连接参数。
 Map<String, Object?> encodeDaemonGatewayOverride(SshGateway gateway) =>
     encodeDaemonConnectOverride(
       gateway.host,
@@ -53,25 +53,26 @@ Map<String, Object?> _encodeEndpoint(Host host, SshCredentials credentials) {
   };
 }
 
-Map<String, Object?> _encodeAuth(SshCredentials credentials) =>
-    switch (credentials.authType) {
-      AuthType.password => {
-        'type': 'password',
-        'password': credentials.password ?? '',
-      },
-      AuthType.privateKey => {
-        'type': 'privateKey',
-        'privateKey': credentials.privateKey ?? '',
-        if (credentials.passphrase != null)
-          'passphrase': credentials.passphrase,
-      },
-      AuthType.agent => {
-        'type': 'agent',
-        if (credentials.agentFingerprint != null)
-          'keyFingerprint': credentials.agentFingerprint,
-      },
-      AuthType.keyboardInteractive => {
-        'type': 'password',
-        'password': credentials.password ?? '',
-      },
-    };
+Map<String, Object?> _encodeAuth(
+  SshCredentials credentials,
+) => switch (credentials.authType) {
+  AuthType.password => {
+    'type': 'password',
+    'password': credentials.password ?? '',
+  },
+  AuthType.privateKey => {
+    'type': 'privateKey',
+    // Rust 的枚举名称用驼峰，枚举内的凭据字段用下划线。
+    'private_key': credentials.privateKey ?? '',
+    if (credentials.passphrase != null) 'passphrase': credentials.passphrase,
+  },
+  AuthType.agent => {
+    'type': 'agent',
+    if (credentials.agentFingerprint != null)
+      'key_fingerprint': credentials.agentFingerprint,
+  },
+  AuthType.keyboardInteractive => {
+    'type': 'password',
+    'password': credentials.password ?? '',
+  },
+};

@@ -208,14 +208,6 @@ WindowsSystemTray::WindowsSystemTray(
     flutter::MethodChannel<flutter::EncodableValue>* channel)
     : hwnd_(hwnd), channel_(channel) {}
 
-WindowsSystemTray::WindowsSystemTray(
-    HWND hwnd,
-    std::function<void()> on_icon_activated,
-    std::function<void(const std::string&)> on_menu_item_selected)
-    : hwnd_(hwnd),
-      on_icon_activated_(std::move(on_icon_activated)),
-      on_menu_item_selected_(std::move(on_menu_item_selected)) {}
-
 WindowsSystemTray::~WindowsSystemTray() { Dispose(); }
 
 void WindowsSystemTray::ApplyState(const std::string& tooltip,
@@ -384,9 +376,7 @@ std::optional<LRESULT> WindowsSystemTray::HandleMessage(HWND hwnd,
 
   const UINT event = LOWORD(lparam);
   if (event == WM_LBUTTONUP) {
-    if (on_icon_activated_) {
-      on_icon_activated_();
-    } else if (channel_) {
+    if (channel_) {
       channel_->InvokeMethod("onIconActivated", nullptr);
     }
     return 0;
@@ -425,9 +415,7 @@ void WindowsSystemTray::ShowContextMenu() {
 
   if (!disposed_ && selected >= 1 && selected <= command_ids.size()) {
     const std::string& item_id = command_ids[selected - 1];
-    if (on_menu_item_selected_) {
-      on_menu_item_selected_(item_id);
-    } else if (channel_) {
+    if (channel_) {
       channel_->InvokeMethod(
           "onMenuItemSelected",
           std::make_unique<Value>(Map{{Value("id"), Value(item_id)}}));
@@ -521,7 +509,5 @@ void WindowsSystemTray::Dispose() {
   icon_ = nullptr;
   owns_icon_ = false;
   channel_ = nullptr;
-  on_icon_activated_ = nullptr;
-  on_menu_item_selected_ = nullptr;
   items_.clear();
 }

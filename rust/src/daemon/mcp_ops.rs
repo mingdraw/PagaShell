@@ -2634,7 +2634,6 @@ mod catalog_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::ipc_server::NoopHostCallbacks;
     use std::collections::HashSet;
     use tokio::sync::oneshot;
 
@@ -2642,7 +2641,7 @@ mod tests {
     async fn cached_host_catalog_tracks_snapshots_trust_sessions_and_credential_presence() {
         use crate::daemon::state::{DaemonSnapshot, SyncedKnownHost};
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         let manager = &hub.ops_mcp;
         let snapshot = |name: &str| DaemonSnapshot {
             hosts: vec![SyncedHost {
@@ -2720,7 +2719,7 @@ mod tests {
     async fn encoded_catalog_reuses_only_identical_public_results() {
         use crate::daemon::state::DaemonSnapshot;
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         let manager = &hub.ops_mcp;
         let client = manager.connect_mcp().unwrap();
         let hosts = (0..512)
@@ -2766,7 +2765,7 @@ mod tests {
     #[tokio::test]
     async fn lists_tools_respects_read_only_and_remote_code_and_records_audits() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         {
             let mut state = hub.state.write().await;
             state.hosts.insert(
@@ -2906,7 +2905,7 @@ mod tests {
     #[tokio::test]
     async fn headless_policy_blocks_are_distinct_from_tool_failures() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
         let mgr = &hub.ops_mcp;
         let cancel = CancellationToken::new();
         let args = json!({"command": "systemctl restart mysql"});
@@ -2967,31 +2966,12 @@ mod tests {
     #[tokio::test]
     async fn forward_to_ui_preserves_session_id_and_audits_each_outcome_once() {
         use crate::daemon::ipc_client::IpcClient;
-        use crate::daemon::ipc_server::serve_ipc;
-        use crate::daemon::paths::DaemonPaths;
         use crate::daemon::protocol::{ClientRole, IpcMessage};
 
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("ops_fwd");
-        let paths = DaemonPaths {
-            runtime_dir: dir.clone(),
-            endpoint: dir.join("d.sock").to_string_lossy().into_owned(),
-            token_file: dir.join("daemon.token"),
-            lock_file: dir.join("daemon.lock"),
-        };
-        let _lock = paths.acquire_lock().unwrap();
-        let token = paths.write_auth_token().unwrap();
-        let (tx, rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
-        let server_task = tokio::spawn({
-            let hub = hub.clone();
-            let paths = paths.clone();
-            let token = token.clone();
-            async move { serve_ipc(hub, paths, token, rx).await.unwrap() }
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
 
-        let (ui, mut rx_ui) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
+        let (ui, mut rx_ui) = IpcClient::connect_local(&hub, ClientRole::Ui)
             .await
             .unwrap();
         ui.request("ui.attach", json!({})).await.unwrap();
@@ -3047,7 +3027,5 @@ mod tests {
         }
 
         let _ = ui.request("daemon.shutdown", json!({})).await;
-        let _ = server_task.await;
-        paths.cleanup_runtime_files();
     }
 }

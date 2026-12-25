@@ -1,4 +1,4 @@
-// Opt-in test of the packaged executable, isolated daemon and disposable SSH server.
+// Opt-in test of the packaged MCP entry, in-process services and disposable SSH server.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -64,18 +64,10 @@ void main() {
       await RustLib.init(externalLibrary: ExternalLibrary.open(library!));
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       final trust = DriftKnownHostRepository(db);
-      // Match a cold UI launch. A missing daemon must reach the stream listener
+      // Match a cold UI launch. Missing services must reach the stream listener
       // without an uncaught bridge error, and the same client can then reconnect.
       final daemon = RustDaemonClient();
       expect(await daemon.tryConnectExisting(), isNull);
-      Future<Process> startDaemon() async {
-        final process = await Process.start(app!, ['--pagashell-daemon']);
-        unawaited(process.stdout.drain<void>());
-        unawaited(process.stderr.drain<void>());
-        return process;
-      }
-
-      var child = await startDaemon();
       var isolated = false;
       addTearDown(() async {
         if (isolated) {
@@ -84,33 +76,22 @@ void main() {
                 .request('daemon.shutdown')
                 .timeout(const Duration(seconds: 2));
           } on Object {
-            // The process may have shut down already.
+            // The in-process services may have shut down already.
           }
         }
         Get.reset();
         await daemon.dispose();
-        await child.exitCode.timeout(
-          const Duration(seconds: 3),
-          onTimeout: () {
-            child.kill();
-            return child.exitCode;
-          },
-        );
         await db.close();
         RustLib.dispose();
       });
 
-      Future<void> connectDaemon() async {
-        final timer = Stopwatch()..start();
-        while (!File('$dir/d.sock').existsSync() &&
-            timer.elapsed < const Duration(seconds: 8)) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
-        expect((await daemon.connect()).pid, child.pid);
+      Future<void> connectServices() async {
+        expect(await daemon.ensureStarted(), pid);
+        expect((await daemon.connect()).pid, pid);
         isolated = true;
       }
 
-      await connectDaemon();
+      await connectServices();
 
       List<File> logs(String source) {
         final files = Directory('$dir/logs')
@@ -309,7 +290,7 @@ void main() {
       expect(saved, isNot(contains('never-store-this')));
       expect(field(record(logs('agent').last), 'audit.durationMs'), 2);
       // Fill the MCP window before the denial and project calls. Those newest
-      // records must survive both further rotation and a real daemon restart.
+      // records must survive both further rotation and a service restart.
       for (var i = 0; i < 51; i++) {
         await ops.call('tools/call', {
           'name': 'list_hosts',
@@ -525,11 +506,10 @@ void main() {
         expect(log, isNot(contains(target.secret)));
       }
       await daemon.request('daemon.shutdown');
-      await child.exitCode.timeout(const Duration(seconds: 5));
+      expect(File('$dir/d.sock').existsSync(), isFalse);
       isolated = false;
       await daemon.disconnect();
-      child = await startDaemon();
-      await connectDaemon();
+      await connectServices();
       final after = await daemon.request('mcp.status');
       expect(after['auditLogs'], before);
       final restored = CallStatistics(

@@ -1,4 +1,4 @@
-/// 守护进程本地 IPC 连接握手信息。
+/// 进程内服务的连接握手信息。
 class DaemonConnectInfo {
   const DaemonConnectInfo({
     required this.pid,
@@ -11,7 +11,7 @@ class DaemonConnectInfo {
   final bool uiAlreadyAttached;
 }
 
-/// 守护进程向 UI 推送的异步事件。
+/// 本地服务向 UI 推送的异步事件。
 class DaemonEvent {
   const DaemonEvent({required this.event, required this.data});
 
@@ -19,7 +19,7 @@ class DaemonEvent {
   final Map<String, dynamic> data;
 }
 
-/// 守护进程在需要 UI 审批或交互时发起的反向回调请求。
+/// 本地服务在需要 UI 审批或交互时发起的反向回调请求。
 class DaemonCallback {
   const DaemonCallback({
     required this.id,
@@ -32,7 +32,7 @@ class DaemonCallback {
   final Map<String, dynamic> params;
 }
 
-/// 守护进程调用失败错误（保留错误码便于业务映射）。
+/// 本地服务调用失败错误（保留错误码便于业务映射）。
 class DaemonException implements Exception {
   const DaemonException(this.code, this.message);
 
@@ -51,7 +51,7 @@ class DaemonException implements Exception {
     }
     return DaemonException(
       'daemon_error',
-      firstLine.isEmpty ? '守护进程操作失败' : firstLine,
+      firstLine.isEmpty ? '本地服务操作失败' : firstLine,
     );
   }
 
@@ -59,7 +59,7 @@ class DaemonException implements Exception {
   String toString() => 'DaemonException($code): $message';
 }
 
-/// Rust 后台守护进程本机 IPC 客户端抽象（领域层接口，不依赖 Flutter）。
+/// 进程内 Rust 服务的客户端抽象。
 abstract interface class DaemonClient {
   Future<int> ensureStarted();
 

@@ -148,6 +148,9 @@ class GlobalPortForwardController extends GetxController {
   final _sessions = <String, PortForwardSession>{};
   final _subscriptions = <String, StreamSubscription<PortForwardEvent>>{};
   final _cancels = <String, Completer<void>>{};
+  // 启停请求在 Rust 中并行处理，序号用于拦截晚到的旧请求和指纹回调。
+  static int _nextCommandId = 0;
+  final _pendingCommands = <String, int>{};
   final _startings = <String, Completer<void>>{};
   final _cleanups = <String, Future<void>>{};
   final _hostKeyDecisions = <String, Completer<bool>>{};
@@ -252,6 +255,7 @@ class GlobalPortForwardController extends GetxController {
 
   bool get hasActiveOrCleaningUp =>
       serviceRuntimes.values.any((r) => r.phase.isAlive) ||
+      _cancels.isNotEmpty ||
       _cleanups.isNotEmpty;
 
   /// 跨服务本地端口冲突列表（基于中心内全部已加入 SSH 服务的已启用映射）。
@@ -299,6 +303,7 @@ class GlobalPortForwardController extends GetxController {
       if (!cancel.isCompleted) cancel.complete();
     }
     _cancels.clear();
+    _pendingCommands.clear();
     super.onClose();
   }
 
@@ -349,7 +354,7 @@ class GlobalPortForwardController extends GetxController {
       try {
         await daemon.request('forward.sync_config', next.toJson());
       } on Object {
-        // 守护进程暂未连接时不阻断本地配置持久化。
+        // 本地服务暂未连接时不阻断本地配置持久化。
       }
     }
   }
@@ -526,13 +531,49 @@ class GlobalPortForwardController extends GetxController {
     PortForwardHostKeyReviewer? reviewHostKey,
   }) async {
     if (_disposed) return;
+    // 解析凭据也属于这一次启动。停止后，即便弹窗或 IPC 迟到也不能重新启动。
+    final cancel = _daemon == null ? null : Completer<void>();
+    if (cancel != null) {
+      if (_cancels.containsKey(hostId)) return;
+      _cancels[hostId] = cancel;
+    }
+    try {
+      final start = _startService(
+        hostId,
+        resolvedTarget: resolvedTarget,
+        resolveTarget: resolveTarget,
+        reviewHostKey: reviewHostKey,
+        daemonCancel: cancel,
+      );
+      if (cancel == null) {
+        await start;
+      } else {
+        await Future.any([start, cancel.future]);
+      }
+    } finally {
+      if (cancel != null && identical(_cancels[hostId], cancel)) {
+        _cancels.remove(hostId);
+        _pendingCommands.remove(hostId);
+        _reviewHostKeyHandlers.remove(hostId);
+      }
+    }
+  }
+
+  Future<void> _startService(
+    String hostId, {
+    PortForwardTarget? resolvedTarget,
+    PortForwardTargetResolver? resolveTarget,
+    PortForwardHostKeyReviewer? reviewHostKey,
+    Completer<void>? daemonCancel,
+  }) async {
+    bool cancelled() => _disposed || daemonCancel?.isCompleted == true;
     final previousCleanup = _cleanups[hostId];
     if (previousCleanup != null) await previousCleanup;
     // 托盘可直接启动服务，只等当前服务的映射写入。
     while (_portWrites.containsKey(hostId)) {
       await _portWrites[hostId];
     }
-    if (_disposed || isServiceAlive(hostId)) return;
+    if (cancelled() || isServiceAlive(hostId)) return;
 
     final host = _hosts.byId(hostId);
     if (host == null) {
@@ -554,7 +595,7 @@ class GlobalPortForwardController extends GetxController {
     }
     final abortedWithoutTarget =
         target == null && (_daemon == null || resolver != null);
-    if (_disposed || abortedWithoutTarget || isServiceAlive(hostId)) return;
+    if (cancelled() || abortedWithoutTarget || isServiceAlive(hostId)) return;
     // The SSH service may have switched to Mosh while prompting for credentials.
     if ((target != null &&
             (target.host.id != hostId || !target.host.supportsSshChannels)) ||
@@ -584,10 +625,11 @@ class GlobalPortForwardController extends GetxController {
       if (overrideChain == null) {
         await _syncHostSecrets?.call(hostId);
       }
-      if (_disposed || isServiceAlive(hostId)) return;
+      if (cancelled() || isServiceAlive(hostId)) return;
       if (reviewHostKey != null) {
         _reviewHostKeyHandlers[hostId] = reviewHostKey;
       }
+      final commandId = _pendingCommands[hostId] = ++_nextCommandId;
       _setRuntime(
         hostId,
         PortForwardServiceRuntime(
@@ -599,31 +641,43 @@ class GlobalPortForwardController extends GetxController {
       try {
         final status = await daemon.request('forward.start', {
           'hostId': hostId,
+          'commandId': commandId,
           'ports': [for (final p in ports) p.toJson()],
           'allowHostKeyPrompt': true,
           'overrideChain': ?overrideChain,
         });
-        if (!_disposed) _applyDaemonState(status);
-      } on DaemonException catch (err) {
-        if (!_disposed) {
-          if (err.code == 'ssh_host_key_changed') {
-            try {
-              final latest = await daemon.request('forward.status');
-              if (!_disposed) _applyDaemonState(latest);
-            } on Object {
-              // 忽略补拉状态错误。
-            }
-            if (runtimeOf(hostId).hostKeyFailure case final review?) {
-              throw HostKeyChangedException(review, err.message);
-            }
+        // 监听就绪或失败的事件可能比启动回复先到，不能用旧快照覆盖。
+        if (!cancelled() &&
+            runtimeOf(hostId).phase == PortForwardServicePhase.connecting) {
+          _applyDaemonState(status, onlyHost: hostId);
+        }
+      } on Object catch (err) {
+        if (cancelled()) return;
+        // 参数解析错误发生在登记转发任务之前，不会收到 forward.state。
+        if (err is! DaemonException || err.code != 'invalid_params') {
+          final latest = await _forwardStatus(daemon);
+          if (cancelled()) return;
+          if (latest != null) _applyDaemonState(latest, onlyHost: hostId);
+        }
+        final runtime = runtimeOf(hostId);
+        if (err is DaemonException && err.code == 'ssh_host_key_changed') {
+          if (runtime.hostKeyFailure case final review?) {
+            throw HostKeyChangedException(review, err.message);
           }
-          throw SshEngineException(err.message);
         }
-      } finally {
-        if (reviewHostKey != null &&
-            identical(_reviewHostKeyHandlers[hostId], reviewHostKey)) {
-          _reviewHostKeyHandlers.remove(hostId);
+        final message = _displayFailure(err, '端口转发启动失败');
+        if (runtime.phase != PortForwardServicePhase.ready &&
+            runtime.phase != PortForwardServicePhase.failed) {
+          _setRuntime(
+            hostId,
+            PortForwardServiceRuntime(
+              hostId: hostId,
+              phase: PortForwardServicePhase.failed,
+              error: message,
+            ),
+          );
         }
+        throw SshEngineException(message);
       }
       return;
     }
@@ -759,22 +813,7 @@ class GlobalPortForwardController extends GetxController {
   /// 停止单个 SSH 服务的端口转发（含连接中取消与迟到句柄回收）。
   Future<void> stopService(String hostId) async {
     if (_daemon case final daemon?) {
-      final decision = _hostKeyDecisions.remove(hostId);
-      if (decision != null && !decision.isCompleted) decision.complete(false);
-      final runtime = runtimeOf(hostId);
-      if (runtime.phase.isAlive &&
-          runtime.phase != PortForwardServicePhase.stopping) {
-        _setRuntime(
-          hostId,
-          PortForwardServiceRuntime(
-            hostId: hostId,
-            phase: PortForwardServicePhase.stopping,
-            activePorts: runtime.activePorts,
-          ),
-        );
-      }
-      final status = await daemon.request('forward.stop', {'hostId': hostId});
-      if (!_disposed) _applyDaemonState(status);
+      await _stopOnDaemon(daemon, hostId: hostId);
       return;
     }
     final runtime = runtimeOf(hostId);
@@ -803,12 +842,7 @@ class GlobalPortForwardController extends GetxController {
   /// 停止全部活跃的端口转发。
   Future<void> stopAll() async {
     if (_daemon case final daemon?) {
-      for (final completer in _hostKeyDecisions.values) {
-        if (!completer.isCompleted) completer.complete(false);
-      }
-      _hostKeyDecisions.clear();
-      final status = await daemon.request('forward.stop_all');
-      if (!_disposed) _applyDaemonState(status);
+      await _stopOnDaemon(daemon);
       return;
     }
     final ids = <String>{
@@ -823,6 +857,63 @@ class GlobalPortForwardController extends GetxController {
 
   /// 应用退出前停止所有活跃端口转发并释放监听端口。
   Future<void> shutdownForExit() => stopAll();
+
+  Future<Map<String, dynamic>?> _forwardStatus(DaemonClient daemon) async {
+    try {
+      return await daemon
+          .request('forward.status')
+          .timeout(const Duration(seconds: 1));
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<void> _stopOnDaemon(DaemonClient daemon, {String? hostId}) async {
+    final ids = hostId == null
+        ? {...serviceRuntimes.keys, ..._cancels.keys, ..._hostKeyDecisions.keys}
+        : {hostId};
+    final previous = <String, PortForwardServiceRuntime>{};
+    for (final id in ids) {
+      _cancels.remove(id)?.complete();
+      _pendingCommands.remove(id);
+      _reviewHostKeyHandlers.remove(id);
+      _hostKeyDecisions.remove(id)?.complete(false);
+      final runtime = runtimeOf(id);
+      if (!runtime.isAlive ||
+          runtime.phase == PortForwardServicePhase.stopping) {
+        continue;
+      }
+      previous[id] = runtime;
+      _setRuntime(
+        id,
+        runtime.copyWith(
+          phase: PortForwardServicePhase.stopping,
+          clearHostKeyReview: true,
+        ),
+      );
+    }
+    try {
+      final request = daemon.request(
+        hostId == null ? 'forward.stop_all' : 'forward.stop',
+        {'hostId': ?hostId, 'commandId': ++_nextCommandId},
+      );
+      final status = await request.timeout(const Duration(seconds: 4));
+      _applyDaemonState(status, onlyHost: hostId);
+    } on Object catch (err) {
+      final latest = await _forwardStatus(daemon);
+      if (latest != null) _applyDaemonState(latest, onlyHost: hostId);
+      // 未确认停止时保留原来的停止入口，不能把可能仍在监听的端口显示成已释放。
+      for (final entry in previous.entries) {
+        if (runtimeOf(entry.key).phase == PortForwardServicePhase.stopping) {
+          _setRuntime(
+            entry.key,
+            entry.value.copyWith(clearHostKeyReview: true),
+          );
+        }
+      }
+      throw SshEngineException(_displayFailure(err, '端口转发停止失败'));
+    }
+  }
 
   /// 内联主机指纹卡片的用户确认回调（当未配置全局弹窗确认器时使用）。
   void confirmHostKey(String hostId, {required bool trust}) {
@@ -985,6 +1076,7 @@ class GlobalPortForwardController extends GetxController {
   }
 
   String _displayFailure(Object err, String fallback) => switch (err) {
+    DaemonException e => e.message,
     SshEngineException e => e.message,
     StateError e => e.message,
     _ => fallback,
@@ -995,7 +1087,7 @@ class GlobalPortForwardController extends GetxController {
     _applyDaemonState(event.data);
   }
 
-  void _applyDaemonState(Map<String, dynamic> data) {
+  void _applyDaemonState(Map<String, dynamic> data, {String? onlyHost}) {
     if (_disposed) return;
     final rawRuntimes = data['runtimes'];
     if (rawRuntimes is! Map) return;
@@ -1003,6 +1095,7 @@ class GlobalPortForwardController extends GetxController {
     for (final entry in rawRuntimes.entries) {
       final hostId = entry.key;
       final val = entry.value;
+      if (onlyHost != null && onlyHost != hostId) continue;
       if (hostId is! String || val is! Map<String, dynamic>) continue;
       final phaseName = val['phase'] as String? ?? 'stopped';
       final phase =
@@ -1042,7 +1135,13 @@ class GlobalPortForwardController extends GetxController {
         activePorts: List.unmodifiable(activePorts),
       );
     }
-    serviceRuntimes.assignAll(next);
+    if (onlyHost == null) {
+      serviceRuntimes.assignAll(next);
+    } else if (next[onlyHost] case final runtime?) {
+      _setRuntime(onlyHost, runtime);
+    } else {
+      serviceRuntimes.remove(onlyHost);
+    }
   }
 
   static HostKeyReview? _parseHostKeyFailure(Object? raw) {
@@ -1079,104 +1178,88 @@ class GlobalPortForwardController extends GetxController {
   ) async {
     switch (callback.method) {
       case 'ui.forward_host_key_review':
-        final hostId = callback.params['hostId'];
-        final hostname = callback.params['hostname'];
-        final port = callback.params['port'];
-        final keyType = callback.params['keyType'];
-        final fingerprint = callback.params['fingerprint'];
-        if (hostId is! String ||
-            hostname is! String ||
-            port is! num ||
-            keyType is! String ||
-            fingerprint is! String) {
+        var approved = false;
+        try {
+          approved = await _reviewForwardKey(callback.params);
+        } on Object {
+          // 读取、确认或保存指纹失败时立即拒绝，不让 SSH 一直等待。
+        }
+        try {
           await daemon.replyCallback(
             callback.id,
-            result: const {'approved': false},
+            result: {'approved': approved},
           );
-          return;
+        } on DaemonException {
+          // 取消启动或退出时可能已释放回调。
         }
-        final presented = SshHostKey(
-          hostname: hostname,
-          port: port.toInt(),
-          keyType: keyType,
-          fingerprint: fingerprint,
-        );
-        final stored = await _knownHosts?.find(
-          presented.hostname,
-          presented.port,
-          protocol: presented.protocol,
-        );
-        if (_disposed) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        if (stored != null && stored.matches(presented)) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': true},
-          );
-          return;
-        }
-        final review = HostKeyReview(presented: presented, trusted: stored);
-        if (review.hasChanged) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        final bool trusted;
-        final reviewer = _reviewHostKeyHandlers[hostId] ?? onReviewHostKey;
-        final targetHost = _hosts.byId(hostId);
-        if (reviewer != null && targetHost != null) {
-          trusted = await reviewer(targetHost, review);
-        } else {
-          final completer = Completer<bool>();
-          _hostKeyDecisions[hostId] = completer;
-          _setRuntime(
-            hostId,
-            runtimeOf(hostId).copyWith(hostKeyReview: review),
-          );
-          trusted = await completer.future;
-        }
-        if (!trusted || _disposed) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        final repository = _knownHosts;
-        if (repository != null) {
-          final saved = await repository.trustIfAbsent(presented);
-          if (!saved) {
-            final latest = await repository.find(
-              presented.hostname,
-              presented.port,
-              protocol: presented.protocol,
-            );
-            if (latest != null && !latest.matches(presented)) {
-              await daemon.replyCallback(
-                callback.id,
-                result: const {'approved': false},
-              );
-              return;
-            }
-          }
-        }
-        await daemon.replyCallback(
-          callback.id,
-          result: const {'approved': true},
-        );
       case 'ui.resolve_host_secrets':
         if (!handleResolveHostSecrets) return;
         final syncFn = _syncHostSecrets;
         if (syncFn == null) return;
         await replyHostSecrets(daemon, callback, syncFn);
     }
+  }
+
+  Future<bool> _reviewForwardKey(Map<String, dynamic> params) async {
+    final hostId = params['hostId'];
+    final hostname = params['hostname'];
+    final port = params['port'];
+    final keyType = params['keyType'];
+    final fingerprint = params['fingerprint'];
+    if (hostId is! String ||
+        hostname is! String ||
+        port is! num ||
+        keyType is! String ||
+        fingerprint is! String) {
+      return false;
+    }
+    final commandId = params['commandId'];
+    if (commandId != null && commandId != _pendingCommands[hostId]) {
+      return false;
+    }
+    final attempt = _cancels[hostId];
+    if (attempt == null) return false;
+    bool cancelled() =>
+        _disposed ||
+        attempt.isCompleted ||
+        !identical(_cancels[hostId], attempt);
+    final presented = SshHostKey(
+      hostname: hostname,
+      port: port.toInt(),
+      keyType: keyType,
+      fingerprint: fingerprint,
+    );
+    final repository = _knownHosts;
+    final stored = await repository?.find(
+      hostname,
+      presented.port,
+      protocol: presented.protocol,
+    );
+    if (cancelled()) return false;
+    if (stored != null) return stored.matches(presented);
+
+    final review = HostKeyReview(presented: presented);
+    final reviewer = _reviewHostKeyHandlers[hostId] ?? onReviewHostKey;
+    final targetHost = _hosts.byId(hostId);
+    final bool trusted;
+    if (reviewer != null && targetHost != null) {
+      trusted = await reviewer(targetHost, review);
+    } else {
+      final decision = Completer<bool>();
+      _hostKeyDecisions[hostId] = decision;
+      _setRuntime(hostId, runtimeOf(hostId).copyWith(hostKeyReview: review));
+      trusted = await decision.future;
+    }
+    if (!trusted || cancelled()) return false;
+    if (repository != null && !await repository.trustIfAbsent(presented)) {
+      final latest = await repository.find(
+        hostname,
+        presented.port,
+        protocol: presented.protocol,
+      );
+      if (latest == null || !latest.matches(presented)) return false;
+    }
+    return !cancelled();
   }
 }
 

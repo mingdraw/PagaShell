@@ -9,7 +9,7 @@ use anyhow::Result;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::ssh::{
@@ -336,6 +336,7 @@ impl Phase {
 
 struct ServiceRuntime {
     generation: u64,
+    command_id: Option<u64>,
     phase: Phase,
     error: Option<String>,
     port_errors: HashMap<(String, u16), String>,
@@ -343,7 +344,7 @@ struct ServiceRuntime {
     active_ports: Vec<SyncedForwardPort>,
     session_id: Option<u32>,
     cancel: CancellationToken,
-    cleanup_notify: Option<Arc<Notify>>,
+    cleanup_done: Option<CancellationToken>,
 }
 
 impl ServiceRuntime {
@@ -378,6 +379,10 @@ struct ForwardInner {
     config: SyncedGlobalPortForwardConfig,
     runtimes: HashMap<String, ServiceRuntime>,
     generation_seq: u64,
+    // The UI can issue stop before a pending start acquires the state lock.
+    // Retain the stop order even if no listener has been registered yet.
+    stopped_through: HashMap<String, u64>,
+    stopped_all_through: u64,
 }
 
 pub(crate) struct PortForwardManager {
@@ -412,6 +417,10 @@ impl PortForwardManager {
 
     pub(crate) async fn status_snapshot(&self) -> Value {
         let inner = self.inner.read().await;
+        Self::snapshot(&inner)
+    }
+
+    fn snapshot(inner: &ForwardInner) -> Value {
         let runtimes: serde_json::Map<String, Value> = inner
             .runtimes
             .iter()
@@ -434,42 +443,42 @@ impl PortForwardManager {
         override_ports: Option<Vec<SyncedForwardPort>>,
         allow_host_key_prompt: bool,
         override_chain: Option<OverrideConnectChain>,
+        command_id: Option<u64>,
     ) -> std::result::Result<Value, String> {
-        loop {
-            let pending_cleanup = {
-                let inner = self.inner.read().await;
-                inner
-                    .runtimes
-                    .get(host_id)
-                    .filter(|r| r.phase == Phase::Stopping)
-                    .and_then(|r| r.cleanup_notify.clone())
-            };
-            if let Some(notify) = pending_cleanup {
-                notify.notified().await;
-                continue;
-            }
-            break;
-        }
-
         let Some(hub) = self.hub.upgrade() else {
-            return Err("守护进程未就绪".into());
+            return Err("本地服务未就绪".into());
         };
 
-        let ports = {
-            let inner = self.inner.read().await;
+        // Reserve the ports and the runtime together. Snapshot directly from the
+        // guard: taking another read lock can deadlock behind a queued writer.
+        let cancel = CancellationToken::new();
+        let (gen, enabled_ports) = loop {
+            let state = hub.state.read().await;
+            let mut inner = self.inner.write().await;
+            if hub.is_shutting_down()
+                || command_id.is_some_and(|id| {
+                    id <= inner.stopped_all_through
+                        || inner
+                            .stopped_through
+                            .get(host_id)
+                            .is_some_and(|stop| id <= *stop)
+                })
+            {
+                return Err("已取消端口转发启动".into());
+            }
             if let Some(existing) = inner.runtimes.get(host_id) {
+                if let Some(done) = existing.cleanup_done.clone() {
+                    drop(inner);
+                    drop(state);
+                    done.cancelled().await;
+                    continue;
+                }
                 if existing.phase.is_alive() {
-                    return Ok(self.status_snapshot().await);
+                    return Ok(Self::snapshot(&inner));
                 }
             }
-            let p = override_ports.unwrap_or_else(|| inner.config.ports_for(host_id));
-            validate_forward_ports(&p, false)?;
-            p
-        };
-
-        // Verify host capability unless caller supplied explicit override chain (though still check host existence/mosh when synced).
-        {
-            let state = hub.state.read().await;
+            let ports = override_ports.unwrap_or_else(|| inner.config.ports_for(host_id));
+            validate_forward_ports(&ports, false)?;
             let host = state
                 .hosts
                 .get(host_id)
@@ -487,32 +496,16 @@ impl PortForwardManager {
                     return Err("服务配置已变更，请重新连接".into());
                 }
             }
-        }
-
-        let enabled_ports: Vec<SyncedForwardPort> =
-            ports.into_iter().filter(|p| p.enabled).collect();
-        if enabled_ports.is_empty() {
-            return Err("请至少启用一组端口映射".into());
-        }
-
-        let conflict = {
-            let state = hub.state.read().await;
-            let inner = self.inner.read().await;
-            find_running_local_conflict(&state, &inner, host_id, &enabled_ports)
-        };
-        if let Some((port, host_name)) = conflict {
-            return Err(format!(
-                "本地端口 {port} 已被运行中的服务「{host_name}」占用"
-            ));
-        }
-
-        let cancel = CancellationToken::new();
-        let gen = {
-            let mut inner = self.inner.write().await;
-            if let Some(existing) = inner.runtimes.get(host_id) {
-                if existing.phase.is_alive() {
-                    return Ok(self.status_snapshot().await);
-                }
+            let enabled_ports: Vec<_> = ports.into_iter().filter(|p| p.enabled).collect();
+            if enabled_ports.is_empty() {
+                return Err("请至少启用一组端口映射".into());
+            }
+            if let Some((port, host_name)) =
+                find_running_local_conflict(&state, &inner, host_id, &enabled_ports)
+            {
+                return Err(format!(
+                    "本地端口 {port} 已被运行中的服务「{host_name}」占用"
+                ));
             }
             inner.generation_seq += 1;
             let gen = inner.generation_seq;
@@ -520,6 +513,7 @@ impl PortForwardManager {
                 host_id.to_owned(),
                 ServiceRuntime {
                     generation: gen,
+                    command_id,
                     phase: Phase::Connecting,
                     error: None,
                     port_errors: HashMap::new(),
@@ -527,38 +521,40 @@ impl PortForwardManager {
                     active_ports: enabled_ports.clone(),
                     session_id: None,
                     cancel: cancel.clone(),
-                    cleanup_notify: None,
+                    cleanup_done: None,
                 },
             );
-            gen
+            break (gen, enabled_ports);
         };
         self.refresh_tray_and_emit().await;
 
+        let use_synced_credentials = override_chain.is_none();
         let mut chain_res = {
             let state = hub.state.read().await;
-            if let Some(ov) = override_chain.clone() {
+            if let Some(ov) = override_chain {
                 build_connect_chain_from_override(&state, ov)
             } else {
                 build_connect_chain_from_state(&state, host_id, false).map(|(req, _)| req)
             }
         };
 
-        if override_chain.is_none() {
+        if use_synced_credentials {
             if let Err(ConnectError::Other {
                 code: "ssh_credentials_unavailable" | "ssh_gateway_unavailable",
                 ..
             }) = &chain_res
             {
                 let ui_attached = hub.state.read().await.ui_attached;
-                if ui_attached && !cancel.is_cancelled() {
-                    let _ = hub
-                        .call_ui_callback(
-                            "ui.resolve_host_secrets",
-                            json!({ "hostId": host_id }),
-                            false,
-                            SECRET_RESOLVE_TIMEOUT,
-                        )
-                        .await;
+                if ui_attached {
+                    let resolve = hub.call_ui_callback(
+                        "ui.resolve_host_secrets",
+                        json!({ "hostId": host_id }),
+                        false,
+                        SECRET_RESOLVE_TIMEOUT,
+                    );
+                    if cancel.run_until_cancelled(resolve).await.is_none() {
+                        return Err("已取消端口转发启动".into());
+                    }
                     let state = hub.state.read().await;
                     chain_res =
                         build_connect_chain_from_state(&state, host_id, false).map(|(req, _)| req);
@@ -587,6 +583,7 @@ impl PortForwardManager {
                             "ui.forward_host_key_review",
                             json!({
                                 "hostId": hid_inner,
+                                "commandId": command_id,
                                 "endpointHostId": prompt.host_id,
                                 "hostname": prompt.hostname,
                                 "port": prompt.port,
@@ -730,40 +727,51 @@ impl PortForwardManager {
         Ok(self.status_snapshot().await)
     }
 
-    pub(crate) async fn stop(&self, host_id: &str) -> Value {
-        let (session_id, cancel, cleanup_notify, already_stopping) = {
+    pub(crate) async fn stop(&self, host_id: &str, command_id: Option<u64>) -> Value {
+        self.stop_one(host_id, command_id).await;
+        self.status_snapshot().await
+    }
+
+    async fn stop_one(&self, host_id: &str, command_id: Option<u64>) {
+        let (session_id, done) = {
             let mut inner = self.inner.write().await;
+            if let Some(id) = command_id.filter(|id| *id > inner.stopped_all_through) {
+                let last = inner.stopped_through.entry(host_id.to_owned()).or_default();
+                *last = (*last).max(id);
+            }
             let next_gen = inner.generation_seq + 1;
             let Some(rt) = inner.runtimes.get_mut(host_id) else {
-                return self.status_snapshot().await;
+                return;
             };
-            if let Some(existing_notify) = &rt.cleanup_notify {
-                (None, None, Some(existing_notify.clone()), true)
-            } else {
-                if !rt.phase.is_alive() && rt.session_id.is_none() {
-                    return self.status_snapshot().await;
-                }
-                rt.phase = Phase::Stopping;
-                let cancel = rt.cancel.clone();
-                cancel.cancel();
-                let sid = rt.session_id.take();
-                rt.generation = next_gen;
-                let notify = Arc::new(Notify::new());
-                rt.cleanup_notify = Some(notify.clone());
-                inner.generation_seq = next_gen;
-                (sid, Some(cancel), Some(notify), false)
+            if command_id
+                .zip(rt.command_id)
+                .is_some_and(|(stop, start)| stop < start)
+            {
+                return;
             }
+            if let Some(done) = rt.cleanup_done.clone() {
+                // Unlike notify_waiters, completion is visible to late waiters.
+                drop(inner);
+                done.cancelled().await;
+                return;
+            }
+            if !rt.phase.is_alive() && rt.session_id.is_none() {
+                inner.runtimes.remove(host_id);
+                drop(inner);
+                self.refresh_tray_and_emit().await;
+                return;
+            }
+            rt.phase = Phase::Stopping;
+            rt.cancel.cancel();
+            rt.generation = next_gen;
+            let sid = rt.session_id.take();
+            let done = CancellationToken::new();
+            rt.cleanup_done = Some(done.clone());
+            inner.generation_seq = next_gen;
+            (sid, done)
         };
 
-        if already_stopping {
-            if let Some(notify) = cleanup_notify {
-                notify.notified().await;
-            }
-            return self.status_snapshot().await;
-        }
-
         self.refresh_tray_and_emit().await;
-        let _ = cancel;
         if let Some(sid) = session_id {
             self.backend.disconnect(sid).await;
         }
@@ -776,16 +784,17 @@ impl PortForwardManager {
                 }
             }
         }
-        if let Some(notify) = cleanup_notify {
-            notify.notify_waiters();
-        }
+        done.cancel();
         self.refresh_tray_and_emit().await;
-        self.status_snapshot().await
     }
 
-    pub(crate) async fn stop_all(&self) -> Value {
+    pub(crate) async fn stop_all(&self, command_id: Option<u64>) -> Value {
         let ids: Vec<String> = {
-            let inner = self.inner.read().await;
+            let mut inner = self.inner.write().await;
+            if let Some(id) = command_id.filter(|id| *id > inner.stopped_all_through) {
+                inner.stopped_all_through = id;
+                inner.stopped_through.retain(|_, stop| *stop > id);
+            }
             inner
                 .runtimes
                 .iter()
@@ -794,7 +803,7 @@ impl PortForwardManager {
                 .collect()
         };
         for id in ids {
-            let _ = self.stop(&id).await;
+            self.stop_one(&id, command_id).await;
         }
         self.status_snapshot().await
     }
@@ -839,14 +848,14 @@ impl PortForwardManager {
                 .is_some_and(|rt| rt.phase.is_alive())
         };
         if is_alive {
-            let _ = self.stop(host_id).await;
+            let _ = self.stop(host_id, None).await;
             return true;
         }
-        self.start(host_id, None, false, None).await.is_ok()
+        self.start(host_id, None, false, None, None).await.is_ok()
     }
 
     pub(crate) async fn shutdown(&self) {
-        let _ = self.stop_all().await;
+        let _ = self.stop_all(None).await;
     }
 
     async fn handle_forward_event(
@@ -1189,14 +1198,13 @@ fn tr_lang<'a>(code: &str, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a s
 mod tests {
     use super::*;
     use crate::daemon::{
-        ipc_server::NoopHostCallbacks,
         ssh_connect::HostKeyReviewPrompt,
         state::{SyncedHost, SyncedSettings},
     };
     use tokio::sync::{oneshot, Mutex};
 
     struct FakeForwardBackend {
-        connect_mode: Mutex<String>, // "ok" | "untrusted" | "changed"
+        connect_mode: Mutex<String>, // "ok" | "pending" | "untrusted" | "changed"
         sink: Mutex<Option<ForwardEventSink>>,
         disconnected: Arc<Mutex<Vec<u32>>>,
     }
@@ -1225,6 +1233,7 @@ mod tests {
                 .unwrap_or_default();
             Box::pin(async move {
                 match mode.as_str() {
+                    "pending" => std::future::pending().await,
                     "untrusted" => Err(ConnectError::HostKeyUntrusted(Box::new(
                         HostKeyReviewPrompt {
                             host_id: "h1".into(),
@@ -1302,9 +1311,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manages_lifecycle_conflicts_host_key_failure_and_tray_toggle() {
+    async fn stopping_an_unregistered_forward_does_not_block_status_or_exit() {
         let (tx, _rx) = oneshot::channel();
-        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        let hub = DaemonHub::new(tx);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let stopped = hub.forward.stop("not-started", None).await;
+            assert_eq!(stopped["runtimes"], json!({}));
+            assert_eq!(hub.forward.status_snapshot().await, stopped);
+            assert_eq!(hub.forward.stop_all(None).await, stopped);
+            hub.forward.shutdown().await;
+        })
+        .await
+        .expect("cancelling an invalid start must release the runtime lock");
+    }
+
+    async fn fixture() -> (
+        Arc<DaemonHub>,
+        Arc<FakeForwardBackend>,
+        Arc<PortForwardManager>,
+    ) {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
         {
             let mut state = hub.state.write().await;
             state.settings = SyncedSettings::default();
@@ -1363,8 +1390,70 @@ mod tests {
             ],
         })
         .await;
+        (hub, backend, mgr)
+    }
 
-        let snap = mgr.start("h1", None, false, None).await.unwrap();
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_handshake_and_allows_restart() {
+        let (_hub, backend, mgr) = fixture().await;
+        *backend.connect_mode.lock().await = "pending".into();
+        let mut start = Box::pin(mgr.start("h1", None, true, None, None));
+        assert!(futures_util::poll!(&mut start).is_pending());
+        assert_eq!(mgr.stop_all(None).await["runtimes"], json!({}));
+        assert!(tokio::time::timeout(Duration::from_secs(1), start)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("已取消"));
+        *backend.connect_mode.lock().await = "ok".into();
+        mgr.start("h1", None, false, None, None).await.unwrap();
+        mgr.shutdown().await;
+        assert_eq!(*backend.disconnected.lock().await, [700]);
+    }
+
+    #[tokio::test]
+    async fn stop_before_registration_prevents_late_start_but_allows_newer_requests() {
+        let (hub, backend, mgr) = fixture().await;
+        let state = hub.state.write().await;
+        let mut pending = Box::pin(mgr.start("h1", None, false, None, Some(1)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(mgr.stop("h1", Some(2)).await["runtimes"], json!({}));
+        drop(state);
+        assert!(pending.await.unwrap_err().contains("已取消"));
+        assert!(backend.sink.lock().await.is_none());
+        mgr.stop_all(Some(4)).await;
+        assert!(mgr.start("h2", None, false, None, Some(3)).await.is_err());
+        mgr.start("h1", None, false, None, Some(5)).await.unwrap();
+        mgr.stop("h1", Some(2)).await;
+        mgr.stop_all(Some(4)).await;
+        assert!(backend.disconnected.lock().await.is_empty());
+        mgr.stop_all(Some(6)).await;
+        assert_eq!(*backend.disconnected.lock().await, [700]);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_stop_all_and_stop_wait_for_the_same_cleanup() {
+        let (_hub, backend, mgr) = fixture().await;
+        mgr.start("h1", None, false, None, None).await.unwrap();
+        let gate = backend.disconnected.lock().await;
+        let mut stop = Box::pin(mgr.stop("h1", None));
+        let mut all = Box::pin(mgr.stop_all(None));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(futures_util::poll!(&mut all).is_pending());
+        drop(gate);
+        let (a, b) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(stop, all) })
+                .await
+                .unwrap();
+        assert_eq!(a["runtimes"], json!({}));
+        assert_eq!(a, b);
+        assert_eq!(*backend.disconnected.lock().await, [700]);
+    }
+
+    #[tokio::test]
+    async fn manages_lifecycle_conflicts_host_key_failure_and_tray_toggle() {
+        let (hub, backend, mgr) = fixture().await;
+        let snap = mgr.start("h1", None, false, None, None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let rt_h1 = &snap["runtimes"]["h1"];
         assert_eq!(rt_h1["hostId"], "h1");
@@ -1372,7 +1461,7 @@ mod tests {
         assert_eq!(hub.state.read().await.services.port_forward_running, 1);
 
         // Local port conflict rejected on h2.
-        let conflict = mgr.start("h2", None, false, None).await.unwrap_err();
+        let conflict = mgr.start("h2", None, false, None, None).await.unwrap_err();
         assert!(conflict.contains("8080"));
 
         // Port error + recovery + tray toggle stop.
@@ -1412,13 +1501,17 @@ mod tests {
         assert_eq!(hub.state.read().await.services.port_forward_running, 0);
         assert!(!backend.disconnected.lock().await.is_empty());
 
-        // Untrusted key in headless tray toggle returns false so UI wakes.
+        // An untrusted key requires an interactive host-key review.
         *backend.connect_mode.lock().await = "untrusted".into();
         assert!(!mgr.handle_tray_toggle("h1").await);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), mgr.stop("h1", None))
+            .await
+            .expect("a failed connection has no active listener to wait for");
+        assert_eq!(stopped["runtimes"], json!({}));
 
         // HostKeyChanged records failure and clears matching known_host on clear_host_key_failure.
         *backend.connect_mode.lock().await = "changed".into();
-        let err = mgr.start("h1", None, true, None).await.unwrap_err();
+        let err = mgr.start("h1", None, true, None, None).await.unwrap_err();
         assert_eq!(err, "ssh_host_key_changed");
         let fail_snap = mgr.status_snapshot().await;
         assert_eq!(fail_snap["runtimes"]["h1"]["phase"], "failed");
