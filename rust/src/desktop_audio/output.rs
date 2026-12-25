@@ -283,12 +283,13 @@ impl Renderer {
                 }
             };
             let input = &mut self.input[..2 * consume];
-            for pair in input.chunks_exact_mut(2) {
-                pair.copy_from_slice(&self.buffer.frames.pop().unwrap_or_default());
+            for pair in input.as_chunks_mut::<2>().0 {
+                *pair = self.buffer.frames.pop().unwrap_or_default();
             }
             let output = &mut self.output[..2 * play];
             stretch(input, 2, output);
-            for (frame, pair) in chunk.chunks_exact_mut(channels).zip(output.chunks_exact(2)) {
+            let (pairs, _) = output.as_chunks::<2>();
+            for (frame, pair) in chunk.chunks_exact_mut(channels).zip(pairs) {
                 let left = i32::from(pair[0]) * i32::from(gains[0]) / 65535;
                 let right = i32::from(pair[1]) * i32::from(gains[1]) / 65535;
                 if channels == 1 {
