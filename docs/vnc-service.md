@@ -13,7 +13,7 @@
 
 显示默认按窗口缩放并保留宽高比（支持最高 5K/6K Retina 及 2400 万像素画面）。可在顶部工具栏或展开后的全屏固定栏在线切换「自动 / 高画质 / 均衡 / 流畅」。手动选择流畅档会请求 16 位 RGB565；使用逐次请求更新的服务端会降低刷新请求频率。自动模式同时考虑网络状况和画面更新速度。VNC 不提供 SFTP 或 SSH 端口转发入口。
 
-macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可用时会自动切回 Flutter 渲染，也可用 `PAGASHELL_RDP_TEXTURE=0` 启动 PagaShell 以手动切回。切换标签页或将窗口切到后台时，VNC 暂停请求或订阅新画面；返回时继续显示期间合并的变更。
+macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可用时会自动切回 Flutter 渲染，也可用 `PAGASHELL_RDP_TEXTURE=0` 启动 PagaShell 以手动切回。切换到其他应用时，只要当前 VNC 标签仍然可见，画面就会继续刷新。切换标签、最小化或隐藏窗口后暂停请求或订阅新画面，重新可见时显示期间合并的变更。
 
 全屏时将鼠标移到顶部中央可唤出工具栏。「退出全屏」保留连接；点击「关闭当前标签」会退出全屏并关闭当前 VNC 标签。
 
@@ -44,7 +44,7 @@ macOS、Windows、Linux 默认使用原生纹理显示 VNC 画面。纹理不可
 - Rust 引擎基于本地补丁版 `vnc-rs 0.6.0`（见 `rust/vendor/vnc-rs`），经 flutter_rust_bridge 接入。
 - 客户端通过 `-259` 探测音频能力。只有收到服务端确认且用户开启接收后，才会请求 48 kHz、16 位双声道 PCM 并启用传输。关闭时发送 Disable 并释放播放缓冲。音频数据直接送入会话播放队列，单独的音频能力确认不消耗画面请求。
 - 兼容 `RFB 003.889` 握手并协商 `RFB 003.008`，实现 Apple ARD 安全类型 `30`（DH + MD5 + AES-128-ECB）、原生 32 位像素格式直通（含 LE BGRA / BE xRGB）、16 位 RGB565 动态切换（含光标解码）、`SetColorMapEntries` 忽略及 macOS `Option` / `Command` 键位映射。切换像素格式时会等待当前更新结束，再请求全量刷新。
-- VNC 与 RDP 共享持久帧流。VNC 逐次请求时最多预取两次未交付的有效更新；支持 [ContinuousUpdates](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#enablecontinuousupdates) 的服务端确认能力后可主动推送。后台、前端消费不及时或要切换像素格式时暂停推送，已在途的更新仍合并进帧缓冲。切换像素格式前等待推送停止的确认，并响应服务端的 [Fence](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#serverfence) 请求。
+- VNC 与 RDP 共享持久帧流。VNC 逐次请求时最多预取两次未交付的有效更新。支持 [ContinuousUpdates](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#enablecontinuousupdates) 的服务端确认能力后可主动推送。标签或窗口不可见、前端消费不及时或要切换像素格式时暂停推送，已在途的更新仍合并进帧缓冲。切换像素格式前等待推送停止的确认，并响应服务端的 [Fence](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#serverfence) 请求。
 - 逐次请求时，高画质档对小范围更新缩短等待。窗口可见、显示端已准备好接收且仅有一次已完成的有效更新时，若累计变化不超过 16,384 个像素，下一次增量请求可提前 8 毫秒。空闲期最多保留两个刷新间隔的余量。可见且等待收帧时，高画质增量请求对最多 4 毫秒的唤醒延迟沿用原计划时间，避免延迟累积。积压、降档和连续推送沿用各自的节奏。持续小更新可能增加请求频率和带宽占用。
 - 在高画质拉取模式下，键鼠输入成功发出后的 32 毫秒内，如果上一条含像素的更新已经交付、窗口可见且显示端正在请求下一帧，大范围更新也可按 8 毫秒间隔请求。按上一条请求的计划时间计算，同一帧的多次输入不会叠加提前量。空回复不触发加速。连续输入可能增加 CPU 与带宽占用。
 - 高画质增量响应若只有一个至少 16,384 像素的图像矩形，收到并校验矩形头后，可在接收像素期间按原定时间发出下一条请求。要求窗口可见、已有底图、显示端正在等帧且没有更新积压。当前响应和预取共占两个位置，最多只有一个请求还没开始收到响应。切换像素格式前要等两条响应都完成。全量刷新、CopyRect、多矩形和连续推送不使用这项预取。见[分块传图实测](performance.md#desktop-payload-20261214)。

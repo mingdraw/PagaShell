@@ -165,8 +165,11 @@ void main() {
     await session.close();
   });
 
-  testWidgets('局部像素更新保留其余画面，跳帧恢复和分辨率变化可完整替换', (tester) async {
+  testWidgets('窗口失焦期间局部像素更新保留其余画面，重新聚焦后可完整替换', (tester) async {
     final session = FakeRdpSession();
+    addTearDown(() {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
     final errors = <String>[];
     await tester.pumpWidget(
       ShadcnTestApp(
@@ -186,6 +189,10 @@ void main() {
     );
     await waitForUpdate(tester, () => hasDesktopImage(tester));
     final beforePatch = current(tester).generation;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(hasDesktopImage(tester), isTrue);
+    expect(current(tester).generation, beforePatch);
     session.output.add(
       RdpFrame(
         width: 4,
@@ -198,6 +205,7 @@ void main() {
       ),
     );
     await waitForUpdate(tester, () => current(tester).generation > beforePatch);
+    expect(hasDesktopImage(tester), isTrue);
     final data = await tester.runAsync(() async {
       final surface = current(tester);
       final recorder = ui.PictureRecorder();
@@ -215,6 +223,9 @@ void main() {
     expect(bytes.sublist((1 * 4 + 2) * 4, (1 * 4 + 3) * 4), [255, 0, 0, 255]);
     expect(bytes.sublist(0, 4), [255, 255, 255, 255]);
     expect(bytes.sublist(bytes.length - 4), [255, 255, 255, 255]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(hasDesktopImage(tester), isTrue);
     session.output.add(
       RdpFrame(
         width: 6,
@@ -320,6 +331,65 @@ void main() {
       await tester.pump();
       return session;
     }
+
+    testWidgets('${vnc ? 'VNC' : 'RDP'} 切到其他应用时释放键鼠并保留可见窗口的纹理和帧流', (
+      tester,
+    ) async {
+      final session = await showDesktop(tester);
+      final texture = find.byType(Texture);
+      final mouse = await tester.startGesture(
+        tester.getCenter(texture),
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+      addTearDown(() {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      });
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(session.pointers.last.$3, 0x1000);
+      if (session is FakeVncSession) {
+        expect(session.symbols.last, (0xffe3, false));
+      } else {
+        expect(session.keys.last, (0x1d, false, false));
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await mouse.up();
+      await mouse.moveTo(tester.getCenter(texture) + const Offset(10, 0));
+      await tester.pump();
+      if (session is FakeVncSession) {
+        expect(session.symbols, [(0xffe3, true), (0xffe3, false)]);
+      } else {
+        expect(session.keys, [(0x1d, true, false), (0x1d, false, false)]);
+      }
+      expect(session.pointers.map((p) => p.$3), [0x9000, 0x1000]);
+      expect(session.output.hasListener, isTrue);
+      expect(tester.widget<Texture>(texture).textureId, 123);
+      // A remote resize must arrive without first refocusing the window.
+      session.output.add(
+        RdpFrame(
+          width: 960,
+          height: 540,
+          rgba: Uint8List(0),
+          patchWidth: 0,
+          patchHeight: 0,
+          textureId: 123,
+        ),
+      );
+      await waitForUpdate(
+        tester,
+        () => tester.getSize(texture) == const Size(960, 540),
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(tester.widget<Texture>(texture).textureId, 123);
+      expect(session.closes, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
     testWidgets('${vnc ? 'VNC' : 'RDP'} 首次移动立即发送，连续移动限频并在点击前发出末次位置', (
       tester,
@@ -541,6 +611,53 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await session.close();
   }, skip: !Platform.isWindows);
+
+  testWidgets('窗口仅失焦时不重建呈现，隐藏后重新可见时无需等到聚焦', (tester) async {
+    final session = _PresentationLifecycleSession();
+    addTearDown(session.close);
+    final visible = ValueNotifier<bool>(true);
+    addTearDown(visible.dispose);
+    addTearDown(() {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    });
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: WorkspaceVisibility(
+          notifier: visible,
+          child: RdpDesktopPanel(session: session, active: true, onError: fail),
+        ),
+      ),
+    );
+    Future<void> lifecycle(AppLifecycleState state) async {
+      tester.binding.handleAppLifecycleStateChanged(state);
+      await tester.pump();
+    }
+
+    for (var i = 0; i < 3; i++) {
+      await lifecycle(AppLifecycleState.inactive);
+      expect(session.frameListeners, 1);
+      expect(session.networkListeners, 1);
+      await lifecycle(AppLifecycleState.resumed);
+    }
+    expect(session.stopCalls, 0);
+    expect(session.suspendCalls, 0);
+    expect(session.resumeCalls, 0);
+
+    await lifecycle(AppLifecycleState.inactive);
+    await lifecycle(AppLifecycleState.hidden);
+    await waitForUpdate(tester, () => session.suspendCalls == 1);
+    expect(session.frameListeners, 0);
+    expect(session.networkListeners, 0);
+    visible.value = false;
+    await lifecycle(AppLifecycleState.inactive);
+    expect(session.resumeCalls, 0);
+    visible.value = true;
+    await waitForUpdate(tester, () => session.frameListeners == 1);
+    expect(session.resumeCalls, 1);
+    await lifecycle(AppLifecycleState.resumed);
+    expect(session.resumeCalls, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('释放面板时正在挂起或恢复呈现不崩溃且不泄漏订阅', (tester) async {
     final visible = ValueNotifier<bool>(true);

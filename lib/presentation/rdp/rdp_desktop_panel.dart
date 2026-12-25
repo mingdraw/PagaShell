@@ -122,6 +122,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   static const _wheelInterval = Duration(milliseconds: 16);
 
   bool get _appResumed => _lifecycle == AppLifecycleState.resumed;
+  // A desktop window can remain visible beside the app that has input focus.
+  bool get _windowVisible =>
+      workspaceVisible &&
+      (_appResumed || _lifecycle == AppLifecycleState.inactive);
+  bool get _acceptsInput =>
+      widget.active && _appResumed && workspaceVisible && !_failed;
   bool get _isVnc => widget.session is VncEngineSession;
   RdpResolution get _currentResolution =>
       RdpResolution(_surface.width, _surface.height);
@@ -323,8 +329,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   void _syncFrames() {
     if (_disposed || !mounted) return;
-    final paused = !widget.active || !_appResumed || !workspaceVisible;
-    final release = !_appResumed || !workspaceVisible;
+    final release = !_windowVisible;
+    final paused = !widget.active || release;
     if (paused == _framesPaused && release == _releaseRequested) return;
     _framesPaused = paused;
     _releaseRequested = release;
@@ -402,11 +408,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   void _syncKeyboard() {
     final session = widget.session;
     if (session is! RdpKeyboardSyncSession ||
-        !widget.active ||
-        !_appResumed ||
-        !workspaceVisible ||
-        !_focus.hasFocus ||
-        _failed) {
+        !_acceptsInput ||
+        !_focus.hasFocus) {
       return;
     }
     final locks = HardwareKeyboard.instance.lockModesEnabled;
@@ -418,12 +421,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _syncLocalTextInput() {
-    if (!_useLocalIme ||
-        !widget.active ||
-        !_appResumed ||
-        !workspaceVisible ||
-        !_focus.hasFocus ||
-        _failed) {
+    if (!_useLocalIme || !_acceptsInput || !_focus.hasFocus) {
       _localTextInput.close();
       return;
     }
@@ -438,12 +436,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   bool get _captureKeyboard =>
       !_useLocalIme &&
-      !_failed &&
-      widget.active &&
+      _acceptsInput &&
       widget.fullscreen &&
       !widget.fullscreenBusy &&
-      _appResumed &&
-      workspaceVisible &&
       _focus.hasFocus &&
       _openMenus == 0 &&
       widget.session is! VncEngineSession;
@@ -487,7 +482,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _commitLocalText(String text) {
-    if (_failed || !widget.active || !_appResumed || !_focus.hasFocus) return;
+    if (!_acceptsInput || !_focus.hasFocus) return;
     final session = widget.session;
     for (var offset = 0; offset < text.length;) {
       var end = math.min(offset + _imeTextChunk, text.length);
@@ -523,11 +518,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   void _syncNetworkStats() {
     final session = widget.session;
     final shouldListen =
-        !_framesPaused &&
-        widget.active &&
-        _appResumed &&
-        workspaceVisible &&
-        !_failed;
+        !_framesPaused && widget.active && _windowVisible && !_failed;
     if (!shouldListen) {
       unawaited(_networkSub?.cancel());
       _networkSub = null;
@@ -638,7 +629,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
-    if (!widget.active) return KeyEventResult.ignored;
+    if (!_acceptsInput) return KeyEventResult.ignored;
     if (_fullscreenShortcutKey == event.physicalKey) {
       if (event is! KeyRepeatEvent) _fullscreenShortcutKey = null;
       if (event is! KeyDownEvent) return KeyEventResult.handled;
@@ -840,7 +831,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _moving(PointerEvent event) {
-    if (!widget.active) return;
+    if (!_acceptsInput) return;
     _position = event.localPosition;
     _cursorPosition.value = _position;
     _move = _position;
@@ -849,7 +840,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _button(PointerEvent event, bool down) {
-    if (!widget.active) return;
+    if (!_acceptsInput) return;
     if (down && _useLocalIme) {
       _imeAnchor = event.position;
       _syncLocalTextInput();
@@ -878,7 +869,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _scroll(PointerSignalEvent event) {
-    if (!widget.active || event is! PointerScrollEvent) return;
+    if (!_acceptsInput || event is! PointerScrollEvent) return;
     GestureBinding.instance.pointerSignalResolver.register(event, (resolved) {
       _flushMove();
       _wheelPosition = event.localPosition;
