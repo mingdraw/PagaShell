@@ -13,6 +13,12 @@ struct TunProxyExceptions: Codable, Equatable {
       && ["HTTP", "HTTPS", "SOCKS"].contains { enabled("\($0)Enable") }
   }
 
+  static func withdrawn(_ removed: Set<String>, from values: [String: Any]) -> Bool {
+    if !manual(values) { return true }
+    let published = (values["ExceptionsList"] as? [String] ?? []).map { $0.lowercased() }
+    return removed.isDisjoint(with: published)
+  }
+
   static func merge(_ current: [String]?, previous: Self?, requested: [String]) -> ([String]?, Self?) {
     var entries = current ?? []
     let wanted = Set(requested.map { $0.lowercased() })
@@ -116,19 +122,19 @@ struct ProxyBypassJournal {
 private struct ProxyBypass {
   let journal: ProxyBypassJournal
 
-  func update(_ requested: [String]) throws -> Bool {
+  func update(_ requested: [String]) throws -> (verify: Bool, removed: Set<String>) {
     let record = try journal.load()
     let previous = record.entries
     if requested.isEmpty && previous.isEmpty && !record.needsApply {
       _ = unlink(journal.file.path + ".pending")
-      return false
+      return (false, [])
     }
     guard let prefs = SCPreferencesCreate(nil, "PagaShell TUN" as CFString, nil),
           SCPreferencesLock(prefs, false) else { throw ProxyBypassError.unavailable }
     defer { SCPreferencesUnlock(prefs) }
     SCPreferencesSynchronize(prefs)
     var active = Set<String>()
-    if !requested.isEmpty {
+    if !requested.isEmpty || !previous.isEmpty {
       guard let store = SCDynamicStoreCreate(nil, "PagaShell TUN" as CFString, nil, nil) else {
         throw ProxyBypassError.unavailable
       }
@@ -138,9 +144,13 @@ private struct ProxyBypass {
            let primary = state["PrimaryService"] as? String { active.insert(primary) }
       }
     }
-    var next: ProxyBypassJournal.Ownership = [:]
+    // A VPN or primary service can disappear while configd is switching
+    // networks. Keep its ownership until we can inspect its preferences again.
+    var next = previous
     var changed = false
     var verify = false
+    var removed = Set<String>()
+    var retained = Set<String>()
     for id in active.union(previous.keys) {
       guard let service = SCNetworkServiceCopy(prefs, id as CFString),
             let proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies),
@@ -150,10 +160,14 @@ private struct ProxyBypass {
       }
       let applies = active.contains(id) && SCNetworkServiceGetEnabled(service)
         && SCNetworkProtocolGetEnabled(proto) && TunProxyExceptions.manual(values)
-      verify = verify || applies
+      verify = verify || (applies && !requested.isEmpty)
       let current = values["ExceptionsList"] as? [String]
       let (entries, owned) = TunProxyExceptions.merge(
         current, previous: previous[id], requested: applies ? requested : [])
+      if applies {
+        removed.formUnion((previous[id]?.added ?? []).map { $0.lowercased() })
+        retained.formUnion((entries ?? []).map { $0.lowercased() })
+      }
       next[id] = owned
       if current != entries {
         values["ExceptionsList"] = entries
@@ -168,8 +182,9 @@ private struct ProxyBypass {
                         apply: { SCPreferencesApplyChanges(prefs) })
     // A manual proxy reported only by the dynamic store must not silently
     // succeed if we could not find the corresponding primary service.
-    return verify || (!requested.isEmpty && TunProxyExceptions.manual(
+    let check = verify || (!requested.isEmpty && TunProxyExceptions.manual(
       SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]))
+    return (check, removed.subtracting(retained))
   }
 }
 
@@ -183,7 +198,20 @@ func proxyExceptions(_ path: UnsafePointer<CChar>, _ json: UnsafePointer<CChar>)
       let file = URL(fileURLWithPath: String(cString: path))
       let bypass = ProxyBypass(journal: ProxyBypassJournal(file: file))
       let entries = try JSONDecoder().decode([String].self, from: Data(String(cString: json).utf8))
-      return try bypass.update(entries) ? 2 : 0
+      let result = try bypass.update(entries)
+      // The preferences lock is released. Wait for configd to publish
+      // withdrawals too, even when the new exception list is empty.
+      if !result.removed.isEmpty {
+        for _ in 0..<15 {
+          if let values = SCDynamicStoreCopyProxies(nil) as? [String: Any],
+             TunProxyExceptions.withdrawn(result.removed, from: values) {
+            return result.verify ? 2 : 0
+          }
+          Thread.sleep(forTimeInterval: 0.1)
+        }
+        return 3
+      }
+      return result.verify ? 2 : 0
     } catch { return 1 }
   }
 }

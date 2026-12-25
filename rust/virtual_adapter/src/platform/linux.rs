@@ -255,6 +255,37 @@ pub fn bind_original_socket(sock: &Socket, iface: &NetInterface, _ipv6: bool) ->
     sock.bind_device(Some(iface.name.as_bytes()))
 }
 
+pub(super) async fn system_endpoints(limit: Duration) -> Result<std::collections::HashSet<String>> {
+    // A stub resolv.conf alone does not identify per-link VPN resolvers.
+    let mut servers = std::collections::HashSet::new();
+    if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some("nameserver") {
+                if let Some(ip) = fields
+                    .next()
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                {
+                    servers.insert(ip.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(output) =
+        run_unix_command(limit.min(Duration::from_secs(2)), RESOLVED, &["dns"]).await
+    {
+        for token in String::from_utf8_lossy(&output).split_whitespace() {
+            let address = token.split(['%', '#']).next().unwrap_or_default();
+            if let Ok(ip) = address.parse::<std::net::IpAddr>() {
+                servers.insert(ip.to_string());
+            } else if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+                servers.insert(addr.ip().to_string());
+            }
+        }
+    }
+    Ok(servers)
+}
+
 pub async fn check_dns(plan: &Plan, probe: &str, limit: Duration) -> Result<()> {
     let output = run_unix_command(limit, RESOLVED, &["domain"]).await?;
     let text = String::from_utf8_lossy(&output);

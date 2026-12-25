@@ -951,6 +951,154 @@ void main() {
     });
   }
 
+  test('编辑规则先更新监听并复用控制地址，任一阶段失败都保留旧分流', () async {
+    final env = await _setup(initialGateways: const [_page]);
+    final controller = env.controller;
+    addTearDown(controller.onClose);
+    await controller.setTunEnabled(true);
+    await controller.start();
+    final proxy = env.engine.activeProxy!;
+    final original = controller.rulesOf(_page.id);
+    final updated = [
+      ...original,
+      const ProxyRule(type: ProxyRuleType.ip, value: '192.0.2.17'),
+    ];
+    proxy.beforeRouteUpdate = () async {
+      proxy.beforeRouteUpdate = null;
+      throw const SshEngineException('网关配置无效');
+    };
+    await expectLater(
+      controller.updateGatewayRules(_page.id, updated),
+      throwsA(isA<SshEngineException>()),
+    );
+    expect(env.tun.plans, isEmpty);
+    expect(controller.rulesOf(_page.id), original);
+    env.tun.beforeReconfigure = () async {
+      expect(proxy.latestRoutes.single.rules, updated);
+      expect(env.tun.plans.last.keepControlAddresses, isTrue);
+    };
+    env.tun.failReconfigure = true;
+    await expectLater(
+      controller.updateGatewayRules(_page.id, updated),
+      throwsA(isA<SystemProxyException>()),
+    );
+    expect(proxy.latestRoutes.single.rules, original);
+    expect(controller.rulesOf(_page.id), original);
+    expect(
+      (await env.settings.readGlobalDynamicProxyConfig())!.rulesFor(_page.id),
+      original,
+    );
+    env.tun.failReconfigure = false;
+    await controller.updateGatewayRules(_page.id, updated);
+    expect(proxy.latestRoutes.single.rules, updated);
+    expect(env.tun.plans.last.gateways.single.rules, updated);
+    env.tun.beforeReconfigure = null;
+    final replacement = [
+      ...original,
+      const ProxyRule(type: ProxyRuleType.ip, value: '2001:db8:77::/48'),
+    ];
+    await controller.updateGatewayRules(_page.id, replacement);
+    expect(proxy.latestRoutes.single.rules, replacement);
+    expect(env.tun.plans.last.gateways.single.rules, replacement);
+    expect(env.engine.events.where((e) => e == 'tun.enable'), hasLength(1));
+    await controller.stop();
+  });
+
+  test('切换全局出口前保持原网卡范围，认证或绑定失败恢复分流且可重试', () async {
+    final env = await _setup(initialGateways: const [_gwA, _gwB]);
+    final controller = env.controller;
+    addTearDown(controller.onClose);
+    await controller.setSystemProxyEnabled(false);
+    await controller.setTunEnabled(true);
+    await controller.setGatewayEnabled(_gwB.id, false);
+    await controller.start();
+    final proxy = env.engine.activeProxy!;
+    final original = env.engine.sessionsByGateway[_gwA.id]!;
+    Future<void> switchToGlobal() =>
+        controller.setRoutingMode(ProxyMode.global, globalGatewayId: _gwB.id);
+    env.engine.failGateways.add(_gwB.id);
+    await expectLater(switchToGlobal(), throwsA(isA<SshEngineException>()));
+    expect(env.tun.plans, isNotEmpty);
+    expect(env.tun.plans.every((p) => !p.global), isTrue);
+    expect(controller.config.value.mode, ProxyMode.rule);
+    expect(proxy.latestRoutes.single.gatewayId, _gwA.id);
+    expect(original.closed, isFalse);
+
+    env.engine.failGateways.clear();
+    proxy.beforeRouteUpdate = () async {
+      proxy.beforeRouteUpdate = null;
+      expect(env.tun.plans.last.global, isTrue);
+      expect(controller.config.value.mode, ProxyMode.rule);
+      throw const SshEngineException('网关配置无效');
+    };
+    await expectLater(switchToGlobal(), throwsA(isA<SshEngineException>()));
+    expect(env.tun.plans.last.global, isFalse);
+    expect(env.tun.plans.last.gateways.single.gatewayId, _gwA.id);
+    expect(proxy.latestConfig!.mode, ProxyMode.rule);
+    expect(
+      (await env.settings.readGlobalDynamicProxyConfig())!.mode,
+      ProxyMode.rule,
+    );
+    expect(env.engine.sessionsByGateway[_gwB.id]!.closed, isTrue);
+    expect(original.closed, isFalse);
+
+    await switchToGlobal();
+    expect(env.tun.plans.last.global, isTrue);
+    expect(controller.runtimeOf(_gwB.id).phase, ProxyGatewayPhase.connected);
+    env.tun.beforeReconfigure = () async {
+      expect(controller.config.value.mode, ProxyMode.global);
+    };
+    env.tun.failReconfigure = true;
+    await expectLater(
+      controller.setRoutingMode(ProxyMode.rule),
+      throwsA(isA<SystemProxyException>()),
+    );
+    expect(controller.config.value.mode, ProxyMode.global);
+    expect(proxy.latestConfig!.mode, ProxyMode.global);
+    env.tun.failReconfigure = false;
+    await controller.setRoutingMode(ProxyMode.rule);
+    expect(controller.config.value.mode, ProxyMode.rule);
+    expect(env.tun.plans.last.global, isFalse);
+    expect(proxy.latestRoutes.single.gatewayId, _gwA.id);
+    expect(env.engine.activeProxy, same(proxy));
+    expect(env.engine.events.where((e) => e == 'tun.enable'), hasLength(1));
+    expect(
+      env.engine.events.where((e) => e.startsWith('systemProxy.')),
+      isEmpty,
+    );
+    await controller.stop();
+  });
+
+  test('全局路由已发布但监听和回滚均失败时，单独撤销网卡接管', () async {
+    final env = await _setup(initialGateways: const [_gwA]);
+    final controller = env.controller;
+    addTearDown(controller.onClose);
+    await controller.setSystemProxyEnabled(false);
+    await controller.setTunEnabled(true);
+    await controller.start();
+    final proxy = env.engine.activeProxy!;
+    proxy.beforeRouteUpdate = () async {
+      proxy.beforeRouteUpdate = null;
+      expect(env.tun.plans.last.global, isTrue);
+      env.tun.failReconfigure = true;
+      throw const SshEngineException('网关配置无效');
+    };
+    await expectLater(
+      controller.setRoutingMode(ProxyMode.global, globalGatewayId: _gwA.id),
+      throwsA(isA<SshEngineException>()),
+    );
+    expect(controller.tunActive, isFalse);
+    expect(controller.config.value.tunEnabled, isFalse);
+    expect(controller.config.value.mode, ProxyMode.rule);
+    expect(proxy.latestTunActive, isFalse);
+    expect(env.engine.events.where((e) => e == 'tun.restore'), hasLength(1));
+    expect(
+      env.engine.events.where((e) => e.startsWith('systemProxy.')),
+      isEmpty,
+    );
+    await controller.stop();
+  });
+
   test('运行时保护参与分流的网关和规则，停用后可移出且不再重配网卡', () async {
     final env = await _setup(initialGateways: const [_gwA, _gwB]);
     addTearDown(env.controller.onClose);

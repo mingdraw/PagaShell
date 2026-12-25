@@ -1059,35 +1059,47 @@ impl DynamicProxyManager {
             }
         }
 
-        {
-            let mut inner = self.inner.lock().await;
-            inner.config = next;
-            inner.has_explicit_config = true;
-        }
-
         let tun_active = {
             let inner = self.inner.lock().await;
             inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
         };
-        if tun_active {
-            if let Err(err) = self
-                .reconfigure_tun_locked(None, None, false, &[], false)
-                .await
-            {
-                self.inner.lock().await.config = prev;
-                self.emit_state(false).await;
-                return Err(err);
+        let reuse = tun_active && self.controls_are_pinned(&next).await;
+        let mut published_tun = false;
+        let mut published_listener = false;
+        let result: Result<(), DaemonProxyError> = async {
+            // A changed first hop requires new pins before binding the
+            // listener. Pure edits can bind first and skip DNS resolution.
+            if tun_active && !reuse {
+                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], false)
+                    .await?;
+                published_tun = true;
             }
+            self.sync_rust_routes_locked(Some(next.clone()), None, false, None)
+                .await?;
+            published_listener = true;
+            if reuse {
+                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], true)
+                    .await?;
+            }
+            Ok(())
         }
-        if let Err(err) = self.sync_rust_routes_locked(None, None, false, None).await {
-            self.inner.lock().await.config = prev;
-            if tun_active {
-                let _ = self
-                    .reconfigure_tun_locked(None, None, false, &[], false)
-                    .await;
+        .await;
+        if let Err(err) = result {
+            if published_tun {
+                self.restore_tun_routes_locked(&prev, true).await;
+            }
+            if published_listener || published_tun {
+                if let Err(rollback) = self.sync_rust_routes_locked(None, None, false, None).await {
+                    self.inner.lock().await.error = Some(rollback.message);
+                }
             }
             self.emit_state(false).await;
             return Err(err);
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            inner.config = next;
+            inner.has_explicit_config = true;
         }
         self.emit_state(false).await;
         Ok(self.status_snapshot().await)
@@ -1630,7 +1642,7 @@ impl DynamicProxyManager {
     ) -> Result<Value, DaemonProxyError> {
         let _op = self.op_lock.lock().await;
         let normalized_mode = if mode == "global" { "global" } else { "rule" };
-        let (prev, next, target_global) = {
+        let (prev, next) = {
             let inner = self.inner.lock().await;
             let prev = inner.config.clone();
             let chosen = global_gateway_id
@@ -1645,14 +1657,15 @@ impl DynamicProxyManager {
             }
             let mut next = prev.clone();
             next.mode = normalized_mode.to_owned();
-            next.global_gateway_id = chosen.clone();
-            (prev, next, chosen)
+            next.global_gateway_id = chosen;
+            (prev, next)
         };
-        let _ = target_global;
 
         let (is_running, has_proxy) = {
             let mut inner = self.inner.lock().await;
-            inner.config = next.clone();
+            if inner.phase != GlobalProxyPhase::Running || inner.proxy_id.is_none() {
+                inner.config = next.clone();
+            }
             inner.has_explicit_config = true;
             inner.error = None;
             (
@@ -1674,49 +1687,82 @@ impl DynamicProxyManager {
             let inner = self.inner.lock().await;
             inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
         };
-        if tun_active {
-            let extra: Vec<String> = target_hosts
-                .iter()
-                .filter_map(|h| {
-                    let state_guard = hub.state.try_read().ok();
-                    state_guard
-                        .as_ref()
-                        .and_then(|s| resolve_gateway_control_hostname(s, &h.id))
-                        .or_else(|| Some(h.hostname.clone()))
-                })
-                .collect();
-            if let Err(err) = self
-                .reconfigure_tun_locked(Some(next.clone()), None, false, &extra, false)
-                .await
-            {
-                self.inner.lock().await.config = prev;
-                self.emit_state(false).await;
-                return Err(err);
+        let mut attempted = Vec::new();
+        let mut published_tun = false;
+        let result: Result<(), DaemonProxyError> = async {
+            if tun_active && next.mode == "global" && target_hosts.is_empty() {
+                return Err(DaemonProxyError::new(
+                    "ssh_gateway_unavailable",
+                    "所选网关已不存在",
+                ));
             }
-        }
-
-        for host in &target_hosts {
-            let connected = self
-                .inner
-                .lock()
-                .await
-                .runtimes
-                .get(&host.id)
-                .is_some_and(|r| r.phase == ProxyGatewayPhase::Connected);
-            if !connected {
-                let ov = override_chains.remove(&host.id);
-                let _ = self
-                    .connect_gateway_locked(host, allow_prompt, ov, CancellationToken::new(), None)
-                    .await;
+            for host in &target_hosts {
+                let connected = self
+                    .inner
+                    .lock()
+                    .await
+                    .runtimes
+                    .get(&host.id)
+                    .is_some_and(|r| r.phase == ProxyGatewayPhase::Connected);
+                if connected {
+                    continue;
+                }
+                // Keep the previous capture scope while waiting for credentials
+                // or host key review. Only protect the new control connection.
+                attempted.push(host.id.as_str());
+                let ready = self
+                    .connect_gateway_locked(
+                        host,
+                        allow_prompt,
+                        override_chains.remove(&host.id),
+                        CancellationToken::new(),
+                        tun_active.then(|| prev.clone()),
+                    )
+                    .await?;
+                let inner = self.inner.lock().await;
+                if inner.phase != GlobalProxyPhase::Running {
+                    return Ok(());
+                }
+                if !ready && tun_active && next.mode == "global" {
+                    let reason = inner
+                        .runtimes
+                        .get(&host.id)
+                        .and_then(|rt| rt.error.clone())
+                        .unwrap_or_else(|| "无法连接所选网关".into());
+                    return Err(DaemonProxyError::new("proxy_gateway_failed", reason));
+                }
             }
+            if tun_active {
+                let reuse = self.controls_are_pinned(&next).await;
+                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], reuse)
+                    .await?;
+                published_tun = true;
+            }
+            self.sync_rust_routes_locked(Some(next.clone()), None, false, None)
+                .await?;
+            let mut inner = self.inner.lock().await;
+            if inner.phase != GlobalProxyPhase::Running {
+                return Ok(());
+            }
+            inner.config = next;
+            if tun_active {
+                for id in &attempted {
+                    if let Some(rt) = inner.runtimes.get_mut(*id) {
+                        if rt.phase == ProxyGatewayPhase::Connecting {
+                            rt.phase = ProxyGatewayPhase::Connected;
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
-        if tun_active {
-            let _ = self
-                .reconfigure_tun_locked(Some(next.clone()), None, false, &[], false)
+        .await;
+        if let Err(err) = result {
+            self.rollback_gateway_change_locked(&attempted, prev, &err.message, published_tun)
                 .await;
+            self.emit_state(false).await;
+            return Err(err);
         }
-        self.sync_rust_routes_locked(Some(next), None, false, None)
-            .await?;
         self.emit_state(false).await;
         Ok(self.status_snapshot().await)
     }
@@ -1956,7 +2002,7 @@ impl DynamicProxyManager {
             }
             .await;
             if let Err(err) = step_res {
-                self.rollback_gateway_change_locked(gateway_id, prev, &err.message)
+                self.rollback_gateway_change_locked(&[gateway_id], prev, &err.message, false)
                     .await;
                 self.emit_state(false).await;
                 return Err(err);
@@ -2675,7 +2721,7 @@ impl DynamicProxyManager {
         .await;
 
         if let Err(err) = step_res {
-            self.rollback_gateway_change_locked(&host.id, previous, &err.message)
+            self.rollback_gateway_change_locked(&[&host.id], previous, &err.message, false)
                 .await;
             return Err(err);
         }
@@ -2684,43 +2730,58 @@ impl DynamicProxyManager {
 
     async fn rollback_gateway_change_locked(
         &self,
-        gateway_id: &str,
+        attempted: &[&str],
         previous: SyncedGlobalDynamicProxyConfig,
         cause: &str,
+        published_tun: bool,
     ) {
         if self.inner.lock().await.phase != GlobalProxyPhase::Running {
             return;
         }
-        self.disconnect_gateway_locked(gateway_id).await;
+        for id in attempted {
+            self.disconnect_gateway_locked(id).await;
+        }
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
         let all_gateways = hub.state.read().await.gateways.clone();
-        let was_active = targets_for_config(&previous, &all_gateways)
-            .iter()
-            .any(|h| h.id == gateway_id);
+        let previous_targets = targets_for_config(&previous, &all_gateways);
         {
             let mut inner = self.inner.lock().await;
-            if was_active {
-                let mut rt = GatewayRuntimeState::new(gateway_id, ProxyGatewayPhase::Failed);
-                rt.error = Some(cause.to_owned());
-                inner.runtimes.insert(gateway_id.to_owned(), rt);
-            } else {
-                inner.runtimes.remove(gateway_id);
+            for &id in attempted {
+                if previous_targets.iter().any(|h| h.id == id) {
+                    let mut rt = GatewayRuntimeState::new(id, ProxyGatewayPhase::Failed);
+                    rt.error = Some(cause.to_owned());
+                    inner.runtimes.insert(id.to_owned(), rt);
+                } else {
+                    inner.runtimes.remove(id);
+                }
             }
             inner.config = previous.clone();
         }
-        if let Err(err) = self
-            .reconfigure_tun_locked(Some(previous.clone()), None, false, &[], false)
-            .await
-        {
-            self.inner.lock().await.tun_error = Some(err.message);
-        }
-        if let Err(err) = self
-            .sync_rust_routes_locked(Some(previous), None, false, None)
-            .await
-        {
+        self.restore_tun_routes_locked(&previous, published_tun)
+            .await;
+        if let Err(err) = self.sync_rust_routes_locked(None, None, false, None).await {
             self.inner.lock().await.error = Some(err.message);
+        }
+    }
+
+    async fn restore_tun_routes_locked(
+        &self,
+        previous: &SyncedGlobalDynamicProxyConfig,
+        published_tun: bool,
+    ) {
+        let reuse = self.controls_are_pinned(previous).await;
+        if let Err(err) = self
+            .reconfigure_tun_locked(Some(previous.clone()), None, false, &[], reuse)
+            .await
+        {
+            // Once the OS accepted a new scope, failing to restore it could
+            // leave global capture active under a rule-mode listener.
+            if published_tun && self.set_tun_enabled_locked(false, true).await.is_err() {
+                return; // The lease is retained for a restore retry.
+            }
+            self.inner.lock().await.tun_error = Some(err.message);
         }
     }
 
@@ -3153,6 +3214,29 @@ impl DynamicProxyManager {
                 .await?;
         }
         self.sync_rust_routes_locked(None, None, false, None).await
+    }
+
+    async fn controls_are_pinned(&self, cfg: &SyncedGlobalDynamicProxyConfig) -> bool {
+        let Some(hub) = self.hub.upgrade() else {
+            return false;
+        };
+        let gateways = hub.state.read().await.gateways.clone();
+        let inner = self.inner.lock().await;
+        let hosts: HashSet<_> = collect_control_hosts(
+            &targets_for_config(cfg, &gateways),
+            &gateways,
+            inner.chained_upstream.as_ref(),
+            &[],
+            &inner.ssh_gateways,
+        )
+        .iter()
+        .map(|h| normalize_control_hostname(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+        hosts.len() == inner.tun_control_addresses.len()
+            && hosts
+                .iter()
+                .all(|h| inner.tun_control_addresses.contains_key(h))
     }
 
     async fn reconfigure_tun_locked(
@@ -3724,6 +3808,7 @@ mod tests {
         ssh_mode: StdMutex<String>, // "ok" | "untrusted" | "changed" | "fail"
         start_calls: Mutex<Vec<String>>,
         update_calls: Mutex<Vec<UpdateRouteCall>>,
+        fail_update_once: StdMutex<bool>,
         stopped_proxies: Mutex<Vec<u32>>,
         disconnected_ssh: Arc<Mutex<Vec<u32>>>,
         traffic: Mutex<ProxyTraffic>,
@@ -3737,6 +3822,7 @@ mod tests {
                 ssh_mode: StdMutex::new("ok".into()),
                 start_calls: Mutex::new(Vec::new()),
                 update_calls: Mutex::new(Vec::new()),
+                fail_update_once: StdMutex::new(false),
                 stopped_proxies: Mutex::new(Vec::new()),
                 disconnected_ssh: Arc::new(Mutex::new(Vec::new())),
                 traffic: Mutex::new(ProxyTraffic {
@@ -3877,6 +3963,9 @@ mod tests {
             if let Ok(mut g) = self.update_calls.try_lock() {
                 g.push((config_json, summary));
             }
+            if std::mem::take(&mut *self.fail_update_once.lock().unwrap()) {
+                return Box::pin(async { Err("网关配置无效".into()) });
+            }
             Box::pin(async move { Ok(()) })
         }
 
@@ -3995,7 +4084,8 @@ mod tests {
 
     struct FakeTunLease {
         done_tx: watch::Sender<bool>,
-        reconfigured: StdMutex<Vec<Vec<String>>>,
+        reconfigured: StdMutex<Vec<TunRoutingSpec>>,
+        fail_mode_once: StdMutex<Option<bool>>,
         restored_count: StdMutex<usize>,
     }
 
@@ -4023,11 +4113,21 @@ mod tests {
             spec: &'a TunRoutingSpec,
             control_hosts: &'a [String],
         ) -> BoxFuture<'a, Result<HashMap<String, Vec<IpAddr>>, SystemProxyError>> {
-            let _ = spec;
-            self.reconfigured
+            self.reconfigured.lock().unwrap().push(spec.clone());
+            if self
+                .fail_mode_once
                 .lock()
                 .unwrap()
-                .push(control_hosts.to_vec());
+                .take_if(|v| *v == spec.global)
+                .is_some()
+            {
+                return Box::pin(async {
+                    Err(SystemProxyError::new(
+                        "tun_reconfigure_failed",
+                        "虚拟网卡与现有路由冲突",
+                    ))
+                });
+            }
             let map: HashMap<String, Vec<IpAddr>> = control_hosts
                 .iter()
                 .map(|h| (h.clone(), vec!["192.0.2.1".parse().unwrap()]))
@@ -4088,11 +4188,132 @@ mod tests {
             let lease = Arc::new(FakeTunLease {
                 done_tx,
                 reconfigured: StdMutex::new(Vec::new()),
+                fail_mode_once: StdMutex::new(None),
                 restored_count: StdMutex::new(0),
             });
             *self.last_lease.lock().unwrap() = Some(lease.clone());
             Box::pin(async move { Ok(lease as Arc<dyn ProxyTunLeaseHandle>) })
         }
+    }
+
+    #[tokio::test]
+    async fn live_tun_rule_edits_and_mode_changes_roll_back_without_restarting() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(Arc::new(NoopHostCallbacks), tx);
+        {
+            let mut state = hub.state.write().await;
+            for (id, hostname) in [("a", "192.0.2.1"), ("b", "192.0.2.2")] {
+                state.gateways.insert(
+                    id.into(),
+                    SyncedHost {
+                        id: id.into(),
+                        name: id.into(),
+                        hostname: hostname.into(),
+                        port: 22,
+                        username: "ops".into(),
+                        is_gateway: true,
+                        gateway_type: "ssh".into(),
+                        ..SyncedHost::default()
+                    },
+                );
+                state.secrets.apply_updates(HashMap::from([(
+                    format!("sec-host-{id}"),
+                    Some("test".into()),
+                )]));
+            }
+        }
+        let engine = FakeEngine::new();
+        let tun = FakeTunBackend::new();
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            engine.clone(),
+            FakeSpBackend::new(),
+            tun.clone(),
+        );
+        mgr.inspect_tun_installation().await.unwrap();
+        let cfg = SyncedGlobalDynamicProxyConfig {
+            mode: "rule".into(),
+            tun_enabled: true,
+            gateways: ["a", "b"]
+                .into_iter()
+                .map(|id| SyncedProxyGatewayEntry {
+                    gateway_id: id.into(),
+                    enabled: id == "a",
+                    rules: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        mgr.start(Some(cfg.clone()), false, HashMap::new(), HashSet::new())
+            .await
+            .unwrap();
+        let lease = tun.last_lease.lock().unwrap().clone().unwrap();
+        let mut edited = cfg.clone();
+        edited.gateways[0].rules.push(SyncedProxyRule {
+            kind: TunRuleType::Ip,
+            value: "10.20.0.0/16".into(),
+        });
+        *engine.fail_update_once.lock().unwrap() = true;
+        assert!(mgr.sync_config(edited.clone()).await.is_err());
+        assert!(lease.reconfigured.lock().unwrap().is_empty());
+        *lease.fail_mode_once.lock().unwrap() = Some(false);
+        assert!(mgr.sync_config(edited.clone()).await.is_err());
+        assert_eq!(mgr.inner.lock().await.config, cfg);
+        assert!(!engine
+            .update_calls
+            .lock()
+            .await
+            .last()
+            .unwrap()
+            .0
+            .contains("10.20.0.0/16"));
+        mgr.sync_config(edited.clone()).await.unwrap();
+        assert!(
+            lease
+                .reconfigured
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .keep_control_addresses
+        );
+
+        let switch = || mgr.set_routing_mode("global", Some("b".into()), false, HashMap::new());
+        *engine.ssh_mode.lock().unwrap() = "fail".into();
+        assert_eq!(switch().await.unwrap_err().code, "proxy_gateway_failed");
+        assert!(lease
+            .reconfigured
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|spec| !spec.global));
+        assert_eq!(mgr.inner.lock().await.config, edited);
+        *engine.ssh_mode.lock().unwrap() = "ok".into();
+        *engine.fail_update_once.lock().unwrap() = true;
+        assert_eq!(switch().await.unwrap_err().code, "proxy_update_failed");
+        assert_eq!(mgr.inner.lock().await.config, edited);
+        assert!(!lease.reconfigured.lock().unwrap().last().unwrap().global);
+        assert_eq!(
+            mgr.status_snapshot().await["runtimes"]["a"]["phase"],
+            "connected"
+        );
+        let switched = switch().await.unwrap();
+        assert_eq!(switched["runtimes"]["b"]["phase"], "connected");
+        assert!(lease.reconfigured.lock().unwrap().last().unwrap().global);
+        mgr.set_routing_mode("rule", None, false, HashMap::new())
+            .await
+            .unwrap();
+        assert!(!lease.reconfigured.lock().unwrap().last().unwrap().global);
+        assert_eq!(*lease.restored_count.lock().unwrap(), 0);
+        assert_eq!(engine.start_calls.lock().await.len(), 1);
+        *engine.fail_update_once.lock().unwrap() = true;
+        *lease.fail_mode_once.lock().unwrap() = Some(false);
+        assert_eq!(switch().await.unwrap_err().code, "proxy_update_failed");
+        assert_eq!(*lease.restored_count.lock().unwrap(), 1);
+        assert_eq!(mgr.status_snapshot().await["tunPhase"], "off");
+        assert_eq!(mgr.inner.lock().await.config.mode, "rule");
+        assert!(!mgr.inner.lock().await.config.tun_enabled);
+        mgr.stop().await.unwrap();
     }
 
     #[tokio::test]

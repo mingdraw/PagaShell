@@ -99,6 +99,32 @@ struct ProxyExceptionsTest {
     precondition(direct("[2001:db8::a]", installed!))
     precondition(!direct("[2001:db8::b]", installed!))
     precondition(!direct("git.office.test", restored!))
+    // Replay edits, global mode and a return to the original rule set. Use
+    // CFNetwork's own decisions, including existing user/VPN exceptions.
+    let (global, globalOwner) = TunProxyExceptions.merge(
+      edited, previous: owner, requested: [])
+    precondition(globalOwner == nil && global == original + ["added-by-user.test"])
+    let (back, backOwner) = TunProxyExceptions.merge(
+      global, previous: globalOwner, requested: rules)
+    let (removed, _) = TunProxyExceptions.merge(back, previous: backOwner, requested: [])
+    precondition(removed == global)
+    let withdrawn = Set(owner!.added)
+    precondition(!TunProxyExceptions.withdrawn(withdrawn, from: [
+      "HTTPEnable": 1, "ExceptionsList": edited,
+    ]))
+    precondition(TunProxyExceptions.withdrawn(withdrawn, from: [
+      "HTTPEnable": 1, "ExceptionsList": global!,
+    ]))
+    for address in ["git.other.test", "git.office.test", "10.108.0.3", "10.30.20.1", "[2001:db8::a]"] {
+      precondition(direct(address, updated!) == (address == "git.other.test"))
+      precondition(!direct(address, global!))
+      precondition(direct(address, back!) == (address != "git.other.test"))
+    }
+    for list in [edited, updated!, global!, back!, removed!] {
+      for outside in ["git.public.test", "10.31.0.1", "[2001:db8::b]", "vpn.private.test", "added-by-user.test"] {
+        precondition(direct(outside, list) == direct(outside, global!))
+      }
+    }
     print("PASS macOS scoped exceptions, CFNetwork proxy choice, restoration and interrupted updates")
   }
 }

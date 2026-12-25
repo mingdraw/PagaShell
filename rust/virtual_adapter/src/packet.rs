@@ -230,12 +230,16 @@ struct UdpSession {
 struct PacketRoutingState {
     plan: Plan,
     rules: Vec<IpNet>,
+    pending_routes: Vec<IpNet>,
     sessions: HashMap<(SocketAddr, SocketAddr), UdpSession>,
 }
 
 impl PacketRoutingState {
     fn matches_ip(&self, ip: IpAddr) -> bool {
-        self.rules.iter().any(|rule| rule.contains(&ip))
+        self.rules
+            .iter()
+            .chain(&self.pending_routes)
+            .any(|rule| rule.contains(&ip))
     }
 
     // Never send a cached synthetic address to an upstream or the underlay
@@ -260,6 +264,35 @@ pub struct PacketPlane {
     udp_budget: Arc<Semaphore>,
 }
 
+/// The helper serializes reconfigurations. Keep new prefixes gateway-only
+/// while the OS installs and verifies them, including during rollback.
+pub struct PendingRoutes<'a>(&'a PacketPlane);
+
+impl Drop for PendingRoutes<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.write().expect("packet routing lock");
+        state.pending_routes.clear();
+        if !state.plan.global {
+            // A datagram can start a gateway session during verification or
+            // rollback. It cannot outlive a withdrawn provisional prefix.
+            let PacketRoutingState {
+                rules, sessions, ..
+            } = &mut *state;
+            sessions.retain(|(_, destination), session| {
+                let ip = unmap_ip(destination.ip());
+                if session.via_gateway
+                    && !self.0.dns.in_fake_range(ip)
+                    && !rules.iter().any(|r| r.contains(&ip))
+                {
+                    session.cancel.cancel();
+                    return false;
+                }
+                true
+            });
+        }
+    }
+}
+
 impl PacketPlane {
     pub fn new(plan: Plan, addresses: AddressSet, direct: Arc<dyn DirectTransport>) -> Arc<Self> {
         let rules = prefixes(&plan.routes);
@@ -269,6 +302,7 @@ impl PacketPlane {
             state: StdRwLock::new(PacketRoutingState {
                 plan,
                 rules,
+                pending_routes: Vec::new(),
                 sessions: HashMap::new(),
             }),
             dns,
@@ -276,6 +310,25 @@ impl PacketPlane {
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SLOTS)),
             udp_budget: Arc::new(Semaphore::new(UDP_QUEUE_BYTES)),
         })
+    }
+
+    pub fn stage_routes(&self, added: &[String]) -> Option<PendingRoutes<'_>> {
+        if added.is_empty() {
+            return None;
+        }
+        let pending = prefixes(added);
+        let mut state = self.state.write().expect("packet routing lock");
+        debug_assert!(state.pending_routes.is_empty());
+        state.sessions.retain(|(_, destination), session| {
+            let ip = unmap_ip(destination.ip());
+            if !session.via_gateway && pending.iter().any(|r| r.contains(&ip)) {
+                session.cancel.cancel();
+                return false;
+            }
+            true
+        });
+        state.pending_routes = pending;
+        Some(PendingRoutes(self))
     }
 
     pub fn update_plan(&self, plan: Plan) {
@@ -1052,9 +1105,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_interrupts_route_verification_after_removing_the_last_rule() {
-        use crate::{
-            capture_routes, reconfigure_adapter, route_delta, ActiveResources, ActiveState,
-        };
+        use crate::{capture_routes, route_delta, wait_for_routes, ActiveState};
         use futures_util::FutureExt;
 
         let next = Plan {
@@ -1069,14 +1120,12 @@ mod tests {
         let addresses = ADDRESS_SETS[0];
         let applied_routes = capture_routes(&plan, addresses, &[]).unwrap();
         let next_routes = capture_routes(&next, addresses, &[]).unwrap();
-        // No additions and no OS route lease. The next await is the initial
-        // sleep in wait_for_routes, before any platform command can run.
+        // Stop at the first wait before any platform command can run.
         assert_eq!(
             route_delta(&applied_routes, &next_routes),
             (vec![], plan.routes.clone())
         );
-        let mut resources = ActiveResources::new();
-        let mut state = ActiveState {
+        let state = ActiveState {
             plane: PacketPlane::new(
                 plan.clone(),
                 addresses,
@@ -1089,16 +1138,21 @@ mod tests {
             addresses,
             applied_routes,
             iface: "test-only".into(),
-            baseline_routes: vec![],
-            control_routes: Default::default(),
         };
-        let raw = serde_json::json!({"id": TEST_ID, "port": 18080, "token": TEST_ID}).to_string();
         let stop = CancellationToken::new();
-        let update = reconfigure_adapter(&raw, TEST_ID, &mut state, &mut resources, &stop);
+        let controls = Default::default();
+        let update = stop.run_until_cancelled(wait_for_routes(
+            &state,
+            &next,
+            &next_routes,
+            &state.applied_routes,
+            &controls,
+            Duration::from_secs(3),
+        ));
         tokio::pin!(update);
         assert!(update.as_mut().now_or_never().is_none());
         stop.cancel();
-        assert_eq!(update.now_or_never(), Some(None));
+        assert!(matches!(update.now_or_never(), Some(None)));
     }
 
     impl DirectTransport for MockDirect {
@@ -1570,6 +1624,80 @@ mod tests {
             !udp_called.load(Ordering::SeqCst),
             "matched UDP fell back to the original route"
         );
+    }
+
+    #[tokio::test]
+    async fn newly_installed_prefix_cannot_use_direct_exit_before_commit_or_on_rollback() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let direct = Arc::new(MockDirect {
+            tcp: Some(Arc::new(move |_| {
+                panic!("new TCP rule used the old direct exit")
+            })),
+            udp: Some(Arc::new(move |target| {
+                tx.try_send(target).unwrap();
+                Box::pin(std::future::pending())
+            })),
+        });
+        let old = Plan {
+            standalone_rules: true,
+            ..Default::default()
+        };
+        let plane = PacketPlane::new(old.clone(), ADDRESS_SETS[0], direct);
+        let source = "198.19.252.1:50001".parse().unwrap();
+        let target = "192.0.2.17:443".parse().unwrap();
+        let other = "192.0.2.18:443".parse().unwrap();
+        let (out, _replies) = mpsc::channel(1);
+        plane.handle_udp_packet(vec![1], source, target, &out).await;
+        assert_eq!(rx.recv().await, Some(target));
+        let previous = plane.state.read().unwrap().sessions[&(source, target)]
+            .tx
+            .clone();
+        let new = Plan {
+            routes: vec!["192.0.2.17/32".into(), "2001:db8:1::/48".into()],
+            ..old.clone()
+        };
+        let captured = |addr| {
+            plane
+                .state
+                .read()
+                .unwrap()
+                .gateway_target(&plane.dns, addr)
+                .is_some()
+        };
+        {
+            let _pending = plane.stage_routes(&new.routes);
+            timeout(Duration::from_secs(1), previous.closed())
+                .await
+                .unwrap();
+            assert!(captured(target));
+            assert!(captured("[2001:db8:1::42]:53".parse().unwrap()));
+            assert!(!captured(other));
+            plane.serve_tcp(Box::new(tokio::io::empty()), target).await;
+            plane.handle_udp_packet(vec![2], source, target, &out).await;
+            plane.update_plan(new.clone());
+            plane.update_plan(old);
+            assert!(
+                captured(target),
+                "protect additions until OS rollback completes"
+            );
+            assert!(rx.try_recv().is_err());
+            plane.handle_udp_packet(vec![3], source, target, &out).await;
+            assert!(plane.state.read().unwrap().sessions[&(source, target)].via_gateway);
+        }
+        assert!(!captured(target));
+        assert!(!plane
+            .state
+            .read()
+            .unwrap()
+            .sessions
+            .contains_key(&(source, target)));
+        {
+            let _pending = plane.stage_routes(&new.routes);
+            plane.update_plan(new);
+        }
+        assert!(captured(target));
+        assert!(!captured(other));
+        plane.cancel.cancel();
     }
 
     #[tokio::test]

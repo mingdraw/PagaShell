@@ -531,7 +531,7 @@
   "停止代理": "Stop proxy",
   "串联已有系统代理": "Chain existing system proxy",
   "虚拟网卡模式": "Virtual network adapter mode",
-  "虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理": "Virtual adapter mode handles all system traffic. You don’t need to enable the system proxy.",
+  "规则分流只接管命中规则的流量，全局出口接管默认流量。无需开启系统代理": "Rule mode captures only matching traffic. Global mode captures default routes. Neither requires the system proxy.",
   "正在检查虚拟网卡": "Checking the virtual adapter",
   "正在安装虚拟网卡": "Installing the virtual adapter",
   "正在更新虚拟网卡": "Updating the virtual adapter",

@@ -9,6 +9,8 @@ mod mac_proxy;
 mod mac_service;
 mod packet;
 mod platform;
+#[cfg(all(test, target_os = "macos"))]
+mod route_tests;
 mod tun_device;
 mod underlay;
 
@@ -225,9 +227,7 @@ struct ActiveState {
     plan: Plan,
     addresses: AddressSet,
     iface: String,
-    baseline_routes: Vec<HostRoute>,
     applied_routes: Vec<String>,
-    control_routes: HashMap<String, String>,
     plane: std::sync::Arc<PacketPlane>,
 }
 
@@ -391,7 +391,7 @@ async fn run_connection(
                     Some(ControlCmd::Stop) | None => break,
                     #[cfg(target_os = "macos")]
                     Some(ControlCmd::RefreshProxy) => {
-                        if let Some(state) = active.as_ref().filter(|s| s.plan.standalone_rules) {
+                        if let Some(state) = active.as_ref() {
                             if let Some(Err(_)) = run_cancel.run_until_cancelled(
                                 mac_proxy::sync_exceptions(&state.plan)
                             ).await {
@@ -524,7 +524,10 @@ async fn start_adapter(
             return "failed";
         }
     };
-    let Some(addresses) = choose_addresses(plan, &current) else {
+    let Ok(services) = platform::check_rule_services(plan, rem()).await else {
+        return "conflict";
+    };
+    let Some(addresses) = choose_addresses(plan, &current, &services) else {
         eprintln!("start_adapter: choose_addresses conflict");
         return "conflict";
     };
@@ -535,7 +538,7 @@ async fn start_adapter(
             return "conflict";
         }
     };
-    let direct = match OriginalDirectDialer::discover(&current, rem()).await {
+    let direct = match OriginalDirectDialer::discover(&current, rem(), plan.global).await {
         Ok(dialer) => dialer,
         Err(err) => {
             eprintln!("start_adapter: original_direct_dialer conflict: {err}");
@@ -624,12 +627,18 @@ async fn start_adapter(
         return "conflict";
     }
 
-    if let Err(err) = wait_for_routes(
-        &iface,
-        &routes,
-        plan,
+    let active = ActiveState {
+        plan: plan.clone(),
         addresses,
-        &current,
+        iface,
+        applied_routes: routes,
+        plane,
+    };
+    if let Err(err) = wait_for_routes(
+        &active,
+        plan,
+        &active.applied_routes,
+        &[],
         &control_routes,
         rem(),
     )
@@ -643,7 +652,7 @@ async fn start_adapter(
         let dns_res = platform::configure_dns(
             plan,
             &probe,
-            &iface,
+            &active.iface,
             addresses.dns,
             rem(),
             &mut resources.undo_dns,
@@ -667,15 +676,7 @@ async fn start_adapter(
         }
     }
 
-    *active_out = Some(ActiveState {
-        plan: plan.clone(),
-        addresses,
-        iface,
-        baseline_routes: current,
-        applied_routes: routes,
-        control_routes,
-        plane,
-    });
+    *active_out = Some(active);
     "ready"
 }
 
@@ -695,29 +696,127 @@ fn route_delta(old_routes: &[String], new_routes: &[String]) -> (Vec<String>, Ve
     (to_add, to_remove)
 }
 
-async fn restore_route_delta(
-    iface: &str,
-    undo_routes: &mut Option<RouteUndo>,
-    added: &[String],
-    removed: &[String],
-    limit: Duration,
-) {
-    if !removed.is_empty() {
-        let mut restored_undo = None;
-        let _ = platform::configure_routes(iface, removed, limit, &mut restored_undo).await;
-        if let (Some(undo), Some(restored)) = (undo_routes.as_mut(), restored_undo) {
-            undo.merge(restored);
+struct RouteSnapshot {
+    external: Vec<HostRoute>,
+    installed: HashSet<IpNet>,
+}
+
+impl RouteSnapshot {
+    fn new(records: Vec<HostRoute>, iface: &str, addresses: AddressSet) -> Self {
+        let local = [addresses.link4, addresses.link6]
+            .map(|link| IpNet::from(IpNet::from_str(link).expect("valid link").addr()));
+        let mut installed = HashSet::new();
+        let mut external = Vec::new();
+        for record in records {
+            if record.iface.eq_ignore_ascii_case(iface) {
+                installed.insert(record.block);
+            } else if !matches!(record.iface.as_str(), "lo" | "lo0")
+                || !local.contains(&record.block)
+            {
+                // BSD also publishes the adapter's own addresses on lo0.
+                // Every other interface, including a newly connected VPN,
+                // remains part of the live conflict check.
+                external.push(record);
+            }
+        }
+        Self {
+            external,
+            installed,
         }
     }
-    if !added.is_empty() {
-        if let Some(undo) = undo_routes.as_mut() {
-            let _ = undo.remove_routes(added, limit).await;
+
+    fn present(&self, managed: &[String]) -> Vec<String> {
+        managed
+            .iter()
+            .filter(|r| {
+                self.installed
+                    .contains(&IpNet::from_str(r).expect("managed route").trunc())
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn capture(&self, plan: &Plan, addresses: AddressSet) -> Result<Vec<String>> {
+        if !plan_compatible_with_addresses(plan, addresses, &self.external) {
+            bail!("a route conflicts with another interface");
+        }
+        capture_routes(plan, addresses, &self.external)
+    }
+
+    fn routes_installed(
+        &self,
+        addresses: AddressSet,
+        want: &HashSet<IpNet>,
+        removed: &HashSet<IpNet>,
+    ) -> bool {
+        // Verify the whole capture scope. Platforms can add peer, local,
+        // multicast and cloned host routes when the interface comes up.
+        let mut implicit = config::reserved_prefixes();
+        implicit.extend(prefixes(&[addresses.link4, addresses.link6]));
+        want.is_subset(&self.installed)
+            && removed.is_disjoint(&self.installed)
+            && self.installed.iter().all(|net| {
+                want.contains(net)
+                    || implicit
+                        .iter()
+                        .chain(want)
+                        .any(|allowed| allowed.contains(net))
+            })
+    }
+}
+
+fn merge_route_undo(undo: &mut Option<RouteUndo>, added: Option<RouteUndo>) {
+    if let Some(added) = added {
+        if let Some(undo) = undo.as_mut() {
+            undo.merge(added);
+        } else {
+            *undo = Some(added);
         }
     }
 }
 
-// None means stop was requested. Only interrupt read-only probes. Let each
-// network change finish and record its undo before handing off to rollback.
+async fn restore_route_delta(
+    active: &ActiveState,
+    undo_routes: &mut Option<RouteUndo>,
+    added: &[String],
+    removed: &[String],
+    limit: Duration,
+) -> Result<()> {
+    if !removed.is_empty() {
+        // A partially failed removal can leave some prefixes in place.
+        let current = RouteSnapshot::new(
+            platform::read_routes(limit).await?,
+            &active.iface,
+            active.addresses,
+        );
+        let (missing, _) = route_delta(&current.present(removed), removed);
+        let mut restored_undo = None;
+        let result =
+            platform::configure_routes(&active.iface, &missing, limit, &mut restored_undo).await;
+        merge_route_undo(undo_routes, restored_undo);
+        result?;
+    }
+    if !added.is_empty() {
+        if let Some(undo) = undo_routes.as_mut() {
+            undo.remove_routes(added, limit).await?;
+        }
+    }
+    if !added.is_empty() || !removed.is_empty() {
+        let restored = RouteSnapshot::new(
+            platform::read_routes(limit).await?,
+            &active.iface,
+            active.addresses,
+        );
+        let want = prefixes(&active.applied_routes).into_iter().collect();
+        if !restored.routes_installed(active.addresses, &want, &HashSet::new()) {
+            bail!("route rollback incomplete");
+        }
+    }
+    Ok(())
+}
+
+// None requests full cleanup, either on stop or when the old configuration
+// cannot be restored safely. Only interrupt read-only probes.
 async fn reconfigure_adapter(
     raw_json: &str,
     app_token: &str,
@@ -739,31 +838,87 @@ async fn reconfigure_adapter(
     {
         return Some("reconfigure-failed:invalid");
     }
-    if !plan_compatible_with_addresses(&next_plan, active.addresses, &active.baseline_routes) {
-        return Some("reconfigure-failed:conflict");
-    }
-    let Ok(next_routes) = capture_routes(&next_plan, active.addresses, &active.baseline_routes)
+    next_plan.retain_fake_routes = active.plan.uses_fake_routes();
+    let Ok(records) = stop
+        .run_until_cancelled(platform::read_routes(rem()))
+        .await?
     else {
         return Some("reconfigure-failed:conflict");
     };
+    let current = RouteSnapshot::new(records, &active.iface, active.addresses);
+    let Ok(next_routes) = current.capture(&next_plan, active.addresses) else {
+        return Some("reconfigure-failed:conflict");
+    };
+    let Ok(mut services) = stop
+        .run_until_cancelled(platform::check_rule_services(&next_plan, rem()))
+        .await?
+    else {
+        return Some("reconfigure-failed:conflict");
+    };
+    // The active split resolver is visible in the OS service list.
+    if active.plan.has_dns() {
+        let peer = active.addresses.dns.parse::<IpAddr>().expect("DNS peer");
+        services.retain(|ip| *ip != peer);
+    }
+    if active.addresses.overlaps_services(&services) {
+        return Some("reconfigure-failed:conflict");
+    }
 
-    let (to_add, to_remove) = route_delta(&active.applied_routes, &next_routes);
+    let (mut to_add, to_remove) =
+        route_delta(&current.present(&active.applied_routes), &next_routes);
+    // The utun DNS peer may already be present from interface creation.
+    // A failed addition must never undo that implicit route.
+    let peer = format!("{}/32", active.addresses.dns);
+    if current
+        .installed
+        .contains(&peer.parse::<IpNet>().expect("DNS peer"))
+    {
+        to_add.retain(|route| route != &peer);
+    }
+    let verify = !to_add.is_empty()
+        || !to_remove.is_empty()
+        || active.plan.control_ips != next_plan.control_ips
+        || active.plan.global != next_plan.global;
+    if !verify
+        && !current.routes_installed(
+            active.addresses,
+            &prefixes(&next_routes).into_iter().collect(),
+            &HashSet::new(),
+        )
+    {
+        // Never acknowledge a no-op edit while an unexpected capture remains.
+        return None;
+    }
+    let mut control_routes = HashMap::new();
+    if verify {
+        let Ok(mut before) = stop
+            .run_until_cancelled(original_control_routes(&next_plan.control_ips, rem()))
+            .await?
+        else {
+            return Some("reconfigure-failed:conflict");
+        };
+        // A newly selected control can still be covered by the previous
+        // global plan. Its new route must be checked after withdrawal.
+        before.retain(|_, name| !name.eq_ignore_ascii_case(&active.iface));
+        control_routes = before;
+    }
+    // Packets can arrive as soon as the first OS route is added. Until both
+    // plans agree, the proxy may reject a new target but must never dial it
+    // through the old direct exit.
+    let _pending = active.plane.stage_routes(&to_add);
     if !to_add.is_empty() {
         let mut added_undo = None;
         let res = platform::configure_routes(&active.iface, &to_add, rem(), &mut added_undo).await;
         if res.is_err() && !stop.is_cancelled() {
             if let Some(added) = added_undo {
-                let _ = added.undo(Duration::from_secs(8)).await;
+                if added.undo(Duration::from_secs(8)).await.is_err() {
+                    merge_route_undo(&mut resources.undo_routes, Some(added));
+                    return None;
+                }
             }
             return Some("reconfigure-failed:conflict");
         }
-        if let Some(added) = added_undo {
-            if let Some(undo) = resources.undo_routes.as_mut() {
-                undo.merge(added);
-            } else {
-                resources.undo_routes = Some(added);
-            }
-        }
+        merge_route_undo(&mut resources.undo_routes, added_undo);
     }
     if stop.is_cancelled() {
         return None;
@@ -778,38 +933,39 @@ async fn reconfigure_adapter(
         }
         if remove_res.is_err() {
             restore_route_delta(
-                &active.iface,
+                active,
                 &mut resources.undo_routes,
                 &to_add,
                 &to_remove,
                 Duration::from_secs(8),
             )
-            .await;
+            .await
+            .ok()?;
             return Some("reconfigure-failed:failed");
         }
     }
-    if (!to_add.is_empty() || !to_remove.is_empty())
+    if verify
         && stop
             .run_until_cancelled(wait_for_routes(
-                &active.iface,
-                &next_routes,
+                active,
                 &next_plan,
-                active.addresses,
-                &active.baseline_routes,
-                &active.control_routes,
+                &next_routes,
+                &to_remove,
+                &control_routes,
                 rem(),
             ))
             .await?
             .is_err()
     {
         restore_route_delta(
-            &active.iface,
+            active,
             &mut resources.undo_routes,
             &to_add,
             &to_remove,
             Duration::from_secs(8),
         )
-        .await;
+        .await
+        .ok()?;
         return Some("reconfigure-failed:conflict");
     }
 
@@ -820,21 +976,7 @@ async fn reconfigure_adapter(
     let mut apply_error = None;
     if dns_changed {
         if let Some(undo) = &resources.undo_dns {
-            if undo.undo(rem()).await.is_err() {
-                if stop.is_cancelled() {
-                    return None;
-                }
-                active.plane.update_plan(active.plan.clone());
-                restore_route_delta(
-                    &active.iface,
-                    &mut resources.undo_routes,
-                    &to_add,
-                    &to_remove,
-                    Duration::from_secs(8),
-                )
-                .await;
-                return Some("reconfigure-failed:dns");
-            }
+            undo.undo(rem()).await.ok()?;
             resources.undo_dns = None;
         }
         if next_plan.has_dns() {
@@ -878,18 +1020,19 @@ async fn reconfigure_adapter(
 
     #[cfg(target_os = "macos")]
     if apply_error.is_none() && mac_proxy::sync_exceptions(&next_plan).await.is_err() {
-        let _ = mac_proxy::sync_exceptions(&active.plan).await;
+        mac_proxy::sync_exceptions(&active.plan).await.ok()?;
         apply_error = Some("reconfigure-failed:proxy-bypass");
     }
     if let Some(code) = apply_error {
         active.plane.update_plan(active.plan.clone());
         if dns_changed {
-            if let Some(partial) = resources.undo_dns.take() {
-                let _ = partial.undo(Duration::from_secs(8)).await;
+            if let Some(partial) = &resources.undo_dns {
+                partial.undo(Duration::from_secs(8)).await.ok()?;
+                resources.undo_dns = None;
             }
             if active.plan.has_dns() {
                 let old_probe = active.plan.probe_domain();
-                let _ = platform::configure_dns(
+                platform::configure_dns(
                     &active.plan,
                     &old_probe,
                     &active.iface,
@@ -897,30 +1040,22 @@ async fn reconfigure_adapter(
                     Duration::from_secs(8),
                     &mut resources.undo_dns,
                 )
-                .await;
+                .await
+                .ok()?;
             }
         }
         restore_route_delta(
-            &active.iface,
+            active,
             &mut resources.undo_routes,
             &to_add,
             &to_remove,
             Duration::from_secs(8),
         )
-        .await;
+        .await
+        .ok()?;
         return Some(code);
     }
 
-    if let Ok(resolved_controls) = stop
-        .run_until_cancelled(original_control_routes(&next_plan.control_ips, rem()))
-        .await?
-    {
-        for (ip, iface_name) in resolved_controls {
-            if !iface_name.is_empty() && !iface_name.eq_ignore_ascii_case(&active.iface) {
-                active.control_routes.entry(ip).or_insert(iface_name);
-            }
-        }
-    }
     active.plan = next_plan;
     active.applied_routes = next_routes;
     Some("reconfigured")
@@ -1030,18 +1165,22 @@ async fn wait_for_dns(_plan: &Plan, probe: &str, addresses: AddressSet, limit: D
 }
 
 async fn wait_for_routes(
-    iface: &str,
-    routes: &[String],
+    active: &ActiveState,
     plan: &Plan,
-    addresses: AddressSet,
-    original: &[HostRoute],
+    routes: &[String],
+    removed: &[String],
     control_routes: &HashMap<String, String>,
     limit: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + limit;
-    let want = prefixes(routes);
+    let want = prefixes(routes).into_iter().collect();
+    let removed = prefixes(removed).into_iter().collect();
+    let mut delay = Duration::from_millis(10);
     loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Route mutations have already returned. Probe promptly on the fast
+        // path and allow the OS to publish delayed changes on later retries.
+        tokio::time::sleep(delay).await;
+        delay = Duration::from_millis(250);
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             bail!("timed out waiting for routes");
@@ -1049,37 +1188,36 @@ async fn wait_for_routes(
         let Ok(records) = platform::read_routes(rem).await else {
             continue;
         };
-        let mut matches = HashSet::new();
-        for record in records {
-            if record.iface.eq_ignore_ascii_case(iface) {
-                if record.block.prefix_len() == 0 {
-                    bail!("unexpected default route");
-                }
-                matches.insert(record.block);
-            }
+        let snapshot = RouteSnapshot::new(records, &active.iface, active.addresses);
+        if !snapshot.routes_installed(active.addresses, &want, &removed) {
+            continue;
         }
-        if want.iter().all(|target| matches.contains(target)) {
-            let mut explicit = plan.routes.clone();
-            explicit.push(format!("{}/32", addresses.dns));
-            explicit.push(addresses.fake4.to_string());
-            explicit.push(addresses.fake6.to_string());
-            let mut capture = route_samples(&explicit);
+        if !plan_compatible_with_addresses(plan, active.addresses, &snapshot.external) {
+            bail!("a route changed on another interface");
+        }
+        let mut capture = route_samples(&plan.explicit_routes(active.addresses));
+        if plan.global {
             for sample in [SAMPLE4, SAMPLE6] {
                 let ip = IpAddr::from_str(sample)?;
-                let mut owned = want.iter().any(|route| route.contains(&ip));
-                for route in original {
-                    if route.block.prefix_len() > 1 && route.block.contains(&ip) {
-                        owned = false;
-                    }
-                }
-                if owned {
+                if want.iter().any(|route| route.contains(&ip))
+                    && !snapshot
+                        .external
+                        .iter()
+                        .any(|route| route.block.prefix_len() > 1 && route.block.contains(&ip))
+                {
                     capture.push(sample.to_string());
                 }
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            return verify_route_selection(iface, &capture, &plan.control_ips, control_routes, rem)
-                .await;
         }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        return verify_route_selection(
+            &active.iface,
+            &capture,
+            &plan.control_ips,
+            control_routes,
+            rem,
+        )
+        .await;
     }
 }
 
@@ -1089,9 +1227,10 @@ mod tests {
     use crate::config::ADDRESS_SETS;
 
     #[test]
-    fn switching_modes_keeps_default_coverage_and_only_changes_explicit_routes() {
+    fn switching_modes_adds_and_removes_all_default_coverage_in_place() {
         let plan = Plan {
             routes: vec!["10.88.0.0/16".into()],
+            suffix: vec!["office.test".into()],
             control_ips: vec!["192.0.2.102".into()],
             ..Default::default()
         };
@@ -1103,22 +1242,66 @@ mod tests {
             ..plan.clone()
         };
         let global_routes = capture_routes(&global, addresses, &[]).unwrap();
-        for routes in [&rule_routes, &global_routes] {
+        for (routes, captures_default) in [(&rule_routes, false), (&global_routes, true)] {
             let nets = prefixes(routes);
             for sample in [SAMPLE4, SAMPLE6] {
                 let ip = IpAddr::from_str(sample).unwrap();
-                assert!(nets.iter().any(|net| net.contains(&ip)));
+                assert_eq!(nets.iter().any(|net| net.contains(&ip)), captures_default);
             }
             let control = IpAddr::from_str(&plan.control_ips[0]).unwrap();
             assert!(!nets.iter().any(|net| net.contains(&control)));
         }
-        assert_eq!(
-            route_delta(&global_routes, &rule_routes),
-            (plan.routes.clone(), vec![])
-        );
+        let (added, removed) = route_delta(&global_routes, &rule_routes);
+        assert_eq!(added, plan.routes);
+        assert!(!removed.is_empty());
         assert_eq!(
             route_delta(&rule_routes, &global_routes),
-            (vec![], plan.routes)
+            (removed.clone(), added)
+        );
+
+        let want = prefixes(&rule_routes).into_iter().collect();
+        let removed: HashSet<_> = prefixes(&removed).into_iter().collect();
+        let mut records: Vec<_> = prefixes(&rule_routes)
+            .into_iter()
+            .map(|block| HostRoute {
+                block,
+                iface: "tun".into(),
+            })
+            .collect();
+        let ready = |records: &[HostRoute]| {
+            RouteSnapshot::new(records.to_vec(), "tun", addresses)
+                .routes_installed(addresses, &want, &removed)
+        };
+        assert!(ready(&records));
+        records.push(HostRoute {
+            block: *removed.iter().next().unwrap(),
+            iface: "tun".into(),
+        });
+        assert!(!ready(&records));
+        records.last_mut().unwrap().block = "0.0.0.0/1".parse().unwrap();
+        assert!(!ready(&records), "also reject untracked remnants");
+        records.last_mut().unwrap().iface = "vpn".into();
+        assert!(ready(&records));
+    }
+
+    #[test]
+    fn domain_updates_keep_dns_pools_and_change_only_the_requested_ip_routes() {
+        let addresses = ADDRESS_SETS[0];
+        let mut plan = Plan {
+            suffix: vec!["office.test".into()],
+            routes: vec!["192.0.2.17/32".into()],
+            ..Default::default()
+        };
+        let initial = capture_routes(&plan, addresses, &[]).unwrap();
+        plan.suffix = vec!["other.test".into()];
+        assert_eq!(capture_routes(&plan, addresses, &[]).unwrap(), initial);
+        plan.retain_fake_routes = plan.uses_fake_routes();
+        plan.suffix.clear();
+        plan.routes = vec!["2001:db8:1::/48".into()];
+        let next = capture_routes(&plan, addresses, &[]).unwrap();
+        assert_eq!(
+            route_delta(&initial, &next),
+            (plan.routes, vec!["192.0.2.17/32".into()])
         );
     }
 

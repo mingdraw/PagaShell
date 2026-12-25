@@ -27,10 +27,13 @@ pub struct Plan {
     pub port: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub global: bool,
-    // Rule mode without taking over the system proxy. Older owners omit this
-    // flag and keep asking the proxy listener to select the upstream.
+    // Controls manual proxy exceptions, independently of kernel route scope.
     #[serde(default)]
     pub standalone_rules: bool,
+    // Once the lease has served synthetic addresses, cached answers must
+    // continue to land here even after the last domain rule is withdrawn.
+    #[serde(skip)]
+    pub retain_fake_routes: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub exact: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -140,6 +143,20 @@ impl Plan {
         !self.exact.is_empty() || !self.suffix.is_empty()
     }
 
+    pub fn uses_fake_routes(&self) -> bool {
+        self.global || self.has_dns() || self.retain_fake_routes
+    }
+
+    pub fn explicit_routes(&self, addresses: AddressSet) -> Vec<String> {
+        let mut routes = self.routes.clone();
+        if self.uses_fake_routes() {
+            routes.push(format!("{}/32", addresses.dns));
+            routes.push(addresses.fake4.to_string());
+            routes.push(addresses.fake6.to_string());
+        }
+        routes
+    }
+
     pub fn dns_signature(&self) -> (Vec<String>, Vec<String>) {
         let mut exact = self.exact.clone();
         exact.sort();
@@ -217,6 +234,18 @@ pub struct AddressSet {
     pub fake6: &'static str,
 }
 
+impl AddressSet {
+    fn networks(self) -> Vec<IpNet> {
+        prefixes(&[self.link4, self.link6, self.fake4, self.fake6])
+    }
+
+    pub fn overlaps_services(self, services: &[IpAddr]) -> bool {
+        self.networks()
+            .iter()
+            .any(|net| services.iter().any(|ip| net.contains(ip)))
+    }
+}
+
 pub const ADDRESS_SETS: [AddressSet; 2] = [
     AddressSet {
         link4: "198.19.252.1/30",
@@ -278,15 +307,15 @@ pub fn plan_compatible_with_addresses(
             }
         }
     }
-    let synthetic = prefixes(&[
-        addresses.link4,
-        addresses.link6,
-        addresses.fake4,
-        addresses.fake6,
-    ]);
-    for block in synthetic {
+    for block in addresses.networks() {
         for existing in current {
-            if existing.block.prefix_len() != 0 && prefixes_overlap(block, existing.block) {
+            // In rule mode an existing VPN's two /1 routes are just the
+            // original default path. Only global mode competes for that path.
+            let prefix = existing.block.prefix_len();
+            if prefix == 0 || (prefix == 1 && !plan.global) {
+                continue;
+            }
+            if prefixes_overlap(block, existing.block) {
                 return false;
             }
         }
@@ -299,36 +328,39 @@ pub fn plan_compatible_with_addresses(
     true
 }
 
-pub fn choose_addresses(plan: &Plan, current: &[HostRoute]) -> Option<AddressSet> {
-    ADDRESS_SETS
-        .into_iter()
-        .find(|&candidate| plan_compatible_with_addresses(plan, candidate, current))
+pub fn choose_addresses(
+    plan: &Plan,
+    current: &[HostRoute],
+    services: &[IpAddr],
+) -> Option<AddressSet> {
+    ADDRESS_SETS.into_iter().find(|&candidate| {
+        !candidate.overlaps_services(services)
+            && plan_compatible_with_addresses(plan, candidate, current)
+    })
 }
 
-/// Both modes capture default traffic. The packet plane and CONNECT router
-/// choose the exit, while explicit routes also cover matches inside LAN/VPNs.
+/// The kernel sends only rule destinations and split-DNS addresses to the
+/// adapter. Default coverage is exclusively for the global gateway.
 pub fn capture_routes(
     plan: &Plan,
     addresses: AddressSet,
     current: &[HostRoute],
 ) -> Result<Vec<String>> {
-    let mut explicit_raw = plan.routes.clone();
-    explicit_raw.push(format!("{}/32", addresses.dns));
-    explicit_raw.push(addresses.fake4.to_string());
-    explicit_raw.push(addresses.fake6.to_string());
     let controls = plan
         .control_ips
         .iter()
         .map(|raw| raw.parse().map(unmap_ip))
         .collect::<Result<Vec<_>, _>>()?;
     let mut result = BTreeSet::new();
-    for block in prefixes(&explicit_raw) {
+    for block in prefixes(&plan.explicit_routes(addresses)) {
         if controls.iter().any(|ip| block.contains(ip)) {
             bail!("rule captures a control address");
         }
         result.insert(block.to_string());
     }
-    add_default_routes(addresses, current, &controls, &mut result)?;
+    if plan.global {
+        add_default_routes(addresses, current, &controls, &mut result)?;
+    }
     if result.len() > 512 {
         bail!("too many route exceptions");
     }
@@ -492,7 +524,7 @@ mod tests {
     const TEST_ID: &str = "1234567890abcdef1234567890abcdef1234567890abcdef";
 
     #[test]
-    fn rule_mode_captures_unmatched_traffic_and_excludes_controls() {
+    fn rule_mode_only_captures_explicit_networks_and_split_dns() {
         let addresses = ADDRESS_SETS[0];
         let mut plan = Plan {
             routes: vec!["10.110.167.11/32".into(), "2001:db8:1::/48".into()],
@@ -503,8 +535,10 @@ mod tests {
         let routes = capture_routes(&plan, addresses, &[]).unwrap();
         let parsed = prefixes(&routes);
         for (address, expected) in [
-            ("203.0.113.19", true),
-            ("2001:db8:dead::19", true),
+            ("203.0.113.19", false),
+            ("2001:db8:dead::19", false),
+            ("10.110.167.12", false),
+            ("2001:db8:2::1", false),
             ("192.0.2.102", false),
             ("2001:db8::102", false),
             ("127.0.0.1", false),
@@ -520,16 +554,66 @@ mod tests {
             let ip = IpAddr::from_str(address).unwrap();
             assert_eq!(parsed.iter().any(|net| net.contains(&ip)), expected, "{ip}");
         }
+        assert_eq!(routes.len(), plan.routes.len() + 3);
         assert!(plan.routes.iter().all(|route| routes.contains(route)));
+        plan.standalone_rules = true;
+        assert_eq!(capture_routes(&plan, addresses, &[]).unwrap(), routes);
         plan.control_ips.push("2001:db8:1::42".into());
         assert!(capture_routes(&plan, addresses, &[]).is_err());
     }
 
     #[test]
-    fn capture_routes_preserve_vpn_and_control() {
+    fn ip_only_and_empty_rules_leave_other_vpn_and_dns_routes_alone() {
+        let current: Vec<_> =
+            prefixes(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1", "10.0.0.0/8"])
+                .into_iter()
+                .map(|block| HostRoute {
+                    block,
+                    iface: "vpn".into(),
+                })
+                .collect();
+        let mut plan = Plan::default();
+        let addresses = choose_addresses(&plan, &current, &[]).unwrap();
+        assert!(capture_routes(&plan, addresses, &current)
+            .unwrap()
+            .is_empty());
+        plan.routes = vec!["10.1.2.3/32".into(), "2001:db8:42::/48".into()];
+        assert_eq!(
+            capture_routes(&plan, addresses, &current).unwrap(),
+            plan.routes
+        );
+        plan.suffix = vec!["office.test".into()];
+        assert!(plan_compatible_with_addresses(&plan, addresses, &current));
+        assert_eq!(capture_routes(&plan, addresses, &current).unwrap().len(), 5);
+        plan.global = true;
+        assert!(capture_routes(&plan, addresses, &current).is_err());
+    }
+
+    #[test]
+    fn adapter_addresses_avoid_services_even_without_host_routes() {
+        for global in [false, true] {
+            let plan = Plan {
+                global,
+                ..Default::default()
+            };
+            for server in ["198.19.252.2", "198.19.0.53", "fdac:198:19:e000::1"] {
+                let first = server.parse().unwrap();
+                assert_eq!(
+                    choose_addresses(&plan, &[], &[first]),
+                    Some(ADDRESS_SETS[1])
+                );
+                let second = "198.18.0.81".parse().unwrap();
+                assert_eq!(choose_addresses(&plan, &[], &[first, second]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn global_capture_routes_preserve_vpn_and_control() {
         let plan = Plan {
             id: TEST_ID.to_string(),
             port: 18080,
+            global: true,
             routes: vec!["10.110.167.11/32".to_string()],
             suffix: vec!["gateway.test".to_string()],
             control_ips: vec!["192.0.2.102".to_string(), "2001:db8::102".to_string()],
@@ -553,7 +637,7 @@ mod tests {
                 iface: "vpn".to_string(),
             },
         ];
-        let selected = choose_addresses(&plan, &old).expect("should pick fallback set");
+        let selected = choose_addresses(&plan, &old, &[]).expect("should pick fallback set");
         assert_eq!(selected, ADDRESS_SETS[1]);
         let routes = capture_routes(&plan, selected, &old).expect("capture routes");
         let parsed_routes = prefixes(&routes);
@@ -596,7 +680,7 @@ mod tests {
             block: IpNet::from_str("10.110.167.11/32").unwrap(),
             iface: "vpn".to_string(),
         });
-        assert!(choose_addresses(&plan, &with_host).is_none());
+        assert!(choose_addresses(&plan, &with_host, &[]).is_none());
 
         let mut with_split = old;
         with_split.push(HostRoute {

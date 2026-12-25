@@ -595,12 +595,26 @@ class GlobalDynamicProxyController extends GetxController {
     }
   }
 
-  Future<void> _setConfigPreference(GlobalDynamicProxyConfig next) async {
+  Future<void> _setConfigPreference(
+    GlobalDynamicProxyConfig next, {
+    bool publish = true,
+  }) async {
     next.validate();
     _userModifiedConfig = true;
     _hasPersistedConfig = true;
-    config.value = next;
+    if (publish) config.value = next;
     await _persistConfig(next);
+  }
+
+  Future<void> _restoreConfigPreference(
+    GlobalDynamicProxyConfig previous,
+  ) async {
+    try {
+      await _setConfigPreference(previous);
+    } on Object catch (err) {
+      // Keep restoring the live listener and TUN even if storage is unavailable.
+      error.value = _messageOf(err);
+    }
   }
 
   /// 更新本地监听协议与端口（仅在代理未运行时可修改）。
@@ -823,24 +837,47 @@ class GlobalDynamicProxyController extends GetxController {
               'config': next.toJson(),
             });
             if (!_disposed) _applyDaemonState(res);
-          } on DaemonException catch (err) {
-            await _setConfigPreference(current);
-            throw _mapDaemonException(err);
+          } on Object catch (err) {
+            await _restoreConfigPreference(current);
+            if (current.tunEnabled) {
+              await _refreshDaemonStatusSafely(daemon, applyDaemonConfig: true);
+            }
+            if (err is DaemonException) throw _mapDaemonException(err);
+            rethrow;
           }
           return;
         }
         if (isRunning &&
             _proxySession != null &&
             _targetsForConfig(next).any((g) => g.id == gatewayId)) {
-          if (tunActive && _tunLease != null) {
-            try {
+          final withTun = tunActive && _tunLease != null;
+          final reuse = withTun && _controlsArePinned(next);
+          var publishedTun = false;
+          var publishedListener = false;
+          try {
+            if (withTun && !reuse) {
               await _reconfigureTunLocked(configOverride: next);
-            } on Object {
-              await _setConfigPreference(current);
-              rethrow;
+              publishedTun = true;
             }
+            // 仅编辑规则时先绑定监听器，保留已认证连接的控制地址。
+            await _syncRustRoutesLocked(configOverride: next);
+            publishedListener = true;
+            if (isRunning && reuse) {
+              await _reconfigureTunLocked(
+                configOverride: next,
+                keepControlAddresses: true,
+              );
+            }
+          } on Object {
+            await _restoreConfigPreference(current);
+            if (publishedTun) {
+              await _restoreTunRoutesLocked(current, published: true);
+            }
+            if (publishedTun || publishedListener) {
+              await _restoreProxyRoutesLocked(current);
+            }
+            rethrow;
           }
-          await _syncRustRoutesLocked(configOverride: next);
         }
       });
 
@@ -865,22 +902,25 @@ class GlobalDynamicProxyController extends GetxController {
       globalGatewayId: targetGlobal,
       clearGlobalGatewayId: targetGlobal == null,
     );
-    await _setConfigPreference(next);
+    // Keep the effective mode visible while authentication and kernel
+    // route verification are pending.
+    final pending = isRunning && tunActive;
+    await _setConfigPreference(next, publish: !pending);
     error.value = null;
     if (_daemon case final daemon?) {
-      final overrideChains = <String, Object?>{};
-      if (isRunning) {
-        for (final host in activeRuleGateways) {
-          if (runtimeOf(host.id).phase != ProxyGatewayPhase.connected) {
-            final ov = await _prepareSingleDaemonOverride(
-              host,
-              resolveCredentials: resolveCredentials,
-            );
-            if (ov != null) overrideChains[host.id] = ov;
+      try {
+        final overrideChains = <String, Object?>{};
+        if (isRunning) {
+          for (final host in _targetsForConfig(next)) {
+            if (runtimeOf(host.id).phase != ProxyGatewayPhase.connected) {
+              final ov = await _prepareSingleDaemonOverride(
+                host,
+                resolveCredentials: resolveCredentials,
+              );
+              if (ov != null) overrideChains[host.id] = ov;
+            }
           }
         }
-      }
-      try {
         _activeHostKeyReviewer = reviewHostKey ?? onReviewHostKey;
         final res = await daemon.request('proxy.set_routing_mode', {
           'mode': mode.name,
@@ -888,46 +928,88 @@ class GlobalDynamicProxyController extends GetxController {
           'allowHostKeyPrompt': true,
           if (overrideChains.isNotEmpty) 'overrideChains': overrideChains,
         });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(previous);
-        throw _mapDaemonException(err);
+        if (!_disposed) {
+          if (pending) config.value = next;
+          _applyDaemonState(res, applyDaemonConfig: pending);
+        }
+      } on Object catch (err) {
+        await _restoreConfigPreference(previous);
+        if (pending) {
+          await _refreshDaemonStatusSafely(daemon, applyDaemonConfig: true);
+        }
+        if (err is DaemonException) throw _mapDaemonException(err);
+        rethrow;
       } finally {
         _activeHostKeyReviewer = null;
       }
       return;
     }
-    if (!isRunning || _proxySession == null) return;
+    if (!isRunning || _proxySession == null) {
+      if (pending) await _restoreConfigPreference(previous);
+      return;
+    }
 
     final resolver = resolveCredentials ?? onResolveGatewayCredentials;
     final reviewer = reviewHostKey ?? onReviewHostKey;
-    final targetHosts = activeRuleGateways;
-    if (tunActive && _tunLease != null) {
-      try {
-        await _reconfigureTunLocked(
-          configOverride: next,
-          extraControlHosts: [
-            for (final h in targetHosts) _controlHostnameFor(h),
-          ],
-        );
-      } on Object {
-        await _setConfigPreference(previous);
-        rethrow;
+    final withTun = tunActive && _tunLease != null;
+    final targetHosts = _targetsForConfig(next);
+    final attempted = <String>[];
+    var publishedTun = false;
+    try {
+      if (withTun && mode == ProxyMode.global && targetHosts.isEmpty) {
+        throw const SshEngineException('所选网关已不存在');
       }
-    }
-    for (final host in targetHosts) {
-      if (runtimeOf(host.id).phase != ProxyGatewayPhase.connected) {
-        await _connectGatewayLocked(
+      for (final host in targetHosts) {
+        if (runtimeOf(host.id).phase == ProxyGatewayPhase.connected) continue;
+        // 认证期间只放行控制连接，尤其不能提前接管默认流量。
+        attempted.add(host.id);
+        final ready = await _connectGatewayLocked(
           host,
           resolveCredentials: resolver,
           reviewHostKey: reviewer,
+          beforeActivation: withTun ? previous : null,
         );
+        if (!isRunning) {
+          if (pending) await _restoreConfigPreference(previous);
+          return;
+        }
+        if (!ready && withTun && mode == ProxyMode.global) {
+          throw SshEngineException(runtimeOf(host.id).error ?? '无法连接所选网关');
+        }
       }
+      if (withTun) {
+        await _reconfigureTunLocked(
+          configOverride: next,
+          keepControlAddresses: _controlsArePinned(next),
+        );
+        publishedTun = true;
+      }
+      await _syncRustRoutesLocked(configOverride: next);
+      if (pending) {
+        if (!isRunning) {
+          await _restoreConfigPreference(previous);
+          return;
+        }
+        config.value = next;
+      }
+      if (withTun && isRunning) {
+        for (final id in attempted) {
+          if (runtimeOf(id).phase != ProxyGatewayPhase.connecting) continue;
+          _setGatewayRuntime(
+            id,
+            runtimeOf(id).copyWith(phase: ProxyGatewayPhase.connected),
+          );
+        }
+      }
+    } on Object catch (err) {
+      await _rollbackGatewayChangeLocked(
+        attempted,
+        previous,
+        err,
+        publishedTun: publishedTun,
+      );
+      rethrow;
     }
-    if (tunActive && _tunLease != null) {
-      await _reconfigureTunLocked(configOverride: next);
-    }
-    await _syncRustRoutesLocked(configOverride: next);
   });
 
   /// 启动全局动态代理（单一入口 + 已勾选网关 + 偏好接管）。
@@ -1694,7 +1776,7 @@ class GlobalDynamicProxyController extends GetxController {
         }
         await _syncRustRoutesLocked(configOverride: next);
       } on Object catch (err) {
-        await _rollbackGatewayChangeLocked(gatewayId, current, err);
+        await _rollbackGatewayChangeLocked([gatewayId], current, err);
         rethrow;
       }
     }
@@ -1775,37 +1857,69 @@ class GlobalDynamicProxyController extends GetxController {
         );
       }
     } on Object catch (err) {
-      await _rollbackGatewayChangeLocked(host.id, previous, err);
+      await _rollbackGatewayChangeLocked([host.id], previous, err);
       rethrow;
     }
   }
 
   Future<void> _rollbackGatewayChangeLocked(
-    String id,
+    Iterable<String> attempted,
     GlobalDynamicProxyConfig previous,
-    Object cause,
-  ) async {
+    Object cause, {
+    bool publishedTun = false,
+  }) async {
     if (!isRunning) return;
-    await _disconnectGatewayLocked(id);
-    final wasActive = _targetsForConfig(previous).any((host) => host.id == id);
-    _setGatewayRuntime(
-      id,
-      wasActive
-          ? ProxyGatewayRuntime(
-              gatewayId: id,
-              phase: ProxyGatewayPhase.failed,
-              error: _messageOf(cause),
-            )
-          : null,
-    );
-    if (!identical(previous, config.value)) {
-      await _setConfigPreference(previous);
+    final priorIds = _targetsForConfig(previous).map((h) => h.id).toSet();
+    for (final id in attempted) {
+      await _disconnectGatewayLocked(id);
+      _setGatewayRuntime(
+        id,
+        priorIds.contains(id)
+            ? ProxyGatewayRuntime(
+                gatewayId: id,
+                phase: ProxyGatewayPhase.failed,
+                error: _messageOf(cause),
+              )
+            : null,
+      );
     }
+    await _restoreConfigPreference(previous);
+    await _restoreTunRoutesLocked(previous, published: publishedTun);
+    await _restoreProxyRoutesLocked(previous);
+  }
+
+  Future<void> _restoreTunRoutesLocked(
+    GlobalDynamicProxyConfig previous, {
+    required bool published,
+  }) async {
     try {
-      await _reconfigureTunLocked(configOverride: previous);
+      await _reconfigureTunLocked(
+        configOverride: previous,
+        keepControlAddresses: _controlsArePinned(previous),
+      );
     } on Object catch (err) {
       tunError.value = _messageOf(err);
+      final lease = _tunLease;
+      if (published && lease != null) {
+        // 监听器拒绝新模式且网卡回滚失败，撤销本次接管，避免遗留全局路由。
+        tunPhase.value = GlobalTakeoverPhase.disabling;
+        try {
+          await lease.restore();
+          _tunLease = null;
+          _tunControlAddresses = const {};
+          tunPhase.value = GlobalTakeoverPhase.off;
+          await _restoreConfigPreference(previous.copyWith(tunEnabled: false));
+        } on Object catch (restoreError) {
+          tunPhase.value = GlobalTakeoverPhase.restoreFailed;
+          tunError.value = _messageOf(restoreError);
+        }
+      }
     }
+  }
+
+  Future<void> _restoreProxyRoutesLocked(
+    GlobalDynamicProxyConfig previous,
+  ) async {
     try {
       await _syncRustRoutesLocked(configOverride: previous);
     } on Object catch (err) {
@@ -2234,6 +2348,15 @@ class GlobalDynamicProxyController extends GetxController {
   String _controlHostnameFor(Host host) =>
       resolveTunControlHostname(host, _gateways.hosts);
 
+  bool _controlsArePinned(GlobalDynamicProxyConfig cfg) {
+    final hosts = _collectControlHosts(
+      _targetsForConfig(cfg),
+      chainedUpstream.value,
+    ).map(normalizeTunControlHostname).where((host) => host.isNotEmpty).toSet();
+    return hosts.length == _tunControlAddresses.length &&
+        hosts.every(_tunControlAddresses.containsKey);
+  }
+
   List<String> _collectControlHosts(
     List<Host> targets,
     UpstreamProxyConfig? upstream, {
@@ -2454,11 +2577,16 @@ class GlobalDynamicProxyController extends GetxController {
     return null;
   }
 
-  Future<void> _refreshDaemonStatusSafely(DaemonClient daemon) async {
+  Future<void> _refreshDaemonStatusSafely(
+    DaemonClient daemon, {
+    bool applyDaemonConfig = false,
+  }) async {
     if (_disposed) return;
     try {
       final latest = await daemon.request('proxy.status');
-      if (!_disposed) _applyDaemonState(latest);
+      if (!_disposed) {
+        _applyDaemonState(latest, applyDaemonConfig: applyDaemonConfig);
+      }
     } on Object {
       // Ignore secondary refresh errors.
     }

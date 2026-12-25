@@ -14,6 +14,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 
 
 TARGET_IP = "192.0.2.17"
@@ -39,12 +40,12 @@ class ConnectHandler(socketserver.StreamRequestHandler):
         request = self.rfile.readline(4096).decode("ascii").strip().split()
         if len(request) != 3 or request[0] != "CONNECT":
             return
-        select_route = False
+        adapter_route = None
         while (line := self.rfile.readline(4096)) not in (b"\r\n", b""):
-            if line.strip().lower() == b"x-pagashell-adapter-route: select":
-                select_route = True
+            if line.lower().startswith(b"x-pagashell-adapter-route:"):
+                adapter_route = line.split(b":", 1)[1].strip().lower()
         authority = request[1]
-        self.server.requests.put((authority, select_route))
+        self.server.requests.put((authority, adapter_route))
         if authority in self.server.rejected:
             self.wfile.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             return
@@ -79,10 +80,10 @@ class Helper:
     def status(self):
         return self.lines.readline(4096).decode("ascii").strip()
 
-    def reconfigure(self, plan):
+    def reconfigure(self, plan, expected="reconfigured"):
         request = json.dumps({**plan, "token": self.app_token})
         self.socket.sendall(b"reconfigure " + request.encode() + b"\n")
-        self.expect("reconfigured")
+        self.expect(expected)
 
     def stop(self):
         self.socket.sendall(b"stop\n")
@@ -152,6 +153,57 @@ def route(address):
                  for row in json.loads(result.stdout))
 
 
+def system_proxy():
+    # Never log the user's proxy hosts, PAC URL or bypass list.
+    settings, exceptions = {}, []
+    if sys.platform == "darwin":
+        text = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True, timeout=8)
+        in_exceptions = False
+        for line in text.splitlines():
+            key, sep, value = line.strip().partition(" : ")
+            if line.startswith("  ") and not line.startswith("   "):
+                in_exceptions = key == "ExceptionsList"
+                if sep and not in_exceptions and not value.startswith("<"):
+                    settings[key] = value
+            elif in_exceptions and sep and key.isdigit():
+                exceptions.append(value)
+    elif sys.platform == "win32":
+        import winreg
+        path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            for name in ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL"):
+                try:
+                    settings[name] = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    pass
+    return settings, exceptions
+
+
+def check_proxy(before, plan):
+    settings, original = before
+    expected = {entry.lower() for entry in original}
+    if (sys.platform == "darwin" and plan.get("standaloneRules")
+            and any(settings.get(k + "Enable") == "1" for k in ("HTTP", "HTTPS", "SOCKS"))
+            and settings.get("ProxyAutoConfigEnable") != "1"
+            and settings.get("ProxyAutoDiscoveryEnable") != "1"):
+        for domain in plan["suffix"]:
+            expected.update((domain, f"*.{domain}"))
+        for block in map(ipaddress.ip_network, plan["routes"]):
+            expected.add(str(block.network_address) if block.num_addresses == 1 else str(block))
+    # configd publishes asynchronously. An already existing exception must
+    # keep its position and survive withdrawal of the matching rule.
+    deadline = time.monotonic() + 3
+    while True:
+        after, entries = system_proxy()
+        require(settings == after, "system proxy endpoint or mode changed")
+        if (entries[:len(original)] == original
+                and {entry.lower() for entry in entries} == expected
+                and len(entries) == len(original) + len(expected - {s.lower() for s in original})):
+            return
+        require(time.monotonic() < deadline, "unexpected change in proxy exceptions")
+        time.sleep(0.1)
+
+
 def clean_dns(plan, suffix):
     if sys.platform == "win32":
         marker = f"PagaShell TUN ps-{plan['id'][:12]}.{suffix}"
@@ -171,7 +223,7 @@ def clean_dns(plan, suffix):
                 "Linux TUN policy routing rule was not removed")
 
 
-def exchange(proxy, address, succeeds=True, *, select_route=False):
+def exchange(proxy, address, succeeds=True):
     host = f"[{address}]" if ":" in address else address
     expected = f"{host}:{CONNECT_PORT}"
     if not succeeds:
@@ -184,13 +236,13 @@ def exchange(proxy, address, succeeds=True, *, select_route=False):
     except OSError:
         if succeeds:
             raise
-    actual, selected = proxy.requests.get(timeout=5)
+    actual, adapter_route = proxy.requests.get(timeout=5)
     require(actual == expected, f"expected CONNECT {expected}, got {actual}")
-    require(selected == select_route, f"unexpected exit selection for {address}")
+    require(adapter_route == b"gateway", f"unexpected exit selection for {address}")
     require((reply == b"pong") == succeeds, f"unexpected TCP result for {address}")
 
 
-def native_case(executable, proxy, ending, *, global_mode=False):
+def native_case(executable, proxy, ending, *, global_mode=False, vpn_probes=(), rules_only=False):
     lease_id = secrets.token_hex(24)
     suffix = f"paga-{lease_id[:12]}.test"
     second_suffix = f"paga-{lease_id[12:24]}.test"
@@ -198,7 +250,7 @@ def native_case(executable, proxy, ending, *, global_mode=False):
     exact = [f"exact.paga-{lease_id[12:24]}.test"] if sys.platform == "win32" else []
     plan = {
         "id": lease_id, "port": proxy.server_address[1], "controlIps": [CONTROL_IP],
-        "global": global_mode,
+        "global": global_mode, "standaloneRules": not global_mode,
         "routes": [] if global_mode else [f"{TARGET_IP}/32"],
         "suffix": [suffix], "exact": exact,
     }
@@ -207,51 +259,88 @@ def native_case(executable, proxy, ending, *, global_mode=False):
     target_before, unrelated_before, ipv6_before, control_before = map(
         route, (TARGET_IP, UNRELATED_IP, UNRELATED_IPV6, CONTROL_IP)
     )
+    vpn_routes = {address: route(address) for address in vpn_probes}
+    require(all(vpn_routes.values()), "VPN probe has no original route")
+    proxy_before = system_proxy()
 
-    def check_routes():
-        require(route(TARGET_IP) != target_before, "matching IP route was not installed")
-        require(route(UNRELATED_IP) != unrelated_before, "default IPv4 traffic was not captured")
-        require(route(UNRELATED_IPV6) != ipv6_before, "default IPv6 traffic was not captured")
+    def check_routes(active):
+        # Compare kernel path selection without sending traffic to an
+        # unrelated destination on the host's real network.
+        networks = list(map(ipaddress.ip_network, active.get("routes", [])))
+        for address, before in (
+            (TARGET_IP, target_before),
+            (UNRELATED_IP, unrelated_before),
+            (UNRELATED_IPV6, ipv6_before),
+        ):
+            captured = active.get("global") or any(ipaddress.ip_address(address) in n for n in networks)
+            after = route(address)
+            if captured:
+                require(after and after != before, f"missing capture route for {address}")
+            else:
+                require(after == before, f"original route changed for {address}")
         require(route(CONTROL_IP) == control_before, "gateway control path changed")
+        if not active.get("global"):
+            for address, original in vpn_routes.items():
+                require(route(address) == original, "an out-of-rule VPN path changed")
+        check_proxy(proxy_before, active)
 
     helper = Helper(executable, plan)
     try:
         helper.expect("ready")
-        check_routes()
+        check_routes(plan)
         ip = ipaddress.ip_address(socket.getaddrinfo(hostname, CONNECT_PORT, socket.AF_INET)[0][4][0])
         require(any(ip in ipaddress.ip_network(block) for block in FAKE_IP_RANGES),
                 f"system DNS did not return a TUN fake IP for {hostname}")
         exchange(proxy, hostname)
         exchange(proxy, suffix)
         exchange(proxy, TARGET_IP)
-        exchange(proxy, UNRELATED_IP, select_route=not global_mode)
-        exchange(proxy, UNRELATED_IPV6, select_route=not global_mode)
+        if global_mode:
+            exchange(proxy, UNRELATED_IP)
+            exchange(proxy, UNRELATED_IPV6)
         if exact:
             exchange(proxy, exact[0])
         exchange(proxy, f"rejected.{suffix}", succeeds=False)
 
         if ending == "stop" and not global_mode:
+            # Change both families on the same lease, keeping the split DNS
+            # mapping. A conflicting update must leave that lease untouched.
+            replacement = {**plan, "routes": [f"{UNRELATED_IP}/32", f"{UNRELATED_IPV6}/128"]}
+            helper.reconfigure(replacement)
+            check_routes(replacement)
+            exchange(proxy, UNRELATED_IP)
+            exchange(proxy, UNRELATED_IPV6)
+            helper.reconfigure({**plan, "routes": [f"{CONTROL_IP}/32"]},
+                               expected="reconfigure-failed:conflict")
+            check_routes(replacement)
+            exchange(proxy, hostname)
+            helper.reconfigure(plan)
+            check_routes(plan)
+            exchange(proxy, TARGET_IP)
             if sys.platform == "darwin":
                 # Remove the last gateway, prepare only its control bypass, then
                 # republish both suffixes without restarting the adapter.
                 exchange(proxy, f"git.{second_suffix}")
                 controls_only = {**plan, "suffix": [], "routes": []}
                 helper.reconfigure({**controls_only, "controlIps": []})
+                check_routes(controls_only)
                 for domain in plan["suffix"]:
                     clean_dns(plan, domain)
                 helper.reconfigure(controls_only)
                 helper.reconfigure(plan)
-                check_routes()
+                check_routes(plan)
                 exchange(proxy, f"git.{second_suffix}")
                 exchange(proxy, f"uncached.{second_suffix}")
                 exchange(proxy, TARGET_IP)
-            helper.reconfigure({**plan, "global": True, "routes": []})
-            check_routes()
-            exchange(proxy, UNRELATED_IP)
-            helper.reconfigure(plan)
-            check_routes()
-            exchange(proxy, UNRELATED_IP, select_route=True)
-            exchange(proxy, TARGET_IP)
+            if not rules_only:
+                global_plan = {**plan, "global": True, "standaloneRules": False, "routes": []}
+                helper.reconfigure(global_plan)
+                check_routes(global_plan)
+                exchange(proxy, UNRELATED_IP)
+                exchange(proxy, UNRELATED_IPV6)
+                helper.reconfigure(plan)
+                check_routes(plan)
+                exchange(proxy, TARGET_IP)
+                exchange(proxy, hostname)
 
         if ending == "stop":
             helper.stop()
@@ -265,10 +354,7 @@ def native_case(executable, proxy, ending, *, global_mode=False):
                 recovery.expect("stopped")
             finally:
                 recovery.close()
-        require(route(TARGET_IP) == target_before, "matching IP route was not restored")
-        require(route(UNRELATED_IP) == unrelated_before, "unmatched route changed during cleanup")
-        require(route(UNRELATED_IPV6) == ipv6_before, "IPv6 route was not restored")
-        require(route(CONTROL_IP) == control_before, "gateway control path changed during cleanup")
+        check_routes({})
         for domain in plan["suffix"]:
             clean_dns(plan, domain)
     except BaseException:
@@ -319,7 +405,15 @@ def installed_component(bundle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helper", type=Path, required=True)
+    parser.add_argument("--vpn-probe", action="append", type=ipaddress.ip_address, default=[],
+                        help="check this VPN path after rule edits, mode changes and cleanup (repeatable)")
+    parser.add_argument("--rules-only", action="store_true",
+                        help="skip global capture on a test host with an existing split-default VPN")
     args = parser.parse_args()
+    probes = [str(address) for address in args.vpn_probe]
+    if any("%" in addr or addr in (TARGET_IP, UNRELATED_IP, UNRELATED_IPV6, CONTROL_IP)
+           for addr in probes):
+        parser.error("VPN probes must be unscoped IPs outside the test targets")
     if sys.platform == "win32":
         import ctypes
         elevated = ctypes.windll.shell32.IsUserAnAdmin()
@@ -333,8 +427,9 @@ def main():
         listener.start()
         try:
             for ending in ("stop", "owner-disconnect", "worker-death"):
-                native_case(helper, proxy, ending)
-            native_case(helper, proxy, "stop", global_mode=True)
+                native_case(helper, proxy, ending, vpn_probes=probes, rules_only=args.rules_only)
+            if not args.rules_only:
+                native_case(helper, proxy, "stop", global_mode=True, vpn_probes=probes)
         finally:
             proxy.shutdown()
             listener.join()

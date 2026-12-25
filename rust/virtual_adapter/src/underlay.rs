@@ -25,7 +25,11 @@ pub struct OriginalDirectDialer {
 }
 
 impl OriginalDirectDialer {
-    pub async fn discover(routes: &[HostRoute], lookup_timeout: Duration) -> Result<Arc<Self>> {
+    pub async fn discover(
+        routes: &[HostRoute],
+        lookup_timeout: Duration,
+        require_default: bool,
+    ) -> Result<Arc<Self>> {
         let v4 = find_default_interface(
             SAMPLE4,
             IpNet::from_str("0.0.0.0/0").expect("v4 root"),
@@ -40,7 +44,9 @@ impl OriginalDirectDialer {
             lookup_timeout,
         )
         .await;
-        if v4.is_none() && v6.is_none() {
+        // Rule-only routing can work on an isolated LAN or behind a VPN
+        // without any ordinary default route. The kernel handles all misses.
+        if require_default && v4.is_none() && v6.is_none() {
             bail!("no original route");
         }
         Ok(Arc::new(Self { v4, v6 }))

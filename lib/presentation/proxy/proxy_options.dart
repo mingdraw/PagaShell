@@ -89,7 +89,7 @@ Widget proxyOptions(
           color: shadcn.Theme.of(context).colorScheme.mutedForeground,
         )
       : null;
-  final hint = '虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理'.tr;
+  final hint = '规则分流只接管命中规则的流量，全局出口接管默认流量。无需开启系统代理'.tr;
   final iconSize = global ? 14.0 : 16.0;
   Widget progress([double size = 13]) => SizedBox.square(
     dimension: size,

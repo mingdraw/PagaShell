@@ -1425,7 +1425,7 @@ void main() {
     expect(tester.widget<shadcn.Checkbox>(toggle).onChanged, isNull);
     await capture(tester, 'proxy-virtual-adapter-install');
     final help = find.byKey(const ValueKey('proxy-tun-help'));
-    const helpText = '虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理';
+    const helpText = '规则分流只接管命中规则的流量，全局出口接管默认流量。无需开启系统代理';
     expect(find.text(helpText), findsNothing);
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);

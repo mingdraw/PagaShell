@@ -252,6 +252,48 @@ pub fn bind_original_socket(sock: &Socket, iface: &NetInterface, ipv6: bool) -> 
     Ok(())
 }
 
+pub(super) async fn system_endpoints(limit: Duration) -> Result<HashSet<String>> {
+    let (dns, proxy) = tokio::try_join!(
+        run_unix_command(limit, "/usr/sbin/scutil", &["--dns"]),
+        run_unix_command(limit, "/usr/sbin/scutil", &["--proxy"]),
+    )?;
+    Ok(service_hosts(
+        &String::from_utf8_lossy(&dns),
+        &String::from_utf8_lossy(&proxy),
+    ))
+}
+
+fn service_hosts(dns: &str, proxy: &str) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    for line in dns.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().starts_with("nameserver[") {
+                let ip = value.trim().split('%').next().unwrap_or_default();
+                if ip.parse::<IpAddr>().is_ok() {
+                    hosts.insert(ip.to_owned());
+                }
+            }
+        }
+    }
+    // Read only active endpoints. Never treat bypass patterns as servers.
+    let values: std::collections::HashMap<_, _> = proxy
+        .lines()
+        .filter_map(|line| line.trim().split_once(" : "))
+        .collect();
+    if values.get("ProxyAutoConfigEnable") != Some(&"1")
+        && values.get("ProxyAutoDiscoveryEnable") != Some(&"1")
+    {
+        for kind in ["HTTP", "HTTPS", "SOCKS"] {
+            if values.get(format!("{kind}Enable").as_str()) == Some(&"1") {
+                if let Some(host) = values.get(format!("{kind}Proxy").as_str()) {
+                    hosts.insert(host.trim_matches(['[', ']']).to_owned());
+                }
+            }
+        }
+    }
+    hosts
+}
+
 // Match domain and server within the same scutil resolver, never across blocks.
 fn scoped_resolvers(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
     text.split("resolver #").filter_map(|block| {
@@ -308,7 +350,7 @@ pub struct DnsUndo {
 }
 
 impl DnsUndo {
-    pub async fn undo(&self, _limit: Duration) -> Result<()> {
+    pub async fn undo(&self, limit: Duration) -> Result<()> {
         let mut last_err: Option<anyhow::Error> = None;
         for name in &self.files {
             match fs::read_to_string(name) {
@@ -330,6 +372,29 @@ impl DnsUndo {
         if let Some(err) = last_err {
             return Err(err);
         }
+        // Removing the files precedes configd withdrawing the resolvers.
+        // A disjoint replacement (or no remaining domains) would otherwise
+        // be reported ready while lookups still went to the old TUN.
+        let domains: HashSet<_> = self
+            .files
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str())
+            .collect();
+        let deadline = Instant::now() + limit.min(Duration::from_secs(3));
+        while !domains.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let output = run_unix_command(rem, "/usr/sbin/scutil", &["--dns"]).await?;
+            let text = String::from_utf8_lossy(&output);
+            if !scoped_resolvers(&text)
+                .any(|(name, server)| server == Some(self.dns.as_str()) && domains.contains(name))
+            {
+                break;
+            }
+            if Instant::now() + Duration::from_millis(100) >= deadline {
+                bail!("resolver withdrawal was not published");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Ok(())
     }
 }
@@ -342,7 +407,10 @@ pub async fn configure_dns(
     _limit: Duration,
     undo_out: &mut Option<DnsUndo>,
 ) -> Result<()> {
+    #[cfg(not(test))]
     let dir = Path::new(RESOLVER_DIR);
+    #[cfg(test)]
+    let dir = &crate::route_tests::resolver_dir()?;
     if let Err(err) = fs::create_dir(dir) {
         if err.kind() != io::ErrorKind::AlreadyExists {
             return Err(err.into());

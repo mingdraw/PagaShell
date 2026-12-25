@@ -164,12 +164,16 @@ pub fn recover_exceptions(_lock: &crate::NetworkLock) -> Result<()> {
 }
 
 async fn set_exceptions(entries: &[String]) -> Result<()> {
+    #[cfg(test)]
+    if let Some(result) = crate::route_tests::set_exceptions(entries) {
+        return result;
+    }
     let file = journal_path()?;
     let json = CString::new(serde_json::to_vec(entries)?)?;
     for retry in 0..3 {
         // SAFETY: Swift only borrows these strings during each synchronous
         // call. The control loop owns the network lock across these attempts.
-        match unsafe { pagashell_proxy_exceptions(file.as_ptr(), json.as_ptr()) } {
+        match proxy_call(|| unsafe { pagashell_proxy_exceptions(file.as_ptr(), json.as_ptr()) }) {
             0 => return Ok(()),
             2 => {
                 for _ in 0..15 {
@@ -180,6 +184,9 @@ async fn set_exceptions(entries: &[String]) -> Result<()> {
                 }
                 break;
             }
+            // Preferences were committed but configd still advertises a
+            // withdrawn exception. A second empty update cannot verify it.
+            3 => break,
             _ if retry < 2 => sleep(Duration::from_millis(100)).await,
             _ => break,
         }

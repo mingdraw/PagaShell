@@ -4,6 +4,14 @@ use std::str::FromStr;
 use anyhow::{bail, Result};
 use ipnet::IpNet;
 
+use crate::config::{prefixes, unmap_ip, Plan};
+#[cfg(target_os = "macos")]
+use darwin::system_endpoints;
+#[cfg(target_os = "linux")]
+use linux::system_endpoints;
+#[cfg(windows)]
+use windows::system_endpoints;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -53,6 +61,39 @@ pub struct NetInterface {
     pub up: bool,
     pub loopback: bool,
     pub addrs: Vec<IpAddr>,
+    #[cfg(windows)]
+    pub dns_servers: Vec<IpAddr>,
+}
+
+/// A rule covering the system resolver or original proxy also captures
+/// unrelated requests made through it. Keep the service addresses for
+/// adapter selection too. A proxy may be reachable via a default route only.
+pub async fn check_rule_services(plan: &Plan, limit: std::time::Duration) -> Result<Vec<IpAddr>> {
+    let mut services = Vec::new();
+    let endpoints = system_endpoints(limit).await?;
+    let deadline = std::time::Instant::now() + limit.min(std::time::Duration::from_secs(2));
+    for host in endpoints {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            services.push(unmap_ip(ip));
+        } else if !plan.global && plan.matches_name(&host) {
+            bail!("rule overlaps the system proxy hostname");
+        } else if host != "localhost" && crate::config::is_valid_domain(&host) {
+            let lookup = tokio::net::lookup_host((host.as_str(), 0));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Ok(Ok(ips)) = tokio::time::timeout(remaining, lookup).await {
+                services.extend(ips.map(|addr| unmap_ip(addr.ip())));
+            }
+        }
+    }
+    if !plan.global
+        && prefixes(&plan.routes)
+            .iter()
+            .any(|route| services.iter().any(|ip| route.contains(ip)))
+    {
+        bail!("rule overlaps a system network service");
+    }
+    Ok(services)
 }
 
 pub fn interface_by_name(name: &str) -> Result<NetInterface> {
@@ -99,6 +140,11 @@ pub async fn run_unix_command(
 
     if limit.is_zero() {
         bail!("command timed out: {program}");
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(result) = crate::route_tests::command(program, args) {
+        return result;
     }
 
     // Use std::process::Command + try_wait on a blocking thread rather than

@@ -276,7 +276,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
-      expect(find.text('虚拟网卡模式接管所有系统流量，启用时不需要打开系统代理'), findsOneWidget);
+      expect(find.text('规则分流只接管命中规则的流量，全局出口接管默认流量。无需开启系统代理'), findsOneWidget);
       await mouse.moveTo(Offset.zero);
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();

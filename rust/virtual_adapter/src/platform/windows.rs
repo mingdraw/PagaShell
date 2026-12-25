@@ -40,7 +40,7 @@ use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
     setsockopt, IpDadStatePreferred, NlroManual, RouterDiscoveryDisabled, AF_INET, AF_INET6,
     AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, MIB_IPPROTO_NETMGMT,
-    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET, SOCKET_ADDRESS,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -65,8 +65,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
@@ -277,6 +277,26 @@ fn verify_installation_driver(dir: &Path) -> Result<DriverGuard> {
     })
 }
 
+fn adapter_ip(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
+    let sa = address.lpSockaddr;
+    if sa.is_null() {
+        return None;
+    }
+    // The addresses belong to the live GetAdaptersAddresses buffer.
+    match unsafe { (*sa).sa_family } {
+        AF_INET => {
+            let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+            let raw = unsafe { sin.sin_addr.S_un.S_addr };
+            Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(raw))))
+        }
+        AF_INET6 => {
+            let sin = unsafe { &*(sa as *const SOCKADDR_IN6) };
+            Some(IpAddr::V6(Ipv6Addr::from(unsafe { sin.sin6_addr.u.Byte })))
+        }
+        _ => None,
+    }
+}
+
 pub fn list_interfaces() -> Result<Vec<NetInterface>> {
     let mut buf_len: u32 = 32 * 1024;
     let mut buf: Vec<u8>;
@@ -322,20 +342,14 @@ pub fn list_interfaces() -> Result<Vec<NetInterface>> {
         while !unicast.is_null() {
             let entry = unsafe { &*unicast };
             unicast = entry.Next;
-            let sa = entry.Address.lpSockaddr;
-            if sa.is_null() {
-                continue;
-            }
-            let family = unsafe { (*sa).sa_family };
-            if family == AF_INET {
-                let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
-                let raw = unsafe { sin.sin_addr.S_un.S_addr };
-                addrs.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(raw))));
-            } else if family == AF_INET6 {
-                let sin6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
-                let raw = unsafe { sin6.sin6_addr.u.Byte };
-                addrs.push(IpAddr::V6(Ipv6Addr::from(raw)));
-            }
+            addrs.extend(adapter_ip(&entry.Address));
+        }
+        let mut dns_servers = Vec::new();
+        let mut dns = adapter.FirstDnsServerAddress;
+        while !dns.is_null() {
+            let entry = unsafe { &*dns };
+            dns = entry.Next;
+            dns_servers.extend(adapter_ip(&entry.Address));
         }
         result.push(NetInterface {
             name,
@@ -343,6 +357,7 @@ pub fn list_interfaces() -> Result<Vec<NetInterface>> {
             up,
             loopback,
             addrs,
+            dns_servers,
         });
     }
     Ok(result)
@@ -710,9 +725,13 @@ impl Drop for RegKeyGuard {
 }
 
 fn reg_open_hklm(subkey: &str, access: u32) -> Result<Option<RegKeyGuard>> {
+    reg_open(HKEY_LOCAL_MACHINE, subkey, access)
+}
+
+fn reg_open(root: HKEY, subkey: &str, access: u32) -> Result<Option<RegKeyGuard>> {
     let wide = to_wide_null(subkey);
     let mut handle: HKEY = ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, access, &mut handle) };
+    let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, access, &mut handle) };
     if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_NOT_FOUND {
         return Ok(None);
     }
@@ -720,6 +739,62 @@ fn reg_open_hklm(subkey: &str, access: u32) -> Result<Option<RegKeyGuard>> {
         return Err(io::Error::from_raw_os_error(rc as i32).into());
     }
     Ok(Some(RegKeyGuard(handle)))
+}
+
+fn manual_proxy_host(part: &str) -> Option<&str> {
+    let endpoint = part.split_once('=').map_or(part, |(_, host)| host).trim();
+    let endpoint = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, host)| host);
+    // Only the server may reach the resolver, even for a URI with user info.
+    let endpoint = endpoint.rsplit('@').next()?.split(['/', '?', '#']).next()?;
+    let host = if let Some(host) = endpoint.strip_prefix('[') {
+        host.split_once(']')?.0
+    } else if endpoint.parse::<IpAddr>().is_ok() {
+        endpoint
+    } else {
+        endpoint.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+pub(super) async fn system_endpoints(_limit: Duration) -> Result<HashSet<String>> {
+    let mut hosts: HashSet<_> = list_interfaces()?
+        .into_iter()
+        .filter(|iface| iface.up)
+        .flat_map(|iface| iface.dns_servers)
+        .map(|ip| ip.to_string())
+        .collect();
+    if let Some(key) = reg_open(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        KEY_READ,
+    )? {
+        let mut enabled = [0u8; 4];
+        let mut size = 4;
+        let mut kind = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                key.0,
+                to_wide_null("ProxyEnable").as_ptr(),
+                ptr::null(),
+                &mut kind,
+                enabled.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if rc == NO_ERROR && kind == REG_DWORD && u32::from_le_bytes(enabled) != 0 {
+            for value in reg_read_strings(key.0, "ProxyServer")? {
+                hosts.extend(
+                    value
+                        .split(';')
+                        .filter_map(manual_proxy_host)
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+    Ok(hosts)
 }
 
 fn reg_enum_subkeys(parent: HKEY) -> Result<Vec<String>> {
@@ -1629,6 +1704,23 @@ fn protect_installation_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_conflict_checks_only_resolve_server_hosts() {
+        let list = "http=proxy.test:3128; https=https://user:pass@server.test:8080/;socks=[fd00::1]:1080;fd00::2;127.0.0.1:9000;http=;";
+        assert_eq!(
+            list.split(';')
+                .filter_map(manual_proxy_host)
+                .collect::<Vec<_>>(),
+            [
+                "proxy.test",
+                "server.test",
+                "fd00::1",
+                "fd00::2",
+                "127.0.0.1"
+            ]
+        );
+    }
 
     #[test]
     fn windows_drive_extracts_drive_prefix() {
