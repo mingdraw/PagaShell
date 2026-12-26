@@ -307,14 +307,13 @@ extension _AgentFileOperations on AgentController {
       ),
     );
     if (_live(generation)) {
-      waitingForApproval.value = true;
-      activity.value = '等待批准';
+      _setActivity(AgentActivityPhase.waitingForConfirmation);
     }
     final accepted = await proposal._decision.future;
-    if (_live(generation)) waitingForApproval.value = false;
     if (!accepted ||
         !_live(generation) ||
         _boundSession(proposal.target) == null) {
+      if (_live(generation)) _setActivity(AgentActivityPhase.thinking);
       if (proposal.state.value == AgentFileChangeState.pending) {
         proposal.state.value = AgentFileChangeState.unavailable;
       }
@@ -323,7 +322,7 @@ extension _AgentFileOperations on AgentController {
       proposal._invalidateArchive();
       return false;
     }
-    activity.value = '正在应用远程配置';
+    _setActivity(AgentActivityPhase.executingCommand, detail: '正在应用远程配置');
     return true;
   }
 

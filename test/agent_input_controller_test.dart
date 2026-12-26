@@ -245,4 +245,36 @@ void main() {
     expect(input.mentions, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  test('restoreDraft 恢复文本和有效引用，忽略越界范围且后续编辑正常重算', () {
+    input.restoreDraft('检查 @服务甲 和 @服务乙 ', const [
+      AgentSessionMention(range: TextRange(start: 3, end: 7), session: first),
+      AgentSessionMention(
+        range: TextRange(start: 10, end: 14),
+        session: second,
+      ),
+      AgentSessionMention(range: TextRange(start: -1, end: 3), session: first),
+      AgentSessionMention(
+        range: TextRange(start: 10, end: 99),
+        session: second,
+      ),
+      AgentSessionMention(range: TextRange(start: 5, end: 5), session: first),
+    ]);
+    expect(input.text, '检查 @服务甲 和 @服务乙 ');
+    expect(input.selection.extentOffset, input.text.length);
+    expect(input.sessions, [first, second]);
+    expect(input.mentions.map((m) => m.range.textInside(input.text)), [
+      '@服务甲',
+      '@服务乙',
+    ]);
+    edit(input, 0, 0, '请');
+    expect(input.mentions.map((m) => m.range.textInside(input.text)), [
+      '@服务甲',
+      '@服务乙',
+    ]);
+    final firstRange = input.mentions.first.range;
+    edit(input, firstRange.start, firstRange.end, '');
+    expect(input.sessions, [second]);
+    expect(input.mentions.single.range.textInside(input.text), '@服务乙');
+  });
 }

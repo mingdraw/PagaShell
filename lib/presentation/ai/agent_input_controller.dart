@@ -135,6 +135,21 @@ class AgentInputController extends TextEditingController {
     );
   }
 
+  /// 恢复撤回的草稿文本及其有效的会话引用范围。
+  void restoreDraft(String text, List<AgentSessionMention> mentions) {
+    _mentions = [
+      for (final mention in mentions)
+        if (mention.range.start >= 0 &&
+            mention.range.end <= text.length &&
+            mention.range.start < mention.range.end)
+          mention,
+    ]..sort((a, b) => a.range.start.compareTo(b.range.start));
+    super.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
   /// 关闭或重连的引用保留文字，取消高亮与旧连接关联。
   void retainSessions(bool Function(Session) isAvailable) {
     final retained = _mentions.where((m) => isAvailable(m.session)).toList();

@@ -76,6 +76,8 @@ class ProjectClient {
   int _connectionGeneration = 0;
   final _closed = false.obs;
   ProjectReview? _activeReview;
+  final _reviewingCaller = Rxn<ProjectCaller>();
+  ProjectCaller? get reviewingCaller => _reviewingCaller.value;
   Future<void> _tail = Future.value();
 
   void updateDaemonCapabilities(ProjectCapabilities caps) {
@@ -303,6 +305,7 @@ class ProjectClient {
         final review = await _describe(tool, args, caller);
         _check(authorized);
         _activeReview = review;
+        _reviewingCaller.value = caller;
         final unsubscribe = clientSession?.onClose(review._expire);
         try {
           final approved =
@@ -320,6 +323,7 @@ class ProjectClient {
         } finally {
           unsubscribe?.call();
           _activeReview = null;
+          _reviewingCaller.value = null;
         }
         _check(authorized);
       }
@@ -474,6 +478,7 @@ class ProjectClient {
     _closed.value = true;
     if (!_cancelled.isCompleted) _cancelled.complete();
     _activeReview?._expire();
+    _reviewingCaller.value = null;
     _cache.clear();
     if (_daemon == null) await _closeChannel();
   }

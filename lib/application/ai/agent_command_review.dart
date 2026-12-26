@@ -60,7 +60,7 @@ extension _AgentCommandReview on AgentController {
     }
 
     if (!sameModel()) return null;
-    activity.value = '正在复核命令是否只读';
+    _setActivity(AgentActivityPhase.thinking, detail: '正在复核命令是否只读');
     if (!permitted()) return null;
     // 复核不继承对话、工具、终端内容或原模型给出的用途说明。
     final body = AgentApiCodec.request(model, _readOnlyInstructions, [

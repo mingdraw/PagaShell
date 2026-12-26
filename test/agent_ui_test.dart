@@ -3041,8 +3041,14 @@ ss -lntp
     expect(controller.text, isEmpty);
     expect(count, 1);
     expect(agent.queuedCount, 2);
-    expect(find.text('排队中'), findsNWidgets(2));
-    expect(find.text('正在思考 · 2 条消息排队中'), findsOneWidget);
+    expect(find.byKey(const ValueKey('agent-queue-dock')), findsOneWidget);
+    expect(find.text('排队消息 (2)'), findsOneWidget);
+    expect(find.text('@Server second'), findsOneWidget);
+    expect(find.text('third'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+      '思考中',
+    );
     expect(tester.takeException(), isNull);
     await captureWidget(tester, capture, 'agent-message-queue');
     first.complete(openAiReply('first-reply'));
@@ -3187,7 +3193,17 @@ ss -lntp
     await tester.tap(find.byKey(const ValueKey('agent-send')));
     await tester.pump();
     await tester.pump();
-    expect(find.text('执行命令中'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('agent-process-toggle')),
+        matching: find.text('执行命令中'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+      '执行命令中',
+    );
     final progress = find.text('我会先检查端口占用。');
     expect(progress, findsOneWidget);
     await captureWidget(tester, capture, 'agent-command-running-dark');
@@ -3346,10 +3362,10 @@ ss -lntp
       expect(ssh.execs, isEmpty);
       expect(agent.waitingForApproval.value, isFalse);
       expect(
-        find.text(
-          english ? 'Checking whether the command is read-only' : '正在复核命令是否只读',
-        ),
-        findsOneWidget,
+        tester
+            .widget<Text>(find.byKey(const ValueKey('agent-activity-detail')))
+            .data,
+        english ? 'Checking whether the command is read-only' : '正在复核命令是否只读',
       );
       final process = find.byKey(const ValueKey('agent-process-toggle'));
       final timeline = find.byKey(
@@ -3370,8 +3386,15 @@ ss -lntp
       expect(ssh.execs, hasLength(1));
       // 新命令开始时显示取消入口，即使之前手动收起了过程记录。
       expect(timeline, findsOneWidget);
-      final executing = find.text(english ? 'Running command' : '执行命令中');
+      final executing = find.descendant(
+        of: process,
+        matching: find.text(english ? 'Running command' : '执行命令中'),
+      );
       expect(executing, findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        english ? 'Running command' : '执行命令中',
+      );
       await tester.ensureVisible(process);
       await tester.pump();
       await captureWidget(
@@ -3443,6 +3466,7 @@ ss -lntp
       await tester.pump();
       await tester.tap(process);
       await tester.pump();
+      await tester.pump();
       expect(output, findsNothing);
       await tester.tap(process);
       await tester.pump();
@@ -3464,6 +3488,10 @@ ss -lntp
         ),
       );
       await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        english ? 'Awaiting confirmation' : '等待确认',
+      );
       final apply = find.byKey(const ValueKey('agent-file-apply'));
       await tester.ensureVisible(apply);
       await tester.pump();
@@ -3657,9 +3685,13 @@ ss -lntp
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('agent-process-toggle')),
-          matching: find.text('等待批准'),
+          matching: find.text('等待确认'),
         ),
         findsOneWidget,
+      );
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        '等待确认',
       );
       if (edits.isNotEmpty) {
         final edit = find.byKey(const ValueKey('agent-command-edit'));
@@ -3769,6 +3801,104 @@ ss -lntp
           .first,
     );
     expect(ticker.enabled, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('队列停靠栏支持撤回编辑（保留草稿和引用）、删除与直接发送加入当前思考，800×600 无溢出', (tester) async {
+    final responses = List.generate(3, (_) => Completer<Response<dynamic>>());
+    var count = 0;
+    final connect = FakeAiConnect((_) => responses[count++].future);
+    await pump(tester, size: const Size(800, 600), connect: connect);
+    await configure(tester);
+    Get.find<SessionController>().sessions.add(
+      Session(
+        id: 'server',
+        host: const Host(id: 'server', name: 'Server', hostname: 'server.test'),
+        phase: SessionPhase.ready,
+        engineSession: _SshSession(),
+        terminal: Terminal(),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('agent-input'));
+    final controller =
+        tester.widget<AppTextFormField>(input).controller
+            as AgentInputController;
+    final agent = Get.find<AgentController>();
+
+    await tester.enterText(input, 'initial');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpModelOptions(tester);
+
+    // 排队第 1 条：带 @Server 引用
+    await tester.tap(find.byKey(const ValueKey('agent-add-context')));
+    await pumpModelOptions(tester);
+    await tester.tap(find.text('Server · 终端').hitTestable());
+    await pumpModelOptions(tester);
+    await tester.enterText(input, '${controller.text}check logs');
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await pumpModelOptions(tester);
+
+    // 排队第 2 条：用于删除
+    await tester.enterText(input, 'remove me');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await pumpModelOptions(tester);
+
+    // 排队第 3 条：用于直接发送加入当前思考
+    await tester.enterText(input, 'steer now');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await pumpModelOptions(tester);
+
+    expect(find.byKey(const ValueKey('agent-queue-dock')), findsOneWidget);
+    expect(agent.queuedItems.map((i) => i.text).toList(), [
+      '@Server check logs',
+      'remove me',
+      'steer now',
+    ]);
+    expect(find.text('排队消息 (3)'), findsOneWidget);
+
+    final [editItem, deleteItem, steerItem] = agent.queuedItems;
+
+    // 删除第 2 条
+    await tester.tap(
+      find.byKey(ValueKey('agent-queue-delete-${deleteItem.id}')),
+    );
+    await pumpModelOptions(tester);
+    expect(find.text('排队消息 (2)'), findsOneWidget);
+    expect(find.text('remove me'), findsNothing);
+
+    // 输入草稿后再撤回第 1 条，应保留已有草稿并还原 @Server 高亮引用
+    await tester.enterText(input, 'draft');
+    await tester.pump();
+    await tester.tap(find.byKey(ValueKey('agent-queue-edit-${editItem.id}')));
+    await pumpModelOptions(tester);
+    expect(find.text('排队消息 (1)'), findsOneWidget);
+    expect(controller.text, 'draft\n@Server check logs');
+    expect(controller.sessions.single.id, 'server');
+    expect(
+      controller.mentions.single.range.textInside(controller.text),
+      '@Server',
+    );
+
+    // 直接发送第 3 条，中断当前模型请求并立即加入当前思考
+    await tester.tap(
+      find.byKey(ValueKey('agent-queue-send-now-${steerItem.id}')),
+    );
+    await pumpModelOptions(tester);
+    expect(find.byKey(const ValueKey('agent-queue-dock')), findsNothing);
+    expect(count, 2);
+    expect(jsonEncode(connect.requests[1].body), contains('initial'));
+    expect(jsonEncode(connect.requests[1].body), contains('steer now'));
+    expect(jsonEncode(connect.requests[1].body), isNot(contains('remove me')));
+    responses[0].complete(openAiReply('cancelled'));
+    responses[1].complete(openAiReply('steered reply'));
+    await tester.pumpAndSettle();
+    expect(find.text('steered reply'), findsOneWidget);
+    expect(agent.busy.value, isFalse);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

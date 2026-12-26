@@ -84,7 +84,7 @@ extension _AgentCodeOperations on AgentController {
             }
             throw const RemoteCodeFailure('command_declined_or_cancelled');
           }
-          activity.value = '正在执行后台命令';
+          _setActivity(AgentActivityPhase.executingCommand);
           final collected = await _collectExec(
             target.engineSession as SshExecSource,
             proposal.effectiveCommand,

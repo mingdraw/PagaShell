@@ -20,14 +20,21 @@ abstract final class _GeminiCodec {
     List<Map<String, Object>>? projectTools,
   ) {
     final contents = <Map<String, Object>>[];
+    void addContent(String role, List<Map<String, dynamic>> parts) {
+      if (parts.isEmpty) return;
+      if (contents.isNotEmpty && contents.last['role'] == role) {
+        (contents.last['parts']! as List<Map<String, dynamic>>).addAll(parts);
+      } else {
+        contents.add(_content(role, List<Map<String, dynamic>>.of(parts)));
+      }
+    }
+
     for (var i = 0; i < turns.length; i++) {
       final turn = turns[i];
       if (turn.role == 'user') {
-        contents.add(
-          _content('user', [
-            {'text': turn.text},
-          ]),
-        );
+        addContent('user', [
+          {'text': turn.text},
+        ]);
         continue;
       }
       if (turn.role != 'assistant') continue;
@@ -45,23 +52,21 @@ abstract final class _GeminiCodec {
           turn.geminiScope == scope &&
           nativeCalls.length == turn.calls.length &&
           turn.calls.every((call) => results.containsKey(call.id))) {
-        contents.add(_content('model', turn.geminiParts));
+        addContent('model', turn.geminiParts);
         if (turn.calls.isNotEmpty) {
           // Parallel calls are answered together, in the model's original order.
-          contents.add(
-            _content('user', [
-              for (var index = 0; index < turn.calls.length; index++)
-                {
-                  'functionResponse': {
-                    'name': turn.calls[index].name,
-                    if (nativeCalls[index]['id'] case final String id
-                        when id.isNotEmpty)
-                      'id': id,
-                    'response': {'output': results[turn.calls[index].id]!},
-                  },
+          addContent('user', [
+            for (var index = 0; index < turn.calls.length; index++)
+              {
+                'functionResponse': {
+                  'name': turn.calls[index].name,
+                  if (nativeCalls[index]['id'] case final String id
+                      when id.isNotEmpty)
+                    'id': id,
+                  'response': {'output': results[turn.calls[index].id]!},
                 },
-            ]),
-          );
+              },
+          ]);
         }
       } else {
         // History from a different model has no valid Gemini signatures.
@@ -71,7 +76,7 @@ abstract final class _GeminiCodec {
             if (results[call.id] case final String output)
               {'text': 'Tool result (${call.name}):\n$output'},
         ];
-        if (parts.isNotEmpty) contents.add(_content('model', parts));
+        addContent('model', parts);
       }
     }
     return {

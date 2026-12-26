@@ -204,12 +204,64 @@ class AgentPanelState extends State<AgentPanel> {
     }
     final targets = _input.sessions;
     final labels = _input.referenceLabels;
+    final mentions = [
+      for (final mention in _input.mentions)
+        AgentSessionMentionRange(
+          start: mention.range.start,
+          end: mention.range.end,
+          session: mention.session,
+        ),
+    ];
     _scrollToBottom();
     _input.clear();
     _focus.requestFocus();
     unawaited(
-      _agent.send(text, referencedSessions: targets, referenceLabels: labels),
+      _agent.send(
+        text,
+        referencedSessions: targets,
+        referenceLabels: labels,
+        mentions: mentions,
+      ),
     );
+  }
+
+  void _recallQueued(AgentQueuedItem item) {
+    final existing = _input.text;
+    final hasExisting = existing.trim().isNotEmpty;
+    final combined = hasExisting ? '$existing\n${item.text}' : item.text;
+    if (combined.length > _maxMessageLength) {
+      AppNotice.error('消息过长，请缩短后发送');
+      return;
+    }
+    final recalled = _agent.recallQueued(item.id);
+    if (recalled == null) return;
+    final offset = hasExisting ? existing.length + 1 : 0;
+    final restoredMentions = <AgentSessionMention>[
+      if (hasExisting) ..._input.mentions,
+      for (final mention in recalled.mentions)
+        if (_agent.canReferenceSession(mention.session))
+          AgentSessionMention(
+            range: TextRange(
+              start: mention.start + offset,
+              end: mention.end + offset,
+            ),
+            session: mention.session,
+          ),
+    ];
+    _input.restoreDraft(combined, restoredMentions);
+    if (_showingHistory) {
+      _closeHistory();
+    } else {
+      _focus.requestFocus();
+    }
+  }
+
+  void _sendQueuedNow(AgentQueuedItem item) {
+    if (_agent.sendQueuedNow(item.id)) _scrollToBottom();
+  }
+
+  void _deleteQueued(AgentQueuedItem item) {
+    _agent.removeQueued(item.id);
   }
 
   @override
@@ -387,37 +439,7 @@ class AgentPanelState extends State<AgentPanel> {
       ),
       Obx(
         () => _agent.busy.value
-            ? Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-                child: Row(
-                  children: [
-                    _agent.waitingForApproval.value
-                        ? const AppIcon(AppIcons.shieldCheck, size: 12)
-                        : const SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: shadcn.CircularProgressIndicator(),
-                          ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _agent.queuedCount == 0
-                            ? _agent.activity.value.tr
-                            : '${_agent.activity.value.tr} · ${'@count 条消息排队中'.trParams({'count': '${_agent.queuedCount}'})}',
-                        key: const ValueKey('agent-activity'),
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    shadcn.OutlineButton(
-                      key: const ValueKey('agent-stop'),
-                      onPressed: _agent.stop,
-                      size: shadcn.ButtonSize.small,
-                      child: Text('停止'.tr),
-                    ),
-                  ],
-                ),
-              )
+            ? _AgentActivityBar(agent: _agent)
             : const SizedBox.shrink(),
       ),
       Obx(
@@ -476,6 +498,19 @@ class AgentPanelState extends State<AgentPanel> {
                       ],
                     ),
             ),
+            Obx(() {
+              final items = _agent.queuedItems;
+              if (items.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: _AgentQueueDock(
+                  items: items,
+                  onSendNow: _sendQueuedNow,
+                  onEdit: _recallQueued,
+                  onDelete: _deleteQueued,
+                ),
+              );
+            }),
             CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.enter, control: true):
@@ -1023,6 +1058,11 @@ class AgentPanelState extends State<AgentPanel> {
     final paused = _agent.pausedEntry;
     for (var start = 0; start < entries.length;) {
       final first = entries[start];
+      if (first.kind == AgentEntryKind.user &&
+          first.requestState.value == AgentRequestState.queued) {
+        start++;
+        continue;
+      }
       final user = first.kind == AgentEntryKind.user ? first : null;
       final state = user?.requestState.value;
       var end = start + 1;
@@ -1074,10 +1114,16 @@ class AgentPanelState extends State<AgentPanel> {
                 status: switch (state) {
                   _ when user == paused => '等待继续'.tr,
                   AgentRequestState.running
-                      when _agent.waitingForApproval.value =>
-                    '等待批准'.tr,
-                  AgentRequestState.running =>
-                    executing != null ? '执行命令中'.tr : '思考中'.tr,
+                      when _agent.effectiveActivityPhase ==
+                          AgentActivityPhase.waitingForConfirmation =>
+                    '等待确认'.tr,
+                  AgentRequestState.running
+                      when executing != null ||
+                          (_agent.busy.value &&
+                              _agent.effectiveActivityPhase ==
+                                  AgentActivityPhase.executingCommand) =>
+                    '执行命令中'.tr,
+                  AgentRequestState.running => '思考中'.tr,
                   _ => null,
                 },
               )),
@@ -1208,6 +1254,8 @@ class AgentPanelState extends State<AgentPanel> {
                   final state = entry.requestState.value;
                   final label = switch (state) {
                     AgentRequestState.queued => '排队中',
+                    AgentRequestState.running when entry.steeredPending =>
+                      '已加入当前思考',
                     AgentRequestState.running => '处理中…',
                     AgentRequestState.failed => '请求失败',
                     AgentRequestState.cancelled => '已取消',
@@ -1271,6 +1319,277 @@ class AgentPanelState extends State<AgentPanel> {
                       ),
                     ),
                   ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AgentActivityBar extends StatelessWidget {
+  const _AgentActivityBar({required this.agent});
+
+  final AgentController agent;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return Obx(() {
+      final phase = agent.effectiveActivityPhase;
+      final detail = agent.activityDetail.value;
+      final waiting = phase == AgentActivityPhase.waitingForConfirmation;
+      final executing = phase == AgentActivityPhase.executingCommand;
+      const warning = AppTheme.serverStatusWarningColor;
+      final background = waiting
+          ? warning.withValues(alpha: 0.08)
+          : AppTheme.surface(context);
+      final borderColor = waiting
+          ? warning.withValues(alpha: 0.35)
+          : AppTheme.border(context);
+      final indicator = waiting
+          ? const AppIcon(AppIcons.shieldAlert, size: 14, color: warning)
+          : executing
+          ? const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppIcon(AppIcons.terminal, size: 13, color: StatusColors.ready),
+                SizedBox(width: 5),
+                _AgentThinkingDots(color: StatusColors.ready, dotSize: 3.5),
+              ],
+            )
+          : _AgentThinkingDots(color: colors.primary);
+      return Container(
+        margin: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: background,
+          border: Border.all(color: borderColor),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          children: [
+            indicator,
+            const SizedBox(width: 8),
+            Expanded(
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      phase.label.tr,
+                      key: const ValueKey('agent-activity'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: waiting ? warning : colors.foreground,
+                      ),
+                    ),
+                  ),
+                  if (detail != null && detail != phase.label) ...[
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        detail.tr,
+                        key: const ValueKey('agent-activity-detail'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.mutedForeground,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            shadcn.OutlineButton(
+              key: const ValueKey('agent-stop'),
+              onPressed: agent.stop,
+              size: shadcn.ButtonSize.small,
+              leading: const AppIcon(AppIcons.square, size: 10),
+              child: Text('停止'.tr),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+}
+
+class _AgentThinkingDots extends StatefulWidget {
+  const _AgentThinkingDots({required this.color, this.dotSize = 4.5});
+
+  final Color color;
+  final double dotSize;
+
+  @override
+  State<_AgentThinkingDots> createState() => _AgentThinkingDotsState();
+}
+
+class _AgentThinkingDotsState extends State<_AgentThinkingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1200),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _controller,
+    builder: (context, _) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < 3; i++) ...[
+          if (i > 0) const SizedBox(width: 3),
+          Builder(
+            builder: (context) {
+              final phase = (_controller.value + i * 0.22) % 1.0;
+              final wave = (math.sin(phase * math.pi * 2) + 1) / 2;
+              final opacity = 0.28 + wave * 0.72;
+              final scale = 0.78 + wave * 0.27;
+              return Transform.scale(
+                scale: scale,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: widget.color.withValues(alpha: opacity),
+                    shape: BoxShape.circle,
+                  ),
+                  child: SizedBox.square(dimension: widget.dotSize),
+                ),
+              );
+            },
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
+class _AgentQueueDock extends StatelessWidget {
+  const _AgentQueueDock({
+    required this.items,
+    required this.onSendNow,
+    required this.onEdit,
+    required this.onDelete,
+  });
+
+  static final _lineBreaks = RegExp(r'\s*\n+\s*');
+
+  final List<AgentQueuedItem> items;
+  final ValueChanged<AgentQueuedItem> onSendNow;
+  final ValueChanged<AgentQueuedItem> onEdit;
+  final ValueChanged<AgentQueuedItem> onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final border = AppTheme.border(context);
+    return Container(
+      key: const ValueKey('agent-queue-dock'),
+      decoration: BoxDecoration(
+        color: AppTheme.surface(context),
+        border: Border.all(color: border),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+            child: Row(
+              children: [
+                AppIcon(
+                  AppIcons.layers,
+                  size: 12,
+                  color: colors.mutedForeground,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '排队消息 (@count)'.trParams({'count': '${items.length}'}),
+                    key: const ValueKey('agent-queue-header'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: colors.mutedForeground,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Container(height: 1, color: border),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 148),
+            child: ListView.separated(
+              shrinkWrap: true,
+              primary: false,
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              itemCount: items.length,
+              separatorBuilder: (context, _) =>
+                  Container(height: 1, color: border.withValues(alpha: 0.45)),
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final preview = item.text.replaceAll(_lineBreaks, ' ');
+                return Padding(
+                  key: ValueKey('agent-queue-item-${item.id}'),
+                  padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          preview,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, height: 1.35),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      AppIconButton(
+                        key: ValueKey('agent-queue-send-now-${item.id}'),
+                        density: shadcn.ButtonDensity.iconDense,
+                        semanticLabel: '直接发送，加入当前思考'.tr,
+                        tooltip: '直接发送，加入当前思考'.tr,
+                        icon: const AppIcon(AppIcons.send, size: 13),
+                        onPressed: () => onSendNow(item),
+                      ),
+                      AppIconButton(
+                        key: ValueKey('agent-queue-edit-${item.id}'),
+                        density: shadcn.ButtonDensity.iconDense,
+                        semanticLabel: '撤回编辑'.tr,
+                        tooltip: '撤回编辑'.tr,
+                        icon: const AppIcon(AppIcons.pencil, size: 13),
+                        onPressed: () => onEdit(item),
+                      ),
+                      AppIconButton(
+                        key: ValueKey('agent-queue-delete-${item.id}'),
+                        density: shadcn.ButtonDensity.iconDense,
+                        semanticLabel: '删除'.tr,
+                        tooltip: '删除'.tr,
+                        icon: AppIcon(
+                          AppIcons.trash2,
+                          size: 13,
+                          color: colors.mutedForeground,
+                        ),
+                        onPressed: () => onDelete(item),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         ],
       ),

@@ -49,6 +49,15 @@ part 'agent_inspection_tools.dart';
 part 'agent_queue.dart';
 part 'agent_preview.dart';
 
+enum AgentActivityPhase {
+  thinking('思考中'),
+  executingCommand('执行命令中'),
+  waitingForConfirmation('等待确认');
+
+  const AgentActivityPhase(this.label);
+  final String label;
+}
+
 class AgentEntry {
   AgentEntry(
     this.kind,
@@ -83,6 +92,8 @@ class AgentEntry {
   int? get turnElapsedMs =>
       _turnTimer?.elapsedMilliseconds ?? _savedTurnElapsedMs;
   final bool hadSessionReferences;
+  final _steeredPending = false.obs;
+  bool get steeredPending => _steeredPending.value;
   _AgentSessionReferences? _references;
   bool _hasToolCheckpoint = false;
 
@@ -168,8 +179,12 @@ class AgentController extends GetxController {
   final _tools = _AgentToolState();
   final _queue = _AgentQueueState();
   int get queuedCount => _queue.pending.value.length;
+  List<AgentQueuedItem> get queuedItems => _queuedItems();
+  bool removeQueued(String id) => _removeQueued(id);
+  AgentQueuedItem? recallQueued(String id) => _recallQueued(id);
+  bool sendQueuedNow(String id) => _sendQueuedNow(id);
   AgentEntry? get pausedEntry =>
-      canContinueTurn.value ? _queue.continuation?.entry : null;
+      canContinueTurn.value ? _queue.continuation?.currentEntry : null;
   RxList<AgentConversationSummary> get conversations => _storage.conversations;
   RxnString get currentConversationId => _storage.currentConversationId;
   RxBool get loadingHistory => _storage.loadingHistory;
@@ -181,7 +196,26 @@ class AgentController extends GetxController {
   final accessMode = AgentAccessMode.requestApproval.obs;
   final waitingForApproval = false.obs;
   final error = RxnString();
-  final activity = '正在思考'.obs;
+  final activityPhase = AgentActivityPhase.thinking.obs;
+  final activityDetail = RxnString();
+  final activity = '思考中'.obs;
+
+  AgentActivityPhase get effectiveActivityPhase {
+    if (waitingForApproval.value ||
+        project?.reviewingCaller == ProjectCaller.agent) {
+      return AgentActivityPhase.waitingForConfirmation;
+    }
+    return activityPhase.value;
+  }
+
+  void _setActivity(AgentActivityPhase phase, {String? detail}) {
+    activityPhase.value = phase;
+    activityDetail.value = detail;
+    waitingForApproval.value =
+        phase == AgentActivityPhase.waitingForConfirmation;
+    activity.value = detail ?? phase.label;
+  }
+
   final historyTrimmed = false.obs;
   final reasoningEffort = AiReasoningEffort.auto.obs;
   final modesError = RxnString();
@@ -220,7 +254,7 @@ class AgentController extends GetxController {
     }
     _sessionsWorker = ever(_sessions.sessions, (_) {
       if (_tools.activeTargets.any((target) => _boundSession(target) == null) ||
-          _queue.continuation?.targets.any(
+          _queue.continuation?.activeTargets.any(
                 (target) => _boundSession(target) == null,
               ) ==
               true) {
@@ -494,10 +528,12 @@ class AgentController extends GetxController {
     String input, {
     List<Session>? referencedSessions,
     Map<String, String> referenceLabels = const {},
+    List<AgentSessionMentionRange> mentions = const [],
   }) => _enqueue(
     input,
     referencedSessions: referencedSessions,
     referenceLabels: referenceLabels,
+    mentions: mentions,
   );
 
   Future<void> continueLastTurn() => _continueLastTurn();
@@ -565,7 +601,6 @@ class AgentController extends GetxController {
   Future<void> _runRequest(_AgentQueuedRequest request, int generation) async {
     final text = request.entry.text;
     final targets = request.targets;
-    final labels = request.labels;
     var committed = false;
     var paused = false;
     try {
@@ -612,11 +647,65 @@ class AgentController extends GetxController {
       _trimHistory(turns);
       if (!_live(generation)) return;
       final capabilities = _api.modelDetails[_capabilityScope(model)];
-      final system = request.system ??= client == null
-          ? _system(targets, mode, labels)
+      var system = request.system ??= client == null
+          ? _system(request.activeTargets, mode, request.activeLabels)
           : _projectSystem;
-      final anthropicScope = request.anthropicScope ??=
+      var anthropicScope = request.anthropicScope ??=
           '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
+      bool consumeSteered(List<AgentTurn> turns) {
+        if (request.pendingSteered.isEmpty) return false;
+        final batch = List<_AgentQueuedRequest>.of(request.pendingSteered);
+        request.pendingSteered.clear();
+        request.currentEntry._turnTimer?.stop();
+        request.currentEntry._steeredPending.value = false;
+        request.currentEntry.requestState.value = AgentRequestState.completed;
+        var targetsChanged = false;
+        for (var i = 0; i < batch.length; i++) {
+          final steered = batch[i];
+          steered.entry._steeredPending.value = false;
+          if (i == batch.length - 1) {
+            request.currentEntry = steered.entry;
+            (steered.entry._turnTimer ??= Stopwatch()).start();
+            steered.entry.requestState.value = AgentRequestState.running;
+          } else {
+            steered.entry.requestState.value = AgentRequestState.completed;
+          }
+          for (final target in steered.targets) {
+            if (_boundSession(target) == null) continue;
+            final exists = request.activeTargets.any(
+              (existing) => existing.id == target.id,
+            );
+            if (!exists) {
+              request.activeTargets.add(target);
+              targetsChanged = true;
+            }
+          }
+          for (final entry in steered.labels.entries) {
+            if (request.activeLabels[entry.key] != entry.value) {
+              request.activeLabels[entry.key] = entry.value;
+              targetsChanged = true;
+            }
+          }
+          turns.add(AgentTurn('user', steered.entry.text));
+          request.consumedSteered.add(steered);
+        }
+        if (targetsChanged && client == null) {
+          _tools.activeTargets = List<Session>.unmodifiable(
+            request.activeTargets,
+          );
+          system = request.system = _system(
+            request.activeTargets,
+            mode,
+            request.activeLabels,
+          );
+          anthropicScope = request.anthropicScope =
+              '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
+        }
+        _trimHistory(turns);
+        _saveConversation(deferred: true);
+        return true;
+      }
+
       Future<_ReadOnlyApproval?> checkCommand(
         String command, {
         required bool directExec,
@@ -630,64 +719,118 @@ class AgentController extends GetxController {
         directExec: directExec,
         arguments: arguments,
       );
-      for (var step = 0; step < maxToolSteps; step++) {
+      consumeSteered(turns);
+      var toolSteps = 0;
+      var steerCount = 0;
+      while (toolSteps < maxToolSteps && steerCount < 64) {
         if (!_live(generation)) return;
+        consumeSteered(turns);
+        _setActivity(AgentActivityPhase.thinking);
         final preview = _AgentTurnPreview(this, generation, key);
         request.preview = preview;
+        final steer = Completer<void>();
+        request.steerWaiter = steer;
         // 一轮对话可请求模型多次。流式回退计为同一次，连接测试和工具执行不计入。
         final trace = _startModelCall(model, key);
-        final reply = await _request(
-          model,
-          key,
-          system,
-          turns,
-          trace: trace,
-          anthropicMaxTokens: limit,
-          effort: effort,
-          capabilities: capabilities,
-          anthropicScope: anthropicScope,
-          // The first tool can narrow the saved grant during SSH negotiation.
-          projectTools: client == null
-              ? null
-              : [
-                  for (final tool in client.capabilities.definitions)
-                    {
-                      'name': tool.name,
-                      'description': tool.description,
-                      'parameters': tool.inputSchema,
-                    },
-                ],
-          onDelta: preview.add,
-        );
+        AgentReply? reply;
+        var steered = false;
+        try {
+          final callFuture = _request(
+            model,
+            key,
+            system,
+            turns,
+            trace: trace,
+            anthropicMaxTokens: limit,
+            effort: effort,
+            capabilities: capabilities,
+            anthropicScope: anthropicScope,
+            // The first tool can narrow the saved grant during SSH negotiation.
+            projectTools: client == null
+                ? null
+                : [
+                    for (final tool in client.capabilities.definitions)
+                      {
+                        'name': tool.name,
+                        'description': tool.description,
+                        'parameters': tool.inputSchema,
+                      },
+                  ],
+            onDelta: (delta, reasoning) {
+              if (!steer.isCompleted) preview.add(delta, reasoning);
+            },
+          );
+          unawaited(callFuture.then<void>((_) {}, onError: (Object _) {}));
+          final raced = await Future.any<AgentReply?>([
+            callFuture,
+            steer.future.then<AgentReply?>((_) => null),
+          ]);
+          if (raced == null || steer.isCompleted) {
+            steered = true;
+          } else {
+            reply = raced;
+          }
+        } on AgentApiException {
+          if (steer.isCompleted || request.pendingSteered.isNotEmpty) {
+            steered = true;
+          } else {
+            rethrow;
+          }
+        } on Object {
+          if (steer.isCompleted) {
+            steered = true;
+          } else {
+            rethrow;
+          }
+        } finally {
+          if (identical(request.steerWaiter, steer)) {
+            request.steerWaiter = null;
+          }
+        }
         if (!_live(generation)) return;
+        if (steered) {
+          _finishModelCall(CallOutcome.cancelled);
+          preview.interrupt(AgentRequestState.cancelled);
+          request.preview = null;
+          steerCount++;
+          continue;
+        }
+        final completedReply = reply!;
         _finishModelCall(CallOutcome.success);
-        request.lastAnswer = preview.commit(reply) ?? request.lastAnswer;
+        request.lastAnswer =
+            preview.commit(completedReply) ?? request.lastAnswer;
         request.preview = null;
         if (!_live(generation)) return;
-        final turn = reply.turn;
-        if (reply.truncated && turn.calls.isNotEmpty) {
+        final turn = completedReply.turn;
+        if (completedReply.truncated && turn.calls.isNotEmpty) {
           throw const AgentApiException('AI 回复达到服务商长度上限，请缩小问题或继续提问');
         }
         turns.add(turn);
         if (turn.calls.isEmpty) {
+          if (request.pendingSteered.isNotEmpty) {
+            _checkpoint(request, turns);
+            steerCount++;
+            continue;
+          }
           _trimHistory(turns);
           if (!_live(generation)) return;
           _setHistory(turns);
           committed = true;
-          if (reply.truncated) error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
+          if (completedReply.truncated) {
+            error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
+          }
           break;
         }
         request.inFlightTurns = turns;
         request.inFlightResults = 0;
         for (final call in turn.calls) {
           if (!_live(generation)) return;
-          activity.value = '正在使用工具';
           final result = await _tool(
             call,
-            targets,
+            request.activeTargets,
             generation,
             mode,
-            labels,
+            request.activeLabels,
             checkCommand,
           );
           if (!_live(generation)) return;
@@ -698,7 +841,8 @@ class AgentController extends GetxController {
         }
         request.inFlightTurns = null;
         _checkpoint(request, turns);
-        activity.value = '正在思考';
+        toolSteps++;
+        _setActivity(AgentActivityPhase.thinking);
       }
       if (!committed && _live(generation)) {
         _queue.continuation = request;
@@ -712,6 +856,7 @@ class AgentController extends GetxController {
       // 不展示平台/服务端异常原文，以免其中带入请求头或密钥。
       if (_live(generation)) error.value = 'AI 请求失败，请检查模型配置或凭据存储';
     } finally {
+      request.steerWaiter = null;
       if (_live(generation)) {
         _finishModelCall(CallOutcome.failed, failure: error.value);
       }
@@ -720,6 +865,12 @@ class AgentController extends GetxController {
         request.interrupt(AgentRequestState.failed);
       }
       _finishRequest(request, generation, committed: committed, paused: paused);
+      for (final steered in request.pendingSteered) {
+        if (!steered.done.isCompleted) steered.done.complete();
+      }
+      for (final steered in request.consumedSteered) {
+        if (!steered.done.isCompleted) steered.done.complete();
+      }
       if (!request.done.isCompleted) request.done.complete();
     }
   }
@@ -746,7 +897,7 @@ class AgentController extends GetxController {
     _tools.codeActive = false;
     _tools.cancelOutputWait?.call();
     _tools.activeTargets = const [];
-    waitingForApproval.value = false;
+    _setActivity(AgentActivityPhase.thinking);
     busy.value = false;
     _rejectPending();
     _cancelQueuedRequests();

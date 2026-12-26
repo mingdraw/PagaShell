@@ -26,7 +26,7 @@ extension _AgentExecOperations on AgentController {
       proposal.state.value = AgentCommandState.unavailable;
       return _missingSshTarget;
     }
-    activity.value = '正在执行后台命令';
+    _setActivity(AgentActivityPhase.executingCommand);
     if (!_live(proposal.generation) || _boundSession(target) == null) {
       proposal.state.value = AgentCommandState.unavailable;
       return _missingSshTarget;
