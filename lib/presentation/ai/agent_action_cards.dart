@@ -15,6 +15,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
+import '../shell/agent_sidebar_scope.dart';
 import '../theme/app_theme.dart';
 import 'agent_message_body.dart';
 
@@ -42,10 +43,22 @@ void showAgentTerminalInsertResult(
   }
 }
 
-bool _insert(String id, String code, {required bool available}) {
-  final result = available && Get.isRegistered<SessionController>()
-      ? Get.find<SessionController>().insertTextToSession(id, code)
-      : TerminalInsertResult.unavailable;
+bool _insert(
+  BuildContext context,
+  String id,
+  String code, {
+  required bool available,
+}) {
+  final sessions = available && Get.isRegistered<SessionController>()
+      ? Get.find<SessionController>()
+      : null;
+  final result =
+      sessions?.insertTextToSession(id, code) ??
+      TerminalInsertResult.unavailable;
+  if (result == TerminalInsertResult.inserted &&
+      AgentSidebarScope.read(context)?.isAiMode == true) {
+    sessions?.activate(id);
+  }
   showAgentTerminalInsertResult(result, unavailable: '原 SSH 会话不可用，命令未发送');
   return result == TerminalInsertResult.inserted;
 }
@@ -154,6 +167,7 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
       );
     }
     if (_insert(
+          context,
           proposal.target.id,
           command,
           available: agent.canFillCommand(proposal),
@@ -540,6 +554,7 @@ class _AgentFileChangeCardState extends State<AgentFileChangeCard> {
                     shadcn.OutlineButton(
                       size: shadcn.ButtonSize.small,
                       onPressed: () => _insert(
+                        context,
                         proposal.target.id,
                         proposal.terminalFallback,
                         available: widget.agent.canFillFileChange(proposal),

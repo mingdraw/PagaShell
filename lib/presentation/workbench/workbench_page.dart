@@ -30,8 +30,10 @@ import '../shell/session_presentation.dart';
 import '../shell/widgets/welcome_connections.dart';
 import '../shell/widgets/welcome_quick_connect.dart';
 import '../theme/app_theme.dart';
+import 'workbench_controls.dart';
 import 'workbench_icon_well.dart';
 
+part 'connection_start.dart';
 part 'workbench_activity.dart';
 part 'workbench_calls.dart';
 part 'workbench_labels.dart';
@@ -82,25 +84,14 @@ class _WorkbenchPageState extends State<WorkbenchPage> {
     // 离开首页时释放快速连接弹层、输入焦点和数据订阅，保留本页状态。
     if (!widget.active) return const SizedBox.shrink();
     return CustomPaint(
-      painter: _WorkbenchBackground(
-        top: AppTheme.workbenchHeader(context),
-        base: AppTheme.workbenchCanvas(context),
-        accent: AppTheme.workbenchAccent(context),
-      ),
+      painter: WorkbenchBackground(context),
       child: PageStorage(
         bucket: _storage,
         child: LayoutBuilder(
           builder: (context, size) {
             final wide = size.maxWidth >= AppTheme.workbenchTwoPaneBreakpoint;
             final compact = size.maxHeight < 700 || size.maxWidth < 560;
-            final scale = MediaQuery.textScalerOf(context);
-            final rowHeight = math.max(
-              compact
-                  ? AppTheme.workbenchCompactRowHeight
-                  : AppTheme.workbenchRowHeight,
-              (scale.scale(13) * 1.3 + scale.scale(11.5) * 1.35 + 10)
-                  .ceilToDouble(),
-            );
+            final rowHeight = _connectionRowHeight(context, compact);
             return SingleChildScrollView(
               key: const PageStorageKey('welcome-scroll'),
               primary: false,
@@ -169,27 +160,16 @@ class _WorkbenchPageState extends State<WorkbenchPage> {
     final settings = Get.find<SettingsController>();
     final sessions = [
       for (final session in controller.sessions)
-        if (!session.kind.isToolPage && session.center == null) session,
+        if (!session.isManagementPage) session,
     ];
     final section =
         _selected ?? (sessions.isEmpty ? _Section.recent : _Section.sessions);
-    final recentIds = {
-      ...controller.recentHostIds,
-      ...settings.sidebarRecentHostIds,
-    };
+    final recentIds = _recentHostIds(controller, settings);
     final recent = [for (final id in recentIds) ?hosts.byId(id)];
     final types = {for (final host in recent) host.serviceType};
     final protocol = types.contains(_recentProtocol) ? _recentProtocol : null;
     final labels = _LabelDirectory(hosts, settings.hostLabelCatalog.value);
-    // 与侧栏共用在线状态，容器终端等附属窗格不会被当成主机连接。
-    final connected = {
-      for (final s in sessions) ...[
-        ...s.connectedFilePeers,
-        if (!s.isFileWorkspace &&
-            controller.hostActivity(s.host.id, gateway: false).ready)
-          s.host.id,
-      ],
-    };
+    final connected = _connectedHostIds(controller, sessions);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -262,17 +242,43 @@ class _WorkbenchPageState extends State<WorkbenchPage> {
   }
 }
 
+double _connectionRowHeight(BuildContext context, bool compact) {
+  final scale = MediaQuery.textScalerOf(context);
+  return math.max(
+    compact ? AppTheme.workbenchCompactRowHeight : AppTheme.workbenchRowHeight,
+    (scale.scale(13) * 1.3 + scale.scale(11.5) * 1.35 + 10).ceilToDouble(),
+  );
+}
+
+Set<String> _recentHostIds(
+  SessionController controller,
+  SettingsController settings,
+) => {...controller.recentHostIds, ...settings.sidebarRecentHostIds};
+
+// 与侧栏共用在线状态，容器终端等附属窗格不会被当成主机连接。
+Set<String> _connectedHostIds(
+  SessionController controller,
+  Iterable<Session> sessions,
+) => {
+  for (final s in sessions) ...[
+    ...s.connectedFilePeers,
+    if (!s.isFileWorkspace &&
+        controller.hostActivity(s.host.id, gateway: false).ready)
+      s.host.id,
+  ],
+};
+
 /// 背景固定在视口上，滚动列表不会改变页头与固定标签的接缝。
-class _WorkbenchBackground extends CustomPainter {
-  const _WorkbenchBackground({
-    required this.top,
-    required this.base,
-    required this.accent,
-  });
+class WorkbenchBackground extends CustomPainter {
+  WorkbenchBackground(BuildContext context, {this.showLines = true})
+    : top = AppTheme.workbenchHeader(context),
+      base = AppTheme.workbenchCanvas(context),
+      accent = AppTheme.workbenchAccent(context);
 
   final Color top;
   final Color base;
   final Color accent;
+  final bool showLines;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -289,7 +295,7 @@ class _WorkbenchBackground extends CustomPainter {
     );
 
     // 宽屏页头右侧的连接线呼应应用图标，避开左侧摘要和下方搜索栏。
-    if (size.width < 740 || size.height < 72) return;
+    if (!showLines || size.width < 740 || size.height < 72) return;
     final width = size.width * 0.54;
     final left = size.width - width;
     final ink = accent.withValues(alpha: 0.14);
@@ -320,7 +326,8 @@ class _WorkbenchBackground extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_WorkbenchBackground oldDelegate) =>
+  bool shouldRepaint(WorkbenchBackground oldDelegate) =>
+      showLines != oldDelegate.showLines ||
       top != oldDelegate.top ||
       base != oldDelegate.base ||
       accent != oldDelegate.accent;
@@ -339,43 +346,8 @@ class _WorkbenchHeader extends StatelessWidget {
       final width = constraints.maxWidth / scale;
       final narrow = width < (Get.locale?.languageCode == 'en' ? 450 : 370);
       final compact = width < (Get.locale?.languageCode == 'en' ? 650 : 570);
-      final title = Text(
-        '工作区'.tr,
-        style: const TextStyle(
-          fontSize: 20,
-          fontWeight: FontWeight.w600,
-          letterSpacing: -0.4,
-          height: 1.2,
-        ),
-      );
-      final actions = ShortcutBindingBuilder(
-        builder: (bindings) {
-          final controller = Get.find<SessionController>();
-          return Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              _action(
-                context,
-                key: 'welcome-action-new-service',
-                icon: AppIcons.plus,
-                title: '新建服务'.tr,
-                shortcut: bindings.label(AppShortcut.newService),
-                onPressed: () => unawaited(showHostEditDialog(context)),
-              ),
-              if (controller.canOpenLocalTerminal())
-                _action(
-                  context,
-                  key: 'welcome-action-local-terminal',
-                  icon: AppIcons.terminal,
-                  title: '本地终端'.tr,
-                  shortcut: bindings.label(AppShortcut.localTerminal),
-                  onPressed: () => unawaited(controller.openLocalTerminal()),
-                ),
-            ],
-          );
-        },
-      );
+      final title = Text('工作区'.tr, style: AppTheme.workbenchTitleStyle);
+      const actions = _ConnectionActions();
       // 中等宽度时把操作移至标题同一行，让工作区摘要使用整行宽度。
       final heading = Row(
         spacing: 10,
@@ -410,6 +382,50 @@ class _WorkbenchHeader extends StatelessWidget {
       );
     },
   );
+}
+
+class _ConnectionActions extends StatelessWidget {
+  const _ConnectionActions({this.ai = false});
+  final bool ai;
+
+  @override
+  Widget build(BuildContext context) => ShortcutBindingBuilder(
+    builder: (bindings) {
+      final controller = Get.find<SessionController>();
+      return Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          _action(
+            context,
+            key: ai ? 'ai-add-service' : 'welcome-action-new-service',
+            icon: AppIcons.plus,
+            title: '新建服务'.tr,
+            shortcut: bindings.label(AppShortcut.newService),
+            onPressed: () => unawaited(showHostEditDialog(context)),
+          ),
+          if (controller.canOpenLocalTerminal())
+            _action(
+              context,
+              key: ai ? 'ai-local-terminal' : 'welcome-action-local-terminal',
+              icon: AppIcons.terminal,
+              title: '本地终端'.tr,
+              shortcut: bindings.label(AppShortcut.localTerminal),
+              onPressed: () => unawaited(controller.openLocalTerminal()),
+            ),
+          if (ai)
+            _action(
+              context,
+              key: 'ai-file-transfer',
+              icon: AppIcons.folderOpen,
+              title: '新建文件传输'.tr,
+              shortcut: '',
+              onPressed: controller.openFileTransferWorkspace,
+            ),
+        ],
+      );
+    },
+  );
 
   Widget _action(
     BuildContext context, {
@@ -419,40 +435,16 @@ class _WorkbenchHeader extends StatelessWidget {
     required String shortcut,
     required VoidCallback onPressed,
   }) {
-    final border = AppTheme.workbenchBorder(context);
-    final surface = AppTheme.workbenchSurface(context);
-    final accent = AppTheme.workbenchAccent(context);
     return shadcn.Tooltip(
       tooltip: (context) => AppTheme.tooltip(
         context,
         child: Text(shortcut.isEmpty ? title : '$title  ·  $shortcut'),
       ),
-      child: shadcn.ButtonStyleOverride(
-        decoration: (_, states, _) => BoxDecoration(
-          color: Color.lerp(
-            surface,
-            accent,
-            states.contains(WidgetState.pressed)
-                ? 0.12
-                : states.contains(WidgetState.hovered)
-                ? 0.06
-                : 0,
-          ),
-          borderRadius: BorderRadius.circular(7),
-          border: Border.all(
-            color: states.contains(WidgetState.hovered)
-                ? Color.lerp(border, accent, 0.42)!
-                : border,
-          ),
-          boxShadow: AppTheme.workbenchCardShadow(context),
-        ),
-        child: shadcn.OutlineButton(
-          key: ValueKey(key),
-          size: shadcn.ButtonSize.small,
-          leading: AppIcon(icon, size: 15, color: accent),
-          onPressed: onPressed,
-          child: Text(title),
-        ),
+      child: WorkbenchActionButton(
+        buttonKey: ValueKey(key),
+        icon: icon,
+        title: title,
+        onPressed: onPressed,
       ),
     );
   }

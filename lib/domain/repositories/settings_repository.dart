@@ -7,6 +7,7 @@ import '../entities/host_label_catalog.dart';
 import '../entities/shortcut_chord.dart';
 import '../entities/sidebar_state.dart';
 import '../entities/terminal_appearance.dart';
+import '../entities/workspace_preferences.dart';
 import '../terminal/quick_command.dart';
 import '../window/window_placement.dart';
 
@@ -40,6 +41,10 @@ abstract interface class SettingsRepository {
   Future<AppThemeMode> readThemeMode();
 
   Future<void> saveThemeMode(AppThemeMode mode);
+
+  Future<WorkspacePreferences> readWorkspacePreferences();
+
+  Future<void> saveWorkspacePreferences(WorkspacePreferences preferences);
 
   Future<GlassStyle> readGlassStyle();
 

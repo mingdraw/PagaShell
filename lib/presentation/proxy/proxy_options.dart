@@ -129,11 +129,13 @@ Widget proxyOptions(
         mainAxisSize: MainAxisSize.min,
         spacing: 6,
         children: [
-          proxyCheckbox(
-            tun,
-            Text('虚拟网卡模式'.tr, style: label),
-            canToggle ? onTun : null,
-            key: ValueKey(global ? 'global-proxy-tun-toggle' : 'proxy-tun'),
+          Flexible(
+            child: proxyCheckbox(
+              tun,
+              Flexible(child: Text('虚拟网卡模式'.tr, style: label)),
+              canToggle ? onTun : null,
+              key: ValueKey(global ? 'global-proxy-tun-toggle' : 'proxy-tun'),
+            ),
           ),
           if (tunBusy) progress(),
           shadcn.Tooltip(

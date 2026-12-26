@@ -45,6 +45,7 @@ import 'agent_sidebar_scope.dart';
 import 'command_palette.dart';
 import 'connect_flow.dart';
 import 'session_close_confirmation.dart';
+import 'session_presentation.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/window_controls.dart';
 import 'widgets/workspace.dart';
@@ -96,6 +97,14 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   late final Future<bool> Function(Future<void> Function()) _updateExit;
   final _shortcutKeys = <PhysicalKeyboardKey>{};
   final _sidebar = GlobalKey<SidebarStateView>();
+  final _workspace = GlobalKey<WorkspaceState>();
+  AgentSidebarScope? get _workspaceScope {
+    final context = _workspace.currentContext;
+    return context == null ? null : AgentSidebarScope.read(context);
+  }
+
+  bool get _workspaceVisible => _workspaceScope?.workspaceVisible ?? true;
+
   SessionController get _sessions => Get.find<SessionController>();
   late final AppWindow _window = Get.find<AppWindow>();
 
@@ -583,7 +592,11 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         !Get.isPrepared<AgentController>()) {
       final agent = Get.find<AgentController>();
       final failure = await _runExitCleanup(_ExitCleanup.agent, () async {
-        if (!await agent.prepareForExit()) {
+        // 最后查看的对话 ID 与加密正文分开写入，退出时也等偏好队列落盘。
+        final saved = await agent.prepareForExit();
+        final settings = Get.find<SettingsController>();
+        if (settings.isAiMode) await settings.workspacePreferencesSaved;
+        if (!saved) {
           throw StateError('Agent save failed');
         }
       });
@@ -915,6 +928,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 
   void _closeActiveTab() {
+    if (!_workspaceVisible) return;
     final id = _sessions.activeSessionId.value;
     if (_canRunWorkspaceCommand && id != null) {
       unawaited(requestSessionTabClose(_sessions, [id]));
@@ -953,7 +967,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 
   void _cycleTab(int step) {
-    final tabs = _sessions.tabs;
+    final tabs = _workspaceScope?.isAiMode == true
+        ? _sessions.connectionTabs
+        : _sessions.tabs;
     if (tabs.isEmpty) return;
     final current = tabs.indexWhere((tab) => tab.id == _sessions.activeTabId);
     final index = current < 0
@@ -963,17 +979,19 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   }
 
   void _selectTabAt(int index) {
-    final tabs = _sessions.tabs;
+    final tabs = _workspaceScope?.isAiMode == true
+        ? _sessions.connectionTabs
+        : _sessions.tabs;
     if (index < tabs.length) _sessions.activateTab(tabs[index].id);
   }
 
   Future<void> _focusSidebarSearch() async {
     final sidebarContext = _sidebar.currentContext;
     if (sidebarContext == null) return;
-    final scope = AgentSidebarScope.maybeOf(sidebarContext);
+    final scope = AgentSidebarScope.read(sidebarContext);
     try {
-      if (scope?.sidebarHiddenForSpace ?? false) {
-        await scope!.showSidebar();
+      if (scope != null && (scope.isAiMode || scope.sidebarHiddenForSpace)) {
+        await scope.showSidebar();
       } else {
         await Get.find<SettingsController>().setSidebarVisible(true);
       }
@@ -990,10 +1008,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   Future<void> _locateService(String id, bool gateway) async {
     final sidebarContext = _sidebar.currentContext;
     if (sidebarContext == null || _fullscreenId != null) return;
-    final scope = AgentSidebarScope.maybeOf(sidebarContext);
+    final scope = AgentSidebarScope.read(sidebarContext);
     try {
-      if (scope?.sidebarHiddenForSpace ?? false) {
-        await scope!.showSidebar();
+      if (scope != null && (scope.isAiMode || scope.sidebarHiddenForSpace)) {
+        await scope.showSidebar();
       } else {
         await Get.find<SettingsController>().setSidebarVisible(true);
       }
@@ -1023,11 +1041,17 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (!_canRunWorkspaceCommand || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
-    final inSettings =
-        _sessions.activeSessionId.value == SessionController.settingsSessionId;
+    // AI 模式的顶部工具共用设置页的关闭快捷键，右栏连接和对话沿用原快捷键。
+    final workspace = _workspaceScope;
+    final inToolTab =
+        (workspace?.workspaceVisible ?? true) &&
+        (workspace?.isAiMode == true
+            ? _sessions.activeSession?.isManagementPage == true
+            : _sessions.activeSessionId.value ==
+                  SessionController.settingsSessionId);
     final command = shortcutBindingsOf(context).match(
       event,
-      inSettings ? ShortcutScope.settings : ShortcutScope.terminal,
+      inToolTab ? ShortcutScope.settings : ShortcutScope.terminal,
       includeWorkspace: true,
     );
     if (command == null) return KeyEventResult.ignored;
@@ -1073,7 +1097,8 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       autofocus: true,
       onKeyEvent: (_, event) {
         final id = _sessions.activeSessionId.value;
-        if (id == null ||
+        if (!_workspaceVisible ||
+            id == null ||
             !_isDesktopReady(id) ||
             !shortcutBindingsOf(context)
                 .accepts(AppShortcut.desktopFullscreen, event)) {
@@ -1094,11 +1119,16 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
             valueListenable: _monitoringVisible,
             builder: (context, visible, child) =>
                 TickerMode(enabled: visible, child: child!),
-            child: AgentWorkspace(
-              sidebar: _SidebarPanel(sidebarKey: _sidebar),
-              child: WorkspaceVisibility(
-                notifier: _monitoringVisible,
-                child: Workspace(onLocateService: _locateService),
+            child: WorkspaceVisibility(
+              notifier: _monitoringVisible,
+              child: AgentWorkspace(
+                sidebar: _SidebarPanel(sidebarKey: _sidebar),
+                onShowStatus: (id) =>
+                    _workspace.currentState?.showServerStatus(id),
+                child: Workspace(
+                  key: _workspace,
+                  onLocateService: _locateService,
+                ),
               ),
             ),
           ),
@@ -1114,6 +1144,9 @@ class _SidebarPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AgentSidebarScope.maybeOf(context)?.isAiMode ?? false) {
+      return Sidebar(key: sidebarKey);
+    }
     final isMac = shadcn.Theme.of(context).platform == TargetPlatform.macOS;
     return ColoredBox(
       color: AppTheme.shellSidebar(context),

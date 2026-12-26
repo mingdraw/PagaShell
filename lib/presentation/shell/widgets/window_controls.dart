@@ -17,6 +17,43 @@ import '../../navigation/app_notice.dart';
 import '../../theme/app_theme.dart';
 import '../agent_sidebar_scope.dart';
 
+/// 左右侧栏使用同一组 Fluent 图标，收起时填充对应的一边。
+class SidebarToggleIcon extends StatelessWidget {
+  const SidebarToggleIcon({
+    required this.visible,
+    this.right = false,
+    super.key,
+  });
+
+  final bool visible;
+  final bool right;
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = SizedBox.square(
+      dimension: AppTheme.sidebarIconSize,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          const AppIcon(AppIcons.panelLeftClose, size: 16),
+          AnimatedOpacity(
+            key: ValueKey(
+              right ? 'workspace-toggle-fill' : 'sidebar-toggle-fill',
+            ),
+            opacity: visible ? 0 : 1,
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : AppTheme.sidebarTransitionDuration,
+            curve: Curves.easeInOutCubic,
+            child: const AppIcon(AppIcons.panelLeftOpen, size: 16),
+          ),
+        ],
+      ),
+    );
+    return right ? Transform.flip(flipX: true, child: icon) : icon;
+  }
+}
+
 class SidebarToggleButton extends StatelessWidget {
   const SidebarToggleButton({super.key});
 
@@ -32,24 +69,7 @@ class SidebarToggleButton extends StatelessWidget {
         key: const ValueKey('sidebar-toggle'),
         semanticLabel: (visible ? '隐藏侧边栏' : '显示侧边栏').tr,
         tooltip: (visible ? '隐藏侧边栏' : '显示侧边栏').tr,
-        icon: SizedBox.square(
-          dimension: AppTheme.sidebarIconSize,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              const AppIcon(AppIcons.panelLeftClose, size: 16),
-              AnimatedOpacity(
-                key: const ValueKey('sidebar-toggle-fill'),
-                opacity: visible ? 0 : 1,
-                duration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : AppTheme.sidebarTransitionDuration,
-                curve: Curves.easeInOutCubic,
-                child: const AppIcon(AppIcons.panelLeftOpen, size: 16),
-              ),
-            ],
-          ),
-        ),
+        icon: SidebarToggleIcon(visible: visible),
         onPressed: () async {
           try {
             if (agentSidebar?.sidebarHiddenForSpace ?? false) {

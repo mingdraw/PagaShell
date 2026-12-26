@@ -37,7 +37,7 @@ enum AppShortcut {
   tab9.numbered('tab-9', 8),
   closeSettings(
     'close-settings',
-    '关闭设置标签',
+    '关闭设置标签或 AI 模式下的工具标签',
     ShortcutGroup.tabs,
     ShortcutScope.settings,
   ),

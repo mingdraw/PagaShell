@@ -154,7 +154,10 @@ class _CommandPaletteState extends State<_CommandPalette> {
         ...settingsController.sidebarRecentHostIds,
     };
     final sessions = sessionController?.sessions.toList() ?? const [];
-    final tabs = sessionController?.tabs ?? const [];
+    final ai = widget.sidebar?.isAiMode == true;
+    final tabs =
+        (ai ? sessionController?.connectionTabs : sessionController?.tabs) ??
+        const [];
     final sessionsById = {for (final s in sessions) s.id: s};
     final connectedHostIds = {
       for (final s in sessions) ...[
@@ -215,9 +218,10 @@ class _CommandPaletteState extends State<_CommandPalette> {
           _ActionPaletteEntry(
             id: 'toggle-agent',
             icon: AppIcons.bot,
-            title: '切换 AI Agent'.tr,
+            title:
+                (widget.sidebar?.isAiMode == true ? '返回对话' : '切换 AI Agent').tr,
             keywords: 'ai agent assistant 助手 面板',
-            onRun: (_) => toggleAgentPanel(),
+            onRun: (_) => (widget.sidebar?.showAgent ?? toggleAgentPanel)(),
           ),
         _ActionPaletteEntry(
           id: 'new-service',
@@ -240,9 +244,11 @@ class _CommandPaletteState extends State<_CommandPalette> {
           _ActionPaletteEntry(
             id: 'open-workbench',
             icon: AppIcons.workbench,
-            title: '工作区'.tr,
+            title: (ai ? '展开工作区' : '工作区').tr,
             keywords: 'workbench home overview 工作区 工作區 首页 概览',
-            onRun: (_) => sessionController.openWorkbench(),
+            onRun: (_) =>
+                (widget.sidebar?.showWorkspace ??
+                sessionController.openWorkbench)(),
           ),
         _ActionPaletteEntry(
           id: 'open-settings',
@@ -293,7 +299,9 @@ class _CommandPaletteState extends State<_CommandPalette> {
 
   Future<void> _toggleSidebar(SettingsController settings) async {
     try {
-      if (widget.sidebar?.sidebarHiddenForSpace ?? false) {
+      if (widget.sidebar?.toggleSidebar case final toggle?) {
+        await toggle();
+      } else if (widget.sidebar?.sidebarHiddenForSpace ?? false) {
         await widget.sidebar!.showSidebar();
       } else {
         await settings.setSidebarVisible(!settings.sidebarVisible.value);

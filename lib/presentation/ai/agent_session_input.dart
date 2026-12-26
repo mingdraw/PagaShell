@@ -15,6 +15,7 @@ import '../components/app_indexed_selection.dart';
 import '../components/app_text_form_field.dart';
 import '../projects/project_center.dart';
 import '../theme/app_theme.dart';
+import '../workbench/workbench_controls.dart';
 import 'agent_input_controller.dart';
 
 typedef _MentionOption = ({
@@ -48,6 +49,7 @@ class AgentSessionInput extends StatefulWidget {
     required this.modeControls,
     required this.sendButton,
     required this.onSend,
+    this.primary = false,
     super.key,
   });
 
@@ -88,12 +90,13 @@ class AgentSessionInput extends StatefulWidget {
   final Widget modeControls;
   final Widget sendButton;
   final VoidCallback onSend;
+  final bool primary;
 
   @override
-  State<AgentSessionInput> createState() => _AgentSessionInputState();
+  State<AgentSessionInput> createState() => AgentSessionInputState();
 }
 
-class _AgentSessionInputState extends State<AgentSessionInput> {
+class AgentSessionInputState extends State<AgentSessionInput> {
   static final _mentionPattern = RegExp(r'@([^\r\n@]*)$');
   // 支持「请检查@项目」，普通邮箱和 SSH 登录地址中的 @ 不唤起候选。
   static final _mentionBoundary = RegExp(r'[\s\u3400-\u9fff，。！？、；：（【「『]');
@@ -206,7 +209,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
   bool _requestedByButton(TextEditingValue value) =>
       _buttonRequest == value && !_composing(value);
 
-  void _openMentions() {
+  void openMentions() {
     if (_composing(widget.controller.value)) return;
     if (!widget.controller.selection.isValid) {
       widget.controller.selection = TextSelection.collapsed(
@@ -738,7 +741,7 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                 ],
               ),
             );
-      return ListenableBuilder(
+      final editor = ListenableBuilder(
         listenable: _popover,
         builder: (context, _) => CallbackShortcuts(
           bindings: {
@@ -767,10 +770,12 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
             controller: widget.controller,
             focusNode: widget.focusNode,
             maxLines: 4,
-            minLines: 2,
+            minLines: widget.primary ? 3 : 2,
             smartPunctuation: false,
             decoration: AppInputDecoration(
-              fieldDecoration: AppTheme.glassInput(context),
+              fieldDecoration: widget.primary
+                  ? const BoxDecoration()
+                  : AppTheme.glassInput(context),
               hintText:
                   (project != null
                           ? '输入项目开发需求…'
@@ -779,8 +784,18 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                           : '输入消息，@ 选择会话…')
                       .tr,
               header: header,
-              footer: Padding(
+              footer: Container(
+                margin: widget.primary ? const EdgeInsets.only(top: 6) : null,
                 padding: const EdgeInsets.only(top: 8),
+                decoration: widget.primary
+                    ? BoxDecoration(
+                        border: Border(
+                          top: BorderSide(
+                            color: AppTheme.workbenchRowDivider(context),
+                          ),
+                        ),
+                      )
+                    : null,
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -796,10 +811,23 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
                                 density: shadcn.ButtonDensity.compact,
                                 semanticLabel: '添加上下文'.tr,
                                 tooltip: '添加上下文'.tr,
-                                icon: const AppIcon(AppIcons.plus, size: 15),
+                                icon: widget.primary
+                                    ? SizedBox.square(
+                                        dimension: 24,
+                                        child: Center(
+                                          child: AppIcon(
+                                            AppIcons.plus,
+                                            size: 17,
+                                            color: AppTheme.workbenchAccent(
+                                              context,
+                                            ),
+                                          ),
+                                        ),
+                                      )
+                                    : const AppIcon(AppIcons.plus, size: 15),
                                 onPressed: _composing(value)
                                     ? null
-                                    : _openMentions,
+                                    : openMentions,
                               ),
                             ),
                           const SizedBox(width: 5),
@@ -822,6 +850,22 @@ class _AgentSessionInputState extends State<AgentSessionInput> {
               ),
             ),
           ),
+        ),
+      );
+      if (!widget.primary) return editor;
+      final theme = shadcn.Theme.of(context);
+      return WorkbenchCommandSurface(
+        surfaceKey: const ValueKey('ai-composer-surface'),
+        focusNode: widget.focusNode,
+        // 由整个输入区响应焦点，避免叠加文本框默认的第二层描边。
+        child: shadcn.Theme(
+          data: theme.copyWith(
+            colorScheme: () => theme.colorScheme.copyWith(
+              ring: () => shadcn.Colors.transparent,
+              mutedForeground: () => AppTheme.workbenchSecondary(context),
+            ),
+          ),
+          child: editor,
         ),
       );
     }),

@@ -13,7 +13,8 @@ class TerminalPaneCycleIntent extends Intent {
 }
 
 class TerminalToolIntent extends Intent {
-  const TerminalToolIntent(this.command);
+  const TerminalToolIntent(this.command, {this.ensureOpen = false});
 
   final AppShortcut command;
+  final bool ensureOpen;
 }

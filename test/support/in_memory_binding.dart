@@ -91,6 +91,7 @@ class InMemoryBinding extends Bindings {
     SecretStore? secretStore,
     this.daemon,
     this.createAgentTurnTimer,
+    this.agentHistory,
   }) : settingsRepository = settingsRepository ?? InMemorySettingsRepository(),
        appWindow = appWindow ?? FakeAppWindow(),
        systemTray =
@@ -119,6 +120,7 @@ class InMemoryBinding extends Bindings {
   final SecretStore secretStore;
   final LocalFileRepository localFiles;
   final Stopwatch Function()? createAgentTurnTimer;
+  final InMemoryAgentConversationRepository? agentHistory;
 
   @override
   void dependencies() {
@@ -265,6 +267,7 @@ class InMemoryBinding extends Bindings {
     );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        shouldNameConversations: () => settings.isAiMode,
         onModelCall: Get.find<CallStatistics>().recordAgent,
         remoteCode: remoteCode,
         projects: Get.find<CodeProjectsController>(),
@@ -277,7 +280,7 @@ class InMemoryBinding extends Bindings {
         identities: Get.find<IdentityController>(),
         knownHosts: knownHosts,
         createTurnTimer: createAgentTurnTimer,
-        conversations: InMemoryAgentConversationRepository(),
+        conversations: agentHistory ?? InMemoryAgentConversationRepository(),
       ),
     );
     final hosts = Get.put(

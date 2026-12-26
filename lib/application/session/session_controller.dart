@@ -57,6 +57,9 @@ typedef HostSessionActivity = ({
   bool connecting,
 });
 
+/// 区分用户打开标签与关闭后的自动选中，供外层工作区恢复原视图。
+typedef WorkspaceSelection = ({String? previousId, String? id, bool fromClose});
+
 typedef _HostKey = (String, bool);
 typedef _HostTotals = ({int count, int ready, int connecting});
 
@@ -106,6 +109,11 @@ class SessionController extends GetxController {
 
   final RxList<Session> sessions = <Session>[].obs;
   final RxnString activeSessionId = RxnString();
+  // 重复打开同一标签时 activeSessionId 不变，仍需通知收起的工作区。
+  final _workspaceRequests = StreamController<WorkspaceSelection>.broadcast(
+    sync: true,
+  );
+  Stream<WorkspaceSelection> get workspaceRequests => _workspaceRequests.stream;
   final _desktopConnected = StreamController<Session>.broadcast();
 
   /// 每次成功建立的远程桌面连接，包括同一标签中的重连。
@@ -332,6 +340,15 @@ class SessionController extends GetxController {
         hostId,
         (session) => session is ServerStatusSource,
       );
+
+  bool canShowServerStatus(String id) {
+    final target = _find(id);
+    return target != null &&
+        target.kind == SessionKind.terminal &&
+        target.host.supportsSshChannels &&
+        target.engineSession is ServerStatusSource &&
+        _canReuseTerminalConnection(id);
+  }
 
   ProcessManagerSource? processManagerSource(String tabId, {String? hostId}) =>
       _monitoringConnection(
@@ -844,10 +861,29 @@ class SessionController extends GetxController {
     }
   }
 
-  void _selectSession(String? id) {
+  void _setActiveSession(String? id) {
     final sync = _inputSync.value;
     if (sync != null && !sync.targets.containsKey(id)) _inputSync.value = null;
     activeSessionId.value = id;
+  }
+
+  void _selectSession(String? id, {bool fromClose = false}) {
+    final previousId = activeSessionId.value;
+    _setActiveSession(id);
+    if (!_disposed && _workspaceRequests.hasListener) {
+      _workspaceRequests.add((
+        previousId: previousId,
+        id: id,
+        fromClose: fromClose,
+      ));
+    }
+  }
+
+  /// 从独立管理页返回时只恢复选择，不触发又一次展开工作区的请求。
+  void restoreWorkspaceSelection(String? id) {
+    if (_disposed || (id != null && _find(id) == null)) return;
+    if (id != null) _tabState.activate(id);
+    _setActiveSession(id);
   }
 
   /// 只将输入排入指定终端，不代表远端命令已执行成功。
@@ -3087,7 +3123,10 @@ class SessionController extends GetxController {
           .map((tab) => tabById(tab.id))
           .nonNulls
           .firstOrNull;
-      _selectSession((next ?? tabs.lastOrNull)?.selectedSessionId);
+      _selectSession(
+        (next ?? tabs.lastOrNull)?.selectedSessionId,
+        fromClose: true,
+      );
     }
   }
 
@@ -3290,6 +3329,7 @@ class SessionController extends GetxController {
     _previousSessions = const [];
     unawaited(_activeChanged.cancel());
     unawaited(_desktopConnected.close());
+    unawaited(_workspaceRequests.close());
     for (final connection in _serverStatusConnections.values) {
       unawaited(connection.close());
     }

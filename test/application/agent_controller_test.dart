@@ -100,6 +100,7 @@ void main() {
   setup(
     FakeAiConnect connect, {
     AiApiFormat format = AiApiFormat.openai,
+    bool autoTitle = false,
     InMemoryAgentConversationRepository? history,
     InMemoryAiSettingsRepository? preferences,
     RxBool? remoteDevelopment,
@@ -125,6 +126,7 @@ void main() {
         : (RemoteCodeTools(remoteDevelopment, sessions)..onInit());
     final conversations = history ?? InMemoryAgentConversationRepository();
     final agent = AgentController(
+      shouldNameConversations: () => autoTitle,
       onModelCall: (sample, trace) {
         onTrace?.call(trace);
         onModelCall?.call(sample);
@@ -3131,6 +3133,299 @@ void main() {
     expect(restarted.agent.entries, isEmpty);
     expect(restarted.agent.currentConversationId.value, isNull);
     expect(app.history.items, isEmpty);
+  });
+
+  for (final format in AiApiFormat.values) {
+    test('AI 模式使用首轮的 ${format.name} 配置单独命名一次，续聊与重启不再命名', () async {
+      final traces = <AgentCallTrace>[];
+      final connect = FakeAiConnect((request) {
+        final text = request.body.containsKey('tools')
+            ? 'private answer'
+            : '标题：“云主机进程排查”';
+        return switch (format) {
+          AiApiFormat.openai => openAiReply(text),
+          AiApiFormat.openaiResponses => responsesReply([responsesText(text)]),
+          AiApiFormat.anthropic => anthropicReply([
+            {'type': 'text', 'text': text},
+          ]),
+          AiApiFormat.gemini => geminiReply(text),
+        };
+      });
+      final app = await setup(
+        connect,
+        format: format,
+        autoTitle: true,
+        onTrace: traces.add,
+      );
+      await app.agent.send('能帮我看看这台云主机跑了哪些进程吗？');
+      await Future<void>.delayed(Duration.zero);
+      await app.agent.historySaved;
+      final posts = connect.requests.where(
+        (request) => request.method == 'POST',
+      );
+      expect(posts, hasLength(2));
+      final naming = posts.last;
+      expect(naming.url, posts.first.url);
+      expect(naming.headers, posts.first.headers);
+      expect(naming.body.containsKey('tools'), isFalse);
+      expect(naming.body['stream'], isNot(true));
+      expect(jsonEncode(naming.body), contains('能帮我看看这台云主机'));
+      expect(jsonEncode(naming.body), isNot(contains('private answer')));
+      expect(traces.map((trace) => trace.kind), ['chat', 'conversationTitle']);
+      final saved = app.history.items.values.single;
+      expect(saved.title, '云主机进程排查');
+      expect(saved.messages, hasLength(2));
+      expect(saved.turns, hasLength(2));
+      expect(app.agent.conversations.single.title, saved.title);
+      await app.agent.send('帮我看看磁盘');
+      expect(posts, hasLength(3));
+      expect(jsonEncode(posts.last.body), isNot(contains('云主机进程排查')));
+      await app.agent.historySaved;
+      final afterRestart = await setup(
+        connect,
+        format: format,
+        autoTitle: true,
+        history: app.history,
+      );
+      expect(
+        await afterRestart.agent.restoreLastConversation(
+          null,
+          canApply: () => true,
+        ),
+        isTrue,
+      );
+      expect(afterRestart.agent.currentConversationId.value, saved.id);
+      expect(posts, hasLength(3));
+      await afterRestart.agent.send('再看看数据库');
+      await afterRestart.agent.historySaved;
+      expect(posts, hasLength(4));
+      expect(app.history.items.values.single.title, saved.title);
+    });
+  }
+
+  test('后台命名不会阻塞续聊，手动改名始终优先且保留最新快照', () async {
+    final title = Completer<Response<dynamic>>();
+    final reply = Completer<Response<dynamic>>();
+    final second = Completer<void>();
+    final traces = <AgentCallTrace>[];
+    final connect = FakeAiConnect((request) {
+      if (!request.body.containsKey('tools')) return title.future;
+      if (jsonEncode(request.body).contains('second')) {
+        second.complete();
+        return reply.future;
+      }
+      return openAiReply('first reply');
+    });
+    final app = await setup(connect, autoTitle: true, onTrace: traces.add);
+    await app.agent.send('first');
+    expect(app.agent.busy.value, isFalse);
+    final id = app.agent.currentConversationId.value!;
+    final next = app.agent.send('second');
+    await second.future;
+    expect(await app.agent.renameConversation(id, '  手动标题  '), isTrue);
+    title.complete(openAiReply('过期标题'));
+    await Future<void>.delayed(Duration.zero);
+    expect(app.agent.busy.value, isTrue);
+    expect(app.agent.conversations.single.title, '手动标题');
+    reply.complete(openAiReply('second reply'));
+    await next;
+    await app.agent.historySaved;
+    expect(traces.map((trace) => trace.kind), [
+      'chat',
+      'conversationTitle',
+      'chat',
+    ]);
+    expect(app.history.items[id]!.title, '手动标题');
+    expect(app.history.items[id]!.messages.last.text, 'second reply');
+    expect(app.history.items[id]!.turns, hasLength(4));
+  });
+
+  test('首问请求失败后，首次成功的答复仍按最初的问题生成一次标题', () async {
+    var count = 0;
+    final connect = FakeAiConnect(
+      (request) => switch (++count) {
+        1 => const Response<dynamic>(statusCode: 503),
+        2 => openAiReply('回复'),
+        _ => openAiReply('云服务器排查'),
+      },
+    );
+    final app = await setup(connect, autoTitle: true);
+    await app.agent.send('首问云服务器排查');
+    expect(connect.requests, hasLength(1));
+    expect(app.agent.error.value, isNotNull);
+    await app.agent.send('请再试一次');
+    await Future<void>.delayed(Duration.zero);
+    await app.agent.historySaved;
+    final body = jsonEncode(connect.requests.last.body);
+    expect(body, contains('首问云服务器排查'));
+    expect(body, isNot(contains('请再试一次')));
+    expect(connect.requests, hasLength(3));
+    expect(app.history.items.values.single.title, '云服务器排查');
+  });
+
+  test('改名读取期间完成的消息和标题一起保存，存储出错可以重试', () async {
+    final history = _ControlledHistory();
+    final app = await setup(
+      FakeAiConnect((_) => openAiReply('回复')),
+      history: history,
+    );
+    await app.agent.send('首问');
+    await app.agent.historySaved;
+    final saved = history.items.values.single;
+    final read = Completer<AgentConversation?>();
+    history.pendingBodies[saved.id] = read.future;
+    final rename = app.agent.renameConversation(saved.id, '重命名');
+    await Future<void>.delayed(Duration.zero);
+    expect(history.bodyReads, [saved.id]);
+    await app.agent.send('追问');
+    history.failSave = true;
+    read.complete(saved);
+    expect(await rename, isFalse);
+    await app.agent.historySaved;
+    expect(app.agent.historyError.value, isNotNull);
+    expect(app.agent.conversations.single.title, '重命名');
+    history.failSave = false;
+    await app.agent.retryHistory();
+    final latest = history.items.values.single;
+    expect(latest.title, '重命名');
+    expect(latest.messages.map((entry) => entry.text), [
+      '首问',
+      '回复',
+      '追问',
+      '回复',
+    ]);
+    expect(latest.turns, hasLength(4));
+    expect(app.agent.historyError.value, isNull);
+  });
+
+  test('在首轮回复前手动确认标题取消自动命名，空白或过长的标题无效', () async {
+    final response = Completer<Response<dynamic>>();
+    final connect = FakeAiConnect((_) => response.future);
+    final app = await setup(connect, autoTitle: true);
+    final sending = app.agent.send('最初的问题');
+    final id = app.agent.currentConversationId.value!;
+    expect(await app.agent.renameConversation(id, '   '), isFalse);
+    expect(await app.agent.renameConversation(id, '🍀' * 61), isFalse);
+    expect(await app.agent.renameConversation(id, '最初的问题'), isTrue);
+    response.complete(openAiReply('回答'));
+    await sending;
+    await app.agent.historySaved;
+    expect(connect.requests, hasLength(1));
+    expect(app.history.items[id]!.title, '最初的问题');
+  });
+
+  test('切换后只刷新原对话标题，保持时间和排序，删除后迟到的命名不会复活记录', () async {
+    final pending = <Completer<Response<dynamic>>>[];
+    final connect = FakeAiConnect((request) {
+      if (request.body.containsKey('tools')) return openAiReply('回答');
+      final response = Completer<Response<dynamic>>();
+      pending.add(response);
+      return response.future;
+    });
+    final app = await setup(connect, autoTitle: true);
+    await app.agent.send('问题一');
+    await app.agent.historySaved;
+    final first = app.history.items.values.single;
+    app.agent.clear();
+    await app.agent.send('问题二');
+    final second = app.agent.currentConversationId.value!;
+    pending.first.complete(openAiReply('标题一'));
+    await Future<void>.delayed(Duration.zero);
+    await app.agent.historySaved;
+    expect(app.agent.currentConversationId.value, second);
+    expect(app.agent.conversations.map((item) => item.title), ['问题二', '标题一']);
+    expect(app.history.items[first.id]!.updatedAt, first.updatedAt);
+    expect(await app.agent.deleteConversation(second), isTrue);
+    pending.last.complete(openAiReply('标题二'));
+    await Future<void>.delayed(Duration.zero);
+    await app.agent.historySaved;
+    expect(app.history.items.keys, [first.id]);
+    expect(
+      await app.agent.restoreLastConversation(second, canApply: () => true),
+      isTrue,
+    );
+    expect(app.agent.currentConversationId.value, first.id);
+  });
+
+  test('命名失败、截断、返回工具或异常文本时保留首问摘要，不影响回答也不重试', () async {
+    for (final response in [
+      const Response<dynamic>(statusCode: 503),
+      openAiReply('  '),
+      openAiReply('标题\n解释'),
+      openAiReply('private-test-key'),
+      openAiReply('太长' * 50),
+      openAiReply('工具', calls: [tool('get_workspace_context', {})]),
+      const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'choices': [
+            {
+              'finish_reason': 'length',
+              'message': {'content': '未完成'},
+            },
+          ],
+        },
+      ),
+    ]) {
+      final connect = FakeAiConnect(
+        (request) =>
+            request.body.containsKey('tools') ? openAiReply('主回答') : response,
+      );
+      final app = await setup(connect, autoTitle: true);
+      await app.agent.send('第一条\n消息');
+      await app.agent.send('后续问题');
+      await Future<void>.delayed(Duration.zero);
+      await app.agent.historySaved;
+      expect(app.agent.error.value, isNull);
+      expect(app.agent.entries.last.text, '主回答');
+      expect(app.history.items.values.single.title, '第一条 消息');
+      expect(connect.requests, hasLength(3));
+    }
+  });
+
+  test('迟到的启动恢复不会覆盖新建对话、草稿或另一条手动选择', () async {
+    final history = _ControlledHistory();
+    final connect = FakeAiConnect((_) => openAiReply('ok'));
+    final app = await setup(connect, history: history);
+    await app.agent.send('first');
+    app.agent.clear();
+    await app.agent.send('second');
+    app.agent.clear();
+    await app.agent.historySaved;
+    final first = history.items.values.first;
+    final second = history.items.values.last;
+    final index = Completer<List<AgentConversationSummary>>();
+    history.pendingRead = index.future;
+    final restarted = await setup(connect, autoTitle: true, history: history);
+    final agent = restarted.agent;
+    final loading = agent.restoreLastConversation(
+      first.id,
+      canApply: () => true,
+    );
+    agent.clear();
+    index.complete([first.summary, second.summary]);
+    expect(await loading, isFalse);
+    expect(agent.currentConversationId.value, isNull);
+    for (final manual in [false, true]) {
+      final body = Completer<AgentConversation?>();
+      history.pendingBodies[first.id] = body.future;
+      var blank = true;
+      final restoring = agent.restoreLastConversation(
+        first.id,
+        canApply: () => blank,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(history.bodyReads.last, first.id);
+      if (manual) {
+        expect(await agent.openConversation(second.id), isTrue);
+      } else {
+        blank = false;
+      }
+      body.complete(first);
+      expect(await restoring, isFalse);
+      expect(agent.currentConversationId.value, manual ? second.id : null);
+    }
+    expect(connect.requests, hasLength(2));
   });
 
   test('失败请求保存在历史中，写入失败重试后可以恢复', () async {

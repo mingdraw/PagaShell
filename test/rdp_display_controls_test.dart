@@ -11,6 +11,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_resolution.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -24,6 +25,7 @@ import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 import 'package:pagashell/presentation/shell/connect_flow.dart';
 import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
+import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_app_window.dart';
@@ -192,10 +194,18 @@ Future<FakeRdpSession> _desktop(
   );
   sessions.activate('desktop');
   await tester.pump();
+  // 先让自动展开的连接栏就位，再发送首帧。避免等待动画时触发自适应分辨率请求。
+  if (Get.find<SettingsController>().workspacePreferences.value.mode ==
+      WorkspaceMode.ai) {
+    await tester.pump(AppTheme.sidebarTransitionDuration);
+  }
   await _frame(tester, desktop, 1280, 800, protocolLabel: serviceType.label);
   // Fullscreen lifecycle fixtures keep a fixed image; automatic resizing is
   // exercised separately with explicit server frame confirmations.
-  if (fixedResolution) await _choose(tester, '1280 × 800');
+  if (fixedResolution) {
+    expect(find.byKey(_menuKey).hitTestable(), findsOneWidget);
+    await _choose(tester, '1280 × 800');
+  }
   return desktop;
 }
 
@@ -855,6 +865,53 @@ void main() {
   }
 
   for (final serviceType in [ServiceType.rdp, ServiceType.vnc]) {
+    testWidgets('AI 模式保留 ${serviceType.label} 画面、连接和草稿，退出全屏还原双侧操作', (
+      tester,
+    ) async {
+      final native = FakeAppWindow();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        appWindow: native,
+      );
+      final settings = Get.find<SettingsController>();
+      await settings.setWorkspacePreferences(mode: WorkspaceMode.ai);
+      await tester.pumpAndSettle();
+      final input = find.byKey(const ValueKey('agent-input'));
+      await tester.enterText(input, 'Preserve draft');
+      final desktop = await _desktop(
+        tester,
+        sessions,
+        serviceType: serviceType,
+      );
+      final state = tester.state(find.byType(RdpDesktopPanel));
+      await tester.tap(find.byKey(_enterKey));
+      await tester.pumpAndSettle();
+      expect(native.fullscreenRequests, [true]);
+      expect(input, findsNothing);
+      expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
+      await tester.tap(find.byKey(_exitKey));
+      await tester.pumpAndSettle();
+      expect(native.fullscreenRequests, [true, false]);
+      expect(
+        tester.widget<AppTextFormField>(input).controller.text,
+        'Preserve draft',
+      );
+      final toggle = find.byKey(const ValueKey('ai-workspace-toggle'));
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.byType(RdpDesktopPanel), findsNothing);
+      await tester.enterText(input, 'Chat only');
+      expect(desktop.texts, isEmpty);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
+      expect(desktop.closes, 0);
+      await sessions.closeAll();
+      await tester.pumpAndSettle();
+      expect(desktop.closes, 1);
+    });
+
     testWidgets('${serviceType.label} 连接成功后默认全屏，退出后切回保持普通窗口', (tester) async {
       final native = FakeAppWindow();
       final pending = Completer<RdpEngineSession>();

@@ -5,6 +5,42 @@ typedef _AgentSessionReferences = ({
   Map<String, String> labels,
 });
 
+/// 仅用于本轮回复下的工作区跳转。不持有连接，不写入历史，也不按主机重新匹配。
+class AgentSessionLink {
+  AgentSessionLink._(Session session, String? label)
+    : id = session.id,
+      label = label ?? session.title,
+      _connection = _weak(session.engineSession ?? session.desktopSession),
+      _terminal = _weak(session.terminal);
+
+  final String id;
+  final String label;
+  final WeakReference<Object>? _connection;
+  final WeakReference<Object>? _terminal;
+
+  static WeakReference<Object>? _weak(Object? value) =>
+      value == null ? null : WeakReference(value);
+
+  Session? resolve(SessionController sessions) {
+    final current = sessions.sessionById(id);
+    final connection = _connection?.target;
+    if (current == null ||
+        current.phase != SessionPhase.ready ||
+        connection == null) {
+      return null;
+    }
+    if (current.kind == SessionKind.remoteDesktop) {
+      return identical(current.desktopSession, connection) ? current : null;
+    }
+    return current.kind == SessionKind.terminal &&
+            current.terminal != null &&
+            identical(current.engineSession, connection) &&
+            identical(current.terminal, _terminal?.target)
+        ? current
+        : null;
+  }
+}
+
 /// Pure-Dart text offset range for a session mention inside a queued message.
 class AgentSessionMentionRange {
   const AgentSessionMentionRange({
@@ -292,6 +328,10 @@ extension _AgentQueueOperations on AgentController {
         text,
         requestState: AgentRequestState.queued,
         hadSessionReferences: targets.isNotEmpty,
+        sessionLinks: [
+          for (final session in targets)
+            AgentSessionLink._(session, labels[session.id]),
+        ],
       ).._references = (targets: targets, labels: labels),
       mentions: _rebaseMentions(input, text, targets, labels, mentions),
       model: currentModel,

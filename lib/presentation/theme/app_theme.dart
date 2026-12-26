@@ -328,6 +328,20 @@ abstract final class AppTheme {
   static const double sessionTabRdpMinMaxWidth = 156;
   static const double workbenchTabWidth = 48;
   static const double workbenchTabGap = 6;
+  static const workbenchTitleStyle = TextStyle(
+    fontSize: 20,
+    fontWeight: FontWeight.w600,
+    letterSpacing: -0.4,
+    height: 1.2,
+  );
+  static final workbenchPageTitleStyle = workbenchTitleStyle.copyWith(
+    fontSize: 18,
+    letterSpacing: -0.3,
+  );
+  static final workbenchPanelTitleStyle = workbenchTitleStyle.copyWith(
+    fontSize: 16,
+    letterSpacing: -0.2,
+  );
   static const Duration sessionTabScrollDuration = Duration(milliseconds: 180);
   static const double macSessionPaneRadius = 16;
 
@@ -651,6 +665,12 @@ abstract final class AppTheme {
   static const double agentMinWidth = 300;
   static const double agentMaxWidth = 640;
   static const double agentMinWorkspaceWidth = 540;
+  static const double aiChatMinWidth = 360;
+  static const double aiChatMaxWidth = 840;
+  static const double aiTitleHeight = 44;
+  static const double aiTitleLeft = 18;
+  static const double aiTitleFadeHeight = 68;
+  static const double aiWorkspaceFraction = 0.42;
   static const double agentResizeWidth = 5;
   static const Duration sidebarTransitionDuration = Duration(milliseconds: 220);
   static const double sidebarItemHeight = 34;

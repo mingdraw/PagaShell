@@ -13,6 +13,7 @@ import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
+import '../../domain/entities/workspace_preferences.dart';
 import '../../domain/rdp/rdp_preferences.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
@@ -51,6 +52,8 @@ class SettingsController extends GetxController {
   final SystemFontProvider? _systemFontProvider;
   final TargetPlatform _platform;
   final themeMode = AppThemeMode.system.obs;
+  final workspacePreferences = const WorkspacePreferences().obs;
+  bool get isAiMode => workspacePreferences.value.mode == WorkspaceMode.ai;
   bool get isGlassTheme => themeMode.value == AppThemeMode.glass;
 
   GlassStyle _savedGlassStyle = const GlassStyle();
@@ -136,6 +139,7 @@ class SettingsController extends GetxController {
 
   /// 当前已排队的显示偏好写入，用于退出或测试时等待落盘。
   Future<void> get sidebarSaved => _pendingSidebarSave;
+  Future<void> get workspacePreferencesSaved => _pendingSave;
 
   Future<List<String>> listSystemMonospaceFonts() =>
       _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
@@ -176,6 +180,9 @@ class SettingsController extends GetxController {
   Future<void> _loadPreferences(SettingsRepository repository) async {
     // 各项偏好相互独立，并行读取；各自失败只回退该项，不影响其他项与启动。
     await Future.wait<void>([
+      repository.readWorkspacePreferences().then<void>((saved) {
+        if (!isClosed) workspacePreferences.value = saved;
+      }, onError: (Object _) {}),
       repository.readThemeMode().then<void>(
         (saved) {
           if (!isClosed) themeMode.value = saved;
@@ -638,6 +645,39 @@ class SettingsController extends GetxController {
       (_) {},
       onError: (Object error, StackTrace stackTrace) {},
     );
+    return save;
+  }
+
+  /// 在队列里读取上一次成功保存的值，避免拖动分栏和切换模式相互覆盖。
+  Future<void> setWorkspacePreferences({
+    WorkspaceMode? mode,
+    bool? aiSidebarVisible,
+    double? aiSidebarWidth,
+    double? aiWorkspaceWidth,
+    String? lastConversationId,
+  }) {
+    final save = _pendingSave.then((_) async {
+      await ready;
+      if (isClosed) return;
+      final current = workspacePreferences.value;
+      final next = current.copyWith(
+        mode: mode,
+        aiSidebarVisible: aiSidebarVisible,
+        aiSidebarWidth: aiSidebarWidth,
+        aiWorkspaceWidth: aiWorkspaceWidth,
+        lastConversationId: lastConversationId,
+      );
+      if (current.mode == next.mode &&
+          current.aiSidebarVisible == next.aiSidebarVisible &&
+          current.aiSidebarWidth == next.aiSidebarWidth &&
+          current.aiWorkspaceWidth == next.aiWorkspaceWidth &&
+          current.lastConversationId == next.lastConversationId) {
+        return;
+      }
+      await _repository.saveWorkspacePreferences(next);
+      if (!isClosed) workspacePreferences.value = next;
+    });
+    _pendingSave = save.catchError((Object _) {});
     return save;
   }
 

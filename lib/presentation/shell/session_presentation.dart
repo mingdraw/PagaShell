@@ -9,12 +9,16 @@ import '../../application/identities/public_key_deploy_controller.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
+import '../../application/session/session_layout.dart';
 import '../../domain/ssh/x11_forwarding.dart';
 import '../components/app_icon.dart';
 import '../components/app_text_badge.dart';
 import '../theme/app_theme.dart';
 
 extension SessionPresentation on Session {
+  /// 全局中心用独立页面展示，单个网关的代理仍属于连接标签。
+  bool get isManagementPage => kind.isToolPage || center != null;
+
   String get fileTransferTitle {
     final ends = fileEndpoints;
     if (ends == null) return title;
@@ -70,6 +74,19 @@ extension SessionPresentation on Session {
   };
 }
 
+extension SessionTabPresentation on SessionController {
+  /// AI 模式下标签栏、键盘切换和批量关闭都只面向同一组可见的连接。
+  List<SessionTab> get connectionTabs => [
+    for (final tab in tabs)
+      if (sessionById(tab.selectedSessionId)?.isManagementPage == false) tab,
+  ];
+
+  List<SessionTab> get managementTabs => [
+    for (final tab in tabs)
+      if (sessionById(tab.selectedSessionId)?.isManagementPage == true) tab,
+  ];
+}
+
 extension SessionPhaseColor on SessionPhase {
   String labelFor(SessionKind kind) => switch (this) {
     SessionPhase.ready => '已连接'.tr,
@@ -119,10 +136,7 @@ enum WorkspaceCenter {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         AppIcon(icon, size: 18, color: iconColor),
-        Text(
-          title.tr,
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-        ),
+        Text(title.tr, style: AppTheme.workbenchPanelTitleStyle),
         AppTextBadge(
           label,
           key: this == deploy

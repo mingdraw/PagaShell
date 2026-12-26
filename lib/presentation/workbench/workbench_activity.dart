@@ -114,61 +114,34 @@ class _SectionHeader extends StatelessWidget {
       _Section.labels => 'workbench-label-count',
       _Section.recent => 'workbench-count-recent',
     };
-    final child = Semantics(
+    final child = WorkbenchSectionTab(
       selected: active,
-      button: true,
-      label: iconOnly ? '$label $count' : null,
-      child: AppSurfaceAction(
-        key: ValueKey('workbench-tab-${tab.name}'),
-        onTap: () => onSelect(tab),
-        selected: active,
-        selectedColor: shadcn.Colors.transparent,
-        borderRadius: BorderRadius.circular(6),
-        hoverColor: AppTheme.workbenchTint(context),
-        child: Stack(
-          alignment: Alignment.center,
+      tabKey: ValueKey('workbench-tab-${tab.name}'),
+      semanticLabel: iconOnly ? '$label $count' : null,
+      onPressed: () => onSelect(tab),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(
+          key: tab == _Section.recent
+              ? const ValueKey('welcome-recent-heading')
+              : null,
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Row(
-                key: tab == _Section.recent
-                    ? const ValueKey('welcome-recent-heading')
-                    : null,
-                mainAxisSize: MainAxisSize.min,
-                spacing: 6,
-                children: [
-                  if (iconOnly || width >= 530)
-                    AppIcon(tab.icon, size: 15, color: color),
-                  if (!iconOnly) ...[
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.3,
-                        fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                        color: color,
-                      ),
-                    ),
-                    _Count(count, highlight: active, textKey: ValueKey(key)),
-                  ],
-                ],
-              ),
-            ),
-            if (active)
-              Positioned(
-                left: 8,
-                right: 8,
-                bottom: 0,
-                height: 2,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: color,
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(2),
-                    ),
-                  ),
+            if (iconOnly || width >= 530)
+              AppIcon(tab.icon, size: 15, color: color),
+            if (!iconOnly) ...[
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.3,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: color,
                 ),
               ),
+              _Count(count, highlight: active, textKey: ValueKey(key)),
+            ],
           ],
         ),
       ),

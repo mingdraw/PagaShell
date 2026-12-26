@@ -482,6 +482,7 @@ class AppBinding extends Bindings {
     );
     Get.lazyPut<AgentController>(
       () => AgentController(
+        shouldNameConversations: () => settings.isAiMode,
         onModelCall: calls.recordAgent,
         flushModelCalls: calls.flush,
         projects: codeProjects,

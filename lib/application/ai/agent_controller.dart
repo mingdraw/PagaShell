@@ -44,6 +44,7 @@ export '../../domain/ai/ai_model.dart' show AgentAccessMode;
 export '../../domain/ai/command_classifier.dart' show AgentCommandRisk;
 
 part 'agent_history.dart';
+part 'agent_conversation_title.dart';
 part 'agent_api.dart';
 part 'agent_command_review.dart';
 part 'agent_tools.dart';
@@ -76,6 +77,7 @@ class AgentEntry {
     int? turnElapsedMs,
     AgentToolSummary? toolSummary,
     this.hadSessionReferences = false,
+    this.sessionLinks = const [],
   }) : _text = text.obs,
        _savedTurnElapsedMs = turnElapsedMs,
        _toolSummary = Rxn<AgentToolSummary>(toolSummary),
@@ -98,6 +100,7 @@ class AgentEntry {
   int? get turnElapsedMs =>
       _turnTimer?.elapsedMilliseconds ?? _savedTurnElapsedMs;
   final bool hadSessionReferences;
+  final List<AgentSessionLink> sessionLinks;
   final _steeredPending = false.obs;
   bool get steeredPending => _steeredPending.value;
   _AgentSessionReferences? _references;
@@ -124,6 +127,8 @@ class AgentEntry {
   );
 }
 
+typedef _ModelCall = ({Stopwatch timer, AgentCallTrace trace});
+
 class AgentController extends GetxController {
   AgentController({
     required this._connect,
@@ -131,6 +136,7 @@ class AgentController extends GetxController {
     required this._secretStore,
     required this._sessions,
     required this._conversations,
+    this._shouldNameConversations,
     this._onModelCall,
     this._flushModelCalls,
     this._remoteCode,
@@ -147,9 +153,10 @@ class AgentController extends GetxController {
   final SecretStore _secretStore;
   final SessionController _sessions;
   final AgentConversationRepository _conversations;
+  final bool Function()? _shouldNameConversations;
   final void Function(CallSample, AgentCallTrace)? _onModelCall;
   final Future<void> Function()? _flushModelCalls;
-  ({Stopwatch timer, AgentCallTrace trace})? _modelCall;
+  _ModelCall? _modelCall;
   final RemoteCodeTools? _remoteCode;
   final CodeProjectsController? projects;
   final HostController? _hosts;
@@ -465,6 +472,13 @@ class AgentController extends GetxController {
   Future<bool> openConversation(String id, {bool Function()? canApply}) =>
       _openConversation(id, canApply: canApply);
   Future<bool> deleteConversation(String id) => _deleteConversation(id);
+  static const maxTitleLength = 60;
+  Future<bool> renameConversation(String id, String title) =>
+      _renameConversation(id, title);
+  Future<bool> restoreLastConversation(
+    String? preferredId, {
+    required bool Function() canApply,
+  }) => _restoreLastConversation(preferredId, canApply);
 
   static bool _selectable(Session? session) =>
       session != null &&
@@ -586,7 +600,9 @@ class AgentController extends GetxController {
     AiModelConfig model,
     String key, {
     String kind = 'chat',
-  }) {
+  }) => (_modelCall = _createModelCall(model, key, kind))?.trace;
+
+  _ModelCall? _createModelCall(AiModelConfig model, String key, String kind) {
     if (_onModelCall == null) return null;
     final trace = AgentCallTrace(
       model: model.model,
@@ -594,14 +610,21 @@ class AgentController extends GetxController {
       apiKey: key,
       kind: kind,
     );
-    _modelCall = (timer: Stopwatch()..start(), trace: trace);
-    return trace;
+    return (timer: Stopwatch()..start(), trace: trace);
   }
 
   void _finishModelCall(CallOutcome outcome, {String? failure}) {
     final call = _modelCall;
-    if (call == null) return;
     _modelCall = null;
+    _recordModelCall(call, outcome, failure: failure);
+  }
+
+  void _recordModelCall(
+    _ModelCall? call,
+    CallOutcome outcome, {
+    String? failure,
+  }) {
+    if (call == null) return;
     try {
       call.trace.finish(error: failure);
       _onModelCall?.call((
@@ -835,6 +858,7 @@ class AgentController extends GetxController {
           if (completedReply.truncated) {
             error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
           }
+          if (client == null) _nameNewConversation(model, key);
           break;
         }
         request.inFlightTurns = turns;
@@ -945,6 +969,7 @@ class AgentController extends GetxController {
   void _resetConversation() {
     _cancelPendingSave();
     _cancelHistoryOpen();
+    _storage.needsTitle = false;
     currentConversationId.value = null;
     _conversationModel = null;
     _project.value = null;
@@ -960,6 +985,7 @@ class AgentController extends GetxController {
 
   @override
   void onClose() {
+    _storage.naming.clear();
     _codeWorker?.dispose();
     _projectWorker?.dispose();
     _settingsWorker?.dispose();

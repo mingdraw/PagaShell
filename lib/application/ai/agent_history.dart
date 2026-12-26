@@ -14,6 +14,8 @@ class _AgentHistoryState {
   final unsaved = <String, AgentConversation>{};
   final deleting = <String>{};
   final deleted = <String>{};
+  bool needsTitle = false;
+  final naming = <String>{};
   String? failedDeleteId;
   String? openingId;
   int openRevision = 0;
@@ -124,22 +126,21 @@ extension _AgentHistoryOperations on AgentController {
   void _saveConversationNow() {
     if (project != null || entries.isEmpty) return;
     final now = DateTime.now();
+    if (currentConversationId.value == null) {
+      _storage.needsTitle = _shouldNameConversations?.call() ?? false;
+    }
     final id = currentConversationId.value ??= List.generate(
       16,
       (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
     if (_storage.deleting.contains(id) || _storage.deleted.contains(id)) return;
     final previous = conversations.where((item) => item.id == id).firstOrNull;
-    final first = entries
-        .firstWhere((entry) => entry.kind == AgentEntryKind.user)
-        .text
-        .replaceAll(_whitespaceCollapse, ' ');
     final serializedTurns = _storage.serializedTurns ??= List.unmodifiable(
       _history.map((turn) => turn.toJson()),
     );
     final snapshot = AgentConversation(
       id: id,
-      title: String.fromCharCodes(first.runes.take(60)),
+      title: previous?.title ?? _firstMessageTitle(),
       createdAt: previous?.createdAt ?? now,
       updatedAt: now,
       model: _conversationModel ?? currentModel?.model ?? '',
@@ -166,27 +167,26 @@ extension _AgentHistoryOperations on AgentController {
     final id = snapshot.id;
     if (_storage.deleting.contains(id) || _storage.deleted.contains(id)) return;
     _storage.unsaved[id] = snapshot;
-    unawaited(
-      _persist(() async {
-        await loadConversations();
-        if (historyLoadFailed.value) throw const FormatException();
-        if (_storage.deleted.contains(id)) return;
-        // 写入排队期间可能又产生了更新的快照：直接写最新的那份，
-        // 之后为旧快照排队的任务发现已写入便跳过，避免重复加密落库。
-        final latest = _storage.unsaved[id];
-        if (latest != null) {
-          await _conversations.save(latest);
-          if (identical(_storage.unsaved[id], latest)) {
-            _storage.unsaved.remove(id);
-          }
-        }
-        if (!isClosed &&
-            _storage.unsaved.isEmpty &&
-            _storage.failedDeleteId == null) {
-          historyError.value = null;
-        }
-      }),
-    );
+    unawaited(_persist(() => _writeLatest(id)));
+  }
+
+  Future<void> _writeLatest(String id) async {
+    await loadConversations();
+    if (historyLoadFailed.value) throw const FormatException();
+    if (_storage.deleted.contains(id)) return;
+    // 写入排队期间可能又产生了更新的快照。旧任务只写最新一份，避免重复加密落库。
+    final latest = _storage.unsaved[id];
+    if (latest != null) {
+      await _conversations.save(latest);
+      if (identical(_storage.unsaved[id], latest)) {
+        _storage.unsaved.remove(id);
+      }
+    }
+    if (!isClosed &&
+        _storage.unsaved.isEmpty &&
+        _storage.failedDeleteId == null) {
+      historyError.value = null;
+    }
   }
 
   Future<void> _retryHistory() async {
@@ -202,6 +202,7 @@ extension _AgentHistoryOperations on AgentController {
 
   /// 窗口关闭和系统退出均先排空本地写入，不等待仍在服务商运行的请求。
   Future<bool> _prepareForExit() async {
+    _storage.naming.clear();
     stop();
     await modesSaved;
     if (_modesDirty) await retryModes();
@@ -218,6 +219,31 @@ extension _AgentHistoryOperations on AgentController {
   void _cancelHistoryOpen() {
     _storage.openRevision++;
     _storage.openingId = null;
+  }
+
+  Future<bool> _restoreLastConversation(
+    String? preferredId,
+    bool Function() canApply,
+  ) async {
+    final revision = _storage.openRevision;
+    bool idle() =>
+        !isClosed &&
+        currentConversationId.value == null &&
+        entries.isEmpty &&
+        !busy.value &&
+        project == null &&
+        selectedSessions.isEmpty &&
+        canApply();
+    if (!idle() || _storage.openingId != null) return false;
+    await loadConversations();
+    // 在目录加载期间，用户可能已主动新建、发送或选择了另一条对话。
+    if (!idle() || revision != _storage.openRevision || conversations.isEmpty) {
+      return false;
+    }
+    final id = conversations.any((item) => item.id == preferredId)
+        ? preferredId!
+        : conversations.first.id;
+    return _openConversation(id, canApply: idle);
   }
 
   Future<bool> _openConversation(String id, {bool Function()? canApply}) async {
@@ -282,6 +308,7 @@ extension _AgentHistoryOperations on AgentController {
 
   Future<bool> _deleteConversation(String id) async {
     if (!_storage.deleting.add(id)) return false;
+    _storage.naming.remove(id);
     if (_storage.openingId == id) _cancelHistoryOpen();
     if (currentConversationId.value == id) {
       stop();

@@ -56,10 +56,7 @@ class _ProjectPage extends StatelessWidget {
                           title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w600,
-                          ),
+                          style: AppTheme.workbenchPageTitleStyle,
                         ),
                       ),
                       for (final action in toolbar) ...[

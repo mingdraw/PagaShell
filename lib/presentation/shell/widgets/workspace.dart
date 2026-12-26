@@ -10,6 +10,7 @@ import '../../../application/session/recording_library.dart';
 import '../../../application/session/session.dart';
 import '../../../application/session/session_controller.dart';
 import '../../../application/session/session_layout.dart';
+import '../../../application/settings/app_shortcuts.dart';
 import '../../../domain/repositories/local_file_repository.dart';
 import '../../components/app_copy_button.dart';
 import '../../components/app_icon.dart';
@@ -30,6 +31,7 @@ import '../../sftp/sftp_panel.dart';
 import '../../ssh/host_key_confirmation.dart';
 import '../../terminal/app_terminal_view.dart';
 import '../../terminal/docker_logs_panel.dart';
+import '../../terminal/terminal_pane_zoom_intent.dart';
 import '../../terminal/terminal_recording.dart';
 import '../../terminal/terminal_tab_workspace.dart';
 import '../../theme/app_theme.dart';
@@ -37,7 +39,9 @@ import '../../workbench/workbench_page.dart';
 import '../agent_sidebar_scope.dart';
 import '../connect_flow.dart';
 import '../session_close_confirmation.dart';
+import '../session_presentation.dart';
 import 'session_tab_pane.dart';
+import 'workspace_side_split.dart';
 
 /// 主工作区：会话标签与内容。
 ///
@@ -48,12 +52,12 @@ class Workspace extends StatefulWidget {
   final void Function(String id, bool gateway)? onLocateService;
 
   @override
-  State<Workspace> createState() => _WorkspaceState();
+  State<Workspace> createState() => WorkspaceState();
 }
 
 typedef _TerminalPlacement = ({String tabId, bool split, bool zoomed});
 
-class _WorkspaceState extends State<Workspace> {
+class WorkspaceState extends State<Workspace> {
   // Move the same content subtree out of TabPane in full screen. Native
   // sessions, frame subscriptions and decoded surfaces keep their lifetime.
   final _contentKey = GlobalKey();
@@ -82,6 +86,16 @@ class _WorkspaceState extends State<Workspace> {
 
   void _focusTerminal(String sessionId, {bool reveal = false}) =>
       _terminalHostKeys[sessionId]?.currentState?.focusTerminal(reveal: reveal);
+
+  void showServerStatus(String sessionId) {
+    final target = _terminalHostKeys[sessionId]?.currentContext;
+    if (target != null) {
+      Actions.maybeInvoke(
+        target,
+        const TerminalToolIntent(AppShortcut.serverStatus, ensureOpen: true),
+      );
+    }
+  }
 
   Widget _viewFor(
     Session session, {
@@ -178,6 +192,11 @@ class _WorkspaceState extends State<Workspace> {
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();
     final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
+    final scope = AgentSidebarScope.maybeOf(context);
+    final visible =
+        (scope?.workspaceVisible ?? true) ||
+        WorkspaceSideSplit.isClosing(context);
+    final ai = scope?.isAiMode ?? false;
     return ColoredBox(
       color: AppTheme.shellBackground(context),
       child: Obx(() {
@@ -195,13 +214,21 @@ class _WorkspaceState extends State<Workspace> {
         final tabsById = {for (final tab in tabs) tab.id: tab};
         _tabViews.removeWhere((id, _) => !tabsById.containsKey(id));
 
+        // 只过滤标签栏。所有页面仍在同一个内容容器里保活，切换时不重建连接。
+        final shownTabs = ai ? controller.connectionTabs : tabs;
+        final management =
+            ai && controller.activeSession?.isManagementPage == true;
         return RdpCertificatePrompts(
           sessions: sessions,
           controller: controller,
           child: SessionTabPane(
             sessionsById: sessionsById,
-            tabs: tabs,
-            tabsById: tabsById,
+            tabs: shownTabs,
+            tabsById: ai
+                ? {for (final tab in shownTabs) tab.id: tab}
+                : tabsById,
+            connectionsOnly: ai,
+            hideTabBar: management || (ai && shownTabs.isEmpty),
             activeId: activeId,
             fullscreen: fullscreen,
             onLocateService: widget.onLocateService,
@@ -210,9 +237,11 @@ class _WorkspaceState extends State<Workspace> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  WorkbenchPage(active: activeId == null),
+                  WorkbenchPage(active: !ai && visible && activeId == null),
+                  if (ai && visible && activeId == null)
+                    const ConnectionStart(),
                   for (final tab in tabs)
-                    _tabView(tab, sessionsById, tab.id == activeId),
+                    _tabView(tab, sessionsById, visible && tab.id == activeId),
                 ],
               ),
             ),

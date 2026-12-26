@@ -10,6 +10,7 @@ import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/shortcut_chord.dart';
 import '../../domain/entities/sidebar_state.dart';
 import '../../domain/entities/terminal_appearance.dart';
+import '../../domain/entities/workspace_preferences.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../../domain/terminal/terminal_recording.dart';
@@ -41,6 +42,7 @@ class DriftSettingsRepository
   static const _experimentalCodeProjectsKey = 'experimental_code_projects';
   static const _terminalFontSizeUnitPt = 'pt';
   static const _themeModeKey = 'theme_mode';
+  static const _workspacePreferencesKey = 'workspace_preferences';
   static const _glassStyleKey = 'glass_style';
   static const _languageCodeKey = 'language_code';
   static const _shortcutOverridesKey = 'shortcut_overrides';
@@ -135,6 +137,7 @@ class DriftSettingsRepository
     ..._experimentalKeys.values,
     _experimentalCodeProjectsKey,
     _themeModeKey,
+    _workspacePreferencesKey,
     _glassStyleKey,
     _languageCodeKey,
     _shortcutOverridesKey,
@@ -332,6 +335,21 @@ class DriftSettingsRepository
   @override
   Future<void> saveThemeMode(AppThemeMode mode) =>
       _putSetting(_themeModeKey, mode.name);
+
+  @override
+  Future<WorkspacePreferences> readWorkspacePreferences() async {
+    final saved = await _readSetting(_workspacePreferencesKey);
+    if (saved == null) return const WorkspacePreferences();
+    try {
+      return WorkspacePreferences.fromJson(jsonDecode(saved));
+    } on FormatException {
+      return const WorkspacePreferences();
+    }
+  }
+
+  @override
+  Future<void> saveWorkspacePreferences(WorkspacePreferences preferences) =>
+      _putSetting(_workspacePreferencesKey, jsonEncode(preferences));
 
   @override
   Future<GlassStyle> readGlassStyle() async {

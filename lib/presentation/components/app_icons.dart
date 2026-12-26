@@ -10,6 +10,7 @@ import 'fluent_icons.dart';
 /// CPU/内存使用 Bootstrap Icons，左侧栏开关使用 Fluent。
 /// 系统品牌 Logo 由 ServerSystemLogo 单独保留 SVG Logos 原色。
 enum AppIcons {
+  account(Mdi.account_outline),
   activity(Mdi.pulse),
   arrowDown(Mdi.arrow_down),
   arrowLeft(Mdi.arrow_left),
@@ -21,6 +22,7 @@ enum AppIcons {
   brain(Mdi.brain),
   brush(Mdi.broom),
   calendarClock(Mdi.calendar_clock_outline),
+  chat(Mdi.message_text_outline),
   check(Mdi.check),
   chevronDown(Mdi.chevron_down),
   chevronLeft(Mdi.chevron_left),

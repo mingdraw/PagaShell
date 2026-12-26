@@ -7,12 +7,14 @@ import 'package:pagashell/domain/entities/host_label_catalog.dart';
 import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
+import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/repositories/settings_repository.dart';
 import 'package:pagashell/domain/terminal/quick_command.dart';
 
 class InMemorySettingsRepository implements SettingsRepository {
   InMemorySettingsRepository({
     this.themeMode = AppThemeMode.system,
+    this.workspacePreferences = const WorkspacePreferences(),
     this.glassStyle = const GlassStyle(),
     this.languageCode,
     this.shortcutOverrides = const {},
@@ -34,6 +36,7 @@ class InMemorySettingsRepository implements SettingsRepository {
   }) : sidebarState = sidebarState ?? SidebarState();
 
   AppThemeMode themeMode;
+  WorkspacePreferences workspacePreferences;
   GlassStyle glassStyle;
   String? languageCode;
   Map<String, ShortcutChord> shortcutOverrides;
@@ -80,6 +83,15 @@ class InMemorySettingsRepository implements SettingsRepository {
 
   @override
   Future<void> saveThemeMode(AppThemeMode mode) async => themeMode = mode;
+
+  @override
+  Future<WorkspacePreferences> readWorkspacePreferences() async =>
+      workspacePreferences;
+
+  @override
+  Future<void> saveWorkspacePreferences(
+    WorkspacePreferences preferences,
+  ) async => workspacePreferences = preferences;
 
   @override
   Future<GlassStyle> readGlassStyle() async => glassStyle;

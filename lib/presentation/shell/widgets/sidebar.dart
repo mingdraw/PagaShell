@@ -55,6 +55,7 @@ import '../../theme/app_theme.dart';
 import '../connect_flow.dart';
 import '../connection_search.dart';
 import 'host_tree_drag.dart';
+import 'sidebar_search_field.dart';
 
 part 'sidebar_search.dart';
 part 'sidebar_tree.dart';
@@ -719,45 +720,14 @@ class SidebarStateView extends State<Sidebar> {
                             ): _openSearchSelection,
                           },
                         },
-                        child: shadcn.TextField(
-                          key: const ValueKey('sidebar-search'),
+                        child: SidebarSearchField(
+                          fieldKey: const ValueKey('sidebar-search'),
+                          clearKey: const ValueKey('sidebar-search-clear'),
                           controller: _searchController,
                           focusNode: _searchFocus,
                           onChanged: _updateSearch,
-                          borderRadius: AppTheme.sidebarSearchRadius,
-                          decoration: AppTheme.glassInput(
-                            context,
-                            radius: AppTheme.sidebarSearchRadius,
-                          ),
-                          filled: true,
-                          padding: AppTheme.sidebarSearchPadding,
-                          style: const TextStyle(
-                            fontSize: AppTheme.sidebarSearchFontSize,
-                          ),
-                          hintText: '搜索服务、凭证或网关'.tr,
-                          placeholder: Text('搜索服务、凭证或网关'.tr),
-                          features: [
-                            const shadcn.InputFeature.leading(
-                              AppIcon(
-                                AppIcons.search,
-                                size: AppTheme.sidebarSearchIconSize,
-                              ),
-                            ),
-                            if (value.text.isNotEmpty)
-                              shadcn.InputFeature.trailing(
-                                SizedBox.square(
-                                  dimension: 18,
-                                  child: AppIconButton.text(
-                                    key: const ValueKey('sidebar-search-clear'),
-                                    semanticLabel: '清空搜索'.tr,
-                                    tooltip: '清空搜索'.tr,
-                                    density: shadcn.ButtonDensity.compact,
-                                    onPressed: _clearSearch,
-                                    icon: const AppIcon(AppIcons.x, size: 12),
-                                  ),
-                                ),
-                              ),
-                          ],
+                          onClear: _clearSearch,
+                          hint: '搜索服务、凭证或网关'.tr,
                         ),
                       ),
                     ),

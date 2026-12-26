@@ -15,6 +15,7 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/shortcut_chord.dart';
 import 'package:pagashell/domain/entities/sidebar_state.dart';
 import 'package:pagashell/domain/entities/terminal_appearance.dart';
+import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/window/window_placement.dart';
@@ -39,6 +40,46 @@ class _SettingsReads extends QueryInterceptor {
 }
 
 void main() {
+  test('工作模式随启动快照读取，旧安装和损坏配置使用标准模式', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    expect(
+      (await repository.readWorkspacePreferences()).mode,
+      WorkspaceMode.standard,
+    );
+    expect(await db.select(db.appSettings).get(), isEmpty);
+    const preferences = WorkspacePreferences(
+      mode: WorkspaceMode.ai,
+      aiSidebarWidth: 305,
+      aiWorkspaceWidth: 603,
+      lastConversationId: '187aabbcc00112233445566778899aab',
+    );
+    await repository.saveWorkspacePreferences(preferences);
+    await repository.runWithSnapshot((snapshot) async {
+      await repository.saveWorkspacePreferences(const WorkspacePreferences());
+      expect(
+        (await snapshot.readWorkspacePreferences()).toJson(),
+        preferences.toJson(),
+      );
+    });
+    await repository.saveWorkspacePreferences(preferences);
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await restored.ready;
+    expect(restored.isAiMode, isTrue);
+    expect(restored.workspacePreferences.value.toJson(), preferences.toJson());
+    await db
+        .into(db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(key: 'workspace_preferences', value: '{'),
+        );
+    final damaged = await DriftSettingsRepository(db)
+        .readWorkspacePreferences();
+    expect(damaged.mode, WorkspaceMode.standard);
+  });
+
   test('玻璃参数独立保存，快照恢复数值，损坏数据按字段回退', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

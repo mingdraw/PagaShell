@@ -206,11 +206,9 @@ class _RecordingPageState extends State<RecordingPage> {
                 Expanded(
                   child: Text(
                     player == null ? '会话回放'.tr : _name,
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: AppTheme.workbenchPanelTitleStyle,
                   ),
                 ),
                 if (player == null) ...[

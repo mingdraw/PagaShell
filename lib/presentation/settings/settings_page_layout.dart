@@ -188,10 +188,7 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
               Text(
                 widget.tab.label.tr,
                 key: const ValueKey('settings-page-title'),
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w600,
-                ),
+                style: AppTheme.workbenchTitleStyle,
               ),
               Text(
                 widget.tab.description.tr,

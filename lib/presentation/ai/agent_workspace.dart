@@ -5,23 +5,38 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/hosts/host_controller.dart';
+import '../../application/session/session.dart';
+import '../../application/session/session_controller.dart';
+import '../../application/session/session_layout.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../components/app_list_row.dart';
+import '../components/app_menu.dart';
 import '../navigation/app_notice.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../shell/agent_sidebar_scope.dart';
+import '../shell/session_presentation.dart';
 import '../shell/widgets/host_tree_drag.dart';
+import '../shell/widgets/session_tab_pane.dart';
 import '../shell/widgets/settings_menu_button.dart';
 import '../shell/widgets/window_controls.dart';
 import '../shell/widgets/workspace_header_actions.dart';
 import '../shell/widgets/workspace_side_split.dart';
+import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
+import '../workbench/workbench_controls.dart';
+import '../workbench/workbench_page.dart' show WorkbenchBackground;
+import 'agent_history_view.dart';
 import 'agent_panel.dart';
+
+part 'agent_mode_workspace.dart';
+part 'agent_mode_tabs.dart';
 
 class AgentToggleButton extends StatelessWidget {
   const AgentToggleButton({this.expanded = false, this.onDropHost, super.key});
@@ -83,9 +98,15 @@ void toggleAgentPanel() {
 /// 在主工作区外侧提供独立右栏，收放方式与左侧服务栏一致。
 /// 窄窗口暂时收起左栏，保留中间工作区与独立右栏，收放后恢复左栏。
 class AgentWorkspace extends StatefulWidget {
-  const AgentWorkspace({required this.sidebar, required this.child, super.key});
+  const AgentWorkspace({
+    required this.sidebar,
+    required this.child,
+    this.onShowStatus,
+    super.key,
+  });
   final Widget sidebar;
   final Widget child;
+  final ValueChanged<String>? onShowStatus;
   @override
   State<AgentWorkspace> createState() => _AgentWorkspaceState();
 }
@@ -205,6 +226,20 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     final ai = Get.isRegistered<AiSettingsController>()
         ? Get.find<AiSettingsController>()
         : null;
+    if (settings.isAiMode &&
+        ai != null &&
+        Get.isRegistered<AgentController>()) {
+      _panelMounted = true;
+      return _AiModeWorkspace(
+        panelKey: _agentPanel,
+        overHeader: _overHeader,
+        windowWidth: windowWidth,
+        fullscreen: fullscreen,
+        sidebar: widget.sidebar,
+        onShowStatus: widget.onShowStatus,
+        child: widget.child,
+      );
+    }
     final agent = ai?.state.value;
     final agentVisible = !fullscreen && (agent?.panelVisible ?? false);
     if (agentVisible) _panelMounted = true;
@@ -293,19 +328,7 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
             },
           ),
         ),
-        // Resizable 的拖动区默认贯穿全高，标题栏需要把点击留给贴边页签和拖窗区。
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          height: AppTheme.windowHeaderHeight,
-          child: MouseRegion(
-            opaque: false,
-            hitTestBehavior: HitTestBehavior.translucent,
-            onEnter: (_) => _overHeader.value = true,
-            onExit: (_) => _overHeader.value = false,
-          ),
-        ),
+        _HeaderMouseRegion(_overHeader),
         if (!fullscreen) ...[
           Positioned(
             top: 0,
@@ -359,4 +382,24 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
       child: layout,
     );
   }
+}
+
+/// 分隔线的命中区贯穿全高，进入标题栏后把点击留给贴边标签和拖窗区域。
+class _HeaderMouseRegion extends StatelessWidget {
+  const _HeaderMouseRegion(this.overHeader);
+  final ValueNotifier<bool> overHeader;
+
+  @override
+  Widget build(BuildContext context) => Positioned(
+    top: 0,
+    left: 0,
+    right: 0,
+    height: AppTheme.windowHeaderHeight,
+    child: MouseRegion(
+      opaque: false,
+      hitTestBehavior: HitTestBehavior.translucent,
+      onEnter: (_) => overHeader.value = true,
+      onExit: (_) => overHeader.value = false,
+    ),
+  );
 }

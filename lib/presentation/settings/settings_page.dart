@@ -17,6 +17,7 @@ import '../../domain/ai/ai_model.dart';
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/settings_tab.dart';
+import '../../domain/entities/workspace_preferences.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -1075,6 +1076,56 @@ class _ExperimentalSettings extends StatelessWidget {
   });
 }
 
+class _ModePreview extends StatelessWidget {
+  const _ModePreview(this.mode);
+  final WorkspaceMode mode;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final standard = mode == WorkspaceMode.standard;
+    Widget pane(int flex, Color color, [AppIcons? icon]) => Expanded(
+      flex: flex,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(3),
+        ),
+        child: Center(
+          child: icon == null
+              ? null
+              : AppIcon(
+                  icon,
+                  size: 14,
+                  color: icon == AppIcons.terminal
+                      ? colors.primaryForeground
+                      : colors.foreground,
+                ),
+        ),
+      ),
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 148, maxHeight: 38),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 3,
+            children: [
+              pane(2, colors.border),
+              if (standard) pane(5, colors.primary, AppIcons.terminal),
+              pane(standard ? 3 : 8, colors.secondary, AppIcons.bot),
+            ],
+          ),
+        ),
+        Text((standard ? '标准模式' : 'AI 模式').tr, textAlign: TextAlign.center),
+      ],
+    );
+  }
+}
+
 class _GeneralSettings extends StatelessWidget {
   const _GeneralSettings({required this.onLocaleChanged});
 
@@ -1133,6 +1184,27 @@ class _GeneralSettings extends StatelessWidget {
                   const SizedBox(height: 16),
                   GlassStyleSettings(settings: settings),
                 ],
+                const SizedBox(height: 20),
+                AppRadioCardField<WorkspaceMode>(
+                  key: const ValueKey('workspace-mode'),
+                  label: '模式'.tr,
+                  compact: true,
+                  initialValue: settings.workspacePreferences.value.mode,
+                  items: [
+                    for (final mode in WorkspaceMode.values)
+                      AppRadioCardOption(
+                        value: mode,
+                        child: _ModePreview(mode),
+                      ),
+                  ],
+                  onChanged: (mode) async {
+                    try {
+                      await settings.setWorkspacePreferences(mode: mode);
+                    } on Object {
+                      AppNotice.error('模式保存失败，请重试');
+                    }
+                  },
+                ),
                 const SizedBox(height: 20),
                 AppSelectField<Locale>(
                   label: '语言'.tr,

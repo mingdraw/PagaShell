@@ -104,6 +104,25 @@ void main() {
       'reasoning-bytes',
     );
     expect(turns[1].anthropicContent.first['signature'], 'signed-thinking');
+    final renamed = restored.withTitle('服务器进程检查');
+    await repository.save(renamed);
+    await db.close();
+    db = AppDatabase.forTesting(NativeDatabase(file));
+    repository = DriftAgentConversationRepository(db, secrets);
+    expect(
+      (await repository.readSummaries()).single.toJson(),
+      renamed.summary.toJson(),
+    );
+    expect((await repository.read(restored.id))!.toJson(), {
+      ...conversation.toJson(),
+      'title': renamed.title,
+    });
+    final renamedRows = await db.select(db.appSettings).get();
+    expect(renamedRows, hasLength(2));
+    expect(
+      renamedRows.every((row) => !row.value.contains(renamed.title)),
+      isTrue,
+    );
     await repository.remove(restored.id);
     await db.close();
     db = AppDatabase.forTesting(NativeDatabase(file));

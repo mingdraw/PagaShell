@@ -133,53 +133,70 @@ class HostCardList extends StatelessWidget {
               '也可点击上方「添加服务」或在侧栏 SSH 服务点击「端口转发」；映射配置统一保存在此页',
             HostCardGroup.x11 => '也可在侧栏右键选择「X11 转发」。添加服务后，点击「启动转发」打开专用终端。',
           };
-          return Center(
-            child: Container(
-              constraints: const BoxConstraints(maxWidth: 460),
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
-              decoration: BoxDecoration(
-                color: dropping
-                    ? colors.primary.withValues(alpha: 0.06)
-                    : AppTheme.surface(context),
-                border: Border.all(
-                  color: dropping ? colors.primary : colors.border,
-                  width: dropping ? 1.5 : 1,
+          // 窄窗口中代理设置会换行，给剩余高度较小的投放区保留完整提示。
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxHeight < 176;
+              return Center(
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: Container(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: compact ? 8 : 28,
+                    ),
+                    decoration: BoxDecoration(
+                      color: dropping
+                          ? colors.primary.withValues(alpha: 0.06)
+                          : AppTheme.surface(context),
+                      border: Border.all(
+                        color: dropping ? colors.primary : colors.border,
+                        width: dropping ? 1.5 : 1,
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 8,
+                      children: [
+                        if (!compact)
+                          AppIcon(
+                            switch (group) {
+                              HostCardGroup.proxy => AppIcons.network,
+                              HostCardGroup.forward => AppIcons.arrowLeftRight,
+                              HostCardGroup.x11 => AppIcons.monitor,
+                            },
+                            size: 24,
+                            color: dropping
+                                ? colors.primary
+                                : colors.mutedForeground,
+                          ),
+                        Text(
+                          (dropping ? dropLabel : hint).tr,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: dropping
+                                ? colors.primary
+                                : colors.foreground,
+                          ),
+                        ),
+                        Text(
+                          detail.tr,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: colors.mutedForeground,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 8,
-                children: [
-                  AppIcon(
-                    switch (group) {
-                      HostCardGroup.proxy => AppIcons.network,
-                      HostCardGroup.forward => AppIcons.arrowLeftRight,
-                      HostCardGroup.x11 => AppIcons.monitor,
-                    },
-                    size: 24,
-                    color: dropping ? colors.primary : colors.mutedForeground,
-                  ),
-                  Text(
-                    (dropping ? dropLabel : hint).tr,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: dropping ? colors.primary : colors.foreground,
-                    ),
-                  ),
-                  Text(
-                    detail.tr,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+              );
+            },
           );
         }
         return DecoratedBox(

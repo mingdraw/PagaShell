@@ -11,6 +11,7 @@ import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/proxy/system_proxy.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
@@ -21,6 +22,25 @@ import 'support/fixture_terminal.dart';
 
 import 'support/in_memory_agent_conversation_repository.dart';
 import 'support/in_memory_binding.dart';
+import 'support/in_memory_settings_repository.dart';
+
+class _SlowPreferences extends InMemorySettingsRepository {
+  _SlowPreferences()
+    : super(
+        workspacePreferences: const WorkspacePreferences(
+          mode: WorkspaceMode.ai,
+        ),
+      );
+  final saving = Completer<void>();
+
+  @override
+  Future<void> saveWorkspacePreferences(
+    WorkspacePreferences preferences,
+  ) async {
+    await saving.future;
+    await super.saveWorkspacePreferences(preferences);
+  }
+}
 
 class _ExitAgent extends AgentController {
   _ExitAgent()
@@ -65,7 +85,12 @@ class _ProxyRestoreSessions extends SessionController {
 }
 
 class _Binding extends InMemoryBinding {
-  _Binding({this.waitForAgent = false, this.sessions, super.appWindow});
+  _Binding({
+    this.waitForAgent = false,
+    this.sessions,
+    super.appWindow,
+    super.settingsRepository,
+  });
 
   final bool waitForAgent;
   final SessionController? sessions;
@@ -165,6 +190,25 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, ['native:destroy']);
     expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('AI 模式刚切换历史就退出，等待上次查看的对话 ID 保存', (tester) async {
+    final settings = _SlowPreferences();
+    await pump(
+      tester,
+      binding: _Binding(appWindow: appWindow, settingsRepository: settings),
+    );
+    final agent = Get.find<AgentController>();
+    final last = 'b' * 32;
+    agent.currentConversationId.value = 'a' * 32;
+    agent.currentConversationId.value = last;
+    await requestClose(tester);
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    settings.saving.complete();
+    await tester.pumpAndSettle();
+    expect(settings.workspacePreferences.lastConversationId, last);
+    expect(calls, ['native:destroy']);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('Agent 保存失败时可取消退出，确认仍然退出后才销毁窗口', (tester) async {

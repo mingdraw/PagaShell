@@ -29,17 +29,32 @@ import '../components/app_panel_drill_down.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../settings/settings_page.dart';
+import '../shell/agent_sidebar_scope.dart';
 import '../shell/connect_flow.dart';
 import '../shell/widgets/host_tree_drag.dart';
 import '../theme/app_theme.dart';
+import '../workbench/workbench_controls.dart';
+import '../workbench/workbench_icon_well.dart';
 import 'agent_action_cards.dart';
 import 'agent_history_view.dart';
 import 'agent_input_controller.dart';
 import 'agent_message_body.dart';
+import 'agent_session_actions.dart';
 import 'agent_session_input.dart';
+import 'agent_welcome.dart';
 
 class AgentPanel extends StatefulWidget {
-  const AgentPanel({super.key});
+  const AgentPanel({
+    this.onShowHistory,
+    this.onShowStatus,
+    this.floatingTitle,
+    super.key,
+  });
+  final VoidCallback? onShowHistory;
+  final ValueChanged<Session>? onShowStatus;
+  final Widget? floatingTitle;
+  bool get primary => onShowHistory != null;
+  double get _titleInset => floatingTitle == null ? 0 : AppTheme.aiTitleHeight;
   @override
   State<AgentPanel> createState() => AgentPanelState();
 }
@@ -48,6 +63,7 @@ class AgentPanelState extends State<AgentPanel> {
   static const _maxMessageLength = 20000;
   static const _bottomTolerance = 1.0;
   final _input = AgentInputController();
+  final _sessionInput = GlobalKey<AgentSessionInputState>();
   final _focus = FocusNode();
   final _scroll = ScrollController();
   final _activityExpanded = Expando<bool>();
@@ -64,8 +80,56 @@ class AgentPanelState extends State<AgentPanel> {
   bool _openingHostKeyPending = false;
   int _dropOpenRevision = 0;
   Worker? _dropSessionWorker;
+  String? _attachingId;
+
+  bool attachingHost(String id) => _attachingId == id;
+  bool get canRestoreConversation =>
+      _input.text.isEmpty && _attachingId == null && _openingHostName == null;
+
+  void focusInput() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_showingHistory && _focus.canRequestFocus) {
+        _focus.requestFocus();
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void resetDraft() {
+    ++_dropOpenRevision;
+    _dropSessionWorker?.dispose();
+    _dropSessionWorker = null;
+    _attachingId = null;
+    _openingHostName = null;
+    _openingHostKeyPending = false;
+    _closeHistory(clearDraft: true);
+    _scrollToBottom();
+  }
+
+  @override
+  void didUpdateWidget(AgentPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.primary != widget.primary) {
+      _modelPopover.close();
+      _showingHistory = false;
+      return;
+    }
+    // 首个管理页打开或最后一个关闭时，标题在顶栏和正文间移动。
+    // 在列表重新布局前补偿开头留白，避免正在阅读的消息跟着上下跳动。
+    final delta = widget._titleInset - oldWidget._titleInset;
+    if (delta != 0 && _scroll.hasClients && !_stickToBottom.value) {
+      final position = _scroll.position;
+      if (position.hasContentDimensions && position.extentBefore > 0) {
+        position.correctBy(math.max(-position.extentBefore, delta));
+      }
+    }
+  }
 
   void _showHistory() {
+    if (widget.onShowHistory case final show?) {
+      show();
+      return;
+    }
     _modelPopover.close();
     _focus.unfocus();
     setState(() => _showingHistory = true);
@@ -162,6 +226,11 @@ class AgentPanelState extends State<AgentPanel> {
 
   void _insertToTerminal(String code) {
     if (_agent.project != null) return;
+    if (widget.primary &&
+        !(AgentSidebarScope.read(context)?.workspaceVisible ?? false)) {
+      AppNotice.error('请先切换到要填入的 SSH 终端');
+      return;
+    }
     final sessions = Get.isRegistered<SessionController>()
         ? Get.find<SessionController>()
         : null;
@@ -210,7 +279,7 @@ class AgentPanelState extends State<AgentPanel> {
     return Get.find<HostController>().byId(item.id);
   }
 
-  void _attachSessionToInput(Session session) {
+  void attachSession(Session session) {
     if (!mounted || !_agent.canReferenceSession(session)) return;
     if (_input.sessions.any((item) => identical(item, session))) {
       _focus.requestFocus();
@@ -235,18 +304,19 @@ class AgentPanelState extends State<AgentPanel> {
   ) {
     final revision = ++_dropOpenRevision;
     _dropSessionWorker?.dispose();
+    _attachingId = null;
     if (mounted) {
       setState(() {
         _openingHostName = hostName;
-        _openingHostKeyPending =
-            sessions.sessionById(sessionId)?.phase ==
-            SessionPhase.hostKeyPending;
+        _openingHostKeyPending = false;
       });
     }
     void check() {
       if (!mounted || revision != _dropOpenRevision) return;
       final current = sessions.sessionById(sessionId);
-      if (current == null || !current.phase.isAlive) {
+      if (current == null ||
+          !current.phase.isAlive ||
+          current.phase == SessionPhase.ready) {
         _dropSessionWorker?.dispose();
         _dropSessionWorker = null;
         setState(() {
@@ -254,13 +324,16 @@ class AgentPanelState extends State<AgentPanel> {
           _openingHostKeyPending = false;
         });
         if (current != null && _agent.canReferenceSession(current)) {
-          _attachSessionToInput(current);
+          attachSession(current);
+        } else if (widget.primary && current?.phase == SessionPhase.failed) {
+          sessions.activate(sessionId);
         }
         return;
       }
       final pending = current.phase == SessionPhase.hostKeyPending;
       if (pending != _openingHostKeyPending) {
         setState(() => _openingHostKeyPending = pending);
+        if (widget.primary && pending) sessions.activate(sessionId);
       }
     }
 
@@ -291,15 +364,15 @@ class AgentPanelState extends State<AgentPanel> {
       (s) => matches(s) && s.phase == SessionPhase.ready,
     );
     if (ready != null) {
-      sessions.activate(ready.id);
-      _attachSessionToInput(ready);
+      if (!widget.primary) sessions.activate(ready.id);
+      attachSession(ready);
       return;
     }
     final alive = sessions.sessions.firstWhereOrNull(
       (s) => matches(s) && s.phase.isAlive,
     );
     if (alive != null) {
-      sessions.activate(alive.id);
+      if (!widget.primary) sessions.activate(alive.id);
       _watchOpeningSession(sessions, alive.id, host.name);
       return;
     }
@@ -316,20 +389,24 @@ class AgentPanelState extends State<AgentPanel> {
     final existingIds = {for (final s in sessions.sessions) s.id};
     final worker = ever(sessions.sessions, (_) {
       if (!mounted || revision != _dropOpenRevision) return;
-      final pending = sessions.sessions.any(
+      final pending = sessions.sessions.firstWhereOrNull(
         (s) =>
             !existingIds.contains(s.id) &&
-            s.host.id == effectiveHost.id &&
+            matches(s) &&
             s.phase == SessionPhase.hostKeyPending,
       );
-      if (pending != _openingHostKeyPending) {
-        setState(() => _openingHostKeyPending = pending);
+      if ((pending != null) != _openingHostKeyPending) {
+        setState(() => _openingHostKeyPending = pending != null);
+        // SSH 指纹确认在终端页内，不能让它留在已收起的工作区里。
+        if (widget.primary && pending != null) sessions.activate(pending.id);
       }
     });
     _dropSessionWorker = worker;
+    _attachingId = effectiveHost.id;
     try {
       await connectToHost(context, host);
     } finally {
+      if (revision == _dropOpenRevision) _attachingId = null;
       if (identical(_dropSessionWorker, worker)) {
         worker.dispose();
         _dropSessionWorker = null;
@@ -355,7 +432,17 @@ class AgentPanelState extends State<AgentPanel> {
             active,
           _ => null,
         };
-    if (opened != null) _attachSessionToInput(opened);
+    if (opened != null) {
+      attachSession(opened);
+    } else if (widget.primary) {
+      final failed = sessions.sessions.firstWhereOrNull(
+        (s) =>
+            !existingIds.contains(s.id) &&
+            matches(s) &&
+            s.phase == SessionPhase.failed,
+      );
+      if (failed != null) sessions.activate(failed.id);
+    }
   }
 
   void _send() {
@@ -438,7 +525,9 @@ class AgentPanelState extends State<AgentPanel> {
     final colors = shadcn.Theme.of(context).colorScheme;
     return ColoredBox(
       key: const ValueKey('agent-panel'),
-      color: AppTheme.shellSidebar(context),
+      color: widget.primary
+          ? const Color(0x00000000)
+          : AppTheme.shellSidebar(context),
       child: DragTarget<HostTreeItem>(
         key: const ValueKey('agent-service-drop'),
         onWillAcceptWithDetails: (details) =>
@@ -469,6 +558,14 @@ class AgentPanelState extends State<AgentPanel> {
                       )
                     : null,
               ),
+              if (widget.floatingTitle case final title?)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: AppTheme.aiTitleFadeHeight,
+                  child: title,
+                ),
               if (hovered != null)
                 Positioned.fill(
                   child: IgnorePointer(
@@ -537,64 +634,106 @@ class AgentPanelState extends State<AgentPanel> {
     shadcn.ColorScheme colors,
   ) => Column(
     children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-        child: Row(
-          children: [
-            const AppIcon(AppIcons.bot, size: 17),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'AI助手'.tr,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w600),
+      if (!widget.primary)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          child: Row(
+            children: [
+              const AppIcon(AppIcons.bot, size: 17),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'AI助手'.tr,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
               ),
-            ),
-            Obx(
-              () => _agent.project != null
-                  ? const SizedBox.shrink()
-                  : AppIconButton(
-                      key: const ValueKey('agent-history'),
-                      semanticLabel: '历史对话'.tr,
-                      tooltip: '历史对话'.tr,
-                      icon: const AppIcon(
-                        AppIcons.history,
-                        size: AppTheme.toolbarIconSize,
+              Obx(
+                () => _agent.project != null
+                    ? const SizedBox.shrink()
+                    : AppIconButton(
+                        key: const ValueKey('agent-history'),
+                        semanticLabel: '历史对话'.tr,
+                        tooltip: '历史对话'.tr,
+                        icon: const AppIcon(
+                          AppIcons.history,
+                          size: AppTheme.toolbarIconSize,
+                        ),
+                        onPressed: _showHistory,
                       ),
-                      onPressed: _showHistory,
+              ),
+              AppIconButton(
+                key: const ValueKey('agent-new-chat'),
+                semanticLabel: '新对话'.tr,
+                tooltip: '新对话'.tr,
+                icon: const AppIcon(
+                  AppIcons.squarePen,
+                  size: AppTheme.toolbarIconSize,
+                ),
+                onPressed: () {
+                  _agent.clear();
+                  _input.clear();
+                },
+              ),
+              AppIconButton(
+                semanticLabel: 'AI 设置'.tr,
+                tooltip: 'AI 设置'.tr,
+                icon: const AppIcon(
+                  AppIcons.settings2,
+                  size: AppTheme.toolbarIconSize,
+                ),
+                onPressed: () => openSettingsPage(tab: SettingsTab.ai),
+              ),
+            ],
+          ),
+        ),
+      Expanded(
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: widget.primary
+                  ? AppTheme.aiChatMaxWidth
+                  : double.infinity,
+            ),
+            child: widget.primary
+                ? LayoutBuilder(
+                    builder: (context, size) => _conversationBody(
+                      settings,
+                      colors,
+                      inset: AppTheme.workbenchHorizontalPadding(size.maxWidth),
+                      compact:
+                          size.maxWidth <
+                          440 * MediaQuery.textScalerOf(context).scale(12) / 12,
                     ),
-            ),
-            AppIconButton(
-              key: const ValueKey('agent-new-chat'),
-              semanticLabel: '新对话'.tr,
-              tooltip: '新对话'.tr,
-              icon: const AppIcon(
-                AppIcons.squarePen,
-                size: AppTheme.toolbarIconSize,
-              ),
-              onPressed: () {
-                _agent.clear();
-                _input.clear();
-              },
-            ),
-            AppIconButton(
-              semanticLabel: 'AI 设置'.tr,
-              tooltip: 'AI 设置'.tr,
-              icon: const AppIcon(
-                AppIcons.settings2,
-                size: AppTheme.toolbarIconSize,
-              ),
-              onPressed: () => openSettingsPage(tab: SettingsTab.ai),
-            ),
-          ],
+                  )
+                : _conversationBody(settings, colors),
+          ),
         ),
       ),
+    ],
+  );
+
+  bool get _showHistoryError =>
+      _agent.project == null && _agent.historyError.value != null;
+
+  Widget _conversationBody(
+    AiSettingsController settings,
+    shadcn.ColorScheme colors, {
+    double inset = 12,
+    bool compact = false,
+  }) => Column(
+    mainAxisAlignment: widget.primary
+        ? MainAxisAlignment.center
+        : MainAxisAlignment.start,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
       Obx(
-        () => _agent.project != null || _agent.historyError.value == null
+        () => !_showHistoryError
             ? const SizedBox.shrink()
             : Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
+                padding: EdgeInsets.fromLTRB(12, widget._titleInset, 12, 0),
                 child: shadcn.GhostButton(
                   onPressed: _showHistory,
                   child: Text(
@@ -609,9 +748,11 @@ class AgentPanelState extends State<AgentPanel> {
         () => !_agent.historyTrimmed.value
             ? const SizedBox.shrink()
             : Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 4,
+                padding: EdgeInsets.fromLTRB(
+                  12,
+                  4 + (_showHistoryError ? 0 : widget._titleInset),
+                  12,
+                  4,
                 ),
                 child: Text(
                   '较早的对话已移出模型上下文，聊天内容仍可查看'.tr,
@@ -619,10 +760,23 @@ class AgentPanelState extends State<AgentPanel> {
                 ),
               ),
       ),
-      Expanded(
+      Flexible(
+        fit: widget.primary ? FlexFit.loose : FlexFit.tight,
         child: Obx(() {
           final entries = _agent.entries();
-          if (entries.isEmpty) return _welcome();
+          if (entries.isEmpty) {
+            if (widget.primary && _agent.project == null) {
+              return Padding(
+                padding: EdgeInsets.symmetric(horizontal: inset),
+                child: AgentWelcomeHeader(
+                  onConfigure: _agent.currentModel == null
+                      ? () => openSettingsPage(tab: SettingsTab.ai)
+                      : null,
+                ),
+              );
+            }
+            return _welcome();
+          }
           final rows = _messageRows(entries);
           final rowIndices = {
             for (var i = 0; i < rows.length; i++) rows[i].key: i,
@@ -641,7 +795,16 @@ class AgentPanelState extends State<AgentPanel> {
                 child: ListView.builder(
                   key: const ValueKey('agent-messages'),
                   controller: _scroll,
-                  padding: const EdgeInsets.all(12),
+                  // 只在开头留空，滚动时正文从悬浮标题下方穿过。
+                  padding: EdgeInsets.fromLTRB(
+                    inset,
+                    12 +
+                        (_showHistoryError || _agent.historyTrimmed.value
+                            ? 0
+                            : widget._titleInset),
+                    inset,
+                    12,
+                  ),
                   itemCount: rows.length,
                   findChildIndexCallback: (key) => rowIndices[key],
                   itemBuilder: (context, index) => _messageRow(rows[index]),
@@ -757,10 +920,17 @@ class AgentPanelState extends State<AgentPanel> {
           ),
         ),
       Container(
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: AppTheme.border(context))),
-        ),
-        padding: const EdgeInsets.all(12),
+        margin: widget.primary
+            ? EdgeInsets.fromLTRB(inset, 8, inset, inset)
+            : null,
+        decoration: widget.primary
+            ? null
+            : BoxDecoration(
+                border: Border(
+                  top: BorderSide(color: AppTheme.border(context)),
+                ),
+              ),
+        padding: widget.primary ? EdgeInsets.zero : const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -811,19 +981,30 @@ class AgentPanelState extends State<AgentPanel> {
                 final hasApi = settings.state.value.apiConfig != null;
                 final queuing = _agent.busy.value;
                 return AgentSessionInput(
+                  key: _sessionInput,
+                  primary: widget.primary,
                   agent: _agent,
                   controller: _input,
                   focusNode: _focus,
                   onSend: _send,
                   modeControls: _ComposerControlsRow(
                     model: _modelSelector(),
-                    reasoning: _reasoningSelector(),
+                    reasoning: _reasoningSelector(compact: compact),
                     access: _accessSelector(),
                   ),
                   sendButton: ValueListenableBuilder<TextEditingValue>(
                     valueListenable: _input,
                     builder: (context, value, _) {
                       final canSend = hasApi && value.text.trim().isNotEmpty;
+                      if (widget.primary) {
+                        return WorkbenchPrimaryButton(
+                          buttonKey: const ValueKey('agent-send'),
+                          icon: queuing ? null : AppIcons.send,
+                          iconOnly: compact && !queuing,
+                          label: (queuing ? '加入队列' : '发送').tr,
+                          onPressed: canSend ? _send : null,
+                        );
+                      }
                       return shadcn.PrimaryButton(
                         key: const ValueKey('agent-send'),
                         onPressed: canSend ? _send : null,
@@ -838,6 +1019,18 @@ class AgentPanelState extends State<AgentPanel> {
           ],
         ),
       ),
+      if (widget.primary)
+        Obx(() {
+          if (_agent.entries.isNotEmpty ||
+              _agent.project != null ||
+              _agent.currentModel == null) {
+            return const SizedBox.shrink();
+          }
+          return Padding(
+            padding: EdgeInsets.fromLTRB(inset, 0, inset, 8),
+            child: AgentPromptActions(onInsert: _insertPrompt),
+          );
+        }),
     ],
   );
 
@@ -930,7 +1123,8 @@ class AgentPanelState extends State<AgentPanel> {
                 overflow: TextOverflow.ellipsis,
                 softWrap: false,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: widget.primary ? 12 : 11,
+                  fontWeight: widget.primary ? FontWeight.w600 : null,
                   color: current == null ? colors.mutedForeground : null,
                 ),
               ),
@@ -949,7 +1143,7 @@ class AgentPanelState extends State<AgentPanel> {
     }),
   );
 
-  Widget _reasoningSelector() => Builder(
+  Widget _reasoningSelector({required bool compact}) => Builder(
     builder: (context) => Obx(() {
       final options = _agent.reasoningOptions;
       final selected = _agent.activeReasoningEffort;
@@ -957,6 +1151,7 @@ class AgentPanelState extends State<AgentPanel> {
       return AppIconButton.text(
         key: const ValueKey('agent-reasoning-select'),
         semanticLabel: label,
+        tooltip: compact ? label : null,
         density: shadcn.ButtonDensity.compact,
         onPressed: !_agent.modesLoaded || options.length < 2
             ? null
@@ -972,22 +1167,27 @@ class AgentPanelState extends State<AgentPanel> {
                   ),
                 );
               },
-        icon: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const AppIcon(AppIcons.brain, size: 13),
-            const SizedBox(width: 2),
-            Flexible(
-              child: Text(
-                selected.label.tr,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                softWrap: false,
-                style: const TextStyle(fontSize: 11),
+        icon: compact
+            ? const SizedBox.square(
+                dimension: 24,
+                child: Center(child: AppIcon(AppIcons.brain, size: 15)),
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AppIcon(AppIcons.brain, size: widget.primary ? 14 : 13),
+                  SizedBox(width: widget.primary ? 4 : 2),
+                  Flexible(
+                    child: Text(
+                      selected.label.tr,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      softWrap: false,
+                      style: TextStyle(fontSize: widget.primary ? 12 : 11),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
-        ),
       );
     }),
   );
@@ -1073,10 +1273,10 @@ class AgentPanelState extends State<AgentPanel> {
             children: [
               AppIcon(
                 isFull ? AppIcons.shieldOff : AppIcons.shieldCheck,
-                size: 13,
+                size: widget.primary ? 14 : 13,
                 color: isFull ? accent : null,
               ),
-              const SizedBox(width: 2),
+              SizedBox(width: widget.primary ? 4 : 2),
               Flexible(
                 child: Text(
                   selected.label.tr,
@@ -1084,7 +1284,7 @@ class AgentPanelState extends State<AgentPanel> {
                   overflow: TextOverflow.ellipsis,
                   softWrap: false,
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: widget.primary ? 12 : 11,
                     color: isFull
                         ? accent
                         : isReadOnly
@@ -1100,6 +1300,20 @@ class AgentPanelState extends State<AgentPanel> {
       );
     }),
   );
+
+  void _insertPrompt(String prompt) {
+    final draft = _input.text.trimRight();
+    final text = draft.isEmpty
+        ? prompt
+        : draft.endsWith(prompt)
+        ? draft
+        : '$draft $prompt';
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _focus.requestFocus();
+  }
 
   Widget _welcome() {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -1414,7 +1628,18 @@ class AgentPanelState extends State<AgentPanel> {
             group.add(entries[i++]);
           }
         }
-        rows.add(_AgentMessageRow(group));
+        rows.add(
+          _AgentMessageRow(
+            group,
+            request:
+                widget.primary &&
+                    finished &&
+                    entry == reply &&
+                    user.hadSessionReferences
+                ? user
+                : null,
+          ),
+        );
       }
       start = end;
     }
@@ -1451,6 +1676,20 @@ class AgentPanelState extends State<AgentPanel> {
             onPressed: () => _toggleActivity(entry, !expanded),
           )
         : _entry(entry);
+    if (row.request case final request?) {
+      return Column(
+        key: row.key,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          child,
+          AgentSessionActions(
+            links: request.sessionLinks,
+            onShowStatus: widget.onShowStatus,
+            onMention: () => _sessionInput.currentState?.openMentions(),
+          ),
+        ],
+      );
+    }
     return KeyedSubtree(key: row.key, child: child);
   }
 
@@ -1479,26 +1718,50 @@ class AgentPanelState extends State<AgentPanel> {
     if (entry.kind != AgentEntryKind.user) {
       return _AgentReply(
         entry: entry,
+        primary: widget.primary,
         onInsertToTerminal: _agent.project == null ? _insertToTerminal : null,
       );
     }
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(10),
+      margin: EdgeInsets.only(bottom: widget.primary ? 16 : 12),
+      padding: widget.primary
+          ? const EdgeInsets.symmetric(horizontal: 14, vertical: 12)
+          : const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: AppTheme.surface(context),
+        color: widget.primary
+            ? AppTheme.workbenchSurface(context)
+            : AppTheme.surface(context),
         gradient: AppTheme.glassHighlight(context, panel: true),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(
+          widget.primary ? AppTheme.workbenchPanelRadius : 8,
+        ),
+        border: widget.primary
+            ? Border.all(color: AppTheme.workbenchBorder(context))
+            : null,
+        boxShadow: widget.primary
+            ? AppTheme.workbenchCardShadow(context)
+            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
+              if (widget.primary) ...[
+                AppIcon(
+                  AppIcons.account,
+                  size: 16,
+                  color: AppTheme.workbenchSecondary(context),
+                ),
+                const SizedBox(width: 6),
+              ],
               Text(
                 '你'.tr,
-                style: const TextStyle(
-                  fontSize: 11,
+                style: TextStyle(
+                  fontSize: widget.primary ? 12 : 11,
+                  color: widget.primary
+                      ? AppTheme.workbenchSecondary(context)
+                      : null,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -1555,7 +1818,7 @@ class AgentPanelState extends State<AgentPanel> {
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          SizedBox(height: widget.primary ? 7 : 4),
           shadcn.SelectableText(
             entry.text,
             style: const TextStyle(fontSize: 13, height: 1.6),
@@ -1909,9 +2172,14 @@ class _AgentRequestNotice extends StatelessWidget {
 }
 
 class _AgentReply extends StatelessWidget {
-  const _AgentReply({required this.entry, required this.onInsertToTerminal});
+  const _AgentReply({
+    required this.entry,
+    required this.primary,
+    required this.onInsertToTerminal,
+  });
 
   final AgentEntry entry;
+  final bool primary;
   final ValueChanged<String>? onInsertToTerminal;
 
   @override
@@ -1927,9 +2195,23 @@ class _AgentReply extends StatelessWidget {
           children: [
             Row(
               children: [
-                const Text(
+                if (primary) ...[
+                  WorkbenchIconWell(
+                    icon: AppIcons.bot,
+                    color: AppTheme.workbenchAccent(context),
+                    tinted: true,
+                    size: 24,
+                    iconSize: 15,
+                    radius: 7,
+                  ),
+                  const SizedBox(width: 7),
+                ],
+                Text(
                   'Agent',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                  style: TextStyle(
+                    fontSize: primary ? 13 : 11,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 if (state == AgentRequestState.failed ||
                     state == AgentRequestState.cancelled) ...[
@@ -1950,14 +2232,14 @@ class _AgentReply extends StatelessWidget {
                   const Spacer(),
                   AppCopyButton(
                     text: text,
-                    size: 12,
+                    size: primary ? 14 : 12,
                     semanticLabel: '复制回复'.tr,
                     resetOnTextChange: false,
                   ),
                 ],
               ],
             ),
-            const SizedBox(height: 4),
+            SizedBox(height: primary ? 8 : 4),
             AgentMessageBody(
               text,
               key: const ValueKey('agent-reply-body'),
@@ -2092,13 +2374,17 @@ class _AgentProcessHeaderState extends State<_AgentProcessHeader> {
 }
 
 class _AgentMessageRow {
-  _AgentMessageRow(this.group) : key = ObjectKey(group.first), header = null;
+  _AgentMessageRow(this.group, {this.request})
+    : key = ObjectKey(group.first),
+      header = null;
 
   _AgentMessageRow.header(AgentEntry owner, this.header)
     : group = [owner],
+      request = null,
       key = ValueKey(owner);
 
   final List<AgentEntry> group;
+  final AgentEntry? request;
   final Key key;
   final _AgentProcess? header;
 }

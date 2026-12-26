@@ -325,6 +325,19 @@ class AgentConversation {
   final int historyRevision;
   final String? error;
 
+  AgentConversation withTitle(String title) => AgentConversation(
+    id: id,
+    title: title,
+    createdAt: createdAt,
+    updatedAt: updatedAt,
+    model: model,
+    messages: messages,
+    turns: turns,
+    historyTrimmed: historyTrimmed,
+    historyRevision: historyRevision,
+    error: error,
+  );
+
   AgentConversationSummary get summary => AgentConversationSummary(
     id: id,
     title: title,

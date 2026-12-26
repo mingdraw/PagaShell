@@ -25,6 +25,7 @@ import '../hosts/host_edit_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../settings/settings_switch.dart';
+import '../shell/agent_sidebar_scope.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 
@@ -69,6 +70,10 @@ Future<void> referenceProjectInAgent(
     return;
   }
   restoreDraft?.call();
+  if (AgentSidebarScope.read(context)?.showAgent case final showAgent?) {
+    showAgent();
+    return;
+  }
   try {
     await Get.find<AiSettingsController>().setPanel(visible: true);
   } on Object {

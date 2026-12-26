@@ -691,6 +691,7 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
                   keyboard: true,
                 ).firstWhereOrNull((item) => item.command == intent.command);
                 if (tool == null) return false;
+                if (intent.ensureOpen && tool.selected) return true;
                 // A disabled button still owns its shortcut while connecting.
                 tool.onPressed?.call();
                 return true;

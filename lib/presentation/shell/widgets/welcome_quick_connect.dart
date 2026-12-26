@@ -17,15 +17,21 @@ import '../../components/app_list_row.dart';
 import '../../hosts/host_edit_dialog.dart';
 import '../../settings/shortcut_bindings.dart';
 import '../../theme/app_theme.dart';
+import '../../workbench/workbench_controls.dart';
 import '../../workbench/workbench_icon_well.dart';
 import '../command_palette.dart';
 import '../connect_flow.dart';
 import '../connection_search.dart';
 
 class WelcomeQuickConnect extends StatefulWidget {
-  const WelcomeQuickConnect({required this.focusNode, super.key});
+  const WelcomeQuickConnect({
+    required this.focusNode,
+    this.inSidebar = false,
+    super.key,
+  });
 
   final FocusNode focusNode;
+  final bool inSidebar;
 
   @override
   State<WelcomeQuickConnect> createState() => _WelcomeQuickConnectState();
@@ -49,7 +55,6 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   final _selected = ValueNotifier(0);
   final _query = ''.obs;
   final _anchorWidth = 0.0.obs;
-  bool _hovered = false;
 
   @override
   void initState() {
@@ -108,9 +113,19 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
           regionGroupId: this,
         ),
         adaptive: false,
-        builder: (context) => ExcludeFocus(
-          child: Obx(() => _buildResults(context, _suggestions())),
-        ),
+        builder: (context) {
+          final results = ExcludeFocus(
+            child: Obx(() => _buildResults(context, _suggestions())),
+          );
+          if (!widget.inSidebar) return results;
+          // 弹层位于窗口根部，侧栏退出时它的默认淡出动画会遮住下面的对话。
+          return ListenableBuilder(
+            listenable: _focus,
+            child: results,
+            builder: (context, child) =>
+                _focus.hasFocus ? child! : const SizedBox.shrink(),
+          );
+        },
       ),
     );
   }
@@ -219,143 +234,100 @@ class _WelcomeQuickConnectState extends State<WelcomeQuickConnect> {
   Widget build(BuildContext context) {
     final accent = AppTheme.workbenchAccent(context);
     final secondary = AppTheme.workbenchSecondary(context);
-    final border = AppTheme.workbenchBorder(context);
     return shadcn.OverlayAnchor(
       anchor: this,
       child: TapRegion(
         groupId: this,
         onTapOutside: (_) => _focus.unfocus(),
-        child: MouseRegion(
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: DecoratedBox(
-            key: const ValueKey('welcome-command-bar'),
-            decoration: BoxDecoration(
-              color: AppTheme.isGlass(context)
-                  ? null
-                  : AppTheme.workbenchCommandSurface(context),
-              gradient: AppTheme.glassHighlight(context, panel: true),
-              border: Border.all(
-                color: _focus.hasFocus
-                    ? accent
-                    : _hovered
-                    ? Color.lerp(border, accent, 0.4)!
-                    : border,
-              ),
-              borderRadius: BorderRadius.circular(
-                AppTheme.workbenchPanelRadius,
-              ),
-              boxShadow: AppTheme.workbenchCommandShadow(
-                context,
-                focused: _focus.hasFocus,
-              ),
-            ),
-            child: LayoutBuilder(
-              builder: (context, size) {
-                // LinkedAnchor 跟踪位置，anchorFixedSize 只在打开时读取宽度。
-                if (_anchorWidth.value != size.maxWidth) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) _anchorWidth.value = size.maxWidth;
-                  });
-                }
-                final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
-                final narrow = size.maxWidth < 560 * scale;
-                final compactBar = size.maxWidth < 480;
-                return Container(
-                  constraints: BoxConstraints(minHeight: compactBar ? 42 : 44),
-                  padding: const EdgeInsets.fromLTRB(14, 5, 5, 5),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: _open,
-                          child: Row(
-                            children: [
-                              AppIcon(
-                                AppIcons.search,
-                                size: 18,
-                                color: _focus.hasFocus ? accent : secondary,
+        child: WorkbenchCommandSurface(
+          surfaceKey: const ValueKey('welcome-command-bar'),
+          focusNode: _focus,
+          child: LayoutBuilder(
+            builder: (context, size) {
+              // LinkedAnchor 跟踪位置，anchorFixedSize 只在打开时读取宽度。
+              if (_anchorWidth.value != size.maxWidth) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _anchorWidth.value = size.maxWidth;
+                });
+              }
+              final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
+              final narrow = size.maxWidth < 560 * scale;
+              final compactBar = size.maxWidth < 480;
+              return Container(
+                constraints: BoxConstraints(minHeight: compactBar ? 42 : 44),
+                padding: const EdgeInsets.fromLTRB(14, 5, 5, 5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _open,
+                        child: Row(
+                          children: [
+                            AppIcon(
+                              AppIcons.search,
+                              size: 18,
+                              color: _focus.hasFocus ? accent : secondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: _buildField(
+                                context,
+                                widget.inSidebar
+                                    ? size.maxWidth < 480 * scale
+                                    : narrow,
                               ),
-                              const SizedBox(width: 10),
-                              Expanded(child: _buildField(context, narrow)),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
-                      Obx(() {
-                        if (_query.value.isEmpty) {
-                          return const SizedBox.shrink();
-                        }
-                        return AppIconButton.text(
-                          key: const ValueKey('welcome-search-clear'),
-                          semanticLabel: '清空'.tr,
-                          tooltip: '清空'.tr,
-                          icon: const AppIcon(AppIcons.x, size: 14),
-                          density: shadcn.ButtonDensity.compact,
-                          onPressed: () {
-                            _input.clear();
-                            _changed('');
-                          },
-                        );
-                      }),
-                      const SizedBox(width: 6),
-                      _paletteButton(context, narrow),
-                      const SizedBox(width: 8),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: size.maxWidth * 0.45,
-                        ),
-                        child: _connectButton(context),
+                    ),
+                    Obx(() {
+                      if (_query.value.isEmpty) {
+                        return const SizedBox.shrink();
+                      }
+                      return AppIconButton.text(
+                        key: const ValueKey('welcome-search-clear'),
+                        semanticLabel: '清空'.tr,
+                        tooltip: '清空'.tr,
+                        icon: const AppIcon(AppIcons.x, size: 14),
+                        density: shadcn.ButtonDensity.compact,
+                        onPressed: () {
+                          _input.clear();
+                          _changed('');
+                        },
+                      );
+                    }),
+                    const SizedBox(width: 6),
+                    _paletteButton(context, narrow),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: size.maxWidth * 0.45,
                       ),
-                    ],
-                  ),
-                );
-              },
-            ),
+                      child: _connectButton(),
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
         ),
       ),
     );
   }
 
-  Widget _connectButton(BuildContext context) {
-    final bg = AppTheme.workbenchAccent(context);
-    final fg = AppTheme.workbenchPrimaryFg(context);
-    return shadcn.ButtonStyleOverride(
-      decoration: (_, states, _) => BoxDecoration(
-        color: Color.lerp(
-          bg,
-          fg,
-          states.contains(WidgetState.pressed)
-              ? 0.14
-              : states.contains(WidgetState.hovered)
-              ? 0.08
-              : 0,
-        ),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      padding: (_, _, _) =>
-          const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      textStyle: (_, _, style) => style.copyWith(
-        color: fg,
-        fontSize: 12.5,
-        fontWeight: FontWeight.w600,
-      ),
-      child: shadcn.PrimaryButton(
-        key: const ValueKey('welcome-search-connect'),
-        size: shadcn.ButtonSize.small,
-        onPressed: () {
-          if (_popover.hasOpenOverlay) {
-            _confirm();
-          } else {
-            _open();
-          }
-        },
-        child: Text('快速连接'.tr, maxLines: 1, overflow: TextOverflow.ellipsis),
-      ),
-    );
-  }
+  Widget _connectButton() => WorkbenchPrimaryButton(
+    buttonKey: const ValueKey('welcome-search-connect'),
+    label: '快速连接'.tr,
+    onPressed: () {
+      if (_popover.hasOpenOverlay) {
+        _confirm();
+      } else {
+        _open();
+      }
+    },
+  );
 
   Widget _buildField(BuildContext context, bool narrow) {
     final theme = shadcn.Theme.of(context);
